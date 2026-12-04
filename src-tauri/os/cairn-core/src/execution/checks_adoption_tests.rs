@@ -16,6 +16,7 @@ const ATTEMPT: &str = "retained-check-attempt";
 
 pub(super) fn claim(state: &str, consumer: &str) -> claims::Claim {
     claims::Claim {
+        executor_protocol_version: None,
         request_id: REQUEST.into(),
         attempt_id: ATTEMPT.into(),
         project_id: "project-a".into(),
@@ -2389,6 +2390,7 @@ fn take_frames_contain_ack(frames: &mut mpsc::UnboundedReceiver<ExecutorMessage>
 
 fn reusable_smoke_observation(input_hash: &str, environment: String) -> FreshCheckObservationWrite {
     FreshCheckObservationWrite {
+        executor_protocol_version: None,
         manual_handle: None,
         publication_id: None,
         sealed_coordinate: crate::execution::cache::SealedCheckCoordinate::new(

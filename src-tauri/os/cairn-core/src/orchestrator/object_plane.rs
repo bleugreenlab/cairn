@@ -1559,6 +1559,7 @@ mod tests {
             scratch_sync: None,
             home_affinity: None,
             publication: None,
+            required_peer_features: Vec::new(),
         };
         state.authorize_request(&request, "executor", 1);
         assert!(state.authorizes(&coordinate(1), &request.base_commit));

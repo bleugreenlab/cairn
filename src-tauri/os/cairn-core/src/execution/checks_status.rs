@@ -4581,6 +4581,7 @@ pub(crate) mod complete_input_projection_tests {
         pub(crate) fn observe(&self, head: &OwnedHeadVerdictKeys, passed: bool, id: &str) {
             let input = &head.input_hashes[&self.name];
             record_fresh_check_observation(self.db.clone(), FreshCheckObservationWrite {
+                executor_protocol_version: None,
                 manual_handle: None,
                 publication_id: None,
                 sealed_coordinate: SealedCheckCoordinate::new(&head.commit_sha, &head.commit_sha, &head.tree_hash, input),

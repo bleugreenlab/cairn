@@ -204,6 +204,7 @@ mod tests {
             ).await.unwrap();
             }
             let claim = store::Claim {
+                executor_protocol_version: None,
                 request_id: "request".into(),
                 attempt_id: "attempt".into(),
                 project_id: "p".into(),

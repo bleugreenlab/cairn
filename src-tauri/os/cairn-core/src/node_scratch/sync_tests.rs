@@ -631,7 +631,15 @@ async fn an_attach_grants_the_scratches_it_advertises_before_it_returns() {
     let generation = world
         .orch
         .fleet
-        .attach_advertised_executor(advertisement, Default::default(), sender, true, None, None)
+        .attach_advertised_executor(
+            advertisement,
+            Default::default(),
+            sender,
+            true,
+            None,
+            None,
+            cairn_common::executor_protocol::PeerProtocol::CURRENT,
+        )
         .unwrap();
     // Checked before this task yields once: the caller sends `Ready` as soon
     // as attach returns, and the executor retries what it owes the moment
@@ -667,7 +675,15 @@ async fn advertised_unknown_scratch_is_retained_but_known_closed_scratch_is_dele
     world
         .orch
         .fleet
-        .attach_advertised_executor(advertisement, Default::default(), sender, true, None, None)
+        .attach_advertised_executor(
+            advertisement,
+            Default::default(),
+            sender,
+            true,
+            None,
+            None,
+            cairn_common::executor_protocol::PeerProtocol::CURRENT,
+        )
         .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {

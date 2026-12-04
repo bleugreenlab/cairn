@@ -222,6 +222,61 @@ fn manual_producer_uses_the_same_observation_shape_with_manual_provenance() {
     assert_eq!(write.run_id.as_deref(), Some("request-123"));
 }
 
+/// Every producer records the protocol its executor was placed at:
+/// requested checks, a branch's write and review lanes, and the main
+/// cadence (testing's provenance condition, cairn/8149). A row the
+/// coordinator produced itself names none.
+#[test]
+fn every_producer_records_the_executor_protocol_its_work_was_placed_at() {
+    let plan = plan("rust-tests", "bun run test:rust");
+    let coordinate =
+        crate::execution::cache::SealedCheckCoordinate::new("commit", "commit", "tree", "input");
+    let mut provenance = exec_on_executor(Some(0), "ok", "bglab-ub", "remote-environment")
+        .unwrap()
+        .provenance
+        .unwrap();
+    provenance.executor_protocol_version = Some(185);
+    let write = |consumer, observed_on| {
+        fresh_observation_write(
+            "project",
+            &coordinate,
+            &plan,
+            "job",
+            &CheckProducer::new(consumer, "consumer"),
+            0,
+            None,
+            12,
+            "ok",
+            observed_on,
+            None,
+            CheckReuseDecision {
+                reusable: true,
+                reason: None,
+            },
+            Vec::new(),
+        )
+    };
+    for consumer in [
+        CheckConsumer::Requested,
+        CheckConsumer::Write,
+        CheckConsumer::TurnEnd,
+        CheckConsumer::MainCadence,
+    ] {
+        let written = write(consumer, ObservedOn::Executor(&provenance));
+        assert_eq!(
+            written.executor_protocol_version,
+            Some(185),
+            "{} observation",
+            written.cadence
+        );
+        assert!(written.reusable, "provenance never decides reuse");
+        assert_eq!(
+            write(consumer, ObservedOn::Coordinator).executor_protocol_version,
+            None
+        );
+    }
+}
+
 use crate::config::project_settings::{CheckPolicy, CheckResourceClass};
 use crate::db::DbState;
 use crate::execution::selection::CheckScope;
@@ -4772,6 +4827,7 @@ async fn merge_gate_classifies_all_substrate_failures_as_infrastructure() {
         output: String::new(),
         timed_out: false,
         metadata: cairn_common::executor_protocol::CellExecutionMeta {
+            executor_protocol_version: None,
             commands_exited_at_unix_ms: None,
             warmth: None,
             load_context: None,
@@ -5856,6 +5912,7 @@ fn a_macos_row_records_the_lanes_attested_nested_seatbelt_state() {
     };
     let meta = |platform: &str, sandbox: Option<SandboxCapabilityEvidence>| {
         cairn_common::executor_protocol::CellExecutionMeta {
+            executor_protocol_version: None,
             commands_exited_at_unix_ms: None,
             warmth: None,
             load_context: None,
@@ -5911,6 +5968,7 @@ fn a_macos_row_records_the_lanes_attested_nested_seatbelt_state() {
 async fn remote_executor_without_environment_identity_is_not_reusable() {
     let db = cache_db().await;
     let provenance = cairn_common::executor_protocol::CellExecutionMeta {
+        executor_protocol_version: None,
         commands_exited_at_unix_ms: None,
         warmth: None,
         load_context: None,
@@ -6528,6 +6586,7 @@ fn reusable_observation_for(
     environment_fingerprint: String,
 ) -> FreshCheckObservationWrite {
     FreshCheckObservationWrite {
+        executor_protocol_version: None,
         manual_handle: None,
         publication_id: None,
         sealed_coordinate: crate::execution::cache::SealedCheckCoordinate::new(
@@ -6615,6 +6674,7 @@ fn exec_on_executor(
         timed_out: false,
         duration_ms: Some(1),
         provenance: Some(cairn_common::executor_protocol::CellExecutionMeta {
+            executor_protocol_version: None,
             commands_exited_at_unix_ms: None,
             warmth: None,
             load_context: None,
@@ -7930,6 +7990,73 @@ async fn configured_verdict_environment_requires_an_exact_cache_hit() {
         Some(value) => std::env::set_var("CAIRN_CUSTOM_VERDICT_MODE", value),
         None => std::env::remove_var("CAIRN_CUSTOM_VERDICT_MODE"),
     }
+}
+
+/// The executor protocol is provenance, not identity: a verdict carrying one
+/// is reused exactly as a row from before the column (NULL, which the test
+/// above reuses) is, and both readers return the version it was written with.
+#[tokio::test]
+async fn a_verdict_carrying_its_executor_protocol_is_reused_like_any_other() {
+    let db = cache_db().await;
+    let environment = current_check_environment_fingerprint();
+    let mut recorded = reusable_observation(environment.clone());
+    recorded.executor_protocol_version = Some(185);
+    record_fresh_check_observation(db.clone(), recorded.clone()).unwrap();
+    // The immutable equality includes it, so re-recording stays idempotent.
+    record_fresh_check_observation(db.clone(), recorded).unwrap();
+
+    let plans = vec![(
+        plan("frontend", "bunx vitest run"),
+        "ih-frontend".to_string(),
+    )];
+    let results = run_planned_checks_at_commit(
+        db.clone(),
+        "project-a",
+        CheckRunCommit {
+            evaluated: "commit-target",
+            defined_by: "commit-target",
+        },
+        "tree-target",
+        "job-a",
+        &plans,
+        "manual-check:run-a:frontend",
+        CheckExecMode::Shared,
+        None,
+        |_index, _command, _stream_id| async {
+            panic!("a reusable verdict spawns nothing");
+            #[allow(unreachable_code)]
+            exec_ok(Some(0), "unreachable")
+        },
+        |_| {},
+    )
+    .await;
+    assert!(results[0].cached);
+    let reused = results[0].recorded.clone().expect("the hit names its row");
+    assert_eq!(reused.id, "obs-frontend");
+    let alias = crate::execution::cache::get_check_result_observation(
+        db.clone(),
+        "project-a",
+        "commit-target",
+        "frontend",
+        &environment,
+        crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION as i64,
+        None,
+        None,
+        Some(0),
+        0,
+    )
+    .unwrap()
+    .expect("the hit aliases the target commit");
+    assert_eq!(alias.disposition, "cached");
+    assert_eq!(alias.executor_protocol_version, Some(185));
+    let source = crate::execution::cache::get_check_result_observation_by_id(
+        db,
+        "project-a",
+        "obs-frontend",
+    )
+    .unwrap()
+    .expect("the source row reads back");
+    assert_eq!(source.executor_protocol_version, Some(185));
 }
 
 #[tokio::test]

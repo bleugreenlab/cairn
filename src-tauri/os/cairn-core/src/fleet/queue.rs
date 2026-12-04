@@ -242,6 +242,10 @@ pub(crate) struct QueueEntry {
     /// `None` before any claim. Counted as steps are pushed, so the answer
     /// does not depend on the claim still being in the tail.
     connection_drops_since_claim: Option<usize>,
+    /// The executor protocol the claim's link negotiated. A claim carried
+    /// across a reconnect keeps it: the work runs at the version it was placed
+    /// at, whatever the link that later answers for it speaks.
+    placed_protocol: Option<u32>,
     /// The latest decision placement made for this entry, journaled or not.
     /// Stays with live work, independent of the bounded historical window on
     /// the fleet.
@@ -975,6 +979,7 @@ impl ExecutionQueue {
             chain_elided: 0,
             declined_reasons: Vec::new(),
             connection_drops_since_claim: None,
+            placed_protocol: None,
             latest_placement: None,
             journaled_signatures: VecDeque::new(),
             unchanged_evaluations: 0,
@@ -1840,6 +1845,23 @@ impl ExecutionQueue {
         self.entries.lock().unwrap().settled.take(identity)
     }
 
+    /// Record the protocol the link that claimed `identity` negotiated.
+    pub(crate) fn record_placed_protocol(&self, identity: &RequestIdentity, protocol: u32) {
+        let mut state = self.entries.lock().unwrap();
+        let Some(id) = state.by_identity.get(identity).cloned() else {
+            return;
+        };
+        if let Some(entry) = state.entries.get_mut(&id) {
+            entry.placed_protocol = Some(protocol);
+        }
+    }
+
+    /// The protocol the claim on `identity` was placed at, if it was recorded.
+    pub(crate) fn placed_protocol_of(&self, identity: &RequestIdentity) -> Option<u32> {
+        self.with_entry_by_identity(identity, |entry| entry.placed_protocol)
+            .flatten()
+    }
+
     /// Which machine and generation an identity is bound to, if any.
     pub(crate) fn binding_of(&self, identity: &RequestIdentity) -> Option<(String, u64)> {
         self.with_entry_by_identity(identity, |entry| {
@@ -2341,6 +2363,7 @@ impl super::Fleet {
             scratch_sync: None,
             home_affinity: None,
             publication: None,
+            required_peer_features: Vec::new(),
         };
         let (entry_id, receiver) = self
             .queue
@@ -2419,6 +2442,7 @@ impl super::Fleet {
                         scratch_sync: None,
                         home_affinity: None,
                         publication: None,
+                        required_peer_features: Vec::new(),
                     },
                     admission_kind: super::CellAdmissionKind::Command,
                     interactive: true,
@@ -2837,6 +2861,7 @@ pub(super) mod tests {
             scratch_sync: None,
             home_affinity: None,
             publication: None,
+            required_peer_features: Vec::new(),
         }
     }
 

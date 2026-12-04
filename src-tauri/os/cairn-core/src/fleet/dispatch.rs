@@ -670,6 +670,7 @@ impl Fleet {
                     metadata.executor_id = canonical_id;
                     metadata.executor_device_id = device_id;
                     metadata.executor_connection_generation = bound_generation;
+                    metadata.executor_protocol_version = self.queue.placed_protocol_of(&key);
                 }
                 let direct = self.is_direct_check_result(&key, executor_id);
                 if direct {
@@ -1902,6 +1903,7 @@ impl Fleet {
         metadata.executor_id = canonical_id;
         metadata.executor_device_id = device_id;
         metadata.executor_connection_generation = generation;
+        metadata.executor_protocol_version = self.queue.placed_protocol_of(leader);
         let mut outcome = CellOutcome::Completed {
             request_id: leader.0.clone(),
             attempt_id: leader.1.clone(),
@@ -3021,6 +3023,7 @@ impl Fleet {
             }
         };
         batch.node_scratch = node_scratch;
+        request.required_peer_features = batch.required_peer_features();
         // An agent's batch is the one submission whose requester reads the
         // outcome as a statement about whether its commands ran, so it is the
         // one that keeps the account of a grant without a result.
@@ -3892,6 +3895,8 @@ impl Fleet {
                 }
             }
         };
+        self.queue
+            .record_placed_protocol(&key, selected.peer_protocol.version());
         // Only a claim puts the work on a machine, so only from here on can a
         // lost result be laid at a machine's door.
         let mut placement = CellPlacement {

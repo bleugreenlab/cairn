@@ -793,6 +793,7 @@ impl Fleet {
                 colocated: entry.colocated,
                 health: executor_health_snapshot(entry, captured_at_unix_ms, &expected_build_ids),
                 executor_build_id: entry.executor_build_id.clone(),
+                protocol_version: Some(entry.peer_protocol.version()),
                 last_update: entry.last_update.clone(),
                 self_update: if entry.colocated {
                     None

@@ -23,6 +23,15 @@
 //! `scripts/lib/executor-protocol-headings.ts` states the same grammar and the
 //! same landing rule for the TypeScript side, and
 //! `fixtures/executor-protocol-ledger-cases.json` holds the two to one table.
+//!
+//! The same ledger also derives the oldest executor a runner accepts. Every
+//! version paragraph above that minimum says how a runner handles an executor
+//! older than it, in exactly one line beginning `Older executors:`: either
+//! `gated by [`PeerFeature::…`]` (the runner does not rely on that version's
+//! change when the peer predates it), or `raises the minimum to this version,
+//! because …`. The minimum is the highest version whose paragraph raises it
+//! ([`derive_min_version`]); a `NEXT` paragraph that raises it raises it to
+//! the version it binds to, so the landing binder needs no second rule.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -205,6 +214,176 @@ pub fn derive_version(text: &str, anchor: &str) -> Result<u64, String> {
             "the doc block above `{anchor}` carries {many} `/// Version NEXT` headings; one \
              change takes one version, so fold them into one paragraph"
         )),
+    }
+}
+
+/// What opens the one line of a version paragraph that says how a runner
+/// handles an executor older than that version.
+pub const OLDER_EXECUTORS: &str = "Older executors:";
+
+/// The phrase of an [`OLDER_EXECUTORS`] line that raises the minimum.
+pub const RAISES_THE_MINIMUM: &str = "raises the minimum to this version, because";
+
+const GATED_BY: &str = "gated by [`PeerFeature::";
+
+/// How a version paragraph says a runner handles an executor older than it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OlderExecutors {
+    /// The runner does not rely on this version's change with an older peer;
+    /// the named `PeerFeature` variant is the gate.
+    Gate(String),
+    /// An older peer is refused: this version is the minimum.
+    Raise,
+}
+
+/// The [`OLDER_EXECUTORS`] line of one paragraph (its `///` lines joined by
+/// `\n`), or `None` when it has none. Refused: more than one such line, and a
+/// line that is neither a gate nor a raise.
+pub fn older_executor_line(paragraph: &str) -> Result<Option<OlderExecutors>, String> {
+    let mut found = Vec::new();
+    for line in paragraph.lines() {
+        let Some(text) = line.trim_start().strip_prefix("///") else {
+            continue;
+        };
+        if let Some(rest) = text.trim_start().strip_prefix(OLDER_EXECUTORS) {
+            found.push(rest.trim());
+        }
+    }
+    let rest = match found.as_slice() {
+        [] => return Ok(None),
+        [one] => *one,
+        many => {
+            return Err(format!(
+                "carries {} `{OLDER_EXECUTORS}` lines; one version is handled one way, so keep \
+                 one",
+                many.len()
+            ))
+        }
+    };
+    if let Some(after) = rest.strip_prefix(GATED_BY) {
+        let name: String = after
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if !name.is_empty() && after[name.len()..].starts_with("`]") {
+            return Ok(Some(OlderExecutors::Gate(name)));
+        }
+    } else if rest.starts_with(RAISES_THE_MINIMUM) {
+        return Ok(Some(OlderExecutors::Raise));
+    }
+    Err(format!(
+        "has an `{OLDER_EXECUTORS}` line that is neither `{GATED_BY}…`]` nor `{RAISES_THE_MINIMUM} …`: \
+         {rest}"
+    ))
+}
+
+/// The refusal for a version paragraph that says what a runner gets wrong
+/// but not how it handles that older executor.
+pub fn missing_older_executor_line(version: &str) -> String {
+    format!(
+        "Version {version} says what a runner gets wrong but not how it handles that older \
+         executor: name a gate ([`PeerFeature::…`]) or '{RAISES_THE_MINIMUM} …'. A bump that \
+         changes what a check verdict means needs one even when no new wire field carries the \
+         change."
+    )
+}
+
+/// The version paragraphs of the anchor's doc block: the version each heads
+/// (`NEXT` read as the version the block derives), its heading's spelling,
+/// and its text.
+pub fn version_paragraphs(text: &str, anchor: &str) -> Result<Vec<(u64, String, String)>, String> {
+    let derived = derive_version(text, anchor)?;
+    let paragraphs = doc_paragraphs(text, anchor)
+        .ok_or_else(|| format!("no `pub const {anchor}` declaration to derive"))?;
+    Ok(paragraphs
+        .into_iter()
+        .filter_map(|paragraph| {
+            let first = paragraph.lines().next()?;
+            let (version, _) = heading(first)?;
+            Some(match version {
+                HeadingVersion::Bound(value) => (value, value.to_string(), paragraph),
+                HeadingVersion::Next => (derived, PROVISIONAL.to_string(), paragraph),
+            })
+        })
+        .collect())
+}
+
+/// The oldest executor protocol a runner built from this ledger accepts: the
+/// highest version whose paragraph carries `Older executors: raises the
+/// minimum to this version, because …`.
+///
+/// Refused, beyond what [`derive_version`] refuses: a ledger that raises no
+/// minimum; a paragraph above the minimum with no `Older executors:` line (it
+/// would leave a version the runner accepts with no rule for it); and a gate
+/// line at or below the minimum (a runner never meets that executor, so the
+/// gate and its `PeerFeature` variant are dead and go with the raise).
+pub fn derive_min_version(text: &str, anchor: &str) -> Result<u64, String> {
+    let mut read = Vec::new();
+    for (version, label, paragraph) in version_paragraphs(text, anchor)? {
+        let line = older_executor_line(&paragraph)
+            .map_err(|error| format!("the Version {label} paragraph {error}"))?;
+        read.push((version, label, line));
+    }
+    let min = read
+        .iter()
+        .filter(|(_, _, line)| *line == Some(OlderExecutors::Raise))
+        .map(|(version, _, _)| *version)
+        .max()
+        .ok_or_else(|| {
+            format!(
+                "no paragraph above `{anchor}` carries `{OLDER_EXECUTORS} {RAISES_THE_MINIMUM} …`, \
+                 so the oldest executor a runner accepts cannot be derived"
+            )
+        })?;
+    for (version, label, line) in &read {
+        match line {
+            None if *version > min => return Err(missing_older_executor_line(label)),
+            Some(OlderExecutors::Gate(name)) if *version <= min => {
+                return Err(format!(
+                    "the Version {label} paragraph is gated by `PeerFeature::{name}`, but the \
+                     minimum is {min}, so no runner meets an executor that predates it; delete the \
+                     gate line and the variant with the raise"
+                ))
+            }
+            _ => {}
+        }
+    }
+    Ok(min)
+}
+
+/// The lines of the paragraph that the heading at `line_index` opens, joined
+/// by `\n`: that line and the `///` lines after it, up to a blank `///` line
+/// or the end of the doc lines.
+fn paragraph_at(text: &str, line_index: usize) -> String {
+    text.lines()
+        .skip(line_index)
+        .take_while(|line| {
+            line.trim_start()
+                .strip_prefix("///")
+                .is_some_and(|rest| !rest.trim().is_empty())
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// How the paragraph the branch authors (the one [`plan_binding`] binds) says
+/// a runner handles an executor older than it; `None` when the branch
+/// authors no version. Refused: a landing [`plan_binding`] refuses, and an
+/// authored paragraph with no `Older executors:` line, a malformed one, or
+/// more than one.
+pub fn authored_older_executors(
+    branch: &str,
+    destination: &str,
+    anchor: &str,
+) -> Result<Option<OlderExecutors>, String> {
+    let Some(binding) = plan_binding(branch, destination, anchor)? else {
+        return Ok(None);
+    };
+    let label = render(binding.authored);
+    match older_executor_line(&paragraph_at(branch, binding.line_index)) {
+        Ok(Some(line)) => Ok(Some(line)),
+        Ok(None) => Err(missing_older_executor_line(&label)),
+        Err(error) => Err(format!("the Version {label} paragraph {error}")),
     }
 }
 
@@ -449,6 +628,7 @@ mod tests {
         name: String,
         source: String,
         version: Option<u64>,
+        min: Option<u64>,
     }
 
     #[derive(serde::Deserialize)]
@@ -459,6 +639,9 @@ mod tests {
         dest: String,
         ok: bool,
         binds_to: Option<u64>,
+        /// `"gate"`, `"raise"`, `"refused"`, or null when the branch
+        /// authors no version (or the landing refuses it).
+        older_executor: Option<String>,
     }
 
     fn fixture() -> Fixture {
@@ -477,7 +660,49 @@ mod tests {
                 "{}",
                 case.name
             );
+            assert_eq!(
+                derive_min_version(&case.source, ANCHOR).ok(),
+                case.min,
+                "{} (min)",
+                case.name
+            );
         }
+    }
+
+    #[test]
+    fn the_older_executor_rule_agrees_with_the_typescript_check_on_every_shared_case() {
+        for case in fixture().cases {
+            if !case.ok {
+                assert_eq!(case.older_executor, None, "{}", case.name);
+                continue;
+            }
+            let verdict = match authored_older_executors(&case.branch, &case.dest, ANCHOR) {
+                Ok(None) => None,
+                Ok(Some(OlderExecutors::Gate(_))) => Some("gate"),
+                Ok(Some(OlderExecutors::Raise)) => Some("raise"),
+                Err(_) => Some("refused"),
+            };
+            assert_eq!(verdict, case.older_executor.as_deref(), "{}", case.name);
+        }
+    }
+
+    #[test]
+    fn an_older_executor_line_reads_a_gate_a_raise_or_refuses() {
+        assert_eq!(
+            older_executor_line(
+                "/// Version 9 adds x.\n/// Older executors: gated by [`PeerFeature::X`]."
+            ),
+            Ok(Some(OlderExecutors::Gate("X".into())))
+        );
+        assert_eq!(
+            older_executor_line(
+                "/// Version 9 adds x.\n/// Older executors: raises the minimum to this version, because\n/// none run it."
+            ),
+            Ok(Some(OlderExecutors::Raise))
+        );
+        assert_eq!(older_executor_line("/// Version 9 adds x."), Ok(None));
+        older_executor_line("/// Older executors: are fine.").unwrap_err();
+        older_executor_line("/// Older executors: gated by [`PeerFeature::`].").unwrap_err();
     }
 
     #[test]

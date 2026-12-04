@@ -962,6 +962,7 @@ pub(super) fn adopted_release_metadata(
     measured: &cairn_common::executor_protocol::AdoptedTreeMeasurement,
 ) -> CellExecutionMeta {
     CellExecutionMeta {
+        executor_protocol_version: None,
         commands_exited_at_unix_ms: None,
         executor_id: selected.executor_id.clone(),
         executor_device_id: selected.device_id.clone(),

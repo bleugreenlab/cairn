@@ -549,6 +549,7 @@ async fn write_request_settles_lost_only_from_its_granted_death_evidence() {
     let (_root, orch) = super::super::tests::row_fixture().await;
     let id = accepted(&orch, "death-evidence", WriteLanePhase::Fixer).await;
     let claim = crate::storage::check_lane_adoptions::Claim {
+        executor_protocol_version: None,
         request_id: "dead-physical".into(),
         attempt_id: "attempt".into(),
         project_id: "p".into(),
@@ -607,6 +608,7 @@ async fn write_request_settles_lost_only_from_its_granted_death_evidence() {
 /// The physical lane `returned()` names, led by another request's consumer.
 fn lane() -> crate::storage::check_lane_adoptions::Claim {
     crate::storage::check_lane_adoptions::Claim {
+        executor_protocol_version: None,
         request_id: "physical".into(),
         attempt_id: "attempt".into(),
         project_id: "p".into(),

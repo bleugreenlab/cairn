@@ -52,7 +52,8 @@ fn a_connection_is_refused_when_its_cutover_hold_cannot_be_recorded() {
             entry.sender,
             false,
             None,
-            None
+            None,
+            cairn_common::executor_protocol::PeerProtocol::CURRENT
         )
         .is_err());
 
@@ -1627,6 +1628,7 @@ fn dial_remote(pool: &Fleet, executor_id: &str) -> u64 {
         false,
         None,
         None,
+        cairn_common::executor_protocol::PeerProtocol::CURRENT,
     )
     .expect("attach")
 }
@@ -1726,6 +1728,7 @@ async fn a_result_read_off_the_replaced_link_settles_the_rebound_claim() {
         output: "ran".into(),
         timed_out: false,
         metadata: CellExecutionMeta {
+            executor_protocol_version: None,
             commands_exited_at_unix_ms: None,
             warmth: None,
             cell_origin: None,
@@ -1788,6 +1791,74 @@ async fn a_result_read_off_the_replaced_link_settles_the_rebound_claim() {
         other => panic!("the real result reaches the waiter, got {other:?}"),
     }
     assert!(!pool.queue.holds(&key));
+}
+
+/// An executor that updates while it holds work redials at the newer
+/// protocol, and the claim is carried onto that link. The work ran at the
+/// version it was placed at, so that is the version its result records
+/// (testing's provenance condition, cairn/8149), never the one the
+/// delivering link speaks.
+#[tokio::test]
+async fn a_result_records_the_protocol_its_work_was_placed_at_across_a_redial() {
+    use cairn_common::executor_protocol::{PeerFeature, PeerProtocol};
+    let older = PeerProtocol::accept(PeerFeature::ItemSandboxMode.since() - 1).unwrap();
+    let pool = Fleet::default();
+    let (_, connection) = fleet_entry("fedora", "linux", 0, &[]);
+    let first = pool
+        .attach_advertised_executor(
+            Arc::unwrap_or_clone(connection.advertisement),
+            Default::default(),
+            connection.sender,
+            false,
+            None,
+            None,
+            older,
+        )
+        .expect("attach");
+    let key = ("request".to_string(), "attempt".to_string());
+    let result_rx = claim_entry(&pool, &key, "fedora", first, None);
+    // What dispatch does once the machine's claim lands on the link it chose.
+    pool.queue.record_placed_protocol(&key, older.version());
+
+    let second = dial_remote(&pool, "fedora");
+    assert_eq!(
+        pool.queue.binding_of(&key),
+        Some(("fedora".to_string(), second))
+    );
+    let mut metadata = pool.execution_meta_for_test();
+    metadata.executor_protocol_version = None;
+    let finished = CellOutcome::Completed {
+        request_id: key.0.clone(),
+        attempt_id: key.1.clone(),
+        exit_code: Some(0),
+        output: "ran".into(),
+        timed_out: false,
+        metadata,
+        mutation_delta: None,
+        sandbox_denials: Vec::new(),
+        tracked_modifications: None,
+        node_scratch: None,
+    };
+    pool.handle_executor_message(
+        "fedora",
+        second,
+        ExecutorMessage::Result {
+            request_id: key.0.clone(),
+            attempt_id: key.1.clone(),
+            outcome: finished,
+        },
+    );
+    match result_rx.await.unwrap() {
+        CellOutcome::Completed { metadata, .. } => {
+            assert_eq!(metadata.executor_connection_generation, second);
+            assert_eq!(
+                metadata.executor_protocol_version,
+                Some(older.version()),
+                "the result records the protocol of the link it was placed on"
+            );
+        }
+        other => panic!("the real result reaches the waiter, got {other:?}"),
+    }
 }
 
 /// Accepting a result from an older link is about the same machine's claim
@@ -2134,6 +2205,188 @@ fn a_placed_batch_hands_its_env_to_every_command_and_exempts_only_declared_check
     // nothing is exempt.
     let batch = serialize(None);
     assert!(batch.items.iter().all(|item| item.sandbox_mode.is_none()));
+}
+
+/// Testing's acceptance case for the per-item sandbox gate (cairn/8149): a
+/// fenced batch carrying a declared check, serialized as dispatch serializes
+/// it, waits rather than placing on an executor older than the item mode,
+/// which would run the check fenced and let its fence-sensitive tests skip
+/// to green. A current executor takes it, and the cadence lane, fenced at the
+/// batch's own level, still places on the older one.
+#[test]
+fn a_fenced_batch_with_a_declared_check_waits_for_an_executor_that_honours_its_item_mode() {
+    use cairn_common::executor_protocol::{PeerFeature, PeerProtocol};
+    let project = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(project.path().join(".cairn")).unwrap();
+    std::fs::write(
+        project.path().join(".cairn/config.yaml"),
+        "checks:\n  rust-tests:\n    command: bun run test:rust {changedFiles}\n",
+    )
+    .unwrap();
+    let declared = crate::mcp::handlers::run::DeclaredChecks::read(project.path());
+    let serialize = |mode| {
+        serialize_process_batch(
+            ResolvedRunBatch {
+                request: Default::default(),
+                run_context: None,
+                resolved: vec![(
+                    "check".to_string(),
+                    Ok(RunSpec::Shell {
+                        command: "bun run test:rust a.rs".to_string(),
+                        timeout: None,
+                        args: Vec::new(),
+                    }),
+                )],
+                tool_use_id: "tool-use".to_string(),
+                stop_on_error: true,
+                originally_sequential: true,
+                execution_residency: None,
+                node_scratch: None,
+            },
+            &[],
+            "runner-context".to_string(),
+            mode,
+            Some(&declared),
+            None,
+        )
+        .expect("the batch serializes")
+    };
+    let gate = PeerFeature::ItemSandboxMode;
+    let older = PeerProtocol::accept(gate.since() - 1).unwrap();
+    let (id, mut entry) = fleet_entry("bgsrv-ub", "linux", 0, &[]);
+    entry.peer_protocol = older;
+    let mut connections = HashMap::from([(id.clone(), entry)]);
+
+    let mut fenced = targeted_request("linux");
+    fenced.required_peer_features =
+        serialize(ProcessSandboxMode::Confined).required_peer_features();
+    assert_eq!(fenced.required_peer_features, [gate]);
+    let draft = place(&connections, &fenced).expect("the batch waits rather than being refused");
+    assert!(
+        draft.selected.is_none(),
+        "placed on an executor that predates the gate"
+    );
+    let reason = &draft.rejected[0].reason;
+    assert_eq!(
+        *reason,
+        PlacementRejectionReason::PeerProtocol {
+            speaks: gate.since() - 1,
+            needs: gate.since(),
+            feature: gate.describe().to_string(),
+        }
+    );
+    assert!(super::selection::waits_on_machine(reason));
+    assert!(reason.describe().starts_with(&format!(
+        "speaks v{}; this needs v{}",
+        gate.since() - 1,
+        gate.since()
+    )));
+
+    let mut cadence = targeted_request("linux");
+    cadence.required_peer_features =
+        serialize(Fleet::CHECK_CADENCE_SANDBOX_MODE).required_peer_features();
+    assert!(cadence.required_peer_features.is_empty());
+    assert!(place(&connections, &cadence).unwrap().selected.is_some());
+
+    connections.get_mut(&id).unwrap().peer_protocol = PeerProtocol::CURRENT;
+    assert!(place(&connections, &fenced).unwrap().selected.is_some());
+}
+
+/// An executor older than whole memory charging budgets `memoryBytes`
+/// alone and refuses a request above the cap of its own budget, so it is
+/// offered only a reservation both ledgers charge the same. The runner
+/// never budgets it by the old figure.
+#[test]
+fn an_older_executor_takes_only_work_both_memory_ledgers_charge_alike() {
+    use cairn_common::executor_protocol::{PeerFeature, PeerProtocol};
+    const GIB: u64 = 1 << 30;
+    let gate = PeerFeature::WholeMemoryCharge;
+    let (_, mut entry) = fleet_entry("bbs", "linux", 0, &[]);
+    entry.peer_protocol = PeerProtocol::accept(gate.since() - 1).unwrap();
+    Arc::make_mut(&mut entry.advertisement)
+        .capabilities
+        .memory_budget_bytes = Some(16 * GIB);
+    let gated = |request: &CellRequest, entry: &ExecutorConnectionState| {
+        matches!(
+            candidate_rejection(entry, PlacementScope::of(request), NOW),
+            Some(PlacementRejectionReason::PeerProtocol { needs, .. }) if needs == gate.since()
+        )
+    };
+    let mut request = targeted_request("linux");
+    request.resource_reservation.memory_bytes = 4 * GIB;
+    assert!(!gated(&request, &entry), "charged alike on both versions");
+
+    request.resource_reservation.measured_peak_bytes = Some(10 * GIB);
+    assert!(gated(&request, &entry), "a measured peak above the request");
+
+    request.resource_reservation.measured_peak_bytes = None;
+    request.resource_reservation.memory_bytes = 13 * GIB;
+    assert!(gated(&request, &entry), "a request above the old cap");
+
+    entry.peer_protocol = PeerProtocol::CURRENT;
+    assert!(!gated(&request, &entry));
+}
+
+/// The memory gate reads the reservation a machine would be offered, which
+/// the learned profile resolves after the request's own figures pass. A
+/// request with no memory of its own resolves to a measured 10 GiB rustc on
+/// the one machine large enough; an older executor there is not offered it,
+/// and the work waits for that machine's update rather than being refused.
+#[tokio::test]
+async fn an_older_executor_is_gated_on_the_reservation_resolved_for_it() {
+    use cairn_common::executor_protocol::{PeerFeature, PeerProtocol};
+    let (pool, db, request) =
+        process_fit_fleet("peer-protocol-resolved.db", 125 * GIB, false).await;
+    let older = PeerProtocol::accept(PeerFeature::WholeMemoryCharge.since() - 1).unwrap();
+    pool.lock_connections()
+        .get_mut("other")
+        .unwrap()
+        .peer_protocol = older;
+    {
+        let connections = pool.lock_connections();
+        assert!(
+            candidate_rejection(&connections["other"], PlacementScope::of(&request), NOW).is_none(),
+            "the request's own figures pass the gate"
+        );
+    }
+    announce_posted_rooms(&pool);
+    let plan = Arc::new(ReservationPlan::new(db, &request, None));
+    let placing = cairn_common::task::spawn({
+        let pool = pool.clone();
+        async move { place_through_dispatcher(&pool, &request, Some(plan)).await }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    if placing.is_finished() {
+        panic!(
+            "offered to, or refused for, an executor that waits on its update: {:?}",
+            placing
+                .await
+                .map(|placed| placed.map(|placement| placement.selected.executor_id))
+        );
+    }
+
+    pool.lock_connections()
+        .get_mut("other")
+        .unwrap()
+        .peer_protocol = PeerProtocol::CURRENT;
+    pool.machine_facts_posted("other");
+    let placement = tokio::time::timeout(Duration::from_secs(5), placing)
+        .await
+        .expect("placed once the machine speaks the runner's version")
+        .expect("the placing task ends")
+        .expect("the updated machine takes it");
+    assert_eq!(placement.selected.executor_id, "other");
+    let offered = &placement
+        .reservation
+        .as_ref()
+        .expect("resolved against the learned profile")
+        .reservation;
+    assert!(
+        offered.memory_charge_bytes() != offered.memory_bytes
+            || offered.memory_bytes
+                > cairn_common::executor_protocol::memory_reservation_cap(125 * GIB / 100 * 85),
+        "the resolved reservation is one the older ledger charges differently: {offered:?}"
+    );
 }
 
 /// The SDK travels with a batch that can run JavaScript and with no other,
@@ -4074,6 +4327,7 @@ fn provenance_request() -> CellRequest {
         scratch_sync: None,
         home_affinity: None,
         publication: None,
+        required_peer_features: Vec::new(),
     }
 }
 
@@ -5128,6 +5382,7 @@ async fn malformed_live_setup_config_prevents_executor_submission() {
         scratch_sync: None,
         home_affinity: None,
         publication: None,
+        required_peer_features: Vec::new(),
     };
 
     let outcome = pool.submit_execution(&orch, request, None).await;
@@ -5207,6 +5462,7 @@ async fn a_request_waits_out_an_attaching_supervisor_within_its_horizon() {
         scratch_sync: None,
         home_affinity: None,
         publication: None,
+        required_peer_features: Vec::new(),
     };
     let config = ExecutorConfig {
         project_id: "p".into(),
@@ -5794,6 +6050,7 @@ async fn absent_executor_fails_fast_with_typed_unavailable() {
         scratch_sync: None,
         home_affinity: None,
         publication: None,
+        required_peer_features: Vec::new(),
     };
     let outcome = place_through_dispatcher(&pool, &request, None)
         .await
@@ -6350,6 +6607,7 @@ pub(super) fn fleet_entry_at(
             live_usage: load::LiveUsageIndex::default(),
             executor_build_id: None,
             last_update: None,
+            peer_protocol: cairn_common::executor_protocol::PeerProtocol::CURRENT,
             colocated: id == COLOCATED_EXECUTOR_ID,
             preparation_refusals: HashMap::new(),
             link_clock: Arc::default(),
@@ -6437,6 +6695,7 @@ fn an_enrolled_machine_is_selected_by_its_enrolled_name_and_follows_a_rename() {
             false,
             None,
             None,
+            cairn_common::executor_protocol::PeerProtocol::CURRENT,
         )
         .unwrap();
     let selects = |name: &str| {
@@ -6489,6 +6748,7 @@ fn an_enrolled_machine_is_selected_by_its_enrolled_name_and_follows_a_rename() {
             false,
             None,
             None,
+            cairn_common::executor_protocol::PeerProtocol::CURRENT,
         )
         .unwrap();
     assert_eq!(
@@ -7901,6 +8161,7 @@ fn residency_dispatch_fences_the_selected_connection_generation() {
         sender: entry.sender.clone(),
         colocated: false,
         capabilities: entry.advertisement.capabilities.clone(),
+        peer_protocol: entry.peer_protocol,
     };
     let mut reconnected = entry;
     reconnected.generation += 1;
@@ -8408,6 +8669,7 @@ async fn a_refused_machine_is_stranded_only_while_the_runner_has_nothing_for_its
             false,
             None,
             None,
+            cairn_common::executor_protocol::PeerProtocol::CURRENT,
         )
         .expect("fedora attaches");
     assert!(fleet.disconnect_advertised_executor("fedora", generation));
@@ -8455,6 +8717,7 @@ async fn a_later_generation_attaching_during_the_first_dial_wait_ends_it() {
             false,
             None,
             None,
+            cairn_common::executor_protocol::PeerProtocol::CURRENT,
         )
         .expect("generation 1 attaches");
     assert!(fleet.disconnect_advertised_executor("sp1", generation));
@@ -8485,6 +8748,7 @@ async fn a_later_generation_attaching_during_the_first_dial_wait_ends_it() {
             false,
             None,
             None,
+            cairn_common::executor_protocol::PeerProtocol::CURRENT,
         )
         .expect("generation 2 attaches");
 
@@ -9686,6 +9950,7 @@ fn executor_health_separates_the_runner_own_executor_from_enrolled_ones() {
         false,
         None,
         None,
+        cairn_common::executor_protocol::PeerProtocol::CURRENT,
     )
     .expect("attach");
 
@@ -10439,6 +10704,7 @@ fn empty_first_snapshot_reconciles_stale_persisted_route_without_public_change()
             false,
             None,
             None,
+            cairn_common::executor_protocol::PeerProtocol::CURRENT,
         )
         .expect("attach");
     assert!(!pool.set_executor_snapshot(
@@ -10534,6 +10800,8 @@ fn forecast_scope<'a>(
         compiles_rust: false,
         pipe_floor: PipeFloorWork::Process,
         publication: None,
+        required_peer_features: &[],
+        reservation: None,
     }
 }
 
@@ -11620,6 +11888,7 @@ async fn a_drain_between_claim_and_grant_releases_the_unstarted_machine_reservat
             false,
             None,
             None,
+            cairn_common::executor_protocol::PeerProtocol::CURRENT,
         )
         .unwrap();
     orch.fleet.announce_room_for_test("remote", generation);
@@ -13335,6 +13604,7 @@ pub(super) fn targeted_request(os: &str) -> CellRequest {
         scratch_sync: None,
         home_affinity: None,
         publication: None,
+        required_peer_features: Vec::new(),
     }
 }
 
@@ -13444,6 +13714,7 @@ fn an_unmatched_warm_root_delta_asks_once_for_the_whole_inventory() {
             false,
             None,
             None,
+            cairn_common::executor_protocol::PeerProtocol::CURRENT,
         )
         .unwrap();
     while frames.try_recv().is_ok() {}
@@ -14968,6 +15239,7 @@ fn a_terminal_outcome_is_scrubbed_before_its_waiter_sees_it() {
         output: format!("CAIRN_MCP_SECRET={RESIDENT_SECRET}"),
         timed_out: false,
         metadata: CellExecutionMeta {
+            executor_protocol_version: None,
             commands_exited_at_unix_ms: None,
             warmth: None,
             load_context: None,
@@ -15347,6 +15619,7 @@ fn residency_queue_attach_on(
             id == COLOCATED_EXECUTOR_ID,
             None,
             None,
+            cairn_common::executor_protocol::PeerProtocol::CURRENT,
         )
         .unwrap();
     measured_at(
@@ -15591,6 +15864,7 @@ fn completed_for(request: &CellRequest, executor_id: &str, generation: u64) -> C
         output: format!("ran {}", request.request_id),
         timed_out: false,
         metadata: CellExecutionMeta {
+            executor_protocol_version: None,
             commands_exited_at_unix_ms: None,
             warmth: None,
             load_context: None,
@@ -19111,6 +19385,7 @@ async fn a_claim_the_runner_never_grants_leaves_no_object_authority_behind() {
             false,
             None,
             None,
+            cairn_common::executor_protocol::PeerProtocol::CURRENT,
         )
         .expect("attach an enrolled machine");
     orch.fleet.announce_room_for_test("remote", generation);

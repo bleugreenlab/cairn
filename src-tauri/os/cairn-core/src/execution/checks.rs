@@ -2360,6 +2360,9 @@ fn fresh_observation_write(
         placement_facts: None,
         substrate_shape: None,
         nested_sandbox_lane: nested_sandbox_lane(provenance),
+        executor_protocol_version: provenance
+            .and_then(|meta| meta.executor_protocol_version)
+            .map(i64::from),
     }
 }
 

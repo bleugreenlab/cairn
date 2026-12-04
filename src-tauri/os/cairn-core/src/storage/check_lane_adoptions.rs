@@ -4,7 +4,7 @@
 use super::{DbError, DbResult, LocalDb, RowExt};
 use cairn_db::turso::{params, Row};
 
-const COLUMNS: &str = "request_id,attempt_id,project_id,check_names,platform,commit_sha,input_hashes,consumer,consumer_ref,executor_id,machine,granted_at_ms,state,stopped_at_ms,evidence,observation_id,updated_ms,recording_plans";
+const COLUMNS: &str = "request_id,attempt_id,project_id,check_names,platform,commit_sha,input_hashes,consumer,consumer_ref,executor_id,machine,granted_at_ms,state,stopped_at_ms,evidence,observation_id,updated_ms,recording_plans,executor_protocol_version";
 const RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +27,10 @@ pub(crate) struct Claim {
     pub evidence: Option<String>,
     pub observation_id: Option<String>,
     pub updated_ms: i64,
+    /// The protocol the grant's link negotiated, which an adopted result is
+    /// recorded at whatever link later delivers it. `None` on grants written
+    /// before it was kept.
+    pub executor_protocol_version: Option<u32>,
 }
 
 fn from_row(row: &Row) -> DbResult<Claim> {
@@ -51,6 +55,9 @@ fn from_row(row: &Row) -> DbResult<Claim> {
         recording_plans: serde_json::from_str(&row.text(17)?).map_err(|error| {
             DbError::internal(format!("invalid adoption recording plans: {error}"))
         })?,
+        executor_protocol_version: row
+            .opt_i64(18)?
+            .and_then(|version| u32::try_from(version).ok()),
     })
 }
 
@@ -82,12 +89,13 @@ pub(crate) async fn insert_grant(db: &LocalDb, claim: &Claim, waiters: &[Waiter]
             let input_hashes = encode(&claim.input_hashes)?;
             let recording_plans = encode(&claim.recording_plans)?;
             conn.execute(
-                format!("INSERT INTO check_lane_adoptions ({COLUMNS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)"),
+                format!("INSERT INTO check_lane_adoptions ({COLUMNS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)"),
                 params![claim.request_id.clone(),claim.attempt_id.clone(),claim.project_id,
                     check_names,claim.platform,claim.commit_sha,input_hashes,claim.consumer,
                     claim.consumer_ref,claim.executor_id,claim.machine,claim.granted_at_ms,
                     claim.state,claim.stopped_at_ms,claim.evidence,claim.observation_id,
-                    claim.updated_ms,recording_plans],
+                    claim.updated_ms,recording_plans,
+                    claim.executor_protocol_version.map(i64::from)],
             ).await?;
             for waiter in waiters {
                 if waiter.request_id != claim.request_id || waiter.attempt_id != claim.attempt_id {
@@ -449,6 +457,12 @@ mod tests {
         ))
         .await
         .unwrap();
+        // The rows below are written through today's insert, which names the
+        // column a later migration adds; 0490's rebuild drops it again, and it
+        // is restored after that, as the later migration would.
+        const GRANT_PROTOCOL: &str =
+            "ALTER TABLE check_lane_adoptions ADD COLUMN executor_protocol_version INTEGER;";
+        db.execute_script(GRANT_PROTOCOL).await.unwrap();
         db.execute_script(
             "CREATE TABLE check_requests(id TEXT PRIMARY KEY,consumer TEXT,cadence TEXT,requester_ref TEXT);
              INSERT INTO check_requests VALUES
@@ -511,6 +525,7 @@ mod tests {
         ))
         .await
         .unwrap();
+        db.execute_script(GRANT_PROTOCOL).await.unwrap();
         for (mut physical, mut logical) in originals {
             let expected = if physical.consumer == "manual" {
                 "requested"
@@ -939,6 +954,7 @@ mod tests {
 
     fn claim(attempt: &str, state: &str, updated_ms: i64) -> Claim {
         Claim {
+            executor_protocol_version: None,
             request_id: "request".into(),
             attempt_id: attempt.into(),
             project_id: "project".into(),

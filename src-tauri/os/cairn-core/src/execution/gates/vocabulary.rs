@@ -1689,6 +1689,7 @@ pub(crate) mod test_support {
         environment: &str,
     ) -> FreshCheckObservationWrite {
         FreshCheckObservationWrite {
+            executor_protocol_version: None,
             manual_handle: None,
             publication_id: None,
             sealed_coordinate: SealedCheckCoordinate::new(

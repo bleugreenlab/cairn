@@ -1,0 +1,7 @@
+{
+  "description": "the Claim a v184 executor reports when it takes an offer. Serialized by cairn-common at 1e8cbe6ce0d6e3af7547e7e613be5d52e7383216 (the commit that bound executor protocol v184, the oldest version the runner accepts) through a recording test run against that commit, and never edited by hand. The current decoder must read it (cairn/8149). Re-record it from the binding commit of the new minimum whenever the minimum rises.",
+  "frame": {
+    "type": "claim",
+    "entry_id": "entry-v184"
+  }
+}

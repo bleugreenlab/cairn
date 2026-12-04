@@ -1,60 +1,113 @@
 {
-  "description": "One ledger, two readers: src-tauri/os/cairn-common/src/executor_protocol_ledger.rs (build.rs and the landing binder) and scripts/lib/executor-protocol-headings.ts (the authoring check and the publication scripts). `derivation` is what EXECUTOR_PROTOCOL_VERSION derives to from a file's doc block (null: refused). `cases` is the landing rule: the protocol file on the branch, already containing the destination, and at the destination; ok says whether the branch may land, and bindsTo is the version its one authored heading takes (null when it authors none). Both test suites read this table, so the two cannot drift.",
+  "description": "One ledger, two readers: src-tauri/os/cairn-common/src/executor_protocol_ledger.rs (build.rs and the landing binder) and scripts/lib/executor-protocol-headings.ts (the authoring check and the publication scripts). `derivation` is what EXECUTOR_PROTOCOL_VERSION derives to from a file's doc block (null: refused). `cases` is the landing rule: the protocol file on the branch, already containing the destination, and at the destination; ok says whether the branch may land, and bindsTo is the version its one authored heading takes (null when it authors none). Both test suites read this table, so the two cannot drift. `min` is the oldest executor protocol the ledger accepts (MIN_SUPPORTED_EXECUTOR_PROTOCOL): the highest version whose paragraph carries `Older executors: raises the minimum to this version, because …`; null when it cannot be derived (no raise, a paragraph above the minimum with no `Older executors:` line, or a gate at or below it). `olderExecutor` is how the one paragraph the branch authors handles an older executor: `gate`, `raise`, or `refused` (no such line, a malformed one, or more than one); null when the branch authors none or the landing is refused.",
   "derivation": [
     {
       "name": "the highest bound heading",
       "source": "/// Version 140 is main's.\n///\n/// Version 141 adds y.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
-      "version": 141
+      "version": 141,
+      "min": null
     },
     {
       "name": "a NEXT heading is one above the highest",
       "source": "/// Version 141 adds y.\n///\n/// Version NEXT (cairn/1) adds x.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
-      "version": 142
+      "version": 142,
+      "min": null
     },
     {
       "name": "two NEXT headings derive nothing",
       "source": "/// Version 141 adds y.\n///\n/// Version NEXT (cairn/1) adds x.\n///\n/// Version NEXT (cairn/2) adds z.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
-      "version": null
+      "version": null,
+      "min": null
     },
     {
       "name": "the highest heading, not the count, across a gap",
       "source": "/// Version 100 adds a.\n///\n/// Version 135 adds b.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
-      "version": 135
+      "version": 135,
+      "min": null
     },
     {
       "name": "only the anchor's own doc block counts",
       "source": "/// Version 999 documents something else.\nfn other() {}\n\n/// Version 7 adds y.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
-      "version": 7
+      "version": 7,
+      "min": null
     },
     {
       "name": "indented docs and mid-sentence mentions are not headings",
       "source": "/// Version 7 adds y.\n    /// Version 900 of a field layout.\n/// See Version 901 for why.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
-      "version": 7
+      "version": 7,
+      "min": null
     },
     {
       "name": "a version's digits are read whole",
       "source": "/// Version 13 adds a.\n///\n/// Version 135 adds b.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
-      "version": 135
+      "version": 135,
+      "min": null
     },
     {
       "name": "a Versions record line is not a heading",
       "source": "/// Versions 101–111 denote no protocol change.\n///\n/// Version 100 adds a.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
-      "version": 100
+      "version": 100,
+      "min": null
     },
     {
       "name": "NEXT is a whole word",
       "source": "/// Version NEXTGEN is not a heading.\n///\n/// Version 7 adds y.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
-      "version": 7
+      "version": 7,
+      "min": null
     },
     {
       "name": "a block with no heading derives nothing",
       "source": "/// The protocol version.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
-      "version": null
+      "version": null,
+      "min": null
     },
     {
       "name": "a file with no constant derives nothing",
       "source": "/// Version 7 adds y.\n",
-      "version": null
+      "version": null,
+      "min": null
+    },
+    {
+      "name": "the minimum is the highest raise, and each version above it is gated",
+      "source": "/// Version 140 adds a.\n/// Older executors: raises the minimum to this version, because none run older.\n///\n/// Version 141 adds b.\n/// Older executors: gated by [`PeerFeature::B`].\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
+      "version": 141,
+      "min": 140
+    },
+    {
+      "name": "an older raise below the minimum is history",
+      "source": "/// Version 139 adds z.\n/// Older executors: raises the minimum to this version, because none run older.\n///\n/// Version 140 adds a.\n/// Older executors: raises the minimum to this version, because none run older.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
+      "version": 140,
+      "min": 140
+    },
+    {
+      "name": "a NEXT paragraph that raises takes the version it derives",
+      "source": "/// Version 140 adds a.\n/// Older executors: raises the minimum to this version, because none run older.\n///\n/// Version NEXT (cairn/1) adds b.\n/// Older executors: raises the minimum to this version, because none run older.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
+      "version": 141,
+      "min": 141
+    },
+    {
+      "name": "a version above the minimum with no line derives no minimum",
+      "source": "/// Version 140 adds a.\n/// Older executors: raises the minimum to this version, because none run older.\n///\n/// Version 141 adds b.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
+      "version": 141,
+      "min": null
+    },
+    {
+      "name": "a gate at or below the minimum derives no minimum",
+      "source": "/// Version 139 adds z.\n/// Older executors: gated by [`PeerFeature::Z`].\n///\n/// Version 140 adds a.\n/// Older executors: raises the minimum to this version, because none run older.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
+      "version": 140,
+      "min": null
+    },
+    {
+      "name": "two lines in one paragraph derive no minimum",
+      "source": "/// Version 140 adds a.\n/// Older executors: raises the minimum to this version, because none run older.\n/// Older executors: gated by [`PeerFeature::A`].\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
+      "version": 140,
+      "min": null
+    },
+    {
+      "name": "a ledger that raises nothing derives no minimum",
+      "source": "/// Version 140 adds a.\n/// Older executors: gated by [`PeerFeature::A`].\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
+      "version": 140,
+      "min": null
     }
   ],
   "cases": [
@@ -63,112 +116,160 @@
       "branch": "/// Version 140 is main's.\n///\n/// Version 141 adds main's change.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
       "dest": "/// Version 140 is main's.\n///\n/// Version 141 adds main's change.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
       "ok": true,
-      "bindsTo": null
+      "bindsTo": null,
+      "olderExecutor": null
     },
     {
       "name": "a NEXT paragraph binds one above the destination",
       "branch": "/// Version 140 is main's.\n///\n/// Version 141 adds main's change.\n///\n/// Version NEXT (cairn/9) adds x.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
       "dest": "/// Version 140 is main's.\n///\n/// Version 141 adds main's change.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
       "ok": true,
-      "bindsTo": 142
+      "bindsTo": 142,
+      "olderExecutor": "refused"
     },
     {
       "name": "a hand-numbered paragraph on the next number keeps it",
       "branch": "/// Version 140 is main's.\n///\n/// Version 141 adds main's change.\n///\n/// Version 142 adds x.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
       "dest": "/// Version 140 is main's.\n///\n/// Version 141 adds main's change.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
       "ok": true,
-      "bindsTo": 142
+      "bindsTo": 142,
+      "olderExecutor": "refused"
     },
     {
       "name": "a hand-numbered paragraph that collided is rebound",
       "branch": "/// Version 140 is main's.\n///\n/// Version 141 adds x.\n///\n/// Version 141 adds main's change.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
       "dest": "/// Version 140 is main's.\n///\n/// Version 141 adds main's change.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
       "ok": true,
-      "bindsTo": 142
+      "bindsTo": 142,
+      "olderExecutor": "refused"
     },
     {
       "name": "a stale hand number is rebound",
       "branch": "/// Version 140 is main's.\n///\n/// Version 141 adds main's change.\n///\n/// Version 117 adds x.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
       "dest": "/// Version 140 is main's.\n///\n/// Version 141 adds main's change.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
       "ok": true,
-      "bindsTo": 142
+      "bindsTo": 142,
+      "olderExecutor": "refused"
     },
     {
       "name": "two authored paragraphs are refused",
       "branch": "/// Version 140 is main's.\n///\n/// Version 141 adds main's change.\n///\n/// Version 142 adds x.\n///\n/// Version NEXT (cairn/9) adds z.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
       "dest": "/// Version 140 is main's.\n///\n/// Version 141 adds main's change.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
       "ok": false,
-      "bindsTo": null
+      "bindsTo": null,
+      "olderExecutor": null
     },
     {
       "name": "two NEXT paragraphs are refused",
       "branch": "/// Version 140 is main's.\n///\n/// Version 141 adds main's change.\n///\n/// Version NEXT (cairn/9) adds x.\n///\n/// Version NEXT (cairn/10) adds z.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
       "dest": "/// Version 140 is main's.\n///\n/// Version 141 adds main's change.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
       "ok": false,
-      "bindsTo": null
+      "bindsTo": null,
+      "olderExecutor": null
     },
     {
       "name": "rewording an inherited heading mints nothing",
       "branch": "/// Version 140 is main's.\n///\n/// Version 141 adds main's change, reworded.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
       "dest": "/// Version 140 is main's.\n///\n/// Version 141 adds main's change.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
       "ok": true,
-      "bindsTo": null
+      "bindsTo": null,
+      "olderExecutor": null
     },
     {
       "name": "rewording a heading while adding another under its number is refused",
       "branch": "/// Version 140 is main's.\n///\n/// Version 141 adds x.\n///\n/// Version 141 adds main's change, reworded.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
       "dest": "/// Version 140 is main's.\n///\n/// Version 141 adds main's change.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
       "ok": false,
-      "bindsTo": null
+      "bindsTo": null,
+      "olderExecutor": null
     },
     {
       "name": "a no-bump note binds nothing",
       "branch": "/// Version 140 is main's.\n///\n/// Version 141 adds main's change.\n///\n/// cairn/9 does not move the number.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
       "dest": "/// Version 140 is main's.\n///\n/// Version 141 adds main's change.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
       "ok": true,
-      "bindsTo": null
+      "bindsTo": null,
+      "olderExecutor": null
     },
     {
       "name": "a stale branch that never touched the block binds nothing",
       "branch": "/// Version 140 is main's.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
       "dest": "/// Version 140 is main's.\n///\n/// Version 141 adds main's change.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
       "ok": true,
-      "bindsTo": null
+      "bindsTo": null,
+      "olderExecutor": null
     },
     {
       "name": "a Versions record line mints nothing",
       "branch": "/// Version 140 is main's.\n///\n/// Version 141 adds main's change.\n///\n/// Versions 101–111 denote no protocol change.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
       "dest": "/// Version 140 is main's.\n///\n/// Version 141 adds main's change.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
       "ok": true,
-      "bindsTo": null
+      "bindsTo": null,
+      "olderExecutor": null
     },
     {
       "name": "an indented doc line is a field's docs, not a paragraph",
       "branch": "/// Version 140 is main's.\n///\n/// Version 141 adds main's change.\n    /// Version 142 of the field layout.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
       "dest": "/// Version 140 is main's.\n///\n/// Version 141 adds main's change.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
       "ok": true,
-      "bindsTo": null
+      "bindsTo": null,
+      "olderExecutor": null
     },
     {
       "name": "a version mentioned mid-sentence is not a paragraph",
       "branch": "/// Version 140 is main's.\n///\n/// Version 141 adds main's change.\n///\n/// See Version 142 for why.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
       "dest": "/// Version 140 is main's.\n///\n/// Version 141 adds main's change.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
       "ok": true,
-      "bindsTo": null
+      "bindsTo": null,
+      "olderExecutor": null
     },
     {
       "name": "a destination that carries NEXT is refused",
       "branch": "/// Version 140 is main's.\n///\n/// Version 141 adds main's change.\n///\n/// Version 142 adds x.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
       "dest": "/// Version 140 is main's.\n///\n/// Version 141 adds main's change.\n///\n/// Version NEXT (cairn/8) adds w.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
       "ok": false,
-      "bindsTo": null
+      "bindsTo": null,
+      "olderExecutor": null
     },
     {
       "name": "a branch with no constant fails closed",
       "branch": "/// Version 142 adds x.\n",
       "dest": "/// Version 140 is main's.\n///\n/// Version 141 adds main's change.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
       "ok": false,
-      "bindsTo": null
+      "bindsTo": null,
+      "olderExecutor": null
+    },
+    {
+      "name": "a NEXT paragraph that names a gate",
+      "branch": "/// Version 140 is main's.\n///\n/// Version 141 adds main's change.\n///\n/// Version NEXT (cairn/9) adds x.\n/// Older executors: gated by [`PeerFeature::X`].\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
+      "dest": "/// Version 140 is main's.\n///\n/// Version 141 adds main's change.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
+      "ok": true,
+      "bindsTo": 142,
+      "olderExecutor": "gate"
+    },
+    {
+      "name": "a NEXT paragraph that raises the minimum",
+      "branch": "/// Version 140 is main's.\n///\n/// Version 141 adds main's change.\n///\n/// Version NEXT (cairn/9) adds x.\n/// Older executors: raises the minimum to this version, because\n/// every machine runs it.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
+      "dest": "/// Version 140 is main's.\n///\n/// Version 141 adds main's change.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
+      "ok": true,
+      "bindsTo": 142,
+      "olderExecutor": "raise"
+    },
+    {
+      "name": "a NEXT paragraph that names both is refused",
+      "branch": "/// Version 140 is main's.\n///\n/// Version 141 adds main's change.\n///\n/// Version NEXT (cairn/9) adds x.\n/// Older executors: gated by [`PeerFeature::X`].\n/// Older executors: raises the minimum to this version, because none run older.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
+      "dest": "/// Version 140 is main's.\n///\n/// Version 141 adds main's change.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
+      "ok": true,
+      "bindsTo": 142,
+      "olderExecutor": "refused"
+    },
+    {
+      "name": "another paragraph's line does not answer for the authored one",
+      "branch": "/// Version 140 is main's.\n///\n/// Version 141 adds main's change.\n///\n/// Version NEXT (cairn/9) adds x.\n///\n/// cairn/10 does not move the number.\n/// Older executors: gated by [`PeerFeature::X`].\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
+      "dest": "/// Version 140 is main's.\n///\n/// Version 141 adds main's change.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
+      "ok": true,
+      "bindsTo": 142,
+      "olderExecutor": "refused"
     }
   ]
 }

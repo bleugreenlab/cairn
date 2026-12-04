@@ -323,8 +323,16 @@ impl Fleet {
         // The colocated machine pins no listener certificate and places no
         // rotation hold, so the one failure a remote attach can report cannot
         // arise here.
-        self.attach_advertised_executor(advertisement, Default::default(), sender, true, None, None)
-            .expect("a colocated attach places no listener rotation hold and cannot fail")
+        self.attach_advertised_executor(
+            advertisement,
+            Default::default(),
+            sender,
+            true,
+            None,
+            None,
+            cairn_common::executor_protocol::PeerProtocol::CURRENT,
+        )
+        .expect("a colocated attach places no listener rotation hold and cannot fail")
     }
 
     /// Attach a machine with what its Hello said: its advertisement and every
@@ -338,6 +346,7 @@ impl Fleet {
         colocated: bool,
         executor_build_id: Option<String>,
         last_update: Option<UpdateReport>,
+        peer_protocol: cairn_common::executor_protocol::PeerProtocol,
     ) -> Result<u64, String> {
         let executor_id = advertisement.identity.executor_id.clone();
         // The connection is addressed by the name this runner enrolled the
@@ -412,6 +421,7 @@ impl Fleet {
             live_usage: load::LiveUsageIndex::default(),
             executor_build_id,
             last_update,
+            peer_protocol,
             colocated,
             drained: true,
             drain_blockers: Vec::new(),

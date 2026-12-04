@@ -7438,6 +7438,7 @@ mod tests {
 
     fn adoption_claim(state: &str) -> Claim {
         Claim {
+            executor_protocol_version: None,
             request_id: "remote-request".into(),
             attempt_id: "attempt".into(),
             project_id: "p".into(),

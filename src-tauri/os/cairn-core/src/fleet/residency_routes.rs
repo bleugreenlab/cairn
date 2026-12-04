@@ -3738,6 +3738,7 @@ pub(super) fn residency_placement_request(acquisition: &ResidencyAcquireRequest)
         scratch_sync: None,
         home_affinity: None,
         publication: None,
+        required_peer_features: Vec::new(),
     }
 }
 

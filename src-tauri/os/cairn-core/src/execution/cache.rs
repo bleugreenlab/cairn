@@ -2212,6 +2212,11 @@ pub(crate) struct FreshCheckObservationWrite {
     /// it for a macOS run
     /// (`SandboxCapabilityEvidence::check_lane_provenance`). `None` elsewhere.
     pub nested_sandbox_lane: Option<String>,
+    /// The executor protocol the work was placed at
+    /// (`CellExecutionMeta::executor_protocol_version`). Provenance only:
+    /// never part of the reuse key. `None` when no executor accounted for
+    /// the run.
+    pub executor_protocol_version: Option<i64>,
 }
 
 impl FreshCheckObservationWrite {
@@ -2357,6 +2362,9 @@ pub(crate) struct CheckResultObservationProjection {
     /// The source observation's nested-Seatbelt lane state; `None` on rows
     /// recorded before it and on rows that are not macOS.
     pub nested_sandbox_lane: Option<String>,
+    /// The executor protocol the source observation's work was placed at;
+    /// `None` on rows recorded before it, which stay reusable as they were.
+    pub executor_protocol_version: Option<i64>,
     pub tests: Vec<CheckTestResultRow>,
     /// Global counts, independent of the requested page and filters.
     pub persisted_counts: ObservationTestCounts,
@@ -2917,6 +2925,7 @@ async fn write_fresh_check_observation(
                     "planAuditState": observation.plan_audit_state,
                     "planAuditNote": observation.plan_audit_note,
                     "nestedSandboxLane": observation.nested_sandbox_lane,
+                    "executorProtocolVersion": observation.executor_protocol_version,
                     "number": number,
                 })
                 .to_string();
@@ -2963,7 +2972,8 @@ async fn write_fresh_check_observation(
                            AND substrate_shape IS json_extract(?31,'$.substrateShape')
                            AND plan_audit_state IS json_extract(?31,'$.planAuditState')
                            AND plan_audit_note IS json_extract(?31,'$.planAuditNote')
-                           AND nested_sandbox_lane IS json_extract(?31,'$.nestedSandboxLane')",
+                           AND nested_sandbox_lane IS json_extract(?31,'$.nestedSandboxLane')
+                           AND executor_protocol_version IS json_extract(?31,'$.executorProtocolVersion')",
                         params![observation.id.as_str(), observation.project_id.as_str(),
                             observation.commit_sha.as_str(), observation.tree_hash.as_str(),
                             observation.check_name.as_str(), observation.input_hash.as_str(),
@@ -3030,7 +3040,7 @@ async fn write_fresh_check_observation(
                         cell_origin_distance_crates, build_jobs, build_jobs_json,
                         failure_signature, placement_facts, substrate_shape, verdict_result_json, publication_id,
                         plan_audit_state, plan_audit_note, nested_sandbox_lane, number,
-                        cell_class_age_ms
+                        cell_class_age_ms, executor_protocol_version
                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,
                               ?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,
                               json_extract(?31,'$.definedByCommitSha'),
@@ -3063,7 +3073,8 @@ async fn write_fresh_check_observation(
                               json_extract(?31,'$.planAuditNote'),
                               json_extract(?31,'$.nestedSandboxLane'),
                               json_extract(?31,'$.number'),
-                              json_extract(?31,'$.cellClassAgeMs'))
+                              json_extract(?31,'$.cellClassAgeMs'),
+                              json_extract(?31,'$.executorProtocolVersion'))
                        ON CONFLICT(id) DO NOTHING",
                     Vec::<cairn_db::turso::Value>::from([
                         observation.id.as_str().into(), observation.project_id.as_str().into(),
@@ -3646,7 +3657,7 @@ pub(crate) fn get_check_result_observation(
                             o.verdict_platform,o.verdict_arch,o.selection,o.deferred_count,
                             {OBSERVATION_PHASE_COLUMNS},o.verdict_result_json,o.number,
                             o.plan_audit_state,o.plan_audit_note,o.nested_sandbox_lane,
-                            o.cell_class_age_ms
+                            o.cell_class_age_ms,o.executor_protocol_version
                        FROM check_result_commit_aliases a
                        JOIN check_result_observations o ON o.id=a.source_observation_id
                       WHERE a.project_id=?1 AND a.commit_sha=?2 AND a.check_name=?3
@@ -3684,7 +3695,8 @@ pub(crate) fn get_check_result_observation(
                     output_tail: row.text(33)?,
                     selection: row.opt_text(38)?, deferred_count: row.i64(39)?,
                     phases, execution_warmth, cell_origin, build_jobs,
-                    nested_sandbox_lane: row.opt_text(57)?, tests: Vec::new(),
+                    nested_sandbox_lane: row.opt_text(57)?,
+                    executor_protocol_version: row.opt_i64(59)?, tests: Vec::new(),
                     persisted_counts: observation_test_totals(conn, &observation_id).await?,
                     verdict_result: compact_result(row.opt_text(53)?),
                     number: row.opt_i64(54)?.and_then(|n| u64::try_from(n).ok()),
@@ -3731,7 +3743,7 @@ fn observation_row_sql(source: &str) -> String {
                 o.output_tail,o.defined_by_commit_sha,o.verdict_platform,o.verdict_arch,
                 o.selection,o.deferred_count,{OBSERVATION_PHASE_COLUMNS},o.verdict_result_json,
                 o.plan_audit_state,o.plan_audit_note,o.nested_sandbox_lane,o.number,
-                o.cell_class_age_ms
+                o.cell_class_age_ms,o.executor_protocol_version
            FROM {source}"
     )
 }
@@ -3825,6 +3837,7 @@ fn load_observation_row(
                     cell_origin,
                     build_jobs,
                     nested_sandbox_lane: row.opt_text(51)?,
+                    executor_protocol_version: row.opt_i64(54)?,
                     tests: Vec::new(),
                     persisted_counts: observation_test_totals(conn, &id).await?,
                     verdict_result: compact_result(row.opt_text(48)?),
@@ -4397,6 +4410,7 @@ pub(crate) mod tests {
         environment: &str,
     ) -> FreshCheckObservationWrite {
         let mut observation = FreshCheckObservationWrite {
+            executor_protocol_version: None,
             manual_handle: None,
             publication_id: None,
             sealed_coordinate: SealedCheckCoordinate::new(

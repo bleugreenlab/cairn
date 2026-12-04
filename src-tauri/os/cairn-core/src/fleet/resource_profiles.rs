@@ -3259,6 +3259,7 @@ pub(super) fn oom_killed_for_test(
     finished_at_unix_ms: u64,
 ) -> CellExecutionMeta {
     CellExecutionMeta {
+        executor_protocol_version: None,
         commands_exited_at_unix_ms: None,
         warmth: Some(ExecutionWarmth::PreparedWarmSlot),
         load_context: Some(ExecutionLoadContext {
@@ -6096,6 +6097,7 @@ mod tests {
             toolchain_fingerprint: "toolchain".into(),
         };
         let metadata = CellExecutionMeta {
+            executor_protocol_version: None,
             commands_exited_at_unix_ms: None,
             warmth: None,
             load_context: None,
@@ -6175,6 +6177,7 @@ mod tests {
             toolchain_fingerprint: "toolchain".into(),
         };
         let metadata = CellExecutionMeta {
+            executor_protocol_version: None,
             commands_exited_at_unix_ms: None,
             warmth: None,
             load_context: None,
@@ -6882,6 +6885,7 @@ mod tests {
         duration_ms: u64,
     ) -> CellExecutionMeta {
         CellExecutionMeta {
+            executor_protocol_version: None,
             commands_exited_at_unix_ms: None,
             warmth,
             load_context: Some(ExecutionLoadContext::default()),

@@ -1911,6 +1911,11 @@ struct ExecutorConnectionState {
     live_usage: load::LiveUsageIndex,
     executor_build_id: Option<String>,
     last_update: Option<UpdateReport>,
+    /// The protocol version this generation's Hello spoke, which the runner
+    /// accepted from its supported range. Every gate for an older executor
+    /// reads it: placement through `PeerProtocol::supports`, and the rollout
+    /// to choose the frame that sends an older executor to update.
+    peer_protocol: cairn_common::executor_protocol::PeerProtocol,
     colocated: bool,
     /// Whether the runner is holding this machine drained. Stamped from the
     /// durable set when the connection is made and whenever a drain is written,
@@ -2194,15 +2199,7 @@ impl Fleet {
                     .get(&directive.executor_id)
                     .filter(|entry| entry.generation == directive.generation)
                     .is_some_and(|entry| {
-                        entry
-                            .sender
-                            .send(ExecutorMessage::UpdateDirected {
-                                manifest_url:
-                                    cairn_common::executor_protocol::EXECUTOR_ARTIFACT_MANIFEST_PATH
-                                        .into(),
-                                build_id: directive.build_id.clone(),
-                            })
-                            .is_ok()
+                        entry.sender.send(directive_frame(entry, directive)).is_ok()
                     })
             })
         };
@@ -2455,6 +2452,31 @@ fn executor_artifact_target(entry: &ExecutorConnectionState) -> Option<&'static 
     .map(cairn_common::executor_protocol::RemotePlatform::target)
 }
 
+/// The frame that sends a machine whose turn has come to install the served
+/// build. It is the same turn either way, taken only once the machine is
+/// empty; only the frame depends on the machine's protocol. A current
+/// executor accepts `UpdateDirected` only for a build of its own version, so
+/// an older one is sent `ProtocolIncompatible`, which every deployed executor
+/// answers by replacing itself from the manifest it names.
+fn directive_frame(
+    entry: &ExecutorConnectionState,
+    directive: &rollout::Directive,
+) -> ExecutorMessage {
+    let manifest_url = cairn_common::executor_protocol::EXECUTOR_ARTIFACT_MANIFEST_PATH.to_string();
+    if entry.peer_protocol.is_current() {
+        ExecutorMessage::UpdateDirected {
+            manifest_url,
+            build_id: directive.build_id.clone(),
+        }
+    } else {
+        ExecutorMessage::ProtocolIncompatible {
+            expected: cairn_common::executor_protocol::EXECUTOR_PROTOCOL_VERSION,
+            received: entry.peer_protocol.version(),
+            manifest_url: Some(manifest_url),
+        }
+    }
+}
+
 /// A remote as the self-update rollout reads it. `work` and `services` are
 /// filled in by the rollout pass, which alone can read the runner's queue for
 /// it; a status read needs neither.
@@ -2466,6 +2488,7 @@ fn rollout_candidate(entry: &ExecutorConnectionState, now_unix_ms: u64) -> rollo
         target: executor_artifact_target(entry),
         running_build: entry.executor_build_id.clone(),
         last_update: entry.last_update.clone(),
+        peer_protocol: entry.peer_protocol,
         work: Vec::new(),
         services: Vec::new(),
         residents: Vec::new(),

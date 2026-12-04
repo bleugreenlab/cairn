@@ -3325,6 +3325,7 @@ mod tests {
                 false,
                 None,
                 None,
+                cairn_common::executor_protocol::PeerProtocol::CURRENT,
             )
             .unwrap();
 

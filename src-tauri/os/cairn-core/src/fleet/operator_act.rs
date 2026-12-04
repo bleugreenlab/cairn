@@ -33,6 +33,7 @@ pub(super) fn operator_act_request(act: &OperatorAct) -> CellRequest {
         },
         base_commit: act.base_commit().to_string(),
         publication: None,
+        required_peer_features: Vec::new(),
         command_class: CellCommandClass::classify(&frozen.command),
         placement_work_class: PlacementWorkClass::AgentSessions,
         command: frozen.command.clone(),

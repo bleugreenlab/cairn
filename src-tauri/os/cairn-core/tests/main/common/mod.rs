@@ -1041,6 +1041,7 @@ pub fn drop_link(orch: &Orchestrator, executor_id: &str) -> u64 {
                 link.colocated,
                 None,
                 None,
+                cairn_common::executor_protocol::PeerProtocol::CURRENT,
             )
             .expect("re-attach the test executor");
         link.generation.store(next, Ordering::Release);
@@ -1220,6 +1221,7 @@ fn attach_executor(
             colocated,
             None,
             None,
+            cairn_common::executor_protocol::PeerProtocol::CURRENT,
         )
         .expect("attach the test executor");
     generation.store(attached_generation, Ordering::Release);

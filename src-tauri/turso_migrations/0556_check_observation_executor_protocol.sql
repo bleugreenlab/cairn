@@ -1,0 +1,11 @@
+-- lineage: shared
+-- cairn/8149: the executor protocol each observation's work was placed at.
+-- The runner now accepts executors from a range of protocol versions, gating
+-- work whose meaning an older one would change; this records which version
+-- produced a verdict, so a verdict an older executor produced is attributable.
+--
+-- Provenance only: it is not part of the reuse key, and nothing filters on it.
+-- NULL on rows recorded before it (unknown, and reused exactly as before), on
+-- rows the coordinator produced itself, and on lost runs with no executor
+-- account.
+ALTER TABLE check_result_observations ADD COLUMN executor_protocol_version INTEGER;

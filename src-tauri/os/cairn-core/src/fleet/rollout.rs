@@ -24,8 +24,9 @@
 use std::collections::{HashMap, HashSet};
 
 use cairn_common::executor_protocol::{
-    describe_clock, CellOwnerRef, DrainHold, ResidencyHolder, ResidentHold, ResidentNotice,
-    ResidentProcessKind, SelfUpdatePhase, SelfUpdateStatus, UpdateReport, UpdateState,
+    describe_clock, CellOwnerRef, DrainHold, PeerProtocol, ResidencyHolder, ResidentHold,
+    ResidentNotice, ResidentProcessKind, SelfUpdatePhase, SelfUpdateStatus, UpdateReport,
+    UpdateState, EXECUTOR_PROTOCOL_VERSION,
 };
 
 /// The least scheduling slack past a command's expected finish before an
@@ -182,6 +183,10 @@ pub(crate) struct Candidate {
     pub target: Option<&'static str>,
     pub running_build: Option<String>,
     pub last_update: Option<UpdateReport>,
+    /// The protocol this machine's link spoke. A machine older than the runner
+    /// takes the same turn as one on an old build; only the frame the directive
+    /// is sent in differs, and its failure report reads differently.
+    pub peer_protocol: PeerProtocol,
     /// Work bound to or running on this machine that a restart would end and
     /// that will finish on its own.
     pub work: Vec<HeldWork>,
@@ -570,6 +575,19 @@ pub(crate) struct Rollout {
     episodes: HashMap<String, UpdateEpisode>,
     /// Machines that did not act on a directive, with the build and why.
     excluded: HashMap<String, (String, String)>,
+    /// The build each older executor was last sent to by `ProtocolIncompatible`,
+    /// by executor id. Its failure report names only its own build and
+    /// `protocol-v{N}`, so this is the only record of which build failed.
+    cross_version_attempts: HashMap<String, CrossVersionAttempt>,
+}
+
+/// One directive to an executor older than the runner: the build it was sent
+/// to, and the update report it carried when sent, so only a report made
+/// after the directive is read as that build's failure.
+#[derive(Debug, Clone)]
+struct CrossVersionAttempt {
+    build_id: String,
+    prior_report: Option<UpdateReport>,
 }
 
 /// Absence is considered only after a fresh same-generation account, joined
@@ -1123,11 +1141,41 @@ impl Rollout {
     /// the build it was taking, whoever directed it. This is what survives a
     /// runner restart, and what stops a build that failed on one machine from
     /// being sent to the next.
+    ///
+    /// An executor older than the runner is sent to update by
+    /// `ProtocolIncompatible`, and its failure report names its own build and
+    /// the distribution `protocol-v{N}` rather than the build it was sent to.
+    /// Such a report halts the build this rollout sent that machine, and only
+    /// when it is newer than the report the machine carried when sent: a later
+    /// artifact is a new rollout, and a report this runner did not direct
+    /// (one from before a runner restart) halts nothing. The machine is then
+    /// directed again, so a build that still fails is halted on that attempt.
     fn absorb_reported_failures(&mut self, candidates: &[Candidate]) {
+        let cross_version = format!("protocol-v{EXECUTOR_PROTOCOL_VERSION}");
         for candidate in candidates {
             let Some(report) = candidate.last_update.as_ref() else {
                 continue;
             };
+            if report.state == UpdateState::Failed
+                && !candidate.peer_protocol.is_current()
+                && report.to_distribution_id == cross_version
+            {
+                if let Some(attempt) = self
+                    .cross_version_attempts
+                    .get(&candidate.executor_id)
+                    .filter(|attempt| attempt.prior_report.as_ref() != Some(report))
+                {
+                    let attempted = &attempt.build_id;
+                    self.halted.entry(attempted.clone()).or_insert(format!(
+                        "{}'s update from {} to {attempted} (executor protocol {} to v{EXECUTOR_PROTOCOL_VERSION}) failed: {}",
+                        candidate.name,
+                        report.from_build,
+                        candidate.peer_protocol,
+                        report.cause.as_deref().unwrap_or("no cause recorded")
+                    ));
+                }
+                continue;
+            }
             let cause = match report.state {
                 // A failure recorded against the running build names no
                 // replacement: the protocol path records its pre-download
@@ -1312,6 +1360,17 @@ impl Rollout {
                         generation,
                         build_id: turn.build_id.clone(),
                     });
+                    if candidate.peer_protocol.is_current() {
+                        self.cross_version_attempts.remove(&turn.executor_id);
+                    } else {
+                        self.cross_version_attempts.insert(
+                            turn.executor_id.clone(),
+                            CrossVersionAttempt {
+                                build_id: turn.build_id.clone(),
+                                prior_report: candidate.last_update.clone(),
+                            },
+                        );
+                    }
                     let cycling = match candidate.services.len() {
                         0 => String::new(),
                         1 => format!(
@@ -1755,12 +1814,153 @@ mod tests {
             target: Some(TARGET),
             running_build: Some(build.into()),
             last_update: None,
+            peer_protocol: PeerProtocol::CURRENT,
             work: Vec::new(),
             services: Vec::new(),
             residents: Vec::new(),
             snapshots_received: 10,
             reachable: true,
         }
+    }
+
+    /// A machine one version older than the runner, on its own build.
+    fn older(name: &str, build: &str) -> Candidate {
+        Candidate {
+            peer_protocol: PeerProtocol::accept(EXECUTOR_PROTOCOL_VERSION - 1).unwrap(),
+            ..remote(name, build)
+        }
+    }
+
+    /// An older executor takes the ordinary turn: held, drained, and directed
+    /// only once its account is empty and two fresh snapshots have arrived,
+    /// so the cross-version directive never lands on running work.
+    #[test]
+    fn an_older_executor_is_drained_before_it_is_directed() {
+        let artifacts = serving("new");
+        let mut rollout = Rollout::default();
+        let mut fleet = vec![older("a", "old")];
+        with_work(&mut fleet[0], 1);
+        let step = rollout.advance(&fleet, &artifacts, NOW);
+        assert!(
+            step.holds.iter().any(|held| held == "id-a"),
+            "{:?}",
+            step.holds
+        );
+        assert!(step.direct.is_none(), "directed with work in flight");
+        fleet[0].work.clear();
+        assert!(
+            rollout
+                .advance(&fleet, &artifacts, NOW + 1_000)
+                .direct
+                .is_none(),
+            "directed before two fresh snapshots"
+        );
+        settle(&mut fleet[0]);
+        let direct = rollout.advance(&fleet, &artifacts, NOW + 2_000).direct;
+        assert_eq!(direct.map(|d| d.build_id), Some("new".to_string()));
+    }
+
+    #[test]
+    fn an_older_executor_whose_artifact_is_unavailable_takes_no_turn() {
+        let artifacts = HashMap::from([(
+            TARGET.to_string(),
+            ArtifactBuild::Unavailable(ArtifactUnavailable {
+                reason: "unpublished".into(),
+                newest_held_protocol: None,
+            }),
+        )]);
+        let mut rollout = Rollout::default();
+        let step = rollout.advance(&[older("a", "old")], &artifacts, NOW);
+        assert!(step.holds.is_empty() && step.direct.is_none());
+    }
+
+    /// The protocol path's failure report from an older executor names its
+    /// own build under `protocol-v{N}`, at time `at`.
+    fn cross_version_failure(at: u64) -> UpdateReport {
+        UpdateReport {
+            state: UpdateState::Failed,
+            from_build: "old".into(),
+            to_distribution_id: format!("protocol-v{EXECUTOR_PROTOCOL_VERSION}"),
+            to_build: "old".into(),
+            cause: Some("manifest download failed".into()),
+            at_unix_ms: at,
+        }
+    }
+
+    /// Drive an idle older machine's turn to its directive for `build`.
+    fn direct_older(
+        rollout: &mut Rollout,
+        machine: &mut Candidate,
+        build: &str,
+        at: u64,
+    ) -> Option<Directive> {
+        let artifacts = serving(build);
+        rollout.advance(std::slice::from_ref(machine), &artifacts, at);
+        settle(machine);
+        rollout
+            .advance(std::slice::from_ref(machine), &artifacts, at + 1_000)
+            .direct
+    }
+
+    /// An older executor's failure halts the build it was sent, and only that
+    /// one: a corrected artifact published afterwards is a new rollout and
+    /// takes its turn, while the failed build stays halted.
+    #[test]
+    fn an_older_executors_protocol_failure_halts_the_build_it_was_sent() {
+        let mut rollout = Rollout::default();
+        let mut machine = older("a", "old");
+        let directed = direct_older(&mut rollout, &mut machine, "A", NOW);
+        assert_eq!(directed.map(|d| d.build_id), Some("A".to_string()));
+
+        return_on(&mut machine, "old");
+        machine.last_update = Some(cross_version_failure(NOW + 5_000));
+        rollout.advance(std::slice::from_ref(&machine), &serving("A"), NOW + 10_000);
+        assert!(rollout
+            .halted
+            .get("A")
+            .is_some_and(|cause| cause.contains("manifest download failed")));
+
+        // B is published with the machine's failed report unchanged.
+        let mut later = NOW + 20_000;
+        let mut directed = None;
+        for _ in 0..4 {
+            settle(&mut machine);
+            directed = rollout
+                .advance(std::slice::from_ref(&machine), &serving("B"), later)
+                .direct;
+            if directed.is_some() {
+                break;
+            }
+            later += 1_000;
+        }
+        assert_eq!(
+            directed.map(|d| d.build_id),
+            Some("B".to_string()),
+            "halted: {:?}",
+            rollout.halted
+        );
+        assert!(!rollout.halted.contains_key("B"));
+        assert!(rollout.halted.contains_key("A"));
+    }
+
+    /// A failure report this runner did not direct (it predates a runner
+    /// restart, or the directive) halts nothing: the machine is directed
+    /// again. A current executor's protocol-path report names no artifact
+    /// and halts nothing, as before.
+    #[test]
+    fn a_protocol_failure_this_runner_did_not_direct_halts_nothing() {
+        let mut rollout = Rollout::default();
+        let mut machine = older("a", "old");
+        machine.last_update = Some(cross_version_failure(NOW - 60_000));
+        let directed = direct_older(&mut rollout, &mut machine, "new", NOW);
+        assert!(rollout.halted.is_empty(), "{:?}", rollout.halted);
+        assert_eq!(directed.map(|d| d.build_id), Some("new".to_string()));
+
+        let mut current = remote("a", "old");
+        current.last_update = Some(cross_version_failure(NOW));
+        let mut rollout = Rollout::default();
+        rollout.advance(&[current], &serving("new"), NOW);
+        assert!(rollout.halted.is_empty());
     }
 
     /// A terminal of cairn/6613's, as the fleet labels one.

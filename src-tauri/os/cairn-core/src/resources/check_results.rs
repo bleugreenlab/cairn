@@ -822,6 +822,9 @@ fn render_observation_page(
     if let Some(generation) = observation.executor_connection_generation {
         body.push(format!("- Executor generation: {generation}"));
     }
+    if let Some(protocol) = observation.executor_protocol_version {
+        body.push(format!("- Executor protocol: v{protocol}"));
+    }
     if let Some(epoch) = observation.executor_lease_epoch {
         body.push(format!("- Lease epoch: {epoch}"));
     }
@@ -1583,6 +1586,7 @@ mod tests {
 
     fn cached_observation() -> CheckResultObservationProjection {
         CheckResultObservationProjection {
+            executor_protocol_version: None,
             disposition: "cached".into(),
             defined_by_commit_sha: Some("target-commit".into()),
             source_defined_by_commit_sha: Some("source-commit".into()),

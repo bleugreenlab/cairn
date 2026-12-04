@@ -717,6 +717,7 @@ checks:
     - src-tauri/os/**
     - fixtures/approvals/**
     - fixtures/executor-protocol-ledger-cases.json
+    - fixtures/executor-protocol-peers/**
     - packages/ui/src/actions/definitions.ts
     - packages/ui/src/actions/types.ts
     - scripts/cache-wrapper.sh
@@ -1032,6 +1033,7 @@ checks:
     - fixtures/approvals/phone-contract-v1.json
     - fixtures/approvals/runner-routes-v1.json
     - fixtures/executor-protocol-ledger-cases.json
+    - fixtures/executor-protocol-peers/**
     - fixtures/executor-wire-vocabulary-frames.json
     - fixtures/substrate-health-snapshot.json
     - packages/*/package.json
@@ -1318,6 +1320,7 @@ extraInputs:
   - fixtures/approvals/phone-contract-v1.json
   - fixtures/approvals/runner-routes-v1.json
   - fixtures/executor-protocol-ledger-cases.json
+  - fixtures/executor-protocol-peers/**
   - fixtures/executor-wire-vocabulary-frames.json
   - fixtures/substrate-health-snapshot.json
   rust:cairn-db:

@@ -27,8 +27,9 @@
 use super::dispatcher::{Assignment, Candidate, Dispatcher, Effects, HardKey, Waiting};
 use super::selection::{
     candidate_warmth, entry_process_capacity, executor_bound_rejection, hard_process_refusal,
-    model_room_rejection, placement_readings, policy_evidence, process_demand_record, process_fit,
-    refused_placement, unresolved_rationale, PlacementFailure, ProcessFit,
+    model_room_rejection, peer_protocol_rejection, placement_readings, policy_evidence,
+    process_demand_record, process_fit, refused_placement, unresolved_rationale, PlacementFailure,
+    ProcessFit,
 };
 use super::*;
 use cairn_common::executor_protocol::{
@@ -559,7 +560,9 @@ struct Figured {
     restart: Option<preference_inputs::RestartFigures>,
     candidates: HashMap<String, Candidate>,
     resolved: HashMap<String, resource_profiles::ResolvedResourceProfile>,
-    /// Machines whose size can never hold one process of this work.
+    /// Machines whose size can never hold one process of this work, and
+    /// older executors that cannot take the reservation resolved there until
+    /// they update (a reason [`waits_on_machine`] reads as a wait).
     excluded: Vec<PlacementRejection>,
     /// Machines away for now (drained, or installing an update) whose size
     /// would hold the work. Not candidates: the drain is one of the
@@ -729,7 +732,8 @@ fn admit_pair(
     else {
         return false;
     };
-    if candidate_rejection(machine, PlacementScope::of(&pending.request), now_unix_ms).is_some() {
+    let scope = PlacementScope::of(&pending.request);
+    if candidate_rejection(machine, scope, now_unix_ms).is_some() {
         refused_on.push(executor_id.to_string());
         return false;
     }
@@ -740,6 +744,20 @@ fn admit_pair(
         .map_or(&pending.request.resource_reservation, |resolved| {
             &resolved.reservation
         });
+    // The machine is offered the reservation resolved for it, not the
+    // request's own, so an older executor's memory gate reads that one.
+    if peer_protocol_rejection(
+        machine,
+        PlacementScope {
+            reservation: Some(demand),
+            ..scope
+        },
+    )
+    .is_some()
+    {
+        refused_on.push(executor_id.to_string());
+        return false;
+    }
     match model_room_rejection(machine, Some(demand), pinned_here) {
         None => true,
         Some(reason) => {
@@ -1160,8 +1178,21 @@ impl Fleet {
                 .map_or(&request.resource_reservation, |resolved| {
                     &resolved.reservation
                 });
+            // An older executor's memory gate is judged again on the
+            // reservation resolved here, which is what it would be offered:
+            // a request that passed on its own figures can resolve to a
+            // measured peak the older ledger would charge differently.
             if let Some(reason) = hard_process_refusal(machine, resolved.as_ref())
                 .or_else(|| executor_bound_rejection(machine, reservation))
+                .or_else(|| {
+                    peer_protocol_rejection(
+                        machine,
+                        PlacementScope {
+                            reservation: Some(reservation),
+                            ..PlacementScope::of(request)
+                        },
+                    )
+                })
             {
                 figured.excluded.push(PlacementRejection {
                     unreadable_memory: Vec::new(),
@@ -1393,7 +1424,14 @@ impl Fleet {
         if !figured.candidates.is_empty() || !figured.away.is_empty() {
             return None;
         }
-        if something_to_wait_for {
+        // A machine excluded only until it updates (an older executor whose
+        // resolved reservation needs a feature it predates) is a wait too.
+        if something_to_wait_for
+            || figured
+                .excluded
+                .iter()
+                .any(|rejection| waits_on_machine(&rejection.reason))
+        {
             return None;
         }
         if !figured.excluded.is_empty() {

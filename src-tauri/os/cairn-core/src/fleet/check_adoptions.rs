@@ -540,6 +540,7 @@ impl Fleet {
         claim.executor_id = selected.executor_id.clone();
         claim.machine = self.executor_name_for_text(&selected.executor_id);
         claim.platform = selected.capabilities.os.clone();
+        claim.executor_protocol_version = Some(selected.peer_protocol.version());
         claim.granted_at_ms = at as i64;
         claim.updated_ms = at as i64;
         claim.state = "running".into();
@@ -616,6 +617,17 @@ impl Fleet {
     /// router. Holding here is essential: resends precede the opening snapshot,
     /// but the asynchronous router need not have read its store by that snapshot.
     pub(crate) fn hold_check_adoption(&self, mut result: UnboundResult) {
+        let key = (result.request_id.clone(), result.attempt_id.clone());
+        // The link delivering an adopted result may be newer than the one the
+        // work was granted on, and may speak a newer protocol after an update;
+        // the work ran at the version its grant recorded.
+        let granted_protocol = self
+            .check_adoptions
+            .lock()
+            .unwrap()
+            .claims
+            .get(&key)
+            .and_then(|claim| claim.executor_protocol_version);
         if let CellOutcome::Completed { metadata, .. } = &mut result.outcome {
             let connections = self.lock_connections();
             let Some(connection) = connections.get(&result.executor_id) else {
@@ -624,8 +636,8 @@ impl Fleet {
             metadata.executor_id = connection.identity.executor_id.clone();
             metadata.executor_device_id = connection.identity.device_id.clone();
             metadata.executor_connection_generation = connection.generation;
+            metadata.executor_protocol_version = granted_protocol;
         }
-        let key = (result.request_id.clone(), result.attempt_id.clone());
         let delivered = {
             let mut state = self.check_adoptions.lock().unwrap();
             if state
@@ -1698,6 +1710,7 @@ mod tests {
 
     fn claim(consumer: &str, state: &str) -> store::Claim {
         store::Claim {
+            executor_protocol_version: None,
             request_id: "remote-request".into(),
             attempt_id: "remote-attempt".into(),
             project_id: "project".into(),
@@ -1819,6 +1832,51 @@ mod tests {
             .deliver_check_waiter(&waiter, "observation")
             .await
             .unwrap();
+    }
+
+    /// An adopted result arrives on whatever link the machine holds now,
+    /// which after an update speaks a newer protocol than the grant's. The
+    /// result records the grant's version, which only the grant kept.
+    #[tokio::test]
+    async fn an_adopted_result_records_the_protocol_its_grant_was_placed_at() {
+        let mut claim = claim("main_cadence", "running");
+        claim.executor_protocol_version = Some(185);
+        let (fleet, db, _remote) = fixture(claim.clone()).await;
+        let stored = store::open(&db).await.unwrap();
+        assert_eq!(stored[0].executor_protocol_version, Some(185));
+
+        let key = identity(&claim);
+        fleet.hold_check_adoption(UnboundResult {
+            executor_id: claim.executor_id.clone(),
+            machine: claim.machine.clone(),
+            request_id: key.0.clone(),
+            attempt_id: key.1.clone(),
+            outcome: CellOutcome::Completed {
+                request_id: key.0.clone(),
+                attempt_id: key.1.clone(),
+                exit_code: Some(0),
+                output: "ran".into(),
+                timed_out: false,
+                metadata: fleet.execution_meta_for_test(),
+                mutation_delta: None,
+                sandbox_denials: Vec::new(),
+                tracked_modifications: None,
+                node_scratch: None,
+            },
+        });
+        let state = fleet.check_adoptions.lock().unwrap();
+        let Some(UnboundResult {
+            outcome: CellOutcome::Completed { metadata, .. },
+            ..
+        }) = state.held.get(&key)
+        else {
+            panic!("the adopted result is held");
+        };
+        assert_eq!(
+            metadata.executor_connection_generation,
+            fleet.link_generation(&claim.executor_id).unwrap()
+        );
+        assert_eq!(metadata.executor_protocol_version, Some(185));
     }
 
     #[tokio::test]
@@ -2435,6 +2493,7 @@ mod tests {
                 sender: connection.sender.clone(),
                 colocated: false,
                 capabilities: connection.advertisement.capabilities.clone(),
+                peer_protocol: connection.peer_protocol,
             }
         };
         fleet.claim_check_at_grant(&key, &selected, 40).await;

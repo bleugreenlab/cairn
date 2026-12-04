@@ -323,6 +323,7 @@ mod tests {
                 memory_record: Default::default(),
             },
             executor_build_id: None,
+            protocol_version: None,
             last_update: None,
             self_update: None,
             occupancy: FleetSnapshot::default(),

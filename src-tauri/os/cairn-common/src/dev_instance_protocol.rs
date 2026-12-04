@@ -388,6 +388,7 @@ mod tests {
             output: String::new(),
             timed_out: false,
             metadata: CellExecutionMeta {
+                executor_protocol_version: None,
                 commands_exited_at_unix_ms: None,
                 warmth: None,
                 load_context: None,

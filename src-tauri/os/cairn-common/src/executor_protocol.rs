@@ -10342,6 +10342,10 @@ pub struct LearnedResourceEstimate {
 /// wrong read rather than a refusal, so the number moves. The completion
 /// record and the new field are additive: an older record's
 /// `warmCommandClasses` decodes as undated completions.
+/// Older executors: raises the minimum to this version, because every enrolled
+/// executor ran v184 or later when the runner began accepting a range of
+/// versions (cairn/8149), so a gate for a v183 peer would be code no executor
+/// reaches.
 ///
 /// cairn/8051 does not move the number. The runner's refusal of a relay
 /// response past `RELAY_RESPONSE_BYTE_BUDGET` now names the link's frame
@@ -10365,6 +10369,7 @@ pub struct LearnedResourceEstimate {
 /// runner reads differently. An older runner talking to a newer executor
 /// offers by the old budget figure, so it offers work the executor refuses.
 /// The two disagree about capacity, so the number moves.
+/// Older executors: gated by [`PeerFeature::WholeMemoryCharge`].
 ///
 /// Version 186 (cairn/8099) gives a [`ProcessBatchItem`] a defaulted
 /// `sandbox_mode` of its own, which overrides the batch's. The runner sets it
@@ -10376,6 +10381,22 @@ pub struct LearnedResourceEstimate {
 /// verdict that quietly skips is a wrong read rather than a refusal, so the
 /// number moves. An older runner sends no override, and a newer executor runs
 /// every item in the batch's mode as before.
+/// Older executors: gated by [`PeerFeature::ItemSandboxMode`].
+///
+/// cairn/8149 does not move the number. The runner now accepts an executor
+/// whose Hello names any version from [`MIN_SUPPORTED_EXECUTOR_PROTOCOL`] to
+/// this one, answers its Ready with the executor's own version (every deployed
+/// executor accepts a Ready only at its own), and for each version between the
+/// two does not rely on what that version changed ([`PeerFeature`]): work
+/// whose meaning depends on it is not placed there, and evidence about it is
+/// unmeasured. Each paragraph above now carries the `Older executors:` line
+/// that says which. An older executor's rollout turn sends
+/// `ProtocolIncompatible` instead of `UpdateDirected`, after the same drain.
+/// No frame or field an executor sends or reads changes (the new placement
+/// wait reason, the inspection's protocol and the request's required
+/// features are runner-local), and the executor is untouched. What a runner
+/// gets wrong talking to an older executor: nothing new; it refused that
+/// executor before and now gates it.
 ///
 /// cairn/8157 does not move the number. Housekeeping disk priority is scoped
 /// to executor-local threads. No frame, field, or interpretation changes; an
@@ -10404,6 +10425,261 @@ const _: () = assert!(
     EXECUTOR_PROTOCOL_VERSION == derived::EXECUTOR_PROTOCOL_VERSION,
     "EXECUTOR_PROTOCOL_VERSION must equal what its paragraphs derive: the highest `/// Version N` heading above it, plus one for a `/// Version NEXT` heading"
 );
+
+/// The oldest executor protocol this runner accepts at Hello. Derived by
+/// `build.rs`, never written: the highest version whose paragraph above
+/// [`EXECUTOR_PROTOCOL_VERSION`] carries `Older executors: raises the minimum
+/// to this version, because …`. It is not a literal because a `Version NEXT`
+/// paragraph may raise it, and its number is known only when that paragraph
+/// lands.
+///
+/// The range covers only older executors under a newer runner. A runner
+/// serves and resolves artifacts for its own version alone, and an executor
+/// accepts a Ready only at its own version, so neither ever meets a peer newer
+/// than itself.
+pub const MIN_SUPPORTED_EXECUTOR_PROTOCOL: u32 = derived::MIN_SUPPORTED_EXECUTOR_PROTOCOL;
+
+/// How many versions an accepted executor may trail its runner. Each version
+/// in the window is a [`PeerFeature`] gate the runner carries; at about one
+/// version a day, eight bounds that code to roughly a week, far wider than the
+/// two hours a Windows artifact takes to publish. A bump that would widen the
+/// window past it also raises the minimum.
+pub const MAX_SUPPORTED_EXECUTOR_PROTOCOL_SPAN: u32 = 8;
+
+const _: () = assert!(
+    MIN_SUPPORTED_EXECUTOR_PROTOCOL <= EXECUTOR_PROTOCOL_VERSION,
+    "the minimum supported executor protocol cannot exceed the runner's own"
+);
+const _: () = assert!(
+    EXECUTOR_PROTOCOL_VERSION - MIN_SUPPORTED_EXECUTOR_PROTOCOL <= MAX_SUPPORTED_EXECUTOR_PROTOCOL_SPAN,
+    "the supported executor range is wider than MAX_SUPPORTED_EXECUTOR_PROTOCOL_SPAN: raise the minimum (`Older executors: raises the minimum to this version, because …`) and delete the gates at or below it"
+);
+
+/// The protocol version an attached executor spoke at Hello, which the runner
+/// accepted: always within [`MIN_SUPPORTED_EXECUTOR_PROTOCOL`] to
+/// [`EXECUTOR_PROTOCOL_VERSION`], because [`PeerProtocol::accept`] is the only
+/// way to make one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct PeerProtocol(u32);
+
+impl PeerProtocol {
+    /// A peer at this runner's own version.
+    pub const CURRENT: Self = Self(EXECUTOR_PROTOCOL_VERSION);
+
+    /// Whether a runner accepts an executor that speaks `version`.
+    pub const fn in_range(version: u32) -> bool {
+        version >= MIN_SUPPORTED_EXECUTOR_PROTOCOL && version <= EXECUTOR_PROTOCOL_VERSION
+    }
+
+    /// The peer protocol for `version`, or `None` outside the range.
+    pub const fn accept(version: u32) -> Option<Self> {
+        if Self::in_range(version) {
+            Some(Self(version))
+        } else {
+            None
+        }
+    }
+
+    pub const fn version(self) -> u32 {
+        self.0
+    }
+
+    /// Whether this peer speaks the runner's own version.
+    pub const fn is_current(self) -> bool {
+        self.0 == EXECUTOR_PROTOCOL_VERSION
+    }
+
+    /// Whether the runner may rely on `feature` with this peer.
+    pub const fn supports(self, feature: PeerFeature) -> bool {
+        self.0 >= feature.since()
+    }
+}
+
+impl Default for PeerProtocol {
+    fn default() -> Self {
+        Self::CURRENT
+    }
+}
+
+impl std::fmt::Display for PeerProtocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "v{}", self.0)
+    }
+}
+
+/// What a protocol version above [`MIN_SUPPORTED_EXECUTOR_PROTOCOL`] changed
+/// that a runner must not rely on with an executor older than it. Each variant
+/// is named by exactly one `Older executors: gated by [`PeerFeature::…`]`
+/// line in the paragraphs above [`EXECUTOR_PROTOCOL_VERSION`], and this is the
+/// only place a peer's version is compared: everything else asks
+/// [`PeerProtocol::supports`]. When the minimum rises past a variant's
+/// version, the variant and its gate line are deleted together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PeerFeature {
+    /// Version 185: both ends charge a reservation's measured memory demand
+    /// whole ([`ResourceReservation::memory_charge_bytes`]). An older peer
+    /// budgets `memoryBytes` alone, so it is offered only work both ledgers
+    /// charge the same.
+    WholeMemoryCharge,
+    /// Version 186: a [`ProcessBatchItem`] may carry its own `sandbox_mode`.
+    /// An older peer drops it and runs a declared check under the batch's
+    /// fence, so a batch that carries one is not placed there.
+    ItemSandboxMode,
+}
+
+impl PeerFeature {
+    pub const ALL: [Self; 2] = [Self::WholeMemoryCharge, Self::ItemSandboxMode];
+
+    /// The version that introduced it.
+    pub const fn since(self) -> u32 {
+        match self {
+            Self::WholeMemoryCharge => 185,
+            Self::ItemSandboxMode => 186,
+        }
+    }
+
+    /// The variant's name, as a ledger gate line spells it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::WholeMemoryCharge => "WholeMemoryCharge",
+            Self::ItemSandboxMode => "ItemSandboxMode",
+        }
+    }
+
+    /// What it is, in the words a placement wait reason uses.
+    pub const fn describe(self) -> &'static str {
+        match self {
+            Self::WholeMemoryCharge => "memory charged at its measured peak",
+            Self::ItemSandboxMode => "a per-item sandbox mode for a declared check",
+        }
+    }
+}
+
+#[cfg(test)]
+mod peer_protocol_tests {
+    use super::*;
+    use crate::executor_protocol_ledger::{
+        older_executor_line, version_paragraphs, OlderExecutors, ANCHOR,
+    };
+
+    /// Every gate line in the real ledger names a variant whose version is that
+    /// paragraph's, every variant is named exactly once, and none sits at or
+    /// below the minimum, so the enum and the ledger cannot drift apart.
+    #[test]
+    fn every_gate_line_names_one_variant_at_its_own_version() {
+        let source = include_str!("executor_protocol.rs");
+        let mut named = Vec::new();
+        for (version, label, paragraph) in version_paragraphs(source, ANCHOR).unwrap() {
+            let Some(OlderExecutors::Gate(name)) = older_executor_line(&paragraph).unwrap() else {
+                continue;
+            };
+            let feature = PeerFeature::ALL
+                .into_iter()
+                .find(|feature| feature.name() == name)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "Version {label} is gated by `PeerFeature::{name}`, which does not exist"
+                    )
+                });
+            assert_eq!(
+                u64::from(feature.since()),
+                version,
+                "PeerFeature::{name} says it arrived in {}, but Version {label} names it",
+                feature.since()
+            );
+            assert!(u64::from(MIN_SUPPORTED_EXECUTOR_PROTOCOL) < version);
+            named.push(feature);
+        }
+        for feature in PeerFeature::ALL {
+            assert_eq!(
+                named.iter().filter(|seen| **seen == feature).count(),
+                1,
+                "PeerFeature::{} must be named by exactly one `Older executors:` line",
+                feature.name()
+            );
+            assert!(feature.since() > MIN_SUPPORTED_EXECUTOR_PROTOCOL);
+            assert!(feature.since() <= EXECUTOR_PROTOCOL_VERSION);
+        }
+    }
+
+    #[test]
+    fn the_range_and_each_gate_hold_at_their_edges() {
+        assert!(PeerProtocol::accept(MIN_SUPPORTED_EXECUTOR_PROTOCOL).is_some());
+        assert!(PeerProtocol::accept(EXECUTOR_PROTOCOL_VERSION).is_some());
+        assert!(PeerProtocol::accept(MIN_SUPPORTED_EXECUTOR_PROTOCOL - 1).is_none());
+        assert!(PeerProtocol::accept(EXECUTOR_PROTOCOL_VERSION + 1).is_none());
+        for feature in PeerFeature::ALL {
+            let before = PeerProtocol::accept(feature.since() - 1).unwrap();
+            let at = PeerProtocol::accept(feature.since()).unwrap();
+            assert!(!before.supports(feature), "{}", feature.name());
+            assert!(at.supports(feature), "{}", feature.name());
+            assert!(PeerProtocol::CURRENT.supports(feature));
+        }
+    }
+
+    /// The frames a deployed v184 executor sends, as v184's own serializer
+    /// wrote them, read by today's decoder. A field this build added to a frame
+    /// an executor sends must default, or the oldest accepted executor stops
+    /// decoding; re-recorded from the binding commit whenever the minimum rises.
+    #[test]
+    fn the_oldest_accepted_executors_frames_decode() {
+        fn frame(document: &str) -> String {
+            let document: serde_json::Value = serde_json::from_str(document).unwrap();
+            document["frame"].to_string()
+        }
+        let hello = frame(include_str!(
+            "../../../../fixtures/executor-protocol-peers/v184/hello.json"
+        ));
+        let claim = frame(include_str!(
+            "../../../../fixtures/executor-protocol-peers/v184/claim_report.json"
+        ));
+        let result = frame(include_str!(
+            "../../../../fixtures/executor-protocol-peers/v184/process_batch_result.json"
+        ));
+        let ExecutorMessage::Hello {
+            protocol_version, ..
+        } = decode_executor_message(&hello).unwrap()
+        else {
+            panic!("a v184 Hello decodes as a Hello");
+        };
+        assert_eq!(protocol_version, MIN_SUPPORTED_EXECUTOR_PROTOCOL);
+        assert!(PeerProtocol::accept(protocol_version).is_some());
+        assert!(matches!(
+            decode_executor_message(&claim).unwrap(),
+            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v184"
+        ));
+        let ExecutorMessage::Result {
+            outcome: CellOutcome::Completed { output, .. },
+            ..
+        } = decode_executor_message(&result).unwrap()
+        else {
+            panic!("a v184 batch Result decodes as a completed outcome");
+        };
+        let items: Vec<ProcessBatchItemOutcome> = serde_json::from_str(&output).unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(items[0].succeeded);
+    }
+
+    /// What an executor does with a runner frame it cannot decode, read from
+    /// `cairn-exec`'s receive loop at v184 and unchanged since: it logs the
+    /// error, drops that one frame, and keeps the link. So a runner variant or
+    /// `deny_unknown_fields` field an older executor does not know is not a
+    /// link fault but a message that silently never arrives, which is why a
+    /// change that adds one names a gate and its send site checks
+    /// `PeerProtocol::supports` first. The executor decodes with the derived
+    /// decoder, as this does.
+    #[test]
+    fn an_unknown_runner_frame_is_one_the_executor_cannot_decode() {
+        let from_a_newer_runner = r#"{"type":"aVariantFromANewerRunner","detail":1}"#;
+        assert!(serde_json::from_str::<ExecutorMessage>(from_a_newer_runner).is_err());
+        let known = serde_json::to_string(&ExecutorMessage::Lost {
+            entry_id: "entry".into(),
+        })
+        .unwrap();
+        assert!(serde_json::from_str::<ExecutorMessage>(&known).is_ok());
+    }
+}
 
 // Why some enums below carry `rename_all_fields`, and why not all of them do.
 //
@@ -13288,6 +13564,13 @@ pub struct CellRequest {
     /// reads this to offer it to the roles that take publication legs.
     #[serde(skip)]
     pub publication: Option<PublicationCustody>,
+    /// What this work needs of its executor's protocol beyond the oldest the
+    /// runner accepts, stamped from the work itself (a process batch's
+    /// [`ProcessBatch::required_peer_features`]). Placement does not offer it
+    /// to an older executor that lacks one. Runner-side only for the same
+    /// reason as [`Self::scratch_sync`].
+    #[serde(skip)]
+    pub required_peer_features: Vec<PeerFeature>,
 }
 
 /// What placement must know about a publication leg (cairn/7074): it is one,
@@ -15302,6 +15585,13 @@ pub struct CellExecutionMeta {
     pub executor_device_id: String,
     #[serde(default)]
     pub executor_connection_generation: u64,
+    /// The protocol the executor negotiated on the connection the work was
+    /// placed on, which the runner stamps beside the identity above. Never
+    /// on the wire, and never read from the connection that later delivers
+    /// the result: an executor that updated in between ran the work at the
+    /// version it was placed at. `None` when the placement's link is unknown.
+    #[serde(skip)]
+    pub executor_protocol_version: Option<u32>,
     #[serde(rename = "slotId")]
     pub cell_id: String,
     pub cell_epoch: u64,
@@ -23143,6 +23433,11 @@ pub struct ExecutorInspection {
     /// The build identifier the running executor reported, when it reported one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executor_build_id: Option<String>,
+    /// The protocol version this machine's link spoke, which the runner
+    /// accepted from its supported range. Runner-local: no executor sends or
+    /// reads an inspection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<u32>,
     /// The resident executor's most recent self-update outcome. The report is
     /// durable on the machine and refreshed by both Hello and Heartbeat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -26174,6 +26469,16 @@ pub enum PlacementRejectionReason {
     /// because the rejection record it rides in already names the machine,
     /// which is the actionable half, and the requester's own refusal says why.
     AvoidedInfrastructure,
+    /// The machine's executor speaks an older protocol than this work needs:
+    /// the runner does not rely on a feature that version lacks
+    /// ([`PeerFeature`]). A wait, not a refusal: the machine updates to the
+    /// runner's version once that version's artifact is published for it.
+    PeerProtocol {
+        speaks: u32,
+        needs: u32,
+        /// What the work relies on, in words.
+        feature: String,
+    },
     /// The machine was asked and its own admission said no, on the connection
     /// it still holds. Unlike every structural reason above, this is an answer
     /// about *now*: the machine is attached and capable, and the request waits
@@ -26455,6 +26760,13 @@ impl PlacementRejectionReason {
             }
             Self::NotPublishEligible { why } => format!(
                 "is not a publisher executor ({why}); release secrets go only to publishOnly executors whose isolation measured PASS"
+            ),
+            Self::PeerProtocol {
+                speaks,
+                needs,
+                feature,
+            } => format!(
+                "speaks v{speaks}; this needs v{needs} for {feature} (it updates when the v{EXECUTOR_PROTOCOL_VERSION} artifact is published)"
             ),
             Self::AvoidedInfrastructure => {
                 "excluded for this request: work it carries already failed on this machine's current environment (a check spent its retry budget here, or this machine refused to provision its execution environment)"
@@ -27290,6 +27602,21 @@ pub struct ProcessBatch {
     /// check lane, which must never see a node's untracked data.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_scratch: Option<NodeScratchGrant>,
+}
+
+impl ProcessBatch {
+    /// What this batch needs of its executor beyond the oldest protocol a
+    /// runner accepts: read from what the batch carries, so the gate and the
+    /// serializer that set it cannot drift. An item with its own
+    /// `sandbox_mode` needs [`PeerFeature::ItemSandboxMode`]: an older executor
+    /// would drop it and run that item under the batch's fence.
+    pub fn required_peer_features(&self) -> Vec<PeerFeature> {
+        if self.items.iter().any(|item| item.sandbox_mode.is_some()) {
+            vec![PeerFeature::ItemSandboxMode]
+        } else {
+            Vec::new()
+        }
+    }
 }
 
 // ── Node scratch (cairn/5253) ───────────────────────────────────────────────
@@ -31246,6 +31573,7 @@ mod tests {
             scratch_sync: None,
             home_affinity: None,
             publication: None,
+            required_peer_features: Vec::new(),
         }
     }
 
@@ -32955,6 +33283,7 @@ mod tests {
                     resource_reservation: Some(reservation.clone()),
                     learned_estimate: Some(learned_estimate),
                     actuals: Some(CellExecutionMeta {
+                        executor_protocol_version: None,
                         commands_exited_at_unix_ms: None,
                         warmth: None,
                         load_context: None,
@@ -35316,6 +35645,7 @@ mod tests {
             output: "failed".into(),
             timed_out: false,
             metadata: CellExecutionMeta {
+                executor_protocol_version: None,
                 commands_exited_at_unix_ms: None,
                 warmth: None,
                 load_context: None,

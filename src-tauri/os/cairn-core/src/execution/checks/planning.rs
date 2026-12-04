@@ -686,6 +686,8 @@ pub(crate) async fn plan_infra_scopes(
                 compiles_rust: placement.compiles_rust,
                 pipe_floor: cairn_common::pipe_health::PipeFloorWork::Process,
                 publication: None,
+                required_peer_features: &[],
+                reservation: None,
             };
             let environments: Vec<(String, String)> = orch
                 .fleet
@@ -758,6 +760,8 @@ pub(crate) fn review_placement_occupancy(
         compiles_rust: placement.compiles_rust,
         pipe_floor: cairn_common::pipe_health::PipeFloorWork::Process,
         publication: None,
+        required_peer_features: &[],
+        reservation: None,
     })
 }
 
@@ -971,6 +975,8 @@ impl CheckPatience {
                 crate::execution::wire::batch_command_class(&batch.items).compiles_rust(),
             pipe_floor: cairn_common::pipe_health::PipeFloorWork::Process,
             publication: None,
+            required_peer_features: &[],
+            reservation: None,
         }))
     }
 }
@@ -1477,6 +1483,7 @@ pub(super) async fn submit_single_planned_check_batch(
     let consumer = batch.producer.consumer.as_str();
     let consumer_ref = batch.producer.consumer_ref.clone();
     let adoption_claim = crate::storage::check_lane_adoptions::Claim {
+        executor_protocol_version: None,
         request_id: request.request_id.clone(),
         attempt_id: request.attempt_id.clone(),
         project_id: batch.project_id.clone(),
@@ -3541,6 +3548,7 @@ pub(super) async fn submit_review_check(
     orch.fleet.register_check_claim(
         (request.request_id.clone(), request.attempt_id.clone()),
         crate::storage::check_lane_adoptions::Claim {
+            executor_protocol_version: None,
             request_id: request.request_id.clone(),
             attempt_id: request.attempt_id.clone(),
             project_id: result_identity.project_id.clone(),

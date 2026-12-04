@@ -503,7 +503,8 @@ pub(super) fn transient_placement_refusal(
         | Reason::PipeDegraded { .. }
         | Reason::Held { .. }
         | Reason::ProvisioningTurn { .. }
-        | Reason::CadenceTurn { .. } => true,
+        | Reason::CadenceTurn { .. }
+        | Reason::PeerProtocol { .. } => true,
         Reason::Declined { reason, .. } => {
             use cairn_common::executor_protocol::DeclineReason;
             match reason {

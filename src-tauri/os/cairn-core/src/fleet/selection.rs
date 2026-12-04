@@ -26,6 +26,7 @@ use super::{
     resource_profiles,
 };
 
+use cairn_common::executor_protocol::PeerFeature;
 use cairn_config::fleet::{MachineRole, PlacementStance, COLOCATED_EXECUTOR_ID};
 
 pub(super) fn queued_placement_evidence(decision: &PlacementDecision) -> QueuedPlacementEvidence {
@@ -132,6 +133,8 @@ pub(super) struct SelectedExecutor {
     pub(super) sender: mpsc::UnboundedSender<ExecutorMessage>,
     pub(super) colocated: bool,
     pub(super) capabilities: ExecutorCapabilities,
+    /// What the machine's link negotiated: the protocol the work runs at.
+    pub(super) peer_protocol: cairn_common::executor_protocol::PeerProtocol,
 }
 
 /// A machine chosen for one request, with the demand resolved for it and the
@@ -1290,6 +1293,62 @@ pub(crate) struct PlacementScope<'a> {
     /// ([`MachineRole::takes_publication_legs`]) rather than by class, and
     /// only to a measured publisher when it carries the release secret.
     pub(crate) publication: Option<PublicationCustody>,
+    /// What the work needs of its executor's protocol
+    /// ([`CellRequest::required_peer_features`]); an older executor that
+    /// lacks one is waited out rather than offered the work.
+    pub(crate) required_peer_features: &'a [PeerFeature],
+    /// The work's memory reservation, which an executor older than
+    /// [`PeerFeature::WholeMemoryCharge`] can take only where both versions
+    /// charge it the same. `None` for a scope asked before a request exists.
+    pub(crate) reservation: Option<&'a ResourceReservation>,
+}
+
+/// Why an executor older than this runner cannot take this work, or `None`:
+/// the first feature the work relies on that the executor's protocol
+/// predates. The runner does not budget or run an older executor by that
+/// version's old meaning; it places only work whose meaning both versions
+/// share there, and waits for the update for the rest.
+///
+/// [`PeerFeature::WholeMemoryCharge`] is a property of the reservation on
+/// this machine: an older executor budgets `memoryBytes` alone and refuses
+/// one above the cap of its own budget, so it is offered only a reservation
+/// whose measured peak does not exceed its request and whose request is
+/// under that cap, for which the two ledgers hold the same figure.
+pub(super) fn peer_protocol_rejection(
+    entry: &ExecutorConnectionState,
+    scope: PlacementScope<'_>,
+) -> Option<PlacementRejectionReason> {
+    let peer = entry.peer_protocol;
+    if peer.is_current() {
+        return None;
+    }
+    let charged_alike = |reservation: &ResourceReservation| {
+        reservation.memory_charge_bytes() == reservation.memory_bytes
+            && (reservation.memory_bytes == 0
+                || entry
+                    .advertisement
+                    .capabilities
+                    .memory_budget_bytes
+                    .is_some_and(|budget| {
+                        reservation.memory_bytes
+                            <= cairn_common::executor_protocol::memory_reservation_cap(budget)
+                    }))
+    };
+    let memory = scope
+        .reservation
+        .filter(|reservation| !charged_alike(reservation))
+        .map(|_| PeerFeature::WholeMemoryCharge);
+    scope
+        .required_peer_features
+        .iter()
+        .copied()
+        .chain(memory)
+        .find(|feature| !peer.supports(*feature))
+        .map(|feature| PlacementRejectionReason::PeerProtocol {
+            speaks: peer.version(),
+            needs: feature.since(),
+            feature: feature.describe().to_string(),
+        })
 }
 
 /// The opening of every refusal caused by a project config that cannot be
@@ -1345,6 +1404,8 @@ impl<'a> PlacementScope<'a> {
                 ),
             pipe_floor: pipe_floor_work(request),
             publication: request.publication,
+            required_peer_features: &request.required_peer_features,
+            reservation: Some(&request.resource_reservation),
         }
     }
 
@@ -1579,6 +1640,10 @@ pub(super) fn candidate_rejection(
         Some(PlacementRejectionReason::RepositoryNotTransferable {
             locator: repository_locator_name(scope.repository).into(),
         })
+    } else if let Some(reason) = peer_protocol_rejection(entry, scope) {
+        // Binds a pin too: work whose meaning depends on a feature this
+        // executor predates must not run there under the older meaning.
+        Some(reason)
     } else if drain_projection::entry_refuses(
         entry,
         drain_projection::resident_scope(pinned_here, scope.work_class),
@@ -1905,6 +1970,7 @@ pub(super) fn waits_on_machine(reason: &PlacementRejectionReason) -> bool {
             | PlacementRejectionReason::ModelResident { .. }
             | PlacementRejectionReason::ProvisioningTurn { .. }
             | PlacementRejectionReason::CadenceTurn { .. }
+            | PlacementRejectionReason::PeerProtocol { .. }
     )
 }
 
@@ -2303,6 +2369,9 @@ pub(super) fn placement_rejection_signature(reason: &PlacementRejectionReason) -
         PlacementRejectionReason::PipeDegraded { .. } => "pipeDegraded",
         PlacementRejectionReason::RoleExcluded { .. } => "roleExcluded",
         PlacementRejectionReason::AvoidedInfrastructure => "avoidedInfrastructure",
+        PlacementRejectionReason::PeerProtocol { needs, .. } => {
+            return format!("peerProtocol:{needs}")
+        }
         PlacementRejectionReason::Declined { reason, .. } => return format!("declined:{reason:?}"),
         PlacementRejectionReason::Held { evidence } => {
             return format!("held:{}", evidence.as_str())
@@ -3345,6 +3414,7 @@ pub(super) fn selected_executor(entry: &ExecutorConnectionState) -> SelectedExec
         sender: entry.sender.clone(),
         colocated: entry.colocated,
         capabilities: entry.advertisement.capabilities.clone(),
+        peer_protocol: entry.peer_protocol,
     }
 }
 

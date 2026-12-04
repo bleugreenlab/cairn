@@ -171,6 +171,7 @@ fn answered(
         output: serde_json::to_string(&[item]).unwrap(),
         timed_out: false,
         metadata: CellExecutionMeta {
+            executor_protocol_version: None,
             warmth: None,
             load_context: None,
             executor_id: crate::fleet::COLOCATED_EXECUTOR_ID.into(),

@@ -1196,6 +1196,7 @@ mod resident_callback_tests {
                 colocated,
                 None,
                 None,
+                cairn_common::executor_protocol::PeerProtocol::CURRENT,
             )
             .unwrap();
     }

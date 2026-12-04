@@ -3452,6 +3452,7 @@ pub(crate) mod slot_publication_tests {
             scratch_sync: None,
             home_affinity: None,
             publication: None,
+            required_peer_features: Vec::new(),
         };
         let target = RunnerPublicationTarget {
             project_id: "project".into(),
@@ -7870,6 +7871,7 @@ async fn prepare_and_run_batch(
                 scratch_sync: None,
                 home_affinity: None,
                 publication: None,
+                required_peer_features: Vec::new(),
             };
             // Where the scratch is warm is placement affinity: each candidate
             // is priced by how long bringing it current there would take.
@@ -14629,6 +14631,7 @@ mod tests {
             scratch_sync: None,
             home_affinity: None,
             publication: None,
+            required_peer_features: Vec::new(),
         }
     }
 

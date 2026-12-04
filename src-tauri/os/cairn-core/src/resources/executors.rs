@@ -2070,7 +2070,14 @@ pub(crate) fn render_executor_with_kills(
     out.push_str(&format!("- Draining: {}\n", drain_line(executor)));
     out.push_str(&owned_drain_lines(&executor.drain_state));
     out.push_str(&model_residents_line(&executor.health.model_residents));
-    out.push_str(&format!("- Build: {}\n", render_build(executor)));
+    out.push_str(&format!("- Build: {}", render_build(executor)));
+    if let Some(version) = executor.protocol_version {
+        out.push_str(&format!(
+            "; protocol v{version} (runner v{})",
+            cairn_common::executor_protocol::EXECUTOR_PROTOCOL_VERSION
+        ));
+    }
+    out.push('\n');
     if let Some(status) = &executor.self_update {
         out.push_str(&format!(
             "- Self-update: {}\n",
@@ -9867,6 +9874,7 @@ mod tests {
                 memory_record: Default::default(),
             },
             executor_build_id: Some("build-abc".into()),
+            protocol_version: None,
             last_update: None,
             self_update: None,
             occupancy: FleetSnapshot::default(),
