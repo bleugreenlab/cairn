@@ -132,17 +132,22 @@ pub fn normalize_file_uri(target: &str) -> Result<String, String> {
     }
 }
 
+/// The line a missing-path refusal carries when exactly one file's path ends
+/// in the path that was asked for (most often a missing leading directory).
+/// The read batch follows it and names the resolution.
+pub(crate) const UNIQUE_SUFFIX_LINE: &str = "The one file whose path ends in it: file:";
+
+/// How every `file:` read's refusal of a path that is not there begins, at the
+/// logical project tree and on the host alike. The read batch tells a missing
+/// path from any other failure by it.
+pub(crate) const MISSING_PATH: &str = "Entered path does not exist";
+
 /// Resolve a `file:` target to a concrete path.
 ///
 /// `allow_absolute` co-varies with the jail: when true (read), absolute targets
 /// are permitted and the logical-root containment check is skipped (explicit
 /// host reads, including `..`, are allowed); when false (change), absolute
 /// targets are rejected and the resolved path must stay within the supplied root.
-/// The line a missing-path refusal carries when exactly one file's path ends
-/// in the path that was asked for (most often a missing leading directory).
-/// The read batch follows it and names the resolution.
-pub(crate) const UNIQUE_SUFFIX_LINE: &str = "The one file whose path ends in it: file:";
-
 fn resolve_file_target_internal(
     root_path: &Path,
     target: &str,
@@ -176,7 +181,7 @@ fn resolve_file_target_internal(
 
     if require_exists && !joined_path.exists() {
         return Err(format!(
-            "Entered path does not exist: {uri}{}",
+            "{MISSING_PATH}: {uri}{}",
             did_you_mean_block(root_path, &uri)
         ));
     }

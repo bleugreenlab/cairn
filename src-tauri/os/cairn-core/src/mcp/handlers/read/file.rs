@@ -731,7 +731,8 @@ fn object_target_kind(
             ),
         };
         Err(format!(
-            "Entered path does not exist at branch/rev '{rev}': file:{repo_path}{hint}"
+            "{} at branch/rev '{rev}': file:{repo_path}{hint}",
+            crate::mcp::file_targets::MISSING_PATH
         ))
     }
 }

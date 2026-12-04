@@ -400,11 +400,20 @@ async fn produce_segment(
     } else {
         target.to_string()
     };
+    // Mapped before normalization so the file read's own aliases apply to it.
+    let bare = bare_path_file_target(&resolved);
+    let resolved = match &bare {
+        Some((file_target, _)) => file_target.clone(),
+        None => resolved,
+    };
     let (normalized, mut adjustments) = match cairn_common::query::normalize_read_target(&resolved)
     {
         Ok(normalized) => normalized,
         Err(error) => return Produced::Segment(error_segment(target, error)),
     };
+    if let Some((_, adjustment)) = bare {
+        adjustments.insert(0, adjustment);
+    }
     let target = normalized.as_str();
     if is_cairn_resource_target(target) {
         let mut segment = produce_resource_segment(orch, request, read_cursors, target).await;
@@ -421,8 +430,38 @@ async fn produce_segment(
         return with_adjustments(Produced::Segment(segment), &adjustments);
     }
     if target.starts_with("file:") {
-        let (target, dropped) = drop_unread_file_keys(target);
+        let (mut target, dropped) = drop_unread_file_keys(target);
         adjustments.extend(dropped);
+        if adjustments
+            .first()
+            .is_some_and(|adjustment| adjustment.reason == BARE_PATH)
+        {
+            // The path is looked up with the read's revision and nothing else:
+            // a projection can succeed over a path that is not there (a glob
+            // under a missing directory matches nothing), and a typo must not
+            // read as an empty answer.
+            let lookup = branch_only(&target);
+            let found = produce_file_target(orch, request, &lookup, fence_ask).await;
+            let Produced::Segment(segment) = &found else {
+                return found;
+            };
+            if is_missing_path(segment) {
+                match unique_suffix_resolution(&found, &target) {
+                    Some((resolved, adjustment)) => {
+                        adjustments.push(adjustment);
+                        target = resolved;
+                    }
+                    None => {
+                        return Produced::Segment(error_segment(
+                            requested_target,
+                            missing_bare_path_refusal(requested_target, &segment.body),
+                        ))
+                    }
+                }
+            } else if lookup == target {
+                return with_adjustments(found, &adjustments);
+            }
+        }
         let produced = produce_file_target(orch, request, &target, fence_ask).await;
         let produced = match unique_suffix_resolution(&produced, &target) {
             Some((resolved, adjustment)) => {
@@ -452,6 +491,82 @@ async fn produce_file_target(
         issue_history: None,
     };
     super::produce_file_segment_with(orch, request, &file_payload, fence_ask).await
+}
+
+const BARE_PATH: &str =
+    "a target with no scheme that names a project path reads as that `file:` path";
+
+/// A relative target with no scheme, as the `file:` target it can only mean,
+/// and the adjustment that names the mapping. A leading `./` is dropped. An
+/// absolute path is not mapped: `file:/abs` is the explicit way to the host
+/// filesystem. Nor is anything with a scheme of its own.
+fn bare_path_file_target(target: &str) -> Option<(String, cairn_common::adjustment::Adjustment)> {
+    let (identity, query) = match target.split_once('?') {
+        Some((identity, query)) => (identity, Some(query)),
+        None => (target, None),
+    };
+    let schemed = identity.split_once(':').is_some_and(|(scheme, _)| {
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    });
+    let path = identity.trim_start_matches("./");
+    if schemed
+        || path.is_empty()
+        || path.starts_with(['/', '\\', '~'])
+        || std::path::Path::new(path).is_absolute()
+    {
+        return None;
+    }
+    let file_identity = format!("file:{path}");
+    let adjustment = cairn_common::adjustment::Adjustment::new(
+        "address",
+        format!("`{identity}`"),
+        format!("`{file_identity}`"),
+        BARE_PATH,
+    );
+    let file_target = match query {
+        Some(query) => format!("{file_identity}?{query}"),
+        None => file_identity,
+    };
+    Some((file_target, adjustment))
+}
+
+/// `target` with every query key but `branch` removed: the same path at the
+/// same revision, read plainly.
+fn branch_only(target: &str) -> String {
+    let Ok(split) = split_target_query(target) else {
+        return target.to_string();
+    };
+    let others: Vec<&str> = split
+        .params
+        .iter()
+        .map(|param| param.key.as_str())
+        .filter(|key| *key != "branch")
+        .collect();
+    strip_query_keys(target, &others)
+}
+
+/// Whether a `file:` read failed because its path is not in the tree it read.
+fn is_missing_path(segment: &ReadSegment) -> bool {
+    segment.meta.kind == SegmentKind::Error
+        && segment
+            .body
+            .contains(crate::mcp::file_targets::MISSING_PATH)
+}
+
+/// The refusal of a bare target whose path is not in the project: the path
+/// it looked for, the explicit forms, and the file read's own diagnosis (with
+/// its near matches).
+fn missing_bare_path_refusal(requested: &str, diagnosis: &str) -> String {
+    let identity = requested.split('?').next().unwrap_or(requested);
+    let path = identity.trim_start_matches("./");
+    format!(
+        "Invalid target: '{identity}' has no scheme, and no file or directory in the project is \
+         at '{path}'. Name a project path as `file:{path}`, a resource as `cairn://…`, or a web \
+         page by its http(s) URL.\n{diagnosis}"
+    )
 }
 
 /// The segment's adjustments, led by the read's own.
@@ -1440,6 +1555,12 @@ mod tests {
     }
 
     async fn seeded_orch() -> Orchestrator {
+        orch_in(tempfile::tempdir().unwrap().keep()).await
+    }
+
+    /// An orchestrator whose config directory, where project stores live, is
+    /// `config_dir`.
+    async fn orch_in(config_dir: std::path::PathBuf) -> Orchestrator {
         use crate::db::DbState;
         use crate::orchestrator::OrchestratorBuilder;
         use crate::services::testing::TestServicesBuilder;
@@ -1453,12 +1574,8 @@ mod tests {
         let search =
             Arc::new(SearchIndex::open_or_create(tempfile::tempdir().unwrap().keep()).unwrap());
         let db = Arc::new(DbState::new(Arc::new(local), search));
-        OrchestratorBuilder::new(
-            db,
-            Arc::new(TestServicesBuilder::new().build()),
-            tempfile::tempdir().unwrap().keep(),
-        )
-        .build()
+        OrchestratorBuilder::new(db, Arc::new(TestServicesBuilder::new().build()), config_dir)
+            .build()
     }
 
     /// `?full` is the reader's flag and never reaches the site. Without it an
@@ -1549,12 +1666,14 @@ mod tests {
         assert!(full.contains("Pricing sentinel"), "{full}");
     }
 
-    async fn exec(orch: &Orchestrator, sql: &'static str) {
+    async fn exec(orch: &Orchestrator, sql: impl Into<String>) {
+        let sql: String = sql.into();
         orch.db
             .local
-            .write(|conn| {
+            .write(move |conn| {
+                let sql = sql.clone();
                 Box::pin(async move {
-                    conn.execute(sql, ()).await?;
+                    conn.execute(&sql, ()).await?;
                     Ok(())
                 })
             })
@@ -1580,16 +1699,28 @@ mod tests {
     }
 
     async fn seed_project(orch: &Orchestrator) {
+        seed_project_at(orch, "/tmp/repo").await;
+    }
+
+    async fn seed_project_at(orch: &Orchestrator, repo_path: &str) {
         exec(
             orch,
-            "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
-             VALUES ('proj-rb', 'default', 'RB', 'rb', '/tmp/repo', 1, 1)",
+            format!(
+                "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
+                 VALUES ('proj-rb', 'default', 'RB', 'rb', '{repo_path}', 1, 1)"
+            ),
         )
         .await;
     }
 
     async fn seed_home_run(orch: &Orchestrator) {
-        seed_project(orch).await;
+        seed_home_run_at(orch, "/tmp/repo").await;
+    }
+
+    /// A live run of job `job-rb`, working on `agent/builder` in a project
+    /// whose repository is `repo_path`.
+    async fn seed_home_run_at(orch: &Orchestrator, repo_path: &str) {
+        seed_project_at(orch, repo_path).await;
         exec(
             orch,
             "INSERT INTO issues(id, project_id, number, title, status, created_at, updated_at)
@@ -2273,6 +2404,149 @@ mod tests {
         let envelope: ReadBatchEnvelope = serde_json::from_str(&result).unwrap();
         assert_eq!(envelope.segments[0].kind, SegmentKind::Error);
         assert_ne!(envelope.segments[1].kind, SegmentKind::Error);
+    }
+
+    /// A target with no scheme that names a project path reads exactly as its
+    /// `file:` target, query and revision included, and says so. The path is
+    /// resolved where a `file:` read resolves it: the project's store, at the
+    /// run's branch or the one named. The request's cwd is an empty directory,
+    /// so nothing here is a stat of the process cwd.
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial(jj)]
+    async fn a_bare_project_path_reads_as_its_file_target() {
+        use crate::jj::tests::{git, init_project, jj_bin};
+        let Some(bin) = jj_bin() else {
+            return;
+        };
+        let home = tempfile::tempdir().unwrap();
+        let repo_dir = tempfile::tempdir().unwrap();
+        let repo = repo_dir.path();
+        init_project(repo);
+        std::fs::create_dir_all(repo.join("docs")).unwrap();
+        std::fs::create_dir_all(repo.join("src/deep")).unwrap();
+        let guide: String = (1..=12)
+            .map(|i| match i % 4 {
+                0 => format!("needle {i}\n"),
+                _ => format!("line {i}\n"),
+            })
+            .collect();
+        std::fs::write(repo.join("docs/guide.md"), guide).unwrap();
+        std::fs::write(repo.join("src/deep/x.rs"), "fn needle() {}\n").unwrap();
+        git(repo, &["add", "-A"]);
+        git(repo, &["commit", "-q", "-m", "fixture"]);
+        git(repo, &["branch", "agent/builder"]);
+        git(repo, &["checkout", "-q", "-b", "agent/other"]);
+        std::fs::write(repo.join("docs/guide.md"), "the other revision\n").unwrap();
+        git(repo, &["commit", "-q", "-am", "other"]);
+        git(repo, &["checkout", "-q", "main"]);
+        let jj = crate::jj::environment_with_binary(bin, home.path());
+        crate::jj::coordinate_repository(&jj, home.path(), repo).unwrap();
+
+        let orch = orch_in(home.path().to_path_buf()).await;
+        seed_home_run_at(&orch, &repo.display().to_string()).await;
+        let cursors = Mutex::new(HashMap::new());
+        let read = |paths: Vec<&str>| McpCallbackRequest {
+            cwd: tempfile::tempdir().unwrap().keep().display().to_string(),
+            run_id: Some("run-rb".to_string()),
+            tool: "read_batch".to_string(),
+            payload: serde_json::json!({ "paths": paths, "include_bodies": true }),
+            ..Default::default()
+        };
+
+        for (bare, explicit, shows) in [
+            ("docs/guide.md", "file:docs/guide.md", "needle 12"),
+            (
+                "./docs/guide.md?offset=2&limit=3",
+                "file:docs/guide.md?offset=2&limit=3",
+                "needle 4",
+            ),
+            (
+                "src?grep=needle&glob=**/*.rs",
+                "file:src?grep=needle&glob=**/*.rs",
+                "deep/x.rs",
+            ),
+            ("docs", "file:docs", "guide.md"),
+            (
+                "docs/guide.md?branch=agent/other",
+                "file:docs/guide.md?branch=agent/other",
+                "the other revision",
+            ),
+        ] {
+            let raw = handle_read_batch(&orch, &read(vec![bare, explicit]), &cursors).await;
+            let envelope: ReadBatchEnvelope = serde_json::from_str(&raw).unwrap();
+            assert!(!envelope.text.contains("[error]"), "{}", envelope.text);
+            let bodies = envelope.bodies.as_ref().unwrap();
+            let path = explicit.split('?').next().unwrap();
+            let mapping = format!(
+                "Adjusted: `address` `{}` \u{2192} `{path}`",
+                bare.split('?').next().unwrap()
+            );
+            let adjustments = &envelope.segments[0].adjustments;
+            assert!(adjustments[0].starts_with(&mapping), "{adjustments:?}");
+            assert!(envelope.segments[1].adjustments.is_empty(), "{explicit}");
+            let content = bodies[0]
+                .strip_prefix(&format!("{}\n", adjustments.join("\n")))
+                .unwrap();
+            assert_eq!(content, bodies[1], "{bare}");
+            assert_eq!(envelope.segments[0].uri, envelope.segments[1].uri);
+            assert!(content.contains(shows), "{bare}: {content}");
+        }
+
+        // A path missing only its leading directory, which exactly one file
+        // ends in, reads that file and names both changes.
+        let raw = handle_read_batch(&orch, &read(vec!["deep/x.rs"]), &cursors).await;
+        let envelope: ReadBatchEnvelope = serde_json::from_str(&raw).unwrap();
+        assert!(envelope.text.contains("fn needle"), "{}", envelope.text);
+        assert_eq!(
+            envelope.segments[0].adjustments.len(),
+            2,
+            "{}",
+            envelope.text
+        );
+
+        // A path that is not there is refused with the path it looked for and
+        // the explicit form, even where the projection alone would have
+        // answered with an empty match. An absolute path is not mapped.
+        let raw = handle_read_batch(
+            &orch,
+            &read(vec![
+                "docs/missing.md",
+                "nowhere?glob=**/*.rs",
+                "/etc/hosts",
+            ]),
+            &cursors,
+        )
+        .await;
+        let envelope: ReadBatchEnvelope = serde_json::from_str(&raw).unwrap();
+        let bodies = envelope.bodies.as_ref().unwrap();
+        for (index, path) in [(0, "docs/missing.md"), (1, "nowhere")] {
+            assert_eq!(envelope.segments[index].kind, SegmentKind::Error);
+            assert!(
+                bodies[index].contains(&format!(
+                    "no file or directory in the project is at '{path}'"
+                )) && bodies[index].contains(&format!("`file:{path}`")),
+                "{}",
+                bodies[index]
+            );
+        }
+        assert_eq!(envelope.segments[2].kind, SegmentKind::Error);
+        assert!(
+            bodies[2].contains("Invalid target: expected"),
+            "{}",
+            bodies[2]
+        );
+
+        // A write keeps requiring the explicit form.
+        let refused = cairn_common::change_validation::validate_change_value(&serde_json::json!({
+            "changes": [{"target": "docs/guide.md", "mode": "create", "payload": {"content": "x"}}],
+            "commit_msg": "m"
+        }));
+        assert!(
+            refused
+                .iter()
+                .any(|error| error.index == Some(0) && error.field == "target"),
+            "{refused:?}"
+        );
     }
 
     async fn seed_project_terminal(orch: &Orchestrator) {
