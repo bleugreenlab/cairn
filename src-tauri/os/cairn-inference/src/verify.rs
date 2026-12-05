@@ -7,7 +7,9 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::profile::{Engine, InferenceProfile, Native};
+use cairn_models_types::catalog::VerbKind;
+
+use crate::profile::{DecideWire, Engine, InferenceProfile, Native};
 
 /// How far a verification got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +70,16 @@ pub struct EmbedSample {
     pub tokens: u64,
 }
 
+/// One decision request, timed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DecideSample {
+    pub total_ms: f64,
+    /// How many questions it asked.
+    pub asked: usize,
+    /// How many of them came back answered, not refused or unrecognised.
+    pub answered: usize,
+}
+
 /// What a benchmark measured: medians over its samples.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Speeds {
@@ -75,6 +87,39 @@ pub struct Speeds {
     pub decode_tps: Option<f64>,
     pub prefill_tps: Option<f64>,
     pub embed_tps: Option<f64>,
+    /// How long a whole decision took to come back.
+    pub decide_ms: Option<f64>,
+}
+
+/// The request a verification benchmarks a profile with, chosen from what
+/// it serves: an engine is only asked over a wire it answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Benchmark {
+    /// Streamed chat completions. A profile that serves conversation, or
+    /// decides over chat logprobs, or declares nothing a benchmark reads.
+    Chat,
+    Embed,
+    /// A System One decision, for a profile that decides and serves no chat.
+    SystemOne,
+}
+
+/// The benchmark for `profile`, by the verbs it serves
+/// ([`crate::served::profile_verbs`]): chat when it serves conversation,
+/// else embeddings when it embeds, else its decision wire when it decides.
+pub fn benchmark(profile: &InferenceProfile) -> Benchmark {
+    let verbs = crate::served::profile_verbs(profile);
+    if verbs.contains(&VerbKind::Complete) || verbs.contains(&VerbKind::Session) {
+        Benchmark::Chat
+    } else if verbs.contains(&VerbKind::Embed) {
+        Benchmark::Embed
+    } else if verbs.contains(&VerbKind::Decide) {
+        match profile.decide_wire.unwrap_or_default() {
+            DecideWire::OpenAiChat => Benchmark::Chat,
+            DecideWire::SystemOne => Benchmark::SystemOne,
+        }
+    } else {
+        Benchmark::Chat
+    }
 }
 
 pub fn median(values: &mut [f64]) -> Option<f64> {
@@ -118,6 +163,26 @@ pub fn chat_speeds(samples: &[ChatSample]) -> Result<Speeds, String> {
         decode_tps: median(&mut decode),
         prefill_tps: median(&mut prefill),
         embed_tps: None,
+        decide_ms: None,
+    })
+}
+
+/// The decision latency, or why the samples measure nothing: an engine whose
+/// reply answered none of its questions has not passed.
+pub fn decide_speeds(samples: &[DecideSample]) -> Result<Speeds, String> {
+    if samples.is_empty() {
+        return Err("no decision request completed".into());
+    }
+    if let Some(empty) = samples.iter().find(|s| s.answered == 0) {
+        return Err(format!(
+            "a decision request answered none of its {} questions ({:.0} ms)",
+            empty.asked, empty.total_ms
+        ));
+    }
+    let mut total: Vec<f64> = samples.iter().map(|s| s.total_ms).collect();
+    Ok(Speeds {
+        decide_ms: median(&mut total),
+        ..Speeds::default()
     })
 }
 
@@ -233,6 +298,12 @@ pub fn chat_prompt() -> String {
     prompt
 }
 
+/// What the decision benchmark's questions are asked about: a short, fixed
+/// passage, so runs compare.
+pub fn decide_state() -> String {
+    "A cairn is a pile of stones raised to mark a path across open ground. Each traveller who passes adds a stone, so the most used marks grow the tallest.".into()
+}
+
 /// The fixed texts of the embeddings benchmark: one batch.
 pub fn embed_batch() -> Vec<String> {
     (0..32)
@@ -317,6 +388,63 @@ mod tests {
         }])
         .unwrap();
         assert_eq!(embed.embed_tps, Some(2_000.0));
+    }
+
+    #[test]
+    fn decide_speeds_are_medians_and_an_unanswered_reply_fails() {
+        let sample = |total_ms, answered| DecideSample {
+            total_ms,
+            asked: 2,
+            answered,
+        };
+        let speeds = decide_speeds(&[sample(90.0, 2), sample(30.0, 1), sample(60.0, 2)]).unwrap();
+        assert_eq!(
+            speeds,
+            Speeds {
+                decide_ms: Some(60.0),
+                ..Speeds::default()
+            }
+        );
+        assert_eq!(
+            decide_speeds(&[sample(30.0, 2), sample(40.0, 0)]).unwrap_err(),
+            "a decision request answered none of its 2 questions (40 ms)"
+        );
+        assert!(decide_speeds(&[]).is_err());
+    }
+
+    #[test]
+    fn the_benchmark_follows_what_the_profile_serves() {
+        use std::collections::BTreeSet;
+        let serving = |verbs: &[VerbKind], wire: Option<DecideWire>| {
+            let mut p = profile(vec![]);
+            p.verbs = Some(verbs.iter().copied().collect::<BTreeSet<_>>());
+            p.decide_wire = wire;
+            benchmark(&p)
+        };
+        assert_eq!(serving(&[VerbKind::Complete], None), Benchmark::Chat);
+        assert_eq!(serving(&[VerbKind::Embed], None), Benchmark::Embed);
+        assert_eq!(
+            serving(&[VerbKind::Decide], Some(DecideWire::SystemOne)),
+            Benchmark::SystemOne
+        );
+        assert_eq!(serving(&[VerbKind::Decide], None), Benchmark::Chat);
+        assert_eq!(
+            serving(&[VerbKind::Decide], Some(DecideWire::OpenAiChat)),
+            Benchmark::Chat
+        );
+        assert_eq!(
+            serving(
+                &[VerbKind::Complete, VerbKind::Decide],
+                Some(DecideWire::SystemOne)
+            ),
+            Benchmark::Chat,
+            "a profile that serves chat is benchmarked over chat"
+        );
+        assert_eq!(
+            benchmark(&profile(vec![])),
+            Benchmark::Chat,
+            "a profile that declares nothing is offered as a chat server"
+        );
     }
 
     #[test]

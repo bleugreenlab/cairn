@@ -2572,6 +2572,7 @@ deployments:
             decode_tps: None,
             prefill_tps: None,
             embed_tps: Some(2_400.0),
+            decide_ms: None,
             engine_version: None,
             generation_id: None,
             run_id: None,

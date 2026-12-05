@@ -53,13 +53,14 @@ use std::time::Duration;
 use cairn_common::executor_protocol::{DeploymentApiKey, StartTiming};
 use cairn_db::turso::params;
 use cairn_inference::control::{Phase, START_REPORT_BOUND_SECS, STOP_REPORT_BOUND_SECS};
-use cairn_inference::verify::{self, ChatSample, EmbedSample, Speeds, Stage};
+use cairn_inference::verify::{
+    self, Benchmark, ChatSample, DecideSample, EmbedSample, Speeds, Stage,
+};
 use cairn_inference::{
     unknown_address, AcceleratorFamily, Address, Addresses, Deployment, DeploymentId,
     InferenceProfile, InferenceProfileId, Inventory, MachineName, Network, ProfileOrigin,
     RecordSource, Server,
 };
-use cairn_models::types::catalog::VerbKind;
 use sha2::{Digest, Sha256};
 
 use super::inference::{
@@ -111,6 +112,13 @@ pub trait Act: Send + Sync {
         model: String,
         key: Option<DeploymentApiKey>,
     ) -> Pending<'_, Result<EmbedSample, String>>;
+    /// One fixed System One decision, posted to `{api_base}/systemone`.
+    fn decide(
+        &self,
+        api_base: String,
+        model: String,
+        key: Option<DeploymentApiKey>,
+    ) -> Pending<'_, Result<DecideSample, String>>;
     fn sleep(&self, ms: u64) -> Pending<'_, ()>;
     fn now_ms(&self) -> i64;
     /// How the attached machines are reached now.
@@ -239,6 +247,9 @@ pub struct VerificationRow {
     pub decode_tps: Option<f64>,
     pub prefill_tps: Option<f64>,
     pub embed_tps: Option<f64>,
+    /// The median time a whole decision took, for a profile benchmarked
+    /// over its decision wire.
+    pub decide_ms: Option<i64>,
     pub engine_version: Option<String>,
     /// The generation whose draft revision this is the one claim of.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -292,7 +303,7 @@ const COLUMNS: &str =
     "id, profile_id, profile_digest, pool_id, deployment_id, machines_json, requested_by,
     started_at, finished_at, outcome, stage, reason, load_ms, footprint_json, context_tokens,
     kv_tokens, ttft_ms, decode_tps, prefill_tps, embed_tps, engine_version, generation_id, run_id,
-    created_deployment, footprint_source, endpoint_max_tokens, timing_json";
+    created_deployment, footprint_source, endpoint_max_tokens, timing_json, decide_ms";
 
 fn row_of(row: &cairn_db::turso::Row) -> Result<VerificationRow, cairn_db::storage::DbError> {
     Ok(VerificationRow {
@@ -318,6 +329,7 @@ fn row_of(row: &cairn_db::turso::Row) -> Result<VerificationRow, cairn_db::stora
         decode_tps: row.opt_f64(17)?,
         prefill_tps: row.opt_f64(18)?,
         embed_tps: row.opt_f64(19)?,
+        decide_ms: row.opt_i64(27)?,
         engine_version: row.opt_text(20)?,
         generation_id: row.opt_text(21)?,
         run_id: row.opt_i64(22)?,
@@ -427,7 +439,7 @@ async fn record(db: &LocalDb, id: &str, m: &Measured) -> Result<(), String> {
         "UPDATE inference_verifications SET load_ms = ?2, footprint_json = ?3, context_tokens = ?4,
                 kv_tokens = ?5, ttft_ms = ?6, decode_tps = ?7, prefill_tps = ?8, embed_tps = ?9,
                 engine_version = ?10, footprint_source = ?11, endpoint_max_tokens = ?12,
-                timing_json = ?13
+                timing_json = ?13, decide_ms = ?14
           WHERE id = ?1",
         params![
             id,
@@ -446,7 +458,8 @@ async fn record(db: &LocalDb, id: &str, m: &Measured) -> Result<(), String> {
             m.endpoint_max.map(|v| v as i64),
             m.timing
                 .as_ref()
-                .map(|t| serde_json::to_string(t).expect("timings serialize"))
+                .map(|t| serde_json::to_string(t).expect("timings serialize")),
+            m.speeds.decide_ms.map(|v| v.round() as i64)
         ],
     )
     .await
@@ -1299,30 +1312,42 @@ async fn measure(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Result<Measured
     }
 
     set_stage(db, &plan.id, Stage::Benchmark).await?;
-    let embeds = profile
-        .verbs
-        .as_ref()
-        .is_some_and(|verbs| verbs.contains(&VerbKind::Embed));
-    measured.speeds = if embeds {
-        let mut samples = Vec::new();
-        for _ in 0..3 {
-            samples.push(
-                act.embed(api_base.clone(), profile.served_name.clone(), key.clone())
-                    .await?,
-            );
+    let model = &profile.served_name;
+    measured.speeds = match verify::benchmark(&profile) {
+        Benchmark::Embed => {
+            let mut samples = Vec::new();
+            for _ in 0..3 {
+                samples.push(
+                    act.embed(api_base.clone(), model.clone(), key.clone())
+                        .await?,
+                );
+            }
+            verify::embed_speeds(&samples)?
         }
-        verify::embed_speeds(&samples)?
-    } else {
-        act.chat(api_base.clone(), profile.served_name.clone(), key.clone())
-            .await?;
-        let mut samples = Vec::new();
-        for _ in 0..3 {
-            samples.push(
-                act.chat(api_base.clone(), profile.served_name.clone(), key.clone())
-                    .await?,
-            );
+        Benchmark::Chat => {
+            act.chat(api_base.clone(), model.clone(), key.clone())
+                .await?;
+            let mut samples = Vec::new();
+            for _ in 0..3 {
+                samples.push(
+                    act.chat(api_base.clone(), model.clone(), key.clone())
+                        .await?,
+                );
+            }
+            verify::chat_speeds(&samples)?
         }
-        verify::chat_speeds(&samples)?
+        Benchmark::SystemOne => {
+            act.decide(api_base.clone(), model.clone(), key.clone())
+                .await?;
+            let mut samples = Vec::new();
+            for _ in 0..3 {
+                samples.push(
+                    act.decide(api_base.clone(), model.clone(), key.clone())
+                        .await?,
+                );
+            }
+            verify::decide_speeds(&samples)?
+        }
     };
     Ok(measured)
 }
@@ -1507,6 +1532,53 @@ pub async fn verify_in_order(
         }
     }
     Ok(results)
+}
+
+/// The decision benchmark's fixed questions about [`verify::decide_state`]:
+/// a yes-or-no and a choice, the smallest set that exercises both shapes.
+fn decide_questions() -> Vec<cairn_models::wire::decisions::wire::WireQuestion> {
+    use cairn_models::wire::decisions::wire::{WireChoice, WireQuestion};
+    let choice = |value: &str| WireChoice {
+        value: value.into(),
+        description: None,
+    };
+    vec![
+        WireQuestion::Predicate {
+            name: "marks_a_path".into(),
+            instructions: "Does the passage say a cairn marks a path?".into(),
+        },
+        WireQuestion::Choice {
+            name: "material".into(),
+            instructions: "What is a cairn made of?".into(),
+            choices: vec![choice("stone"), choice("wood"), choice("cloth")],
+        },
+    ]
+}
+
+/// How many of `questions` `reply` answered: an answer of a shape the wire
+/// recognises under the question's name. A refusal answers nothing.
+fn answered(
+    questions: &[cairn_models::wire::decisions::wire::WireQuestion],
+    reply: &cairn_models::wire::systemone::wire::SystemOneResponse,
+) -> usize {
+    use cairn_models::wire::decisions::wire::WireQuestion;
+    use cairn_models::wire::systemone::wire::SystemOneAnswer;
+    questions
+        .iter()
+        .filter(|question| {
+            let (WireQuestion::Predicate { name, .. }
+            | WireQuestion::Choice { name, .. }
+            | WireQuestion::Score { name, .. }) = question;
+            matches!(
+                reply.answers.get(name),
+                Some(
+                    SystemOneAnswer::Noul { .. }
+                        | SystemOneAnswer::Choice { .. }
+                        | SystemOneAnswer::Score { .. }
+                )
+            )
+        })
+        .count()
 }
 
 /// The live world: placement and HTTP.
@@ -1716,6 +1788,39 @@ impl Act for Live {
         })
     }
 
+    fn decide(
+        &self,
+        api_base: String,
+        model: String,
+        key: Option<DeploymentApiKey>,
+    ) -> Pending<'_, Result<DecideSample, String>> {
+        Box::pin(async move {
+            use cairn_models::wire::systemone::http;
+            let questions = decide_questions();
+            let body = http::build_body(&model, verify::decide_state().into(), &questions);
+            let started = std::time::Instant::now();
+            let text = self
+                .client
+                .post(format!("{api_base}/systemone"))
+                .keyed(key.as_ref())
+                .json(&body)
+                .send()
+                .await
+                .and_then(reqwest::Response::error_for_status)
+                .map_err(|error| format!("the decision benchmark request failed: {error}"))?
+                .text()
+                .await
+                .map_err(|error| format!("the decision answer broke off: {error}"))?;
+            let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let reply = http::read(&text).map_err(|error| error.to_string())?;
+            Ok(DecideSample {
+                total_ms,
+                asked: questions.len(),
+                answered: answered(&questions, &reply),
+            })
+        })
+    }
+
     fn sleep(&self, ms: u64) -> Pending<'_, ()> {
         Box::pin(tokio::time::sleep(Duration::from_millis(ms)))
     }
@@ -1850,6 +1955,7 @@ mod tests {
 models:
   - {name: chat/Model}
   - {name: Qwen/Qwen3-Embedding-4B}
+  - {name: decide/Model}
 profiles:
   - id: embed
     model:
@@ -1876,6 +1982,33 @@ profiles:
       image: x@sha256:afdc5265d1cfc729ad3ebaac59fd60e5d15c3b7aef455d7dc16bc1dccbc4dc64
       server: vllm
       args: [vllm, serve, "{model}", --port, "{port}", --max-model-len, "262144"]
+    requirements: {machines: 1}
+  - id: decide
+    model:
+      name: decide/Model
+      weights: [{repo: decide/Model, revision: abc, path: m.safetensors, sha256: b60ae5ce2dd6a0b77f82cadf21def1f310a3e10cde380ad0081b07a9d416949d}]
+    servedName: decide/Model
+    verbs: [decide]
+    decideWire: systemone
+    decideMeasuredBy: native
+    engine:
+      kind: container
+      image: x@sha256:afdc5265d1cfc729ad3ebaac59fd60e5d15c3b7aef455d7dc16bc1dccbc4dc64
+      server: vllm
+      args: [serve, "{model}", --port, "{port}"]
+    requirements: {machines: 1}
+  - id: logprobs
+    model:
+      name: decide/Model
+      weights: [{repo: decide/Model, revision: abc, path: m.safetensors, sha256: b60ae5ce2dd6a0b77f82cadf21def1f310a3e10cde380ad0081b07a9d416949d}]
+    servedName: decide/Model
+    verbs: [decide]
+    decideWire: openai-chat
+    engine:
+      kind: container
+      image: x@sha256:afdc5265d1cfc729ad3ebaac59fd60e5d15c3b7aef455d7dc16bc1dccbc4dc64
+      server: vllm
+      args: [vllm, serve, "{model}", --port, "{port}"]
     requirements: {machines: 1}
   - id: old
     model: {name: chat/Model}
@@ -1912,6 +2045,14 @@ machines:
         kv_tokens: Mutex<u64>,
         /// Settlement does nothing: a pass promotes nothing.
         skip_settle: Mutex<bool>,
+        /// The engine is a decision server: it answers System One and
+        /// refuses chat and embeddings, as oMLX's does. Otherwise it serves
+        /// no System One.
+        decide_only: Mutex<bool>,
+        /// How many questions each decision answers.
+        decide_answers: Mutex<usize>,
+        /// The decisions asked of it.
+        decisions: Mutex<u32>,
     }
 
     impl<'a> Fake<'a> {
@@ -1926,6 +2067,9 @@ machines:
                 refuse_request: Mutex::default(),
                 kv_tokens: Mutex::new(100_000),
                 skip_settle: Mutex::default(),
+                decide_only: Mutex::default(),
+                decide_answers: Mutex::new(2),
+                decisions: Mutex::default(),
             }
         }
 
@@ -2071,7 +2215,11 @@ machines:
             _model: String,
             _key: Option<DeploymentApiKey>,
         ) -> Pending<'_, Result<ChatSample, String>> {
+            let refused = *self.decide_only.lock().unwrap();
             Box::pin(async move {
+                if refused {
+                    return Err("the chat benchmark request failed: HTTP status client error (400 Bad Request)".into());
+                }
                 Ok(ChatSample {
                     ttft_ms: 200.0,
                     total_ms: 5_300.0,
@@ -2087,10 +2235,35 @@ machines:
             _model: String,
             _key: Option<DeploymentApiKey>,
         ) -> Pending<'_, Result<EmbedSample, String>> {
+            let refused = *self.decide_only.lock().unwrap();
             Box::pin(async move {
+                if refused {
+                    return Err("the embeddings benchmark request failed: HTTP status client error (400 Bad Request)".into());
+                }
                 Ok(EmbedSample {
                     total_ms: 500.0,
                     tokens: 1_000,
+                })
+            })
+        }
+
+        fn decide(
+            &self,
+            _api_base: String,
+            _model: String,
+            _key: Option<DeploymentApiKey>,
+        ) -> Pending<'_, Result<DecideSample, String>> {
+            *self.decisions.lock().unwrap() += 1;
+            let serves = *self.decide_only.lock().unwrap();
+            let answered = *self.decide_answers.lock().unwrap();
+            Box::pin(async move {
+                if !serves {
+                    return Err("the decision benchmark request failed: HTTP status client error (404 Not Found)".into());
+                }
+                Ok(DecideSample {
+                    total_ms: 40.0,
+                    asked: 2,
+                    answered,
                 })
             })
         }
@@ -2464,6 +2637,84 @@ machines:
         assert_eq!(row.embed_tps, Some(2_000.0));
         assert_eq!(row.engine_version.as_deref(), Some("0.32.0"));
         assert!(!row.stale(&load_inventory(&db).await.unwrap()));
+    }
+
+    #[tokio::test]
+    async fn a_decide_only_system_one_profile_is_benchmarked_with_decisions() {
+        let db = seeded("inference-verify-systemone").await;
+        let fake = Fake::new(&db);
+        *fake.decide_only.lock().unwrap() = true;
+        let plan = begin(&db, "decide", &solo(), &Network::default(), "operator", 1)
+            .await
+            .unwrap();
+        assert_eq!(run(&db, &fake, &plan).await.unwrap(), Outcome::Passed);
+        assert_eq!(
+            *fake.decisions.lock().unwrap(),
+            4,
+            "one warm-up, then three samples"
+        );
+        let row = &load_verifications(&db).await.unwrap()[0];
+        assert_eq!(
+            (row.outcome.as_str(), row.stage.as_str()),
+            ("passed", "done")
+        );
+        assert_eq!(row.decide_ms, Some(40));
+        assert_eq!(
+            (row.ttft_ms, row.decode_tps, row.embed_tps),
+            (None, None, None)
+        );
+
+        let db = seeded("inference-verify-systemone-unanswered").await;
+        let fake = Fake::new(&db);
+        *fake.decide_only.lock().unwrap() = true;
+        *fake.decide_answers.lock().unwrap() = 0;
+        let plan = begin(&db, "decide", &solo(), &Network::default(), "operator", 1)
+            .await
+            .unwrap();
+        assert!(matches!(
+            run(&db, &fake, &plan).await.unwrap(),
+            Outcome::Failed(why) if why.contains("answered none of its 2 questions")
+        ));
+        let row = &load_verifications(&db).await.unwrap()[0];
+        assert_eq!(
+            (row.outcome.as_str(), row.stage.as_str()),
+            ("failed", "benchmark")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_decide_only_chat_logprobs_profile_is_benchmarked_over_chat() {
+        let db = seeded("inference-verify-logprobs").await;
+        let fake = Fake::new(&db);
+        let plan = begin(&db, "logprobs", &solo(), &Network::default(), "operator", 1)
+            .await
+            .unwrap();
+        assert_eq!(run(&db, &fake, &plan).await.unwrap(), Outcome::Passed);
+        assert_eq!(*fake.decisions.lock().unwrap(), 0);
+        let row = &load_verifications(&db).await.unwrap()[0];
+        assert_eq!(row.decode_tps, Some(50.0));
+        assert_eq!(row.decide_ms, None);
+    }
+
+    #[test]
+    fn the_decision_benchmark_counts_only_recognised_answers() {
+        use cairn_models::wire::systemone::http;
+        let questions = decide_questions();
+        let body = http::build_body("m", verify::decide_state().into(), &questions);
+        let asked: Vec<&String> = body["questions"].as_object().unwrap().keys().collect();
+        assert_eq!(asked, ["marks_a_path", "material"]);
+        let reply = http::read(
+            r#"{"answers": {
+                "marks_a_path": {"type": "noul", "noul": 0.97},
+                "material": {"type": "box"}
+            }}"#,
+        )
+        .unwrap();
+        assert_eq!(answered(&questions, &reply), 1);
+        assert_eq!(
+            answered(&questions, &http::read(r#"{"answers": {}}"#).unwrap()),
+            0
+        );
     }
 
     /// A verification a load started, planned on `box`.

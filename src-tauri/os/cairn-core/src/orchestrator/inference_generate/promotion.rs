@@ -989,6 +989,7 @@ requirements: {{machines: 1}}
             decode_tps: None,
             prefill_tps: None,
             embed_tps: None,
+            decide_ms: None,
             engine_version: None,
             generation_id: None,
             run_id: None,

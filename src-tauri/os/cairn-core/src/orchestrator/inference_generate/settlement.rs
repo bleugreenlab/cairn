@@ -269,6 +269,9 @@ pub(crate) fn notice(
     if let Some(embed) = row.embed_tps {
         measured.push(format!("embedding {embed:.1} tokens/s"));
     }
+    if let Some(decide) = row.decide_ms {
+        measured.push(format!("decision latency {decide} ms"));
+    }
     if let Some(version) = &row.engine_version {
         measured.push(format!("engine version {version}"));
     }
@@ -374,6 +377,7 @@ mod tests {
             decode_tps: Some(41.5),
             prefill_tps: None,
             embed_tps: None,
+            decide_ms: None,
             engine_version: None,
             generation_id: Some("g".into()),
             run_id: Some(3),

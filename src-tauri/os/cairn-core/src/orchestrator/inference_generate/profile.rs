@@ -249,6 +249,8 @@ fn one_line(generation: &GenerationRow, verification: &VerificationRow) -> Strin
         said.push(format!("decodes at {tps:.1} tok/s"));
     } else if let Some(tps) = verification.embed_tps {
         said.push(format!("embeds at {tps:.1} tok/s"));
+    } else if let Some(ms) = verification.decide_ms {
+        said.push(format!("decides in {ms} ms"));
     }
     format!("{}. Confirm to save it.", said.join(", "))
 }
@@ -386,6 +388,9 @@ pub fn render_content(
     if let Some(tps) = verification.embed_tps {
         row("Embedding", format!("{tps:.1} tok/s"));
     }
+    if let Some(ms) = verification.decide_ms {
+        row("Decision", format!("{ms} ms for a whole decision"));
+    }
     if let Some(version) = verification
         .engine_version
         .as_deref()
@@ -404,6 +409,9 @@ pub fn render_content(
     }
     if verification.embed_tps.is_some() {
         checked.push("It answered an embedding request.".into());
+    }
+    if verification.decide_ms.is_some() {
+        checked.push("It answered a decision request.".into());
     }
     if let (Some(context), Some(kv)) = (verification.context_tokens, verification.kv_tokens) {
         checked.push(format!(
@@ -629,6 +637,7 @@ mod tests {
             decode_tps: Some(85.24),
             prefill_tps: Some(1520.0),
             embed_tps: None,
+            decide_ms: None,
             engine_version: Some("b4567 (0a1b2c3d4e)".into()),
             generation_id: Some("g1".into()),
             run_id: None,

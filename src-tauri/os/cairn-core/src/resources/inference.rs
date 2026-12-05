@@ -1130,6 +1130,9 @@ fn verification_line(view: &InferenceView, row: &VerificationRow) -> String {
     if let Some(tps) = row.embed_tps {
         parts.push(format!("embeddings {tps:.0} tok/s"));
     }
+    if let Some(ms) = row.decide_ms {
+        parts.push(format!("decision {ms} ms"));
+    }
     if let Some(version) = &row.engine_version {
         parts.push(format!("engine {version}"));
     }
