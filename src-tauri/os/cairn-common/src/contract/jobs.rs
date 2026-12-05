@@ -341,7 +341,7 @@ pub(crate) const NODE_QUESTION_CONTRACT: ResourceContract =
             MutationSpec {
                 mode: ChangeMode::Append,
                 required: &[],
-                optional: &[ANSWER, ANSWERS],
+                optional: &[ANSWER, ANSWERS, QUESTION_NOTE],
                 label: "answer question (compat)",
                 example: "write({changes:[{target:\"cairn://p/PROJ/1/1/planner/questions/q-1\",mode:\"append\",payload:{answer:\"Option 1\"}}]})",
             },

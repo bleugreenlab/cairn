@@ -1684,6 +1684,7 @@ async fn stop_job_idles_runless_suspended_job_and_stops_children() {
             vec![crate::models::question::QuestionAnswer {
                 index: 0,
                 answer: "too late".to_string(),
+                selections: Vec::new(),
             }],
         )
         .unwrap(),

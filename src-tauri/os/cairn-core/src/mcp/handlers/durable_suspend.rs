@@ -6333,6 +6333,7 @@ mod tests {
             vec![crate::models::question::QuestionAnswer {
                 index: 0,
                 answer: encoded.clone(),
+                selections: Vec::new(),
             }],
         )
         .unwrap();
@@ -6498,6 +6499,7 @@ mod tests {
             vec![crate::models::question::QuestionAnswer {
                 index: 0,
                 answer: r#"{"approval":true}"#.into(),
+                selections: Vec::new(),
             }],
         )
         .unwrap();

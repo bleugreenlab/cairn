@@ -2783,6 +2783,7 @@ mod tests {
                 .map(|(index, answer)| crate::models::question::QuestionAnswer {
                     index,
                     answer: answer.to_string(),
+                    selections: Vec::new(),
                 })
                 .collect(),
         )

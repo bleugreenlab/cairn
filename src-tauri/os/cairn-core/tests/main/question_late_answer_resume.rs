@@ -119,6 +119,7 @@ fn answer(text: &str) -> PromptAnswers {
         vec![QuestionAnswer {
             index: 0,
             answer: text.to_string(),
+            selections: Vec::new(),
         }],
     )
     .unwrap()

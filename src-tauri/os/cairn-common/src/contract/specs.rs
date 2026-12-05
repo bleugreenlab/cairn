@@ -514,8 +514,11 @@ pub(crate) const TASK_DESCRIPTION: KeySpec = KeySpec::new(
     "short title for what this task is",
 );
 pub(crate) const QUESTIONS: KeySpec = KeySpec::new("questions", KeyType::Array, "");
-pub(crate) const ANSWER: KeySpec =
-    KeySpec::new("answer", KeyType::Str, "single-question shorthand answer");
+pub(crate) const ANSWER: KeySpec = KeySpec::new(
+    "answer",
+    KeyType::Any,
+    "typed text, or single-question object shorthand {selection|selections, text?} (index defaults to 0); text beside a choice is its rationale",
+);
 pub(crate) const QUESTION_HANDLED: KeySpec = KeySpec::new(
     "handled",
     KeyType::Bool,
@@ -529,7 +532,7 @@ pub(crate) const QUESTION_MOOT: KeySpec = KeySpec::new(
 pub(crate) const QUESTION_NOTE: KeySpec = KeySpec::new(
     "note",
     KeyType::Str,
-    "optional note delivered with handled or moot",
+    "optional note delivered with handled or moot; beside a single answers[] item (or answer object), mapped to that item's text rationale with Adjusted",
 );
 pub(crate) const QUESTION_WITHDRAW: KeySpec = KeySpec::new(
     "withdraw",
@@ -558,7 +561,7 @@ pub(crate) const PERMISSION_MESSAGE: KeySpec = KeySpec::new(
 pub(crate) const ANSWERS: KeySpec = KeySpec::new(
     "answers",
     KeyType::Array,
-    "indexed answers for one or more questions; each item is {index(int), and exactly one of selection(str option label) | selections(array of labels, for multiSelect) | text(str, free-form/'Other')}; a bare string item is shorthand for {index:<position>, text:<string>}",
+    "indexed answers for one or more questions; each item is {index(int), selection(str option label) | selections(array of labels, for multiSelect), text?(str rationale)} or {index, text(str free-form/'Other')}; text beside a choice is its rationale, delivered after the choice with structured selections retained; a bare string item is shorthand for {index:<position>, text:<string>}",
 );
 pub(crate) const BUG_CATEGORY: KeySpec = KeySpec::new(
     "category",

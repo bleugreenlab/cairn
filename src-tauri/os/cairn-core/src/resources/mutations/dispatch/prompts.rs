@@ -286,7 +286,10 @@ pub(super) async fn dispatch(
                         .await
                         .map_err(|error| build_failure(index, item, error))?
                         .home;
-                let (payload, replaced) = keep_last_answer_per_question(payload);
+                let (payload, mut replaced) = keep_last_answer_per_question(payload);
+                let (payload, adjusted) = planning::canonical_prompt_answer_payload(&payload)
+                    .map_err(|error| build_failure(index, item, error))?;
+                replaced.extend(adjusted);
                 let outcome = planning::answer_node_question_with_provenance(
                     orch,
                     project,

@@ -995,6 +995,7 @@ mod tests {
                 vec![crate::models::question::QuestionAnswer {
                     index: 0,
                     answer: text.to_string(),
+                    selections: Vec::new(),
                 }],
             )
             .unwrap()

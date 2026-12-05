@@ -445,6 +445,7 @@ async fn cold_compact_withdraws_permission_and_question() {
             vec![cairn_core::models::question::QuestionAnswer {
                 index: 0,
                 answer: "the first one".to_string(),
+                selections: Vec::new(),
             }],
         )
         .unwrap(),

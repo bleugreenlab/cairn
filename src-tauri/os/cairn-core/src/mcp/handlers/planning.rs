@@ -1125,19 +1125,75 @@ pub(crate) fn normalize_prompt_resolution_payload(
             condition: None,
         }));
     }
-    if note.is_some() {
-        return Err(
-            "payload.note rides on handled:true or moot:true; an answer is its own text"
-                .to_string(),
-        );
-    }
     if !answering {
         return Err(
             "payload.answer or payload.answers is required (or handled:true or moot:true)"
                 .to_string(),
         );
     }
-    normalize_prompt_answer_payload(questions, payload).map(PromptResolution::Answered)
+    let (payload, _) = canonical_prompt_answer_payload(payload)?;
+    normalize_prompt_answer_payload(questions, &payload).map(PromptResolution::Answered)
+}
+
+/// Resolve alternate answer spellings before validation, retaining every byte
+/// of rationale text. A prompt-level note is unambiguous only for one answer.
+pub(crate) fn canonical_prompt_answer_payload(
+    payload: &Value,
+) -> Result<(Value, Vec<cairn_common::adjustment::Adjustment>), String> {
+    use cairn_common::adjustment::Adjustment;
+    let mut payload = payload.clone();
+    let mut adjustments = Vec::new();
+    if payload.get("handled").and_then(Value::as_bool) == Some(true)
+        || payload.get("moot").and_then(Value::as_bool) == Some(true)
+    {
+        return Ok((payload, adjustments));
+    }
+    if payload.get("answer").is_some_and(|value| !value.is_null())
+        && payload.get("answers").is_some_and(|value| !value.is_null())
+    {
+        return Err("give answer or answers, not both".to_string());
+    }
+    if payload.get("answer").is_some_and(Value::is_object) {
+        let mut answer = payload["answer"].clone();
+        if let Some(object) = answer.as_object_mut() {
+            object.entry("index").or_insert(Value::from(0));
+        }
+        payload.as_object_mut().unwrap().remove("answer");
+        payload["answers"] = serde_json::json!([answer]);
+        adjustments.push(Adjustment::new(
+            "payload.answer",
+            "an answer object",
+            "payload.answers[0]",
+            "an object shorthand answers question index 0",
+        ));
+    }
+    let note = match payload.get("note") {
+        None | Some(Value::Null) => return Ok((payload, adjustments)),
+        Some(Value::String(note)) if note.trim().is_empty() => return Ok((payload, adjustments)),
+        Some(Value::String(note)) => note.clone(),
+        Some(_) => return Err("payload.note is a string".to_string()),
+    };
+    let answers = payload.get_mut("answers").and_then(Value::as_array_mut)
+        .filter(|answers| answers.len() == 1)
+        .ok_or("payload.note with an answer needs exactly one answers[] item; put text beside each selection for multiple answers")?;
+    let answer = answers[0]
+        .as_object_mut()
+        .ok_or("payload.note needs an answer object; use {index, selection, text}")?;
+    let text = match answer.get("text") {
+        None | Some(Value::Null) => note,
+        Some(Value::String(text)) if text.trim().is_empty() => note,
+        Some(Value::String(text)) => format!("{text}\n\n{note}"),
+        Some(_) => return Err("answer text is a string".to_string()),
+    };
+    answer.insert("text".to_string(), Value::String(text));
+    payload.as_object_mut().unwrap().remove("note");
+    adjustments.push(Adjustment::new(
+        "payload.note",
+        "a prompt-level answer note",
+        "payload.answers[0].text",
+        "text beside a selection is its rationale",
+    ));
+    Ok((payload, adjustments))
 }
 
 fn parse_prompt_questions(questions_json: &str) -> Result<Vec<Question>, String> {
@@ -1190,9 +1246,25 @@ fn normalize_prompt_answer_payload(
             }
             None => String::new(),
         };
+        let selections = item
+            .selection
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .map(|label| vec![label.to_string()])
+            .or_else(|| {
+                item.selections.as_ref().map(|labels| {
+                    labels
+                        .iter()
+                        .map(|label| label.trim().to_string())
+                        .collect()
+                })
+            })
+            .unwrap_or_default();
         collected.push(QuestionAnswer {
             index: item.index,
             answer,
+            selections,
         });
     }
 
@@ -1200,6 +1272,12 @@ fn normalize_prompt_answer_payload(
 }
 
 fn render_answer_item(question: &Question, answer: &PromptAnswerItem) -> Result<String, String> {
+    if answer.selection.is_some() && answer.selections.is_some() {
+        return Err(format!(
+            "answer index {} takes selection or selections, not both",
+            answer.index
+        ));
+    }
     let mut parts = Vec::new();
     if let Some(selection) = answer
         .selection
@@ -1235,8 +1313,13 @@ fn render_answer_item(question: &Question, answer: &PromptAnswerItem) -> Result<
             parts.push(selection.to_string());
         }
     }
+    let choice = parts.join(", ");
     if let Some(text) = answer.text.as_deref().filter(|s| !s.trim().is_empty()) {
-        parts.push(text.to_string());
+        return Ok(if choice.is_empty() {
+            text.to_string()
+        } else {
+            format!("{choice}\n\n{text}")
+        });
     }
     if parts.is_empty() {
         return Err(format!(
@@ -2507,6 +2590,58 @@ mod prompt_answer_tests {
 
     fn pair(index: usize, answer: &str) -> (usize, String) {
         (index, answer.to_string())
+    }
+
+    #[test]
+    fn choice_rationale_spellings_retain_selections_and_closure_notes() {
+        let single = &questions()[..1];
+        for answer in [json!("Yes"), json!({"selection": "Yes"})] {
+            let payload = json!({"answer": answer, "answers": [{"index": 0, "selection": "No"}], "note": "Do not proceed until capacity exists"});
+            assert!(
+                normalize_prompt_resolution_payload(single, &payload).is_err(),
+                "an ambiguous answer must not discard the selection or rationale"
+            );
+        }
+        for payload in [
+            json!({"answers": [{"index": 0, "selection": "Yes", "text": "  Because.\n\nKeep limits.\n"}]}),
+            json!({"answers": [{"index": 0, "selection": "Yes"}], "note": "  Because.\n\nKeep limits.\n"}),
+            json!({"answer": {"selection": "Yes", "text": "  Because.\n\nKeep limits.\n"}}),
+            json!({"answer": {"selections": ["Yes"]}, "note": "  Because.\n\nKeep limits.\n"}),
+        ] {
+            let resolved = normalize_prompt_resolution_payload(single, &payload).unwrap();
+            let answer = &resolved.answers().unwrap().answers()[0];
+            assert_eq!(answer.selections, ["Yes"]);
+            assert_eq!(answer.answer, "Yes\n\n  Because.\n\nKeep limits.\n");
+        }
+        let resolved = normalize_prompt_resolution_payload(
+            &questions(),
+            &json!({"answers": [
+                {"index": 0, "selection": "No", "text": "Not yet"},
+                {"index": 1, "selections": ["A", "B"], "text": "Both are required"}
+            ]}),
+        )
+        .unwrap();
+        assert_eq!(
+            resolved.answers().unwrap().answers()[1].selections,
+            ["A", "B"]
+        );
+        assert!(resolved
+            .render(&questions())
+            .contains("A, B\n\nBoth are required"));
+        for form in ["handled", "moot"] {
+            let payload = json!({form: true, "note": "  Already resolved  "});
+            let (canonical, adjustments) = canonical_prompt_answer_payload(&payload).unwrap();
+            assert_eq!(canonical, payload);
+            assert!(adjustments.is_empty());
+            let resolved = normalize_prompt_resolution_payload(single, &payload).unwrap();
+            assert_eq!(resolved.form(), form);
+            match resolved {
+                PromptResolution::Closed(closure) => {
+                    assert_eq!(closure.note(), Some("Already resolved"))
+                }
+                _ => panic!("a closure note must not become an answer"),
+            }
+        }
     }
 
     #[test]

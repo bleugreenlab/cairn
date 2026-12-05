@@ -5445,7 +5445,11 @@ fn complete_staged_answers(
     }
     let answers = staged
         .into_iter()
-        .map(|(index, answer)| crate::models::question::QuestionAnswer { index, answer })
+        .map(|(index, answer)| crate::models::question::QuestionAnswer {
+            index,
+            answer,
+            selections: Vec::new(),
+        })
         .collect();
     crate::models::question::PromptAnswers::new(question_count, answers).map(Some)
 }

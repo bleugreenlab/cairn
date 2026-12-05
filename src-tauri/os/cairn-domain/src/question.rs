@@ -48,11 +48,14 @@ pub struct Question {
 }
 
 /// One question's answer, keyed by the question's zero-based index in its
-/// prompt. The answer is opaque text: a newline in it is just a character.
+/// prompt. The rendered answer includes any rationale; explicit selections stay
+/// structured so consumers never have to recover a choice from prose.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuestionAnswer {
     pub index: usize,
     pub answer: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selections: Vec<String>,
 }
 
 /// Every question in one prompt answered exactly once, sorted by index.
@@ -272,6 +275,7 @@ impl PromptAnswers {
                 vec![QuestionAnswer {
                     index: 0,
                     answer: text.to_string(),
+                    selections: Vec::new(),
                 }],
             );
         }
@@ -299,17 +303,19 @@ impl PromptAnswers {
             answers.push(QuestionAnswer {
                 index: number - 2,
                 answer: text[body_start..boundary].to_string(),
+                selections: Vec::new(),
             });
             body_start = boundary + header.len();
         }
         answers.push(QuestionAnswer {
             index: question_count - 1,
             answer: text[body_start..].to_string(),
+            selections: Vec::new(),
         });
         Self::new(question_count, answers)
     }
 
-    /// The stored encoding: a JSON array of `{"index", "answer"}` objects.
+    /// The stored encoding: indexed display answers with optional explicit selections.
     pub fn to_stored(&self) -> String {
         serde_json::to_string(&self.answers).expect("question answers always serialize")
     }
@@ -427,6 +433,7 @@ mod tests {
         QuestionAnswer {
             index,
             answer: answer.to_string(),
+            selections: Vec::new(),
         }
     }
 

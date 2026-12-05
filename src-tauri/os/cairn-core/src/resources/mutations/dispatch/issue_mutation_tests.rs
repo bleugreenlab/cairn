@@ -3768,7 +3768,7 @@ async fn question_attribution_fixture() -> (Orchestrator, i32, String) {
         format!(
             "INSERT INTO prompts(id, run_id, job_id, questions, created_at, uri_segment, background) \
              VALUES ('question-attribution', '{run_id}', '{job_id}', \
-             '[{{\"question\":\"Which path?\",\"options\":[],\"multiSelect\":false}}]', 1, 'q-1', 1)"
+             '[{{\"question\":\"Which path?\",\"options\":[{{\"label\":\"Preserve current fleet queue\",\"description\":\"Keep waiting work ordered\"}}],\"multiSelect\":false}}]', 1, 'q-1', 1)"
         ),
     )
     .await;
@@ -3778,12 +3778,13 @@ async fn question_attribution_fixture() -> (Orchestrator, i32, String) {
 #[tokio::test]
 async fn question_resource_patch_names_the_actual_answering_node() {
     let (orch, number, answering_run) = question_attribution_fixture().await;
-    apply_as_run(
+    let mut delivered = orch.prompt_responses.subscribe();
+    let reply = apply_as_run(
         &orch,
         &change_item(
             &format!("cairn://p/cairn/{number}/1/builder/questions/q-1"),
             ChangeMode::Patch,
-            Some(serde_json::json!({"answer": "Use the canonical caller"})),
+            Some(serde_json::json!({"answers": [{"index": 0, "selection": "Preserve current fleet queue"}], "note": "Keep admission constraints.\nDo not reorder waiting work."})),
         ),
         &answering_run,
     )
@@ -3803,6 +3804,27 @@ async fn question_resource_patch_names_the_actual_answering_node() {
         rendered.contains("Resolved resource_patch by cairn://p/cairn/answerer"),
         "the receipt must name the answering node rather than the asker: {rendered}"
     );
+    assert!(reply.contains("Adjusted: `payload.note`"), "{reply}");
+    assert!(reply.contains("payload.answers[0].text"), "{reply}");
+    let expected =
+        "Preserve current fleet queue\n\nKeep admission constraints.\nDo not reorder waiting work.";
+    assert!(
+        rendered.contains(&format!("## Response\n\n{expected}")),
+        "{rendered}"
+    );
+    let (_, delivered) = delivered.try_recv().expect("the asker receives its answer");
+    assert!(delivered.framed.contains(expected), "{}", delivered.framed);
+    let answers = delivered.resolution.answers().unwrap();
+    assert_eq!(
+        answers.answers()[0].selections,
+        ["Preserve current fleet queue"]
+    );
+    assert_eq!(answers.answers()[0].answer, expected);
+    let stored = answers.to_stored();
+    let decoded = crate::models::question::PromptAnswers::decode_stored(&stored)
+        .into_answers(1)
+        .unwrap();
+    assert_eq!(&decoded, answers, "choice metadata survives persistence");
 }
 
 #[tokio::test]

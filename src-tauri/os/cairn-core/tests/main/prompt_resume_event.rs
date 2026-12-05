@@ -161,6 +161,7 @@ async fn answered_write_question_preserves_report_and_opaque_answer() {
         vec![cairn_core::models::question::QuestionAnswer {
             index: 0,
             answer: answer.to_string(),
+            selections: Vec::new(),
         }],
     )
     .unwrap();
