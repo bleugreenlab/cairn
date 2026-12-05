@@ -31,10 +31,13 @@
 //! - **uncovered**: the row did not observe the test (it is new, or main
 //!   skipped it), or no row exists at or before the base.
 //!
-//! Two reads qualify the buckets without moving a failure between them. An
+//! Three reads qualify the buckets without moving a failure between them. An
 //! exact-base row on another platform that failed an unanswered test is cited
 //! as corroboration from that platform, never as this platform's verdict, and
-//! its green is never reused. A test that passed at base and failed on other
+//! its green is never reused. The nearest whole-suite main-chain row on each
+//! other configured platform also supplies its verdict and distance for
+//! unanswered tests, explicitly as context and never as this platform's verdict.
+//! A test that passed at base and failed on other
 //! jobs' recent rows of the same suite is named with those rows, so a reader can
 //! tell a test that fails elsewhere from one that fails only here. A read that
 //! fails leaves its answer unknown, and says so; it never reads as absence.
@@ -121,6 +124,9 @@ pub struct BaseAttribution {
     pub(crate) other_jobs: Vec<OtherJobFailure>,
     /// Why those rows could not be read.
     pub(crate) other_jobs_unread: Option<String>,
+    /// Nearest other-platform rows, qualifying unanswered tests without reuse.
+    pub(crate) nearest_elsewhere: Vec<NearestElsewhere>,
+    pub(crate) nearest_elsewhere_unread: Option<String>,
 }
 
 /// One test's rate of failure on main's recent rows at or before the base.
@@ -184,6 +190,15 @@ pub(crate) struct ElsewhereAtBase {
     pub(crate) platform: String,
     pub(crate) observation: String,
     pub(crate) red: Vec<String>,
+}
+
+/// A nearest whole-suite main-chain row on another configured platform.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NearestElsewhere {
+    pub(crate) platform: String,
+    pub(crate) row: MainRow,
+    pub(crate) tests: Vec<OlderStanding>,
 }
 
 /// Another job's row of the same suite that failed a test that passed at base.
@@ -250,6 +265,9 @@ impl serde::Serialize for BaseAttribution {
             other_jobs: &'a [OtherJobFailure],
             #[serde(skip_serializing_if = "Option::is_none")]
             other_jobs_unread: Option<&'a str>,
+            nearest_elsewhere: &'a [NearestElsewhere],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            nearest_elsewhere_unread: Option<&'a str>,
             accounted_by_base: bool,
             headline: String,
             lines: Vec<AttributionLine>,
@@ -269,6 +287,8 @@ impl serde::Serialize for BaseAttribution {
             elsewhere_unread: self.elsewhere_unread.as_deref(),
             other_jobs: &self.other_jobs,
             other_jobs_unread: self.other_jobs_unread.as_deref(),
+            nearest_elsewhere: &self.nearest_elsewhere,
+            nearest_elsewhere_unread: self.nearest_elsewhere_unread.as_deref(),
             accounted_by_base: self.accounted_by_base(),
             headline: self.headline(),
             lines: self.lines(),
@@ -320,6 +340,8 @@ pub(crate) fn partition(
         elsewhere_unread: None,
         other_jobs: Vec::new(),
         other_jobs_unread: None,
+        nearest_elsewhere: Vec::new(),
+        nearest_elsewhere_unread: None,
     };
     for failure in failures {
         let name = failure.name.clone();
@@ -450,6 +472,14 @@ impl BaseAttribution {
         match elsewhere {
             Ok(rows) => self.red_at_base_elsewhere = rows,
             Err(error) => self.elsewhere_unread = Some(error),
+        }
+        self
+    }
+
+    fn with_nearest_elsewhere(mut self, rows: Result<Vec<NearestElsewhere>, String>) -> Self {
+        match rows {
+            Ok(rows) => self.nearest_elsewhere = rows,
+            Err(error) => self.nearest_elsewhere_unread = Some(error),
         }
         self
     }
@@ -724,6 +754,26 @@ impl BaseAttribution {
                     names(&elsewhere.red)
                 ),
             );
+        }
+        for elsewhere in &self.nearest_elsewhere {
+            let distance = elsewhere.row.commits_before_base.unwrap_or(0);
+            for test in &elsewhere.tests {
+                let verdict = match test.older_row {
+                    OlderOutcome::Passed => "passed it",
+                    OlderOutcome::Failed => "failed it",
+                };
+                push(LineKind::Elsewhere, format!(
+                    "nearest {} row `{}` {distance} {} before base ({}): {} {verdict}, another platform's row and not a {} verdict",
+                    elsewhere.platform, short(&elsewhere.row.commit),
+                    plural(distance, "commit", "commits"), elsewhere.row.observation,
+                    test.name, self.platform,
+                ));
+            }
+        }
+        if let Some(error) = &self.nearest_elsewhere_unread {
+            push(LineKind::Unread, format!(
+                "nearest rows on other platforms could not be read, so corroboration is unknown: {error}"
+            ));
         }
         if let Some(error) = &self.main_rate_unread {
             push(
@@ -1072,6 +1122,40 @@ async fn attribute_lane(
         names,
     )
     .await?;
+    let mut attribution = attribution;
+    let unanswered = attribution.unanswered_at_base();
+    if !unanswered.is_empty() {
+        let platforms = crate::execution::checks::load_checks_contract_at_commit_detailed(
+            Path::new(&coords.repository_path),
+            base,
+        )
+        .await
+        .map_err(|error| format!("{error:?}"));
+        let nearest = match platforms {
+            Ok(contract) => match contract.contract.checks.get(&key.1) {
+                Some(check) => {
+                    nearest_elsewhere(
+                        db,
+                        Ledger {
+                            project_id: &coords.project_id,
+                            project_key: &coords.project_key,
+                            job_id,
+                            check: &key.1,
+                            platform: &platform,
+                        },
+                        base,
+                        chain,
+                        &crate::execution::check_identity::verdict_platforms(check),
+                        &unanswered,
+                    )
+                    .await
+                }
+                None => Err("suite absent from base check contract".to_string()),
+            },
+            Err(error) => Err(error),
+        };
+        attribution = attribution.with_nearest_elsewhere(nearest);
+    }
     let attribution = Some(attribution);
     remember(&ATTRIBUTIONS, key, (Instant::now(), attribution.clone()));
     Ok(attribution)
@@ -1142,6 +1226,132 @@ async fn attribute_on_chain(
         attribution = attribution.with_other_jobs(other);
     }
     Ok(attribution)
+}
+
+/// One bounded candidate read per configured other platform. Only the chosen
+/// row's named tests are probed; plain passes may live in compact pass sets.
+async fn nearest_elsewhere(
+    db: &LocalDb,
+    ledger: Ledger<'_>,
+    base: &str,
+    chain: &MainChain,
+    platforms: &[String],
+    tests: &[String],
+) -> Result<Vec<NearestElsewhere>, String> {
+    use cairn_db::sql::{placeholders, IN_LIST_CHUNK};
+    use cairn_db::turso::Value as SqlValue;
+    let mut result = Vec::new();
+    let mut seen = HashSet::new();
+    for platform in platforms {
+        if platform == ledger.platform || !seen.insert(platform) {
+            continue;
+        }
+        let candidates = db
+            .query_all(
+                format!(
+                    "SELECT o.id, CAST(o.number AS TEXT), o.commit_sha
+                   FROM check_result_observations o
+                  WHERE o.project_id = ?1 AND o.check_name = ?2 AND o.verdict_platform = ?3
+                    AND o.complete = 1 AND o.failure_kind IS NULL AND {PER_TEST_WHOLE_SUITE}
+                    AND (EXISTS (SELECT 1 FROM check_test_results t
+                         WHERE t.observation_id = o.id AND t.status =
+                           CASE WHEN o.verdict = 'passed' THEN 'passed' ELSE 'failed' END)
+                      OR (o.verdict = 'passed' AND EXISTS
+                         (SELECT 1 FROM check_observation_passes p
+                           WHERE p.observation_id = o.id AND p.passed > 0)))
+                  ORDER BY o.ran_at DESC LIMIT 256"
+                ),
+                (
+                    ledger.project_id.to_string(),
+                    ledger.check.to_string(),
+                    platform.clone(),
+                ),
+                |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?)),
+            )
+            .await
+            .map_err(|error| format!("{platform}: {error}"))?;
+        let saturated = candidates.len() == 256;
+        let nearest = candidates
+            .into_iter()
+            .filter_map(|(id, handle, commit)| {
+                chain
+                    .depth(&commit)
+                    .map(|depth| (depth, id, handle, commit))
+            })
+            .min_by_key(|(depth, ..)| *depth);
+        let Some((depth, id, handle, commit)) = nearest else {
+            if saturated {
+                return Err(format!(
+                    "{platform}: bounded candidate scan exhausted; older rows unread"
+                ));
+            }
+            continue;
+        };
+        let mut observed = HashMap::new();
+        for chunk in tests.chunks(IN_LIST_CHUNK - 1) {
+            let params: Vec<SqlValue> = std::iter::once(id.clone())
+                .chain(chunk.iter().cloned())
+                .map(SqlValue::Text)
+                .collect();
+            let rows = db
+                .query_all(
+                    format!(
+                        "SELECT test_id, status FROM check_test_results
+                    WHERE observation_id = ? AND test_id IN ({})
+                      AND status IN ('passed', 'failed')",
+                        placeholders(chunk.len())
+                    ),
+                    params,
+                    |row| Ok((row.text(0)?, row.text(1)?)),
+                )
+                .await
+                .map_err(|error| format!("{platform}: {error}"))?;
+            for (name, status) in rows {
+                observed.insert(
+                    name,
+                    if status == "passed" {
+                        OlderOutcome::Passed
+                    } else {
+                        OlderOutcome::Failed
+                    },
+                );
+            }
+            let passes = crate::execution::checks_main::plain_passes_among(
+                db,
+                ledger.project_id,
+                ledger.check,
+                vec![id.clone()],
+                chunk.to_vec(),
+            )
+            .await
+            .map_err(|error| format!("{platform}: {error}"))?;
+            for (_, name) in passes {
+                observed.insert(name, OlderOutcome::Passed);
+            }
+        }
+        let tests: Vec<OlderStanding> = tests
+            .iter()
+            .filter_map(|name| {
+                observed.get(name).map(|outcome| OlderStanding {
+                    name: name.clone(),
+                    older_row: *outcome,
+                })
+            })
+            .collect();
+        if !tests.is_empty() {
+            result.push(NearestElsewhere {
+                platform: platform.clone(),
+                row: MainRow {
+                    at_base: commit == base,
+                    commit,
+                    observation: observation_uri(ledger.project_key, &handle),
+                    commits_before_base: Some(depth),
+                },
+                tests,
+            });
+        }
+    }
+    Ok(result)
 }
 
 /// How many exact-base rows on other platforms are read, newest first; the
@@ -2009,6 +2219,140 @@ pub(crate) mod tests {
         attribute_on_chain(db, ledger(platform), "base", chain, lane, &names)
             .await
             .unwrap()
+    }
+
+    /// A nearby other-platform pass or red adds context, never attribution.
+    /// Missing rows are absence; failed reads are explicitly unknown.
+    #[tokio::test]
+    async fn nearest_other_platform_rows_qualify_unanswered_tests_without_reuse() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = ledger_db(&temp).await;
+        observe(
+            &db,
+            Observation {
+                id: "mac-stale",
+                commit: "c58",
+                platform: "macos",
+                job: "main:p",
+                cadence: "main",
+                ran_at: 1,
+                tests: &[("pass", "passed", ""), ("red", "passed", "")],
+            },
+        )
+        .await;
+        observe(
+            &db,
+            Observation {
+                id: "linux-near",
+                commit: "c1",
+                platform: "linux",
+                job: "main:p",
+                cadence: "main",
+                ran_at: 2,
+                tests: &[
+                    ("pass", "passed", ""),
+                    ("red", "failed", "boom"),
+                    ("unrequested", "failed", "boom"),
+                ],
+            },
+        )
+        .await;
+        // A newer timestamp on an older tree must not win; nor may a row
+        // after the base, or a platform outside the configured list.
+        for (id, commit, platform, ran_at) in [
+            ("linux-old", "c2", "linux", 3),
+            ("linux-tip", "tip", "linux", 4),
+            ("windows-base", "base", "windows", 5),
+        ] {
+            observe(
+                &db,
+                Observation {
+                    id,
+                    commit,
+                    platform,
+                    job: "main:p",
+                    cadence: "main",
+                    ran_at,
+                    tests: &[("pass", "failed", "boom")],
+                },
+            )
+            .await;
+        }
+        let chain = chain(58);
+        let lane = failures(&["pass", "red"]);
+        let attribution = attribute(&db, "macos", &chain, &lane).await;
+        let platforms = names(&["macos", "linux", "freebsd"]);
+        let nearest = nearest_elsewhere(
+            &db,
+            ledger("macos"),
+            "base",
+            &chain,
+            &platforms,
+            &attribution.unanswered_at_base(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(nearest.len(), 1);
+        assert_eq!(nearest[0].row.commit, "c1");
+        assert_eq!(nearest[0].row.commits_before_base, Some(1));
+        let attribution = attribution.with_nearest_elsewhere(Ok(nearest));
+        assert_eq!(
+            attribution.headline(),
+            "2 unattributed (base unobserved on macos)"
+        );
+        assert!(!attribution.accounted_by_base());
+        assert!(attribution.green_at_base.is_empty() && attribution.red_at_base.is_empty());
+        let lines = texts(&attribution);
+        assert!(lines[0].contains("58 commits older"));
+        for (name, verdict) in [("pass", "passed it"), ("red", "failed it")] {
+            assert!(lines.iter().any(|line| line == &format!(
+                "nearest linux row `c1` 1 commit before base (cairn://p/cairn/check-observations/2): {name} {verdict}, another platform's row and not a macos verdict"
+            )), "{lines:?}");
+        }
+        let json = serde_json::to_value(&attribution).unwrap();
+        assert_eq!(json["nearestElsewhere"][0]["row"]["commitsBeforeBase"], 1);
+        assert_eq!(
+            json["nearestElsewhere"][0]["tests"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(json["lines"].as_array().unwrap().len(), lines.len());
+
+        let absent = nearest_elsewhere(
+            &db,
+            ledger("macos"),
+            "base",
+            &chain,
+            &names(&["freebsd"]),
+            &names(&["pass"]),
+        )
+        .await
+        .unwrap();
+        assert!(absent.is_empty());
+        // The same database still exists, but the ledger read now fails.
+        db.execute_script("DROP TABLE check_test_results;")
+            .await
+            .unwrap();
+        let unread = nearest_elsewhere(
+            &db,
+            ledger("macos"),
+            "base",
+            &chain,
+            &platforms,
+            &names(&["pass"]),
+        )
+        .await;
+        assert!(unread.is_err());
+        let unknown = attribution.with_nearest_elsewhere(unread);
+        assert!(texts(&unknown)
+            .iter()
+            .any(|line| line.contains("corroboration is unknown")));
+        assert_eq!(
+            unknown.headline(),
+            "2 unattributed (base unobserved on macos)"
+        );
     }
 
     /// The cairn/6168 specimen: macOS's newest row is 256 commits before the
