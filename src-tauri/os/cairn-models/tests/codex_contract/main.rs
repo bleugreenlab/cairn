@@ -72,6 +72,7 @@ contract!(
     error_notification_fatal,
     error_notification_capacity,
     mcp_tool_call_items,
+    cairn_only_thread_offers_only_cairn,
     no_egress_at_startup,
     no_ignored_config_warnings,
     protocol_surface,

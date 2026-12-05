@@ -182,6 +182,7 @@ pub(in crate::backends) fn session_config(model: &str) -> SessionConfig {
         output_schema: None,
         prompt_profile: Default::default(),
         is_ephemeral_call: false,
+        held_at_gate: false,
     }
 }
 

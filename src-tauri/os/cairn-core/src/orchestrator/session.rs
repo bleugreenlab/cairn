@@ -2632,7 +2632,9 @@ pub fn start_agent_session(
     // process passes (`startup_readiness` pins that), and the bearer below is
     // its first credential. A run on no generation's issue is marked nothing
     // and behaves ordinarily; a ledger that cannot be written refuses the start.
-    {
+    // The same marker decides the session's launch shape: a backend that
+    // narrows its tools for a gate-held run does so from `held_at_gate`.
+    let held_at_gate = {
         let issue_ids: Vec<&str> = db_context.run_issue_id.iter().map(String::as_str).collect();
         run_db_blocking(|| {
             super::inference_generate::scope::mark_run(
@@ -2642,8 +2644,9 @@ pub fn start_agent_session(
                 &issue_ids,
             )
         })
-        .map_err(|error| format!("run {run_id}: generation scope marker: {error}"))?;
-    }
+        .map_err(|error| format!("run {run_id}: generation scope marker: {error}"))?
+        .is_some()
+    };
     let mcp = crate::config::mcp_setup::runner_stdio_attachment(orch, Some(home_uri.as_str()));
     let mcp_bearer = Some(crate::mcp::run_bearer::bearer_for_attachment(
         orch, &mcp, run_id, &home_uri,
@@ -3208,6 +3211,7 @@ pub fn start_agent_session(
         // Only the calls path passes `constrain_output_natively = true`, so this
         // flags a node-less ephemeral call (CAIRN-2549). Codex pools these.
         is_ephemeral_call: constrain_output_natively,
+        held_at_gate,
     };
 
     let mut event =

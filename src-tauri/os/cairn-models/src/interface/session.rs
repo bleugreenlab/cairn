@@ -340,6 +340,9 @@ pub struct CodexSpec {
     /// A Codex-native tool the thread is given back. Only a tool-free thread
     /// (`SessionSpec::mcp` is `None`) takes one.
     pub native_tools: CodexNativeTools,
+    /// How far a thread carrying Cairn's server may reach beyond it, on
+    /// every start, resume, and fork of the thread.
+    pub tool_scope: CodexToolScope,
     /// The first turn's text when a resumed thread is gone and a fresh one is
     /// rebuilt from Cairn's transcript. Asked only on that fallback; `None`
     /// keeps the original message.
@@ -353,6 +356,7 @@ impl fmt::Debug for CodexSpec {
             .field("service_tier", &self.service_tier)
             .field("native_goal", &self.native_goal)
             .field("native_tools", &self.native_tools)
+            .field("tool_scope", &self.tool_scope)
             .finish_non_exhaustive()
     }
 }
@@ -402,6 +406,25 @@ pub enum CodexNativeTools {
     /// Codex's built-in image generation (`image_gen.imagegen`), for an image
     /// worker: see `cairn_models::image::codex`.
     ImageGeneration,
+}
+
+/// How far a Codex thread that carries Cairn's server reaches beyond it.
+///
+/// Cairn's Codex home already removes the native shell, `apply_patch`,
+/// subagents, apps, plugins, and image generation from every thread. What it
+/// leaves on is Codex's own reach that does not run a command: `view_image`,
+/// which reads image files from the machine, and hosted web search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CodexToolScope {
+    /// Everything Cairn's Codex home leaves on.
+    #[default]
+    Ordinary,
+    /// Cairn's server is the thread's only reach into a machine, a file, or
+    /// the network: the thread is opened with
+    /// [`crate::session::codex::params::cairn_only_thread_config`] on top of
+    /// the home. For a session whose scope Cairn's resource gate alone
+    /// enforces.
+    CairnOnly,
 }
 
 /// What the thread's native goal should be once it is open.

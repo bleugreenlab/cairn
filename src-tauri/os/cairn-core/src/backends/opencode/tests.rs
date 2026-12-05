@@ -386,6 +386,7 @@ fn config_with(
         output_schema,
         prompt_profile: Default::default(),
         is_ephemeral_call: false,
+        held_at_gate: false,
     }
 }
 

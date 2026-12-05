@@ -488,6 +488,12 @@ impl SessionProvider for RecordingCodex {
         let ProviderSpec::Codex(codex) = &spec.provider else {
             panic!("a Codex launch opened a {:?}", spec.provider);
         };
+        if codex.tool_scope == cairn_models::interface::session::CodexToolScope::CairnOnly {
+            self.0.record(match codex.server {
+                CodexServer::Dedicated { .. } => "codex:cairn_only:dedicated",
+                CodexServer::Shared(_) => "codex:cairn_only:shared",
+            });
+        }
         let (client, notifications) = match &codex.server {
             CodexServer::Dedicated { router, .. } => {
                 self.0.record("codex:dedicated");
@@ -974,6 +980,7 @@ pub(crate) fn config(
         output_schema: None,
         prompt_profile: Default::default(),
         is_ephemeral_call: ephemeral,
+        held_at_gate: false,
     }
 }
 
@@ -1287,6 +1294,35 @@ async fn every_catalog_provider_launches_through_the_facet() {
     .unwrap()
     .unwrap();
     recorder.wait_for("codex:shared");
+
+    // A run held at Cairn's gate opens Cairn-only on its own server and on the
+    // pool alike; no ordinary launch above did.
+    assert!(
+        !recorder.saw("codex:cairn_only:dedicated") && !recorder.saw("codex:cairn_only:shared"),
+        "an ordinary Codex launch opened Cairn-only"
+    );
+    for (run, ephemeral, opened) in [
+        ("run-codex-held", false, "codex:cairn_only:dedicated"),
+        ("run-codex-held-call", true, "codex:cairn_only:shared"),
+    ] {
+        let session = format!("session-{run}");
+        seed_run(&orch, run, &session).await;
+        let mut held = config(run, &session, "gpt-coverage", ephemeral);
+        held.held_at_gate = true;
+        let held_orch = orch.clone();
+        tokio::task::spawn_blocking(move || {
+            launch::start_session(
+                &held_orch,
+                "codex",
+                backend_for_name(Some("codex")).as_ref(),
+                held,
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        recorder.wait_for(opened);
+    }
 
     // Live sessions report their launch facts, not a database guess.
     assert_eq!(

@@ -21,8 +21,8 @@ use cairn_models::codex::app_server::AppServerClient;
 use cairn_models::codex::thread_router::{Scoped, ThreadRouter};
 use cairn_models::interface::session::{
     ApprovalMode, Cli, CodexModels, CodexNativeTools, CodexServer, CodexSessionProvider, CodexSpec,
-    LaunchedSession, NativeGoal, ProviderSpec, Secret, SecretEnv, ServerLaunch, SessionError,
-    SessionEvents, SessionHost, SessionProvider, SessionSpec, SessionStart,
+    CodexToolScope, LaunchedSession, NativeGoal, ProviderSpec, Secret, SecretEnv, ServerLaunch,
+    SessionError, SessionEvents, SessionHost, SessionProvider, SessionSpec, SessionStart,
 };
 use cairn_models::managed::agy::AGY;
 use cairn_models::managed::claude::CLAUDE;
@@ -55,7 +55,7 @@ const PROVIDER_KEY_ENV: &str = "CONTRACT_PROVIDER_KEY";
 /// A `models_cache.json` for the home, so `write_codex_config` builds its
 /// hardened catalog without a signed-in model refresh. One entry, carrying
 /// every field Codex's `ModelInfo` requires.
-const MODELS_CACHE: &str = r#"{"fetched_at":"2026-10-18T00:00:00Z","client_version":"0.0.0","models":[{"slug":"fake-model","display_name":"Contract fake","description":"The codex-contract suite's fake provider model","default_reasoning_level":"low","supported_reasoning_levels":[{"effort":"low","description":"low"}],"shell_type":"shell_command","visibility":"list","supported_in_api":true,"base_instructions":"You are the codex-contract fake model.","priority":1,"availability_nux":null,"upgrade":null,"support_verbosity":false,"default_verbosity":null,"apply_patch_tool_type":null,"truncation_policy":{"mode":"tokens","limit":10000},"context_window":258400,"experimental_supported_tools":[]}]}"#;
+const MODELS_CACHE: &str = r#"{"fetched_at":"2026-10-18T00:00:00Z","client_version":"0.0.0","models":[{"slug":"fake-model","display_name":"Contract fake","description":"The codex-contract suite's fake provider model","default_reasoning_level":"low","supported_reasoning_levels":[{"effort":"low","description":"low"}],"shell_type":"shell_command","visibility":"list","supported_in_api":true,"base_instructions":"You are the codex-contract fake model.","priority":1,"availability_nux":null,"upgrade":null,"support_verbosity":false,"default_verbosity":null,"apply_patch_tool_type":"freeform","truncation_policy":{"mode":"tokens","limit":10000},"context_window":258400,"experimental_supported_tools":[]}]}"#;
 
 /// A failed contract case, named so a gate negative can prove which case it
 /// turned red.
@@ -474,6 +474,7 @@ pub struct Open {
     pub model: Option<String>,
     pub cwd: Option<PathBuf>,
     pub shared: bool,
+    pub scope: CodexToolScope,
 }
 
 impl Open {
@@ -489,7 +490,13 @@ impl Open {
             model: Some(FAKE_MODEL.to_string()),
             cwd: None,
             shared: false,
+            scope: CodexToolScope::Ordinary,
         }
+    }
+
+    pub fn scope(mut self, scope: CodexToolScope) -> Self {
+        self.scope = scope;
+        self
     }
 
     pub fn mcp(mut self, servers: McpServers) -> Self {
@@ -920,6 +927,7 @@ impl ContractEnv {
                 service_tier: None,
                 native_goal: open.goal,
                 native_tools: CodexNativeTools::None,
+                tool_scope: open.scope,
                 resume_fallback: Some(Box::new(|| Some("contract transcript".to_string()))),
             }),
         };

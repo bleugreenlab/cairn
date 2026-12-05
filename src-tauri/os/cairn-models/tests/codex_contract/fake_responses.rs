@@ -88,7 +88,8 @@ pub struct Served {
     /// The last few thousand characters of the request's `input`, where the
     /// previous tool call's output arrives.
     pub input_tail: String,
-    /// Every tool name the request offered, nested namespaces included.
+    /// Every tool name the request offered, nested namespaces included, and
+    /// each hosted tool's type.
     pub tools: Vec<String>,
 }
 
@@ -184,10 +185,14 @@ fn usage() -> Value {
 }
 
 /// Every tool in a Responses `tools` array. A tool nested in a namespace entry
-/// (how Codex offers an MCP server's tools) is named `namespace/tool`.
+/// (how Codex offers an MCP server's tools) is named `namespace/tool`; a
+/// hosted tool, which has no name (`web_search`), by its type.
 fn tool_names(tools: &Value, namespace: Option<&str>, into: &mut Vec<String>) {
     for tool in tools.as_array().into_iter().flatten() {
-        let name = tool.get("name").and_then(Value::as_str);
+        let name = tool
+            .get("name")
+            .or_else(|| tool.get("type"))
+            .and_then(Value::as_str);
         match tool.get("tools") {
             Some(nested) => tool_names(nested, name, into),
             None => {

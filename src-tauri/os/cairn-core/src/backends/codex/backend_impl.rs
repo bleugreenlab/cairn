@@ -15,8 +15,9 @@ use crate::orchestrator::Orchestrator;
 use cairn_models::codex::token_requests::renew_for_launch;
 use cairn_models::codex::tokens::{find_codex_oauth_account_id, CodexAuthState};
 use cairn_models::interface::session::{
-    Cli, CodexModels, CodexNativeTools, CodexServer, CodexSpec, NativeGoal, ProviderSpec, Secret,
-    SecretEnv, ServerLaunch, SessionError, SessionEvents, SessionHost, SessionSpec, SessionStart,
+    Cli, CodexModels, CodexNativeTools, CodexServer, CodexSpec, CodexToolScope, NativeGoal,
+    ProviderSpec, Secret, SecretEnv, ServerLaunch, SessionError, SessionEvents, SessionHost,
+    SessionSpec, SessionStart,
 };
 use cairn_models::managed::codex::CODEX;
 use cairn_models::managed::ManagedToolStatus;
@@ -168,6 +169,17 @@ fn codex_login(
     }
 }
 
+/// The tool scope every Codex thread of `config`'s session opens in, on its
+/// own server or the pool. A run held at Cairn's gate gets the Cairn-only
+/// thread [`CodexBackend::native_tools_removed`] answers for.
+fn tool_scope(config: &SessionConfig) -> CodexToolScope {
+    if config.held_at_gate {
+        CodexToolScope::CairnOnly
+    } else {
+        CodexToolScope::Ordinary
+    }
+}
+
 fn native_goal(config: &SessionConfig) -> NativeGoal {
     if config.clear_native_goal {
         NativeGoal::Clear
@@ -249,16 +261,17 @@ impl AgentBackend for CodexBackend {
         ]
     }
 
-    /// A Codex thread that carries Cairn's server keeps its native shell and
-    /// `apply_patch`: the allow-list above governs approval, not which tools
-    /// exist, and the only thread shape that drops them (`tool_free`: no
-    /// environment, every MCP server disabled) drops Cairn's server too.
+    /// Every thread of a run held at Cairn's gate opens Cairn-only
+    /// ([`tool_scope`]), on its own server or the pool, at start, resume and
+    /// fork. Cairn's Codex home removes the native shell and `apply_patch`
+    /// from every thread; the Cairn-only scope also removes `view_image` and
+    /// hosted web search. What such a thread is still offered (its MCP
+    /// servers' tools, their resource readers, its own goal tools and
+    /// `request_user_input`) reaches no machine, file or network, and the
+    /// codex-contract case `cairn_only_thread_offers_only_cairn` holds the
+    /// pinned Codex to exactly that list.
     fn native_tools_removed(&self) -> Result<(), String> {
-        Err(
-            "Codex keeps its native shell and apply_patch tools on every thread that carries \
-             Cairn's server; only a tool-free one-shot thread drops them"
-                .to_string(),
-        )
+        Ok(())
     }
 
     fn start_session(
@@ -442,6 +455,7 @@ impl AgentBackend for CodexBackend {
                 service_tier: config.service_tier.clone(),
                 native_goal: native_goal(&config),
                 native_tools: CodexNativeTools::None,
+                tool_scope: tool_scope(&config),
                 resume_fallback: Some(resume_fallback),
             }),
         };
@@ -633,6 +647,7 @@ impl AgentBackend for CodexBackend {
                     service_tier: extras.service_tier,
                     native_goal: NativeGoal::Leave,
                     native_tools: CodexNativeTools::None,
+                    tool_scope: CodexToolScope::Ordinary,
                     resume_fallback: None,
                 }),
             };
@@ -1033,6 +1048,7 @@ fn start_pooled_call(config: SessionConfig, orch: &Orchestrator) -> Result<(), S
             service_tier: config.service_tier.clone(),
             native_goal: NativeGoal::Leave,
             native_tools: CodexNativeTools::None,
+            tool_scope: tool_scope(&config),
             resume_fallback: None,
         }),
     };
@@ -1255,6 +1271,25 @@ mod tests {
             "the dedicated host refuses through the same seam"
         );
         assert_eq!(spawner.spawn_count(), 0);
+    }
+
+    /// Codex answers that it removes native tools, and the answer holds only
+    /// because a gate-held session is the one that opens Cairn-only; every
+    /// other session keeps the ordinary thread.
+    #[test]
+    fn codex_removes_native_tools_exactly_for_a_gate_held_session() {
+        assert!(CodexBackend.native_tools_removed().is_ok());
+        for ephemeral in [false, true] {
+            let mut config = crate::orchestrator::launch_coverage_tests::config(
+                "run-1",
+                "session-1",
+                "gpt-test",
+                ephemeral,
+            );
+            assert_eq!(tool_scope(&config), CodexToolScope::Ordinary);
+            config.held_at_gate = true;
+            assert_eq!(tool_scope(&config), CodexToolScope::CairnOnly);
+        }
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use cairn_domain::Model;
 use serde_json::Value;
 
-use crate::interface::session::{ApprovalMode, CodexNativeTools};
+use crate::interface::session::{ApprovalMode, CodexNativeTools, CodexToolScope};
 
 /// Codex's `approvalPolicy` for an approval mode. Cairn's verb handlers make
 /// the user-facing fence decision; this only stops Codex asking on its own.
@@ -117,6 +117,53 @@ fn insert_effort_override(
             serde_json::json!(effort),
         );
     }
+}
+
+/// The per-thread `config` a [`CodexToolScope::CairnOnly`] thread opens with,
+/// on top of Cairn's Codex home.
+///
+/// What each line removes, measured on the pinned Codex by the codex-contract
+/// case `cairn_only_thread_offers_only_cairn`:
+///
+/// - `features.view_image`: Codex's `view_image` reads an image file from the
+///   machine. It is stable and on by default, and the home leaves it on.
+/// - `web_search`: hosted web search, reaching the network outside Cairn's
+///   gate.
+/// - `features.shell_tool`, `features.unified_exec`: the native shell, which
+///   the home already turns off. Restated so this scope does not rest on the
+///   home's `[features]` alone.
+///
+/// `apply_patch` has no thread switch: Codex offers it exactly when the turn's
+/// model declares an `apply_patch_tool_type`, so only the model catalog the
+/// home hardens removes it, for every thread of every Cairn Codex process
+/// (`super::home`).
+pub fn cairn_only_thread_config() -> serde_json::Map<String, Value> {
+    serde_json::Map::from_iter([
+        ("features.shell_tool".to_string(), serde_json::json!(false)),
+        (
+            "features.unified_exec".to_string(),
+            serde_json::json!(false),
+        ),
+        ("features.view_image".to_string(), serde_json::json!(false)),
+        ("web_search".to_string(), serde_json::json!("disabled")),
+    ])
+}
+
+/// `params` (a `thread/start`, `thread/resume` or `thread/fork`) opened in
+/// `scope`. Codex applies a thread's `config` on each of the three, so a
+/// resumed or forked thread is held to the scope its start was.
+pub fn scoped_thread_params(mut params: Value, scope: CodexToolScope) -> Value {
+    if scope == CodexToolScope::CairnOnly {
+        let config = params
+            .as_object_mut()
+            .expect("thread params are an object")
+            .entry("config")
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if let Value::Object(config) = config {
+            config.extend(cairn_only_thread_config());
+        }
+    }
+    params
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -537,6 +584,68 @@ mod tests {
 
         assert_eq!(params["baseInstructions"], "BASE");
         assert!(params.get("developerInstructions").is_none());
+    }
+
+    /// A Cairn-only thread carries every disabling key on start, resume and
+    /// fork, beside the keys it already had; an ordinary one carries none.
+    #[test]
+    fn a_cairn_only_thread_carries_the_disabling_keys_on_every_open() {
+        let start = build_thread_start_params(
+            "/tmp/worktree",
+            "on-request",
+            "workspace-write",
+            Some("gpt-test"),
+            Some("high"),
+            None,
+            "BASE",
+            None,
+            false,
+            &["cairn".to_string()],
+            CodexNativeTools::None,
+        );
+        let resume = build_thread_resume_params(
+            "thread-1",
+            "/tmp/worktree",
+            "on-request",
+            "workspace-write",
+            Some("gpt-test"),
+            Some("high"),
+            None,
+            "BASE",
+            None,
+        );
+        let fork = build_thread_fork_params(
+            "thread-1",
+            "/tmp/worktree",
+            "on-request",
+            "workspace-write",
+            Some("gpt-test"),
+            Some("high"),
+            None,
+            "BASE",
+            None,
+        );
+        for ordinary in [start, resume, fork] {
+            let scoped = scoped_thread_params(ordinary.clone(), CodexToolScope::CairnOnly);
+            assert_eq!(scoped["config"]["features.shell_tool"], false);
+            assert_eq!(scoped["config"]["features.unified_exec"], false);
+            assert_eq!(scoped["config"]["features.view_image"], false);
+            assert_eq!(scoped["config"]["web_search"], "disabled");
+            // Nothing the ordinary open carried is lost.
+            for (key, value) in ordinary["config"].as_object().unwrap() {
+                assert_eq!(&scoped["config"][key], value, "{key}");
+            }
+            assert_eq!(
+                scoped_thread_params(ordinary.clone(), CodexToolScope::Ordinary),
+                ordinary
+            );
+            for key in cairn_only_thread_config().keys() {
+                assert!(ordinary["config"].get(key).is_none(), "{key}");
+            }
+        }
+        // A params object with no config yet gains one.
+        let bare = scoped_thread_params(serde_json::json!({}), CodexToolScope::CairnOnly);
+        assert_eq!(bare["config"], Value::Object(cairn_only_thread_config()));
     }
 
     fn key_names(params: &Value) -> Vec<&str> {

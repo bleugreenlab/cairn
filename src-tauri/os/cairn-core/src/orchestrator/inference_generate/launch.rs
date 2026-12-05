@@ -125,8 +125,8 @@ fn native_tools_refusal(model: &str, backend: &str) -> Option<String> {
                 "the generation's agent would run {model} on {backend}, and {why}. Its scope is \
                  enforced at Cairn's resource gate, so it may not keep tools that reach the \
                  machine around it. Give the Inference Profiler agent a model whose backend \
-                 removes them (Claude does) and start the generation again; Cairn does not \
-                 substitute another model."
+                 removes them (Claude and Codex do) and start the generation again; Cairn does \
+                 not substitute another model."
             )
         })
 }
@@ -1220,18 +1220,18 @@ mod tests {
     }
 
     /// One test per backend that can serve an agent session: Claude's launch
-    /// removes its built-ins (`--tools ""`), so it runs the agent; Codex keeps
-    /// shell and apply_patch on a thread with Cairn's server, so it is refused
-    /// by name, without another model put in its place; a backend that has not
-    /// shown the removal is refused too.
+    /// removes its built-ins (`--tools ""`) and Codex opens a gate-held run's
+    /// thread Cairn-only, so both run the agent; agy keeps helpers of its
+    /// own, so it is refused by name, without another model put in its
+    /// place; a backend that has not shown the removal is refused too.
     #[test]
     fn only_a_backend_that_removes_native_tools_runs_the_generations_agent() {
         assert_eq!(native_tools_refusal("opus", "claude"), None);
+        assert_eq!(native_tools_refusal("gpt-5.6-sol", "codex"), None);
 
-        let codex = native_tools_refusal("gpt-5.6-sol", "codex").expect("codex is refused");
-        assert!(codex.contains("gpt-5.6-sol on codex"), "{codex}");
-        assert!(codex.contains("apply_patch"), "{codex}");
-        assert!(codex.contains("does not substitute"), "{codex}");
+        let agy = native_tools_refusal("gemini-4-neon-high", "agy").expect("agy is refused");
+        assert!(agy.contains("gemini-4-neon-high on agy"), "{agy}");
+        assert!(agy.contains("does not substitute"), "{agy}");
 
         for backend in [
             "openrouter",
@@ -1503,7 +1503,7 @@ mod tests {
         insert_generation(&db, &starting("exec-1")).await.unwrap();
         assert!(issue_comments(&db).await.is_empty());
 
-        assert!(admit_as(&db, "j-agent", "codex").await.is_err());
+        assert!(admit_as(&db, "j-agent", "agy").await.is_err());
         assert_eq!(current(&db).await.state, LAUNCH_FAILED);
         let notes = issue_comments(&db).await;
         assert_eq!(notes.len(), 1, "{notes:?}");
@@ -1513,11 +1513,11 @@ mod tests {
             "{}",
             notes[0]
         );
-        assert!(notes[0].contains("codex"), "{}", notes[0]);
+        assert!(notes[0].contains("agy"), "{}", notes[0]);
         assert!(!notes[0].contains("regenerated"), "{}", notes[0]);
 
         // Ended already: a later refusal ends nothing and notes nothing.
-        assert!(admit_as(&db, "j-agent", "codex").await.is_err());
+        assert!(admit_as(&db, "j-agent", "agy").await.is_err());
         assert_eq!(issue_comments(&db).await.len(), 1);
     }
 
@@ -1584,29 +1584,29 @@ mod tests {
 
     #[tokio::test]
     async fn a_backend_that_keeps_native_tools_ends_a_starting_generation_and_never_binds() {
-        let db = seeded("generation-bind-codex").await;
+        let db = seeded("generation-bind-agy").await;
         insert_generation(&db, &starting("exec-1")).await.unwrap();
 
-        let refusal = admit_as(&db, "j-agent", "codex").await.unwrap_err();
-        assert!(refusal.contains("apply_patch"), "{refusal}");
+        let refusal = admit_as(&db, "j-agent", "agy").await.unwrap_err();
+        assert!(refusal.contains("native shell"), "{refusal}");
         let ended = current(&db).await;
         assert_eq!(ended.state, LAUNCH_FAILED);
         assert_eq!(ended.job_id, "");
         assert!(ended.outcome.unwrap()["reason"]
             .as_str()
             .unwrap()
-            .contains("codex"));
+            .contains("agy"));
         // Ended, it binds nothing afterwards either.
         assert!(admit_as(&db, "j-agent", "claude").await.is_err());
     }
 
     #[tokio::test]
     async fn a_bound_agent_moved_onto_a_backend_with_native_tools_is_refused_at_relaunch() {
-        let db = seeded("generation-relaunch-codex").await;
+        let db = seeded("generation-relaunch-agy").await;
         insert_generation(&db, &starting("exec-1")).await.unwrap();
         admit_as(&db, "j-agent", "claude").await.unwrap();
 
-        assert!(admit_as(&db, "j-agent", "codex").await.is_err());
+        assert!(admit_as(&db, "j-agent", "agy").await.is_err());
         // Refused, not rebound or ended: its lifecycle is the generation's own.
         let generation = current(&db).await;
         assert_eq!(

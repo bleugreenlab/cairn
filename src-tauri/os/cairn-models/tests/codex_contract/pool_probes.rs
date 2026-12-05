@@ -259,7 +259,7 @@ fn alive(pid: u64) -> bool {
 }
 
 /// Poll the attached child for exit, which also reaps it.
-fn exits_within(client: &Arc<AppServerClient>, within: Duration) -> bool {
+pub(crate) fn exits_within(client: &Arc<AppServerClient>, within: Duration) -> bool {
     let deadline = Instant::now() + within;
     loop {
         let exited = client

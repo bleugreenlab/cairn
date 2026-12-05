@@ -6,7 +6,7 @@
 
 use std::time::{Duration, Instant};
 
-use cairn_models::interface::session::CodexNativeTools;
+use cairn_models::interface::session::{CodexNativeTools, CodexToolScope};
 use cairn_models::managed::codex::CODEX;
 use cairn_models::managed::parse_cli_version;
 use cairn_models::session::codex::params::{
@@ -700,6 +700,141 @@ pub fn mcp_tool_call_items(env: &ContractEnv) -> CaseResult {
     let unsupported = stream.unsupported_requests();
     c.that(unsupported.is_empty(), || {
         format!("Codex sent server requests Cairn has no handler for: {unsupported:?} (supported: {SUPPORTED_SERVER_REQUESTS:?})")
+    })?;
+    env.no_egress(c)
+}
+
+/// The Codex-native tools a Cairn-only thread is still offered beside its MCP
+/// servers' own, measured on 0.174.0. None reaches a machine, a file, or the
+/// network: the resource tools read only what the thread's own MCP servers
+/// publish, the goal tools keep the thread's own native goal (Cairn turns
+/// `goals` on deliberately), and `request_user_input` asks the app-server's
+/// client, which is Cairn.
+const CAIRN_ONLY_NATIVE: &[&str] = &[
+    "list_mcp_resources",
+    "list_mcp_resource_templates",
+    "read_mcp_resource",
+    "get_goal",
+    "create_goal",
+    "update_goal",
+    "request_user_input",
+];
+
+/// A scope-restricted agent's thread ([`CodexToolScope::CairnOnly`]) is
+/// offered its MCP servers' tools and nothing of Codex's that reaches past
+/// them: no shell (`exec_command`, `write_stdin`, `shell_command`), no
+/// `apply_patch`, no `view_image`, no hosted web search. Held on the thread's
+/// start and on its cold resume in a fresh app-server, the way a restricted
+/// agent comes back after a restart. The fake model declares
+/// `apply_patch_tool_type`, so the hardened catalog is what removes it.
+///
+/// Anything offered that is neither an MCP tool nor in [`CAIRN_ONLY_NATIVE`]
+/// is red, so a native tool a later Codex adds fails this lane until it is
+/// judged. An ordinary thread on the same server must still be offered
+/// `view_image` and `web_search` and no shell or `apply_patch`: the first is
+/// the evidence the scope, not this Codex, removed them; the second, that
+/// Cairn's home removes the shell and `apply_patch` from every thread.
+pub fn cairn_only_thread_offers_only_cairn(env: &ContractEnv) -> CaseResult {
+    let c = Check("cairn_only_thread_offers_only_cairn");
+    let mcp = fixture_mcp();
+    let offered = |stream: &mut Stream, session: &mut Session| {
+        let before = env.fake.served().len();
+        run_turn(c, stream, session, "hello")?;
+        Ok::<Vec<String>, crate::env::CaseFailure>(
+            env.fake
+                .served()
+                .into_iter()
+                .skip(before)
+                .flat_map(|served| served.tools)
+                .collect(),
+        )
+    };
+    let client = c.setup(env.launch(Some(&mcp), None), "starting the app-server")?;
+    let mut stream = env.stream(&client);
+    let mut ordinary = c.ok(
+        env.open(&client, Open::new().mcp(mcp.clone())),
+        "opening an ordinary thread",
+    )?;
+    let ordinary_tools = offered(&mut stream, &mut ordinary)?;
+    let mut scoped = c.ok(
+        env.open(
+            &client,
+            Open::new()
+                .mcp(mcp.clone())
+                .scope(CodexToolScope::CairnOnly),
+        ),
+        "opening a Cairn-only thread",
+    )?;
+    let scoped_tools = offered(&mut stream, &mut scoped)?;
+    let thread = scoped.thread_id.clone();
+    // A restart leaves no server holding the thread: Codex refuses a second
+    // writer while the first lives.
+    client.shutdown();
+    c.that(
+        crate::pool_probes::exits_within(&client, Duration::from_secs(10)),
+        || "the first app-server did not exit within 10 s of being stopped".to_string(),
+    )?;
+
+    let fresh = c.setup(
+        env.launch(Some(&mcp), None),
+        "starting a second app-server for the cold resume",
+    )?;
+    let mut fresh_stream = env.stream(&fresh);
+    let mut resumed = c.ok(
+        env.open(
+            &fresh,
+            Open::new()
+                .mcp(mcp.clone())
+                .scope(CodexToolScope::CairnOnly)
+                .resume(&thread),
+        ),
+        "resuming the Cairn-only thread on a fresh app-server",
+    )?;
+    c.that(resumed.thread_id == thread, || {
+        format!(
+            "the resume of {thread} fell back to a new thread {}, so it proves nothing about a resume",
+            resumed.thread_id
+        )
+    })?;
+    let resumed_tools = offered(&mut fresh_stream, &mut resumed)?;
+    eprintln!(
+        "CAIRN_ONLY ordinary={ordinary_tools:?}\nCAIRN_ONLY started={scoped_tools:?}\nCAIRN_ONLY resumed={resumed_tools:?}"
+    );
+
+    let is_mcp = |tool: &String| tool.contains("fixture");
+    for (open, tools) in [("start", &scoped_tools), ("resume", &resumed_tools)] {
+        c.that(
+            tools
+                .iter()
+                .any(|tool| is_mcp(tool) && tool.contains("echo")),
+            || format!("the Cairn-only {open} was not offered its MCP server's tools: {tools:?}"),
+        )?;
+        let beyond: Vec<&String> = tools
+            .iter()
+            .filter(|tool| !is_mcp(tool) && !CAIRN_ONLY_NATIVE.contains(&tool.as_str()))
+            .collect();
+        c.that(beyond.is_empty(), || {
+            format!("the Cairn-only {open} was offered Codex-native tools beyond its MCP servers: {beyond:?} (all: {tools:?})")
+        })?;
+    }
+    c.that(
+        ["view_image", "web_search"]
+            .iter()
+            .all(|scoped_out| ordinary_tools.iter().any(|tool| tool == scoped_out)),
+        || format!("an ordinary thread was not offered view_image and web_search, so the Cairn-only threads' lack of them proves nothing about the scope: {ordinary_tools:?}"),
+    )?;
+    let home_removes = [
+        "exec_command",
+        "write_stdin",
+        "shell_command",
+        "apply_patch",
+    ];
+    let kept: Vec<&String> = ordinary_tools
+        .iter()
+        .filter(|tool| home_removes.contains(&tool.as_str()))
+        .collect();
+    c.that(kept.is_empty(), || {
+        format!("Cairn's Codex home no longer removes {kept:?} from an ordinary thread")
     })?;
     env.no_egress(c)
 }

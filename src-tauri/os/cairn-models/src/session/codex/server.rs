@@ -11,7 +11,7 @@ use serde_json::Value;
 use super::control::CodexControl;
 use super::params::{
     build_thread_fork_params, build_thread_resume_params, build_thread_start_params,
-    codex_approval_policy, codex_sandbox_mode,
+    codex_approval_policy, codex_sandbox_mode, scoped_thread_params,
 };
 use super::thread::{
     ensure_mcp_attached, reconcile_goal, resume_thread, verify_resumed_thread_binding,
@@ -120,6 +120,7 @@ impl SessionProvider for CodexAppServer {
             ));
         }
         let native_tools = codex.native_tools;
+        let tool_scope = codex.tool_scope;
         let (client, dedicated) = match &codex.server {
             CodexServer::Dedicated { router, .. } => (router.client(), true),
             CodexServer::Shared(router) => (router.client(), false),
@@ -134,18 +135,21 @@ impl SessionProvider for CodexAppServer {
         let clear_native_goal = codex.native_goal == NativeGoal::Clear;
         let process_mcp_servers = client.mcp_servers().to_vec();
         let start_params = || {
-            build_thread_start_params(
-                &cwd,
-                approval_policy,
-                sandbox_mode,
-                model,
-                effort,
-                service_tier,
-                base,
-                developer,
-                tool_free,
-                &process_mcp_servers,
-                native_tools,
+            scoped_thread_params(
+                build_thread_start_params(
+                    &cwd,
+                    approval_policy,
+                    sandbox_mode,
+                    model,
+                    effort,
+                    service_tier,
+                    base,
+                    developer,
+                    tool_free,
+                    &process_mcp_servers,
+                    native_tools,
+                ),
+                tool_scope,
             )
         };
         let mut fallback = codex.resume_fallback.take();
@@ -169,16 +173,19 @@ impl SessionProvider for CodexAppServer {
                     session_id,
                     backend_id
                 );
-                let resume_params = build_thread_resume_params(
-                    backend_id,
-                    &cwd,
-                    approval_policy,
-                    sandbox_mode,
-                    model,
-                    effort,
-                    service_tier,
-                    base,
-                    developer,
+                let resume_params = scoped_thread_params(
+                    build_thread_resume_params(
+                        backend_id,
+                        &cwd,
+                        approval_policy,
+                        sandbox_mode,
+                        model,
+                        effort,
+                        service_tier,
+                        base,
+                        developer,
+                    ),
+                    tool_scope,
                 );
                 match resume_thread(&client, backend_id, resume_params, clear_native_goal) {
                     Ok(response) => {
@@ -222,16 +229,19 @@ impl SessionProvider for CodexAppServer {
                 );
                 let forked = client.send_request(
                     "thread/fork",
-                    build_thread_fork_params(
-                        source_backend_id,
-                        &cwd,
-                        approval_policy,
-                        sandbox_mode,
-                        model,
-                        effort,
-                        service_tier,
-                        base,
-                        developer,
+                    scoped_thread_params(
+                        build_thread_fork_params(
+                            source_backend_id,
+                            &cwd,
+                            approval_policy,
+                            sandbox_mode,
+                            model,
+                            effort,
+                            service_tier,
+                            base,
+                            developer,
+                        ),
+                        tool_scope,
                     ),
                 );
                 match forked {
@@ -371,7 +381,8 @@ mod tests {
     use super::*;
     use crate::codex::thread_router::{Scoped, ThreadRouter};
     use crate::interface::session::{
-        ApprovalMode, Cli, CodexSpec, Secret, SecretEnv, ServerReply, SessionControl, SessionError,
+        ApprovalMode, Cli, CodexSpec, CodexToolScope, Secret, SecretEnv, ServerReply,
+        SessionControl, SessionError,
     };
     use crate::session::mcp::{McpServer, McpServers};
     use crate::wire::MessageContent;
@@ -653,6 +664,7 @@ mod tests {
                 service_tier: Some("priority".to_string()),
                 native_goal: goal,
                 native_tools: CodexNativeTools::None,
+                tool_scope: CodexToolScope::Ordinary,
                 resume_fallback: Some(Box::new(|| Some("TRANSCRIPT + latest".to_string()))),
             }),
         }
@@ -941,6 +953,43 @@ mod tests {
             ),
             "{text}"
         );
+    }
+
+    /// A Cairn-only thread is held to its scope on every open: the resume, and
+    /// the fresh start a stale resume falls back to.
+    #[test]
+    fn a_cairn_only_resume_and_its_rebuild_both_carry_the_scope() {
+        let (client, requests) =
+            scripted_client(|request| match request["method"].as_str().unwrap() {
+                "thread/resume" => Err("no rollout found for thread id thread-old".to_string()),
+                "thread/start" => Ok(json!({"result": {"thread": {"id": "thread-rebuilt"}}})),
+                "mcpServerStatus/list" => Ok(json!({"result": ready_status()})),
+                other => panic!("unexpected {other}"),
+            });
+        let mut scoped = spec(
+            SessionStart::Resume {
+                session_id: "session-1".to_string(),
+                backend_id: "thread-old".to_string(),
+            },
+            dedicated(client),
+            NativeGoal::Leave,
+        );
+        let ProviderSpec::Codex(codex) = &mut scoped.provider else {
+            unreachable!()
+        };
+        codex.tool_scope = CodexToolScope::CairnOnly;
+        CodexAppServer.open(&host(empty_result), scoped).unwrap();
+        let requests = requests.lock().unwrap();
+        let opens: Vec<&Value> = requests
+            .iter()
+            .filter(|request| request["method"] != "mcpServerStatus/list")
+            .collect();
+        assert_eq!(opens.len(), 2, "{opens:?}");
+        for open in opens {
+            for (key, value) in crate::session::codex::params::cairn_only_thread_config() {
+                assert_eq!(open["params"]["config"][&key], value, "{key} on {open}");
+            }
+        }
     }
 
     /// A tool-free thread is started with the tool-free params and, having no

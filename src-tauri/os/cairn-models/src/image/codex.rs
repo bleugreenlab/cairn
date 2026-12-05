@@ -406,6 +406,7 @@ impl Worker {
                 service_tier: None,
                 native_goal: NativeGoal::Leave,
                 native_tools: CodexNativeTools::ImageGeneration,
+                tool_scope: Default::default(),
                 resume_fallback: None,
             }),
         };

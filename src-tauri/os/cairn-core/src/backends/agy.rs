@@ -1676,6 +1676,7 @@ mod tests {
             output_schema: None,
             prompt_profile: crate::system_prompt::PromptProfile::Authoring,
             is_ephemeral_call: false,
+            held_at_gate: false,
         };
 
         // Mirror ordinary_admission::start_leased_inner: hold job_launch_lock

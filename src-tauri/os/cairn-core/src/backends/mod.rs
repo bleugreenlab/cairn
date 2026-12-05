@@ -221,6 +221,13 @@ pub struct SessionConfig {
     /// non-call constrained session must NOT set this without owning the pooled
     /// lifecycle.
     pub(crate) is_ephemeral_call: bool,
+    /// The run is held to a scope Cairn's resource gate alone enforces: a
+    /// profile generation marked it as it was created
+    /// (`orchestrator::inference_generate::scope::mark_run`). Its session must
+    /// reach a machine only through Cairn's verbs, so a backend that narrows
+    /// its launch for such a run does so here, and one that cannot is refused
+    /// before launch ([`AgentBackend::native_tools_removed`]).
+    pub(crate) held_at_gate: bool,
 }
 
 impl SessionConfig {}
@@ -339,7 +346,11 @@ pub trait AgentBackend: Send + Sync {
     /// Cairn's verbs are its only reach into a machine. A launch whose scope
     /// Cairn's resource gate alone enforces (a profile generation's agent)
     /// refuses a backend that cannot show this. An allow-list is not removal:
-    /// a backend must prove the tools are absent, so the default refuses.
+    /// a backend must prove the tools are absent, so the default refuses. A
+    /// backend that removes them only for such a launch keys that shape on
+    /// [`SessionConfig::held_at_gate`], the fact the refusal is asked for.
+    /// One answer per backend, so selection and the launch refusal never ask
+    /// different questions.
     fn native_tools_removed(&self) -> Result<(), String> {
         Err(format!(
             "{} has not been shown to run an agent session without its native shell and \
