@@ -52,9 +52,11 @@ checks:
   # the main cadence. docs/checks.md ("This repository's checks") keeps the
   # measured per-cadence table.
   #
-  # At review because `npm ci` is a dependency install.
+  # At review because `npm ci` is a dependency install. `synth:check` runs the
+  # pinned CDK CLI over the app (offline, placeholder ARNs, no credentials) so a
+  # CLI too old for aws-cdk-lib's cloud-assembly schema fails here, not at deploy.
   infra-stacks:
-    command: cd infra/aws && npm ci --ignore-scripts && node --test --import tsx test/stacks.test.ts && npm run build
+    command: cd infra/aws && npm ci --ignore-scripts && node --test --import tsx test/stacks.test.ts && npm run build && npm run synth:check
     when: review
     executor:
       requiredToolchains:
