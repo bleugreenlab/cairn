@@ -17982,6 +17982,12 @@ pub(crate) mod host_batch_tests {
             resumed.is_some(),
             "A's call resumes saying who cancelled it"
         );
+        // The result is stored before the successor turn is built.
+        eventually(Duration::from_secs(10), || async {
+            (successor_turns(&orch).await == 1).then_some(())
+        })
+        .await
+        .expect("the turn resumes");
         assert_eq!(successor_turns(&orch).await, 1, "the turn resumes once");
         assert!(
             crate::orchestrator::base_advance::inflight_run_batch_on_branch(
@@ -18455,6 +18461,12 @@ pub(crate) mod host_batch_tests {
             })
             .await
             .expect("owner resumes with the cancelling thread and reason");
+            // The result is stored before the successor turn is built.
+            eventually(Duration::from_secs(10), || async {
+                (successor_turns(&orch).await == 1).then_some(())
+            })
+            .await
+            .expect("the owner's turn resumes");
             assert_eq!(successor_turns(&orch).await, 1);
         }
     }
@@ -18944,6 +18956,14 @@ pub(crate) mod host_batch_tests {
         })
         .await
         .expect("the parked call resumes with the batch's result");
+        // The resolver stores the result before it builds the successor turn,
+        // so the turn's arrival is awaited; the window after it is only for a
+        // duplicate of either to show up.
+        eventually(Duration::from_secs(10), || async {
+            (successor_turns(&orch).await == 1).then_some(())
+        })
+        .await
+        .expect("the parked call's turn resumes");
         tokio::time::sleep(ms(500)).await;
         assert_eq!(tool_results_for_the_call(&orch).await, 1);
         assert_eq!(successor_turns(&orch).await, 1);
