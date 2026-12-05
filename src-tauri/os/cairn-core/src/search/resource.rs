@@ -422,6 +422,14 @@ impl FilterArgs {
         pairs: impl IntoIterator<Item = (&'a str, &'a str)>,
         context: &str,
     ) -> Result<Self, String> {
+        Self::parse_with_clock(crate::clock::host(), pairs, context)
+    }
+
+    fn parse_with_clock<'a>(
+        clock: &crate::clock::HostClock,
+        pairs: impl IntoIterator<Item = (&'a str, &'a str)>,
+        context: &str,
+    ) -> Result<Self, String> {
         let mut args = Self::default();
         for (key, value) in pairs {
             let value = value.trim();
@@ -443,9 +451,13 @@ impl FilterArgs {
                     args.kinds = Some(kinds);
                 }
                 "since" => {
-                    args.since = Some(crate::clock::parse_time_bound("since", value, false)?)
+                    args.since = Some(crate::clock::parse_time_bound(
+                        clock, "since", value, false,
+                    )?)
                 }
-                "until" => args.until = Some(crate::clock::parse_time_bound("until", value, true)?),
+                "until" => {
+                    args.until = Some(crate::clock::parse_time_bound(clock, "until", value, true)?)
+                }
                 "issue" => args.issue = Some(value.to_string()),
                 "thread" => args.thread = Some(value.to_string()),
                 "role" => args.role = Some(value.to_string()),
@@ -830,16 +842,14 @@ fn render_places(
     (out, unit_ends)
 }
 
-/// `YYYY-MM-DD HH:MM` (UTC) for a timestamp in seconds or milliseconds.
+/// Host-local, zone-labelled time for a timestamp in seconds or milliseconds.
 pub(super) fn format_time(created_at: i64) -> String {
     let seconds = if created_at > 1_000_000_000_000 {
         created_at / 1000
     } else {
         created_at
     };
-    chrono::DateTime::from_timestamp(seconds, 0)
-        .map(|time| time.format("%Y-%m-%d %H:%M").to_string())
-        .unwrap_or_else(|| created_at.to_string())
+    crate::clock::stamp(seconds).unwrap_or_else(|| created_at.to_string())
 }
 
 /// Redacts registered secrets from text search renders: every excerpt, body
@@ -860,5 +870,25 @@ impl Scrubber {
         self.snapshot
             .scrub_str(text, &mut found)
             .unwrap_or_else(|| text.to_string())
+    }
+}
+
+#[cfg(test)]
+mod local_time_tests {
+    use super::*;
+
+    #[test]
+    fn search_bounds_use_the_same_local_day_as_chat() {
+        let clock = crate::clock::HostClock::fixed("America/Los_Angeles");
+        let bounds = FilterArgs::parse_with_clock(
+            &clock,
+            [("since", "2026-12-02"), ("until", "2026-12-02")],
+            "q=",
+        )
+        .unwrap();
+        assert_eq!(
+            (bounds.since, bounds.until),
+            (Some(1_796_198_400), Some(1_796_284_799))
+        );
     }
 }

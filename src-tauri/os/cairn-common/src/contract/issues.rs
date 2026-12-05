@@ -478,7 +478,11 @@ pub(crate) const ISSUE_MESSAGES_CONTRACT: ResourceContract =
             },
             ProjectionSpec {
                 key: "since",
-                values: "EPOCH",
+                values: "epoch seconds, YYYY-MM-DD (a local day), or RFC 3339 (inclusive)",
+            },
+            ProjectionSpec {
+                key: "until",
+                values: "epoch seconds, YYYY-MM-DD (a local day), or RFC 3339 (inclusive)",
             },
             ProjectionSpec {
                 key: "offset",

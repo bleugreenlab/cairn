@@ -85,8 +85,8 @@ pub use digest::{
     first_nonempty_line, first_result_line, generic_rows, json_value_to_display, line_count,
     render_digest, render_digest_matches, render_verbatim, run_item_label, searchable_tool_input,
     single_line_preview, summarize_scalar, summarize_tool_input, tool_call_summary,
-    truncate_with_info, verbatim_bytes, DigestMatches, DigestOptions, DigestRow, FieldMatches,
-    RowContext, ToolRenderers, ERROR_LINE_PREVIEW, ROW_LABEL_PREVIEW,
+    truncate_with_info, turn_window, verbatim_bytes, DigestMatches, DigestOptions, DigestRow,
+    FieldMatches, RowContext, ToolRenderers, TurnWindow, ERROR_LINE_PREVIEW, ROW_LABEL_PREVIEW,
 };
 pub use transcript::{Entry, Marker, ToolCall, ToolOutcome, Transcript, TranscriptBuilder, Turn};
 

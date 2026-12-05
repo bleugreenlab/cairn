@@ -126,7 +126,11 @@ pub(crate) const TASK_MESSAGES_CONTRACT: ResourceContract =
         read_projections: &[
             ProjectionSpec {
                 key: "since",
-                values: "EPOCH",
+                values: "epoch seconds, YYYY-MM-DD (a local day), or RFC 3339 (inclusive)",
+            },
+            ProjectionSpec {
+                key: "until",
+                values: "epoch seconds, YYYY-MM-DD (a local day), or RFC 3339 (inclusive)",
             },
             ProjectionSpec {
                 key: "offset",
@@ -156,11 +160,11 @@ pub(crate) const TASK_CHAT_CONTRACT: ResourceContract = ResourceContract {
     read_projections: &[
         ProjectionSpec {
             key: "since",
-            values: "epoch seconds, YYYY-MM-DD or RFC 3339 (inclusive; keeps turns that started then or later, before grep, offset and limit)",
+            values: "epoch seconds, YYYY-MM-DD (a local day) or RFC 3339 (inclusive; keeps turns that started then or later, before grep, offset and limit)",
         },
         ProjectionSpec {
             key: "until",
-            values: "epoch seconds, YYYY-MM-DD (the whole day) or RFC 3339 (inclusive; keeps turns that started then or earlier)",
+            values: "epoch seconds, YYYY-MM-DD (a local day) or RFC 3339 (inclusive; keeps turns that started then or earlier)",
         },
         ProjectionSpec {
             key: "latest",

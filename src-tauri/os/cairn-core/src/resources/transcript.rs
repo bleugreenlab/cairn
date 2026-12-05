@@ -1472,12 +1472,20 @@ pub(super) fn format_transcript_digest_with(
     ));
     let body = continuation::render_digest(&transcript, cairn_tool_renderers(), clock, opts);
     if body.is_empty() && opts.is_time_bounded() {
-        let span = |at: i64| clock.stamp(at).unwrap_or_else(|| at.to_string());
-        out.push_str(&format!(
+        let selected = continuation::turn_window(&transcript.turns, opts).selected;
+        if selected > 0 {
+            out.push_str(&format!(
+                "\nThe since/until range holds {selected} turn{}; paging skipped all of them.\n",
+                plural(selected)
+            ));
+        } else {
+            let span = |at: i64| clock.stamp(at).unwrap_or_else(|| at.to_string());
+            out.push_str(&format!(
             "\nNo turn started within the since/until range; this transcript's turns run from {} to {}.\n",
             span(events[0].created_at),
             span(events[events.len() - 1].created_at),
         ));
+        }
     }
     out.push_str(&body);
     out
@@ -3099,8 +3107,24 @@ mod tests {
 
     fn time_bounds(since: Option<&str>, until: Option<&str>) -> DigestOptions {
         DigestOptions {
-            since: since.map(|raw| crate::clock::parse_time_bound("since", raw, false).unwrap()),
-            until: until.map(|raw| crate::clock::parse_time_bound("until", raw, true).unwrap()),
+            since: since.map(|raw| {
+                crate::clock::parse_time_bound(
+                    &crate::clock::HostClock::fixed("America/Los_Angeles"),
+                    "since",
+                    raw,
+                    false,
+                )
+                .unwrap()
+            }),
+            until: until.map(|raw| {
+                crate::clock::parse_time_bound(
+                    &crate::clock::HostClock::fixed("America/Los_Angeles"),
+                    "until",
+                    raw,
+                    true,
+                )
+                .unwrap()
+            }),
             ..DigestOptions::default()
         }
     }
@@ -3154,6 +3178,19 @@ mod tests {
         );
 
         let (events, turns) = dated_turns();
+        let paged = format_transcript_digest_with(
+            &events,
+            "base",
+            &digest_meta(),
+            &turns,
+            &crate::clock::HostClock::fixed("America/Los_Angeles"),
+            &DigestOptions {
+                turn_offset: Some(5),
+                ..time_bounds(Some("2026-12-01"), Some("2026-12-03"))
+            },
+        );
+        assert!(!paged.contains("No turn started"), "{paged}");
+        assert!(paged.contains("range holds 3 turns"), "{paged}");
         let empty = format_transcript_digest_with(
             &events,
             "base",

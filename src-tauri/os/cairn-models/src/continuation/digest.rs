@@ -231,7 +231,7 @@ pub fn render_digest(
     let mut out = String::new();
     let mut previous_local_date = first_local_date(transcript, clock);
     let numbered = host_numbers_turns(transcript);
-    for index in turn_window(&transcript.turns, opts) {
+    for index in turn_window(&transcript.turns, opts).indices {
         let turn = &transcript.turns[index];
         out.push_str(&turn_heading(
             turn,
@@ -249,7 +249,13 @@ pub fn render_digest(
 /// the turns that started in range, `latest` reverses them, then
 /// `turn_offset`/`turn_limit` page whole turns of that order. An index stays
 /// the turn's position in the whole transcript, so its heading does not move.
-fn turn_window(turns: &[Turn], opts: &DigestOptions) -> Vec<usize> {
+pub struct TurnWindow {
+    pub indices: Vec<usize>,
+    /// Turns admitted by the bounds, before paging.
+    pub selected: usize,
+}
+
+pub fn turn_window(turns: &[Turn], opts: &DigestOptions) -> TurnWindow {
     let mut order: Vec<usize> = (0..turns.len())
         .filter(|&index| opts.admits(turns[index].started_at))
         .collect();
@@ -265,7 +271,10 @@ fn turn_window(turns: &[Turn], opts: &DigestOptions) -> Vec<usize> {
         .turn_limit
         .map(|limit| (start + limit).min(len))
         .unwrap_or(len);
-    order[start..end].to_vec()
+    TurnWindow {
+        indices: order[start..end].to_vec(),
+        selected: len,
+    }
 }
 
 /// The local day turn headings are dated against before any has rendered: the
@@ -371,7 +380,7 @@ pub fn render_digest_matches<E>(
     let mut result = DigestMatches::default();
     let mut previous_local_date = first_local_date(transcript, clock);
     let numbered = host_numbers_turns(transcript);
-    for index in turn_window(&transcript.turns, opts) {
+    for index in turn_window(&transcript.turns, opts).indices {
         let turn = &transcript.turns[index];
         let mut section = String::new();
         let mut section_ends: Vec<usize> = Vec::new();

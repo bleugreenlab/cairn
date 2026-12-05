@@ -25,6 +25,7 @@ struct MessageQuery {
     before: Option<String>,
     after: Option<String>,
     since: Option<i64>,
+    until: Option<i64>,
     offset: Option<usize>,
     limit: Option<i64>,
 }
@@ -49,9 +50,9 @@ impl MessageQuery {
 /// `after` cursors; a node or task's direct stream does not.
 fn parse_message_query(params: &[QueryParam], cursors: bool) -> Result<MessageQuery, String> {
     let accepted: &[&str] = if cursors {
-        &["before", "after", "since", "offset", "limit"]
+        &["before", "after", "since", "until", "offset", "limit"]
     } else {
-        &["since", "offset", "limit"]
+        &["since", "until", "offset", "limit"]
     };
     if let Some(unsupported) = params
         .iter()
@@ -73,7 +74,16 @@ fn parse_message_query(params: &[QueryParam], cursors: bool) -> Result<MessageQu
     Ok(MessageQuery {
         before: find_query_value(params, "before").map(|value| value.to_string()),
         after: find_query_value(params, "after").map(|value| value.to_string()),
-        since: parse_optional_i64_param(params, "since")?,
+        since: find_query_value(params, "since")
+            .map(|raw| {
+                crate::clock::parse_time_bound(crate::clock::host(), "since", raw.trim(), false)
+            })
+            .transpose()?,
+        until: find_query_value(params, "until")
+            .map(|raw| {
+                crate::clock::parse_time_bound(crate::clock::host(), "until", raw.trim(), true)
+            })
+            .transpose()?,
         offset,
         limit: parse_optional_i64_param(params, "limit")?,
     })
@@ -178,6 +188,7 @@ pub(super) async fn project_messages_page(
         query.before.as_deref(),
         query.after.as_deref(),
         query.since,
+        query.until,
         offset,
         limit,
     )
@@ -440,9 +451,15 @@ pub(super) async fn node_messages_page(
     )
     .await?;
 
-    let page =
-        crate::messages::db::query_directs_for_job(db, &job_id, query.since, query.offset, limit)
-            .map_err(|e| format!("Failed to query messages: {}", e))?;
+    let page = crate::messages::db::query_directs_for_job(
+        db,
+        &job_id,
+        query.since,
+        query.until,
+        query.offset,
+        limit,
+    )
+    .map_err(|e| format!("Failed to query messages: {}", e))?;
     let home = cairn_uri::build_node_uri(project_key, number, exec_seq, node_name);
     let label = match task_name {
         Some(task) => format!("{home}/task/{task}"),
@@ -498,6 +515,7 @@ pub(super) async fn issue_messages_page(
         query.before.as_deref(),
         query.after.as_deref(),
         query.since,
+        query.until,
         offset,
         limit,
     )
@@ -512,6 +530,86 @@ pub(super) async fn issue_messages_page(
 #[cfg(test)]
 mod tests {
     use super::{node_messages_page, read_node_messages, ReadLimits, MAX_MESSAGE_LIMIT};
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn message_time_bounds_filter_before_counting_and_paging() {
+        use cairn_common::query::QueryParam;
+        let db = crate::storage::migrated_test_db("message-time-bounds.db").await;
+        let start =
+            crate::clock::parse_time_bound(crate::clock::host(), "since", "2026-12-04", false)
+                .unwrap();
+        let end = crate::clock::parse_time_bound(crate::clock::host(), "until", "2026-12-04", true)
+            .unwrap();
+        for (id, at) in [
+            ("before", start - 1),
+            ("first", start),
+            ("last", end),
+            ("after", end + 1),
+        ] {
+            db.execute(
+                "INSERT INTO messages(id,channel_type,channel_id,sender_name,content,created_at) VALUES(?1,'project','p','sender',?1,?2)",
+                (id, at),
+            ).await.unwrap();
+        }
+        for (since, until) in [
+            ("2026-12-04".to_string(), "2026-12-04".to_string()),
+            (start.to_string(), end.to_string()),
+            (
+                chrono::DateTime::from_timestamp(start, 0)
+                    .unwrap()
+                    .to_rfc3339(),
+                chrono::DateTime::from_timestamp(end, 0)
+                    .unwrap()
+                    .to_rfc3339(),
+            ),
+        ] {
+            let params = [
+                QueryParam {
+                    key: "since".into(),
+                    value: since,
+                },
+                QueryParam {
+                    key: "until".into(),
+                    value: until,
+                },
+            ];
+            for cursors in [true, false] {
+                let query = super::parse_message_query(&params, cursors).unwrap();
+                assert_eq!((query.since, query.until), (Some(start), Some(end)));
+            }
+            let query = super::parse_message_query(&params, true).unwrap();
+            let (messages, total) = crate::messages::db::query_channel(
+                &db,
+                &crate::models::ChannelType::Project,
+                "p",
+                None,
+                None,
+                query.since,
+                query.until,
+                1,
+                Some(1),
+            )
+            .unwrap();
+            assert_eq!(total, 2);
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].content, "last");
+        }
+        for key in ["since", "until"] {
+            let refusal = super::parse_message_query(
+                &[QueryParam {
+                    key: key.into(),
+                    value: "yesterday".into(),
+                }],
+                false,
+            )
+            .err()
+            .unwrap();
+            assert!(
+                refusal.contains(&format!("Invalid {key} 'yesterday'")),
+                "{refusal}"
+            );
+        }
+    }
 
     /// A thread's `/messages` is its session's direct stream across every run
     /// the session has had, newest window first, each line with its urgency,

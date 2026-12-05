@@ -64,11 +64,11 @@ macro_rules! search_projections {
             },
             ProjectionSpec {
                 key: "since",
-                values: "epoch seconds, YYYY-MM-DD or RFC 3339 (inclusive)",
+                values: "epoch seconds, YYYY-MM-DD (a local day) or RFC 3339 (inclusive)",
             },
             ProjectionSpec {
                 key: "until",
-                values: "epoch seconds, YYYY-MM-DD (the whole day) or RFC 3339 (inclusive)",
+                values: "epoch seconds, YYYY-MM-DD (a local day) or RFC 3339 (inclusive)",
             },
             ProjectionSpec {
                 key: "issue",

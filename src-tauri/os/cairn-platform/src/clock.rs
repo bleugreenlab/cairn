@@ -22,7 +22,7 @@
 //! host clock, so it can never disagree by a day with the times printed beside
 //! it — which is exactly what a UTC-derived date next to local times used to do.
 
-use chrono::{DateTime, Offset, Utc};
+use chrono::{DateTime, Offset, TimeZone, Utc};
 use chrono_tz::Tz;
 use std::sync::OnceLock;
 
@@ -341,10 +341,15 @@ pub fn format_elapsed(seconds: i64) -> String {
 
 /// A `since`/`until` query value as epoch seconds, in the forms every
 /// time-filtered read accepts: epoch seconds (or milliseconds), a `YYYY-MM-DD`
-/// date, or RFC 3339. A bare date is a UTC day: its first second, or its last
+/// date, or RFC 3339. A bare date is a host-local day: its first second, or its last
 /// when `end_of_day` (an `until` bound covers the whole day it names). A
 /// refusal names `key` and the accepted forms.
-pub fn parse_time_bound(key: &str, raw: &str, end_of_day: bool) -> Result<i64, String> {
+pub fn parse_time_bound(
+    clock: &HostClock,
+    key: &str,
+    raw: &str,
+    end_of_day: bool,
+) -> Result<i64, String> {
     if let Ok(value) = raw.parse::<i64>() {
         return Ok(if value > 1_000_000_000_000 {
             value / 1000
@@ -356,13 +361,29 @@ pub fn parse_time_bound(key: &str, raw: &str, end_of_day: bool) -> Result<i64, S
         return Ok(time.timestamp());
     }
     if let Ok(date) = chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
-        let time = if end_of_day {
-            date.and_hms_opt(23, 59, 59)
+        // Resolve both calendar boundaries independently: a local day need not
+        // be 24 hours long. Earliest also handles a repeated local midnight.
+        let boundary = if end_of_day {
+            date.succ_opt()
         } else {
-            date.and_hms_opt(0, 0, 0)
+            Some(date)
         };
-        if let Some(time) = time {
-            return Ok(time.and_utc().timestamp());
+        if let Some(boundary) = boundary {
+            if let Some(midnight) = boundary.and_hms_opt(0, 0, 0) {
+                let first = clock
+                    .timezone
+                    .from_local_datetime(&midnight)
+                    .earliest()
+                    .or_else(|| chrono_tz::GapInfo::new(&midnight, &clock.timezone)?.end);
+                if let Some(time) = first {
+                    let bound = time.timestamp() - i64::from(end_of_day);
+                    // A midnight transition starts the day after the gap. A
+                    // wholly skipped calendar day, however, has no bound.
+                    if clock.local_date(bound) == Some(date) {
+                        return Ok(bound);
+                    }
+                }
+            }
         }
     }
     Err(format!(
@@ -376,24 +397,89 @@ mod tests {
 
     #[test]
     fn a_time_bound_parses_each_accepted_form() {
+        let clock = HostClock::fixed("UTC");
         // 2026-12-02T00:00:00Z
         const DAY: i64 = 1_796_169_600;
-        assert_eq!(parse_time_bound("since", "1796169600", false), Ok(DAY));
-        assert_eq!(parse_time_bound("since", "1796169600000", false), Ok(DAY));
-        assert_eq!(parse_time_bound("since", "2026-12-02", false), Ok(DAY));
         assert_eq!(
-            parse_time_bound("until", "2026-12-02", true),
+            parse_time_bound(&clock, "since", "1796169600", false),
+            Ok(DAY)
+        );
+        assert_eq!(
+            parse_time_bound(&clock, "since", "1796169600000", false),
+            Ok(DAY)
+        );
+        assert_eq!(
+            parse_time_bound(&clock, "since", "2026-12-02", false),
+            Ok(DAY)
+        );
+        assert_eq!(
+            parse_time_bound(&clock, "until", "2026-12-02", true),
             Ok(DAY + 86_399)
         );
         assert_eq!(
-            parse_time_bound("since", "2026-12-01T16:00:00-08:00", false),
+            parse_time_bound(&clock, "since", "2026-12-01T16:00:00-08:00", false),
             Ok(DAY)
         );
-        let refusal = parse_time_bound("until", "yesterday", true).unwrap_err();
+        let refusal = parse_time_bound(&clock, "until", "yesterday", true).unwrap_err();
         assert_eq!(
             refusal,
             "Invalid until 'yesterday': give epoch seconds, a YYYY-MM-DD date, or an RFC 3339 time"
         );
+    }
+    #[test]
+    fn date_bounds_follow_local_days_including_daylight_saving() {
+        for (zone, day, start, next, hours) in [
+            (
+                "America/Los_Angeles",
+                "2026-12-04",
+                "2026-12-04T00:00:00-08:00",
+                "2026-12-05T00:00:00-08:00",
+                24,
+            ),
+            (
+                "America/Los_Angeles",
+                "2026-03-08",
+                "2026-03-08T00:00:00-08:00",
+                "2026-03-09T00:00:00-07:00",
+                23,
+            ),
+            (
+                "America/Los_Angeles",
+                "2026-11-01",
+                "2026-11-01T00:00:00-07:00",
+                "2026-11-02T00:00:00-08:00",
+                25,
+            ),
+            (
+                "America/Santiago",
+                "2026-09-06",
+                "2026-09-06T01:00:00-03:00",
+                "2026-09-07T00:00:00-03:00",
+                23,
+            ),
+            (
+                "America/Santiago",
+                "2026-09-05",
+                "2026-09-05T00:00:00-04:00",
+                "2026-09-06T01:00:00-03:00",
+                24,
+            ),
+        ] {
+            let clock = HostClock::fixed(zone);
+            let first = DateTime::parse_from_rfc3339(start).unwrap().timestamp();
+            let last = DateTime::parse_from_rfc3339(next).unwrap().timestamp() - 1;
+            assert_eq!(parse_time_bound(&clock, "since", day, false), Ok(first));
+            assert_eq!(parse_time_bound(&clock, "until", day, true), Ok(last));
+            assert_eq!(last - first + 1, hours * 3600);
+            for at in [first, last] {
+                assert_eq!(clock.date(at).as_deref(), Some(day));
+                assert_eq!(
+                    parse_time_bound(&clock, "since", &at.to_string(), false),
+                    Ok(at)
+                );
+            }
+            assert_eq!(parse_time_bound(&clock, "since", start, false), Ok(first));
+        }
     }
 
     fn utc(timestamp: i64) -> DateTime<Utc> {

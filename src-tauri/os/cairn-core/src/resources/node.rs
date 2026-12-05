@@ -3347,6 +3347,14 @@ async fn load_primary_session_turn_sequences(
 /// reseed-fidelity knobs, off by default so the digest stays byte-identical for
 /// the common case.
 fn chat_digest_options(resource: &str, params: &[QueryParam]) -> Result<DigestOptions, String> {
+    chat_digest_options_with(crate::clock::host(), resource, params)
+}
+
+fn chat_digest_options_with(
+    clock: &crate::clock::HostClock,
+    resource: &str,
+    params: &[QueryParam],
+) -> Result<DigestOptions, String> {
     let leftover: Vec<QueryParam> = params
         .iter()
         .filter(|param| {
@@ -3362,7 +3370,7 @@ fn chat_digest_options(resource: &str, params: &[QueryParam]) -> Result<DigestOp
     }
     let bound = |key: &str, end_of_day: bool| {
         find_query_value(params, key)
-            .map(|raw| crate::clock::parse_time_bound(key, raw.trim(), end_of_day))
+            .map(|raw| crate::clock::parse_time_bound(clock, key, raw.trim(), end_of_day))
             .transpose()
     };
     Ok(DigestOptions {
@@ -3392,7 +3400,11 @@ mod chat_digest_options_tests {
         // 2026-12-02T00:00:00Z
         const DAY: i64 = 1_796_169_600;
         for (since, until, expected) in [
-            ("2026-12-02", "2026-12-02", (DAY, DAY + 86_399)),
+            (
+                "2026-12-02",
+                "2026-12-02",
+                (DAY + 28_800, DAY + 28_800 + 86_399),
+            ),
             ("1796169600", "1796169601000", (DAY, DAY + 1)),
             (
                 "2026-12-01T16:00:00-08:00",
@@ -3400,9 +3412,12 @@ mod chat_digest_options_tests {
                 (DAY, DAY + 9),
             ),
         ] {
-            let opts =
-                chat_digest_options("node chat", &[param("since", since), param("until", until)])
-                    .unwrap();
+            let opts = chat_digest_options_with(
+                &crate::clock::HostClock::fixed("America/Los_Angeles"),
+                "node chat",
+                &[param("since", since), param("until", until)],
+            )
+            .unwrap();
             assert_eq!(
                 (opts.since, opts.until),
                 (Some(expected.0), Some(expected.1))
