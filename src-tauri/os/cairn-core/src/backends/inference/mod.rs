@@ -17,15 +17,18 @@
 //! one rule ([`cairn_inference::profile_verbs`]: the verbs the operator's
 //! declaration names, else conversation and decide for a model that outputs
 //! text, embed for one that outputs only embeddings), of the verbs this
-//! provider carries: conversation and decide over openai-chat, embed over
+//! provider carries: conversation over openai-chat, decide over the profile's
+//! wire (openai-chat logprobs by default, or System One), embed over
 //! openai-embeddings. Every call asks for its verb, so placement routes it only
 //! to a deployment that serves it. An embedder's offer declares what the facet
 //! checks every reply against: its family's native width and purpose handling
 //! ([`cairn_models::embed::families`], looked up by the model's real name), the
 //! native width only, and a local server's batch limits. Embedding deployments
 //! of one model that disagree on width or weights are not offered for embed,
-//! and the catalog says why. An embedding waits for its model as a completion
-//! does, within the embedding timeout ([`embed_route`]).
+//! and the catalog says why. Decision deployments that disagree on their wire
+//! or declared measurement likewise cannot be offered for decide. System One
+//! carries native decisions or server-side logprobs as the profile declares. An embedding waits for its model as
+//! a completion does, within the embedding timeout ([`embed_route`]).
 
 mod adapter;
 #[cfg(test)]
@@ -62,7 +65,9 @@ fn provider_serves() -> Vec<ServedVerb> {
     let wire = Wire::OpenAiChatCompletions;
     let mut serves = ServedVerb::conversation(wire);
     serves.push(ServedVerb {
-        verb: Verb::Decide,
+        verb: Verb::Decide {
+            measured_by: crate::models::decision::MeasuredBy::Logprobs,
+        },
         wire,
     });
     serves
@@ -121,16 +126,50 @@ fn embedding_offer(served: &ServedModel) -> Option<Result<EmbeddingCapabilities,
     Some(Ok(capabilities))
 }
 
-/// What `served` serves here: of the verbs its deployments' profiles serve,
-/// those this provider carries (conversation and decide over openai-chat,
-/// embed over openai-embeddings), embed only while its embedding deployments
-/// agree.
+/// The decision wire shared by every deployment that decides, or why no
+/// single offer can describe them; `None` when none decides.
+fn decision_offer(served: &ServedModel) -> Option<Result<ServedVerb, String>> {
+    use cairn_inference::profile::DecideWire;
+
+    let mut deployments = served.serving(VerbKind::Decide);
+    let first = deployments.next()?;
+    for other in deployments {
+        if (first.decide_wire, first.decide_measured_by)
+            != (other.decide_wire, other.decide_measured_by)
+        {
+            return Some(Err(format!(
+                "cannot decide: its deployments {} and {} answer over different wires or measurements ({} over {} against {} over {}); declare the same decideWire and decideMeasuredBy on both, or declare decide on one",
+                first.deployment, other.deployment,
+                first.decide_measured_by.as_str(), first.decide_wire.as_str(),
+                other.decide_measured_by.as_str(), other.decide_wire.as_str()
+            )));
+        }
+    }
+    Some(Ok(ServedVerb {
+        verb: Verb::Decide {
+            measured_by: first.decide_measured_by,
+        },
+        wire: match first.decide_wire {
+            DecideWire::OpenAiChat => Wire::OpenAiChatCompletions,
+            DecideWire::SystemOne => Wire::SystemOne,
+        },
+    }))
+}
+
+/// What `served` serves here: conversation over OpenAI chat, decide over
+/// its profiles' shared decision wire, and embed over OpenAI embeddings only
+/// while its embedding deployments agree.
 fn serves_for(served: &ServedModel) -> Vec<ServedVerb> {
     let verbs = served.verbs();
     let mut serves: Vec<ServedVerb> = provider_serves()
         .into_iter()
-        .filter(|carried| verbs.contains(&carried.verb.kind()))
+        .filter(|carried| {
+            carried.verb.kind() != VerbKind::Decide && verbs.contains(&carried.verb.kind())
+        })
         .collect();
+    if let Some(Ok(decide)) = decision_offer(served) {
+        serves.push(decide);
+    }
     if let Some(Ok(capabilities)) = embedding_offer(served) {
         serves.push(ServedVerb {
             verb: Verb::Embed(capabilities),
@@ -145,13 +184,26 @@ fn serves_for(served: &ServedModel) -> Vec<ServedVerb> {
 fn unable(served: &[ServedModel]) -> Vec<Unable> {
     served
         .iter()
-        .filter_map(|model| match embedding_offer(model)? {
-            Ok(_) => None,
-            Err(why) => Some(Unable {
-                model: model.id.clone(),
-                verb: VerbKind::Embed,
-                why,
-            }),
+        .flat_map(|model| {
+            [
+                (
+                    VerbKind::Embed,
+                    embedding_offer(model).map(|offer| offer.map(|_| ())),
+                ),
+                (
+                    VerbKind::Decide,
+                    decision_offer(model).map(|offer| offer.map(|_| ())),
+                ),
+            ]
+            .into_iter()
+            .filter_map(|(verb, offer)| match offer? {
+                Ok(()) => None,
+                Err(why) => Some(Unable {
+                    model: model.id.clone(),
+                    verb,
+                    why,
+                }),
+            })
         })
         .collect()
 }
@@ -418,10 +470,7 @@ impl AgentBackend for InferenceBackend {
             || false,
             |_| {},
         )?;
-        Ok((
-            DecisionRoute::Logprobs(adapter::endpoint(&route)),
-            route.served_name,
-        ))
+        Ok((adapter::decision_route(&route), route.served_name))
     }
 
     fn response_completion_availability(

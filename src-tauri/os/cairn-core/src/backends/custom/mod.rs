@@ -43,6 +43,7 @@ use cairn_models::interface::speak::SpeechRoute;
 use cairn_models::speech_wire::openai_speech::OpenAiSpeechEndpoint;
 use cairn_models::types::catalog::DiscoveredModel;
 use cairn_models::types::catalog::{self, ServedVerb, Verb, Wire};
+use cairn_models::types::decision::MeasuredBy;
 use cairn_models::types::image::ImageCapabilities;
 use cairn_models::wire::decisions::http::DecisionsEndpoint;
 use cairn_models::wire::openai_compat::http::Endpoint;
@@ -177,17 +178,17 @@ impl CustomProviderConfig {
     /// its own ([`models`]).
     pub(crate) fn serves(&self) -> Vec<ServedVerb> {
         let wire = self.wire();
-        let decide = ServedVerb {
-            verb: Verb::Decide,
+        let decide = |measured_by| ServedVerb {
+            verb: Verb::Decide { measured_by },
             wire,
         };
         match self.protocol {
             CustomProtocol::OpenAiChatCompletions => {
                 let mut serves = ServedVerb::conversation(wire);
-                serves.push(decide);
+                serves.push(decide(MeasuredBy::Logprobs));
                 serves
             }
-            CustomProtocol::Decisions => vec![decide],
+            CustomProtocol::Decisions => vec![decide(MeasuredBy::Native)],
             CustomProtocol::OpenAiImages => vec![ServedVerb {
                 verb: Verb::Image(
                     self.images

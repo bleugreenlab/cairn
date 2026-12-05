@@ -2247,7 +2247,12 @@ requirements:
         insert_generation(&db, &generation("g1", "j-wf"))
             .await
             .unwrap();
-        let (said, data) = write_generated(&db, "cairn://p/prj/9/1/wf", "j-wf", &write("a"))
+        let mut draft = write("a");
+        draft["profile"] = Value::String(format!(
+            "{}\ndecideWire: systemone\ndecideMeasuredBy: logprobs\n",
+            draft["profile"].as_str().unwrap()
+        ));
+        let (said, data) = write_generated(&db, "cairn://p/prj/9/1/wf", "j-wf", &draft)
             .await
             .unwrap();
         assert!(said.contains("added profile a"), "{said}");
@@ -2258,6 +2263,14 @@ requirements:
         assert_eq!(data["surfaceDigest"].as_str().map(str::len), Some(64));
         let inventory = load_inventory(&db).await.unwrap();
         let written = &inventory.profiles[&InferenceProfileId::from("a")];
+        assert_eq!(
+            written.decide_wire,
+            Some(cairn_inference::profile::DecideWire::SystemOne)
+        );
+        assert_eq!(
+            written.decision_measurement(),
+            crate::models::decision::MeasuredBy::Logprobs
+        );
         let ProfileOrigin::Generated {
             run,
             model_revision,

@@ -14,7 +14,10 @@
 //! ([`profile_verbs`]), and placement routes a request only to a deployment
 //! whose profile serves the request's verb. Where deployments disagree, the
 //! entry advertises the conservative fact: the inputs every deployment takes,
-//! and the smallest context any measured.
+//! and the smallest context any measured. Decision deployments carry their
+//! profile's wire (OpenAI chat logprobs by default, or System One); the facet
+//! refuses a decide offer when those deployments disagree on the wire or the
+//! declared measurement (native or logprobs). System One can carry either.
 //!
 //! The context a deployment advertises is the engine's own limit clamped to
 //! the KV cache it measured at start ([`EngineMeasure`]). An advertised
@@ -29,7 +32,7 @@ use serde_json::{json, Value};
 
 use crate::deployment::DeploymentId;
 use crate::inventory::Inventory;
-use crate::profile::{InferenceProfile, InferenceProfileId, WeightFile};
+use crate::profile::{DecideWire, InferenceProfile, InferenceProfileId, WeightFile};
 
 /// The deployments of the model a caller names: every deployment of a profile
 /// whose model has that real name, case-insensitively. A deployment id, profile
@@ -121,6 +124,9 @@ pub struct ServedDeployment {
     pub upstream_id: Option<String>,
     /// What the profile serves, by [`profile_verbs`].
     pub verbs: BTreeSet<VerbKind>,
+    /// The wire this deployment answers decisions over.
+    pub decide_wire: DecideWire,
+    pub decide_measured_by: cairn_models_types::decision::MeasuredBy,
     pub modalities: Modalities,
     /// The context the engine can hold, when it has been measured.
     pub context_length: Option<u64>,
@@ -246,6 +252,8 @@ pub fn served_models(
             served_name: profile.served_name.clone(),
             upstream_id: profile.upstream_id.clone(),
             verbs: profile_verbs(profile),
+            decide_wire: profile.decide_wire.unwrap_or_default(),
+            decide_measured_by: profile.decision_measurement(),
             modalities: modalities(profile),
             context_length: measures
                 .get(&deployment.id)

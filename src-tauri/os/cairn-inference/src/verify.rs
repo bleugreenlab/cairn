@@ -253,6 +253,8 @@ mod tests {
 
     fn profile(args: Vec<&str>) -> InferenceProfile {
         InferenceProfile {
+            decide_wire: None,
+            decide_measured_by: None,
             id: "r".into(),
             source: Default::default(),
             model: ModelRef {

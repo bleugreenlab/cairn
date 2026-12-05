@@ -1714,8 +1714,12 @@ async fn the_decision_asks_valid_questions_and_parses_by_name() {
     assert!(decision.problems().is_empty(), "{:?}", decision.problems());
     assert_eq!(decision.models, None, "the first decision-capable offer");
     assert!(
-        cairn_models::decide::unmeasurable(&decision.questions, MeasuredBy::Logprobs).is_empty(),
-        "a logprobs offer can ask it"
+        cairn_models::decide::unmeasurable(
+            &decision.questions,
+            cairn_models::types::catalog::Wire::OpenAiChatCompletions
+        )
+        .is_empty(),
+        "a chat logprobs offer can ask it"
     );
 
     // Answers are matched by name, whatever order they come back in. A pick

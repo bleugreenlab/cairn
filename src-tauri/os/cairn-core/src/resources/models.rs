@@ -732,17 +732,22 @@ pub(crate) fn render_decide(
     out.push_str("## Offers that serve decide\n\n");
     let names = catalog.request_names(&offers);
     for (offer, name) in offers.iter().zip(names) {
-        let measured = offer
-            .measured_by()
-            .map_or("nothing", |method| method.as_str());
-        let _ = writeln!(
-            out,
-            "- `{name}` on `{}` — measured by {measured}, over `{}`",
-            offer.provider, offer.served.wire
-        );
+        let _ = writeln!(out, "{}", decide_offer_line(&name, offer));
     }
-    out.push_str("\nA logprobs offer not yet seen to answer is asked one probe question before its first decision. Each offer in full: `cairn://models/catalog?serves=decide`.\n");
+    out.push_str("\nAn offer over `openai-chat` not yet seen to answer is asked one probe question before its first decision, because Cairn reads its logprobs itself; an offer over a decision wire (`openai-decisions`, `systemone`) is taken at its word whatever it measures. Each offer in full: `cairn://models/catalog?serves=decide`.\n");
     out
+}
+
+/// One decide offer as the decide door lists it: how it is measured, which
+/// its offer declares, and the wire it is carried over.
+fn decide_offer_line(name: &str, offer: &cairn_models::interface::SelectedOffer) -> String {
+    let measured = offer
+        .measured_by()
+        .map_or("nothing", |method| method.as_str());
+    format!(
+        "- `{name}` on `{}` — measured by {measured}, over `{}`",
+        offer.provider, offer.served.wire
+    )
 }
 
 /// The embed door: what it takes, and every offer that could embed through it
@@ -2433,6 +2438,29 @@ mod tests {
             &custom,
             &unknown_descriptor("custom:acc_other")
         ));
+    }
+
+    #[test]
+    fn a_decide_offer_line_states_its_declared_measurement_over_its_wire() {
+        use cairn_models::interface::SelectedOffer;
+        use cairn_models::types::catalog::{ServedVerb, Verb, Wire};
+        use cairn_models::types::decision::MeasuredBy;
+        let offer = |model: &str, measured_by| SelectedOffer {
+            provider: "custom:acc_omlx".into(),
+            model: model.into(),
+            served: ServedVerb {
+                verb: Verb::Decide { measured_by },
+                wire: Wire::SystemOne,
+            },
+        };
+        assert_eq!(
+            super::decide_offer_line("clef-1", &offer("clef-1", MeasuredBy::Native)),
+            "- `clef-1` on `custom:acc_omlx` — measured by native, over `systemone`"
+        );
+        assert_eq!(
+            super::decide_offer_line("qwen3-8b", &offer("qwen3-8b", MeasuredBy::Logprobs)),
+            "- `qwen3-8b` on `custom:acc_omlx` — measured by logprobs, over `systemone`"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

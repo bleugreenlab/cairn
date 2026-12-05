@@ -307,6 +307,8 @@ fn embedder_ready() -> Route {
         pool: "halo".into(),
         api_base: "http://10.20.20.43:8090/v1".into(),
         served_name: "qwen3-embedding-4b".into(),
+        decide_wire: Default::default(),
+        decide_measured_by: crate::models::decision::MeasuredBy::Logprobs,
         context_length: None,
         api_key: None,
         withdrawal: Default::default(),
@@ -664,4 +666,176 @@ fn catalog_availability_does_not_transfer_warmth_between_verbs() {
     assert!(
         matches!(offer.availability_for(VerbKind::Decide), Some(ModelAvailability::Loadable { pool, .. }) if pool == "cold")
     );
+}
+
+#[test]
+fn profile_decision_wire_drives_offer_and_authenticated_target() {
+    use cairn_common::executor_protocol::DeploymentApiKey;
+    use cairn_inference::profile::DecideWire;
+
+    use crate::models::decision::MeasuredBy;
+
+    for (declared, declared_measurement, expected, measurement) in [
+        (
+            None,
+            None,
+            Wire::OpenAiChatCompletions,
+            MeasuredBy::Logprobs,
+        ),
+        (
+            Some(DecideWire::OpenAiChat),
+            None,
+            Wire::OpenAiChatCompletions,
+            MeasuredBy::Logprobs,
+        ),
+        (
+            Some(DecideWire::SystemOne),
+            None,
+            Wire::SystemOne,
+            MeasuredBy::Native,
+        ),
+        (
+            Some(DecideWire::SystemOne),
+            Some(MeasuredBy::Native),
+            Wire::SystemOne,
+            MeasuredBy::Native,
+        ),
+        (
+            Some(DecideWire::SystemOne),
+            Some(MeasuredBy::Logprobs),
+            Wire::SystemOne,
+            MeasuredBy::Logprobs,
+        ),
+    ] {
+        let mut inventory = inventory();
+        inventory
+            .profiles
+            .get_mut(&"dsv4f-tp2".into())
+            .unwrap()
+            .decide_wire = declared;
+        inventory
+            .profiles
+            .get_mut(&"dsv4f-tp2".into())
+            .unwrap()
+            .decide_measured_by = declared_measurement;
+        let models = served_models(&inventory, &BTreeMap::new());
+        let model = models.iter().find(|model| model.id == DSV4).unwrap();
+        let admitted = provider_of(&models).admit(DSV4, VerbKind::Decide).unwrap();
+        let selected = SelectedOffer {
+            provider: INFERENCE_BACKEND_KEY.into(),
+            model: DSV4.into(),
+            served: admitted,
+        };
+        assert_eq!(selected.measured_by(), Some(measurement));
+        assert!(serves_for(model).contains(&ServedVerb {
+            verb: Verb::Decide {
+                measured_by: measurement
+            },
+            wire: expected
+        }));
+        let mut ready = embedder_ready();
+        ready.decide_wire = model.deployments[0].decide_wire;
+        ready.decide_measured_by = model.deployments[0].decide_measured_by;
+        ready.api_key = Some(DeploymentApiKey::new("deployment-secret".into()));
+        let target = adapter::decision_route(&ready);
+        assert_eq!(target.measured_by(), measurement);
+        if matches!(target, DecisionRoute::SystemOne { .. }) {
+            // The same Complete boundary as the TypeSafe orchestrator tests:
+            // inspect the endpoint and actual wire body, then return its reply.
+            struct LocalDecider;
+            impl cairn_models::interface::complete::Complete for LocalDecider {
+                fn complete(
+                    &self,
+                    call: cairn_models::interface::complete::CompletionCall<'_>,
+                ) -> Result<
+                    cairn_models::interface::complete::CompletionReply,
+                    cairn_models::interface::complete::CompletionError,
+                > {
+                    use cairn_models::interface::complete::{CompletionReply, CompletionWire};
+                    let CompletionWire::SystemOne(endpoint) = call.wire else {
+                        panic!("expected System One");
+                    };
+                    assert_eq!(endpoint.url, "http://10.20.20.43:8090/v1/systemone");
+                    assert!(endpoint
+                        .headers
+                        .contains(&("authorization".into(), "Bearer deployment-secret".into())));
+                    assert_eq!(call.body["model"], "qwen3-embedding-4b");
+                    assert_eq!(call.body["state"], "A local decision.");
+                    assert_eq!(call.body["questions"]["is_local"]["type"], "noul");
+                    Ok(CompletionReply::SystemOne(
+                        serde_json::from_value(json!({
+                            "model": "qwen3-embedding-4b",
+                            "answers": {"is_local": {"type": "noul", "noul": 0.93}},
+                            "usage": {"input_tokens": 12, "output_tokens": 0}
+                        }))
+                        .unwrap(),
+                    ))
+                }
+            }
+            let questions = serde_json::from_value::<Vec<crate::models::decision::DecisionQuestion>>(
+                json!([{"name": "is_local", "type": "predicate", "instructions": "Is this local?"}])
+            ).unwrap();
+            let decision = cairn_models::decide::decide(
+                &LocalDecider,
+                cairn_models::interface::decide::DecisionCall {
+                    route: &target,
+                    model: &ready.served_name,
+                    input: "A local decision.",
+                    questions: &questions,
+                    timeout: Duration::from_secs(1),
+                },
+            )
+            .unwrap();
+            assert_eq!(decision.answers[0].measured_by(), measurement);
+            assert_eq!(decision.input_tokens(), Some(12));
+        }
+        let (url, headers) = match target {
+            DecisionRoute::SystemOne { endpoint, .. } => {
+                assert_eq!(endpoint.backend_key, INFERENCE_BACKEND_KEY);
+                assert_eq!(endpoint.url, format!("{}/systemone", ready.api_base));
+                (endpoint.url, endpoint.headers)
+            }
+            DecisionRoute::Logprobs(endpoint) => {
+                assert_eq!(endpoint.chat_url, ready.chat_url());
+                (endpoint.chat_url, endpoint.headers)
+            }
+            _ => panic!("unexpected native Decisions wire"),
+        };
+        assert!(url.starts_with(&ready.api_base));
+        assert!(headers.contains(&("authorization".into(), "Bearer deployment-secret".into())));
+        ready.api_key = None;
+        let headers = match adapter::decision_route(&ready) {
+            DecisionRoute::SystemOne { endpoint, .. } => endpoint.headers,
+            DecisionRoute::Logprobs(endpoint) => endpoint.headers,
+            _ => unreachable!(),
+        };
+        assert!(!headers.iter().any(|(name, _)| name == "authorization"));
+    }
+}
+
+#[test]
+fn disagreeing_decision_deployments_are_unable_without_hiding_conversation() {
+    use cairn_inference::profile::DecideWire;
+    let mut model = served().into_iter().find(|model| model.id == DSV4).unwrap();
+    let mut other = model.deployments[0].clone();
+    other.deployment = "systemone-deployment".into();
+    other.decide_wire = DecideWire::SystemOne;
+    model.deployments.push(other);
+    let provider = provider_of(&[model.clone()]);
+    assert!(provider.admit(DSV4, VerbKind::Decide).is_err());
+    assert!(provider.admit(DSV4, VerbKind::Complete).is_ok());
+    let refused = unable(&[model.clone()]);
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0].verb, VerbKind::Decide);
+    assert!(refused[0].why.contains("dsv4f-tp2"));
+    assert!(refused[0].why.contains("systemone-deployment"));
+    assert!(refused[0].why.contains("different wires"));
+    model.deployments[0].decide_wire = DecideWire::SystemOne;
+    model.deployments[1].decide_measured_by = crate::models::decision::MeasuredBy::Native;
+    assert!(
+        decision_offer(&model).unwrap().is_err(),
+        "measurement disagreement also refuses decide"
+    );
+    model.deployments[1].verbs.remove(&VerbKind::Decide);
+    assert!(decision_offer(&model).unwrap().is_ok());
 }

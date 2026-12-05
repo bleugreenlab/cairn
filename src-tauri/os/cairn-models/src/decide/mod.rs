@@ -11,46 +11,50 @@ mod tests;
 use std::time::Duration;
 
 use cairn_domain::decision::{
-    input_usage, question_problems, Decision, DecisionQuestion, MeasuredBy, QuestionKind,
+    input_usage, question_problems, Decision, DecisionQuestion, QuestionKind,
 };
+use cairn_models_types::catalog::Wire;
 
 use crate::interface::complete::{Complete, CompletionCall};
-use crate::interface::decide::{DecideError, DecisionCall, DecisionRoute};
+use crate::interface::decide::{read_from_chat, DecideError, DecisionCall, DecisionRoute};
 use crate::wire::decisions::http::build_body;
 use crate::wire::merge_extras;
 use crate::wire::systemone::http::build_body as systemone_body;
 
-/// Every question `method` cannot measure, as a sentence naming it. Empty
-/// means the method can ask them all. Checked before a recipe is admitted,
-/// and again by the route itself.
-pub fn unmeasurable(questions: &[DecisionQuestion], method: MeasuredBy) -> Vec<String> {
-    match method {
-        MeasuredBy::Native => Vec::new(),
-        MeasuredBy::Logprobs => questions
-            .iter()
-            .filter(|question| question.answer_values().len() > logprobs::TOP_LOGPROBS)
-            .map(|question| {
-                format!(
-                    "'{}' offers {} answers, and logprobs can measure at most {} (the most alternatives a server returns per token). Use a Decisions provider for larger choices.",
-                    question.name,
-                    question.answer_values().len(),
-                    logprobs::TOP_LOGPROBS
-                )
-            })
-            .collect(),
+/// Every question a decision over `wire` cannot ask, as a sentence naming
+/// it. Empty means it can ask them all. The limit is the chat wire's, where
+/// Cairn reads the logprobs itself ([`read_from_chat`]); a decision wire's
+/// server reads its own, so a logprobs answer over System One is not held to
+/// it. Checked before a recipe is admitted, and again by the route itself.
+pub fn unmeasurable(questions: &[DecisionQuestion], wire: Wire) -> Vec<String> {
+    if !read_from_chat(wire) {
+        return Vec::new();
     }
+    questions
+        .iter()
+        .filter(|question| question.answer_values().len() > logprobs::TOP_LOGPROBS)
+        .map(|question| {
+            format!(
+                "'{}' offers {} answers, and logprobs can measure at most {} (the most alternatives a server returns per token). Use a Decisions provider for larger choices.",
+                question.name,
+                question.answer_values().len(),
+                logprobs::TOP_LOGPROBS
+            )
+        })
+        .collect()
 }
 
 /// Ask `model` one fixed yes-or-no question to learn whether it can answer
-/// decisions on `route`. A decision model is taken at its word; a chat
-/// model must show it returns logprobs and answers at once.
+/// decisions on `route`. A decision wire is taken at its word, whatever it
+/// declares it measures; a chat endpoint must show it returns logprobs and
+/// answers at once.
 pub fn probe(
     complete: &dyn Complete,
     route: &DecisionRoute,
     model: &str,
     timeout: Duration,
 ) -> Result<(), DecideError> {
-    if route.measured_by() == MeasuredBy::Native {
+    if !read_from_chat(route.completion_wire().wire()) {
         return Ok(());
     }
     let question = DecisionQuestion {
@@ -106,7 +110,10 @@ pub fn decide(complete: &dyn Complete, call: DecisionCall<'_>) -> Result<Decisio
                 usage: input_usage(input_tokens, None),
             })
         }
-        DecisionRoute::SystemOne(endpoint) => {
+        DecisionRoute::SystemOne {
+            endpoint,
+            measured_by,
+        } => {
             let mut body = systemone_body(
                 call.model,
                 call.input.into(),
@@ -129,7 +136,7 @@ pub fn decide(complete: &dyn Complete, call: DecisionCall<'_>) -> Result<Decisio
             Ok(Decision {
                 provider: endpoint.backend_key.clone(),
                 model,
-                answers: systemone::answers(call.questions, reply)?,
+                answers: systemone::answers(call.questions, reply, *measured_by)?,
                 usage: input_usage(
                     usage.as_ref().and_then(|usage| usage.input_tokens),
                     usage.and_then(|usage| usage.cost),

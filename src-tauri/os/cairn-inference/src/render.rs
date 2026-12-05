@@ -1304,6 +1304,8 @@ mod tests {
                 .collect::<BTreeMap<_, _>>()
         };
         InferenceProfile {
+            decide_wire: None,
+            decide_measured_by: None,
             id: "deepseek-v4-flash-vision-exp-dspark-x2".into(),
             source: RecordSource::Cairn,
             model: ModelRef {

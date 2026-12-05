@@ -277,24 +277,30 @@ impl AgentBackend for OpenRouterBackend {
     ) -> Result<(cairn_models::interface::decide::DecisionRoute, String), String> {
         use cairn_models::interface::decide::DecisionRoute;
         use cairn_models::types::catalog::Wire;
+        use cairn_models::types::decision::MeasuredBy;
         use cairn_models::wire::decisions::http::DecisionsEndpoint;
         match offer.served.wire {
             Wire::SystemOne => {
                 let api_key = openrouter_api_key(orch).ok_or_else(|| {
                     "OpenRouter needs an API key to answer a decision".to_string()
                 })?;
-                let route = DecisionRoute::SystemOne(DecisionsEndpoint {
-                    provider_name: OPENROUTER_BACKEND_NAME.to_string(),
-                    backend_key: OPENROUTER_BACKEND_KEY.to_string(),
-                    url: format!("{OPENROUTER_DECISIONS_BASE}/decisions"),
-                    headers: http::openrouter_headers(&api_key),
-                    context_limits: None,
-                    extras: http::provider_extras(
-                        &orch.get_settings().openrouter_routing,
-                        admitted.zero_data_retention(),
-                        http::Request::Whole,
-                    ),
-                });
+                let route = DecisionRoute::SystemOne {
+                    endpoint: DecisionsEndpoint {
+                        provider_name: OPENROUTER_BACKEND_NAME.to_string(),
+                        backend_key: OPENROUTER_BACKEND_KEY.to_string(),
+                        url: format!("{OPENROUTER_DECISIONS_BASE}/decisions"),
+                        headers: http::openrouter_headers(&api_key),
+                        context_limits: None,
+                        extras: http::provider_extras(
+                            &orch.get_settings().openrouter_routing,
+                            admitted.zero_data_retention(),
+                            http::Request::Whole,
+                        ),
+                    },
+                    // Only decision models are listed for it (`decisions`
+                    // output modality), each with its own head.
+                    measured_by: MeasuredBy::Native,
+                };
                 Ok((route, offer.model.clone()))
             }
             wire => Err(format!("OpenRouter answers no decision over {wire}")),

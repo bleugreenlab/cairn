@@ -40,32 +40,8 @@ pub const PORT_QUESTION_NAME: &str = "route";
 /// The most picks a `choice` question may admit at once (`topK`).
 pub const MAX_TOP_K: usize = 5;
 
-/// How an answer's probabilities were measured.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum MeasuredBy {
-    /// A decision model's own probabilities over the answers (the Decisions
-    /// wire). Calibrated by the provider.
-    Native,
-    /// A chat model's next-token log-probabilities over a closed set of answer
-    /// labels, renormalized. A measurement, but not calibrated.
-    Logprobs,
-}
-
-impl MeasuredBy {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Native => "native",
-            Self::Logprobs => "logprobs",
-        }
-    }
-}
-
-impl fmt::Display for MeasuredBy {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+/// Defined in the facet's vocabulary, where a `decide` offer declares it.
+pub use cairn_models_types::decision::MeasuredBy;
 
 /// One option of a `choice` question.
 ///

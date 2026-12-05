@@ -432,7 +432,7 @@ impl SelectedOffer {
     /// How this offer measures a decision, when what it serves is `decide`.
     pub fn measured_by(&self) -> Option<MeasuredBy> {
         match self.served.verb {
-            Verb::Decide => decide::measured_by(self.served.wire),
+            Verb::Decide { measured_by } => Some(measured_by),
             Verb::Complete | Verb::Session | Verb::Image(_) | Verb::Speak(_) | Verb::Embed(_) => {
                 None
             }
@@ -522,8 +522,12 @@ pub fn fixes(verb: VerbKind) -> &'static str {
 /// flat, which leaves the workspace's provider order to decide.
 fn preference(served: &ServedVerb) -> u8 {
     match &served.verb {
-        Verb::Decide if decide::measured_by(served.wire) == Some(MeasuredBy::Native) => 0,
-        Verb::Decide => 1,
+        Verb::Decide {
+            measured_by: MeasuredBy::Native,
+        } => 0,
+        Verb::Decide {
+            measured_by: MeasuredBy::Logprobs,
+        } => 1,
         Verb::Speak(capabilities) => match capabilities.input {
             speak::InputStreaming::Native => 0,
             speak::InputStreaming::Segmented => 1,
@@ -1543,8 +1547,20 @@ mod tests {
 
     fn deciding(mut provider: CatalogProvider, method: MeasuredBy) -> CatalogProvider {
         provider.serves = vec![ServedVerb {
-            verb: Verb::Decide,
+            verb: Verb::Decide {
+                measured_by: method,
+            },
             wire: decision_wire(method),
+        }];
+        provider
+    }
+
+    fn over_systemone(mut provider: CatalogProvider, method: MeasuredBy) -> CatalogProvider {
+        provider.serves = vec![ServedVerb {
+            verb: Verb::Decide {
+                measured_by: method,
+            },
+            wire: Wire::SystemOne,
         }];
         provider
     }
@@ -1566,7 +1582,9 @@ mod tests {
             provider: provider.into(),
             model: model.into(),
             served: ServedVerb {
-                verb: Verb::Decide,
+                verb: Verb::Decide {
+                    measured_by: method,
+                },
                 wire: decision_wire(method),
             },
         }
@@ -1671,8 +1689,30 @@ mod tests {
         let json = serde_json::to_value(&gemma.offers[0]).unwrap();
         assert_eq!(
             json["serves"],
-            serde_json::json!([{ "verb": "decide", "wire": "openai-chat" }])
+            serde_json::json!([{ "verb": "decide", "measuredBy": "logprobs", "wire": "openai-chat" }])
         );
+    }
+
+    /// Measurement is the offer's declaration, not its wire's: two System One
+    /// offers, one a decision model and one a chat model the server reads out
+    /// by its logprobs, each report what they declared, and the native one
+    /// ranks first.
+    #[test]
+    fn a_systemone_offer_is_measured_as_it_declares() {
+        let catalog = Catalog {
+            providers: vec![
+                over_systemone(custom("acc_omlx", &["qwen3-8b"]), MeasuredBy::Logprobs),
+                over_systemone(custom("acc_clef", &["clef-1"]), MeasuredBy::Native),
+            ],
+        };
+        let offers = catalog.offers_serving(VerbKind::Decide);
+        let measured: Vec<_> = offers
+            .iter()
+            .map(|offer| (offer.model.as_str(), offer.served.wire, offer.measured_by()))
+            .collect();
+        assert!(measured.contains(&("qwen3-8b", Wire::SystemOne, Some(MeasuredBy::Logprobs))));
+        assert!(measured.contains(&("clef-1", Wire::SystemOne, Some(MeasuredBy::Native))));
+        assert_eq!(decide(&catalog, None).unwrap().model, "clef-1");
     }
 
     #[test]
@@ -1704,7 +1744,9 @@ mod tests {
     fn a_provider_qualified_native_id_selects_that_providers_offer() {
         let mut jev = model("typesafe/jev-1.14", Some("typesafe/jev-1.14-20261014"));
         jev.serves = Some(vec![ServedVerb {
-            verb: Verb::Decide,
+            verb: Verb::Decide {
+                measured_by: MeasuredBy::Native,
+            },
             wire: Wire::SystemOne,
         }]);
         let catalog = Catalog {
@@ -1723,7 +1765,9 @@ mod tests {
                 provider: "openrouter".into(),
                 model: "typesafe/jev-1.14".into(),
                 served: ServedVerb {
-                    verb: Verb::Decide,
+                    verb: Verb::Decide {
+                        measured_by: MeasuredBy::Native,
+                    },
                     wire: Wire::SystemOne,
                 },
             }

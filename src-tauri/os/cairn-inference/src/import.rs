@@ -1157,6 +1157,8 @@ mod tests {
         use crate::profile::{InferenceProfile, ModelRef, ProfileOrigin, Requirements, WeightFile};
         let compiled = compile(&dspark_spec(), &files()).unwrap();
         let profile = InferenceProfile {
+            decide_wire: None,
+            decide_measured_by: None,
             id: "dsv4".into(),
             source: Default::default(),
             model: ModelRef {

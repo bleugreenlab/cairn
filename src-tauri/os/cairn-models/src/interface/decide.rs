@@ -9,17 +9,23 @@
 //! carries its POST, and the same [`super::Catalog`] chooses its offer
 //! ([`super::Catalog::offer_for`] asked for [`VerbKind::Decide`]).
 //!
-//! An offer declares that it serves `decide` over a wire; how its answers are
-//! measured follows from that wire ([`measured_by`]) and is never declared
-//! beside it.
+//! An offer declares that it serves `decide` over a wire, and how its answers
+//! are measured beside it (`Verb::Decide { measured_by }`). The two are
+//! separate facts: System One carries a decision model's own probabilities
+//! from TypeSafe or OpenRouter, and a chat model's logprobs from a server
+//! that reads one out over it (oMLX). What the wire alone decides is
+//! transport: whether Cairn itself reads a chat endpoint's logprobs
+//! ([`read_from_chat`]), which is what limits a question's width and
+//! requires an endpoint to be seen answering before it is trusted.
 //!
 //! [`VerbKind::Decide`]: cairn_models_types::catalog::VerbKind::Decide
 //!
 //! Questions and answers are `cairn_domain::decision` types; the facet defines
-//! no mirror of them. What it adds is how an answer is measured: natively over
-//! one of the two decision wires (OpenAI's Decisions, System One), or from a
-//! chat model's next-token logprobs over a closed label set. A chat model asked to report its own probabilities is not a
-//! route: the number would not be a measurement.
+//! no mirror of them. What it adds is how an answer is measured: over one of
+//! the two decision wires (OpenAI's Decisions, System One), where the server
+//! computes the probabilities, or by Cairn from a chat model's next-token
+//! logprobs over a closed label set. A chat model asked to report its own
+//! probabilities is not a route: the number would not be a measurement.
 //!
 //! [`Complete`]: super::complete::Complete
 
@@ -39,8 +45,13 @@ use crate::wire::openai_compat::http::Endpoint;
 pub enum DecisionRoute {
     /// A decision model over OpenAI's Decisions wire.
     Native(DecisionsEndpoint),
-    /// A decision model over System One (TypeSafe, OpenRouter).
-    SystemOne(DecisionsEndpoint),
+    /// A deployment answering over System One, measured as it declares: a
+    /// decision model natively (TypeSafe, OpenRouter), or a chat model whose
+    /// logprobs the server reads out on its own side (oMLX).
+    SystemOne {
+        endpoint: DecisionsEndpoint,
+        measured_by: MeasuredBy,
+    },
     /// A chat-completions endpoint that serves next-token logprobs.
     Logprobs(Endpoint),
 }
@@ -50,51 +61,44 @@ impl DecisionRoute {
     pub fn completion_wire(&self) -> CompletionWire<'_> {
         match self {
             Self::Native(endpoint) => CompletionWire::Decisions(endpoint),
-            Self::SystemOne(endpoint) => CompletionWire::SystemOne(endpoint),
+            Self::SystemOne { endpoint, .. } => CompletionWire::SystemOne(endpoint),
             Self::Logprobs(endpoint) => CompletionWire::Chat(endpoint),
         }
     }
 
-    /// How this route measures: by the wire it is sent over, through the one
-    /// wire-to-method mapping ([`measured_by`]).
+    /// How this route's answers are measured.
     pub fn measured_by(&self) -> MeasuredBy {
-        measured_by(self.completion_wire().wire())
-            .expect("a decision route is sent over a wire that measures decisions")
+        match self {
+            Self::Native(_) => MeasuredBy::Native,
+            Self::SystemOne { measured_by, .. } => *measured_by,
+            Self::Logprobs(_) => MeasuredBy::Logprobs,
+        }
     }
 
     pub fn backend_key(&self) -> &str {
         match self {
-            Self::Native(endpoint) | Self::SystemOne(endpoint) => &endpoint.backend_key,
+            Self::Native(endpoint) | Self::SystemOne { endpoint, .. } => &endpoint.backend_key,
             Self::Logprobs(endpoint) => &endpoint.backend_key,
         }
     }
 
     pub fn provider_name(&self) -> &str {
         match self {
-            Self::Native(endpoint) | Self::SystemOne(endpoint) => &endpoint.provider_name,
+            Self::Native(endpoint) | Self::SystemOne { endpoint, .. } => &endpoint.provider_name,
             Self::Logprobs(endpoint) => &endpoint.provider_name,
         }
     }
 }
 
-/// How a decision served over `wire` is measured, or `None` for a wire that
-/// cannot measure one.
-pub fn measured_by(wire: Wire) -> Option<MeasuredBy> {
-    match wire {
-        Wire::OpenAiDecisions | Wire::SystemOne => Some(MeasuredBy::Native),
-        Wire::OpenAiChatCompletions => Some(MeasuredBy::Logprobs),
-        Wire::AnthropicMessages
-        | Wire::OpenAiResponses
-        | Wire::ClaudeStreamJson
-        | Wire::AgyAcp
-        | Wire::CodexAppServer
-        | Wire::OpenRouterImages
-        | Wire::OpenAiImages
-        | Wire::ElevenLabsStreamInput
-        | Wire::OpenAiSpeech
-        | Wire::OpenAiEmbeddings
-        | Wire::CairnEmbed => None,
-    }
+/// Whether a decision over `wire` is Cairn reading a chat endpoint's
+/// next-token logprobs. Two transport limits follow from it, whatever the
+/// answers are declared to measure: a question can offer no more answers than
+/// a server returns alternatives per token, and an endpoint must be seen to
+/// answer before it is trusted (it may return no logprobs, or reason first).
+/// A decision wire answers by its protocol, including one whose server reads
+/// a chat model's logprobs out on its own side.
+pub fn read_from_chat(wire: Wire) -> bool {
+    wire == Wire::OpenAiChatCompletions
 }
 
 /// One decision request.

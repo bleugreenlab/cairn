@@ -2119,6 +2119,8 @@ machines:
     fn the_configured_context_is_recorded_and_an_unenforced_one_fails() {
         let omlx = |context: Option<u64>| {
             InferenceProfile {
+            decide_wire: None,
+            decide_measured_by: None,
             engine: cairn_inference::Engine::Native(cairn_inference::Native {
                 server: Server::Omlx,
                 artifact: cairn_inference::Artifact {

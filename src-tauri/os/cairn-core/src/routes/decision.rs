@@ -724,7 +724,7 @@ pub async fn refuse_unanswerable_decisions(
         return Ok(());
     }
     let (orch, project_id) = (orch.clone(), project_id.map(str::to_owned));
-    // Selection may probe an unconfirmed logprobs offer, which blocks.
+    // Selection may probe an unconfirmed chat logprobs offer, which blocks.
     let problems = tokio::task::spawn_blocking(move || {
         orch.named_decision_problems(&named(&measured), project_id.as_deref())
     })

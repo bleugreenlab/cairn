@@ -386,6 +386,17 @@ fn profile_section(out: &mut String, profile: &InferenceProfile) {
         None => "unknown".to_string(),
     };
     let _ = writeln!(out, "- verbs: {verbs}");
+    if cairn_inference::profile_verbs(profile)
+        .contains(&cairn_models::types::catalog::VerbKind::Decide)
+    {
+        let wire = profile.decide_wire.unwrap_or_default();
+        let _ = writeln!(out, "- decide wire: {}", wire.as_str());
+        let _ = writeln!(
+            out,
+            "- decide measured by: {}",
+            profile.decision_measurement().as_str()
+        );
+    }
     let _ = writeln!(out, "- engine: {}", profile.engine.kind());
     match &profile.engine {
         Engine::Container(container) => container_lines(out, container),
@@ -1452,7 +1463,21 @@ machines:
 
     #[test]
     fn profiles_and_deployments_state_their_unknowns() {
-        let view = view();
+        let mut view = view();
+        assert!(render_profiles(&view, &[]).contains("- decide wire: openai-chat"));
+        view.inventory
+            .profiles
+            .get_mut(&"dsv4f-tp2".into())
+            .unwrap()
+            .decide_wire = Some(cairn_inference::profile::DecideWire::SystemOne);
+        assert!(render_profiles(&view, &[]).contains("- decide wire: systemone"));
+        assert!(render_profiles(&view, &[]).contains("- decide measured by: native"));
+        view.inventory
+            .profiles
+            .get_mut(&"dsv4f-tp2".into())
+            .unwrap()
+            .decide_measured_by = Some(crate::models::decision::MeasuredBy::Logprobs);
+        assert!(render_profiles(&view, &[]).contains("- decide measured by: logprobs"));
         let profiles = render_profiles(&view, &[]);
         assert!(
             profiles.contains("    ./start.sh --port 8888"),

@@ -22,6 +22,7 @@ use cairn_domain::decision::{
     choice_confidence, most_probable, score_confidence, DecisionAnswer, DecisionQuestion,
     MeasuredBy, OptionProbability, QuestionKind,
 };
+use cairn_models_types::catalog::Wire;
 use serde_json::{json, Value};
 
 use crate::interface::decide::DecideError;
@@ -60,7 +61,7 @@ impl<'a> Ask<'a> {
         question: &'a DecisionQuestion,
     ) -> Result<Self, DecideError> {
         if let Some(problem) =
-            super::unmeasurable(std::slice::from_ref(question), MeasuredBy::Logprobs)
+            super::unmeasurable(std::slice::from_ref(question), Wire::OpenAiChatCompletions)
                 .into_iter()
                 .next()
         {

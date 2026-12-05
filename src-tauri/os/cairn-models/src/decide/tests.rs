@@ -17,6 +17,7 @@ use crate::wire::decisions::wire::DecisionsResponse;
 use crate::wire::openai_compat::http::Endpoint;
 use crate::wire::openai_compat::wire::ChatResponse;
 use crate::wire::systemone::wire::{SystemOneAnswer, SystemOneResponse};
+use cairn_models_types::catalog::Wire;
 
 /// A `Complete` that answers from a script and records every request.
 #[derive(Default)]
@@ -69,14 +70,21 @@ fn native_route() -> DecisionRoute {
 }
 
 fn systemone_route() -> DecisionRoute {
-    DecisionRoute::SystemOne(DecisionsEndpoint {
-        provider_name: "OpenRouter".into(),
-        backend_key: "openrouter".into(),
-        url: "https://openrouter.ai/api/alpha/decisions".into(),
-        headers: vec![],
-        context_limits: None,
-        extras: Default::default(),
-    })
+    systemone_route_measured(MeasuredBy::Native)
+}
+
+fn systemone_route_measured(measured_by: MeasuredBy) -> DecisionRoute {
+    DecisionRoute::SystemOne {
+        endpoint: DecisionsEndpoint {
+            provider_name: "OpenRouter".into(),
+            backend_key: "openrouter".into(),
+            url: "https://openrouter.ai/api/alpha/decisions".into(),
+            headers: vec![],
+            context_limits: None,
+            extras: Default::default(),
+        },
+        measured_by,
+    }
 }
 
 fn systemone_reply(value: Value) -> CompletionReply {
@@ -403,6 +411,79 @@ fn a_systemone_question_the_gateway_refused_is_a_refusal_with_its_sentence() {
         }
     );
     assert_eq!(decision.answers[1].pick(), Some("yes"));
+}
+
+/// System One carries a decision model's own probabilities and a chat
+/// model's logprobs read out by its server alike, so every answer states
+/// what the route declares, a refusal included: the same reply is `native`
+/// on one route and `logprobs` on the other.
+#[test]
+fn systemone_answers_state_the_measurement_their_route_declares() {
+    let reply = || {
+        systemone_reply(json!({
+            "answers": {
+                "is_bug": {"type": "noul", "noul": 0.9},
+                "team": {"type": "choice", "choice": "a", "probabilities": {"a": 0.7, "b": 0.3}},
+                "urgency": {"type": "score", "score": 0.4, "probabilities": {"0": 0.6, "1": 0.4}}
+            }
+        }))
+    };
+    let questions = [
+        predicate("is_bug"),
+        choice("team", &["a", "b"]),
+        score("urgency", &["low", "high"]),
+        predicate("unanswered"),
+    ];
+    for method in [MeasuredBy::Native, MeasuredBy::Logprobs] {
+        let route = systemone_route_measured(method);
+        assert_eq!(route.measured_by(), method);
+        assert_eq!(route.completion_wire().wire(), Wire::SystemOne);
+        let complete = Scripted::answering(vec![reply()]);
+        let decision = decide(&complete, call(&route, &questions)).unwrap();
+        assert!(decision.answers[3].is_refusal());
+        for answer in &decision.answers {
+            assert_eq!(answer.measured_by(), method, "{answer:?}");
+        }
+        assert_eq!(complete.requests()[0].0, "systemone");
+    }
+}
+
+/// The label-count limit is the chat wire's: over System One the server
+/// reads its own logprobs, so a choice wider than a chat server returns
+/// alternatives for is still asked.
+#[test]
+fn the_logprobs_label_limit_binds_the_chat_wire_not_a_systemone_route() {
+    let values: Vec<String> = (0..21).map(|index| format!("o{index}")).collect();
+    let values: Vec<&str> = values.iter().map(String::as_str).collect();
+    let questions = [choice("wide", &values)];
+    assert!(super::unmeasurable(&questions, Wire::SystemOne).is_empty());
+    assert_eq!(
+        super::unmeasurable(&questions, Wire::OpenAiChatCompletions).len(),
+        1
+    );
+    let route = systemone_route_measured(MeasuredBy::Logprobs);
+    let complete = Scripted::answering(vec![systemone_reply(json!({
+        "answers": {"wide": {"type": "choice", "choice": "o20", "probabilities": {"o20": 1.0}}}
+    }))]);
+    let decision = decide(&complete, call(&route, &questions)).unwrap();
+    assert_eq!(decision.answers[0].pick(), Some("o20"));
+    assert_eq!(decision.answers[0].measured_by(), MeasuredBy::Logprobs);
+}
+
+/// The capability probe asks only a chat endpoint, where Cairn reads the
+/// logprobs itself; a System One route is taken at its word whatever it
+/// declares.
+#[test]
+fn only_a_chat_route_is_probed() {
+    let complete = Scripted::default();
+    for route in [
+        native_route(),
+        systemone_route_measured(MeasuredBy::Native),
+        systemone_route_measured(MeasuredBy::Logprobs),
+    ] {
+        super::probe(&complete, &route, "m", Duration::from_secs(1)).unwrap();
+    }
+    assert!(complete.requests().is_empty());
 }
 
 #[test]
@@ -799,9 +880,12 @@ fn malformed_questions_are_refused_before_any_request() {
 
 #[test]
 fn the_routes_name_their_method_and_family() {
-    use cairn_models_types::catalog::Wire;
     assert_eq!(native_route().measured_by(), MeasuredBy::Native);
     assert_eq!(systemone_route().measured_by(), MeasuredBy::Native);
+    assert_eq!(
+        systemone_route_measured(MeasuredBy::Logprobs).measured_by(),
+        MeasuredBy::Logprobs
+    );
     assert_eq!(logprobs_route().measured_by(), MeasuredBy::Logprobs);
     assert_eq!(systemone_route().completion_wire().wire(), Wire::SystemOne);
     assert_eq!(

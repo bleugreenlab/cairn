@@ -12,6 +12,8 @@ use crate::record::RecordSource;
 
 pub(crate) fn command_profile(id: &str, machines: u32) -> InferenceProfile {
     InferenceProfile {
+        decide_wire: None,
+        decide_measured_by: None,
         id: id.into(),
         source: RecordSource::Cairn,
         model: ModelRef {

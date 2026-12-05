@@ -63,6 +63,9 @@ pub(crate) struct Route {
     pub api_base: String,
     /// The name the engine answers to, which every request is sent under.
     pub served_name: String,
+    /// The profile's decision wire, defaulting to OpenAI chat logprobs.
+    pub decide_wire: cairn_inference::profile::DecideWire,
+    pub decide_measured_by: cairn_models::types::decision::MeasuredBy,
     /// The context the engine can hold, when it was measured.
     pub context_length: Option<u64>,
     /// The key the engine requires, which every request to it carries.
@@ -321,6 +324,8 @@ async fn route(
         pool: pool.clone(),
         api_base: record.api_base(&head.address),
         served_name: profile.served_name.clone(),
+        decide_wire: profile.decide_wire.unwrap_or_default(),
+        decide_measured_by: profile.decision_measurement(),
         context_length: measure.context_length(),
         api_key,
         withdrawal: withdrawal_of(deployment),
@@ -609,6 +614,8 @@ pub(crate) mod tests {
             pool: "bginf-sp1+bginf-sp2".into(),
             api_base: "http://10.20.20.40:8888/v1".into(),
             served_name: "deepseek-v4-flash-vision-exp".into(),
+            decide_wire: Default::default(),
+            decide_measured_by: crate::models::decision::MeasuredBy::Logprobs,
             context_length: Some(1_048_576),
             api_key: None,
             withdrawal: Default::default(),

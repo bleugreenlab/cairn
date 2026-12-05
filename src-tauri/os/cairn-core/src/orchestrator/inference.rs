@@ -862,7 +862,7 @@ machines:
 models:
   - {name: nvidia/Qwen3.6-35B-A3B-NVFP4}
 profiles:
-  - {id: qwen36-fast, model: {name: nvidia/Qwen3.6-35B-A3B-NVFP4}, servedName: qwen3.6-35b, engine: {kind: command, start: ./serve-qwen36.sh}, requirements: {machines: 1}}
+  - {id: qwen36-fast, model: {name: nvidia/Qwen3.6-35B-A3B-NVFP4}, servedName: qwen3.6-35b, decideWire: systemone, decideMeasuredBy: logprobs, engine: {kind: command, start: ./serve-qwen36.sh}, requirements: {machines: 1}}
 deployments:
   - {id: qwen36-fast, profile: qwen36-fast, machines: [bginf-sp1], head: bginf-sp1, apiPort: 8001, apiPath: /v1, healthPath: /v1/models}
 machines:
@@ -887,6 +887,17 @@ machines:
         }
         let stored = load_inventory(&db).await.unwrap();
         assert_eq!(stored.machines[&"bginf-sp2".into()].address, "10.20.20.41");
+        let profile = &stored.profiles[&"qwen36-fast".into()];
+        assert_eq!(
+            profile.decide_wire,
+            Some(cairn_inference::profile::DecideWire::SystemOne)
+        );
+        assert!(stored.to_yaml().contains("decideWire: systemone"));
+        assert!(stored.to_yaml().contains("decideMeasuredBy: logprobs"));
+        assert_eq!(
+            profile.decision_measurement(),
+            crate::models::decision::MeasuredBy::Logprobs
+        );
 
         let removal = Removals {
             profiles: vec!["qwen36-fast".into()],

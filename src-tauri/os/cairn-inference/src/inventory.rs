@@ -45,6 +45,13 @@ struct InventoryFile {
 /// One reason the inventory is not coherent, naming the records involved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValidationError {
+    /// A decision protocol declared on a profile that does not serve decisions.
+    DecideWireWithoutDecide {
+        profile: InferenceProfileId,
+    },
+    NativeDecisionOverChat {
+        profile: InferenceProfileId,
+    },
     ProfileZeroMachines {
         profile: InferenceProfileId,
     },
@@ -171,6 +178,10 @@ pub enum ValidationError {
 impl fmt::Display for ValidationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::DecideWireWithoutDecide { profile } => {
+                write!(f, "profile {profile} declares a decision wire or measurement but does not serve decide")
+            }
+            Self::NativeDecisionOverChat { profile } => write!(f, "profile {profile} declares native decisions over openai-chat, which measures only logprobs"),
             Self::ProfileZeroMachines { profile } => {
                 write!(f, "profile {profile} requires zero machines")
             }
@@ -876,8 +887,21 @@ mod tests {
 
     #[test]
     fn the_yaml_format_round_trips_and_validates_on_import() {
-        let inventory = test_inventory();
+        let mut inventory = test_inventory();
+        let legacy_yaml = inventory.to_yaml();
+        assert!(!legacy_yaml.contains("decideWire"));
+        assert!(!legacy_yaml.contains("decideMeasuredBy"));
+        let legacy = Inventory::from_yaml(&legacy_yaml).unwrap();
+        assert_eq!(legacy, inventory);
+        assert_eq!(legacy.to_yaml(), legacy_yaml);
+        let profile = inventory.profiles.values_mut().next().unwrap();
+        profile.verbs = Some(std::collections::BTreeSet::from([
+            cairn_models_types::catalog::VerbKind::Decide,
+        ]));
+        profile.decide_wire = Some(crate::profile::DecideWire::SystemOne);
+        profile.decide_measured_by = Some(cairn_models_types::decision::MeasuredBy::Logprobs);
         let yaml = inventory.to_yaml();
+        assert!(yaml.contains("decideWire: systemone"));
         assert_eq!(Inventory::from_yaml(&yaml), Ok(inventory.clone()));
 
         let broken = yaml.replacen("head: halo", "head: sp1", 1);

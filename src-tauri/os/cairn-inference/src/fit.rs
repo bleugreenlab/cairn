@@ -630,6 +630,8 @@ pub fn starting_profile(
         None => container_engine(template, command, k, mount_to),
     };
     Ok(InferenceProfile {
+        decide_wire: None,
+        decide_measured_by: None,
         id: profile_id(
             &model.name,
             Some(&source.quantization),

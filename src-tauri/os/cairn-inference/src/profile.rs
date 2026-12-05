@@ -33,6 +33,13 @@ pub struct InferenceProfile {
     /// them from the engine's flags.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verbs: Option<BTreeSet<VerbKind>>,
+    /// The decision protocol; absent means OpenAI chat logprobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decide_wire: Option<DecideWire>,
+    /// How answers are measured; absent defaults to native for System One,
+    /// logprobs for OpenAI chat. Never inferred from the model's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decide_measured_by: Option<cairn_models_types::decision::MeasuredBy>,
     /// What the model takes in and gives out. `None` is unknown, for the same
     /// reason as `verbs`; what is served for an unknown profile is
     /// [`crate::served::modalities`]'s to say, never a guess from its name.
@@ -49,6 +56,25 @@ pub struct InferenceProfile {
     pub requirements: Requirements,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
+}
+
+/// The wire protocol a profile answers decisions over.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DecideWire {
+    #[default]
+    #[serde(rename = "openai-chat")]
+    OpenAiChat,
+    #[serde(rename = "systemone")]
+    SystemOne,
+}
+
+impl DecideWire {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenAiChat => "openai-chat",
+            Self::SystemOne => "systemone",
+        }
+    }
 }
 
 /// Where a profile came from.
@@ -1053,10 +1079,30 @@ pub fn is_pinned_image(image: &str) -> bool {
 }
 
 impl InferenceProfile {
+    /// The declared measurement, or this decision wire's default.
+    pub fn decision_measurement(&self) -> cairn_models_types::decision::MeasuredBy {
+        use cairn_models_types::decision::MeasuredBy;
+        self.decide_measured_by
+            .unwrap_or(match self.decide_wire.unwrap_or_default() {
+                DecideWire::OpenAiChat => MeasuredBy::Logprobs,
+                DecideWire::SystemOne => MeasuredBy::Native,
+            })
+    }
+
     /// This profile's own problems, independent of the rest of the inventory.
     pub fn problems(&self) -> Vec<ValidationError> {
         let mut problems = Vec::new();
         let profile = || self.id.clone();
+        if (self.decide_wire.is_some() || self.decide_measured_by.is_some())
+            && !crate::served::profile_verbs(self).contains(&VerbKind::Decide)
+        {
+            problems.push(ValidationError::DecideWireWithoutDecide { profile: profile() });
+        }
+        if self.decide_wire.unwrap_or_default() == DecideWire::OpenAiChat
+            && self.decision_measurement() != cairn_models_types::decision::MeasuredBy::Logprobs
+        {
+            problems.push(ValidationError::NativeDecisionOverChat { profile: profile() });
+        }
         if self.requirements.machines == 0 {
             problems.push(ValidationError::ProfileZeroMachines { profile: profile() });
         }
@@ -1219,6 +1265,8 @@ mod tests {
 
     fn profile(engine: Engine, weights: Vec<WeightFile>) -> InferenceProfile {
         InferenceProfile {
+            decide_wire: None,
+            decide_measured_by: None,
             id: "r".into(),
             source: RecordSource::Cairn,
             model: ModelRef {
@@ -1241,6 +1289,98 @@ mod tests {
             },
             notes: None,
         }
+    }
+
+    #[test]
+    fn decide_wire_roundtrips_and_requires_effective_decide() {
+        let mut profile = profile(
+            Engine::Command {
+                start: "./serve".into(),
+                stop: None,
+                description: None,
+            },
+            vec![],
+        );
+        assert_eq!(DecideWire::default(), DecideWire::OpenAiChat);
+        assert!(!serde_json::to_value(&profile)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .contains_key("decideWire"));
+        assert!(!serde_yaml::to_string(&profile)
+            .unwrap()
+            .contains("decideWire"));
+        for wire in [DecideWire::OpenAiChat, DecideWire::SystemOne] {
+            profile.decide_wire = Some(wire);
+            let json = serde_json::to_value(&profile).unwrap();
+            assert_eq!(json["decideWire"], wire.as_str());
+            assert_eq!(
+                serde_json::from_value::<InferenceProfile>(json).unwrap(),
+                profile
+            );
+            let yaml = serde_yaml::to_string(&profile).unwrap();
+            assert_eq!(
+                serde_yaml::from_str::<InferenceProfile>(&yaml).unwrap(),
+                profile
+            );
+            assert!(profile.problems().is_empty(), "implicit conversation verbs");
+            profile.verbs = Some(BTreeSet::from([VerbKind::Decide]));
+            assert!(profile.problems().is_empty());
+            for verb in [VerbKind::Embed, VerbKind::Session] {
+                profile.verbs = Some(BTreeSet::from([verb]));
+                let problems = profile.problems();
+                assert_eq!(
+                    problems,
+                    vec![ValidationError::DecideWireWithoutDecide {
+                        profile: "r".into()
+                    }]
+                );
+                assert_eq!(
+                    problems[0].to_string(),
+                    "profile r declares a decision wire or measurement but does not serve decide"
+                );
+            }
+            profile.verbs = None;
+            profile.modalities = Some(Modalities {
+                input: vec![cairn_models_types::catalog::Modality::Text],
+                output: vec![cairn_models_types::catalog::Modality::Embeddings],
+            });
+            assert!(matches!(
+                profile.problems().as_slice(),
+                [ValidationError::DecideWireWithoutDecide { .. }]
+            ));
+            profile.modalities = None;
+        }
+        use cairn_models_types::decision::MeasuredBy;
+        assert_eq!(profile.decision_measurement(), MeasuredBy::Native);
+        for method in [MeasuredBy::Native, MeasuredBy::Logprobs] {
+            profile.decide_measured_by = Some(method);
+            assert_eq!(profile.decision_measurement(), method);
+            assert!(profile.problems().is_empty());
+            let yaml = serde_yaml::to_string(&profile).unwrap();
+            assert!(yaml.contains(&format!("decideMeasuredBy: {}", method.as_str())));
+            assert_eq!(
+                serde_yaml::from_str::<InferenceProfile>(&yaml).unwrap(),
+                profile
+            );
+        }
+        profile.decide_wire = None;
+        profile.decide_measured_by = Some(MeasuredBy::Native);
+        assert!(matches!(
+            profile.problems().as_slice(),
+            [ValidationError::NativeDecisionOverChat { .. }]
+        ));
+        profile.decide_measured_by = Some(MeasuredBy::Logprobs);
+        assert!(profile.problems().is_empty());
+        profile.verbs = Some(BTreeSet::new());
+        assert!(matches!(
+            profile.problems().as_slice(),
+            [ValidationError::DecideWireWithoutDecide { .. }]
+        ));
+        profile.verbs = None;
+        let mut json = serde_json::to_value(&profile).unwrap();
+        json["decideWire"] = serde_json::json!("unknown");
+        assert!(serde_json::from_value::<InferenceProfile>(json).is_err());
     }
 
     fn weight(sha256: &str) -> WeightFile {

@@ -4,7 +4,8 @@
 //! reported ([`usage`]), how per-account measurements pool into one
 //! provider's capacity ([`pool`]), and what an image offer ([`image`]), a
 //! speech offer ([`speech`]) and an embedding offer ([`embedding`]) can do,
-//! and what a subscription account's plan costs ([`subscription`]).
+//! and what a subscription account's plan costs ([`subscription`]). How a
+//! decision offer's answers are measured is [`decision`].
 //! Which model a provider's offer or a leaderboard's name is, across
 //! providers, is [`identity`]; where licensed public benchmarks place a
 //! model on the capability ladder is [`benchmarks`].
@@ -13,6 +14,7 @@
 //! a usage window can depend on it alone.
 pub mod benchmarks;
 pub mod catalog;
+pub mod decision;
 pub mod drain;
 pub mod embedding;
 pub mod identity;

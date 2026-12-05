@@ -34,7 +34,7 @@ fn authorization(route: &Route) -> Option<(String, String)> {
         .map(|key| ("authorization".to_string(), key.bearer()))
 }
 
-/// The chat endpoint of `route`'s deployment, which a decision uses too.
+/// The chat endpoint of `route`'s deployment, also used for logprobs decisions.
 pub(super) fn endpoint(route: &Route) -> Endpoint {
     let mut headers = vec![("content-type".to_string(), "application/json".to_string())];
     headers.extend(authorization(route));
@@ -44,6 +44,32 @@ pub(super) fn endpoint(route: &Route) -> Endpoint {
         chat_url: route.chat_url(),
         headers,
         withdrawal: Some(route.withdrawal.clone()),
+    }
+}
+
+/// The decision endpoint of the deployment placement selected.
+pub(super) fn decision_route(route: &Route) -> cairn_models::interface::decide::DecisionRoute {
+    use cairn_inference::profile::DecideWire;
+    use cairn_models::interface::decide::DecisionRoute;
+    use cairn_models::wire::decisions::http::DecisionsEndpoint;
+
+    match route.decide_wire {
+        DecideWire::OpenAiChat => DecisionRoute::Logprobs(endpoint(route)),
+        DecideWire::SystemOne => {
+            let mut headers = vec![("content-type".to_string(), "application/json".to_string())];
+            headers.extend(authorization(route));
+            DecisionRoute::SystemOne {
+                measured_by: route.decide_measured_by,
+                endpoint: DecisionsEndpoint {
+                    provider_name: INFERENCE_BACKEND_NAME.to_string(),
+                    backend_key: INFERENCE_BACKEND_KEY.to_string(),
+                    url: format!("{}/systemone", route.api_base),
+                    headers,
+                    context_limits: None,
+                    extras: Default::default(),
+                },
+            }
+        }
     }
 }
 

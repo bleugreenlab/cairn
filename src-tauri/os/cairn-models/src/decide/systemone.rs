@@ -12,6 +12,10 @@
 //! A provider's `confidence` is kept as reported, since TypeSafe computes the
 //! statistic Cairn does; it is computed from the probabilities only when the
 //! provider omits it.
+//!
+//! Every answer, a refusal included, states the measurement the route
+//! declares: the wire is the same whether a decision model answers or a
+//! server reads a chat model's logprobs out over it.
 
 use std::collections::BTreeMap;
 
@@ -24,21 +28,20 @@ use crate::interface::complete::CompletionError;
 use crate::interface::decide::DecideError;
 use crate::wire::systemone::wire::{SystemOneAnswer, SystemOneResponse};
 
-const MEASURED_BY: MeasuredBy = MeasuredBy::Native;
-
 fn invalid(text: String) -> DecideError {
     DecideError::Completion(CompletionError::InvalidResponse(text))
 }
 
-/// Each question's answer, in question order.
+/// Each question's answer, in question order, each stating `measured_by`.
 pub(super) fn answers(
     questions: &[DecisionQuestion],
     reply: SystemOneResponse,
+    measured_by: MeasuredBy,
 ) -> Result<Vec<DecisionAnswer>, DecideError> {
     let mut answered = reply.answers;
     let answers = questions
         .iter()
-        .map(|question| answer(question, answered.remove(&question.name)))
+        .map(|question| answer(question, answered.remove(&question.name), measured_by))
         .collect::<Result<Vec<_>, _>>()?;
     if let Some(stray) = answered.keys().next() {
         return Err(invalid(format!(
@@ -48,10 +51,10 @@ pub(super) fn answers(
     Ok(answers)
 }
 
-fn refusal(question: &DecisionQuestion, reason: String) -> DecisionAnswer {
+fn refusal(question: &DecisionQuestion, reason: String, measured_by: MeasuredBy) -> DecisionAnswer {
     DecisionAnswer::Refusal {
         name: question.name.clone(),
-        measured_by: MEASURED_BY,
+        measured_by,
         reason: Some(reason),
     }
 }
@@ -59,21 +62,27 @@ fn refusal(question: &DecisionQuestion, reason: String) -> DecisionAnswer {
 fn answer(
     question: &DecisionQuestion,
     answer: Option<SystemOneAnswer>,
+    measured_by: MeasuredBy,
 ) -> Result<DecisionAnswer, DecideError> {
     let name = question.name.clone();
     let Some(answer) = answer else {
-        return Ok(refusal(question, "no answer came back for it".to_string()));
+        return Ok(refusal(
+            question,
+            "no answer came back for it".to_string(),
+            measured_by,
+        ));
     };
     match (&question.kind, answer) {
-        (_, SystemOneAnswer::Refused { reason }) => Ok(refusal(question, reason)),
+        (_, SystemOneAnswer::Refused { reason }) => Ok(refusal(question, reason, measured_by)),
         (_, SystemOneAnswer::Unrecognised(value)) => Ok(refusal(
             question,
             format!("it was answered in no shape Cairn recognises: {value}"),
+            measured_by,
         )),
         (QuestionKind::Predicate, SystemOneAnswer::Noul { noul }) => {
             Ok(DecisionAnswer::Predicate {
                 name,
-                measured_by: MEASURED_BY,
+                measured_by,
                 probability_yes: noul,
             })
         }
@@ -84,7 +93,14 @@ fn answer(
                 confidence,
                 probabilities,
             },
-        ) => choice_answer(name, options, choice, confidence, probabilities),
+        ) => choice_answer(
+            name,
+            options,
+            choice,
+            confidence,
+            probabilities,
+            measured_by,
+        ),
         (
             QuestionKind::Score { levels },
             SystemOneAnswer::Score {
@@ -93,7 +109,7 @@ fn answer(
                 probabilities,
                 ..
             },
-        ) => score_answer(name, levels, score, confidence, probabilities),
+        ) => score_answer(name, levels, score, confidence, probabilities, measured_by),
         (kind, answer) => Err(invalid(format!(
             "'{name}' is a {} question but was answered as {answer:?}",
             match kind {
@@ -111,6 +127,7 @@ fn choice_answer(
     pick: String,
     confidence: Option<f64>,
     probabilities: BTreeMap<String, f64>,
+    measured_by: MeasuredBy,
 ) -> Result<DecisionAnswer, DecideError> {
     let declared = |value: &str| options.iter().any(|option| option.value == value);
     if !declared(&pick) {
@@ -143,7 +160,7 @@ fn choice_answer(
     });
     Ok(DecisionAnswer::Choice {
         name,
-        measured_by: MEASURED_BY,
+        measured_by,
         pick,
         confidence,
         probabilities,
@@ -156,6 +173,7 @@ fn score_answer(
     score: f64,
     confidence: Option<f64>,
     probabilities: BTreeMap<String, f64>,
+    measured_by: MeasuredBy,
 ) -> Result<DecisionAnswer, DecideError> {
     // Each level's probability by its index, which the reply keys as a string.
     let mut by_level: Vec<Option<f64>> = vec![None; levels.len()];
@@ -198,7 +216,7 @@ fn score_answer(
         .collect();
     Ok(DecisionAnswer::Score {
         name,
-        measured_by: MEASURED_BY,
+        measured_by,
         score,
         pick,
         confidence,

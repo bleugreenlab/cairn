@@ -1847,6 +1847,8 @@ pub(crate) mod tests {
 
     pub(crate) fn profile(id: &str, machines: u32) -> InferenceProfile {
         InferenceProfile {
+            decide_wire: None,
+            decide_measured_by: None,
             id: id.into(),
             source: RecordSource::Cairn,
             model: ModelRef {
@@ -2187,6 +2189,8 @@ pub(crate) mod tests {
     /// of unified memory on one Mac.
     fn apple(id: &str) -> InferenceProfile {
         InferenceProfile {
+            decide_wire: None,
+            decide_measured_by: None,
             requirements: Requirements {
                 machines: 1,
                 accelerator: Some(cairn_inference::Accelerator {

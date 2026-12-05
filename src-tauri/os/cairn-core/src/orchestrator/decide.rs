@@ -32,7 +32,7 @@ use crate::models::decision::{
     question_problems, Decision, DecisionNode, DecisionQuestion, MeasuredBy,
 };
 use crate::models::RecipeNode;
-use cairn_models::interface::decide::{DecisionCall, DecisionRoute};
+use cairn_models::interface::decide::{read_from_chat, DecisionCall, DecisionRoute};
 use cairn_models::interface::retention::{CostSource, Requirements, ZeroDataRetention};
 use cairn_models::interface::{
     Catalog, ModelScope, Models, NoOffer, OfferQuery, SelectedOffer, Unable,
@@ -183,19 +183,19 @@ fn decision_query(target: Option<&str>) -> OfferQuery<'_> {
 
 /// Why `offer` cannot ask `questions`, when it cannot.
 fn unmeasurable_by(offer: &SelectedOffer, questions: &[DecisionQuestion]) -> Option<String> {
-    let Some(method) = offer.measured_by() else {
+    if offer.measured_by().is_none() {
         return Some(format!(
-            "{} on {} serves decisions over {}, which measures none",
+            "{} on {} serves no decisions over {}",
             offer.model, offer.provider, offer.served.wire
         ));
-    };
-    let unmeasurable = cairn_models::decide::unmeasurable(questions, method);
+    }
+    let unmeasurable = cairn_models::decide::unmeasurable(questions, offer.served.wire);
     (!unmeasurable.is_empty()).then(|| {
         format!(
-            "{} on {} measures decisions by {}, which cannot ask this: {}",
+            "{} on {} answers decisions over {}, which cannot ask this: {}",
             offer.model,
             offer.provider,
-            method,
+            offer.served.wire,
             unmeasurable.join(" ")
         )
     })
@@ -318,7 +318,7 @@ impl Orchestrator {
     /// offers of what `query` asked for are walked: one recorded unable is
     /// refused, never replaced by another model.
     ///
-    /// May ask an unconfirmed logprobs offer one probe question, so it
+    /// May ask an unconfirmed chat logprobs offer one probe question, so it
     /// blocks for up to [`PROBE_TIMEOUT`]; the probe runs on its own thread,
     /// so this is safe to call from an async worker.
     ///
@@ -423,16 +423,16 @@ impl Orchestrator {
         .map(|(offer, _)| offer)
     }
 
-    /// Whether `offer` can answer decisions: a native offer by its protocol,
-    /// a logprobs offer by what it was seen to do, probing it if nothing
-    /// stands. `Ok(false)` means it was seen unable (and is now recorded so);
+    /// Whether `offer` can answer decisions: an offer over a decision wire by
+    /// its protocol, whatever it measures, and one over chat by what it was
+    /// seen to do, probing it if nothing stands. `Ok(false)` means it was seen unable (and is now recorded so);
     /// an error means the probe could not tell.
     fn confirm_offer(
         &self,
         project_id: Option<&str>,
         offer: &SelectedOffer,
     ) -> Result<bool, String> {
-        if offer.measured_by() == Some(MeasuredBy::Native) {
+        if !read_from_chat(offer.served.wire) {
             return Ok(true);
         }
         if let Some(unable) = self.decision_observations.get(offer) {
@@ -532,7 +532,7 @@ impl Orchestrator {
                     Ok(offer) => offer,
                     Err(refusal) => return Some(report(true, format!("can't be answered: {refusal}"))),
                 };
-                (offer.measured_by() == Some(MeasuredBy::Logprobs)
+                (read_from_chat(offer.served.wire)
                     && self.decision_observations.get(&offer).is_none())
                 .then(|| {
                     report(
@@ -558,7 +558,7 @@ impl Orchestrator {
     }
 
     /// [`Self::decision_problems`] over any consumer's decision nodes. May
-    /// probe an unconfirmed logprobs offer, so it blocks for up to
+    /// probe an unconfirmed chat logprobs offer, so it blocks for up to
     /// [`PROBE_TIMEOUT`].
     pub(crate) fn named_decision_problems(
         &self,
@@ -761,7 +761,7 @@ impl Orchestrator {
         // What a real decision reveals about the model is kept, so the next
         // save or launch does not admit an offer this one just found unable.
         match &result {
-            Ok(_) if offer.measured_by() == Some(MeasuredBy::Logprobs) => {
+            Ok(_) if read_from_chat(offer.served.wire) => {
                 self.decision_observations.record(&offer, None)
             }
             Err(error) => {

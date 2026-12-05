@@ -32,6 +32,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::decision::MeasuredBy;
 use crate::embedding::{EmbeddingCapabilities, CAIRN_GATEWAY_KEY};
 use crate::image::ImageCapabilities;
 use crate::provider_id::ApiProvider;
@@ -921,14 +922,22 @@ impl fmt::Display for Wire {
 /// A facet verb an offer serves. Each variant carries that verb's capability
 /// type, which is where a verb with real capability differences (image sizes,
 /// speech formats, embedding widths) says what it can do. The conversational
-/// verbs and `decide` carry none; `image`, `speak` and `embed` carry what the
-/// offer can do, flattened beside the tag (`{"verb": "image", "maxCount": 4, ...}`).
+/// verbs carry none; `decide` carries how its answers are measured, and
+/// `image`, `speak` and `embed` what the offer can do, flattened beside the tag
+/// (`{"verb": "image", "maxCount": 4, ...}`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "verb", rename_all = "lowercase")]
 pub enum Verb {
     Complete,
     Session,
-    Decide,
+    /// Typed questions answered with probabilities, measured as declared.
+    /// The declaration is the deployment's, never derived from the wire: one
+    /// wire (System One) carries a decision model's own probabilities from
+    /// one server and a chat model's logprobs read out by another.
+    Decide {
+        #[serde(rename = "measuredBy")]
+        measured_by: MeasuredBy,
+    },
     /// Texts in, one vector per text out.
     Embed(EmbeddingCapabilities),
     Image(ImageCapabilities),
@@ -941,7 +950,7 @@ impl Verb {
         match self {
             Self::Complete => VerbKind::Complete,
             Self::Session => VerbKind::Session,
-            Self::Decide => VerbKind::Decide,
+            Self::Decide { .. } => VerbKind::Decide,
             Self::Embed(_) => VerbKind::Embed,
             Self::Image(_) => VerbKind::Image,
             Self::Speak(_) => VerbKind::Speak,
@@ -1454,6 +1463,20 @@ mod tests {
             serde_json::from_value::<Vec<ServedVerb>>(json).unwrap(),
             served
         );
+        // A decide offer states its measurement beside the wire, and one wire
+        // carries either.
+        let decide = ServedVerb {
+            verb: Verb::Decide {
+                measured_by: MeasuredBy::Logprobs,
+            },
+            wire: Wire::SystemOne,
+        };
+        let json = serde_json::to_value(&decide).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"verb": "decide", "measuredBy": "logprobs", "wire": "systemone"})
+        );
+        assert_eq!(serde_json::from_value::<ServedVerb>(json).unwrap(), decide);
         for wire in [
             Wire::OpenAiChatCompletions,
             Wire::AnthropicMessages,
