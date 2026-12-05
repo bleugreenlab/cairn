@@ -316,6 +316,93 @@ async fn only_the_proposing_thread_withdraws_and_only_before_a_verdict() {
         .unwrap_err();
 }
 
+/// An erratum corrects the rationale beneath an approved tenet without
+/// touching what the operator ruled on, and only the proposing thread writes
+/// one.
+#[tokio::test]
+async fn an_erratum_reads_beneath_the_rationale_and_leaves_the_verdict_alone() {
+    let db = fixture("tenets-erratum.db").await;
+    let emitter = CapturingEmitter::new();
+    let tenet = propose_ok(
+        &db,
+        &design(),
+        with_rationale("Measurements run on a schedule.", "Tracked in cairn/8247."),
+    )
+    .await;
+    answer_with(&db, tenet.number, by(Verdict::Yes, human()))
+        .await
+        .unwrap();
+    let before = view(&db, tenet.number).await;
+
+    let channels = proposer(CHANNELS, "channels");
+    let refused = append_erratum(
+        &db,
+        &emitter,
+        40,
+        PROJECT,
+        tenet.number,
+        CHANNELS,
+        &channels.principal,
+        "It is cairn/8248.",
+    )
+    .await
+    .unwrap_err();
+    assert!(refused.contains("prj/design"), "names who can: {refused}");
+    assert_eq!(
+        append_erratum(
+            &db,
+            &emitter,
+            40,
+            PROJECT,
+            tenet.number,
+            DESIGN,
+            &design().principal,
+            "  "
+        )
+        .await
+        .unwrap_err(),
+        EMPTY_ERRATUM_REFUSAL
+    );
+
+    append_erratum(
+        &db,
+        &emitter,
+        50,
+        PROJECT,
+        tenet.number,
+        DESIGN,
+        &design().principal,
+        "The scheduled-measurement issue is cairn/8248, not cairn/8247.",
+    )
+    .await
+    .unwrap();
+
+    let after = view(&db, tenet.number).await;
+    assert_eq!(
+        after.row, before.row,
+        "statement, rationale, verdict and row untouched"
+    );
+    assert_eq!(
+        after.errata,
+        vec![TenetErratum {
+            at: 50,
+            by_thread_id: DESIGN.into(),
+            by: "prj/design".into(),
+            text: "The scheduled-measurement issue is cairn/8248, not cairn/8247.".into(),
+        }]
+    );
+
+    let read = crate::resources::tenets::read_entity(&db, "prj", "1", &[]).await;
+    let at = |needle: &str| {
+        read.find(needle)
+            .unwrap_or_else(|| panic!("{needle} in {read}"))
+    };
+    assert!(at("## Rationale") < at("## Errata") && at("## Errata") < at("## Verdict"));
+    assert!(read
+        .contains("- The scheduled-measurement issue is cairn/8248, not cairn/8247. (prj/design,"));
+    assert!(read.contains("Approved: yes"));
+}
+
 /// 2026-11-03 12:00 UTC.
 const NOV_3: i64 = 1_793_707_200;
 const STILL_PRIVATE: &str = "conditional tenet; the repo is still private";

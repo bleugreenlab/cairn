@@ -540,6 +540,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("jj_reconcile_items", "jj_reconcile_intents"),
     owned("tenet_evidence", "tenet_evidence_events"),
     owned("tenet_supersessions", "tenets"),
+    owned("tenet_errata", "tenets"),
     // Kept: authored, configuration, identity, rollups and small state.
     keep("comments", AUTHORED),
     keep("messages", AUTHORED).budget(256),

@@ -93,7 +93,7 @@ async fn evidence_conn(
 }
 
 /// `project/name` of a thread, or its id when the row is gone.
-async fn thread_label_conn(
+pub(crate) async fn thread_label_conn(
     conn: &cairn_db::storage::TrackedConnection,
     thread_id: &str,
 ) -> DbResult<String> {

@@ -668,12 +668,16 @@ pub(crate) async fn release_deleted_thread_conn(
             held.join(", ")
         )));
     }
-    conn.execute(
-        "DELETE FROM tenet_supersessions
-         WHERE tenet_id IN (SELECT id FROM tenets WHERE proposing_thread_id = ?1)",
-        params![thread_id],
-    )
-    .await?;
+    for table in ["tenet_supersessions", "tenet_errata"] {
+        conn.execute(
+            &format!(
+                "DELETE FROM {table}
+                 WHERE tenet_id IN (SELECT id FROM tenets WHERE proposing_thread_id = ?1)"
+            ),
+            params![thread_id],
+        )
+        .await?;
+    }
     conn.execute(
         "DELETE FROM tenets WHERE proposing_thread_id = ?1",
         params![thread_id],

@@ -3594,6 +3594,7 @@ mod tests {
             answerer_label: answered.then(|| "anonymous device d-1".to_string()),
             policy_label: "Releases on: answered".into(),
             gates: Vec::new(),
+            errata: Vec::new(),
             evidence: Vec::new(),
             thread_your_calls: 0,
             row,

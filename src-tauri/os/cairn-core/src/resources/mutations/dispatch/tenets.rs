@@ -1,5 +1,6 @@
-//! Tenet mutations: a thread proposes, withdraws, and dismisses evidence that
-//! misreads the work; nothing here answers.
+//! Tenet mutations: a thread proposes, withdraws, dismisses evidence that
+//! misreads the work, and appends errata to its rationale; nothing here
+//! answers.
 //!
 //! A resource write carries no verified operator credential, and a request
 //! with no run identity is indistinguishable from an agent shell that dropped
@@ -16,7 +17,7 @@ use cairn_uri::{build_project_tenets_uri, CairnResource};
 
 /// Payload keys a tenet patch may carry. Anything else is an attempt to edit
 /// the tenet, which is refused as such rather than as an unknown key.
-const PATCH_KEYS: &[&str] = &["withdraw", "dismiss", "verdict", "comment"];
+const PATCH_KEYS: &[&str] = &["withdraw", "dismiss", "erratum", "verdict", "comment"];
 
 /// The proposing run: its authenticated principal and its thread lineage, in
 /// the database that owns `project`.
@@ -196,6 +197,71 @@ async fn dismiss(
     ))
 }
 
+/// The proposing thread's erratum on its tenet. A run that acts for no thread
+/// is refused naming the thread that can, as one acting for another thread is.
+#[allow(clippy::too_many_arguments)]
+async fn erratum(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    index: usize,
+    item: &ChangeItem,
+    dry_run: bool,
+    project: &str,
+    key: &str,
+    value: &serde_json::Value,
+) -> ResourceMutationResult<String> {
+    let text = value.as_str().ok_or_else(|| {
+        build_failure(
+            index,
+            item,
+            "payload.erratum must be a string: what in the rationale was wrong and what it should say",
+        )
+    })?;
+    if dry_run {
+        return Ok(format!(
+            "Would append an erratum to tenet {}/{key}",
+            build_project_tenets_uri(project)
+        ));
+    }
+    let db = orch.db.for_project(project).await;
+    let project_id = crate::mcp::handlers::run_context::project_id_by_key(&db, project)
+        .await
+        .map_err(|error| build_failure(index, item, error))?;
+    let number = tenet_number(&db, &project_id, key, index, item).await?;
+    let (proposer, db, project_id) = match proposer(orch, request, project, index, item).await {
+        Ok(found) => found,
+        Err(_) => {
+            let proposing = crate::tenets::get(&db, &project_id, number)
+                .await
+                .ok()
+                .flatten()
+                .map(|view| view.proposing_thread)
+                .unwrap_or_else(|| "its proposing thread".into());
+            return Err(build_failure(
+                index,
+                item,
+                crate::tenets::erratum_non_proposer_refusal(number, &proposing),
+            ));
+        }
+    };
+    crate::tenets::append_erratum(
+        &db,
+        orch.services.emitter.as_ref(),
+        orch.services.clock.now(),
+        &project_id,
+        number,
+        &proposer.thread_id,
+        &proposer.principal,
+        text,
+    )
+    .await
+    .map_err(|error| build_failure(index, item, error))?;
+    Ok(format!(
+        "Appended an erratum to tenet {}: it reads beneath the rationale with your thread and the time. The statement and any verdict are unchanged.",
+        crate::tenets::tenet_uri(project, number)
+    ))
+}
+
 fn verdict_refusal(project: &str, key: &str) -> String {
     format!(
         "{} (tenet {}/{key})",
@@ -300,14 +366,23 @@ pub(super) async fn dispatch(
             if payload.get("verdict").is_some() {
                 return Err(build_failure(index, item, verdict_refusal(project, key)));
             }
+            let acts = ["withdraw", "dismiss", "erratum"]
+                .into_iter()
+                .filter(|act| payload.get(*act).is_some())
+                .count();
+            if acts > 1 {
+                return Err(build_failure(
+                    index,
+                    item,
+                    "withdraw, dismiss, and erratum are separate acts; send each in its own patch",
+                ));
+            }
+            if let Some(value) = payload.get("erratum") {
+                let summary =
+                    erratum(orch, request, index, item, dry_run, project, key, value).await?;
+                return Ok(Some(summary));
+            }
             if let Some(value) = payload.get("dismiss") {
-                if payload.get("withdraw").is_some() {
-                    return Err(build_failure(
-                        index,
-                        item,
-                        "withdraw and dismiss are separate acts; send each in its own patch",
-                    ));
-                }
                 let summary =
                     dismiss(orch, request, index, item, dry_run, project, key, value).await?;
                 return Ok(Some(summary));
@@ -316,7 +391,7 @@ pub(super) async fn dispatch(
                 return Err(build_failure(
                     index,
                     item,
-                    "payload.withdraw must be true, or payload.dismiss {source, reason} names an evidence row that misreads the work; a tenet is otherwise immutable",
+                    "payload.withdraw must be true, payload.dismiss {source, reason} names an evidence row that misreads the work, or payload.erratum corrects a detail of the rationale; a tenet is otherwise immutable",
                 ));
             }
             if dry_run {

@@ -1906,6 +1906,10 @@ edges: []
                 "setup",
                 include_str!("../../../packs/core/recipes/setup.yaml"),
             ),
+            (
+                "report",
+                include_str!("../../../packs/core/recipes/report.yaml"),
+            ),
         ];
         for (name, yaml) in recipes {
             let parsed = RecipeFile::from_yaml(yaml)
@@ -1919,20 +1923,13 @@ edges: []
         }
     }
 
-    /// The recipe-authoring skill teaches by one complete example; agents copy
-    /// it verbatim, so it must stay a recipe this parser accepts, ending on a
-    /// report artifact with no PR node.
+    /// The pack `report` recipe is the canonical shape the recipe-authoring
+    /// skill tells agents to copy: it can never open a PR, and its one
+    /// artifact is a `report` that waits for confirmation.
     #[test]
-    fn recipe_authoring_skill_example_parses_and_ends_on_a_report() {
-        let skill = include_str!("../../../packs/core/skills/recipe-authoring/SKILL.md");
-        let yaml = skill
-            .split("```yaml\n")
-            .map(|block| block.split("```").next().unwrap_or_default())
-            .find(|block| block.starts_with("cairnVersion:"))
-            .expect("the skill carries a complete recipe example");
-        let parsed = RecipeFile::from_yaml(yaml).expect("the example parses");
-        let validation = parsed.validate();
-        assert!(validation.valid, "{:?}", validation.errors);
+    fn the_pack_report_recipe_ends_on_a_user_confirmed_report_with_no_pr() {
+        let parsed = RecipeFile::from_yaml(include_str!("../../../packs/core/recipes/report.yaml"))
+            .expect("report parses");
         assert!(parsed
             .nodes
             .iter()
@@ -1942,8 +1939,9 @@ edges: []
             .iter()
             .find(|node| node.node_type == RecipeNodeType::Artifact)
             .and_then(|node| node.config.as_ref())
-            .and_then(|config| config.artifact_type.as_deref());
-        assert_eq!(report, Some("report"));
+            .expect("report has an artifact node");
+        assert_eq!(report.artifact_type.as_deref(), Some("report"));
+        assert_eq!(report.confirm_policy, Some(ConfirmPolicy::User));
     }
 
     #[test]

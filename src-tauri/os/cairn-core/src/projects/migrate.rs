@@ -187,6 +187,7 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     spec("threads", "project_id = ?1"),
     spec("tenets", "project_id = ?1"),
     spec("tenet_supersessions", "project_id = ?1"),
+    spec("tenet_errata", "project_id = ?1"),
     spec("tenet_ruling_imports", "project_id = ?1"),
     spec("tenet_evidence_events", "project_id = ?1"),
     spec("tenet_evidence", "project_id = ?1"),

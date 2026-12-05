@@ -374,6 +374,10 @@ mod artifact_present_tests {
                 "setup",
                 include_str!("../../../../../packs/core/recipes/setup.yaml"),
             ),
+            (
+                "report",
+                include_str!("../../../../../packs/core/recipes/report.yaml"),
+            ),
         ];
         for (name, yaml) in shipping {
             assert_recipe_derivation(&db, name, snapshot_from_yaml(yaml), None).await;

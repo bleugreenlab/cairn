@@ -156,8 +156,10 @@ impl RecipeResolution {
 }
 
 /// The filing reply's line under the recipe line: what the recipe hands off
-/// when it ends, read from its nodes, and where this project defines a recipe
-/// of another shape. A creator who wanted no PR learns here that one is coming,
+/// when it ends, read from its nodes, then the pack's `report` recipe as the
+/// alternative for a result that should not become a PR (unless this recipe
+/// already ends in a report), and where this project defines a recipe of
+/// another shape. A creator who wanted no PR learns here that one is coming,
 /// before it is published.
 ///
 /// Two rules decide what counts:
@@ -193,6 +195,7 @@ pub(crate) fn recipe_end_line(recipe: &crate::models::RecipeSnapshot, project_ke
             ends.push(end);
         }
     }
+    let report = ends.iter().any(|end| end == "ends in the report artifact");
     let ends = if ends.is_empty() {
         "ends with no PR and no artifact handoff".to_string()
     } else {
@@ -202,7 +205,14 @@ pub(crate) fn recipe_end_line(recipe: &crate::models::RecipeSnapshot, project_ke
         project: cairn_uri::canonical_project(project_key),
     }
     .to_uri();
-    format!("{ends} · for a different handoff, define a project recipe at {recipes}")
+    if report {
+        format!("{ends} · for a different handoff, define a project recipe at {recipes}")
+    } else {
+        format!(
+            "{ends} · for a result with no PR, file on the pack recipe `report`; \
+             for another handoff, define a project recipe at {recipes}"
+        )
+    }
 }
 
 /// The sha256 of the candidates as stored, so the hash addresses exactly the
@@ -905,11 +915,15 @@ mod tests {
         }
 
         async fn write(env: &Env, target: &str, mode: &str, payload: Value) -> Value {
+            write_as(env, "run-coord", target, mode, payload).await
+        }
+
+        async fn write_as(env: &Env, run: &str, target: &str, mode: &str, payload: Value) -> Value {
             let request = McpCallbackRequest {
                 answer_bound_ms: None,
                 thread_id: None,
                 cwd: "/".to_string(),
-                run_id: Some("run-coord".to_string()),
+                run_id: Some(run.to_string()),
                 tool: "write".to_string(),
                 payload: json!({ "changes": [{ "target": target, "mode": mode, "payload": payload }] }),
                 tool_use_id: None,
@@ -1058,7 +1072,7 @@ mod tests {
         #[tokio::test(flavor = "multi_thread")]
         async fn a_named_recipe_is_run_exactly_and_says_so() {
             let env = env("resolution-named.db").await;
-            summary(
+            let filed = summary(
                 &write(
                     &env,
                     "cairn://p/prj/issues",
@@ -1067,6 +1081,13 @@ mod tests {
                 )
                 .await,
             );
+            // A creator who wanted no PR is pointed at the pack's report recipe.
+            assert!(
+                filed.contains(
+                    "publishes a PR · for a result with no PR, file on the pack recipe `report`"
+                ),
+                "{filed}"
+            );
             assert_eq!(
                 text(
                     &env,
@@ -1074,6 +1095,109 @@ mod tests {
                 )
                 .await,
                 "named named by creator"
+            );
+        }
+
+        /// The pack `report` recipe end to end: the filing reply names the
+        /// report it hands off and offers no PR, and once the reporter writes
+        /// its report the `user` policy holds the node for confirmation.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_report_filing_ends_in_a_report_that_waits_for_confirmation() {
+            let env = env("resolution-report.db").await;
+            let config = &env.orch.config_dir;
+            std::fs::write(
+                config.join("recipes/report.yaml"),
+                include_str!("../../../../packs/core/recipes/report.yaml"),
+            )
+            .unwrap();
+            // The recipe's flow is under test, not the agent's prose, so a
+            // stand-in carries the `report` agent's id and allotment.
+            std::fs::write(
+                config.join("agents/report.md"),
+                "---\nname: Report\ndescription: Hands off a report\nmodels: [md, lg]\n---\n\nReport.\n",
+            )
+            .unwrap();
+
+            let filed = summary(
+                &write(
+                    &env,
+                    "cairn://p/prj/4/executions",
+                    "append",
+                    json!({ "recipe": "report" }),
+                )
+                .await,
+            );
+            assert!(
+                filed.contains("ends in the report artifact · for a different handoff"),
+                "{filed}"
+            );
+            assert!(!filed.contains("publishes a PR"), "{filed}");
+            assert!(filed.contains("\nReporter "), "{filed}");
+
+            let job = text(
+                &env,
+                "SELECT j.id FROM jobs j JOIN executions e ON e.id = j.execution_id
+                  WHERE e.issue_id = 'i4' AND j.node_name = 'Reporter'",
+            )
+            .await;
+            let segment = text(
+                &env,
+                &format!("SELECT uri_segment FROM jobs WHERE id = '{job}'"),
+            )
+            .await;
+            // The reporter's turn, dated past the orchestrator's boot so its
+            // write is served.
+            let live = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                + 60;
+            env.db
+                .execute_script(&format!(
+                    "UPDATE jobs SET status='running' WHERE id='{job}';
+                     INSERT INTO runs(id, project_id, issue_id, job_id, status, created_at, updated_at)
+                       VALUES('reporter-run','p','i4','{job}','live',{live},{live});
+                     INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, start_reason,
+                                       created_at, updated_at)
+                       VALUES('reporter-turn','reporter-session','reporter-run','{job}',1,
+                              'running','initial',1,1);"
+                ))
+                .await
+                .unwrap();
+            summary(
+                &write_as(
+                    &env,
+                    "reporter-run",
+                    &format!("cairn://p/prj/4/1/{segment}/report"),
+                    "create",
+                    json!({ "title": "Measured", "body": "What was asked, the evidence, the result." }),
+                )
+                .await,
+            );
+            env.db
+                .execute_script(
+                    "UPDATE turns SET state='complete', ended_at=2, updated_at=2 WHERE id='reporter-turn';
+                     UPDATE runs SET status='complete' WHERE id='reporter-run';",
+                )
+                .await
+                .unwrap();
+            crate::execution::advancement::recompute_job(&env.orch, &job).unwrap();
+
+            assert_eq!(
+                text(&env, &format!("SELECT status FROM jobs WHERE id = '{job}'")).await,
+                "blocked",
+                "an unconfirmed report under the user policy holds the reporter"
+            );
+            assert_eq!(
+                text(
+                    &env,
+                    &format!(
+                        "SELECT CAST(confirmed AS TEXT) FROM artifacts WHERE job_id = '{job}'
+                          ORDER BY version DESC LIMIT 1"
+                    ),
+                )
+                .await,
+                "0"
             );
         }
 

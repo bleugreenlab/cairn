@@ -28,6 +28,11 @@ const TENET_DISMISS: KeySpec = KeySpec::new(
     KeyType::Object,
     "{source, reason}: record that the evidence row from source (its URI, as the Evidence section lists it) misreads the work, and why the tenet stands; the proposing thread only, once per row. The row stays on the record with your reason, and a dismissed contradiction no longer counts toward the contradiction wake",
 );
+const TENET_ERRATUM: KeySpec = KeySpec::new(
+    "erratum",
+    KeyType::Str,
+    "a correction to a detail of the rationale, such as a wrong issue number or a stale link (at most 2000 characters); the proposing thread only, on any of its tenets, pending or decided. Append-only, shown beneath the rationale with your thread and the time; it never changes the statement, the rationale as answered, or the verdict",
+);
 const TENET_VERDICT: KeySpec = KeySpec::new(
     "verdict",
     KeyType::Str,
@@ -71,7 +76,7 @@ pub(crate) const PROJECT_TENET_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ProjectTenet,
     uri_template: "cairn://p/{project}/tenets/{number}",
     name: "Tenet",
-    description: "One tenet by number (a migrated ruling's slug is an alias): its statement and rationale, the verdict and who gave it, what it supersedes or was superseded by, what it gates, and the evidence judged against it. Immutable: withdraw and propose again, or propose a successor with supersedes; the proposing thread may dismiss an evidence row that misreads the work. A rule an approved tenet ended but did not name is added to it by the operator in the desktop app's Tenets tab, never by an agent",
+    description: "One tenet by number (a migrated ruling's slug is an alias): its statement and rationale, the verdict and who gave it, what it supersedes or was superseded by, what it gates, and the evidence judged against it. Immutable: withdraw and propose again, or propose a successor with supersedes; the proposing thread may dismiss an evidence row that misreads the work, and append an erratum correcting a detail of the rationale without touching the statement or verdict. A rule an approved tenet ended but did not name is added to it by the operator in the desktop app's Tenets tab, never by an agent",
     read_projections: &[ProjectionSpec { key: "format", values: "json for the full projection" }],
     related: NO_RELATED,
     cross_actions: NO_CROSS_ACTIONS,
@@ -89,6 +94,13 @@ pub(crate) const PROJECT_TENET_CONTRACT: ResourceContract = ResourceContract {
             optional: &[],
             label: "dismiss an evidence row that misreads the work: judged, the tenet stands (proposing thread only)",
             example: "write({changes:[{target:\"cairn:@/tenets/1144\",mode:\"patch\",payload:{dismiss:{source:\"cairn://p/cairn/5984\",reason:\"conditional tenet; the repo is still private (cairn/4801), so guard refreshes are what it expects\"}}}]})",
+        },
+        MutationSpec {
+            mode: ChangeMode::Patch,
+            required: &[TENET_ERRATUM],
+            optional: &[],
+            label: "append an erratum correcting the rationale: the statement and verdict stand (proposing thread only)",
+            example: "write({changes:[{target:\"cairn:@/tenets/1482\",mode:\"patch\",payload:{erratum:\"The scheduled-measurement issue is cairn/8248, not cairn/8247.\"}}]})",
         },
         MutationSpec {
             mode: ChangeMode::Patch,

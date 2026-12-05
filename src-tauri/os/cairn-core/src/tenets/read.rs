@@ -245,6 +245,8 @@ pub struct TenetView {
     /// What this project's tenet gates release on.
     pub policy_label: String,
     pub gates: Vec<TenetGate>,
+    /// The proposing thread's corrections to the rationale, oldest first.
+    pub errata: Vec<super::TenetErratum>,
     /// Automatic evidence judgements, newest first.
     pub evidence: Vec<TenetEvidence>,
     /// How many of the proposing thread's tenets the operator answered
@@ -441,12 +443,12 @@ async fn project_views(
         *your_calls.entry(thread).or_default() += 1;
     }
     let gates = gates_by_tenet(db, project_id).await?;
-    let mut evidence =
-        evidence_by_tenet(db, project_id, |thread_id| match threads.get(thread_id) {
-            Some(name) => format!("{}/{name}", facts.key),
-            None => thread_id.to_string(),
-        })
-        .await?;
+    let thread_label = |thread_id: &str| match threads.get(thread_id) {
+        Some(name) => format!("{}/{name}", facts.key),
+        None => thread_id.to_string(),
+    };
+    let mut evidence = evidence_by_tenet(db, project_id, thread_label).await?;
+    let mut errata = super::errata::errata_by_tenet(db, project_id, thread_label).await?;
     let policy_label = release_label(facts.release);
 
     Ok(rows
@@ -468,6 +470,7 @@ async fn project_views(
                 answerer_label: answerer_label(row.answer_source, row.answered_by.as_ref()),
                 policy_label: policy_label.clone(),
                 gates: gates.get(&uri).cloned().unwrap_or_default(),
+                errata: errata.remove(&row.id).unwrap_or_default(),
                 evidence: evidence.remove(&row.id).unwrap_or_default(),
                 thread_your_calls: your_calls
                     .get(&row.proposing_thread_id)

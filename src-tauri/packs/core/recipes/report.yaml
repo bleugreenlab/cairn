@@ -1,0 +1,57 @@
+cairnVersion: 1
+bundles: [coding]
+name: Report
+description: >-
+  One agent works a question, a measurement, or an investigation and ends in a
+  report artifact that waits for confirmation. It may run things and commit
+  scripts and evidence to its own branch, but it never opens a PR. File work
+  whose result is knowledge here rather than on planbuild.
+trigger: manual
+nodes:
+- id: trigger-1
+  type: trigger
+  name: Trigger
+  position: 240@90
+  config:
+    triggerType: manual
+    scope: issue
+- id: reporter-1
+  type: agent
+  name: Reporter
+  position: 240@260
+  config:
+    agent: report
+- id: report-1
+  type: artifact
+  name: Report
+  position: 240@420
+  config:
+    artifactType: report
+    schema:
+      properties:
+        title:
+          description: Report title, naming the result rather than the task
+          type: string
+        body:
+          description: >-
+            Report (markdown): what was asked, what was measured or read and
+            how, the evidence with links, the result, and what remains open
+          type: string
+      required:
+      - title
+      - body
+      type: object
+    confirmPolicy: user
+edges:
+- from: trigger-1@control-out
+  to: reporter-1@control-in
+  type: control
+- from: trigger-1@context-out
+  to: reporter-1@context-in
+  type: context
+- from: reporter-1@control-out
+  to: report-1@control-in
+  type: control
+- from: reporter-1@context-out
+  to: report-1@context-in
+  type: context

@@ -72,6 +72,19 @@ fn thread_link(view: &TenetView) -> String {
     }
 }
 
+/// Each erratum with who wrote it and when, on one line, so a multi-line
+/// correction stays inside its list item.
+fn errata_lines(view: &TenetView) -> impl Iterator<Item = String> + '_ {
+    view.errata.iter().map(|erratum| {
+        format!(
+            "{} ({}, {})",
+            one_line(&erratum.text),
+            erratum.by,
+            crate::clock::age(erratum.at)
+        )
+    })
+}
+
 fn summary(view: &TenetView) -> String {
     let row = &view.row;
     let mut out = format!(
@@ -86,6 +99,9 @@ fn summary(view: &TenetView) -> String {
     }
     if let Some(comment) = &row.comment {
         out.push_str(&format!("- Comment: {comment}\n"));
+    }
+    for line in errata_lines(view) {
+        out.push_str(&format!("- Erratum: {line}\n"));
     }
     out.push_str(&format!("- Thread: {}\n", thread_link(view)));
     if let Some(slug) = &row.slug {
@@ -274,6 +290,13 @@ fn render_entity(view: &TenetView) -> String {
     );
     if let Some(rationale) = &row.rationale {
         out.push_str(&format!("## Rationale\n\n{rationale}\n\n"));
+    }
+    if !view.errata.is_empty() {
+        out.push_str("## Errata\n\n");
+        for line in errata_lines(view) {
+            out.push_str(&format!("- {line}\n"));
+        }
+        out.push('\n');
     }
     out.push_str("## Verdict\n\n");
     if let Some(line) = verdict_line(view) {

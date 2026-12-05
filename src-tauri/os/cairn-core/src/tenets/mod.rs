@@ -18,12 +18,15 @@
 //! the operator may add it to the approved successor (`add_supersedes`).
 //! The proposing thread may also dismiss an evidence row that misreads the work
 //! (`evidence::dismissal`), which records its judgment beside the row and
-//! leaves the tenet itself untouched.
+//! leaves the tenet itself untouched, and append an erratum correcting a
+//! detail of its rationale (`errata`), which reads beneath the rationale and
+//! changes neither the statement nor the verdict.
 //!
 //! This module is the only writer of the `tenets` table. Every write emits a
 //! `db-change` for `tenets` and, when it can change what a held execution's
 //! gate reads, nudges the gate sweep.
 
+mod errata;
 pub mod evidence;
 mod policy;
 mod read;
@@ -41,6 +44,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::services::EventEmitter;
 
+pub use errata::{
+    append_erratum, non_proposer_refusal as erratum_non_proposer_refusal, TenetErratum,
+    EMPTY_ERRATUM_REFUSAL, MAX_ERRATUM_CHARS,
+};
 pub use policy::{
     load_policy, operator_only_policy_refusal, release_label, set_release, TenetPolicy,
     TenetRelease, OPERATOR_ONLY_POLICY_REFUSAL, RATIFIED_REFUSAL,
