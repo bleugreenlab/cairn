@@ -116,6 +116,7 @@ pub(super) fn result(orch: &Orchestrator) -> crate::fleet::UnboundResult {
         build_jobs: None,
         unrecorded_cache_checkpoint: None,
         build_job_processes: None,
+        operator_environment: None,
     };
     let mut metadata = orch.fleet.execution_meta_for_test();
     // Executors leave authenticated identity stamping to the runner link.
@@ -1385,6 +1386,7 @@ pub(super) fn batch_item(
             verdict_environment_names: vec![],
             silence_bound_ms: 0,
             sandbox_mode: None,
+            environment: Default::default(),
         },
     }
 }

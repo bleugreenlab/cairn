@@ -24,7 +24,7 @@ pub mod machine_services;
 pub mod management;
 pub mod models;
 pub(crate) mod occupancy;
-mod operator_act;
+pub(crate) mod operator_act;
 pub(crate) mod output_guard;
 pub(crate) mod placement;
 pub(crate) mod placement_default;
@@ -54,6 +54,13 @@ pub use cairn_config::fleet::{
     PlacementProfile, RemoteExecutorConfig, RemoteExecutorDeclaration, RemotePlatform, SetByKind,
     COLOCATED_EXECUTOR_ID, INTERACTIVE_PLACEMENT_PROFILE,
 };
+
+/// The stable id of the operator's desktop machine: the executor colocated
+/// with the app, where a host spawn runs and where an operator act runs when
+/// its filing names no executor.
+pub(crate) const fn desktop_executor() -> &'static str {
+    COLOCATED_EXECUTOR_ID
+}
 
 #[cfg(test)]
 use crate::mcp::handlers::run::{ResolvedRunBatch, RunSpec};

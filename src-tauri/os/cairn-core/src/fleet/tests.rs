@@ -2170,6 +2170,7 @@ fn cache_batch_item(env: Vec<(String, String)>) -> ProcessBatchItem {
         verdict_environment_names: Vec::new(),
         silence_bound_ms: 0,
         sandbox_mode: None,
+        environment: Default::default(),
     }
 }
 
@@ -2389,6 +2390,54 @@ fn a_fenced_batch_with_a_declared_check_waits_for_an_executor_that_honours_its_i
     assert!(place(&connections, &fenced).unwrap().selected.is_some());
 }
 
+/// An operator act's request requires what its batch carries, so placement
+/// refuses an executor too old to run it in the login-shell environment
+/// rather than letting that machine drop the field and run it otherwise.
+#[test]
+fn an_operator_act_waits_rather_than_run_on_an_executor_without_the_login_shell() {
+    use cairn_common::executor_protocol::{PeerFeature, PeerProtocol};
+    let act = crate::operator_requests::fenced_command::OperatorAct::for_test(
+        cairn_common::requests::FencedCommandAct {
+            executor_id: "exec-1".into(),
+            device_id: "device-1".into(),
+            project_id: "p".into(),
+            branch: "main".into(),
+            commit: "a".repeat(40),
+            cwd: String::new(),
+            command: "gh auth status".into(),
+            timeout_ms: 60_000,
+            node: "cairn://p/p/1/1/builder".into(),
+            declaration: None,
+        },
+    );
+    let (act_request, batch) =
+        super::operator_act::operator_act_submission(&act, "runner-context".into());
+    let gate = PeerFeature::OperatorLoginShell;
+    assert_eq!(act_request.required_peer_features, [gate]);
+    assert_eq!(
+        act_request.required_peer_features,
+        batch.required_peer_features()
+    );
+
+    let (id, mut entry) = fleet_entry("mitch-mbp", "macos", 0, &[]);
+    entry.peer_protocol = PeerProtocol::accept(gate.since() - 1).unwrap();
+    let mut connections = HashMap::from([(id.clone(), entry)]);
+    let mut request = targeted_request("macos");
+    request.required_peer_features = act_request.required_peer_features.clone();
+    let draft = place(&connections, &request).expect("the act waits rather than being refused");
+    assert!(draft.selected.is_none(), "placed on an executor at v189");
+    assert_eq!(
+        draft.rejected[0].reason,
+        PlacementRejectionReason::PeerProtocol {
+            speaks: gate.since() - 1,
+            needs: gate.since(),
+            feature: gate.describe().to_string(),
+        }
+    );
+    connections.get_mut(&id).unwrap().peer_protocol = PeerProtocol::CURRENT;
+    assert!(place(&connections, &request).unwrap().selected.is_some());
+}
+
 /// An executor older than whole memory charging budgets `memoryBytes`
 /// alone and refuses a request above the cap of its own budget, so it is
 /// offered only a reservation both ledgers charge the same. The runner
@@ -2538,6 +2587,7 @@ fn the_sdk_travels_with_javascript_batches_by_either_route() {
         verdict_environment_names: Vec::new(),
         silence_bound_ms: 0,
         sandbox_mode: None,
+        environment: Default::default(),
     };
 
     // An inline TypeScript item resolves to a direct `bun` program.
@@ -6061,6 +6111,7 @@ fn check_batches_materialize_content_environment() {
         verdict_environment_names: Vec::new(),
         silence_bound_ms: 0,
         sandbox_mode: None,
+        environment: Default::default(),
     };
 
     let batch =
@@ -6093,6 +6144,7 @@ fn env_only_check_item(env: Vec<(String, String)>) -> ProcessBatchItem {
         command_resource_identity: None,
         verdict_environment_names: Vec::new(),
         sandbox_mode: None,
+        environment: Default::default(),
     }
 }
 
@@ -6145,6 +6197,7 @@ fn check_batches_discard_declared_duration_kill_budgets() {
         command_resource_identity: None,
         verdict_environment_names: Vec::new(),
         sandbox_mode: None,
+        environment: Default::default(),
     };
 
     let batch = Fleet::check_process_batch(
@@ -16331,6 +16384,7 @@ async fn a_shared_execution_outlives_the_runtime_of_the_wave_that_opened_it() {
             build_jobs: None,
             unrecorded_cache_checkpoint: None,
             build_job_processes: None,
+            operator_environment: None,
         }])
         .unwrap();
     }
@@ -16585,6 +16639,7 @@ async fn an_identity_free_batch_teaches_each_items_suite_and_counts_its_kills() 
                 build_jobs: None,
                 unrecorded_cache_checkpoint: None,
                 build_job_processes: None,
+                operator_environment: None,
             }
         };
         let killed = |pid| {

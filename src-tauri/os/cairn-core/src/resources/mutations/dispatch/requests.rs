@@ -2,21 +2,22 @@
 use super::super::{build_failure, ResourceMutationResult};
 use crate::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use crate::orchestrator::Orchestrator;
-use cairn_common::requests::FileOperatorRequest;
 use cairn_uri::CairnResource;
 
-/// The filing record of a filing that does not wait. A waiting one is a
-/// blocking append and never reaches this dispatcher, so a `wait` that
-/// resolves true here means the call was routed around its wait.
-fn file_input(payload: &serde_json::Value) -> Result<FileOperatorRequest, String> {
-    let (input, wait) = crate::operator_requests::wait::split_filing(payload)?;
-    if wait {
+/// The filing of an append that does not wait. A waiting one is a blocking
+/// append and never reaches this dispatcher, so a `wait` that resolves true
+/// here means the call was routed around its wait.
+fn file_input(
+    payload: &serde_json::Value,
+) -> Result<crate::operator_requests::wait::ParsedFiling, String> {
+    let parsed = crate::operator_requests::wait::split_filing(payload)?;
+    if parsed.wait {
         return Err(
             "A waiting request filing runs as its write call's blocking append; nothing was filed"
                 .into(),
         );
     }
-    Ok(input)
+    Ok(parsed)
 }
 
 fn check_withdraw(payload: &serde_json::Value) -> Result<(), String> {
@@ -62,11 +63,12 @@ pub(super) async fn dispatch(
     }
     let summary = match resource {
         CairnResource::Requests => {
-            let input = file_input(payload).map_err(|error| build_failure(index, item, error))?;
-            let filed = crate::operator_requests::file(orch, request, input)
+            let parsed = file_input(payload).map_err(|error| build_failure(index, item, error))?;
+            let filed = crate::operator_requests::file(orch, request, parsed.input)
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
-            let summary = crate::operator_requests::wait::filed_summary(&filed);
+            let summary =
+                crate::operator_requests::wait::filed_summary(&filed, &parsed.adjustments);
             *applied_data = Some(
                 serde_json::to_value(filed)
                     .map_err(|error| build_failure(index, item, error.to_string()))?,
@@ -139,7 +141,7 @@ mod tests {
         let filed =
             file_input(&json!({"kind":"fenced_command","rationale":"r","wait":false})).unwrap();
         assert_eq!(
-            filed.kind,
+            filed.input.kind,
             cairn_common::requests::RequestKind::FencedCommand
         );
         assert!(file_input(&json!({"kind":"rebuild","rationale":"r"})).is_ok());
@@ -147,6 +149,47 @@ mod tests {
         // A waiting filing reaching this dispatcher files nothing.
         assert!(file_input(&json!({"kind":"fenced_command","rationale":"r"})).is_err());
     }
+    /// The ready-to-file payload a denial offers passes the append's payload
+    /// key guard untouched and parses as a filing, with `wait` absent, true or
+    /// false. A contract that did not declare `wait` refused it at the guard,
+    /// before the filing parser that accepts it was reached.
+    #[test]
+    fn the_offered_payload_is_accepted_by_the_append_path_with_or_without_wait() {
+        let offer = crate::operator_requests::fenced_command::offer::offer_for(
+            "gh auth status",
+            Some("studio"),
+            false,
+            Ok(()),
+            false,
+        );
+        let line = offer.lines().find(|line| line.starts_with('{')).unwrap();
+        let offered: serde_json::Value = serde_json::from_str(line).unwrap();
+        let change = &offered["changes"][0];
+        assert_eq!(change["target"], "cairn://requests");
+        for wait in [None, Some(true), Some(false)] {
+            let mut payload = change["payload"].clone();
+            if let Some(wait) = wait {
+                payload["wait"] = json!(wait);
+            }
+            let mut item = ChangeItem {
+                target: "cairn://requests".into(),
+                mode: ChangeMode::Append,
+                payload: Some(payload.clone()),
+            };
+            let adjustments = super::super::normalize_payload_keys(
+                0,
+                &mut item,
+                cairn_uri::ResourceKind::Requests,
+            )
+            .unwrap_or_else(|error| panic!("wait {wait:?}: {error}"));
+            assert!(adjustments.is_empty(), "wait {wait:?}: {adjustments:?}");
+            assert_eq!(item.payload.as_ref(), Some(&payload));
+            let parsed = crate::operator_requests::wait::split_filing(&payload).unwrap();
+            assert_eq!(parsed.wait, wait.unwrap_or(true));
+            assert!(parsed.adjustments.is_empty());
+        }
+    }
+
     #[test]
     fn withdrawal_cannot_accept_or_change_actor_state() {
         assert!(check_withdraw(&json!({"withdraw":true})).is_ok());

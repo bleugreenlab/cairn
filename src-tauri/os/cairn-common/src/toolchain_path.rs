@@ -476,25 +476,94 @@ pub fn install_executor_process_path(executor_home: &Path) -> String {
     path
 }
 
+/// The line a login-shell environment probe prints before `command env -0`,
+/// so whatever the shell's rc files print first is never read as a variable.
+pub const LOGIN_ENV_SENTINEL: &str = "__CAIRN_LOGIN_ENVIRONMENT_FOLLOWS__";
+
+/// The script a shell runs, after `-ilc`, to print its environment behind
+/// [`LOGIN_ENV_SENTINEL`] as NUL-terminated `NAME=value` records (GNU and
+/// BSD `env -0`). Valid in bash, zsh and fish alike.
+pub fn login_env_probe_script() -> String {
+    format!("printf '%s\\n' {LOGIN_ENV_SENTINEL}; command env -0")
+}
+
+/// The environment a probe printed: every NUL-terminated `NAME=value` record
+/// after the last sentinel. Records are unambiguous, so a value's own lines
+/// can never be read as further variables; a value that spans lines is still
+/// dropped, since the act's environment carries single-line values only.
+/// Output with no NUL at all is an `env` that ignored `-0`, and reads as no
+/// environment rather than a guess.
+pub fn parse_login_env(output: &str) -> std::collections::BTreeMap<String, String> {
+    let mut env = std::collections::BTreeMap::new();
+    let Some((_, after)) = output.rsplit_once(&format!("{LOGIN_ENV_SENTINEL}\n")) else {
+        return env;
+    };
+    if !after.contains('\0') {
+        return env;
+    }
+    for record in after.split('\0') {
+        let Some((name, value)) = record.split_once('=') else {
+            continue;
+        };
+        if is_env_name(name) && !value.contains('\n') {
+            env.insert(name.to_string(), value.to_string());
+        }
+    }
+    env
+}
+
+fn is_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// The environment `shell` builds as an interactive login shell, bounded by
+/// `timeout`. The one probe of a user's login environment: the composed PATH
+/// reads its `PATH`.
 #[cfg(not(windows))]
-fn resolve_user_shell_path() -> Option<String> {
-    let user_shell = default_shell();
-    let mut user_shell_command = Command::new(&user_shell);
-    user_shell_command.args(["-ilc", "command env"]);
-    shell_path_from_command(&mut user_shell_command).or_else(|| {
-        let mut fallback_command = Command::new("sh");
-        fallback_command.args(["-lc", "command env"]);
-        shell_path_from_command(&mut fallback_command)
-    })
+pub fn resolve_user_shell_env(
+    shell: &str,
+    timeout: Duration,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    shell_env(shell, "-ilc", timeout)
 }
 
 #[cfg(not(windows))]
-fn shell_path_from_command(command: &mut Command) -> Option<String> {
-    let output = command_output_with_timeout(command, Duration::from_secs(3)).ok()?;
-    if !output.status.success() {
-        return None;
+fn shell_env(
+    shell: &str,
+    flags: &str,
+    timeout: Duration,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let mut command = Command::new(shell);
+    command.args([flags, &login_env_probe_script()]);
+    let output = command_output_with_timeout(&mut command, timeout)
+        .map_err(|error| format!("{shell} could not start: {error}"))?;
+    let env = parse_login_env(&String::from_utf8_lossy(&output.stdout));
+    if env.is_empty() {
+        return Err(format!(
+            "{shell} printed no environment within {} ms",
+            timeout.as_millis()
+        ));
     }
-    parse_path_from_env_output(&String::from_utf8_lossy(&output.stdout))
+    Ok(env)
+}
+
+#[cfg(not(windows))]
+fn resolve_user_shell_path() -> Option<String> {
+    let path = |env: std::collections::BTreeMap<String, String>| {
+        env.get("PATH").filter(|path| !path.is_empty()).cloned()
+    };
+    resolve_user_shell_env(&default_shell(), Duration::from_secs(3))
+        .ok()
+        .and_then(path)
+        .or_else(|| {
+            shell_env("sh", "-lc", Duration::from_secs(3))
+                .ok()
+                .and_then(path)
+        })
 }
 
 #[cfg(not(windows))]
@@ -519,15 +588,6 @@ fn command_output_with_timeout(
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-}
-
-#[cfg(not(windows))]
-fn parse_path_from_env_output(output: &str) -> Option<String> {
-    output
-        .lines()
-        .rev()
-        .find_map(|line| line.strip_prefix("PATH=").filter(|path| !path.is_empty()))
-        .map(ToOwned::to_owned)
 }
 
 #[cfg(test)]
@@ -850,26 +910,31 @@ mod tests {
         assert_eq!(unresolved.get_program(), "no-such-tool-anywhere");
     }
 
-    #[cfg(not(windows))]
+    /// rc-file chatter before the sentinel is never a variable, and a value
+    /// that spans lines is dropped rather than passed truncated.
     #[test]
-    fn parse_path_from_env_output_ignores_non_path_lines() {
-        let output = "SHELL=/bin/zsh\nCAIRN_PATH_HINT=/tmp/bin\nHOME=/Users/example\n";
-        assert_eq!(parse_path_from_env_output(output), None);
-    }
-
-    #[cfg(not(windows))]
-    #[test]
-    fn parse_path_from_env_output_rejects_empty_path() {
-        assert_eq!(parse_path_from_env_output("PATH=\n"), None);
-    }
-
-    #[cfg(not(windows))]
-    #[test]
-    fn parse_path_from_env_output_uses_last_path_line() {
-        let output = "PATH=/minimal\nnoise from shell rc\nPATH=/shell/configured:/usr/bin\n";
-        assert_eq!(
-            parse_path_from_env_output(output).as_deref(),
-            Some("/shell/configured:/usr/bin")
+    fn the_login_env_is_read_after_the_sentinel_and_drops_multiline_values() {
+        // A multiline value whose continuation looks like a variable must not
+        // invent one or override a real one.
+        let output = format!(
+            "PATH=/from/rc/noise\nWelcome back!\n{LOGIN_ENV_SENTINEL}\n\
+             PATH=/opt/homebrew/bin:/usr/bin\0GH_HOST=github.com\0\
+             BANNER=hello\nGH_HOST=wrong.example\nPATH=/evil\0\
+             EMPTY=\0EQ=a=b\0"
         );
+        let env = parse_login_env(&output);
+        assert_eq!(
+            env.get("PATH").map(String::as_str),
+            Some("/opt/homebrew/bin:/usr/bin")
+        );
+        assert_eq!(env.get("GH_HOST").map(String::as_str), Some("github.com"));
+        assert_eq!(env.get("EMPTY").map(String::as_str), Some(""));
+        assert_eq!(env.get("EQ").map(String::as_str), Some("a=b"));
+        assert!(!env.contains_key("BANNER"));
+        assert_eq!(env.len(), 4);
+        assert!(parse_login_env("PATH=/no/sentinel\0").is_empty());
+        // An `env` that ignored `-0` printed lines, which are not records.
+        let lines = format!("{LOGIN_ENV_SENTINEL}\nPATH=/usr/bin\nGH_HOST=github.com\n");
+        assert!(parse_login_env(&lines).is_empty());
     }
 }

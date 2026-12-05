@@ -243,6 +243,7 @@ mod tests {
             stop: None,
             unrecorded_cache_checkpoint: None,
             build_job_processes: None,
+            operator_environment: None,
         }
     }
 

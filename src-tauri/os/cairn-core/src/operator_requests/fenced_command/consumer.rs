@@ -26,7 +26,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use cairn_common::executor_protocol::{CellOutcome, CellRequest, MutationPolicy, NodeScratchGrant};
+use cairn_common::executor_protocol::{
+    CellOutcome, CellRequest, MutationPolicy, NodeScratchGrant, OperatorEnvironment,
+    ProcessBatchItemOutcome,
+};
 use cairn_common::requests::{
     FencedCommandAcceptance, FencedCommandAct, FencedCommandExecutorReport, FencedCommandReport,
     RequestAcceptance, RequestAttemptOutcome, RequestKind,
@@ -119,11 +122,35 @@ pub(crate) enum Observed {
         duration_ms: Option<u64>,
         device_id: String,
         connection_generation: u64,
+        environment: Option<OperatorEnvironment>,
     },
     /// Positive knowledge that no process started.
     NotRun(String),
     /// The command may have started; what it did is unknown.
     Unknown(String),
+}
+
+/// The act's one item as the batch reported it: a batch's `Completed` output
+/// is its items' outcomes as JSON, and its exit code only says whether every
+/// item succeeded. The item's own exit code, body and environment are the
+/// command's. Output that is not one item outcome is kept as it came.
+fn act_item(
+    exit_code: Option<i32>,
+    timed_out: bool,
+    output: &str,
+) -> (Option<i32>, bool, String, Option<OperatorEnvironment>) {
+    match serde_json::from_str::<Vec<ProcessBatchItemOutcome>>(output) {
+        Ok(items) if items.len() == 1 => {
+            let item = items.into_iter().next().expect("one item");
+            (
+                item.exit_code,
+                item.timed_out,
+                item.body,
+                item.operator_environment,
+            )
+        }
+        _ => (exit_code, timed_out, output.to_string(), None),
+    }
 }
 
 fn observe(outcome: &CellOutcome) -> Observed {
@@ -134,14 +161,19 @@ fn observe(outcome: &CellOutcome) -> Observed {
             timed_out,
             metadata,
             ..
-        } => Observed::Ran {
-            exit_code: *exit_code,
-            timed_out: *timed_out,
-            output: output.clone(),
-            duration_ms: metadata.duration_ms,
-            device_id: metadata.executor_device_id.clone(),
-            connection_generation: metadata.executor_connection_generation,
-        },
+        } => {
+            let (exit_code, timed_out, output, environment) =
+                act_item(*exit_code, *timed_out, output);
+            Observed::Ran {
+                exit_code,
+                timed_out,
+                output,
+                duration_ms: metadata.duration_ms,
+                device_id: metadata.executor_device_id.clone(),
+                connection_generation: metadata.executor_connection_generation,
+                environment,
+            }
+        }
         CellOutcome::Unavailable { reason, diagnostic } => {
             Observed::NotRun(format!("{reason:?}: {diagnostic}"))
         }
@@ -159,20 +191,38 @@ fn observe(outcome: &CellOutcome) -> Observed {
     }
 }
 
-/// The last [`SMALLEST_DECLARED_DELIVERY_BYTES`] of the output, as a run result
-/// whose reader's backend is unknown carries it.
-///
-/// [`SMALLEST_DECLARED_DELIVERY_BYTES`]: cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES
-fn output_tail(output: &str) -> String {
-    let cap = cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES;
-    if output.len() <= cap {
+/// How much of an act's output its request keeps. The waiting call shows a
+/// window of it and pages the rest from the request
+/// (`cairn://requests/N?section=output`).
+pub(crate) const STORED_OUTPUT_BYTES: usize = 256 * 1024;
+/// Of a longer output, the head kept beside its tail: what a command printed
+/// first often says what it was doing.
+const STORED_OUTPUT_HEAD_BYTES: usize = 16 * 1024;
+
+/// The output as the request stores it: whole up to [`STORED_OUTPUT_BYTES`],
+/// otherwise its head and tail on line boundaries with the omission marked.
+fn stored_output(output: &str) -> String {
+    if output.len() <= STORED_OUTPUT_BYTES {
         return output.to_string();
     }
-    let mut start = output.len() - cap;
-    while !output.is_char_boundary(start) {
-        start += 1;
+    let mut head_end = STORED_OUTPUT_HEAD_BYTES;
+    while !output.is_char_boundary(head_end) {
+        head_end -= 1;
     }
-    format!("[{start} earlier bytes omitted]\n{}", &output[start..])
+    let head_end = output[..head_end].rfind('\n').map_or(head_end, |i| i + 1);
+    let mut tail_start = output.len() - (STORED_OUTPUT_BYTES - STORED_OUTPUT_HEAD_BYTES);
+    while !output.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    if let Some(newline) = output[tail_start..].find('\n') {
+        tail_start += newline + 1;
+    }
+    format!(
+        "{}[{} bytes omitted]\n{}",
+        &output[..head_end],
+        tail_start - head_end,
+        &output[tail_start..]
+    )
 }
 
 fn empty_report(attempt_id: &str) -> FencedCommandReport {
@@ -182,6 +232,9 @@ fn empty_report(attempt_id: &str) -> FencedCommandReport {
         timed_out: false,
         duration_ms: None,
         output: String::new(),
+        output_bytes: None,
+        environment: None,
+        sandbox: None,
         executor: None,
         cell_request_id: receipt_id(attempt_id),
         cell_attempt_id: attempt_id.to_string(),
@@ -209,6 +262,7 @@ fn apply_observed(
             duration_ms,
             device_id,
             connection_generation,
+            environment,
         } => {
             // A pinned request cannot land on another machine id, but a
             // re-enrolled machine keeps its id; a different device is not the
@@ -230,7 +284,10 @@ fn apply_observed(
             report.exit_code = exit_code;
             report.timed_out = timed_out;
             report.duration_ms = duration_ms;
-            report.output = output_tail(&output);
+            report.output = stored_output(&output);
+            report.output_bytes = Some(output.len() as u64);
+            report.environment = environment;
+            report.sandbox = Some(crate::fleet::operator_act::OPERATOR_ACT_SANDBOX);
             report.executor = Some(FencedCommandExecutorReport {
                 executor_id: accepted.act.executor_id.clone(),
                 device_id: if device_id.is_empty() {
@@ -1052,6 +1109,7 @@ impl RequestConsumer for FencedCommandConsumer {
 mod tests {
     use super::*;
     use cairn_common::requests::{ExecutorFloorWitness, FencedCommandAct};
+    use serde_json::json;
 
     fn accepted() -> FencedCommandAcceptance {
         FencedCommandAcceptance {
@@ -1086,6 +1144,7 @@ mod tests {
             duration_ms: Some(1_200),
             device_id: device.into(),
             connection_generation: generation,
+            environment: None,
         }
     }
 
@@ -1215,13 +1274,40 @@ mod tests {
     }
 
     #[test]
-    fn the_output_keeps_its_tail_within_the_run_result_cap() {
-        let cap = cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES;
-        let long = format!("{}é{}END", "x".repeat(cap), "y".repeat(10));
-        let tail = output_tail(&long);
-        assert!(tail.ends_with("END"));
-        assert!(tail.len() <= cap + 40);
-        assert_eq!(output_tail("short"), "short");
+    fn the_output_keeps_its_head_and_tail_within_the_stored_cap() {
+        let line = format!("{}é\n", "x".repeat(99));
+        let long = format!("FIRST\n{}END\n", line.repeat(4_000));
+        let stored = stored_output(&long);
+        assert!(stored.starts_with("FIRST\n"));
+        assert!(stored.ends_with("END\n"));
+        assert!(stored.len() <= STORED_OUTPUT_BYTES + 40, "{}", stored.len());
+        assert!(stored.contains(" bytes omitted]\n"));
+        assert!(stored
+            .lines()
+            .all(|line| !line.starts_with('x') || line.len() == 101));
+        assert_eq!(stored_output("short"), "short");
+    }
+
+    /// A batch reports its items as JSON and its own exit code only as
+    /// whether all succeeded; the report carries the item's own.
+    #[test]
+    fn the_report_reads_the_act_item_not_the_batch_json() {
+        let item = json!([{
+            "header": "fenced_command", "body": "stdout line\n\nstderr:\nwarn\n\nExit code: 3",
+            "succeeded": false, "suspended": false, "exitCode": 3, "timedOut": false,
+            "startedAtUnixMs": 1, "finishedAtUnixMs": 2, "durationMs": 1,
+            "operatorEnvironment": {"source": "login shell /bin/zsh", "names": ["PATH", "SHELL"]}
+        }])
+        .to_string();
+        let (exit_code, timed_out, output, environment) = act_item(Some(1), false, &item);
+        assert_eq!(exit_code, Some(3));
+        assert!(!timed_out);
+        assert!(output.starts_with("stdout line"), "{output}");
+        assert_eq!(environment.unwrap().names, ["PATH", "SHELL"]);
+        assert_eq!(
+            act_item(Some(0), false, "plain"),
+            (Some(0), false, "plain".to_string(), None)
+        );
     }
 
     /// Only an accepted request reaches an unfenced spawn: no source outside

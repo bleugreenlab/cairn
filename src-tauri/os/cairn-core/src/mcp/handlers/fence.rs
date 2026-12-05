@@ -363,17 +363,19 @@ impl Crossing {
         }
         let offer = self.offer.as_ref()?;
         let command = self.command.as_deref()?;
-        let (name, floor) =
+        let (name, on_desktop, floor) =
             match crate::fleet::management::resolve_executor_reference(orch, &offer.executor) {
                 Ok(id) => (
                     crate::fleet::management::public_name(orch, &id),
+                    id == crate::fleet::desktop_executor(),
                     crate::operator_requests::fenced_command::executor_floor(orch, &id).map(|_| ()),
                 ),
-                Err(error) => (offer.executor.clone(), Err(error)),
+                Err(error) => (offer.executor.clone(), false, Err(error)),
             };
         Some(crate::operator_requests::fenced_command::offer_for(
             command,
             Some(&name),
+            on_desktop,
             floor,
             offer.declared_check,
         ))

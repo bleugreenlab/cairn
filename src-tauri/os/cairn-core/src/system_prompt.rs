@@ -322,6 +322,19 @@ mod tests {
     }
 
     #[test]
+    fn the_verb_model_offers_the_run_request_before_questions() {
+        let prompt = cairn_system_prompt(PromptProfile::Reading);
+        let request = prompt
+            .find("kind:\"fenced_command\"")
+            .expect("the run request's filing");
+        let question = prompt
+            .find("`cairn:~/questions` append")
+            .expect("the question");
+        assert!(request < question, "a run request is the first move");
+        assert!(prompt.contains("Never write the operator a list of shell commands"));
+    }
+
+    #[test]
     fn reading_prompt_is_the_shared_prefix_without_authoring_sections() {
         let reading = cairn_system_prompt(PromptProfile::Reading);
         let authoring = cairn_system_prompt(PromptProfile::Authoring);

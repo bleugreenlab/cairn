@@ -9639,7 +9639,7 @@ mod blocked_question_tests {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use cairn_common::wire_vocabulary::MeasurementGap;
 
     use super::*;
@@ -10134,7 +10134,7 @@ mod tests {
         );
     }
 
-    pub(super) fn inspection(name: &str, colocated: bool) -> ExecutorInspection {
+    pub(crate) fn inspection(name: &str, colocated: bool) -> ExecutorInspection {
         let identity = ExecutorIdentity {
             device_id: "device-9f3c1a".into(),
             executor_id: "executor-7b21ce".into(),

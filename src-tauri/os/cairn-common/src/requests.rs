@@ -11,6 +11,9 @@ pub enum RequestKind {
     FencedCommand,
 }
 impl RequestKind {
+    /// Every kind, in the order the affordance lists them.
+    pub const ALL: [RequestKind; 3] = [Self::Rebuild, Self::LiftDrain, Self::FencedCommand];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Rebuild => "rebuild",
@@ -145,18 +148,25 @@ pub struct DrainAcceptance {
 /// What an agent supplies when it asks the operator to run one command outside
 /// its path fence. The commit, the executor's stable identity and the resolved
 /// working directory are Cairn's to fix at filing, never the agent's.
+///
+/// The agent files these keys flat beside `kind` and `rationale`; the filing
+/// path lifts them into this record before it is parsed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FencedCommandTarget {
-    /// The executor's public name, as `cairn://executors` lists it.
-    pub executor: String,
-    /// The exact bytes run under `/bin/sh -c`. Shown to the operator in full.
+    /// The executor's public name, as `cairn://executors` lists it. Omitted,
+    /// the act runs on the operator's desktop machine.
+    #[serde(default)]
+    pub executor: Option<String>,
+    /// The exact bytes run under `/bin/bash -c`. Shown to the operator in full.
     pub command: String,
     /// Relative to the repository root; must stay inside the checkout.
     #[serde(default)]
     pub cwd: Option<String>,
+    /// Milliseconds, like a `run` item's; default and ceiling are the run
+    /// batch ceiling.
     #[serde(default)]
-    pub timeout_ms: Option<u64>,
+    pub timeout: Option<u64>,
 }
 
 /// What an agent supplies to ask for a project-declared approved command
@@ -327,6 +337,14 @@ pub struct FencedCommandFacts {
     /// Repository-relative; empty for the repository root.
     pub cwd: String,
     pub command: String,
+    /// The shell that runs `command`, by name (`bash`). Facts observed before
+    /// it was recorded read as empty and are re-observed on refresh.
+    #[serde(default)]
+    pub interpreter: String,
+    /// The confinement the command runs under. Absent on facts observed
+    /// before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<crate::wire_vocabulary::ProcessSandboxMode>,
     pub timeout_ms: u64,
     pub node: String,
     /// What the act can reach, in the operator's words.
@@ -388,8 +406,20 @@ pub struct FencedCommandReport {
     pub timed_out: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
-    /// Scrubbed and capped like a run result.
+    /// The command's output as `run` shows an item's: stdout, then stderr after
+    /// a `stderr:` line. Scrubbed, and kept whole up to the consumer's stored
+    /// cap; past it, its head and tail with the omission marked.
     pub output: String,
+    /// The output's whole size in bytes, before any of it was omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_bytes: Option<u64>,
+    /// Which login-shell environment the command ran with, and the names of
+    /// the variables passed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<crate::wire_vocabulary::OperatorEnvironment>,
+    /// The confinement the command ran under, when it ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<crate::wire_vocabulary::ProcessSandboxMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executor: Option<FencedCommandExecutorReport>,
     pub cell_request_id: String,

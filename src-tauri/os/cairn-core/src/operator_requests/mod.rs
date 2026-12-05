@@ -404,7 +404,13 @@ pub async fn file(
             "An operator request requires a nonblank rationale of at most 65536 bytes".into(),
         );
     }
-    let waiting = waiting_uris(input.waiting)?;
+    let mut waiting = waiting_uris(input.waiting)?;
+    // A run request is the filer's own blocker, so with no waiting work named
+    // its own issue or thread is the one waiting: the bell and the issue's
+    // attention point at the requester.
+    if waiting.is_empty() && input.kind == RequestKind::FencedCommand {
+        waiting.push(origin_uri.clone());
+    }
     // A structured target is frozen into its canonical stored form before
     // anything reads it, so facts, filing identity and storage name one act.
     let target_text = match input.kind {

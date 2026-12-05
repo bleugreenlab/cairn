@@ -11,9 +11,11 @@
 //! because containment is measured at executor start and replayed rather than
 //! re-probed.
 
+use cairn_common::adjustment::Adjustment;
 use cairn_common::executor_protocol::{
     EdgeDisposition, EdgeId, EdgeRequirement, ExecutorHealthStatus, ExecutorInspection,
-    MaximumDisposition, MutationPolicy, NodeScratchGrant, ProcessClass, WorkloadEnvelope,
+    MaximumDisposition, MutationPolicy, NodeScratchGrant, PeerFeature, ProcessClass,
+    WorkloadEnvelope,
 };
 use cairn_common::protocol::CallbackRequest;
 use cairn_common::requests::{
@@ -81,20 +83,29 @@ impl OperatorAct {
     pub(crate) fn mutation_policy(&self) -> MutationPolicy {
         self.mutation_policy.clone()
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(act: FencedCommandAct) -> Self {
+        Self {
+            base_commit: act.commit.clone(),
+            act,
+            repository: "/repo".into(),
+            cell_request_id: "cell-request".into(),
+            cell_attempt_id: "cell-attempt".into(),
+            node_scratch: None,
+            mutation_policy: MutationPolicy::PureVerdict,
+        }
+    }
 }
 
 /// The card shows the command in full, so it is bounded where a person can
 /// still read every byte of it.
 const MAX_COMMAND_BYTES: usize = 16 * 1024;
 
-/// What the operator is told the act can reach, rendered beside the command.
-pub(crate) fn consequence(executor: &str) -> String {
-    format!(
-        "Runs once on {executor} with your account's access except Cairn's credentials. \
-         The code at this commit was written by an agent, and so are any files under the \
-         requesting agent's $TMPDIR, which are not shown here. Network is not restricted."
-    )
-}
+/// The one sentence of consequence the card adds to what its other lines say
+/// (the machine, the commit and `$TMPDIR` are on them already).
+pub(crate) const CONSEQUENCE: &str =
+    "Runs once as you; the agent wrote the code at this commit, which is not shown here.";
 
 /// The containment a `fenced_command` executor must prove: an agent process
 /// there is measured unable to read Cairn's operator credential.
@@ -147,6 +158,22 @@ pub(crate) fn floor_of(inspection: &ExecutorInspection) -> Result<ExecutorFloor,
     let capabilities = &health.advertisement.capabilities;
     let name = inspection.name.clone();
     let os = capabilities.os.clone();
+    // The act runs in the operator's login-shell environment, which an older
+    // executor would silently drop; the colocated executor is the runner's own
+    // build.
+    let gate = PeerFeature::OperatorLoginShell;
+    if !inspection.colocated && inspection.protocol_version.is_none_or(|v| v < gate.since()) {
+        let speaks = match inspection.protocol_version {
+            Some(version) => format!("speaks executor protocol v{version}"),
+            None => "has not reported which executor protocol it speaks".into(),
+        };
+        return Err(format!(
+            "fenced_command is unavailable on {name}: it {speaks}, and running a command in your \
+             login shell's environment needs v{}. Update {name}'s executor, or name another \
+             executor",
+            gate.since()
+        ));
+    }
     let containment = capabilities
         .containment
         .as_ref()
@@ -223,6 +250,160 @@ pub(crate) fn normalize_cwd(cwd: Option<&str>) -> Result<String, String> {
     Ok(parts.join("/"))
 }
 
+/// The keys a `fenced_command` filing carries flat beside `kind` and
+/// `rationale`.
+const FLAT_KEYS: [&str; 6] = [
+    "command", "declared", "params", "cwd", "timeout", "executor",
+];
+
+/// The one filing shape, as every refusal of a malformed filing quotes it.
+pub(crate) const FLAT_SHAPE: &str = "a fenced_command filing is {kind:\"fenced_command\", command, rationale, cwd?, timeout?, executor?} or {kind:\"fenced_command\", declared, params?, rationale, executor?}, with the keys beside kind";
+
+const NESTED_TARGET: &str =
+    "a run request's keys sit beside kind; the nested target is the older spelling of the same filing";
+const TIMEOUT_MS: &str = "a run request's timeout is `timeout`, in milliseconds like a run item's";
+const CWD_ELSEWHERE: &str = "a run request's cwd is inside the checkout; a directory elsewhere is reached with cd, which the operator sees on the card";
+
+/// Lift a `fenced_command` filing's flat keys into the structured `target`
+/// the kind parses, so the shared filing record keeps refusing every stray
+/// key. The older nested `target:{executor, command, cwd, timeoutMs}` means
+/// exactly one flat filing, so it is mapped rather than refused, and a `cwd`
+/// outside the checkout becomes a leading `cd` on the command. Each mapping
+/// is returned as an adjustment for the reply. Other kinds pass untouched.
+pub(crate) fn lift_filing(payload: &mut Value) -> Result<Vec<Adjustment>, String> {
+    if payload.get("kind").and_then(Value::as_str) != Some(KIND) {
+        return Ok(Vec::new());
+    }
+    let Some(filing) = payload.as_object_mut() else {
+        return Ok(Vec::new());
+    };
+    let mut adjustments = Vec::new();
+    if let Some(timeout) = filing.remove("timeoutMs") {
+        if filing.get("timeout").is_some_and(|given| *given != timeout) {
+            return Err(format!(
+                "`timeout` and `timeoutMs` give different timeouts; give `timeout` alone. {FLAT_SHAPE}"
+            ));
+        }
+        filing.insert("timeout".into(), timeout);
+        adjustments.push(Adjustment::new(
+            "payload.timeoutMs",
+            "`timeoutMs`",
+            "`timeout`",
+            TIMEOUT_MS,
+        ));
+    }
+    match filing.remove("target") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(nested)) => {
+            for (key, value) in nested {
+                let flat = if key == "timeoutMs" {
+                    "timeout"
+                } else {
+                    key.as_str()
+                };
+                if !FLAT_KEYS.contains(&flat) {
+                    return Err(format!(
+                        "`target.{key}` is not a fenced_command key; {FLAT_SHAPE}"
+                    ));
+                }
+                match filing.get(flat) {
+                    Some(given) if *given != value => {
+                        return Err(format!(
+                            "`{flat}` and `target.{key}` give different values; give `{flat}` once, beside kind. {FLAT_SHAPE}"
+                        ))
+                    }
+                    _ => {
+                        filing.insert(flat.to_string(), value);
+                    }
+                }
+            }
+            adjustments.push(Adjustment::new(
+                "payload.target",
+                "nested `{executor, command, cwd, timeoutMs}`",
+                "the same keys beside `kind`",
+                NESTED_TARGET,
+            ));
+        }
+        Some(other) => {
+            return Err(format!(
+                "fenced_command takes no `target` {other}; {FLAT_SHAPE}"
+            ))
+        }
+    }
+    if let Some(cwd) = filing
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|cwd| cwd.starts_with('/') || cwd.starts_with('~'))
+        .map(str::to_string)
+    {
+        if filing.contains_key("declared") {
+            return Err(format!(
+                "a declared fenced_command runs its declaration's command as written, from the checkout root, so it takes no cwd (`{cwd}` was given)"
+            ));
+        }
+        if let Some(command) = filing.get("command").and_then(Value::as_str) {
+            let quoted = quote_directory(&cwd);
+            // Its own statement, so a failed `cd` ends the script before any
+            // part of the command runs; `cd x && a; b` would still run `b`
+            // in the checkout.
+            let command = format!("cd {quoted} || exit\n{command}");
+            filing.insert("command".into(), Value::String(command));
+            filing.remove("cwd");
+            adjustments.push(Adjustment::new(
+                "payload.cwd",
+                format!("`{cwd}`"),
+                format!(
+                    "a first line `cd {quoted} || exit` on the command, run from the checkout root"
+                ),
+                CWD_ELSEWHERE,
+            ));
+        }
+    }
+    let target: serde_json::Map<String, Value> = FLAT_KEYS
+        .iter()
+        .filter_map(|key| filing.remove(*key).map(|value| (key.to_string(), value)))
+        .collect();
+    if !target.is_empty() {
+        filing.insert("target".into(), Value::Object(target));
+    }
+    Ok(adjustments)
+}
+
+/// `directory` as one shell word that still expands a leading `~` or
+/// `~user`, so `~/my dir` reaches the operator's home.
+fn quote_directory(directory: &str) -> String {
+    let (home, rest) = match directory.strip_prefix('~') {
+        Some(after) => {
+            let user_end = after.find('/').unwrap_or(after.len());
+            let user = &after[..user_end];
+            if user
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+            {
+                // The slash ending the tilde prefix stays unquoted, or bash
+                // would not expand it.
+                let prefix_end = (user_end + 2).min(directory.len());
+                (&directory[..prefix_end], &directory[prefix_end..])
+            } else {
+                ("", directory)
+            }
+        }
+        None => ("", directory),
+    };
+    let plain = |text: &str| {
+        text.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '/' | '.' | '_' | '-' | '+' | ',' | '@' | '%' | ':')
+        })
+    };
+    if rest.is_empty() || plain(rest) {
+        format!("{home}{rest}")
+    } else {
+        format!("{home}'{}'", rest.replace('\'', "'\\''"))
+    }
+}
+
 /// What a filing asks for: one exact command, or a project-declared one by
 /// name. The two shapes never combine.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -231,11 +412,11 @@ pub(crate) enum FilingTarget {
     Declared(DeclaredCommandTarget),
 }
 
-/// Parse and validate what the agent asked for. Pure: no registry or branch
-/// state is consulted here.
+/// Parse and validate what the agent asked for, after [`lift_filing`]. Pure:
+/// no registry or branch state is consulted here.
 pub(crate) fn parse_target(raw: Option<&Value>) -> Result<FilingTarget, String> {
-    let shape = "fenced_command requires target {executor, command, cwd?, timeoutMs?} or {declared, params, executor?}";
-    let raw = raw.ok_or(shape)?;
+    let shape = format!("fenced_command needs a command: {FLAT_SHAPE}");
+    let raw = raw.ok_or(shape.clone())?;
     if raw.get("declared").is_some() {
         let declared = "a declared fenced_command target is {declared, params, executor?}";
         let target: DeclaredCommandTarget =
@@ -253,7 +434,7 @@ pub(crate) fn parse_target(raw: Option<&Value>) -> Result<FilingTarget, String> 
         return Ok(FilingTarget::Declared(target));
     }
     let target: FencedCommandTarget =
-        serde_json::from_value(raw.clone()).map_err(|error| format!("{shape}: {error}"))?;
+        serde_json::from_value(raw.clone()).map_err(|error| format!("{shape} ({error})"))?;
     if target.command.trim().is_empty() {
         return Err("fenced_command requires a nonblank command".into());
     }
@@ -262,14 +443,20 @@ pub(crate) fn parse_target(raw: Option<&Value>) -> Result<FilingTarget, String> 
             "fenced_command command must be at most {MAX_COMMAND_BYTES} bytes with no NUL; the operator reads every byte of it"
         ));
     }
-    if target.executor.trim().is_empty() {
-        return Err("fenced_command requires the executor's public name".into());
+    if target
+        .executor
+        .as_deref()
+        .is_some_and(|executor| executor.trim().is_empty())
+    {
+        return Err(
+            "fenced_command `executor` is blank; omit it for the operator's desktop machine".into(),
+        );
     }
-    match target.timeout_ms {
-        Some(0) => return Err("fenced_command timeoutMs must be positive".into()),
+    match target.timeout {
+        Some(0) => return Err("fenced_command timeout must be positive milliseconds".into()),
         Some(timeout) if timeout > u64::from(RUN_BATCH_CEILING_MS) => {
             return Err(format!(
-                "fenced_command timeoutMs {timeout} exceeds the batch ceiling of {RUN_BATCH_CEILING_MS} ms"
+                "fenced_command timeout {timeout} ms exceeds the batch ceiling of {RUN_BATCH_CEILING_MS} ms"
             ))
         }
         _ => {}
@@ -277,11 +464,128 @@ pub(crate) fn parse_target(raw: Option<&Value>) -> Result<FilingTarget, String> 
     Ok(FilingTarget::Raw(target))
 }
 
+/// Whether the filer's own `run` could already run this command, which makes
+/// the operator's press needless. Only what is exact before running counts:
+/// path-level denials are seen only after a run, so every other command is
+/// `Fenced` and the instructions say to try `run` first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RunPosture {
+    Fenced,
+    /// The run's fence is `allow`. Carries the desktop executor's public name,
+    /// which is where this request would have run.
+    FenceAllows {
+        desktop: String,
+    },
+    DeclaredCheck,
+    AcceptedDevCommand,
+}
+
+impl RunPosture {
+    fn refusal(&self) -> Option<String> {
+        match self {
+            Self::Fenced => None,
+            Self::FenceAllows { desktop } => Some(format!(
+                "Your fence is `allow` for this run, so nothing stops `run` from running this command: run it with `run`; no operator request is needed. `run` confines it the same way this request would (only Cairn's credentials are out of reach). Two differences: this request runs on the operator's desktop machine, so give the batch `executor:{{name:\"{desktop}\"}}` to run there too; and `run` sets the operator's login-shell PATH but no other login-shell variable, so export any other variable the command needs inside the command itself."
+            )),
+            Self::DeclaredCheck => Some(format!(
+                "{} Nothing was filed.",
+                offer::DECLARED_CHECK_RUNS_AS_CHECK
+            )),
+            Self::AcceptedDevCommand => Some(
+                "This command is a dev command the operator already accepted for this project, which `run` launches outside the fence: run it with `run`; no operator request is needed. Nothing was filed."
+                    .into(),
+            ),
+        }
+    }
+}
+
+/// Everything a raw filing's act is frozen from, gathered from the live run,
+/// fleet and project. Separate from [`derive_act`] so the act's derivation is
+/// pure.
+#[derive(Debug, Clone)]
+pub(crate) struct FilingContext {
+    /// The floor of the executor the act would run on, or why it cannot.
+    pub floor: Result<ExecutorFloor, String>,
+    pub project_id: String,
+    /// The filing run's branch and its head.
+    pub branch: String,
+    pub commit: String,
+    /// The requesting agent's home URI.
+    pub node: String,
+    pub posture: RunPosture,
+}
+
+/// The act a raw filing freezes. A command `run` could already run is refused
+/// first, then a cwd outside the checkout, then an executor that cannot take
+/// the act.
+pub(crate) fn derive_act(
+    target: FencedCommandTarget,
+    context: FilingContext,
+) -> Result<FencedCommandAct, String> {
+    if let Some(refusal) = context.posture.refusal() {
+        return Err(refusal);
+    }
+    let cwd = normalize_cwd(target.cwd.as_deref())?;
+    let floor = context.floor?;
+    Ok(FencedCommandAct {
+        executor_id: floor.executor_id,
+        device_id: floor.device_id,
+        project_id: context.project_id,
+        branch: context.branch,
+        commit: context.commit,
+        cwd,
+        command: target.command,
+        timeout_ms: target.timeout.unwrap_or(u64::from(RUN_BATCH_CEILING_MS)),
+        node: context.node,
+        declaration: None,
+    })
+}
+
+/// The run posture of `command` for the filing run: its fence mode, then the
+/// project's declared checks and accepted dev commands, both read from the
+/// project's canonical checkout as `run` reads them.
+async fn run_posture(
+    orch: &Orchestrator,
+    run_id: &str,
+    project_id: &str,
+    command: &str,
+) -> RunPosture {
+    use crate::mcp::handlers::permission::resolve_fence_policy;
+    if matches!(
+        resolve_fence_policy(orch, Some(run_id)).await,
+        Some(crate::models::Fence::Allow)
+    ) {
+        return RunPosture::FenceAllows {
+            desktop: crate::fleet::management::public_name(orch, crate::fleet::desktop_executor()),
+        };
+    }
+    let repository = crate::projects::crud::resolve_local_repo_path_and_key(&orch.db, project_id)
+        .await
+        .ok()
+        .and_then(|(path, _key)| path)
+        .unwrap_or_default();
+    if crate::mcp::handlers::run::is_declared_check(orch, project_id, &repository, command).await {
+        return RunPosture::DeclaredCheck;
+    }
+    let accepted = crate::config::settings::load_accepted_fence_commands(&orch.config_dir)
+        .remove(project_id)
+        .unwrap_or_default();
+    let terminals =
+        crate::config::project_settings::load_terminal_commands(std::path::Path::new(&repository));
+    let classified = cairn_common::shell_words::command_for_classification(command);
+    if crate::config::dev_commands::resolve_carveouts(&classified, &terminals, &accepted).unconfined
+    {
+        return RunPosture::AcceptedDevCommand;
+    }
+    RunPosture::Fenced
+}
+
 /// Freeze the act a filing names: for a raw command, the run's own branch
-/// head, the executor's registry identity, and a cwd inside the checkout; for a
-/// declared one, what [`declared::freeze`] reads at the default branch's tip.
-/// Refuses before anything is persisted when the executor's floor is not
-/// measured refused.
+/// head, the executor's registry identity (the operator's desktop machine when
+/// the filing names none), and a cwd inside the checkout; for a declared one,
+/// what [`declared::freeze`] reads at the default branch's tip. Refuses before
+/// anything is persisted when `run` could run the command itself or the
+/// executor's floor is not measured refused.
 pub(crate) async fn freeze(
     orch: &Orchestrator,
     request: &CallbackRequest,
@@ -291,23 +595,39 @@ pub(crate) async fn freeze(
         FilingTarget::Declared(target) => return declared::freeze(orch, request, target).await,
         FilingTarget::Raw(target) => target,
     };
-    let cwd = normalize_cwd(target.cwd.as_deref())?;
-    let executor_id = crate::fleet::management::resolve_executor_reference(orch, &target.executor)?;
-    let floor = executor_floor(orch, &executor_id)?;
+    let floor = match target.executor.as_deref() {
+        Some(reference) => crate::fleet::management::resolve_executor_reference(orch, reference),
+        None => Ok(crate::fleet::desktop_executor().to_string()),
+    }
+    .and_then(|executor_id| executor_floor(orch, &executor_id));
     let agent = crate::mcp::handlers::run_context::authenticated_agent(&orch.db, request).await?;
     let resolution = crate::mcp::handlers::branch::resolve_current_for_read(orch, request).await?;
-    Ok(FencedCommandAct {
-        executor_id: floor.executor_id,
-        device_id: floor.device_id,
-        project_id: resolution.project_id,
-        branch: resolution.rev,
-        commit: resolution.commit_id,
-        cwd,
-        command: target.command,
-        timeout_ms: target.timeout_ms.unwrap_or(u64::from(RUN_BATCH_CEILING_MS)),
-        node: agent.home,
-        declaration: None,
-    })
+    let posture = run_posture(orch, &agent.run_id, &resolution.project_id, &target.command).await;
+    // Counted from the log: how often agents file what `run` could already run.
+    let refused = match posture {
+        RunPosture::Fenced => None,
+        RunPosture::FenceAllows { .. } => Some("fence_allow"),
+        RunPosture::DeclaredCheck => Some("declared_check"),
+        RunPosture::AcceptedDevCommand => Some("accepted_dev_command"),
+    };
+    if let Some(reason) = refused {
+        log::info!(
+            "fenced_command: refused filing ({reason}) from {} in project {}",
+            agent.home,
+            resolution.project_id
+        );
+    }
+    derive_act(
+        target,
+        FilingContext {
+            floor,
+            project_id: resolution.project_id,
+            branch: resolution.rev,
+            commit: resolution.commit_id,
+            node: agent.home,
+            posture,
+        },
+    )
 }
 
 /// The canonical stored target: one encoding, so the store, the digest and
@@ -365,7 +685,7 @@ pub(crate) async fn facts(orch: &Orchestrator, target: Option<&str>) -> Result<A
         .and_then(|scratch| scratch.head_commit.clone());
     let consequence = match &act.declaration {
         Some(declared) => declared::card_consequence(&act, declared, &floor.name),
-        None => consequence(&floor.name),
+        None => CONSEQUENCE.to_string(),
     };
     let document = FencedCommandFacts {
         scratch: scratch.as_ref().map(|scratch| FencedCommandScratchFacts {
@@ -386,6 +706,12 @@ pub(crate) async fn facts(orch: &Orchestrator, target: Option<&str>) -> Result<A
         },
         cwd: act.cwd.clone(),
         command: act.command.clone(),
+        interpreter: crate::fleet::operator_act::OPERATOR_ACT_INTERPRETER
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .into(),
+        sandbox: Some(crate::fleet::operator_act::OPERATOR_ACT_SANDBOX),
         timeout_ms: act.timeout_ms,
         node: act.node.clone(),
         consequence,
@@ -562,35 +888,306 @@ mod tests {
         }
     }
 
+    /// A payload lifted as the filing path lifts it, and the target it parses to.
+    fn lifted(mut payload: Value) -> (Result<FilingTarget, String>, Vec<Adjustment>) {
+        match lift_filing(&mut payload) {
+            Ok(adjustments) => (parse_target(payload.get("target")), adjustments),
+            Err(error) => (Err(error), Vec::new()),
+        }
+    }
+
+    fn filing(extra: Value) -> Value {
+        let mut payload = json!({"kind":"fenced_command","rationale":"r"});
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        payload
+    }
+
     #[test]
     fn the_target_is_typed_bounded_and_never_carries_a_commit() {
-        let ok = parse_target(Some(&json!({"executor":"local","command":"ls"}))).unwrap();
+        let (ok, _) = lifted(filing(json!({"command":"ls"})));
         assert!(matches!(
-            ok,
+            ok.unwrap(),
             FilingTarget::Raw(FencedCommandTarget {
-                timeout_ms: None,
+                timeout: None,
+                executor: None,
                 ..
             })
         ));
         for forged in ["commit", "executorId", "deviceId", "node", "branch"] {
-            let mut raw = json!({"executor":"local","command":"ls"});
+            let mut raw = json!({"command":"ls"});
             raw[forged] = json!("forged");
             assert!(parse_target(Some(&raw)).is_err(), "{forged}");
         }
-        assert!(parse_target(Some(&json!({"executor":"local","command":"  "}))).is_err());
+        assert!(lifted(filing(json!({"command":"  "}))).0.is_err());
         assert!(parse_target(Some(&json!("ls"))).is_err());
-        assert!(parse_target(None).is_err());
-        assert!(parse_target(Some(
-            &json!({"executor":"local","command":"ls","timeoutMs":0})
-        ))
-        .is_err());
+        let (missing, _) = lifted(filing(json!({})));
+        assert!(missing.unwrap_err().contains("command, rationale"));
+        assert!(lifted(filing(json!({"command":"ls","timeout":0})))
+            .0
+            .is_err());
         let over = u64::from(RUN_BATCH_CEILING_MS) + 1;
-        assert!(parse_target(Some(
-            &json!({"executor":"local","command":"ls","timeoutMs":over})
-        ))
-        .is_err());
+        assert!(lifted(filing(json!({"command":"ls","timeout":over})))
+            .0
+            .is_err());
+        let blank = lifted(filing(json!({"command":"ls","executor":" "}))).0;
+        assert!(blank.unwrap_err().contains("omit it"));
         let long = "x".repeat(MAX_COMMAND_BYTES + 1);
-        assert!(parse_target(Some(&json!({"executor":"local","command":long}))).is_err());
+        assert!(lifted(filing(json!({ "command": long }))).0.is_err());
+        // A raw command and a declared name never combine.
+        assert!(lifted(filing(json!({"command":"ls","declared":"bump"})))
+            .0
+            .is_err());
+    }
+
+    /// The older nested target names exactly one flat filing, so it is mapped
+    /// and reported; only a flat and a nested key that disagree are refused.
+    #[test]
+    fn a_nested_target_is_mapped_and_reported() {
+        let (target, adjustments) = lifted(filing(json!({"target":{
+            "executor":"local","command":"ls","cwd":"src","timeoutMs":5_000
+        }})));
+        assert_eq!(
+            target.unwrap(),
+            FilingTarget::Raw(FencedCommandTarget {
+                executor: Some("local".into()),
+                command: "ls".into(),
+                cwd: Some("src".into()),
+                timeout: Some(5_000),
+            })
+        );
+        assert_eq!(adjustments.len(), 1);
+        assert!(adjustments[0].to_string().contains("`payload.target`"));
+        // A flat key repeating the nested one's value is the same filing.
+        let (same, _) = lifted(filing(json!({"command":"ls","target":{"command":"ls"}})));
+        assert!(same.is_ok());
+        let (flat_timeout, adjustments) = lifted(filing(json!({"command":"ls","timeoutMs":9})));
+        assert!(matches!(
+            flat_timeout.unwrap(),
+            FilingTarget::Raw(FencedCommandTarget {
+                timeout: Some(9),
+                ..
+            })
+        ));
+        assert!(adjustments[0].to_string().contains("`timeoutMs`"));
+    }
+
+    #[test]
+    fn conflicting_flat_and_nested_values_are_refused() {
+        let error = lifted(filing(
+            json!({"command":"ls","target":{"command":"pwd","executor":"local"}}),
+        ))
+        .0
+        .unwrap_err();
+        assert!(error.contains("different values"), "{error}");
+        let error = lifted(filing(json!({"command":"ls","timeout":1,"timeoutMs":2})))
+            .0
+            .unwrap_err();
+        assert!(error.contains("different timeouts"), "{error}");
+        let error = lifted(filing(json!({"target":{"command":"ls","shell":"zsh"}})))
+            .0
+            .unwrap_err();
+        assert!(error.contains("`target.shell`"), "{error}");
+        assert!(lifted(filing(json!({"target":"ls"}))).0.is_err());
+    }
+
+    /// Filing and the card's facts refuse a machine whose executor predates the
+    /// login-shell environment, naming its version and what to do, before
+    /// looking at its credential floor. The desktop's own executor is the
+    /// runner's build and is never refused for its version.
+    #[test]
+    fn an_executor_older_than_the_login_shell_cannot_take_the_act() {
+        let gate = PeerFeature::OperatorLoginShell;
+        let mut remote = crate::resources::executors::tests::inspection("studio", false);
+        for version in [None, Some(gate.since() - 1)] {
+            remote.protocol_version = version;
+            let error = floor_of(&remote).unwrap_err();
+            assert!(
+                error.contains("login shell's environment needs v")
+                    && error.contains("Update studio's executor"),
+                "{error}"
+            );
+        }
+        // Past the version gate, the fixture's missing floor is what refuses.
+        remote.protocol_version = Some(gate.since());
+        let floor = floor_of(&remote).unwrap_err();
+        assert!(!floor.contains("login shell"), "{floor}");
+        let desktop = crate::resources::executors::tests::inspection("local", true);
+        assert!(!floor_of(&desktop).unwrap_err().contains("login shell"));
+    }
+
+    /// The rewritten command, run by bash as the act runs it: a `cd` that fails
+    /// runs no part of a multi-statement command, and one that succeeds runs
+    /// all of it in that directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_cd_runs_no_part_of_the_command() {
+        let rewritten =
+            |cwd: &str, command: &str| match lifted(filing(json!({"command":command,"cwd":cwd})))
+                .0
+                .unwrap()
+            {
+                FilingTarget::Raw(target) => target.command,
+                other => panic!("{other:?}"),
+            };
+        let bash = |script: &str| {
+            std::process::Command::new(crate::fleet::operator_act::OPERATOR_ACT_INTERPRETER)
+                .args(["-c", script])
+                .output()
+                .unwrap()
+        };
+        let commands = [
+            "printf first; printf second",
+            "printf first\nprintf second",
+            "if true; then printf first; fi; printf second",
+            "{ printf first; }; printf second",
+            "false && printf first || printf second",
+        ];
+        let missing =
+            std::env::temp_dir().join(format!("cairn-no-such-dir-{}", std::process::id()));
+        for command in commands {
+            let run = bash(&rewritten(missing.to_str().unwrap(), command));
+            assert!(!run.status.success(), "{command}");
+            assert!(
+                run.stdout.is_empty(),
+                "{command}: {:?}",
+                String::from_utf8_lossy(&run.stdout)
+            );
+        }
+        let present = std::env::temp_dir().join(format!("cairn cd test {}", std::process::id()));
+        std::fs::create_dir_all(&present).unwrap();
+        let present = present.canonicalize().unwrap();
+        let run = bash(&rewritten(
+            present.to_str().unwrap(),
+            "printf first; pwd -P",
+        ));
+        let _ = std::fs::remove_dir(&present);
+        assert!(run.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout),
+            format!("first{}\n", present.display())
+        );
+    }
+
+    /// A cwd outside the checkout is reached with a visible `cd`, quoted so a
+    /// space or quote stays one word and `~` still means the operator's home.
+    #[test]
+    fn a_cwd_outside_the_checkout_becomes_a_leading_cd() {
+        let cases = [
+            ("~/projects/x", "cd ~/projects/x || exit\nmake"),
+            ("~", "cd ~ || exit\nmake"),
+            ("/Users/op/My Repo", "cd '/Users/op/My Repo' || exit\nmake"),
+            ("~/it's here", "cd ~/'it'\\''s here' || exit\nmake"),
+            ("~alice/src", "cd ~alice/src || exit\nmake"),
+        ];
+        for (cwd, command) in cases {
+            let (target, adjustments) = lifted(filing(json!({"command":"make","cwd":cwd})));
+            assert_eq!(
+                target.unwrap(),
+                FilingTarget::Raw(FencedCommandTarget {
+                    executor: None,
+                    command: command.into(),
+                    cwd: None,
+                    timeout: None,
+                }),
+                "{cwd}"
+            );
+            assert!(
+                adjustments[0].to_string().contains("`payload.cwd`"),
+                "{cwd}"
+            );
+        }
+        // A checkout-relative cwd stays the act's cwd.
+        let (inside, adjustments) = lifted(filing(json!({"command":"make","cwd":"web"})));
+        assert!(adjustments.is_empty());
+        assert!(matches!(
+            inside.unwrap(),
+            FilingTarget::Raw(FencedCommandTarget { cwd: Some(_), .. })
+        ));
+        // A declared command is not the agent's to rewrite.
+        let error = lifted(filing(json!({"declared":"bump","cwd":"~/x"})))
+            .0
+            .unwrap_err();
+        assert!(error.contains("takes no cwd"), "{error}");
+    }
+
+    fn context(posture: RunPosture) -> FilingContext {
+        let accepted = accepted_act();
+        let mut floor = live(&accepted);
+        floor.executor_id = crate::fleet::desktop_executor().into();
+        FilingContext {
+            floor: Ok(floor),
+            project_id: "project".into(),
+            branch: "agent/x".into(),
+            commit: "b".repeat(40),
+            node: "cairn://p/p/1/1/builder".into(),
+            posture,
+        }
+    }
+
+    fn raw(payload: Value) -> FencedCommandTarget {
+        match lifted(payload).0.unwrap() {
+            FilingTarget::Raw(target) => target,
+            other => panic!("not a raw target: {other:?}"),
+        }
+    }
+
+    /// The minimal filing an agent writes derives every fact the act binds,
+    /// on the operator's desktop machine.
+    #[test]
+    fn a_minimal_filing_lifts_and_derives_the_desktop_target() {
+        let parsed = crate::operator_requests::wait::split_filing(&json!({
+            "kind":"fenced_command","command":"gh auth status","rationale":"r"
+        }))
+        .unwrap();
+        assert!(parsed.wait);
+        let target = match parse_target(parsed.input.target.as_ref()).unwrap() {
+            FilingTarget::Raw(target) => target,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(target.executor, None, "no executor means the desktop");
+        let act = derive_act(target, context(RunPosture::Fenced)).unwrap();
+        assert_eq!(act.executor_id, "colocated");
+        assert_eq!(act.device_id, "device-1");
+        assert_eq!(act.branch, "agent/x");
+        assert_eq!(act.commit, "b".repeat(40));
+        assert_eq!(act.cwd, "");
+        assert_eq!(act.command, "gh auth status");
+        assert_eq!(act.timeout_ms, u64::from(RUN_BATCH_CEILING_MS));
+        assert_eq!(act.node, "cairn://p/p/1/1/builder");
+        assert_eq!(act.declaration, None);
+    }
+
+    #[test]
+    fn a_command_run_could_already_run_is_refused_with_how() {
+        let target = || raw(filing(json!({"command":"gh auth status"})));
+        let allow = derive_act(
+            target(),
+            context(RunPosture::FenceAllows {
+                desktop: "studio".into(),
+            }),
+        )
+        .unwrap_err();
+        for said in [
+            "Your fence is `allow`",
+            "run it with `run`",
+            "executor:{name:\"studio\"}",
+            "login-shell PATH but no other login-shell variable",
+        ] {
+            assert!(allow.contains(said), "{said}: {allow}");
+        }
+        let check = derive_act(target(), context(RunPosture::DeclaredCheck)).unwrap_err();
+        assert!(check.contains("cairn:~/checks"), "{check}");
+        let dev = derive_act(target(), context(RunPosture::AcceptedDevCommand)).unwrap_err();
+        assert!(dev.contains("run it with `run`"), "{dev}");
+        // A fenced run whose executor cannot take the act hears why.
+        let mut unavailable = context(RunPosture::Fenced);
+        unavailable.floor = Err("fenced_command is unavailable on linux-box".into());
+        assert!(derive_act(target(), unavailable)
+            .unwrap_err()
+            .contains("linux-box"));
     }
 
     /// A declared filing names the command and its params, never the text,
@@ -607,7 +1204,7 @@ mod tests {
                 executor: None,
             })
         );
-        for forged in ["command", "commit", "branch", "cwd", "timeoutMs"] {
+        for forged in ["command", "commit", "branch", "cwd", "timeout"] {
             let mut raw = json!({"declared":"bump","params":{"version":"sm"}});
             raw[forged] = json!("forged");
             assert!(parse_target(Some(&raw)).is_err(), "{forged}");

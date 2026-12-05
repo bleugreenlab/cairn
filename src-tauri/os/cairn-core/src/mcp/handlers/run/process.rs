@@ -524,8 +524,7 @@ pub(crate) async fn run_one(
                 };
                 let reported =
                     sandbox::reported_denial_line(&format!("{}\n{}", exec.stdout, exec.stderr));
-                // A host spawn runs on the colocated executor's machine, which
-                // is `local` to the fleet.
+                // A host spawn runs on the operator's desktop machine.
                 let declared_check = match (denied_path, run_context) {
                     (None, Some(context)) => {
                         super::is_declared_check(orch, &context.project_id, cwd, command).await
@@ -539,7 +538,7 @@ pub(crate) async fn run_one(
                     command,
                     reported.as_deref(),
                 )
-                .offering_request("local", declared_check);
+                .offering_request(crate::fleet::desktop_executor(), declared_check);
                 match fence::raise_fence(orch, &run_id, fence_mode, request, crossing).await {
                     fence::FenceDecision::Allow => {
                         let grant = match (denied_path, &rerun) {

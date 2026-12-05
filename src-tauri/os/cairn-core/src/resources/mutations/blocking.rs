@@ -267,7 +267,7 @@ pub(crate) async fn run_blocking_group(
                 );
             };
             match crate::operator_requests::wait::file_and_wait(orch, request, payload).await {
-                Ok((filed, outcome)) => BlockingGroupOutcome {
+                Ok((filed, summary, outcome)) => BlockingGroupOutcome {
                     blocking: Some(BlockingResult {
                         text: outcome,
                         artifact_uri: Some(filed.request.uri.clone()),
@@ -275,7 +275,7 @@ pub(crate) async fn run_blocking_group(
                     }),
                     applied: vec![BlockingApplied {
                         index,
-                        summary: crate::operator_requests::wait::filed_summary(&filed),
+                        summary,
                         data: serde_json::to_value(&filed).unwrap_or_default(),
                     }],
                     failures: Vec::new(),

@@ -25,6 +25,52 @@ pub const EXECUTOR_RUNNER_DEVICE_ID_ENV: &str = "CAIRN_EXECUTOR_RUNNER_DEVICE_ID
 /// one it last issued.
 pub const EXECUTOR_SUPERVISION_NONCE_ENV: &str = "CAIRN_EXECUTOR_SUPERVISION_NONCE";
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ProcessSandboxMode {
+    /// Cairn's own process: a dev-instance runtime or a service. Nothing
+    /// applied.
+    #[default]
+    Unconfined,
+    Confined,
+    /// The externally owned checkout stays readable but is never writable,
+    /// including after a fence grant. Temp and toolchain cache roots remain writable.
+    ReadOnlyCheckout,
+    /// Agent work the fence leaves unconfined. The executor applies only the
+    /// operator credential boundary (`cairn_sandbox::operator_credential`), which
+    /// every agent spawn carries whatever its fence says; `Confined` and
+    /// `ReadOnlyCheckout` carry it inside their profiles.
+    CredentialFloor,
+    /// Branch code Cairn runs as its own verification: a check cadence or a
+    /// project-declared check. The executor applies the operator credential
+    /// boundary when its machine holds an operator credential, and nothing
+    /// otherwise, so a suite that starts its own sandbox keeps working where
+    /// there is no credential to protect.
+    BranchCode,
+    /// Code a page's service call runs. The executor gives it a per-batch
+    /// directory under its build root as cwd, `HOME` and `TMPDIR`, clears the
+    /// environment to a fixed set, and spawns it under the page-call policy:
+    /// reads only the system roots, the resolved interpreter's own tree, and
+    /// that directory; writes only that directory; on macOS no socket but the
+    /// relay. It is only ever sent with an envelope requiring
+    /// `EdgeId::PageCallFilesystemRead`, so it reaches no machine that has
+    /// not proven the policy (see `docs/worktree-fence.md`).
+    PageCall,
+}
+
+/// Which login-shell environment an operator act ran with: where it came
+/// from, and the names (never the values) of the variables passed.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorEnvironment {
+    /// `login shell /opt/homebrew/bin/fish`, or why the probe fell back to
+    /// the executor's own environment.
+    pub source: String,
+    /// Sorted.
+    #[serde(default)]
+    pub names: Vec<String>,
+}
+
 /// The bounds a service manager enforces on an executor, as the kernel
 /// reports them. Each is `None` when it is unbounded or could not be read.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]

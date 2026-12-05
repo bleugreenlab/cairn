@@ -80,6 +80,7 @@ fn passed_batch(request: &CellRequest, header: &str, generation: u64) -> CellOut
         build_jobs: None,
         unrecorded_cache_checkpoint: None,
         build_job_processes: None,
+        operator_environment: None,
     };
     CellOutcome::Completed {
         request_id: request.request_id.clone(),

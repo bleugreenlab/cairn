@@ -564,6 +564,7 @@ mod tests {
             build_jobs: None,
             unrecorded_cache_checkpoint: None,
             build_job_processes: None,
+            operator_environment: None,
         };
 
         let encoded = serde_json::to_string(&vec![wire]).unwrap();

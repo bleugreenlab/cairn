@@ -668,6 +668,7 @@ mod declared_lands {
                     timed_out: false,
                     output: String::new(),
                     duration_ms: None,
+                    environment: None,
                     device_id: String::new(),
                     connection_generation: 4,
                 },

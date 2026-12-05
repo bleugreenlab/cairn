@@ -21,6 +21,7 @@
 use std::sync::LazyLock;
 use std::time::Duration;
 
+use cairn_common::adjustment::Adjustment;
 use cairn_common::callback_contract::INLINE_DURABLE_WAIT_BUDGET;
 use cairn_common::protocol::CallbackRequest;
 use cairn_common::requests::{
@@ -69,38 +70,62 @@ pub(crate) fn wait_requested(payload: &Value) -> Result<bool, String> {
     }
 }
 
-/// The filing record and the call's `wait` flag, with the flag removed so the
-/// record's own `deny_unknown_fields` still refuses every other stray key.
-pub(crate) fn split_filing(payload: &Value) -> Result<(FileOperatorRequest, bool), String> {
+/// One filing as its append payload asked for it.
+#[derive(Debug)]
+pub(crate) struct ParsedFiling {
+    pub(crate) input: FileOperatorRequest,
+    /// Whether the call holds for the outcome.
+    pub(crate) wait: bool,
+    /// What was read differently from how it was written.
+    pub(crate) adjustments: Vec<Adjustment>,
+}
+
+/// The one parse of a `cairn://requests` append payload, waiting or not: the
+/// `wait` flag is split off, a `fenced_command` filing's flat keys are lifted
+/// into its target ([`super::fenced_command::lift_filing`]), and the record's
+/// own `deny_unknown_fields` still refuses every other stray key.
+pub(crate) fn split_filing(payload: &Value) -> Result<ParsedFiling, String> {
     let wait = wait_requested(payload)?;
     let mut filing = payload.clone();
     if let Some(object) = filing.as_object_mut() {
         object.remove("wait");
     }
+    let adjustments = super::fenced_command::lift_filing(&mut filing)
+        .map_err(|error| format!("Invalid request filing: {error}"))?;
     let input = serde_json::from_value(filing)
         .map_err(|error| format!("Invalid request filing: {error}"))?;
-    Ok((input, wait))
+    Ok(ParsedFiling {
+        input,
+        wait,
+        adjustments,
+    })
 }
 
-/// The applied-change summary for a filing, waiting or not.
-pub(crate) fn filed_summary(filed: &FiledOperatorRequest) -> String {
-    format!(
-        "{} operator request {}",
-        if filed.created { "Filed" } else { "Joined" },
-        filed.request.uri
+/// The applied-change summary for a filing, waiting or not, with each
+/// adjustment its payload was read with on the lines after it.
+pub(crate) fn filed_summary(filed: &FiledOperatorRequest, adjustments: &[Adjustment]) -> String {
+    cairn_common::adjustment::with_summary(
+        format!(
+            "{} operator request {}",
+            if filed.created { "Filed" } else { "Joined" },
+            filed.request.uri
+        ),
+        adjustments,
     )
 }
 
-/// File a waiting request and hold the call for its outcome: the rendered
-/// outcome when it arrives inside the inline budget, otherwise the hand-off
-/// marker with the call parked. Fails only when nothing was filed.
+/// File a waiting request and hold the call for its outcome: the filing, its
+/// applied summary, and the rendered outcome when it arrives inside the
+/// inline budget, otherwise the hand-off marker with the call parked. Fails
+/// only when nothing was filed.
 pub(crate) async fn file_and_wait(
     orch: &Orchestrator,
     request: &CallbackRequest,
     payload: &Value,
-) -> Result<(FiledOperatorRequest, String), String> {
-    let (input, _) = split_filing(payload)?;
-    let filed = super::file(orch, request, input).await?;
+) -> Result<(FiledOperatorRequest, String, String), String> {
+    let parsed = split_filing(payload)?;
+    let filed = super::file(orch, request, parsed.input).await?;
+    let summary = filed_summary(&filed, &parsed.adjustments);
     // Attempts already settled when this call joined are some earlier
     // filer's outcome; only a later one answers this wait. A fresh request has
     // none. An attempt cannot settle between the filing's commit and this read
@@ -118,7 +143,7 @@ pub(crate) async fn file_and_wait(
         Ok(None) => park(orch, request, &filed.request, baseline).await,
         Err(error) => not_waiting(&filed.request, &error),
     };
-    Ok((filed, outcome))
+    Ok((filed, summary, outcome))
 }
 
 /// Ids of the attempts that have already reported an outcome.
@@ -423,7 +448,14 @@ fn outcome_phrase(outcome: &RequestAttemptOutcome) -> &'static str {
     }
 }
 
-fn render_fenced_command(
+/// The most of a run request's output its waiting call shows inline: what a
+/// run result carries when its reader's limits are unknown. The rest pages
+/// from the request.
+const OUTPUT_WINDOW_BYTES: usize = cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES;
+
+/// A run request's report as text: the one renderer the resumed write and
+/// the request's read both use.
+pub(crate) fn render_fenced_command(
     uri: &str,
     report: &FencedCommandReport,
     outcome: &RequestAttemptOutcome,
@@ -450,13 +482,45 @@ fn render_fenced_command(
             executor.name, executor.executor_build_id, executor.connection_generation
         ));
     }
+    if let Some(environment) = &report.environment {
+        let passed = if environment.names.is_empty() {
+            String::new()
+        } else {
+            format!("; passed {}", environment.names.join(", "))
+        };
+        lines.push(format!("Ran in: bash, {}{passed}", environment.source));
+    }
     if let Some(detail) = report.detail.as_deref().filter(|detail| !detail.is_empty()) {
         lines.push(format!("Detail: {detail}"));
     }
     let output = report.output.trim_end_matches('\n');
     if !output.is_empty() {
-        let fence = fence_for(output);
-        lines.push(format!("Output (tail):\n{fence}text\n{output}\n{fence}"));
+        let shown = cairn_common::read::elide_tail_biased(output, OUTPUT_WINDOW_BYTES);
+        let fence = fence_for(&shown);
+        lines.push(format!(
+            "Output (stdout, then stderr after its `stderr:` line, as `run` shows it):\n{fence}text\n{shown}\n{fence}"
+        ));
+        if shown.len() != output.len() {
+            // The window keeps the output's head whole, so the lines it
+            // delivered are the head's: page on from the first one cut.
+            let kept = output
+                .bytes()
+                .zip(shown.bytes())
+                .take_while(|(left, right)| left == right)
+                .filter(|(byte, _)| *byte == b'\n')
+                .count();
+            lines.push(format!(
+                "[the middle of the output is omitted above; continue: {uri}?section=output&offset={kept}]"
+            ));
+        } else if report
+            .output_bytes
+            .is_some_and(|bytes| bytes as usize > report.output.len())
+        {
+            lines.push(
+                "[the request kept this output's head and tail; the middle was too large to keep]"
+                    .to_string(),
+            );
+        }
     } else if report.ran {
         lines.push("The command printed no output.".to_string());
     }
@@ -478,13 +542,27 @@ fn fence_for(text: &str) -> String {
     "`".repeat(longest.max(2) + 1)
 }
 
+/// A done run request whose one attempt reported `report`, for the request
+/// read's tests.
+#[cfg(test)]
+pub(crate) fn test_request_with_report(target: String, report: Value) -> OperatorRequest {
+    let mut request = tests::with_attempt(
+        tests::request(RequestKind::FencedCommand, RequestState::Done),
+        "a1",
+        RequestAttemptOutcome::Done,
+        report,
+    );
+    request.target = Some(target);
+    request
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use cairn_common::requests::{FencedCommandExecutorReport, RequestAttempt};
     use serde_json::json;
 
-    fn request(kind: RequestKind, state: RequestState) -> OperatorRequest {
+    pub(super) fn request(kind: RequestKind, state: RequestState) -> OperatorRequest {
         serde_json::from_value(json!({
             "id": "r1", "uri": "cairn://requests/r1", "workspace_id": "default",
             "cohort_id": "c1", "member_request_ids": ["r1"], "kind": kind,
@@ -499,7 +577,7 @@ mod tests {
 
     /// An attempt with an outcome and report. The renderer never reads its
     /// acceptance, which is only well-formed enough to construct.
-    fn with_attempt(
+    pub(super) fn with_attempt(
         mut request: OperatorRequest,
         id: &str,
         outcome: RequestAttemptOutcome,
@@ -585,6 +663,9 @@ mod tests {
             timed_out: false,
             duration_ms: Some(2_500),
             output: output.into(),
+            output_bytes: Some(output.len() as u64),
+            environment: None,
+            sandbox: None,
             executor: Some(FencedCommandExecutorReport {
                 executor_id: "exec-id".into(),
                 device_id: "device".into(),
@@ -616,6 +697,75 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("````text\n```\nerror[E0425]\n````"), "{text}");
+    }
+
+    #[test]
+    fn a_ran_report_returns_exit_status_output_and_environment() {
+        let mut report = fenced(true, Some(0), "Logged in\n\nstderr:\nwarn");
+        report["evidence"]["environment"] =
+            json!({"source":"login shell /bin/zsh","names":["GH_HOST","PATH","SHELL"]});
+        let done = with_attempt(
+            request(RequestKind::FencedCommand, RequestState::Done),
+            "a1",
+            RequestAttemptOutcome::Done,
+            report,
+        );
+        let text = render_outcome(&done);
+        assert!(
+            text.contains("the act ran and the command exited 0."),
+            "{text}"
+        );
+        assert!(text.contains("Output (stdout, then stderr"), "{text}");
+        assert!(text.contains("Logged in\n\nstderr:\nwarn"), "{text}");
+        assert!(
+            text.contains("Ran in: bash, login shell /bin/zsh; passed GH_HOST, PATH, SHELL"),
+            "{text}"
+        );
+        assert!(!text.contains("continue:"), "{text}");
+    }
+
+    /// An output past the window shows its head and tail and pages on from
+    /// the first line it cut.
+    #[test]
+    fn a_large_output_pages_with_a_continue_footer() {
+        let output: String = (0..20_000).map(|n| format!("line {n}\n")).collect();
+        let large = with_attempt(
+            request(RequestKind::FencedCommand, RequestState::Done),
+            "a1",
+            RequestAttemptOutcome::Done,
+            fenced(true, Some(0), &output),
+        );
+        let text = render_outcome(&large);
+        assert!(text.len() < OUTPUT_WINDOW_BYTES + 2_000, "{}", text.len());
+        let offset: usize = text
+            .split("continue: cairn://requests/r1?section=output&offset=")
+            .nth(1)
+            .and_then(|rest| rest.split(']').next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("no continue footer: {}", &text[text.len() - 300..]));
+        // The line at that offset is the first the window did not show.
+        let next = output.lines().nth(offset).unwrap();
+        assert!(!text.contains(&format!("\n{next}\n")), "{next} was shown");
+        assert!(text.contains(&format!("\nline {}\n", offset - 1)));
+        assert!(text.contains("line 19999"));
+    }
+
+    #[test]
+    fn a_timed_out_command_resumes_as_timed_out() {
+        let mut report = fenced(true, None, "Command timed out after 1000ms\n\npartial");
+        report["evidence"]["timedOut"] = json!(true);
+        let timed_out = with_attempt(
+            request(RequestKind::FencedCommand, RequestState::Done),
+            "a1",
+            RequestAttemptOutcome::Done,
+            report,
+        );
+        let text = render_outcome(&timed_out);
+        assert!(
+            text.contains("the act ran and the command timed out."),
+            "{text}"
+        );
+        assert!(text.contains("partial"), "{text}");
     }
 
     #[test]
@@ -688,9 +838,23 @@ mod tests {
             wait_requested(&json!({"kind":"rebuild","wait":true})),
             Ok(true)
         );
-        let (input, wait) = split_filing(&filing(json!({"wait":true}))).unwrap();
-        assert!(wait);
-        assert_eq!(input.kind, RequestKind::Rebuild);
+        let parsed = split_filing(&filing(json!({"wait":true}))).unwrap();
+        assert!(parsed.wait);
+        assert_eq!(parsed.input.kind, RequestKind::Rebuild);
+        // The flat run-request shape parses, waits by default, and lifts its
+        // keys into the target the kind reads.
+        let flat = split_filing(&json!({
+            "kind":"fenced_command","command":"gh auth status","rationale":"r","timeout":5_000
+        }))
+        .unwrap();
+        assert!(flat.wait);
+        assert!(flat.adjustments.is_empty());
+        assert_eq!(
+            flat.input.target,
+            Some(json!({"command":"gh auth status","timeout":5_000}))
+        );
+        // Flat keys belong to fenced_command alone.
+        assert!(split_filing(&filing(json!({"command":"ls"}))).is_err());
         for bad in [json!("yes"), json!(1), json!(null), json!({"until":"done"})] {
             let error = split_filing(&filing(json!({ "wait": bad }))).unwrap_err();
             assert!(error.contains("`wait`"), "{error}");

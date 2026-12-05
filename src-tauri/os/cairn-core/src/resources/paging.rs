@@ -158,6 +158,7 @@ pub(crate) fn paging(kind: ResourceKind) -> Paging {
         | K::NodeProgress
         | K::ProjectPublicationLegLog => Paging::Limit,
         K::Logs
+        | K::Request
         | K::ProjectAttachment
         | K::NodeChatEvent
         | K::TaskChatEvent

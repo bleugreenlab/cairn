@@ -1,5 +1,5 @@
 //! Install-local operator intent; acceptance is deliberately not a resource mutation.
-use super::specs::{NO_CROSS_ACTIONS, NO_PROJECTIONS, NO_RELATED};
+use super::specs::{NO_CROSS_ACTIONS, NO_RELATED};
 use super::types::*;
 use cairn_uri::ResourceKind;
 
@@ -10,7 +10,7 @@ pub(crate) const REQUESTS_CONTRACT: ResourceContract = ResourceContract {
     description: "Durable requests on this install. Filing returns immediately and joins equal open requests. Origin and wake destination come from the authenticated live run, never the payload. Known kinds without a registered consumer refuse by name before creating work. Acceptance and decline are operator-proven desktop commands, not resource mutations.",
     read_projections: &[
         ProjectionSpec { key: "status", values: "open | accepted | acting | done | failed | declined | withdrawn" },
-        ProjectionSpec { key: "kind", values: "rebuild | lift_drain" },
+        ProjectionSpec { key: "kind", values: "rebuild | lift_drain | fenced_command" },
         ProjectionSpec { key: "requester", values: "canonical requester origin URI" },
         ProjectionSpec { key: "waiting", values: "canonical waiting issue or thread URI" },
         ProjectionSpec { key: "offset", values: "requests skipped in recent update order (default 0)" },
@@ -21,16 +21,23 @@ pub(crate) const REQUESTS_CONTRACT: ResourceContract = ResourceContract {
     mutations: &[MutationSpec {
         mode: ChangeMode::Append,
         required: &[
-            KeySpec::new("kind", KeyType::Str, "rebuild | lift_drain"),
+            KeySpec::new("kind", KeyType::Str, "rebuild | lift_drain | fenced_command (run one command once in the operator's shell)"),
             KeySpec::new("rationale", KeyType::Str, "nonblank requester rationale; untrusted content"),
-            KeySpec::new("waiting", KeyType::Array, "canonical issue or thread URIs"),
         ],
         optional: &[
-            KeySpec::new("target", KeyType::Str, "kind-specific target"),
+            KeySpec::new("command", KeyType::Str, "fenced_command: the exact bash command, run once in the operator's shell; its output returns to this call"),
+            KeySpec::new("cwd", KeyType::Str, "fenced_command: directory inside your checkout, default its root; a directory elsewhere becomes a leading cd"),
+            KeySpec::new("timeout", KeyType::Int, "fenced_command: ms; default and ceiling are the run batch ceiling"),
+            KeySpec::new("executor", KeyType::Str, "fenced_command: executor public name; default the operator's desktop machine"),
+            KeySpec::new("declared", KeyType::Str, "fenced_command: a project-declared approved command by name, instead of command"),
+            KeySpec::new("params", KeyType::Object, "fenced_command: the declared command's params by name"),
+            KeySpec::new("waiting", KeyType::Array, "canonical issue or thread URIs; defaults to your issue or thread"),
+            KeySpec::new("wait", KeyType::Bool, "whether this call holds for the outcome; default true for fenced_command"),
+            KeySpec::new("target", KeyType::Str, "rebuild and lift_drain only: kind-specific target"),
             KeySpec::new("requirements", KeyType::Object, "{commits:[...]} for rebuild"),
         ],
         label: "file or join an operator request",
-        example: r#"write({changes:[{target:"cairn://requests",mode:"append",payload:{kind:"rebuild",rationale:"Verify the landed fix",waiting:[]}}]})"#,
+        example: r#"write({changes:[{target:"cairn://requests",mode:"append",payload:{kind:"fenced_command",command:"gh auth status",rationale:"Check which account gh is signed in as"}}]})"#,
     }],
 };
 
@@ -38,8 +45,12 @@ pub(crate) const REQUEST_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::Request,
     uri_template: "cairn://requests/{n}",
     name: "Operator request",
-    description: "One durable request identity, addressed by its number, with requester contributions, actor facts and attempt history. Withdrawing removes only this authenticated origin's open contribution; it cannot cancel an accepted act. No resource mutation can accept, decline, set status, or write actor facts.",
-    read_projections: NO_PROJECTIONS,
+    description: "One durable request identity, addressed by its number, with requester contributions, actor facts and attempt history. A run request (fenced_command) reads first as its command, where it runs, and its latest result. Withdrawing removes only this authenticated origin's open contribution; it cannot cancel an accepted act. No resource mutation can accept, decline, set status, or write actor facts.",
+    read_projections: &[
+        ProjectionSpec { key: "section", values: "output: a run request's stored output alone" },
+        ProjectionSpec { key: "offset", values: "lines skipped" },
+        ProjectionSpec { key: "limit", values: "lines shown" },
+    ],
     related: NO_RELATED,
     cross_actions: NO_CROSS_ACTIONS,
     mutations: &[MutationSpec {
@@ -50,3 +61,30 @@ pub(crate) const REQUEST_CONTRACT: ResourceContract = ResourceContract {
         example: r#"write({changes:[{target:"cairn://requests/12",mode:"patch",payload:{withdraw:true}}]})"#,
     }],
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::requests::RequestKind;
+
+    /// The kind list is typed by hand, so every kind the filing record parses
+    /// must appear in both places the affordance names kinds.
+    #[test]
+    fn the_affordance_names_every_kind_and_the_run_request_shape() {
+        let projected = REQUESTS_CONTRACT
+            .read_projections
+            .iter()
+            .find(|projection| projection.key == "kind")
+            .unwrap()
+            .values;
+        let append = &REQUESTS_CONTRACT.mutations[0];
+        let required = format!("{:?}", append.required);
+        for kind in RequestKind::ALL {
+            assert!(projected.contains(kind.as_str()), "{projected}");
+            assert!(required.contains(kind.as_str()), "{required}");
+        }
+        assert!(append.optional.iter().any(|key| key.key == "command"));
+        assert!(append.optional.iter().any(|key| key.key == "waiting"));
+        assert!(append.example.contains("kind:\"fenced_command\",command:"));
+    }
+}

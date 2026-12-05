@@ -2533,7 +2533,9 @@ async fn render_resource_body(
             )
             .await
         }
-        CairnResource::Request { id } => crate::resources::requests::read_request(orch, &id).await,
+        CairnResource::Request { id } => {
+            crate::resources::requests::read_request(orch, &id, &params).await
+        }
         CairnResource::Grants => match find_query_value(&params, "view") {
             Some("decisions") => crate::resources::grants::read_decisions(&orch.db.local).await,
             Some("leases") => crate::resources::grants::read_leases(),

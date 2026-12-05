@@ -3112,6 +3112,7 @@ mod tests {
                 verdict_environment_names: vec![],
                 silence_bound_ms: 0,
                 sandbox_mode: None,
+                environment: Default::default(),
             },
         };
         let follower_request = request.clone();

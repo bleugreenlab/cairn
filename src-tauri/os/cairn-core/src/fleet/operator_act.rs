@@ -6,8 +6,8 @@
 
 use cairn_common::executor_protocol::{
     CellCommandClass, CellOutcome, CellRequest, ExecutorSelector, PlacementMobility,
-    PlacementWorkClass, ProcessBatch, ProcessBatchExecution, ProcessBatchItem, ProcessSandboxMode,
-    RepositoryLocator,
+    PlacementWorkClass, ProcessBatch, ProcessBatchExecution, ProcessBatchItem, ProcessEnvironment,
+    ProcessSandboxMode, RepositoryLocator,
 };
 use cairn_common::run_contract::RUN_BATCH_CEILING_MS;
 use cairn_common::wire_vocabulary::CellPriority;
@@ -19,7 +19,7 @@ use crate::orchestrator::Orchestrator;
 /// The cell request an act becomes. Pinned to the accepted executor id, never
 /// selected by name, so a rename cannot retarget it; a machine that cannot
 /// serve refuses it by name rather than spilling it elsewhere.
-pub(super) fn operator_act_request(act: &OperatorAct) -> CellRequest {
+fn operator_act_request(act: &OperatorAct) -> CellRequest {
     let frozen = act.act();
     let now = unix_time_ms();
     CellRequest {
@@ -33,6 +33,7 @@ pub(super) fn operator_act_request(act: &OperatorAct) -> CellRequest {
         },
         base_commit: act.base_commit().to_string(),
         publication: None,
+        // Set from the batch by `operator_act_submission`.
         required_peer_features: Vec::new(),
         command_class: CellCommandClass::classify(&frozen.command),
         placement_work_class: PlacementWorkClass::AgentSessions,
@@ -69,22 +70,34 @@ pub(super) fn operator_act_request(act: &OperatorAct) -> CellRequest {
     }
 }
 
-/// One `/bin/sh -c` item carrying the exact accepted bytes, outside the path
-/// fence but under the operator-credential floor.
-pub(super) fn operator_act_batch(act: &OperatorAct, runner_context_id: String) -> ProcessBatch {
+/// What an operator act's command runs under. Bash, not the operator's login
+/// shell: agents write and test bash syntax through `run`, and a fish or zsh
+/// login shell would read it differently. The login shell supplies only the
+/// environment.
+pub(crate) const OPERATOR_ACT_INTERPRETER: &str = "/bin/bash";
+
+/// The confinement an operator act runs under: outside the path fence, but
+/// still unable to read Cairn's operator credential. The card's facts and the
+/// run's report state it from here rather than inferring it.
+pub(crate) const OPERATOR_ACT_SANDBOX: ProcessSandboxMode = ProcessSandboxMode::CredentialFloor;
+
+/// One `bash -c` item carrying the exact accepted bytes, outside the path
+/// fence but under the operator-credential floor, in the operator's login-shell
+/// environment.
+fn operator_act_batch(act: &OperatorAct, runner_context_id: String) -> ProcessBatch {
     let frozen = act.act();
     ProcessBatch {
         files: Vec::new(),
         sequential: true,
         stop_on_error: true,
-        sandbox_mode: ProcessSandboxMode::CredentialFloor,
+        sandbox_mode: OPERATOR_ACT_SANDBOX,
         containment: Some(credential_floor_envelope()),
         timeout_bases: Vec::new(),
         items: vec![ProcessBatchItem {
             header: "fenced_command".into(),
             stream_id: format!("{}:item-0", act.cell_request_id()),
             execution: ProcessBatchExecution::Direct,
-            program: "/bin/sh".into(),
+            program: OPERATOR_ACT_INTERPRETER.into(),
             args: vec!["-c".into(), frozen.command.clone()],
             env: Vec::new(),
             stdin: None,
@@ -94,12 +107,27 @@ pub(super) fn operator_act_batch(act: &OperatorAct, runner_context_id: String) -
             command_resource_identity: None,
             verdict_environment_names: Vec::new(),
             sandbox_mode: None,
+            environment: ProcessEnvironment::OperatorLoginShell,
         }],
         runtime_packages: Vec::new(),
         runner_context_id: Some(runner_context_id),
         execution_residency: None,
         node_scratch: act.node_scratch().cloned(),
     }
+}
+
+/// The cell request and batch an act becomes, built together so the request
+/// requires every peer feature its batch carries: placement then refuses an
+/// executor too old to run the act as accepted (in the login-shell
+/// environment) rather than letting it drop the field and run it otherwise.
+pub(super) fn operator_act_submission(
+    act: &OperatorAct,
+    runner_context_id: String,
+) -> (CellRequest, ProcessBatch) {
+    let batch = operator_act_batch(act, runner_context_id);
+    let mut request = operator_act_request(act);
+    request.required_peer_features = batch.required_peer_features();
+    (request, batch)
 }
 
 impl Fleet {
@@ -128,8 +156,7 @@ impl Fleet {
                 },
             ),
         );
-        let mut request = operator_act_request(act);
-        let batch = operator_act_batch(act, runner_context_id.clone());
+        let (mut request, batch) = operator_act_submission(act, runner_context_id.clone());
         let outcome = match self.prepare_execution(orch, &mut request).await {
             Ok(prepared) => {
                 self.execute_prepared(orch, request.clone(), Some(batch), prepared)

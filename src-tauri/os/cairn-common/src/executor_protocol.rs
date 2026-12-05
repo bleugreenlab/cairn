@@ -9,6 +9,9 @@ use crate::wire_vocabulary::{
     CellAdmissionKind, CellPriority, Measurement, MeasurementGap, MeasurementReading, PrepareStep,
     ResidentRelayId, ResidentRuntimeAsset, ServiceBounds,
 };
+/// Shared with the operator-request records, which name the confinement and
+/// environment an act ran under.
+pub use crate::wire_vocabulary::{OperatorEnvironment, ProcessSandboxMode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -10606,7 +10609,22 @@ pub struct LearnedResourceEstimate {
 /// gains a variant (Linux readings never enter the Darwin-only
 /// `EngineMemorySource` channel), and no placement, admission, capacity or
 /// verdict reads the new fields. `MachineModelResident` is runner-side only.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 189;
+///
+/// Version 190 (cairn/8244) gives a [`ProcessBatchItem`] a defaulted
+/// `environment` ([`ProcessEnvironment`]) and its outcome an
+/// `operatorEnvironment` naming the variables passed. The runner sets
+/// `OperatorLoginShell` only on an accepted operator act (`fenced_command`),
+/// which the executor then runs with the operator's login-shell environment,
+/// probed fresh under the item's confinement. What a runner gets wrong talking
+/// to an older executor: that executor drops the field and runs the act with
+/// its own environment, so a command the operator approved to run "in your
+/// login shell's environment" runs without it and fails on a missing variable
+/// the card promised. The approval would not mean what it said, so the number
+/// moves. An older runner never sets the field, and a newer executor runs every
+/// item as before. The run request's filing shape (`FencedCommandTarget`)
+/// changes too, but it is runner-local and never crosses to an executor.
+/// Older executors: gated by [`PeerFeature::OperatorLoginShell`].
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 190;
 
 /// The version `build.rs` derived from the paragraphs above
 /// [`EXECUTOR_PROTOCOL_VERSION`].
@@ -10729,15 +10747,20 @@ pub enum PeerFeature {
     /// Health-only publications reuse the session's last delivered snapshot.
     /// Older executors keep publishing full snapshots and need no placement gate.
     HealthOnlyUpdate,
+    /// A [`ProcessBatchItem`] may run in the operator's login-shell
+    /// environment. An older peer drops the field and runs an operator act
+    /// without it, so such a batch is not placed there.
+    OperatorLoginShell,
 }
 
 impl PeerFeature {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::WholeMemoryCharge,
         Self::ItemSandboxMode,
         Self::LiveStorageGuard,
         Self::BoundedBatchPreparation,
         Self::HealthOnlyUpdate,
+        Self::OperatorLoginShell,
     ];
 
     /// The ledger's version, including the number assigned to NEXT at landing.
@@ -10753,6 +10776,7 @@ impl PeerFeature {
             Self::LiveStorageGuard => "LiveStorageGuard",
             Self::BoundedBatchPreparation => "BoundedBatchPreparation",
             Self::HealthOnlyUpdate => "HealthOnlyUpdate",
+            Self::OperatorLoginShell => "OperatorLoginShell",
         }
     }
 
@@ -10766,6 +10790,7 @@ impl PeerFeature {
                 "cancellable preparation charged to an agent batch's timeout"
             }
             Self::HealthOnlyUpdate => "health updates without resending unchanged snapshots",
+            Self::OperatorLoginShell => "an operator act in the operator's login-shell environment",
         }
     }
 }
@@ -28353,39 +28378,6 @@ pub struct ExecutorConfig {
     pub population_source_root: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub enum ProcessSandboxMode {
-    /// Cairn's own process: a dev-instance runtime or a service. Nothing
-    /// applied.
-    #[default]
-    Unconfined,
-    Confined,
-    /// The externally owned checkout stays readable but is never writable,
-    /// including after a fence grant. Temp and toolchain cache roots remain writable.
-    ReadOnlyCheckout,
-    /// Agent work the fence leaves unconfined. The executor applies only the
-    /// operator credential boundary (`cairn_sandbox::operator_credential`), which
-    /// every agent spawn carries whatever its fence says; `Confined` and
-    /// `ReadOnlyCheckout` carry it inside their profiles.
-    CredentialFloor,
-    /// Branch code Cairn runs as its own verification: a check cadence or a
-    /// project-declared check. The executor applies the operator credential
-    /// boundary when its machine holds an operator credential, and nothing
-    /// otherwise, so a suite that starts its own sandbox keeps working where
-    /// there is no credential to protect.
-    BranchCode,
-    /// Code a page's service call runs. The executor gives it a per-batch
-    /// directory under its build root as cwd, `HOME` and `TMPDIR`, clears the
-    /// environment to a fixed set, and spawns it under the page-call policy:
-    /// reads only the system roots, the resolved interpreter's own tree, and
-    /// that directory; writes only that directory; on macOS no socket but the
-    /// relay. It is only ever sent with an envelope requiring
-    /// [`EdgeId::PageCallFilesystemRead`], so it reaches no machine that has
-    /// not proven the policy (see `docs/worktree-fence.md`).
-    PageCall,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProcessBatchFile {
@@ -28460,11 +28452,18 @@ impl ProcessBatch {
     /// `sandbox_mode` needs [`PeerFeature::ItemSandboxMode`]: an older executor
     /// would drop it and run that item under the batch's fence.
     pub fn required_peer_features(&self) -> Vec<PeerFeature> {
+        let mut features = Vec::new();
         if self.items.iter().any(|item| item.sandbox_mode.is_some()) {
-            vec![PeerFeature::ItemSandboxMode]
-        } else {
-            Vec::new()
+            features.push(PeerFeature::ItemSandboxMode);
         }
+        if self
+            .items
+            .iter()
+            .any(|item| !item.environment.is_executor())
+        {
+            features.push(PeerFeature::OperatorLoginShell);
+        }
+        features
     }
 }
 
@@ -28878,6 +28877,29 @@ pub enum ProcessBatchExecution {
     NativeShell,
 }
 
+/// Whose environment a [`ProcessBatchItem`] runs in.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ProcessEnvironment {
+    /// The executor's launch environment with its composed PATH: every agent
+    /// batch and check.
+    #[default]
+    Executor,
+    /// The executor's launch environment overlaid with the operator's login
+    /// shell's, probed fresh for this item under the item's own confinement.
+    /// Only an accepted operator act runs this way. No `CAIRN_` variable and
+    /// nothing the executor strips from every child comes from the login
+    /// shell, and the cell's temp and cache variables still win. The outcome
+    /// reports what was passed in [`ProcessBatchItemOutcome::operator_environment`].
+    OperatorLoginShell,
+}
+
+impl ProcessEnvironment {
+    pub fn is_executor(&self) -> bool {
+        *self == Self::Executor
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProcessBatchItem {
@@ -28920,6 +28942,9 @@ pub struct ProcessBatchItem {
     /// [`Self::effective_sandbox_mode`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_mode: Option<ProcessSandboxMode>,
+    /// Whose environment this item runs in. Absent means the executor's.
+    #[serde(default, skip_serializing_if = "ProcessEnvironment::is_executor")]
+    pub environment: ProcessEnvironment,
 }
 
 impl ProcessBatchItem {
@@ -29293,6 +29318,9 @@ pub struct ProcessBatchItemOutcome {
     /// `header` and `exit_code`, which are everything the callback carried.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unrecorded_cache_checkpoint: Option<String>,
+    /// Present on an item that ran in [`ProcessEnvironment::OperatorLoginShell`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator_environment: Option<OperatorEnvironment>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

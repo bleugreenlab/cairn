@@ -5033,6 +5033,7 @@ pub(super) fn serialize_process_batch(
             command_resource_identity: None,
             verdict_environment_names: Vec::new(),
             sandbox_mode: item_sandbox_mode,
+            environment: Default::default(),
         });
     }
     // A batch that runs bun carries the version-matched SDK with it, so inline
