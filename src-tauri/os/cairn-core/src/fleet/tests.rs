@@ -9085,6 +9085,8 @@ fn model_resident(phase: &str, held_gib: u64) -> MachineModelResident {
         pinned: false,
         leased: false,
         evictable_at_unix_ms: None,
+        engine_names: vec!["cairn-dsv4f-tp2-r0".into()],
+        live_usage: None,
     }
 }
 
@@ -9176,6 +9178,172 @@ fn model_residents_stamp_live_connections_by_name() {
     assert!(fleet.lock_connections()["bginf-sp2"]
         .model_residents
         .is_empty());
+}
+
+fn engine_rank(
+    name: &str,
+    window: (u64, u64),
+    cpu_ms: u64,
+    rss: Option<u64>,
+) -> cairn_common::executor_protocol::EngineRankUsage {
+    use cairn_common::executor_protocol::{EngineCpuWindow, EngineLiveUsage, EngineRankUsage};
+    EngineRankUsage {
+        name: name.into(),
+        root_pid: Some(100),
+        root_start: Some("8812".into()),
+        container_id: Some("91debc".into()),
+        members: 1,
+        membership_complete: true,
+        usage: EngineLiveUsage {
+            measured_at_unix_ms: window.1,
+            cpu: Some(EngineCpuWindow {
+                window_cpu_ms: cpu_ms,
+                window_ms: window.1 - window.0,
+                window_start_unix_ms: window.0,
+                window_end_unix_ms: window.1,
+            }),
+            resident_bytes: rss,
+            gpu_memory_bytes: Some(1 << 30),
+            gpu_processes: Some(Vec::new()),
+            ..EngineLiveUsage::default()
+        },
+    }
+}
+
+fn engine_host(
+    at: u64,
+    ranks: Vec<cairn_common::executor_protocol::EngineRankUsage>,
+) -> cairn_common::executor_protocol::HostHealth {
+    cairn_common::executor_protocol::HostHealth {
+        engine_live_usage: Some(cairn_common::wire_vocabulary::Measurement::measured(
+            at, ranks,
+        )),
+        ..Default::default()
+    }
+}
+
+/// The resident's live usage is its own ranks' records, matched by exact
+/// name: one rank as sent, two local ranks summed only over one window, and
+/// a missing, duplicated, stale or unreported rank never summed.
+#[test]
+fn a_resident_joins_only_its_own_named_ranks_live_usage() {
+    use super::models::resident_live_usage;
+    use cairn_common::executor_protocol::EngineUsageMetric;
+    const NOW: u64 = 1_000_000;
+    let window = (NOW - 6_000, NOW - 1_000);
+    let resident = model_resident("healthy", 98);
+    let other = engine_rank("cairn-other-r0", window, 99_000, Some(99));
+
+    // An executor that predates the channel reports nothing.
+    assert_eq!(
+        resident_live_usage(&resident, &Default::default(), NOW),
+        None
+    );
+
+    let one = engine_rank("cairn-dsv4f-tp2-r0", window, 9_000, Some(3 << 30));
+    let host = engine_host(NOW - 1_000, vec![other.clone(), one.clone()]);
+    let usage = resident_live_usage(&resident, &host, NOW).unwrap();
+    assert_eq!(usage, one.usage);
+    assert_eq!(usage.cpu.unwrap().core_millis(), Some(1_800));
+
+    // Two ranks of the deployment on this machine, one window: summed.
+    let two = MachineModelResident {
+        engine_names: vec!["cairn-dsv4f-tp2-r0".into(), "cairn-dsv4f-tp2-r1".into()],
+        ..resident.clone()
+    };
+    let second = engine_rank("cairn-dsv4f-tp2-r1", window, 1_000, Some(1 << 30));
+    let host = engine_host(NOW - 1_000, vec![one.clone(), second.clone(), other]);
+    let usage = resident_live_usage(&two, &host, NOW).unwrap();
+    assert_eq!(usage.cpu.unwrap().window_cpu_ms, 10_000);
+    assert_eq!(usage.resident_bytes, Some(4 << 30));
+    assert_eq!(usage.gpu_memory_bytes, Some(2 << 30));
+    assert_eq!(usage.gpu_utilization_millis, None);
+
+    // A rank without RSS withholds the RSS sum, nothing else.
+    let unread = engine_rank("cairn-dsv4f-tp2-r1", window, 1_000, None);
+    let usage = resident_live_usage(
+        &two,
+        &engine_host(NOW - 1_000, vec![one.clone(), unread]),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(usage.resident_bytes, None);
+    assert_eq!(usage.cpu.unwrap().window_cpu_ms, 10_000);
+
+    // Unlike windows are never summed.
+    let shifted = engine_rank(
+        "cairn-dsv4f-tp2-r1",
+        (NOW - 7_000, NOW - 1_000),
+        1_000,
+        None,
+    );
+    let usage = resident_live_usage(
+        &two,
+        &engine_host(NOW - 1_000, vec![one.clone(), shifted]),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(usage.cpu, None);
+    assert!(usage.gap(EngineUsageMetric::Cpu).is_some());
+
+    // A missing or duplicated rank withholds every figure.
+    for ranks in [vec![one.clone()], vec![one.clone(), one.clone(), second]] {
+        let usage = resident_live_usage(&two, &engine_host(NOW - 1_000, ranks), NOW).unwrap();
+        assert_eq!(
+            (usage.cpu, usage.resident_bytes, usage.gpu_memory_bytes),
+            (None, None, None)
+        );
+        assert!(usage.gap(EngineUsageMetric::Membership).is_some());
+    }
+
+    // A stale sample is not measured, however good it was.
+    let stale = engine_host(
+        NOW - super::models::ENGINE_USAGE_STALE_AFTER_MS - 1,
+        vec![one],
+    );
+    let usage = resident_live_usage(&resident, &stale, NOW).unwrap();
+    assert_eq!(usage.cpu, None);
+    assert!(usage.gap(EngineUsageMetric::Membership).is_some());
+}
+
+/// Telemetry reaches the health snapshot, and never the residents placement
+/// compares: a new sample changes what readers see, not what placement holds.
+#[test]
+fn engine_telemetry_changes_the_snapshot_not_the_cached_residents() {
+    let fleet = Fleet::default();
+    let (_name, entry) = fleet_entry("bginf-sp1", "linux", 0, &[]);
+    fleet.lock_connections().insert("bginf-sp1".into(), entry);
+    let resident = model_resident("healthy", 98);
+    let by_machine = HashMap::from([("bginf-sp1".to_string(), vec![resident.clone()])]);
+    fleet.set_model_residents(by_machine.clone());
+    let now = 1_000_000;
+    for cpu_ms in [4_000, 9_000] {
+        let rank = engine_rank(
+            "cairn-dsv4f-tp2-r0",
+            (now - 6_000, now - 1_000),
+            cpu_ms,
+            Some(1),
+        );
+        std::sync::Arc::make_mut(
+            &mut fleet
+                .lock_connections()
+                .get_mut("bginf-sp1")
+                .unwrap()
+                .health,
+        )
+        .host = engine_host(now - 1_000, vec![rank.clone()]);
+        // Placement republishes what it decided; nothing changed for it.
+        fleet.set_model_residents(by_machine.clone());
+        let connections = fleet.lock_connections();
+        let entry = &connections["bginf-sp1"];
+        assert_eq!(entry.model_residents, vec![resident.clone()]);
+        assert_eq!(entry.model_residents[0].live_usage, None);
+        let snapshot = super::health::executor_health_snapshot(entry, now, &HashMap::new());
+        assert_eq!(
+            snapshot.model_residents[0].live_usage.as_ref(),
+            Some(&rank.usage)
+        );
+    }
 }
 
 fn busy_home_and_idle_remote(role: MachineRole) -> HashMap<String, ExecutorConnectionState> {

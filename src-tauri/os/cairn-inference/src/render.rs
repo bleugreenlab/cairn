@@ -129,6 +129,31 @@ pub fn container_name(deployment: &str, rank: usize) -> String {
     format!("cairn-{id}-r{rank}")
 }
 
+/// A deployment's machines in rank order: the head first, then the rest in
+/// the deployment's order. Rank `r` runs on the machine at position `r`, under
+/// [`container_name`]`(deployment, r)`.
+pub fn rank_order(deployment: &Deployment) -> Vec<&MachineName> {
+    std::iter::once(&deployment.head)
+        .chain(
+            deployment
+                .machines
+                .iter()
+                .filter(|machine| **machine != deployment.head),
+        )
+        .collect()
+}
+
+/// The engine names `machine` runs for `deployment`: one per rank placed
+/// there, in rank order.
+pub fn engine_names_on(deployment: &Deployment, machine: &str) -> Vec<String> {
+    rank_order(deployment)
+        .into_iter()
+        .enumerate()
+        .filter(|(_, at)| at.as_str() == machine)
+        .map(|(rank, _)| container_name(deployment.id.as_str(), rank))
+        .collect()
+}
+
 /// Where the renderer checks out a profile's pinned source files, under the
 /// executor account's home.
 const SOURCES: &str = "$HOME/.cairn/inference/sources";
@@ -299,14 +324,10 @@ impl<'a> Ranks<'a> {
                 ))
             })
         };
-        let mut ordered = vec![find(&deployment.head)?];
-        for name in deployment
-            .machines
-            .iter()
-            .filter(|m| **m != deployment.head)
-        {
-            ordered.push(find(name)?);
-        }
+        let ordered = rank_order(deployment)
+            .into_iter()
+            .map(find)
+            .collect::<Result<Vec<_>, _>>()?;
         if ordered.len() != profile.requirements.machines as usize {
             return Err(Refusal(format!(
                 "profile {} runs on {} machines but deployment {} places it on {}",
@@ -1279,6 +1300,34 @@ mod tests {
             api_path: "/v1".into(),
             health_path: "/v1/models".into(),
         }
+    }
+
+    /// The head is rank 0 wherever the deployment lists it, and each other
+    /// machine keeps its place: what the start script's ssh loop runs.
+    #[test]
+    fn engine_names_follow_the_head_first_rank_order() {
+        let mut spread = deployment("papr/embed", &["bginf-sp1", "bginf-sp2", "bbs"], 8000);
+        spread.head = "bginf-sp2".into();
+        assert_eq!(
+            rank_order(&spread)
+                .iter()
+                .map(|m| m.as_str())
+                .collect::<Vec<_>>(),
+            vec!["bginf-sp2", "bginf-sp1", "bbs"]
+        );
+        assert_eq!(
+            engine_names_on(&spread, "bginf-sp2"),
+            vec!["cairn-papr-embed-r0".to_string()]
+        );
+        assert_eq!(
+            engine_names_on(&spread, "bginf-sp1"),
+            vec!["cairn-papr-embed-r1".to_string()]
+        );
+        assert_eq!(
+            engine_names_on(&spread, "bbs"),
+            vec!["cairn-papr-embed-r2".to_string()]
+        );
+        assert!(engine_names_on(&spread, "fedora").is_empty());
     }
 
     fn sparks() -> Vec<MachineAt> {

@@ -2220,6 +2220,7 @@ pub(crate) mod tests {
             peak_bytes: None,
             source: cairn_common::executor_protocol::EngineMemorySource::DarwinPhysFootprintTree,
             state,
+            live_usage: None,
         }
     }
 
@@ -2312,6 +2313,8 @@ pub(crate) mod tests {
                 pinned: false,
                 leased: false,
                 evictable_at_unix_ms: None,
+                engine_names: Vec::new(),
+                live_usage: None,
             };
             let residents = [resident];
             assert_eq!(

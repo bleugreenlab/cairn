@@ -1185,6 +1185,11 @@ struct FakeAdopter {
     changes: Mutex<Vec<(u64, ProcessTreeAdoptionChange)>>,
     observed: Mutex<Vec<(String, bool)>>,
     adopted: Mutex<Vec<(u64, String)>>,
+    /// The profile identities a learned reservation was asked for.
+    reserved: Mutex<Vec<String>>,
+    /// While set, an adopt goes unanswered (an unknown outcome); `true`
+    /// when the executor took it anyway, as one whose answer timed out does.
+    unanswered: Mutex<Option<bool>>,
 }
 
 impl FakeAdopter {
@@ -1208,6 +1213,19 @@ impl FakeAdopter {
             })
             .collect()
     }
+    /// The latest adoption this executor was asked for.
+    fn last_adoption(&self) -> ProcessTreeAdoption {
+        self.changes
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find_map(|(_, change)| match change {
+                ProcessTreeAdoptionChange::Adopt { adoption } => Some((**adoption).clone()),
+                ProcessTreeAdoptionChange::Release { .. } => None,
+            })
+            .expect("an adoption was asked for")
+    }
 }
 
 #[async_trait]
@@ -1228,8 +1246,9 @@ impl TreeAdopter for FakeAdopter {
     async fn reservation(
         &self,
         _: &Orchestrator,
-        _: &CommandResourceIdentity,
+        identity: &CommandResourceIdentity,
     ) -> Option<ResourceReservation> {
+        self.reserved.lock().unwrap().push(identity.key.clone());
         Some(ResourceReservation {
             memory_bytes: 14 << 30,
             concurrency_units: 0,
@@ -1242,6 +1261,18 @@ impl TreeAdopter for FakeAdopter {
         generation: u64,
         change: ProcessTreeAdoptionChange,
     ) -> Result<ProcessTreeAdoptionOutcome, String> {
+        if let ProcessTreeAdoptionChange::Adopt { adoption } = &change {
+            if let Some(took) = *self.unanswered.lock().unwrap() {
+                if took {
+                    self.adopted
+                        .lock()
+                        .unwrap()
+                        .push((generation, adoption.key.clone()));
+                }
+                self.changes.lock().unwrap().push((generation, change));
+                return Err("the adoption's answer timed out".into());
+            }
+        }
         {
             let mut adopted = self.adopted.lock().unwrap();
             match &change {
@@ -1325,39 +1356,94 @@ fn row_in(phases: &[(&str, bool)], outcome: Option<&str>) -> RebuildRecord {
     .unwrap()
 }
 
-/// The build is counted from its first rustc to its last: only while launchd
-/// runs the label with a pid and the attempt's open phase is one of cargo's.
+/// Every phase the ledger accepts (which `rebuilds::tests` holds equal to
+/// what the actor journals) is counted while it is the attempt's open phase:
+/// a phase newly valid there cannot drop the rebuild out of Fleet. Only the
+/// two cargo phases are compile work; this list is spelled out so the cargo
+/// set cannot grow without this test changing.
 #[test]
-fn the_build_is_adopted_only_while_a_running_actor_has_a_cargo_phase_open() {
-    let adopted = |job: &ActorJob, row: RebuildRecord| desired_adoption(job, &[row]);
-    for phases in [
-        &[("build", true), ("install", false)][..],
-        &[("build", true)][..],
-    ] {
-        assert_eq!(
-            adopted(&running_actor(7), row_in(phases, None)),
-            None,
-            "{phases:?}"
+fn every_phase_the_ledger_accepts_is_adopted_while_open_and_only_cargo_compiles() {
+    for (cargo, _) in CARGO_PHASES {
+        assert!(
+            super::super::REBUILD_PHASES.contains(&cargo),
+            "cargo phase {cargo} must be one the ledger accepts"
         );
     }
-    assert_eq!(
-        adopted(
+    for &phase in super::super::REBUILD_PHASES {
+        let desired = desired_adoption(
             &running_actor(7),
-            row_in(&[("build", false)], Some("failed"))
-        ),
-        None,
-        "an attempt with an outcome is over"
+            &[row_in(&[("free-space", true), (phase, false)], None)],
+        )
+        .unwrap_or_else(|| panic!("{phase}, open, is adopted"));
+        let cargo = matches!(phase, "build" | "voice-engine");
+        assert_eq!(desired.key, format!("rebuild:attempt:{phase}"));
+        assert_eq!(desired.attempt_id, "attempt");
+        assert_eq!(desired.leader_pid, 7);
+        assert_eq!(desired.phase.name, phase);
+        assert_eq!(desired.phase.cargo, cargo, "{phase}");
+        let class = desired.phase.class();
+        assert_eq!(
+            class,
+            if cargo {
+                CellCommandClass::ReleaseBuild
+            } else {
+                CellCommandClass::Other
+            },
+            "{phase}"
+        );
+        assert_eq!(class.is_compile_class(), cargo, "{phase}");
+        assert_eq!(class.compiles_rust(), cargo, "{phase}");
+        if !cargo {
+            assert_eq!(desired.phase.command, format!("rebuild: {phase}"));
+        }
+    }
+    assert_eq!(
+        RebuildPhase::named("build").command,
+        "rebuild build: bun run tauri build --bundles app"
     );
-    let unknown = ActorJob {
-        state: ActorState::Unknown,
-        ..running_actor(7)
-    };
-    assert_eq!(adopted(&unknown, row_in(&[("build", false)], None)), None);
-    let pidless = ActorJob {
-        pid: None,
-        ..running_actor(7)
-    };
-    assert_eq!(adopted(&pidless, row_in(&[("build", false)], None)), None);
+}
+
+/// Only a Running label with a pid, a launched attempt with no outcome and a
+/// phase still open is counted, whichever phase it is.
+#[test]
+fn nothing_is_adopted_without_a_running_actor_an_open_phase_and_no_outcome() {
+    let adopted = |job: &ActorJob, row: RebuildRecord| desired_adoption(job, &[row]);
+    for phase in ["fetch", "build", "install", "voice-engine", "rollback"] {
+        let open = || row_in(&[("free-space", true), (phase, false)], None);
+        assert!(adopted(&running_actor(7), open()).is_some(), "{phase}");
+        for ended in [
+            &[(phase, true)][..],
+            &[("free-space", true), (phase, true)][..],
+        ] {
+            assert_eq!(
+                adopted(&running_actor(7), row_in(ended, None)),
+                None,
+                "{phase}: ended-only {ended:?}"
+            );
+        }
+        for outcome in ["failed", "done", "rolled_back", "cancelled"] {
+            assert_eq!(
+                adopted(&running_actor(7), row_in(&[(phase, false)], Some(outcome))),
+                None,
+                "{phase}: an attempt with outcome {outcome} is over"
+            );
+        }
+        for state in [ActorState::Unknown, ActorState::Exited, ActorState::Absent] {
+            let job = ActorJob {
+                state,
+                ..running_actor(7)
+            };
+            assert_eq!(adopted(&job, open()), None, "{phase}: {state:?}");
+        }
+        let pidless = ActorJob {
+            pid: None,
+            ..running_actor(7)
+        };
+        assert_eq!(adopted(&pidless, open()), None, "{phase}: pidless");
+    }
+    let mut unlaunched = row_in(&[("fetch", false)], None);
+    unlaunched.launch = None;
+    assert_eq!(adopted(&running_actor(7), unlaunched), None);
 }
 
 async fn adopting_fixture(adopter: Arc<FakeAdopter>) -> Fixture {
@@ -1378,11 +1464,171 @@ async fn adopting_fixture(adopter: Arc<FakeAdopter>) -> Fixture {
     }
 }
 
-/// The reconciler tells the colocated executor once per cargo phase, again on
-/// a new link, and releases as a phase or its actor ends; each release teaches
-/// the release-build profile, as a success only when the phase reported ok.
+/// End `from` with `outcome` and open `to` in attempt `id`'s journal.
+fn advance(f: &Fixture, id: &str, from: Option<(&str, &str)>, to: &str) {
+    if let Some((from, outcome)) = from {
+        f.append(
+            id,
+            json!({"type":"phase","name":from,"state":"ended","outcome":outcome}),
+        );
+    }
+    f.append(id, json!({"type":"phase","name":to,"state":"started"}));
+}
+
+/// Twice, so a second pass proves the first said everything once.
+async fn reconcile_twice(f: &Fixture) {
+    f.consumer.reconcile(&f.orch).await.unwrap();
+    f.consumer.reconcile(&f.orch).await.unwrap();
+}
+
+/// A general phase is visible and nothing more: not compile-class, no
+/// reservation, no profile identity.
+fn assert_general(adoption: &ProcessTreeAdoption, phase: &str) {
+    assert_eq!(adoption.command_class, CellCommandClass::Other, "{phase}");
+    assert_eq!(adoption.command, format!("rebuild: {phase}"));
+    assert_eq!(
+        adoption.resource_reservation,
+        ResourceReservation {
+            concurrency_units: 0,
+            ..ResourceReservation::default()
+        },
+        "{phase}"
+    );
+    assert_eq!(adoption.command_resource_identity, None, "{phase}");
+}
+
+/// A cargo phase is a release build priced by the learned profile.
+fn assert_cargo(adoption: &ProcessTreeAdoption, phase: &str) {
+    assert_eq!(
+        adoption.command_class,
+        CellCommandClass::ReleaseBuild,
+        "{phase}"
+    );
+    assert!(adoption.command.starts_with(&format!("rebuild {phase}: ")));
+    assert_eq!(adoption.resource_reservation.memory_bytes, 14 << 30);
+    assert_eq!(adoption.resource_reservation.concurrency_units, 0);
+    assert_eq!(
+        adoption.command_resource_identity,
+        Some(release_build_identity())
+    );
+}
+
+/// The reconciler tells the colocated executor once per phase, cargo or not,
+/// releasing the last phase's key before adopting the next, and again on a
+/// new link for the current phase only. Only cargo phases ask for the learned
+/// reservation, carry the profile identity, and teach it on release, as a
+/// success only when the phase reported ok.
 #[tokio::test]
-async fn the_reconciler_adopts_each_cargo_phase_once_and_releases_it_with_its_outcome() {
+async fn the_reconciler_follows_every_phase_and_only_cargo_phases_are_release_builds() {
+    let adopter = FakeAdopter::on_link(1);
+    let f = adopting_fixture(adopter.clone()).await;
+    let (_, id) = launched(&f).await;
+    let attempt = id.strip_prefix("req-").unwrap().to_string();
+    let key = |phase: &str| format!("rebuild:{attempt}:{phase}");
+    let identity = format!("{ACTOR_LABEL}:release-build");
+    *f.launchd.job.lock().unwrap() = running_actor(4242);
+    let reconcile_twice = || reconcile_twice(&f);
+
+    advance(&f, &id, None, "fetch");
+    reconcile_twice().await;
+    assert_eq!(adopter.told(), vec![format!("adopt {} on 1", key("fetch"))]);
+    let fetch = adopter.last_adoption();
+    assert_general(&fetch, "fetch");
+    assert_eq!(fetch.leader_pid, 4242);
+    assert_eq!(fetch.label, ACTOR_LABEL);
+    assert!(adopter.reserved.lock().unwrap().is_empty());
+
+    advance(&f, &id, Some(("fetch", "ok")), "build");
+    reconcile_twice().await;
+    assert_eq!(
+        adopter.told()[1..],
+        [
+            format!("release {} on 1", key("fetch")),
+            format!("adopt {} on 1", key("build")),
+        ]
+    );
+    assert_cargo(&adopter.last_adoption(), "build");
+    assert_eq!(*adopter.reserved.lock().unwrap(), vec![identity.clone()]);
+    assert!(
+        adopter.observed.lock().unwrap().is_empty(),
+        "fetch teaches nothing"
+    );
+
+    advance(&f, &id, Some(("build", "ok")), "signature");
+    reconcile_twice().await;
+    assert_eq!(
+        adopter.told()[3..],
+        [
+            format!("release {} on 1", key("build")),
+            format!("adopt {} on 1", key("signature")),
+        ]
+    );
+    assert_general(&adopter.last_adoption(), "signature");
+    assert_eq!(
+        *adopter.observed.lock().unwrap(),
+        vec![(identity.clone(), true)]
+    );
+
+    // The colocated executor reattached: only the current phase is told again.
+    *adopter.generation.lock().unwrap() = Some(2);
+    reconcile_twice().await;
+    assert_eq!(
+        adopter.told()[5..],
+        [format!("adopt {} on 2", key("signature"))]
+    );
+    assert_general(&adopter.last_adoption(), "signature");
+
+    advance(&f, &id, Some(("signature", "ok")), "voice-engine");
+    reconcile_twice().await;
+    assert_eq!(
+        adopter.told()[6..],
+        [
+            format!("release {} on 2", key("signature")),
+            format!("adopt {} on 2", key("voice-engine")),
+        ]
+    );
+    assert_cargo(&adopter.last_adoption(), "voice-engine");
+    assert_eq!(adopter.reserved.lock().unwrap().len(), 2);
+
+    advance(&f, &id, Some(("voice-engine", "failed")), "rollback");
+    reconcile_twice().await;
+    assert_eq!(
+        adopter.told()[8..],
+        [
+            format!("release {} on 2", key("voice-engine")),
+            format!("adopt {} on 2", key("rollback")),
+        ]
+    );
+    assert_general(&adopter.last_adoption(), "rollback");
+
+    // The actor exits with rollback still open.
+    f.launchd.exited(&staged_runtime(&f, &id));
+    f.consumer.reconcile(&f.orch).await.unwrap();
+    assert_eq!(
+        adopter.told().last().unwrap(),
+        &format!("release {} on 2", key("rollback"))
+    );
+    assert_eq!(
+        *adopter.observed.lock().unwrap(),
+        vec![(identity.clone(), true), (identity, false)],
+        "the ok build teaches as a success, the failed voice engine as a failure, \
+         and no general phase teaches at all"
+    );
+    assert_eq!(
+        adopter.reserved.lock().unwrap().len(),
+        2,
+        "only cargo asks for a reservation"
+    );
+    let told = adopter.told().len();
+    f.consumer.reconcile(&f.orch).await.unwrap();
+    assert_eq!(adopter.told().len(), told, "nothing more to say");
+}
+
+/// An adopt whose answer is lost is asked again only after its backoff or on
+/// a new link, once; if the executor took it anyway, its own report names the
+/// key, and that key is released when the phase advances, before the next.
+#[tokio::test]
+async fn an_adoption_whose_answer_was_lost_is_retried_once_and_released_when_its_phase_ends() {
     let adopter = FakeAdopter::on_link(1);
     let f = adopting_fixture(adopter.clone()).await;
     let (_, id) = launched(&f).await;
@@ -1390,72 +1636,87 @@ async fn the_reconciler_adopts_each_cargo_phase_once_and_releases_it_with_its_ou
     let key = |phase: &str| format!("rebuild:{attempt}:{phase}");
     *f.launchd.job.lock().unwrap() = running_actor(4242);
 
-    f.append(
-        &id,
-        json!({"type":"phase","name":"fetch","state":"started"}),
-    );
-    f.consumer.reconcile(&f.orch).await.unwrap();
-    assert!(adopter.told().is_empty(), "fetching compiles nothing");
-
-    f.append(
-        &id,
-        json!({"type":"phase","name":"fetch","state":"ended","outcome":"ok"}),
-    );
-    f.append(
-        &id,
-        json!({"type":"phase","name":"build","state":"started"}),
-    );
+    // Refused or unreachable: nothing held, asked again only once paced.
+    *adopter.unanswered.lock().unwrap() = Some(false);
+    advance(&f, &id, None, "preflight");
     f.consumer.reconcile(&f.orch).await.unwrap();
     f.consumer.reconcile(&f.orch).await.unwrap();
-    assert_eq!(adopter.told(), vec![format!("adopt {} on 1", key("build"))]);
-    {
-        let changes = adopter.changes.lock().unwrap();
-        let ProcessTreeAdoptionChange::Adopt { adoption } = &changes[0].1 else {
-            panic!("an adoption");
-        };
-        assert_eq!(adoption.leader_pid, 4242);
-        assert_eq!(adoption.label, ACTOR_LABEL);
-        assert_eq!(adoption.command_class, CellCommandClass::ReleaseBuild);
-        assert_eq!(adoption.resource_reservation.concurrency_units, 0);
-    }
-
-    // The colocated executor reattached: the new link is told again.
+    assert_eq!(
+        adopter.told(),
+        vec![format!("adopt {} on 1", key("preflight"))]
+    );
     *adopter.generation.lock().unwrap() = Some(2);
     f.consumer.reconcile(&f.orch).await.unwrap();
-    assert_eq!(adopter.told().len(), 2);
-    assert_eq!(adopter.told()[1], format!("adopt {} on 2", key("build")));
+    f.consumer.reconcile(&f.orch).await.unwrap();
+    assert_eq!(
+        adopter.told()[1..],
+        [format!("adopt {} on 2", key("preflight"))],
+        "a new link is asked at once, and once"
+    );
 
-    f.append(
-        &id,
-        json!({"type":"phase","name":"build","state":"ended","outcome":"ok"}),
-    );
-    f.append(
-        &id,
-        json!({"type":"phase","name":"voice-engine","state":"started"}),
-    );
+    // The answer times out but the executor took it: its report settles it.
+    // What was asked and never confirmed is released as its phase ends.
+    *adopter.unanswered.lock().unwrap() = Some(true);
+    advance(&f, &id, Some(("preflight", "ok")), "dependencies");
     f.consumer.reconcile(&f.orch).await.unwrap();
     assert_eq!(
         adopter.told()[2..],
         [
-            format!("release {} on 2", key("build")),
-            format!("adopt {} on 2", key("voice-engine")),
+            format!("release {} on 2", key("preflight")),
+            format!("adopt {} on 2", key("dependencies")),
         ]
     );
+    *adopter.unanswered.lock().unwrap() = None;
+    f.consumer.reconcile(&f.orch).await.unwrap();
+    assert_eq!(adopter.told().len(), 4, "reported held, so not asked again");
 
-    // The actor dies with the voice engine's phase still open.
-    f.launchd.exited(&staged_runtime(&f, &id));
+    advance(&f, &id, Some(("dependencies", "ok")), "build");
+    f.consumer.reconcile(&f.orch).await.unwrap();
     f.consumer.reconcile(&f.orch).await.unwrap();
     assert_eq!(
-        adopter.told().last().unwrap(),
-        &format!("release {} on 2", key("voice-engine"))
+        adopter.told()[4..],
+        [
+            format!("release {} on 2", key("dependencies")),
+            format!("adopt {} on 2", key("build")),
+        ],
+        "the old key is released exactly once, before the next is adopted"
     );
-    let identity = format!("{ACTOR_LABEL}:release-build");
+    assert!(adopter.observed.lock().unwrap().is_empty());
+}
+
+/// After a runner restart nothing in memory remembers what was asked: the
+/// executor's report names the keys, and each key's own phase decides
+/// whether its release teaches the release-build profile.
+#[tokio::test]
+async fn keys_recovered_after_a_restart_learn_by_their_own_phase() {
+    let adopter = FakeAdopter::on_link(3);
+    let f = adopting_fixture(adopter.clone()).await;
+    let (_, id) = launched(&f).await;
+    let attempt = id.strip_prefix("req-").unwrap().to_string();
+    let key = |phase: &str| format!("rebuild:{attempt}:{phase}");
+    *f.launchd.job.lock().unwrap() = running_actor(4242);
+    advance(&f, &id, None, "build");
+    advance(&f, &id, Some(("build", "ok")), "signature");
+    advance(&f, &id, Some(("signature", "ok")), "install");
+    adopter
+        .adopted
+        .lock()
+        .unwrap()
+        .extend([(3, key("build")), (3, key("signature"))]);
+
+    f.consumer.reconcile(&f.orch).await.unwrap();
+    assert_eq!(
+        adopter.told(),
+        vec![
+            format!("release {} on 3", key("build")),
+            format!("release {} on 3", key("signature")),
+            format!("adopt {} on 3", key("install")),
+        ]
+    );
     assert_eq!(
         *adopter.observed.lock().unwrap(),
-        vec![(identity.clone(), true), (identity, false)],
-        "the ok build teaches as a success, the phase its actor died in as a failure"
+        vec![(format!("{ACTOR_LABEL}:release-build"), true)],
+        "the recovered build teaches; the recovered signature does not"
     );
-    let told = adopter.told().len();
-    f.consumer.reconcile(&f.orch).await.unwrap();
-    assert_eq!(adopter.told().len(), told, "nothing more to say");
+    assert_general(&adopter.last_adoption(), "install");
 }

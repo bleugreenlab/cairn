@@ -683,6 +683,7 @@ mod tests {
             peak_bytes: None,
             source: cairn_common::executor_protocol::EngineMemorySource::DarwinPhysFootprintTree,
             state,
+            live_usage: None,
         }
     }
 
@@ -771,6 +772,8 @@ mod tests {
             pinned: false,
             leased: false,
             evictable_at_unix_ms: Some(0),
+            engine_names: vec!["cairn-dsv4f-tp2-r0".into()],
+            live_usage: None,
         }
     }
 

@@ -733,6 +733,8 @@ fn journal_refusal(root: &Path, id: &str, summary: &str) -> Result<(), String> {
 
 /// The actor's phases that run cargo: from the first rustc of the app build
 /// to the end of the voice engine's, the rebuild is compile work on this host.
+/// Every other phase the ledger accepts is general work: fetching, checking,
+/// signing, installing, handing over.
 const CARGO_PHASES: [(&str, &str); 2] = [
     ("build", "bun run tauri build --bundles app"),
     (
@@ -741,36 +743,73 @@ const CARGO_PHASES: [(&str, &str); 2] = [
     ),
 ];
 
-/// The release build the runner wants its colocated executor to count now:
-/// one cargo phase of one launched attempt, led by the actor's process.
+fn is_cargo_phase(phase: &str) -> bool {
+    CARGO_PHASES.iter().any(|(name, _)| *name == phase)
+}
+
+/// The phase a launched attempt is in, as the colocated executor is told it.
+/// A cargo phase is a `ReleaseBuild`, compile work learned under the
+/// release-build profile; every other phase is `Other`, which no compile
+/// predicate counts and which learns nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RebuildPhase {
+    pub name: String,
+    /// The command line the executor lists the adopted tree under.
+    pub command: String,
+    pub cargo: bool,
+}
+
+impl RebuildPhase {
+    fn named(name: &str) -> Self {
+        match CARGO_PHASES.iter().find(|(cargo, _)| *cargo == name) {
+            Some((_, command)) => Self {
+                name: name.into(),
+                command: format!("rebuild {name}: {command}"),
+                cargo: true,
+            },
+            None => Self {
+                name: name.into(),
+                command: format!("rebuild: {name}"),
+                cargo: false,
+            },
+        }
+    }
+
+    pub(crate) fn class(&self) -> CellCommandClass {
+        if self.cargo {
+            CellCommandClass::ReleaseBuild
+        } else {
+            CellCommandClass::Other
+        }
+    }
+}
+
+/// The rebuild work the runner wants its colocated executor to count now:
+/// the open phase of one launched attempt, led by the actor's process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DesiredAdoption {
     pub key: String,
     pub rebuild_id: String,
     pub attempt_id: String,
-    pub phase: &'static str,
-    pub command: &'static str,
+    pub phase: RebuildPhase,
     pub leader_pid: u32,
 }
 
-/// The cargo phase `row` is in now: its latest phase still open, when that is
-/// one of [`CARGO_PHASES`].
-fn open_cargo_phase(row: &RebuildRecord) -> Option<(&'static str, &'static str)> {
-    let open = row
-        .phases
+/// The phase `row` is in now: its latest phase still open. The ledger admits
+/// only the phases the actor journals, so every one it holds maps.
+fn open_phase(row: &RebuildRecord) -> Option<RebuildPhase> {
+    row.phases
         .iter()
         .rev()
-        .find(|phase| phase.ended.is_none())?;
-    CARGO_PHASES
-        .into_iter()
-        .find(|(name, _)| *name == open.name)
+        .find(|phase| phase.ended.is_none())
+        .map(|open| RebuildPhase::named(&open.name))
 }
 
 /// What the colocated executor should be counting, from launchd's answer and
 /// the ingested ledger: `Some` only while the label is Running with a pid
-/// and a launched attempt with no outcome has a cargo phase open. The label
-/// alone is never enough: the executor verifies and measures that pid's
-/// tree, so what is counted is the tree.
+/// and a launched attempt with no outcome has a phase open. The label alone
+/// is never enough: the executor verifies and measures that pid's tree, so
+/// what is counted is the tree.
 pub(crate) fn desired_adoption(job: &ActorJob, rows: &[RebuildRecord]) -> Option<DesiredAdoption> {
     if job.state != ActorState::Running {
         return None;
@@ -780,15 +819,14 @@ pub(crate) fn desired_adoption(job: &ActorJob, rows: &[RebuildRecord]) -> Option
         .filter(|row| row.outcome.is_none())
         .filter_map(|row| {
             let launch = row.launch.as_ref()?;
-            let (phase, command) = open_cargo_phase(row)?;
+            let phase = open_phase(row)?;
             Some((
                 launch.recorded_at,
                 DesiredAdoption {
-                    key: format!("rebuild:{}:{phase}", launch.attempt_id),
+                    key: format!("rebuild:{}:{}", launch.attempt_id, phase.name),
                     rebuild_id: row.id.clone(),
                     attempt_id: launch.attempt_id.clone(),
                     phase,
-                    command,
                     leader_pid,
                 },
             ))
@@ -1420,25 +1458,33 @@ impl RebuildConsumer {
         };
         asks.asked = Some(desired.key.clone());
         asks.last_ask = Some((generation, now_ms, unconfirmed));
-        let identity = release_build_identity();
-        let resource_reservation =
-            self.adopter
+        let unreserved = ResourceReservation {
+            concurrency_units: 0,
+            ..ResourceReservation::default()
+        };
+        // Only cargo is priced by what release builds have measured; a general
+        // phase is visible and measured, never charged or learned.
+        let (resource_reservation, identity) = if desired.phase.cargo {
+            let identity = release_build_identity();
+            let reservation = self
+                .adopter
                 .reservation(orch, &identity)
                 .await
-                .unwrap_or(ResourceReservation {
-                    concurrency_units: 0,
-                    ..ResourceReservation::default()
-                });
+                .unwrap_or(unreserved);
+            (reservation, Some(identity))
+        } else {
+            (unreserved, None)
+        };
         let adoption = ProcessTreeAdoption {
             key: desired.key.clone(),
             attempt_id: desired.attempt_id.clone(),
             leader_pid: desired.leader_pid,
             label: ACTOR_LABEL.into(),
-            command: format!("rebuild {}: {}", desired.phase, desired.command),
-            command_class: CellCommandClass::ReleaseBuild,
+            command: desired.phase.command.clone(),
+            command_class: desired.phase.class(),
             started_at_unix_ms: u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0),
             resource_reservation,
-            command_resource_identity: Some(identity),
+            command_resource_identity: identity,
         };
         // An error is an unknown outcome, never a refusal to remember: the
         // executor may still accept it, and its report is what settles it.
@@ -1455,17 +1501,19 @@ impl RebuildConsumer {
         {
             Ok(ProcessTreeAdoptionOutcome::Adopted { .. }) => asks.last_ask = None,
             Ok(other) => {
-                tracing::warn!(key = %desired.key, ?other, "rebuild build adoption answered something else")
+                tracing::warn!(key = %desired.key, ?other, "rebuild phase adoption answered something else")
             }
             Err(error) => {
-                tracing::warn!(key = %desired.key, %error, "rebuild build not yet accounted on the colocated executor; asking again later")
+                tracing::warn!(key = %desired.key, %error, "rebuild phase not yet accounted on the colocated executor; asking again later")
             }
         }
     }
 
-    /// Release `key` and teach its measurement, as a success only when the
-    /// phase it names ended reporting `ok`. Releasing a key the executor no
-    /// longer holds is answered with nothing measured and teaches nothing.
+    /// Release `key` and, when the phase it names runs cargo, teach the
+    /// release-build profile its measurement, as a success only when that
+    /// phase ended reporting `ok`. The key's own phase decides, so a key read
+    /// back after a runner restart is classified as when it was adopted. A
+    /// general phase, or a key the executor no longer holds, teaches nothing.
     async fn release_adoption(
         &self,
         orch: &Orchestrator,
@@ -1485,16 +1533,19 @@ impl RebuildConsumer {
             Ok(ProcessTreeAdoptionOutcome::Released {
                 measured: Some(measured),
             }) => {
-                let succeeded = adoption_key_parts(key).is_some_and(|(attempt, phase)| {
-                    phase_succeeded(rows, &rebuild_id(attempt), phase)
-                });
+                let Some((attempt, phase)) =
+                    adoption_key_parts(key).filter(|(_, phase)| is_cargo_phase(phase))
+                else {
+                    return;
+                };
+                let succeeded = phase_succeeded(rows, &rebuild_id(attempt), phase);
                 self.adopter
                     .observe(orch, &release_build_identity(), &measured, succeeded)
                     .await;
             }
             Ok(_) => {}
             Err(error) => {
-                tracing::warn!(%key, %error, "rebuild build release went unanswered; its report settles it")
+                tracing::warn!(%key, %error, "rebuild phase release went unanswered; its report settles it")
             }
         }
     }

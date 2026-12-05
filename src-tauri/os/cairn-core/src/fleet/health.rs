@@ -11,9 +11,9 @@ use super::{
 };
 use cairn_common::executor_protocol::{
     CellRequest, ExecutorAdvertisement, ExecutorHealthSnapshot, ExecutorHealthStatus,
-    ExecutorInspection, ExecutorMessage, ExecutorSubstrateReport, FleetSnapshot, MachineRole,
-    MachineSample, ResidencyFence, ResidentProcessEvent, ResidentProcessEventKind, UpdateReport,
-    EXECUTOR_HEARTBEAT_INTERVAL_MS,
+    ExecutorInspection, ExecutorMessage, ExecutorSubstrateReport, FleetSnapshot,
+    MachineModelResident, MachineRole, MachineSample, ResidencyFence, ResidentProcessEvent,
+    ResidentProcessEventKind, UpdateReport, EXECUTOR_HEARTBEAT_INTERVAL_MS,
 };
 use cairn_config::fleet::COLOCATED_EXECUTOR_ID;
 use std::collections::{HashMap, HashSet};
@@ -1450,7 +1450,20 @@ pub(super) fn executor_health_snapshot(
         // about a drain is still drained, so the surfaces read the union.
         drain_mode: entry.drained || entry.health.drain_mode,
         role: entry.machine_role,
-        model_residents: entry.model_residents.clone(),
+        // Live usage is joined here, from this connection's own current host
+        // health, and never cached on the residents placement compares.
+        model_residents: entry
+            .model_residents
+            .iter()
+            .map(|resident| MachineModelResident {
+                live_usage: super::models::resident_live_usage(
+                    resident,
+                    &entry.health.host,
+                    captured_at_unix_ms,
+                ),
+                ..resident.clone()
+            })
+            .collect(),
         resident_processes: entry.health.resident_processes.clone(),
         command_processes: entry.health.command_processes.clone(),
         evicted_cells: entry.health.evicted_cells.clone(),

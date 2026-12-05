@@ -10596,6 +10596,16 @@ pub struct LearnedResourceEstimate {
 /// excludes time the guard itself did not get to run, and aliases on one known
 /// volume are probed in that volume's single worker. Stop evidence keeps its
 /// shape; only its free-text detail may name the excused stall.
+///
+/// cairn/8261 does not move the number. Engine live usage (CPU windows, RSS,
+/// unified footprint, per-process GPU memory and utilisation) travels in a new
+/// optional `HostHealth::engine_live_usage` / `MachineSample` channel and an
+/// optional `live_usage` on `EngineMemoryReading`, both defaulted and omitted
+/// when absent. An older runner ignores the keys; an older executor omits
+/// them and the runner shows the engines as not measured. No existing enum
+/// gains a variant (Linux readings never enter the Darwin-only
+/// `EngineMemorySource` channel), and no placement, admission, capacity or
+/// verdict reads the new fields. `MachineModelResident` is runner-side only.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 189;
 
 /// The version `build.rs` derived from the paragraphs above
@@ -20858,6 +20868,194 @@ pub struct HostHealth {
     /// engine's device memory (everywhere but macOS).
     #[serde(default)]
     pub inference_engines: Measurement<Vec<EngineMemoryReading>>,
+    /// What each inference engine rank on this machine is using now: CPU over
+    /// the sampler's last window, host RSS, Darwin's unified footprint, and
+    /// NVML's per-process GPU allocation and utilisation. Every platform's
+    /// ranks, native and containerised, from the same sampler that produces
+    /// [`Self::inference_engines`].
+    ///
+    /// A channel of its own rather than more records in
+    /// [`Self::inference_engines`], whose [`EngineMemorySource`] is a closed
+    /// enum older readers would refuse to decode a Linux source from, and
+    /// whose bytes feed model placement. This one is diagnostics only: no
+    /// placement, admission, capacity or verdict reads it, so it is additive
+    /// within the current protocol range. `None` from an executor that
+    /// predates it, which a reader shows as not measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_live_usage: Option<Measurement<Vec<EngineRankUsage>>>,
+}
+
+/// What one inference engine (or a model's ranks on one machine, summed) is
+/// using now. Every figure is optional and independent: a GPU driver that
+/// failed leaves the CPU and memory it did not touch, and `None` is never
+/// zero. A zero is a successful measurement of nothing.
+///
+/// `resident_bytes` is host RSS summed over the engine's processes, which
+/// counts a page shared between two of them twice. `unified_footprint_bytes`
+/// is Darwin's physical footprint, which includes the Metal buffers the
+/// engine wires: it is the engine's whole unified-memory use, not GPU-only
+/// memory, and never adds to `resident_bytes`. `gpu_memory_bytes` is NVML's
+/// per-process allocation attributed to the engine's processes, never a
+/// device total; on a unified GB10 it is drawn from the same physical memory
+/// RSS describes, so the two are not added either.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineLiveUsage {
+    /// When the sampler took the reading, not when a beat carried it.
+    pub measured_at_unix_ms: u64,
+    #[serde(default)]
+    pub quality: EngineUsageQuality,
+    /// CPU time over the sampler's last window. `None` on a first sample, a
+    /// changed membership, a counter that went backwards, or a reused pid:
+    /// each starts a new baseline instead of inventing a delta.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<EngineCpuWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resident_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unified_footprint_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_memory_bytes: Option<u64>,
+    /// Thousandths of one SM sample window, NVML's per-process `smUtil` times
+    /// ten. Present only when exactly one process on one device contributed a
+    /// valid sample: simultaneous per-process percentages are not additive
+    /// shares of a device, so several are kept in `gpu_processes` and never
+    /// summed, averaged or clamped into one figure here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_utilization_millis: Option<u32>,
+    /// Each attributed GPU process, by device. `None` when no complete GPU
+    /// process listing was read; `Some(empty)` is a complete listing that
+    /// found none of the engine's processes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_processes: Option<Vec<EngineGpuProcess>>,
+    /// Why each absent figure is absent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gaps: Vec<EngineUsageGap>,
+}
+
+impl EngineLiveUsage {
+    /// The gap recorded for `metric`, if any.
+    pub fn gap(&self, metric: EngineUsageMetric) -> Option<&EngineUsageGap> {
+        self.gaps.iter().find(|gap| gap.metric == metric)
+    }
+}
+
+/// How a live usage reading was observed.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub enum EngineUsageQuality {
+    /// From process censuses a sample interval apart: a process born and
+    /// gone between two censuses is not observed.
+    #[default]
+    Sampled,
+    #[serde(other)]
+    Unknown,
+}
+
+/// CPU time an engine's processes accrued over one window between two
+/// censuses. Cores are `window_cpu_ms / window_ms` and exceed one when the
+/// engine runs on several. `window_ms` is from a monotonic clock; the two
+/// endpoints are wall-clock stamps for display and freshness only.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineCpuWindow {
+    pub window_cpu_ms: u64,
+    pub window_ms: u64,
+    pub window_start_unix_ms: u64,
+    pub window_end_unix_ms: u64,
+}
+
+impl EngineCpuWindow {
+    /// Thousandths of a core over the window.
+    pub fn core_millis(&self) -> Option<u64> {
+        if self.window_ms == 0 {
+            return None;
+        }
+        u64::try_from(u128::from(self.window_cpu_ms) * 1_000 / u128::from(self.window_ms)).ok()
+    }
+}
+
+/// One GPU process attributed to an engine, as NVML lists it on one device.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineGpuProcess {
+    /// NVML's device UUID: the stable device name across re-enumeration.
+    pub device_uuid: String,
+    /// The host pid, which NVML reports and the engine's membership proved.
+    pub pid: u32,
+    /// That process's start token, fencing a reused pid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<String>,
+    /// NVML's used GPU memory for the process. `None` where NVML reported its
+    /// unavailable sentinel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub utilization: Option<GpuProcessUtilization>,
+}
+
+/// One NVML process utilisation sample: the share of the driver's sample
+/// period the process kept the device's SMs busy, not a share of the device
+/// that adds with other processes' samples.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuProcessUtilization {
+    /// NVML's `smUtil` percent, times ten.
+    pub sm_millis: u32,
+    /// The sample's own timestamp.
+    pub sample_unix_ms: u64,
+    /// The cursor the samples were asked after: the window they fall in
+    /// starts here and ends at `sample_unix_ms`.
+    pub since_unix_ms: u64,
+}
+
+/// Why one figure of an [`EngineLiveUsage`] is absent.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineUsageGap {
+    pub metric: EngineUsageMetric,
+    pub reason: MeasurementGap,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub enum EngineUsageMetric {
+    /// Which processes are the engine: a gap here withholds every sum.
+    Membership,
+    Cpu,
+    ResidentMemory,
+    UnifiedFootprint,
+    GpuMemory,
+    GpuUtilization,
+    #[serde(other)]
+    Unknown,
+}
+
+/// One engine rank's live usage, as [`HostHealth::engine_live_usage`] carries
+/// it. Native engines are named by their pid file, containers by the
+/// runtime's exact `cairn-<deployment>-r<rank>` name.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineRankUsage {
+    pub name: String,
+    /// The engine's root process on this host: the native server, or the
+    /// container's init.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_pid: Option<u32>,
+    /// The root's start token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_start: Option<String>,
+    /// The full container id, for a containerised rank.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_id: Option<String>,
+    /// How many processes were found to be the engine.
+    pub members: u32,
+    /// Whether every member was identified and read. A rank that is not
+    /// carries no sums, only what each figure's gap says.
+    pub membership_complete: bool,
+    pub usage: EngineLiveUsage,
 }
 
 /// The memory one native inference engine holds, attributed to it rather than
@@ -20900,6 +21098,11 @@ pub struct EngineMemoryReading {
     pub peak_bytes: Option<u64>,
     pub source: EngineMemorySource,
     pub state: EngineMemoryState,
+    /// The same sample's live usage of this engine, as its
+    /// [`HostHealth::engine_live_usage`] record states it. Never read by
+    /// placement; `bytes` stays what the engine holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_usage: Option<EngineLiveUsage>,
 }
 
 impl EngineMemoryReading {
@@ -21062,6 +21265,10 @@ pub struct MachineSample {
     /// placement and the inference controller decide on it.
     #[serde(default)]
     pub inference_engines: Measurement<Vec<EngineMemoryReading>>,
+    /// As [`HostHealth::engine_live_usage`]. Rides the sample so its
+    /// freshness is the sampler's, not the snapshot's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_live_usage: Option<Measurement<Vec<EngineRankUsage>>>,
 }
 
 impl MachineSample {
@@ -21084,6 +21291,7 @@ impl MachineSample {
             live_usage: Measurement::default(),
             pipe_health: report.host.pipe_health.clone(),
             inference_engines: report.host.inference_engines.clone(),
+            engine_live_usage: report.host.engine_live_usage.clone(),
         }
     }
 }
@@ -21332,6 +21540,17 @@ impl ExecutorSubstrateReport {
         adopted |= newer(&mut host.memory_pressure, &sample.memory_pressure);
         adopted |= newer(&mut host.gpus, &sample.gpus);
         adopted |= newer(&mut host.inference_engines, &sample.inference_engines);
+        adopted |= match (
+            host.engine_live_usage.as_mut(),
+            sample.engine_live_usage.as_ref(),
+        ) {
+            (_, None) => false,
+            (None, Some(candidate)) => {
+                host.engine_live_usage = Some(candidate.clone());
+                true
+            }
+            (Some(current), Some(candidate)) => newer(current, candidate),
+        };
         // By the latest attempt's stamp, so a failed refresh still moves the
         // evidence forward (its named failure is news) without ever re-stamping
         // the last successful reading.
@@ -29353,6 +29572,17 @@ pub struct MachineModelResident {
     /// pinned, leased or loading; a past instant means it may go now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evictable_at_unix_ms: Option<u64>,
+    /// The engine names this machine runs for the deployment, from its rank
+    /// assignment (head first, then the rest in deployment order): what its
+    /// [`HostHealth::engine_live_usage`] records are matched by.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub engine_names: Vec<String>,
+    /// What those engines are using now, joined from this machine's current
+    /// engine telemetry when a health snapshot is read. Always `None` in the
+    /// residents placement caches, so a new sample never reads as a changed
+    /// resident: telemetry is not placement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_usage: Option<EngineLiveUsage>,
 }
 
 impl MachineModelResident {
@@ -29368,7 +29598,52 @@ impl MachineModelResident {
         if self.pinned {
             parts.push("pinned".to_string());
         }
+        if let Some(live) = &self.live_usage {
+            parts.push(live.describe());
+        }
         parts.join(" · ")
+    }
+}
+
+impl EngineLiveUsage {
+    /// The measured figures in a few words, each named for what it measures:
+    /// "measured 1.84 cores, RSS 2.6 GiB, GPU memory 30.0 GiB".
+    pub fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(millis) = self.cpu.and_then(|cpu| cpu.core_millis()) {
+            parts.push(format!(
+                "{}.{:02} cores",
+                millis / 1_000,
+                (millis % 1_000) / 10
+            ));
+        }
+        if let Some(bytes) = self.resident_bytes {
+            parts.push(format!("RSS {}", describe_gib(bytes)));
+        }
+        if let Some(bytes) = self.unified_footprint_bytes {
+            parts.push(format!("unified footprint {}", describe_gib(bytes)));
+        }
+        if let Some(bytes) = self.gpu_memory_bytes {
+            parts.push(format!("GPU memory {}", describe_gib(bytes)));
+        }
+        if let Some(millis) = self.gpu_utilization_millis {
+            parts.push(format!("GPU SM {}.{}%", millis / 10, millis % 10));
+        }
+        if parts.is_empty() {
+            let why = self
+                .gap(EngineUsageMetric::Membership)
+                .or_else(|| self.gaps.first())
+                .map(|gap| {
+                    gap.detail
+                        .clone()
+                        .unwrap_or_else(|| gap.reason.describe().to_string())
+                });
+            return match why {
+                Some(why) => format!("live usage unmeasured ({why})"),
+                None => "live usage unmeasured".to_string(),
+            };
+        }
+        format!("measured {}", parts.join(", "))
     }
 }
 
@@ -33156,8 +33431,31 @@ mod tests {
                     peak_bytes: Some(25_555_000_000),
                     source: EngineMemorySource::DarwinPhysFootprintTree,
                     state: EngineMemoryState::Complete,
+                    live_usage: None,
                 }],
             ),
+            engine_live_usage: Some(Measurement::measured(
+                6,
+                vec![EngineRankUsage {
+                    name: "cairn-inkling-r0".into(),
+                    root_pid: Some(28_993),
+                    root_start: Some("1796456263:120000".into()),
+                    container_id: None,
+                    members: 1,
+                    membership_complete: true,
+                    usage: EngineLiveUsage {
+                        measured_at_unix_ms: 6,
+                        cpu: Some(EngineCpuWindow {
+                            window_cpu_ms: 7_500,
+                            window_ms: 5_000,
+                            window_start_unix_ms: 1,
+                            window_end_unix_ms: 6,
+                        }),
+                        unified_footprint_bytes: Some(17_003_132_344),
+                        ..EngineLiveUsage::default()
+                    },
+                }],
+            )),
             io_pressure: Measurement::measured(
                 5,
                 IoPressure {
@@ -36025,6 +36323,7 @@ mod tests {
                     peak_bytes: Some(25_555_000_000),
                     source: EngineMemorySource::DarwinPhysFootprintTree,
                     state: EngineMemoryState::Complete,
+                    live_usage: None,
                 },
                 EngineMemoryReading {
                     name: "cairn-other-r0".into(),
@@ -36038,6 +36337,7 @@ mod tests {
                         unreadable: 1,
                         lower_bound_bytes: 9,
                     },
+                    live_usage: None,
                 },
             ],
         );
@@ -36085,6 +36385,190 @@ mod tests {
         assert_eq!(
             sample.inference_engines.gap(),
             Some(MeasurementGap::NotSampled)
+        );
+    }
+
+    /// A Linux rank's live usage, the GB10 shape bginf-sp1 measured: the GPU
+    /// worker is not the container's init, and NVML lists only the worker.
+    fn linux_rank_usage() -> EngineRankUsage {
+        EngineRankUsage {
+            name: "cairn-papr-embed-r0".into(),
+            root_pid: Some(1_628_779),
+            root_start: Some("88123".into()),
+            container_id: Some("91debc861b2a".into()),
+            members: 3,
+            membership_complete: true,
+            usage: EngineLiveUsage {
+                measured_at_unix_ms: 9,
+                quality: EngineUsageQuality::Sampled,
+                cpu: None,
+                resident_bytes: Some(2_811_834_368),
+                unified_footprint_bytes: None,
+                gpu_memory_bytes: Some(30_715 << 20),
+                gpu_utilization_millis: None,
+                gpu_processes: Some(vec![EngineGpuProcess {
+                    device_uuid: "GPU-gb10".into(),
+                    pid: 1_630_291,
+                    start: Some("88200".into()),
+                    memory_bytes: Some(30_715 << 20),
+                    utilization: None,
+                }]),
+                gaps: vec![
+                    EngineUsageGap {
+                        metric: EngineUsageMetric::Cpu,
+                        reason: MeasurementGap::NotSampled,
+                        detail: Some("first sample: a baseline".into()),
+                    },
+                    EngineUsageGap {
+                        metric: EngineUsageMetric::GpuUtilization,
+                        reason: MeasurementGap::UnsupportedPlatform,
+                        detail: None,
+                    },
+                ],
+            },
+        }
+    }
+
+    /// The prior wire shape of the Darwin engine channel, as a v189 reader
+    /// built before engine live usage decodes it.
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PriorEngineMemoryReading {
+        name: String,
+        bytes: Option<u64>,
+        #[allow(dead_code)]
+        source: EngineMemorySource,
+        state: EngineMemoryState,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PriorHostHealth {
+        #[serde(default)]
+        inference_engines: Measurement<Vec<PriorEngineMemoryReading>>,
+    }
+
+    #[test]
+    fn engine_live_usage_is_additive_for_prior_readers_and_absent_from_prior_writers() {
+        let mut darwin = linux_rank_usage().usage;
+        darwin.gpu_memory_bytes = None;
+        darwin.gpu_processes = None;
+        darwin.resident_bytes = Some(1 << 30);
+        darwin.unified_footprint_bytes = Some(17_003_132_344);
+        let host = HostHealth {
+            inference_engines: Measurement::measured(
+                9,
+                vec![EngineMemoryReading {
+                    name: "cairn-inkling-r0".into(),
+                    root_pid: Some(28_993),
+                    root_start: Some("Tue Dec 1 10:44:27 2026".into()),
+                    members: 1,
+                    bytes: Some(17_003_132_344),
+                    peak_bytes: None,
+                    source: EngineMemorySource::DarwinPhysFootprintTree,
+                    state: EngineMemoryState::Complete,
+                    live_usage: Some(darwin),
+                }],
+            ),
+            engine_live_usage: Some(Measurement::measured(9, vec![linux_rank_usage()])),
+            ..HostHealth::default()
+        };
+        let value = serde_json::to_value(&host).unwrap();
+        assert_eq!(
+            value["engineLiveUsage"]["reading"]["value"][0]["usage"]["gpuMemoryBytes"],
+            30_715_u64 << 20
+        );
+
+        // A prior reader decodes the new heartbeat: the Darwin channel keeps
+        // its one source and its bytes, and the new keys are ignored.
+        let prior: PriorHostHealth = serde_json::from_value(value.clone()).unwrap();
+        let engines = prior.inference_engines.value().unwrap();
+        assert_eq!(engines[0].name, "cairn-inkling-r0");
+        assert_eq!(engines[0].bytes, Some(17_003_132_344));
+        assert_eq!(engines[0].state, EngineMemoryState::Complete);
+        let prior_sample: MachineSample = serde_json::from_value(
+            serde_json::to_value(MachineSample {
+                engine_live_usage: host.engine_live_usage.clone(),
+                ..MachineSample::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(prior_sample.engine_live_usage, host.engine_live_usage);
+
+        // The new reader round-trips it.
+        let decoded: HostHealth = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(decoded.engine_live_usage, host.engine_live_usage);
+        assert_eq!(decoded.inference_engines, host.inference_engines);
+
+        // A prior executor's heartbeat has neither key: no live usage, and
+        // the Darwin reading is exactly what it sent.
+        let mut older = value;
+        older.as_object_mut().unwrap().remove("engineLiveUsage");
+        older["inferenceEngines"]["reading"]["value"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("liveUsage");
+        let decoded: HostHealth = serde_json::from_value(older).unwrap();
+        assert_eq!(decoded.engine_live_usage, None);
+        assert_eq!(
+            decoded.inference_engines.value().unwrap()[0].live_usage,
+            None
+        );
+        assert_eq!(
+            decoded.inference_engines.value().unwrap()[0].complete_bytes(),
+            Some(17_003_132_344)
+        );
+    }
+
+    #[test]
+    fn a_newer_sample_replaces_engine_live_usage_and_an_absent_one_keeps_it() {
+        let mut report = ExecutorSubstrateReport::default();
+        let first = Measurement::measured(9, vec![linux_rank_usage()]);
+        assert!(report.adopt_newer_readings(&MachineSample {
+            engine_live_usage: Some(first.clone()),
+            ..MachineSample::default()
+        }));
+        assert_eq!(report.host.engine_live_usage, Some(first.clone()));
+        // A sample from an executor that omits the channel moves nothing.
+        report.adopt_newer_readings(&MachineSample::default());
+        assert_eq!(report.host.engine_live_usage, Some(first.clone()));
+        // An older reading never displaces a newer one.
+        let mut stale = first.clone();
+        stale.measured_at_unix_ms = 3;
+        report.adopt_newer_readings(&MachineSample {
+            engine_live_usage: Some(stale),
+            ..MachineSample::default()
+        });
+        assert_eq!(report.host.engine_live_usage, Some(first));
+    }
+
+    #[test]
+    fn an_unknown_usage_metric_or_quality_decodes_rather_than_failing() {
+        let gap: EngineUsageGap = serde_json::from_value(serde_json::json!({
+            "metric": "powerDraw",
+            "reason": "samplingFailed"
+        }))
+        .unwrap();
+        assert_eq!(gap.metric, EngineUsageMetric::Unknown);
+        let usage: EngineLiveUsage =
+            serde_json::from_value(serde_json::json!({"measuredAtUnixMs": 1, "quality": "exact"}))
+                .unwrap();
+        assert_eq!(usage.quality, EngineUsageQuality::Unknown);
+        let window = EngineCpuWindow {
+            window_cpu_ms: 9_000,
+            window_ms: 5_000,
+            window_start_unix_ms: 0,
+            window_end_unix_ms: 5_000,
+        };
+        assert_eq!(window.core_millis(), Some(1_800));
+        assert_eq!(
+            EngineCpuWindow {
+                window_ms: 0,
+                ..window
+            }
+            .core_millis(),
+            None
         );
     }
 
