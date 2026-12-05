@@ -790,15 +790,16 @@ checks:
     - .cairn/services/echo/service.yaml
     - .cairn/services/judge/main.ts
     - .cairn/services/judge/service.yaml
-    - src-tauri/packs/core/agents/build.md
-    - src-tauri/packs/core/agents/planner.md
-    - src-tauri/packs/core/agents/pr-review.md
-    - src-tauri/packs/core/responses/conveyor.md
+    # Whole pack directories, not the files MIRROR_ASSETS names today: a new
+    # include_str! of a pack file publishes it, and a per-file list misses it
+    # (cairn/8264). The directories are small and this lane is cheap.
+    - src-tauri/packs/core/agents/**
+    - src-tauri/packs/core/responses/**
+    - src-tauri/packs/core/skills/**
     - src-tauri/packs/matlab/services/matlab-mcp-server/service.yaml
     - src-tauri/search_migrations/**
     - packages/runtime-files.json
     - packages/ui/src/generated/query-keys.json
-    - src-tauri/packs/core/skills/recipe-authoring/SKILL.md
     - src-tauri/Cargo.toml
     - src-tauri/*/Cargo.toml
     # The script's package entry, and the TOML and YAML parsers it loads.
@@ -853,10 +854,9 @@ checks:
     - .cairn/services/echo/service.yaml
     - .cairn/services/judge/main.ts
     - .cairn/services/judge/service.yaml
-    - src-tauri/packs/core/agents/build.md
-    - src-tauri/packs/core/agents/planner.md
-    - src-tauri/packs/core/agents/pr-review.md
-    - src-tauri/packs/core/responses/conveyor.md
+    - src-tauri/packs/core/agents/**
+    - src-tauri/packs/core/responses/**
+    - src-tauri/packs/core/skills/**
     - src-tauri/packs/matlab/services/matlab-mcp-server/service.yaml
     - src-tauri/search_migrations/**
   # `--all-targets` compiles cairn-exec's dev-dependencies too, and through
