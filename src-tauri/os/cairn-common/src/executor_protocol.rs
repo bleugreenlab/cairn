@@ -10591,6 +10591,11 @@ pub struct LearnedResourceEstimate {
 /// periods and admission waits for fresh inventory and root probes. This is
 /// executor-local sampling and latch bookkeeping; no wire shape or peer
 /// interpretation changes.
+///
+/// cairn/8258 does not move the number. Storage guard runtime freshness also
+/// excludes time the guard itself did not get to run, and aliases on one known
+/// volume are probed in that volume's single worker. Stop evidence keeps its
+/// shape; only its free-text detail may name the excused stall.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 189;
 
 /// The version `build.rs` derived from the paragraphs above
