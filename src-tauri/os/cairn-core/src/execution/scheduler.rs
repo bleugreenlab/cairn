@@ -453,10 +453,20 @@ async fn run_scheduler_loop(orch: Orchestrator) {
             })
             .filter_map(|timestamp| DateTime::<Utc>::from_timestamp(timestamp, 0))
             .min();
+        let next_measure_due =
+            crate::orchestrator::wakes::measures::next_measure_due(&orch.db.local)
+                .await
+                .unwrap_or_else(|error| {
+                    log::error!("Failed to load the next wake measure: {error}");
+                    None
+                })
+                .map(|due| due.max(now.timestamp()))
+                .and_then(|due| DateTime::<Utc>::from_timestamp(due, 0));
         let soonest = next_fires
             .iter()
             .map(|(_, fire)| *fire)
             .chain(next_wake_due)
+            .chain(next_measure_due)
             .chain(provider_holds.iter().filter_map(|hold| {
                 hold.next_due_at()
                     .and_then(|at| DateTime::<Utc>::from_timestamp(at, 0))
@@ -525,7 +535,8 @@ fn sort_oldest_first(holds: &mut [crate::orchestrator::wakes::ProviderLimitHold]
     });
 }
 
-/// Fire every recipe, wake schedule and provider hold due at `wake`. Returns
+/// Fire every recipe, wake schedule, wake measure and provider hold due at
+/// `wake`. Returns
 /// the minimum delay before trying again after an error or a no-op.
 async fn fire_due(
     orch: &Orchestrator,
@@ -558,6 +569,14 @@ async fn fire_due(
                 log::error!("Failed to fire wake schedule '{}': {}", schedule.id, error);
                 retry_delay = MAX_SLEEP;
             }
+        }
+    }
+    match crate::orchestrator::wakes::measures::fire_due_measures(orch, wake.timestamp()).await {
+        Ok(false) => {}
+        Ok(true) => retry_delay = retry_delay.max(NO_PROGRESS_RETRY),
+        Err(error) => {
+            log::error!("Failed to fire wake measures: {error}");
+            retry_delay = MAX_SLEEP;
         }
     }
     for hold in provider_holds {

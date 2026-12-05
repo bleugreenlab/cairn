@@ -1163,6 +1163,38 @@ pub(super) async fn render_job_wakes(db: &LocalDb, label: &str, uri: &str, job_i
             Ok(_) => {}
             Err(error) => return error,
         }
+        match crate::orchestrator::wakes::measures::list_wake_measures(db, &thread_id).await {
+            Ok(measures) if !measures.is_empty() => {
+                out.push_str("## Measurements\n\n");
+                let stamp = |at: i64| crate::clock::stamp(at).unwrap_or_else(|| at.to_string());
+                for measure in measures {
+                    let mut sql = measure.sql.replace('\n', " ");
+                    if sql.chars().count() > 120 {
+                        sql = format!("{}…", sql.chars().take(119).collect::<String>());
+                    }
+                    let when = match measure.fired_at {
+                        Some(fired) => format!(
+                            "fired={} outcome={}",
+                            stamp(fired),
+                            measure.outcome.as_deref().unwrap_or("unknown")
+                        ),
+                        None => format!("due={}", stamp(measure.due_at)),
+                    };
+                    let issue = measure
+                        .issue_uri
+                        .as_deref()
+                        .map(|issue| format!(" issue={issue}"))
+                        .unwrap_or_default();
+                    out.push_str(&format!(
+                        "- `{}` {} {when} source={}{issue} reason={} sql=`{}`\n",
+                        measure.id, measure.state, measure.source, measure.reason, sql
+                    ));
+                }
+                out.push('\n');
+            }
+            Ok(_) => {}
+            Err(error) => return error,
+        }
         match crate::orchestrator::wakes::conditions::list_wake_conditions(db, &thread_id).await {
             Ok(conditions) if !conditions.is_empty() => {
                 out.push_str("## Conditions\n\n");
@@ -1230,7 +1262,7 @@ pub(super) async fn render_job_wakes(db: &LocalDb, label: &str, uri: &str, job_i
         ));
         out.push('\n');
     }
-    out.push_str("\n## Mutations\n\n- append `{subscribe:{kind,ref?,factKinds?}}`\n- append `{schedule:{every:\"6h\",reason:\"…\"}}` (thread homes only)\n- append `{condition:{sql:\"SELECT …\",reason:\"…\",once?:true}}` (thread homes only; evaluated after committed `cairn:~/db` writes)\n- append `{subscribe:{kind:\"terminal\", ref:\"cairn:~/terminal/<slug>\", on:\"exit\"}}` — end your turn and resume when the terminal exits (fires immediately if it already exited)\n- append `{subscribe:{kind:\"terminal\", ref:\"cairn:~/terminal/<slug>\", on:\"output\", phrase:\"ready\"}}` — resume when a literal phrase appears in the running terminal's output (case-sensitive, one-shot; also wakes if the terminal exits first; survives terminal restarts)\n- append `{subscribe:{kind:\"rebuild\", contains:\"<40-hex commit> | cairn://p/<project>/<issue>\"}}` — one-shot: resume when the runner boots with a build whose source commit contains the target by store ancestry (an issue resolves to its merge commit, waiting for it to merge); fires at once if the current boot already contains it; a build with no recorded source commit never satisfies it\n- append `{mute:{kind,ref?,factKinds?}, until?:{kind,ref?}}`\n- append `{mute:{kind:\"checks\",ref?}}` — mute this node's checks by default, or the referenced node's checks; verdicts become passive ride-alongs rather than being discarded\n- patch `{unmute:{kind,ref?}}` (including `kind:\"checks\"`)\n- delete `{unsubscribe:{kind,ref?}}` (including `kind:\"checks\"` — cancel a pending checks wake or remove a checks mute; this node's checks by default)\n");
+    out.push_str("\n## Mutations\n\n- append `{subscribe:{kind,ref?,factKinds?}}`\n- append `{schedule:{every:\"6h\",reason:\"…\"}}` (thread homes only)\n- append `{condition:{sql:\"SELECT …\",reason:\"…\",once?:true}}` (thread homes only; evaluated after committed `cairn:~/db` writes)\n- append `{measure:{in:\"14d\" | at:\"2026-12-18T17:00:00-08:00\", sql:\"SELECT …\", source:\"cairn://db\" | \"cairn:@/search\", reason:\"…\", issue?:\"cairn://p/<project>/<n>\"}}` (thread homes only) — one-shot: the SQL is validated now, run at the due time as your own read, and delivered to you with its rows or error (and as a comment on `issue`); the way to schedule an adoption check on a change; cancel with delete `{unsubscribe:{kind:\"measure\",ref:ID}}`\n- append `{subscribe:{kind:\"terminal\", ref:\"cairn:~/terminal/<slug>\", on:\"exit\"}}` — end your turn and resume when the terminal exits (fires immediately if it already exited)\n- append `{subscribe:{kind:\"terminal\", ref:\"cairn:~/terminal/<slug>\", on:\"output\", phrase:\"ready\"}}` — resume when a literal phrase appears in the running terminal's output (case-sensitive, one-shot; also wakes if the terminal exits first; survives terminal restarts)\n- append `{subscribe:{kind:\"rebuild\", contains:\"<40-hex commit> | cairn://p/<project>/<issue>\"}}` — one-shot: resume when the runner boots with a build whose source commit contains the target by store ancestry (an issue resolves to its merge commit, waiting for it to merge); fires at once if the current boot already contains it; a build with no recorded source commit never satisfies it\n- append `{mute:{kind,ref?,factKinds?}, until?:{kind,ref?}}`\n- append `{mute:{kind:\"checks\",ref?}}` — mute this node's checks by default, or the referenced node's checks; verdicts become passive ride-alongs rather than being discarded\n- patch `{unmute:{kind,ref?}}` (including `kind:\"checks\"`)\n- delete `{unsubscribe:{kind,ref?}}` (including `kind:\"checks\"` — cancel a pending checks wake or remove a checks mute; this node's checks by default)\n");
     out
 }
 

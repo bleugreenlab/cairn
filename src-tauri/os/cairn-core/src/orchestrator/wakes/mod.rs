@@ -11,6 +11,7 @@ mod child;
 pub mod conditions;
 mod launch_admission;
 mod matching;
+pub mod measures;
 mod posts;
 mod provider_limits;
 mod rebuild;

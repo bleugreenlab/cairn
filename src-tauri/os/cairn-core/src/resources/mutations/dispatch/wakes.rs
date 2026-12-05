@@ -141,6 +141,45 @@ pub(super) async fn dispatch(
                         schedule.every, schedule.reason, first_wake, created.id
                     )
                 }
+            } else if let Some(value) = payload.get("measure") {
+                let parsed = parse_measure_create(index, item, value)?;
+                let db = orch.db.for_project(project).await;
+                let thread_id =
+                    crate::orchestrator::wakes::thread_home_for_job(db.as_ref(), &job_id)
+                        .await
+                        .map_err(|error| {
+                            build_failure(
+                                index,
+                                item,
+                                format!("A measurement belongs to a durable thread home: {error}"),
+                            )
+                        })?;
+                let spec = resolve_measure(orch, index, item, parsed, project).await?;
+                let due =
+                    crate::clock::stamp(spec.due_at).unwrap_or_else(|| spec.due_at.to_string());
+                if dry_run {
+                    format!("Would schedule measurement for {due}: {}", spec.reason)
+                } else {
+                    let source = spec.source.clone();
+                    let created = crate::orchestrator::wakes::measures::create_wake_measure(
+                        db.as_ref(),
+                        &thread_id,
+                        spec,
+                        created_by,
+                    )
+                    .await
+                    .map_err(|error| build_failure(index, item, error))?;
+                    format!(
+                        "Scheduled measurement {id} for {due}: {reason} — runs on {source} and wakes this thread with the result{issue}; cancel with delete {{unsubscribe:{{kind:\"measure\",ref:\"{id}\"}}}}",
+                        id = created.id,
+                        reason = created.reason,
+                        issue = created
+                            .issue_uri
+                            .as_deref()
+                            .map(|issue| format!(", recording it on {issue}"))
+                            .unwrap_or_default(),
+                    )
+                }
             } else if let Some(value) = payload.get("subscribe") {
                 let filter = normalize_posts_filter(
                     index,
@@ -192,6 +231,7 @@ pub(super) async fn dispatch(
                 if let Some((kind, wake_id)) =
                     parse_home_wake_reference(index, item, value, "mute")?
                 {
+                    refuse_measure_toggle(index, item, kind)?;
                     let thread_id = crate::orchestrator::wakes::thread_home_for_job(
                         orch.db.for_project(project).await.as_ref(),
                         &job_id,
@@ -219,6 +259,7 @@ pub(super) async fn dispatch(
                                 )
                                 .await
                             }
+                            HomeWakeKind::Measure => Err(MEASURE_FIRES_ONCE.to_string()),
                         }
                         .map_err(|error| build_failure(index, item, error))?;
                         format!("Muted {} wake {}(s)", usize::from(changed), kind.label())
@@ -294,7 +335,7 @@ pub(super) async fn dispatch(
                 return Err(build_failure(
                     index,
                     item,
-                    "payload.condition, payload.schedule, payload.subscribe, or payload.mute is required",
+                    "payload.condition, payload.schedule, payload.measure, payload.subscribe, or payload.mute is required",
                 ));
             }
         }
@@ -326,6 +367,7 @@ pub(super) async fn dispatch(
             .map_err(|error| build_failure(index, item, error))?;
             if let Some((kind, wake_id)) = parse_home_wake_reference(index, item, value, "unmute")?
             {
+                refuse_measure_toggle(index, item, kind)?;
                 let thread_id = crate::orchestrator::wakes::thread_home_for_job(
                     orch.db.for_project(project).await.as_ref(),
                     &job_id,
@@ -353,6 +395,7 @@ pub(super) async fn dispatch(
                             )
                             .await
                         }
+                        HomeWakeKind::Measure => Err(MEASURE_FIRES_ONCE.to_string()),
                     }
                     .map_err(|error| build_failure(index, item, error))?;
                     if matches!(kind, HomeWakeKind::Condition) && changed {
@@ -457,6 +500,14 @@ pub(super) async fn dispatch(
                         }
                         HomeWakeKind::Condition => {
                             crate::orchestrator::wakes::conditions::delete_wake_condition(
+                                db.as_ref(),
+                                &thread_id,
+                                &wake_id,
+                            )
+                            .await
+                        }
+                        HomeWakeKind::Measure => {
+                            crate::orchestrator::wakes::measures::delete_wake_measure(
                                 db.as_ref(),
                                 &thread_id,
                                 &wake_id,
@@ -763,6 +814,7 @@ pub(super) fn parse_schedule_create(
 enum HomeWakeKind {
     Schedule,
     Condition,
+    Measure,
 }
 
 impl HomeWakeKind {
@@ -770,8 +822,120 @@ impl HomeWakeKind {
         match self {
             Self::Schedule => "schedule",
             Self::Condition => "condition",
+            Self::Measure => "measure",
         }
     }
+}
+
+const MEASURE_FIRES_ONCE: &str = "a measurement fires once and has nothing to mute; cancel it with delete {unsubscribe:{kind:\"measure\",ref:ID}}";
+
+fn refuse_measure_toggle(
+    index: usize,
+    item: &ChangeItem,
+    kind: HomeWakeKind,
+) -> ResourceMutationResult<()> {
+    match kind {
+        HomeWakeKind::Measure => Err(build_failure(index, item, MEASURE_FIRES_ONCE)),
+        _ => Ok(()),
+    }
+}
+
+/// A `measure` payload as written, before its source, SQL and issue are
+/// resolved against the store.
+struct MeasureCreate {
+    at: Option<String>,
+    after: Option<String>,
+    sql: String,
+    source: String,
+    reason: String,
+    issue: Option<String>,
+}
+
+const MEASURE_KEYS: &[&str] = &["at", "in", "sql", "source", "reason", "issue"];
+
+fn parse_measure_create(
+    index: usize,
+    item: &ChangeItem,
+    value: &serde_json::Value,
+) -> ResourceMutationResult<MeasureCreate> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| build_failure(index, item, "payload.measure must be an object"))?;
+    if let Some(unknown) = obj.keys().find(|key| !MEASURE_KEYS.contains(&key.as_str())) {
+        return Err(build_failure(
+            index,
+            item,
+            format!(
+                "payload.measure.{unknown} is not a measure key; it takes {}",
+                MEASURE_KEYS.join(", ")
+            ),
+        ));
+    }
+    let text = |key: &str| -> ResourceMutationResult<Option<String>> {
+        match obj.get(key) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(serde_json::Value::String(value)) if !value.trim().is_empty() => {
+                Ok(Some(value.trim().to_string()))
+            }
+            Some(_) => Err(build_failure(
+                index,
+                item,
+                format!("payload.measure.{key} must be a non-empty string"),
+            )),
+        }
+    };
+    let required = |key: &str| -> ResourceMutationResult<String> {
+        text(key)?
+            .ok_or_else(|| build_failure(index, item, format!("payload.measure.{key} is required")))
+    };
+    Ok(MeasureCreate {
+        at: text("at")?,
+        after: text("in")?,
+        sql: required("sql")?,
+        source: text("source")?
+            .unwrap_or_else(|| crate::orchestrator::wakes::measures::APP_DB_SOURCE.to_string()),
+        reason: required("reason")?,
+        issue: text("issue")?,
+    })
+}
+
+/// Resolve and validate a measure filing: its due time, canonical source,
+/// statement and issue, refused now with the reason rather than when it
+/// comes due.
+async fn resolve_measure(
+    orch: &Orchestrator,
+    index: usize,
+    item: &ChangeItem,
+    parsed: MeasureCreate,
+    project: &str,
+) -> ResourceMutationResult<crate::orchestrator::wakes::measures::MeasureSpec> {
+    use crate::orchestrator::wakes::measures;
+    let fail = |error: String| build_failure(index, item, error);
+    let due_at = measures::parse_due(
+        parsed.at.as_deref(),
+        parsed.after.as_deref(),
+        chrono::Utc::now().timestamp(),
+    )
+    .map_err(fail)?;
+    let source = measures::canonical_source(&parsed.source, project).map_err(fail)?;
+    measures::validate_measure_sql(orch, &source, &parsed.sql)
+        .await
+        .map_err(|error| fail(format!("payload.measure.sql is refused: {error}")))?;
+    let issue_uri = match parsed.issue.as_deref() {
+        Some(issue) => Some(
+            measures::validate_measure_issue(orch, issue)
+                .await
+                .map_err(fail)?,
+        ),
+        None => None,
+    };
+    Ok(measures::MeasureSpec {
+        due_at,
+        source,
+        sql: parsed.sql,
+        reason: parsed.reason,
+        issue_uri,
+    })
 }
 
 struct ConditionCreate {
@@ -831,6 +995,7 @@ fn parse_home_wake_reference(
     };
     let kind = match obj.get("kind").and_then(serde_json::Value::as_str) {
         Some("schedule") => HomeWakeKind::Schedule,
+        Some("measure") => HomeWakeKind::Measure,
         // A thread's SQL condition is named by its id. A Cairn URI names the
         // source of a `condition` subscription row instead (what the checks
         // alias stores), which the subscription path addresses.

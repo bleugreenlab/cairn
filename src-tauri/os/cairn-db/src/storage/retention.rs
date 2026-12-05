@@ -548,6 +548,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("thread_services", "threads"),
     owned("service_schedules", "projects"),
     owned("wake_conditions", "threads"),
+    owned("wake_measures", "threads"),
     owned("wake_schedules", "threads"),
     owned("jj_reconcile_incoming_files", "jj_reconcile_intents"),
     owned("jj_reconcile_items", "jj_reconcile_intents"),

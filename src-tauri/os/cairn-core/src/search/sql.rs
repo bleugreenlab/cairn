@@ -314,6 +314,17 @@ const LIMIT_REFUSAL: &str = "A statement that selects a lazy column (body, snipp
      over a view) must end in LIMIT n with n at most 100: lazy columns are filled after LIMIT, in \
      one batched fetch. Add a LIMIT, or select metadata columns only.";
 
+/// Refuse `sql` as an agent's model-facing search read would, without
+/// running it.
+pub(super) fn validate(sql: &str) -> Result<(), String> {
+    plan(
+        sql.trim().trim_end_matches(';').trim(),
+        &SearchGrant::default(),
+        ReadLimits::Paged,
+    )
+    .map(drop)
+}
+
 /// Validate `sql` for a read made for `limits` and work out what the rewrite
 /// needs.
 fn plan(sql: &str, grant: &SearchGrant, limits: ReadLimits) -> Result<Plan, String> {

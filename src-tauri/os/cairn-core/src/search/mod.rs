@@ -28,6 +28,11 @@ pub(crate) mod grant;
 pub(crate) mod resource;
 mod sql;
 
+/// Refuse a `?sql=` statement a search read would refuse, without running it.
+pub(crate) fn validate_sql(sql: &str) -> Result<(), String> {
+    sql::validate(sql)
+}
+
 use crate::embeddings::turns::{turn_excerpts, SemanticSearch};
 use crate::models::{SearchContentType, SearchFilters, SearchResult};
 use crate::resources::paging::ReadLimits;

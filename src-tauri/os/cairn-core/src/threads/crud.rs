@@ -570,6 +570,11 @@ pub async fn delete(
                 )
                 .await?;
                 conn.execute(
+                    "DELETE FROM wake_measures WHERE home_kind = 'thread' AND home_id = ?1",
+                    params![id.as_str()],
+                )
+                .await?;
+                conn.execute(
                     "DELETE FROM service_schedules WHERE owner_thread = ?1",
                     params![id.as_str()],
                 )
