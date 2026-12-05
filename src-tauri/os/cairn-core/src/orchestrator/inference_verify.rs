@@ -1230,7 +1230,7 @@ async fn measure(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Result<Measured
     .await?;
     let since = match reached {
         Some(Phase::Healthy { since_ms, .. }) if since_ms >= started => since_ms,
-        Some(Phase::Failed { at_ms, reason }) if at_ms >= started => return Err(reason),
+        Some(Phase::Failed { at_ms, reason, .. }) if at_ms >= started => return Err(reason),
         other => {
             return Err(format!(
                 "it was not healthy within {START_REPORT_BOUND_SECS}s; it was {}",
@@ -2100,8 +2100,15 @@ machines:
             };
             match failure {
                 Some(reason) => {
-                    self.set(&deployment, Phase::Failed { at_ms: now, reason })
-                        .await
+                    self.set(
+                        &deployment,
+                        Phase::Failed {
+                            at_ms: now,
+                            reason,
+                            was_healthy: false,
+                        },
+                    )
+                    .await
                 }
                 None => {
                     self.set(
@@ -2827,6 +2834,7 @@ machines:
             Phase::Failed {
                 at_ms: 5,
                 reason: "an earlier run's failure".into(),
+                was_healthy: false,
             },
         )
         .await;

@@ -125,10 +125,21 @@ pub mod testing {
         }
     }
 
+    /// A load that never came healthy.
     pub fn failed(at_ms: Ms, reason: &str) -> Phase {
         Phase::Failed {
             at_ms,
             reason: reason.into(),
+            was_healthy: false,
+        }
+    }
+
+    /// An engine that died after it had come healthy.
+    pub fn died(at_ms: Ms, reason: &str) -> Phase {
+        Phase::Failed {
+            at_ms,
+            reason: reason.into(),
+            was_healthy: true,
         }
     }
 
@@ -1430,8 +1441,8 @@ pub async fn unload_with(
 }
 
 /// Start a deployment by hand: placement takes it as a resident, so its room
-/// is reserved and the rules carry on from it. Refused while another resident
-/// holds one of its machines.
+/// is reserved and the rules carry on from it. A resident that failed is
+/// started again. Refused while another resident holds one of its machines.
 pub async fn start_by_hand(orch: &Orchestrator, id: &str, by: &str) -> Result<String, String> {
     by_hand(&orch.db.local, orch.fleet.as_ref(), id, by, true, now_ms()).await
 }
@@ -1442,7 +1453,7 @@ pub async fn stop_by_hand(orch: &Orchestrator, id: &str, by: &str) -> Result<Str
     by_hand(&orch.db.local, orch.fleet.as_ref(), id, by, false, now_ms()).await
 }
 
-pub(crate) async fn by_hand(
+pub async fn by_hand(
     db: &LocalDb,
     host: &dyn Host,
     id: &str,
@@ -1462,8 +1473,18 @@ pub(crate) async fn by_hand(
         .clone();
     if start {
         if book.state.residents.contains_key(&id) {
+            let phases = deployment_phases(db).await?;
+            let Some(Phase::Failed { at_ms, reason, .. }) = phases.get(&id) else {
+                return Ok(format!(
+                    "Deployment {id} is already resident; cairn://inference/deployments/{id} shows its phase."
+                ));
+            };
+            if let Some(resident) = book.state.residents.get_mut(&id) {
+                resident.restart(*at_ms, reason, Some(by.to_string()), now);
+            }
+            pass_locked(db, host, &mut book, now).await?;
             return Ok(format!(
-                "Deployment {id} is already resident; cairn://inference/deployments/{id} shows its phase."
+                "Deployment {id}: started again by {by}; it had failed: {reason}. Placement keeps it resident and sends the start to its head once each machine has the room. Read cairn://inference/deployments/{id} for its phase."
             ));
         }
         let pool = match (&acquirable.pool, &acquirable.refused) {
@@ -1558,6 +1579,8 @@ pub struct ResidentView {
     pub chosen_at: Ms,
     pub loading_since: Option<Ms>,
     pub healthy_since: Option<Ms>,
+    /// Its latest start again after a failure.
+    pub restarted: Option<rules::Restart>,
     /// Why it cannot give its machines up yet; `None` when it can.
     pub hold: Option<Hold>,
     pub pin: Option<Pin>,
@@ -1665,6 +1688,7 @@ pub async fn view_with(db: &LocalDb, host: &dyn Host) -> Result<ModelsView, Stri
         chosen_at: resident.chosen_at,
         loading_since: resident.loading_since,
         healthy_since: resident.healthy_since,
+        restarted: resident.restarted.clone(),
         hold: book.holds.get(&resident.deployment).cloned().flatten(),
         pin: pins
             .get(&resident.deployment)

@@ -526,9 +526,19 @@ fn phase_summary(view: &InferenceView, id: &DeploymentId) -> String {
             "stopping since {}: the head is running the stop command",
             at(view, *since_ms)
         ),
-        DeploymentPhase::Failed { at_ms, reason } => {
-            format!("failed {}: {reason}", at(view, *at_ms))
-        }
+        DeploymentPhase::Failed {
+            at_ms,
+            reason,
+            was_healthy,
+        } => format!(
+            "failed {}{}: {reason}",
+            at(view, *at_ms),
+            if *was_healthy {
+                " after it had been healthy"
+            } else {
+                ""
+            }
+        ),
     }
 }
 
@@ -712,7 +722,7 @@ pub(crate) fn render_deployment(view: &InferenceView, id: &str, params: &[QueryP
         let _ = writeln!(
             out,
             "- resident: {}; {}",
-            resident.why_said,
+            why_resident(resident, view.models.now),
             stays(resident, view.models.now)
         );
     }
@@ -768,7 +778,7 @@ pub(crate) fn render_deployment(view: &InferenceView, id: &str, params: &[QueryP
     }
     let _ = write!(
         out,
-        "\n## Acting on it\n\n- start: `write({{changes:[{{target:\"{uri}\",mode:\"patch\",payload:{{action:\"start\"}}}}]}})` makes it a resident: placement reserves its footprint on every machine above at once, then runs the profile's start command on the head once each has room. Refused while another model is resident on one of its machines.\n- stop: the same with `action:\"stop\"` lets it go: the profile's stop command runs on the head until the health check stops answering. Refused while it is pinned. A request for it acquires it again.\n- To load it on demand instead, append its model to cairn://inference/requests; to keep it loaded, pin it on cairn://inference/pools.\n- While its model occupies its machines, a write to cairn://inference may not remove it or move it to other machines; stop it first. A changed start or stop command takes effect at the next start or stop.\n"
+        "\n## Acting on it\n\n- start: `write({{changes:[{{target:\"{uri}\",mode:\"patch\",payload:{{action:\"start\"}}}}]}})` makes it a resident: placement reserves its footprint on every machine above at once, then runs the profile's start command on the head once each has room. On a resident whose phase is failed it starts it again. Refused while another model is resident on one of its machines.\n- stop: the same with `action:\"stop\"` lets it go: the profile's stop command runs on the head until the health check stops answering. Refused while it is pinned. A request for it acquires it again.\n- To load it on demand instead, append its model to cairn://inference/requests; to keep it loaded, pin it on cairn://inference/pools.\n- While its model occupies its machines, a write to cairn://inference may not remove it or move it to other machines; stop it first. A changed start or stop command takes effect at the next start or stop.\n"
     );
     out
 }
@@ -783,6 +793,14 @@ fn phase_label(phase: Option<&DeploymentPhase>) -> String {
         }) => format!("waiting to fit: {on}"),
         Some(DeploymentPhase::Failed { reason, .. }) => format!("failed: {reason}"),
         Some(phase) => phase.label().to_string(),
+    }
+}
+
+/// Why it is resident, and its latest start again after a failure.
+fn why_resident(resident: &ResidentView, now: i64) -> String {
+    match &resident.restarted {
+        Some(restart) => format!("{}; {}", resident.why_said, restart.describe(now)),
+        None => resident.why_said.clone(),
     }
 }
 
@@ -811,7 +829,7 @@ fn resident_line(out: &mut String, resident: &ResidentView, now: i64) {
         resident.model,
         resident.deployment,
         phase_label(resident.phase.as_ref()),
-        resident.why_said,
+        why_resident(resident, now),
         stays(resident, now)
     );
 }

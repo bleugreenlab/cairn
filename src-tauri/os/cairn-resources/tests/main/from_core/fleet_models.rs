@@ -14,8 +14,8 @@ mod host {
     use super::pool;
     use cairn_core::internal::fleet::models::requests::RequestState;
     use cairn_core::internal::fleet::models::{
-        pass, pin_inner, pin_with, preference_with, release_with, request_with, status_with, store,
-        unload_with, Host, ModelPlacement, PinTarget,
+        by_hand, pass, pin_inner, pin_with, preference_with, release_with, request_with,
+        status_with, store, unload_with, view_with, Host, ModelPlacement, PinTarget,
     };
     use cairn_core::internal::fleet::pools::Pool;
     use cairn_core::internal::orchestrator::inference_control::testing::{
@@ -523,6 +523,53 @@ mod host {
             "{request:?}"
         );
         assert!(host.models.book.lock().await.state.residents.is_empty());
+    }
+
+    /// A pinned model whose load failed stands, and starting it by hand
+    /// starts it again rather than answering that it is already resident.
+    #[tokio::test]
+    async fn start_by_hand_starts_a_failed_pinned_resident_again() {
+        let db = sparks_db("models-host-restart").await;
+        let host = sparks();
+        host.heads.attach(SP1, 110, 0);
+        host.heads.attach(SP2, 110, 0);
+        pin_with(
+            &db,
+            &host,
+            PinTarget::Deployment(DSV4F.into()),
+            "operator",
+            1_000,
+        )
+        .await
+        .unwrap();
+        let failed = Phase::Failed {
+            at_ms: 2_000,
+            reason: "the start command exited 1".into(),
+            was_healthy: false,
+        };
+        db.execute(
+            "INSERT OR REPLACE INTO inference_deployment_state
+               (deployment_id, phase_json, command_id, updated_at)
+             VALUES (?1, ?2, NULL, 2000)",
+            params![DSV4F, serde_json::to_string(&failed).unwrap()],
+        )
+        .await
+        .unwrap();
+        pass(&db, &host, 3_000).await.unwrap();
+        assert_eq!(phase(&db, DSV4F).await, failed, "a failed load stands");
+
+        let said = by_hand(&db, &host, DSV4F, "operator", true, 4_000)
+            .await
+            .unwrap();
+        assert!(said.contains("started again by operator"), "{said}");
+        assert_eq!(phase(&db, DSV4F).await.label(), "starting");
+        let view = view_with(&db, &host).await.unwrap();
+        let restart = view
+            .resident(&DSV4F.into())
+            .and_then(|resident| resident.restarted.clone())
+            .expect("the deployment page shows the restart");
+        assert_eq!(restart.by.as_deref(), Some("operator"));
+        assert_eq!(restart.failed_at, 2_000);
     }
 
     /// A pin acquires its model at once and displaces what is idle there;

@@ -469,6 +469,7 @@ fn availability_view(
             chosen_at: 1_000,
             loading_since: Some(2_000),
             healthy_since: None,
+            restarted: None,
             hold: None,
             pin: None,
             footprint: BTreeMap::new(),

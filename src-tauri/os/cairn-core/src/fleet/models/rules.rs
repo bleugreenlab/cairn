@@ -20,6 +20,13 @@
 //! 4. Otherwise a pool with no batch work and no waiting request for its idle
 //!    window places its warm model, replacing residents that can give way.
 //!
+//! A resident whose engine fails after it had come healthy (the machine
+//! rebooted, the engine crashed or stopped answering) is restarted when a pin
+//! or a waiting request holds it, and otherwise lets its machines go; the next
+//! request acquires it again. A load that never came healthy is not retried
+//! on its own: it fails the requests waiting on it and, pinned, stands until
+//! it is started again by hand.
+//!
 //! A resident gives its machines up only when nothing waits on it, it is not
 //! pinned, not mid-load, its minimum residency has run and its idle window has
 //! passed since its last request: so between two models the loaded one keeps
@@ -213,6 +220,9 @@ pub struct Resident {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub healthy_since: Option<Ms>,
     pub why: Why,
+    /// Its latest start again after a failure, by placement or by hand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restarted: Option<Restart>,
 }
 
 impl Resident {
@@ -226,6 +236,79 @@ impl Resident {
             loading_since: None,
             healthy_since: None,
             why,
+            restarted: None,
+        }
+    }
+
+    /// Whether a failure at `at_ms` is behind its current attempt: from before
+    /// it was chosen or pinned, or one it was already started again from. A
+    /// failure behind it is no reason to hold back its start.
+    pub fn failure_behind(&self, at_ms: Ms, pin: Option<&Pin>) -> bool {
+        let since = pin.map_or(self.chosen_at, |pin| pin.at.max(self.chosen_at));
+        at_ms < since
+            || self
+                .restarted
+                .as_ref()
+                .is_some_and(|restart| at_ms <= restart.failed_at)
+    }
+
+    /// Start it again from the failure at `failed_at`: whatever comes back is
+    /// a new load.
+    pub fn restart(&mut self, failed_at: Ms, reason: &str, by: Option<String>, now: Ms) {
+        self.loading_since = None;
+        self.healthy_since = None;
+        self.restarted = Some(Restart {
+            at: now,
+            failed_at,
+            reason: reason.to_string(),
+            by,
+        });
+    }
+
+    /// The failure the act side reports for its current attempt, as `(at,
+    /// reason, was_healthy)`, when there is one.
+    fn current_failure<'p>(
+        &self,
+        phase: Option<&'p Phase>,
+        pin: Option<&Pin>,
+    ) -> Option<(Ms, &'p str, bool)> {
+        match phase {
+            Some(Phase::Failed {
+                at_ms,
+                reason,
+                was_healthy,
+            }) if !self.failure_behind(*at_ms, pin) => Some((*at_ms, reason, *was_healthy)),
+            _ => None,
+        }
+    }
+}
+
+/// A resident started again after it failed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Restart {
+    pub at: Ms,
+    /// When the failure it was started again from happened.
+    pub failed_at: Ms,
+    pub reason: String,
+    /// Who started it again by hand; `None` when placement did on its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+}
+
+impl Restart {
+    pub fn describe(&self, now: Ms) -> String {
+        let when = relative(self.at, now);
+        let failed = relative(self.failed_at, now);
+        match &self.by {
+            None => format!(
+                "restarted by placement {when}: its engine failed {failed} after it had been healthy ({})",
+                self.reason
+            ),
+            Some(by) => format!(
+                "started again by {by} {when} after it failed {failed} ({})",
+                self.reason
+            ),
         }
     }
 }
@@ -243,6 +326,11 @@ pub enum Left {
         by: DeploymentId,
     },
     LoadFailed {
+        reason: String,
+    },
+    /// Its engine failed after it had been healthy, and no pin or waiting
+    /// request held it to be started again.
+    Lost {
         reason: String,
     },
     /// Stopped by hand.
@@ -285,6 +373,9 @@ impl Departure {
             ),
             Left::Displaced { by } => format!("{model} gave its machines to {by} {when}"),
             Left::LoadFailed { reason } => format!("{model} failed to load {when}: {reason}"),
+            Left::Lost { reason } => format!(
+                "{model}'s engine failed {when} after it had been healthy, and nothing held it to start again: {reason}"
+            ),
             Left::Stopped { by } => format!("{model} was stopped by {by} {when}"),
             Left::Removed => format!("{model}'s deployment left the inventory {when}"),
         }
@@ -608,13 +699,37 @@ pub fn plan(state: &State, input: Input<'_>) -> Plan {
         false
     });
 
-    // What the act side reported about each resident since it was chosen.
+    // What the act side reported about each resident since it was chosen. A
+    // pin or a waiting request holds a resident whose engine died after it
+    // came healthy, so it is started again; one nothing holds lets its
+    // machines go.
+    let held: BTreeSet<&DeploymentId> = waiting
+        .iter()
+        .map(|r| &r.deployment)
+        .chain(input.pins.keys())
+        .collect();
     let mut failed: Vec<(DeploymentId, String)> = Vec::new();
+    let mut lost: Vec<(DeploymentId, String)> = Vec::new();
     let mut gone: Vec<DeploymentId> = Vec::new();
     for (id, resident) in residents.iter_mut() {
         if !input.catalog.contains_key(id) {
             gone.push(id.clone());
             continue;
+        }
+        match resident.current_failure(phase(id), input.pins.get(id)) {
+            Some((_, reason, false)) => {
+                failed.push((id.clone(), reason.to_string()));
+                continue;
+            }
+            Some((at_ms, reason, true)) if held.contains(id) => {
+                resident.restart(at_ms, reason, None, now);
+                continue;
+            }
+            Some((_, reason, true)) => {
+                lost.push((id.clone(), reason.to_string()));
+                continue;
+            }
+            None => {}
         }
         match phase(id) {
             // The load is timed from the head receiving the start, not from
@@ -624,10 +739,6 @@ pub fn plan(state: &State, input: Input<'_>) -> Plan {
             }
             Some(Phase::Healthy { since_ms, .. }) => {
                 resident.healthy_since.get_or_insert(*since_ms);
-            }
-            Some(Phase::Failed { at_ms, reason }) if *at_ms >= resident.chosen_at => {
-                failed.push((id.clone(), reason.clone()));
-                continue;
             }
             Some(Phase::Stopped { .. } | Phase::Stopping { .. } | Phase::Failed { .. }) => {
                 // Seen healthy, now gone: whatever comes back is a new load.
@@ -655,11 +766,25 @@ pub fn plan(state: &State, input: Input<'_>) -> Plan {
         &mut departures,
         now,
     );
-    // A pinned deployment's failure since the pin fails the requests waiting
-    // on it too; the pin keeps it resident and it is not restarted.
+    for (id, reason) in lost {
+        if let Some(resident) = residents.remove(&id) {
+            departures.push(Departure::of(&resident, Left::Lost { reason }, now));
+        }
+    }
+    // A pinned deployment's failed load since the pin fails the requests
+    // waiting on it too, resident or not yet (placement just started); the
+    // pin keeps it resident and it is not retried until started by hand.
     for (id, pin) in input.pins {
-        if let Some(Phase::Failed { at_ms, reason }) = phase(id) {
-            if *at_ms >= pin.at && !failed.iter().any(|(f, _)| f == id) {
+        if let Some(Phase::Failed {
+            at_ms,
+            reason,
+            was_healthy: false,
+        }) = phase(id)
+        {
+            let behind = residents
+                .get(id)
+                .map_or(*at_ms < pin.at, |r| r.failure_behind(*at_ms, Some(pin)));
+            if !behind && !failed.iter().any(|(f, _)| f == id) {
                 failed.push((id.clone(), reason.clone()));
             }
         }
@@ -749,6 +874,12 @@ pub fn plan(state: &State, input: Input<'_>) -> Plan {
             now,
         );
         resident.chosen_at = pin.at.min(now);
+        // Placement taking up a pin it already held before it started (the
+        // orch's own machine rebooted under the model): an engine that died
+        // after it came healthy is started again, as for a resident.
+        if let Some((at_ms, reason, true)) = resident.current_failure(phase(id), Some(pin)) {
+            resident.restart(at_ms, reason, None, now);
+        }
         residents.insert(id.clone(), resident);
     }
 
@@ -996,10 +1127,11 @@ pub fn plan(state: &State, input: Input<'_>) -> Plan {
         if !input.catalog.get(id).is_some_and(|a| a.pool.is_some()) {
             continue;
         }
-        let chosen_at = input.pins.get(id).map_or(resident.chosen_at, |pin| pin.at);
         let start = match phase(id) {
             None | Some(Phase::Stopped { .. }) => true,
-            Some(Phase::Failed { at_ms, .. }) => *at_ms < chosen_at,
+            Some(Phase::Failed { at_ms, .. }) => {
+                resident.failure_behind(*at_ms, input.pins.get(id))
+            }
             Some(_) => false,
         };
         if start && in_the_way_of(&resident.machines).is_empty() {

@@ -533,6 +533,103 @@ fn a_pinned_deployment_is_started_but_a_failure_since_the_pin_stands() {
         matches!(h.state_of(1), RequestState::Failed { reason, .. } if reason.contains("since the pin"))
     );
 }
+
+/// A pin is a standing lease (tenet 1321): an engine that dies under a pinned
+/// model that had come healthy is started again, and what waits on it waits
+/// for the restart instead of failing. A load that then fails still stands.
+#[test]
+fn a_pinned_resident_whose_engine_dies_is_started_again() {
+    let mut h = Harness::new();
+    h.pins.insert(
+        d("dsv4f-tp2"),
+        Pin {
+            holder: "operator".into(),
+            at: 0,
+        },
+    );
+    h.tick(0);
+    h.phases.insert(d("dsv4f-tp2"), healthy(MIN));
+    h.tick(2 * MIN);
+    h.phases.insert(
+        d("dsv4f-tp2"),
+        died(3 * MIN, "it stopped answering its health check"),
+    );
+    h.requests.push(request(1, "dsv4f-tp2", 3 * MIN));
+    let plan = h.tick(4 * MIN);
+    assert_eq!(plan.starts, [d("dsv4f-tp2")]);
+    assert_eq!(h.residents(), ["dsv4f-tp2"]);
+    assert_eq!(h.state_of(1), &RequestState::Waiting);
+    assert_eq!(h.wait(1), &Wait::Starting);
+    let restart = h.state.residents[&d("dsv4f-tp2")]
+        .restarted
+        .clone()
+        .expect("the restart is recorded");
+    assert_eq!(
+        (restart.at, restart.failed_at, restart.by),
+        (4 * MIN, 3 * MIN, None)
+    );
+    assert!(
+        h.state.residents[&d("dsv4f-tp2")].healthy_since.is_none(),
+        "what comes back is a new load"
+    );
+
+    h.phases.insert(d("dsv4f-tp2"), starting(5 * MIN));
+    assert!(h.tick(5 * MIN).starts.is_empty());
+    h.phases
+        .insert(d("dsv4f-tp2"), failed(6 * MIN, "out of memory"));
+    let plan = h.tick(6 * MIN);
+    assert!(plan.starts.is_empty(), "a failed load is not retried");
+    assert!(
+        matches!(h.state_of(1), RequestState::Failed { reason, .. } if reason.contains("out of memory"))
+    );
+}
+
+/// The 12-05 incident: the orch's own machine rebooted under a pinned model,
+/// so placement starts with an empty book, a pin from before, and an engine
+/// that died after it had come healthy. It starts it again on its first pass.
+#[test]
+fn placement_starting_on_a_pinned_model_whose_engine_died_starts_it_again() {
+    let mut h = Harness::new();
+    h.pins.insert(
+        d("dsv4f-tp2"),
+        Pin {
+            holder: "cairn://p/cairn/models".into(),
+            at: 0,
+        },
+    );
+    h.phases.insert(
+        d("dsv4f-tp2"),
+        died(10 * MIN, "it stopped answering its health check"),
+    );
+    h.requests.push(request(1, "dsv4f-tp2", 11 * MIN));
+    let plan = h.tick(11 * MIN);
+    assert_eq!(plan.starts, [d("dsv4f-tp2")]);
+    assert_eq!(h.state_of(1), &RequestState::Waiting);
+}
+
+/// An engine that dies under a model nothing holds lets its machines go,
+/// saying so, and the next request acquires it again.
+#[test]
+fn an_unheld_resident_whose_engine_dies_lets_its_machines_go() {
+    let mut h = Harness::with_loaded("qwen36-fast");
+    h.phases
+        .insert(d("qwen36-fast"), died(MIN, "its engine is gone"));
+    let plan = h.tick(MIN);
+    assert!(h.residents().is_empty());
+    assert!(plan.starts.is_empty());
+    assert_eq!(
+        h.left(),
+        [(
+            "qwen36-fast",
+            &Left::Lost {
+                reason: "its engine is gone".into()
+            }
+        )]
+    );
+    h.requests.push(request(1, "qwen36-fast", 2 * MIN));
+    let plan = h.tick(2 * MIN);
+    assert_eq!(plan.starts, [d("qwen36-fast")]);
+}
 #[test]
 fn the_loaded_model_keeps_its_machines_until_its_idle_window_ends() {
     let mut h = Harness::with_loaded("dsv4f-tp2");
@@ -714,6 +811,7 @@ fn a_request_names_a_real_model_and_is_never_served_by_another() {
             loading_since: None,
             healthy_since: Some(0),
             why: Why::Adopted,
+            restarted: None,
         },
     )]);
     assert_eq!(
@@ -762,6 +860,7 @@ fn a_request_for_a_verb_goes_only_to_a_deployment_that_serves_it() {
             loading_since: None,
             healthy_since: Some(0),
             why: Why::Adopted,
+            restarted: None,
         },
     )]);
     assert_eq!(

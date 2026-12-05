@@ -2200,7 +2200,8 @@ pub(crate) mod tests {
             failed,
             Phase::Failed {
                 at_ms: 5_000,
-                reason: "the start command exited 127: not found".into()
+                reason: "the start command exited 127: not found".into(),
+                was_healthy: false,
             }
         );
         assert!(!failed.reserves(), "a failed start frees its machines");
@@ -2818,7 +2819,8 @@ pub(crate) mod tests {
             failed,
             Phase::Failed {
                 at_ms: 441_000,
-                reason: "it stopped answering its health check".into()
+                reason: "it stopped answering its health check".into(),
+                was_healthy: true,
             }
         );
         assert!(!failed.reserves(), "both Sparks are released");
@@ -2842,7 +2844,7 @@ pub(crate) mod tests {
         assert_eq!(phase(&db, DSV4F).await.label(), "starting");
         heads.attach(SP1, 110, 0);
         tick(&db, &heads, &mut probes, 15_000).await.unwrap();
-        let Phase::Failed { at_ms, reason } = phase(&db, DSV4F).await else {
+        let Phase::Failed { at_ms, reason, .. } = phase(&db, DSV4F).await else {
             panic!("the start failed");
         };
         assert_eq!(at_ms, 15_000);

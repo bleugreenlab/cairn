@@ -94,6 +94,12 @@ pub enum Phase {
     Failed {
         at_ms: i64,
         reason: String,
+        /// It had come healthy before it failed: the engine of a model that
+        /// was serving died or stopped answering, rather than a start that
+        /// never got there. Placement restarts a held resident that failed
+        /// so; a failed load stands until something asks for it again.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        was_healthy: bool,
     },
 }
 
@@ -268,6 +274,7 @@ pub fn observe(current: &Phase, observation: Observation, now_ms: i64) -> Option
         ) => Some(Phase::Failed {
             at_ms: now_ms,
             reason,
+            was_healthy: false,
         }),
         // A reserving start whose model already answers is adopted as it
         // stands, rather than waiting for memory the model itself is using.
@@ -292,12 +299,14 @@ pub fn observe(current: &Phase, observation: Observation, now_ms: i64) -> Option
             Some(Phase::Failed {
                 at_ms: now_ms,
                 reason,
+                was_healthy: matches!(current, Phase::Healthy { .. }),
             })
         }
         (Phase::Starting { .. } | Phase::Stopping { .. }, O::Report(Report::Failed { reason })) => {
             Some(Phase::Failed {
                 at_ms: now_ms,
                 reason,
+                was_healthy: false,
             })
         }
         (Phase::Stopping { .. }, O::Report(Report::Stopped)) => {
@@ -314,6 +323,7 @@ pub fn observe(current: &Phase, observation: Observation, now_ms: i64) -> Option
         (Phase::Healthy { .. }, O::Probed { healthy: false }) => Some(Phase::Failed {
             at_ms: now_ms,
             reason: "it stopped answering its health check".into(),
+            was_healthy: true,
         }),
         _ => None,
     }
@@ -667,7 +677,8 @@ mod tests {
             gone,
             Phase::Failed {
                 at_ms: T0 + 2,
-                reason: "it stopped answering its health check".into()
+                reason: "it stopped answering its health check".into(),
+                was_healthy: true,
             }
         );
         assert_eq!(
@@ -732,8 +743,10 @@ mod tests {
             failed,
             Phase::Failed {
                 at_ms: T0 + 9_000,
-                reason: "its engine is gone".into()
-            }
+                reason: "its engine is gone".into(),
+                was_healthy: false,
+            },
+            "a load that never came healthy"
         );
         assert_eq!(
             finished_load(&starting(), &failed),
@@ -746,6 +759,16 @@ mod tests {
             load_ms: Some(1),
         };
         let failed = observe(&healthy, lost(), T0 + 9_000).unwrap();
+        assert!(
+            matches!(
+                failed,
+                Phase::Failed {
+                    was_healthy: true,
+                    ..
+                }
+            ),
+            "an engine that died under a serving model"
+        );
         assert_eq!(
             finished_load(&healthy, &failed),
             None,
@@ -922,6 +945,12 @@ mod tests {
             Phase::Failed {
                 at_ms: 5,
                 reason: "r".into(),
+                was_healthy: false,
+            },
+            Phase::Failed {
+                at_ms: 6,
+                reason: "r".into(),
+                was_healthy: true,
             },
         ] {
             let json = serde_json::to_string(&phase).unwrap();

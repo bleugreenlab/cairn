@@ -554,7 +554,7 @@ impl Sources<'_> {
                 (RunningState::Loading, Some(loading(*since_ms)), None)
             }
             Some(Phase::Stopping { .. }) => (RunningState::Stopping, None, None),
-            Some(Phase::Failed { at_ms, reason })
+            Some(Phase::Failed { at_ms, reason, .. })
                 if resident.is_none() && self.now - at_ms < FAILED_SHOWN_MS =>
             {
                 (RunningState::Failed, None, Some(reason.clone()))
@@ -2050,6 +2050,7 @@ deployments:
             chosen_at,
             loading_since: None,
             healthy_since: None,
+            restarted: None,
             hold: None,
             pin: None,
             footprint: BTreeMap::new(),
