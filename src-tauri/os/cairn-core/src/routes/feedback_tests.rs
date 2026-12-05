@@ -829,7 +829,7 @@ async fn every_malformed_label_is_refused_by_name() {
         ),
         (
             json!({"event": event(structural), "verdict": "not_mine"}),
-            "has no dispatched decision routing",
+            "has no dispatched routing",
         ),
         (
             json!({"event": "cairn://p/cairn/events/999", "verdict": "not_mine"}),
@@ -1371,7 +1371,7 @@ async fn a_label_without_surviving_route_identity_is_refused_instead_of_guessing
     )
     .await
     .unwrap_err();
-    assert!(error.contains("no dispatched decision routing"), "{error}");
+    assert!(error.contains("no dispatched routing"), "{error}");
 }
 
 fn two_questions(first: &str, second: &str) -> String {
@@ -1679,4 +1679,57 @@ async fn deleted_route_needs_historical_fired_thread_evidence_not_just_charter_o
     assert_eq!(all[0].event_id, delivered);
     assert_ne!(all[0].event_id, refused);
     assert_eq!(all[0].recipient_thread.as_deref(), Some(DEVOPS));
+}
+
+#[tokio::test]
+async fn decision_free_delivery_supports_feedback_and_reroutes_without_model_attribution() {
+    let orch = orchestrator().await;
+    let id = fact(&orch, 1, T0, route_state::DONE, "ambient").await;
+    firing_for_route(
+        &orch,
+        "fact-owner",
+        "channel_message",
+        id,
+        "[]",
+        "message",
+        DEVOPS,
+    )
+    .await;
+    write(
+        &orch,
+        Some("r-devops"),
+        json!({"event": id, "verdict": "not_mine"}),
+    )
+    .await
+    .unwrap();
+    let delivery = row(&orch, id, Some(DEVOPS)).await;
+    assert_eq!(delivery.outcome, "delivered");
+    assert!(delivery.decision_node.is_empty());
+    assert!(delivery.question.is_empty());
+    assert!(delivery.pick.is_none());
+    assert!(delivery.probability.is_none());
+    assert!(delivery.measured_by.is_none());
+    assert!(delivery.revision.is_none());
+    sweep_once(&orch, T0 + 60).await.unwrap();
+    assert_eq!(rows(&orch).await.len(), 1);
+    for _ in 0..2 {
+        write(
+            &orch,
+            Some("r-devops"),
+            json!({"event": id, "verdict": "reroute", "to": DOCS}),
+        )
+        .await
+        .unwrap();
+    }
+    let messages = thread_messages(&orch, "t-docs").await;
+    assert_eq!(messages.len(), 1);
+    assert!(messages[0]
+        .1
+        .contains("originally Route delivery: fact-owner"));
+    assert!(!messages[0].1.contains("Decision:"));
+    assert!(messages[0].1.ends_with("message 1"));
+    assert_eq!(
+        row(&orch, id, Some(DEVOPS)).await.verdict.as_deref(),
+        Some("reroute")
+    );
 }

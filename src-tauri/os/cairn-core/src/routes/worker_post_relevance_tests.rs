@@ -1366,3 +1366,83 @@ async fn a_client_is_refused_outside_its_profile_with_a_tool_result() {
         .unwrap_or(0);
     assert!(journaled >= 3, "refusals are journaled: {journaled}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_parent_facts_route_without_deciding_and_other_parents_classify() {
+    let (orch, server) = workspace(vec![
+        choice_reply("devops", &[("devops", 0.82)]),
+        choice_reply("devops", &[("devops", 0.82)]),
+    ])
+    .await;
+    orch.db
+        .local
+        .execute_batch(
+            "INSERT INTO issues(id,project_id,number,title,parent_thread_id,created_at,updated_at)
+         VALUES('owned','p',42,'Owned','t-docs',1,1);
+         INSERT INTO issues(id,project_id,number,title,parent_issue_id,created_at,updated_at)
+         VALUES('child','p',43,'Child','owned',1,1);
+         INSERT INTO issues(id,project_id,number,title,created_at,updated_at)
+         VALUES('orphan','p',44,'Orphan',1,1);",
+        )
+        .await
+        .unwrap();
+    for home in [
+        "cairn://p/cairn/42/1/builder",
+        "cairn://p/cairn/42/1/builder/task/explore",
+    ] {
+        let published = publish(&orch, Some("p"), UNADDRESSED, agent(home)).await;
+        assert_eq!(
+            server.calls(),
+            0,
+            "an ownership fact must never invoke the decider"
+        );
+        assert_eq!(published.fields()["owningThread"], "cairn://p/cairn/docs");
+        assert_eq!(published.fields()["authorIssue"], "cairn://p/cairn/42");
+        let messages = thread_messages(&orch).await;
+        assert!(messages
+            .iter()
+            .all(|(thread, _, body)| thread == "docs" && body.contains("cairn://p/cairn/42")));
+        assert!(firings(&orch).await.iter().all(|f| f
+            .transforms_json
+            .as_deref()
+            .is_none_or(|history| history == "[]")));
+        let request = McpCallbackRequest {
+            answer_bound_ms: None,
+            thread_id: None,
+            cwd: "/tmp".into(),
+            run_id: Some("r-docs".into()),
+            tool: "change".into(),
+            payload: json!({}),
+            tool_use_id: None,
+            origin: None,
+        };
+        let item = ChangeItem {
+            target: cairn_uri::build_project_event_feedback_uri(PROJECT),
+            mode: ChangeMode::Append,
+            payload: Some(json!({"event": published.event(), "verdict": "not_mine"})),
+        };
+        crate::resources::mutations::dispatch_resource_change(&orch, &request, 0, &item, false)
+            .await
+            .unwrap_or_else(|failure| panic!("fact delivery can be declined: {}", failure.error));
+    }
+    for (number, calls) in [(43, 1), (44, 2)] {
+        let published = publish(
+            &orch,
+            Some("p"),
+            UNADDRESSED,
+            agent(&format!("cairn://p/cairn/{number}/1/builder")),
+        )
+        .await;
+        assert_eq!(published.fields()["hasOwningThread"], false);
+        assert!(!published.fields().contains_key("owningThread"));
+        assert_eq!(server.calls(), calls);
+    }
+    assert_eq!(
+        thread_messages(&orch)
+            .await
+            .iter()
+            .filter(|(thread, _, _)| thread == "devops")
+            .count(),
+        2
+    );
+}

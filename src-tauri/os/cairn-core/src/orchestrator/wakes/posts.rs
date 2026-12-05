@@ -45,7 +45,7 @@ use crate::resources::posts::{
     find_post_comment, render_comment, render_post, PostContext, PostForm,
 };
 use crate::routes::{Mint, RouteFact};
-use crate::storage::LocalDb;
+use crate::storage::{LocalDb, RowExt};
 
 /// The fact source a new post is minted on.
 pub const POST_CREATED: &str = "post_created";
@@ -177,6 +177,48 @@ pub async fn mint_post_created(
     }
     if let Some(author) = principal_home(&post.author) {
         fields.insert("author".into(), Value::String(author));
+    }
+    // The author's issue coordinate also covers delegated tasks. Only the
+    // direct parent-thread edge owns the post; do not climb issue ancestry.
+    let issue = match principal_home(&post.author)
+        .as_deref()
+        .and_then(cairn_uri::parse_uri)
+    {
+        Some(CairnResource::Node {
+            project, number, ..
+        })
+        | Some(CairnResource::Task {
+            project, number, ..
+        }) => Some((project, number)),
+        _ => None,
+    };
+    let mut owning_thread = None;
+    if let Some((project, number)) = issue {
+        let owning_db = orch.db.for_project(&project).await;
+        let owner = owning_db
+            .query_opt(
+                "SELECT t.name, p.key FROM issues i JOIN projects p ON p.id = i.project_id
+             LEFT JOIN threads t ON t.id = i.parent_thread_id
+             WHERE p.key = ?1 AND i.number = ?2",
+                (project.clone(), number),
+                |row| Ok((row.opt_text(0)?, row.text(1)?)),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        if let Some((thread, key)) = owner {
+            fields.insert(
+                "authorIssue".into(),
+                Value::String(cairn_uri::build_issue_uri(&key, number)),
+            );
+            owning_thread = thread.map(|name| cairn_uri::build_thread_uri(&key, &name));
+        }
+    }
+    fields.insert(
+        "hasOwningThread".into(),
+        Value::Bool(owning_thread.is_some()),
+    );
+    if let Some(thread) = owning_thread {
+        fields.insert("owningThread".into(), Value::String(thread));
     }
     if let Some(title) = &post.title {
         fields.insert("title".into(), Value::String(title.clone()));

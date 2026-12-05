@@ -1,6 +1,11 @@
 use super::*;
 use crate::jj::NamespaceRefs;
 
+#[test]
+fn production_holds_reclaimed_objects_for_five_minutes() {
+    assert_eq!(RECLAIM_SETTLE, Duration::from_secs(5 * 60));
+}
+
 fn census(keep: u64, packed_bytes: u64) -> RefStoreCensus {
     let mut census = RefStoreCensus {
         packed_bytes,
@@ -300,6 +305,10 @@ mod pass {
     use std::sync::Arc;
     use tempfile::TempDir;
 
+    /// These run the real reclaim without holding its set-aside objects for
+    /// production's five minutes; no writer races a fixture's store.
+    const TEST_SETTLE: Duration = Duration::ZERO;
+
     struct Fixture {
         _temp: TempDir,
         orch: Orchestrator,
@@ -449,7 +458,7 @@ mod pass {
         fx.create_ref(&format!("refs/cairn/rescued/old/{old_ms}"));
         fx.create_ref(&format!("refs/cairn/rescued/new/{now_ms}"));
 
-        prune(&fx.orch, &fx.project).await;
+        prune(&fx.orch, &fx.project, TEST_SETTLE).await;
 
         let (outcome, removed) = fx.last_prune().await;
         assert_eq!(outcome, "ok");
@@ -524,7 +533,7 @@ mod pass {
             "precondition: the stray commit is visible"
         );
 
-        prune(&fx.orch, &fx.project).await;
+        prune(&fx.orch, &fx.project, TEST_SETTLE).await;
 
         assert_eq!(fx.last_prune().await.0, "ok");
         assert_eq!(visible(&stray), "", "the unreferenced commit is hidden");
@@ -554,7 +563,7 @@ mod pass {
             .await
             .unwrap();
 
-        prune(&fx.orch, &fx.project).await;
+        prune(&fx.orch, &fx.project, TEST_SETTLE).await;
 
         assert_eq!(
             fx.last_prune().await.0,
@@ -575,7 +584,7 @@ mod pass {
             return;
         };
         std::fs::write(fx.repo.join(".git/index.lock"), "").unwrap();
-        prune(&fx.orch, &fx.project).await;
+        prune(&fx.orch, &fx.project, TEST_SETTLE).await;
         assert_eq!(fx.last_prune().await.0, "skipped:operator-git-busy");
     }
 
@@ -622,7 +631,7 @@ mod pass {
             .await
             .unwrap();
 
-        run_pass(&fx.orch).await;
+        run_pass_with_settle(&fx.orch, TEST_SETTLE).await;
 
         assert!(!fx.has_ref("refs/cairn/checks/left-behind"));
         assert!(fx.has_ref("refs/cairn/checks/recovery-held-by-a-batch"));
@@ -827,7 +836,7 @@ mod pass {
         set_prune_confirmed(&fx.orch.db.local, "p-refs", &fx.project.store, false)
             .await
             .unwrap();
-        run_pass(&fx.orch).await;
+        run_pass_with_settle(&fx.orch, TEST_SETTLE).await;
         assert_eq!(sample_count(&fx, "measure").await, 1);
         assert_eq!(sample_count(&fx, "prune").await, 0, "opted out");
         assert!(fx.has_ref(&expired));
@@ -838,7 +847,7 @@ mod pass {
             .execute("DELETE FROM ref_store_maintenance", ())
             .await
             .unwrap();
-        run_pass(&fx.orch).await;
+        run_pass_with_settle(&fx.orch, TEST_SETTLE).await;
         assert_eq!(sample_count(&fx, "prune").await, 1, "pruned by default");
         assert_eq!(fx.last_prune().await.0, "ok");
         assert!(!fx.has_ref(&expired));
@@ -852,7 +861,7 @@ mod pass {
             Some(reclaim.started_at)
         );
 
-        run_pass(&fx.orch).await;
+        run_pass_with_settle(&fx.orch, TEST_SETTLE).await;
         assert_eq!(
             sample_count(&fx, "prune").await,
             1,

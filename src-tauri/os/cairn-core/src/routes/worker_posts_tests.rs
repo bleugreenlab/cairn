@@ -645,6 +645,8 @@ async fn the_wake_carries_the_writing_and_the_row_holds_no_body() {
         vec![
             "addressed",
             "author",
+            "authorIssue",
+            "hasOwningThread",
             "mentions",
             "postUri",
             "project",

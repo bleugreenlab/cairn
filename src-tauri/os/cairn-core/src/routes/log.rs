@@ -306,6 +306,9 @@ pub async fn hydrate(orch: &Orchestrator, row: &FactRow) -> Result<Hydrated, Str
             .insert("text".into(), Value::String(inbound.text));
     }
     if row.source == crate::orchestrator::wakes::POST_CREATED {
+        let has_owner = fact.fields.contains_key("owningThread");
+        fact.fields
+            .insert("hasOwningThread".into(), Value::Bool(has_owner));
         // The same bounded rendering a post wake carries, title included. A
         // post deleted since its row was minted leaves `text` unbound rather
         // than failing the row: its stored fields still match, and whatever

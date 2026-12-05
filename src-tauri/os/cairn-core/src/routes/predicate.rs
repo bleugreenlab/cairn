@@ -419,6 +419,7 @@ fn fields(entries: &[(&'static str, FieldKind, bool)]) -> HashMap<&'static str, 
 /// delivery targets and are not listed.
 const ADDRESS_FIELDS: &[(&str, &str, AddressKind)] = &[
     ("attention", "detailUri", AddressKind::Target),
+    ("post_created", "owningThread", AddressKind::Target),
     ("channel_message", "target", AddressKind::Target),
     ("channel_message", "conversation", AddressKind::Conversation),
 ];
@@ -521,6 +522,9 @@ impl Default for FactRegistry {
                 ("camp", Scalar, STORED),
                 ("mentions", List, STORED),
                 ("addressed", Scalar, STORED),
+                ("authorIssue", Scalar, STORED),
+                ("owningThread", Scalar, STORED),
+                ("hasOwningThread", Scalar, STORED),
                 ("text", Scalar, HYDRATED),
             ]),
         };

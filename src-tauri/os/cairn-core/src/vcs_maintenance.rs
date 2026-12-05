@@ -248,6 +248,12 @@ pub(crate) struct ProjectStore {
 }
 
 pub(crate) async fn run_pass(orch: &Orchestrator) {
+    run_pass_with_settle(orch, RECLAIM_SETTLE).await;
+}
+
+/// One pass over every store, with a reclaim's set-aside objects held for
+/// `settle` before they are dropped.
+pub(crate) async fn run_pass_with_settle(orch: &Orchestrator, settle: Duration) {
     for project in project_stores(orch).await {
         retire_unheld_check_refs(&project).await;
         let started = unix_now();
@@ -275,7 +281,7 @@ pub(crate) async fn run_pass(orch: &Orchestrator) {
             PruneGate::AwaitingConfirmation => record_awaiting_confirmation(db, &project).await,
             PruneGate::Open => {
                 if prune_is_due(&census, last_ok, unix_now()) {
-                    prune(orch, &project).await;
+                    prune(orch, &project, settle).await;
                 }
             }
         }
@@ -791,8 +797,9 @@ impl CairnRefSweep {
     }
 }
 
-/// Run one prune of `project`'s store and record it.
-pub(crate) async fn prune(orch: &Orchestrator, project: &ProjectStore) {
+/// Run one prune of `project`'s store and record it. A reclaim holds the
+/// objects it sets aside for `settle` ([`RECLAIM_SETTLE`] in production).
+pub(crate) async fn prune(orch: &Orchestrator, project: &ProjectStore, settle: Duration) {
     let started = unix_now();
     let mut report = PruneReport::default();
     // A truncation refused by a live foreign workspace leaves the refs swept
@@ -801,7 +808,7 @@ pub(crate) async fn prune(orch: &Orchestrator, project: &ProjectStore) {
     // still counts as swept, so a reclaim that keeps failing (a full repack
     // needs about the store's size in free disk) is retried at the next daily
     // prune rather than re-running the whole prune every hour.
-    let outcome = match run_prune(orch, project, &mut report).await {
+    let outcome = match run_prune(orch, project, &mut report, settle).await {
         Ok(()) => match (
             &report.truncation_refusal,
             &report.collection_deferred,
@@ -827,6 +834,7 @@ async fn run_prune(
     orch: &Orchestrator,
     project: &ProjectStore,
     report: &mut PruneReport,
+    settle: Duration,
 ) -> Result<(), String> {
     let store = project.store.clone();
     let git_dir = crate::jj::store_git_dir(&store)
@@ -977,7 +985,7 @@ async fn run_prune(
                         crate::jj::reclaim_unreachable_objects(
                             &git_dir,
                             SystemTime::now() - RETENTION,
-                            RECLAIM_SETTLE,
+                            settle,
                         )
                     }
                 })

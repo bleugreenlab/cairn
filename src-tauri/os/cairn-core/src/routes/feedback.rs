@@ -477,6 +477,43 @@ pub(crate) fn outcome_rows(
             );
         }
     }
+    // A successful thread message is evidence of delivery even when no
+    // routing decision was made. Empty decision identity fields mean absent,
+    // not a synthetic decision or question.
+    for firing in firings {
+        if !decisions(std::slice::from_ref(firing)).is_empty() {
+            continue;
+        }
+        for recipient in delivered_threads(std::slice::from_ref(firing)) {
+            if rows.iter().any(|row| {
+                row.route_id == firing.route_id
+                    && row.decision_node.is_empty()
+                    && row.question.is_empty()
+                    && row.recipient_thread.as_ref() == Some(&recipient)
+            }) {
+                continue;
+            }
+            rows.push(NewRouteFeedback {
+                project_key: project_key.to_string(),
+                event_id: fact.id,
+                route_id: firing.route_id.clone(),
+                decision_node: String::new(),
+                question: String::new(),
+                question_text: None,
+                source: fact.source.clone(),
+                recipient_thread: Some(recipient),
+                outcome: "delivered".into(),
+                pick: None,
+                probability: None,
+                measured_by: None,
+                revision: None,
+                picks_json: None,
+                addresses_from: addresses_from::FIRINGS.to_string(),
+                event_at: event_at(fact),
+                swept_at: now,
+            });
+        }
+    }
     rows
 }
 
@@ -1289,10 +1326,8 @@ pub(crate) async fn apply_label(
     .await
     .map_err(|e| e.to_string())?;
     let produced = rows_for(&project_key, &fact, &firings, &routes, now);
-    if decisions(&firings).is_empty() && existing.is_empty() {
-        return Err(format!(
-            "{event} has no dispatched decision routing to label."
-        ));
+    if produced.is_empty() && existing.is_empty() {
+        return Err(format!("{event} has no dispatched routing to label."));
     }
     let own_delivery = labeller.thread_uri().is_some_and(|uri| {
         existing
@@ -1393,7 +1428,12 @@ pub(crate) async fn apply_label(
                     let text = hydrated.fact.fields.get("text").or_else(|| hydrated.fact.fields.get("body"))
                         .and_then(Value::as_str).map(str::to_owned)
                         .or(hydrated.fact.summary).unwrap_or_else(|| fact.record_ref.clone());
-                    let body = format!("Re-routed from {from} (event {event}): originally Decision: {}\n\n{text}", original_citations(&firings, row));
+                    let attribution = if row.decision_node.is_empty() && row.question.is_empty() {
+                        format!("Route delivery: {}", row.route_id)
+                    } else {
+                        format!("Decision: {}", original_citations(&firings, row))
+                    };
+                    let body = format!("Re-routed from {from} (event {event}): originally {attribution}\n\n{text}");
                     crate::mcp::handlers::messages::append_thread_message(orch, request, &project_key, target_id, &body).await?;
                     delivered = format!(" Delivered the original message to {target_uri}.");
                 }
