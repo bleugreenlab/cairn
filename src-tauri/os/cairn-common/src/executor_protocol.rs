@@ -10570,6 +10570,11 @@ pub struct LearnedResourceEstimate {
 /// publications unchanged; no placement gate is needed. Roll out the runner
 /// first, then executors.
 /// Older executors: gated by [`PeerFeature::HealthOnlyUpdate`].
+///
+/// cairn/8206 does not move the number. Storage guard freshness excludes idle
+/// periods and admission waits for fresh inventory and root probes. This is
+/// executor-local sampling and latch bookkeeping; no wire shape or peer
+/// interpretation changes.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 189;
 
 /// The version `build.rs` derived from the paragraphs above
