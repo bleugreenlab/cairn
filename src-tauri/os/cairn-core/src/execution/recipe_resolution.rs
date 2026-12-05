@@ -1153,7 +1153,7 @@ mod tests {
                 .as_secs()
                 + 60;
             env.db
-                .execute_script(&format!(
+                .execute_script(format!(
                     "UPDATE jobs SET status='running' WHERE id='{job}';
                      INSERT INTO runs(id, project_id, issue_id, job_id, status, created_at, updated_at)
                        VALUES('reporter-run','p','i4','{job}','live',{live},{live});
