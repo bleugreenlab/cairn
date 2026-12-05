@@ -3835,3 +3835,117 @@ async fn question_resource_patch_requires_a_caller_instead_of_impersonating_the_
     .await
     .expect_err("a resource patch needs a caller, not the addressed node's identity");
 }
+
+#[tokio::test]
+async fn issue_message_cc_keeps_channel_delivery_and_uses_direct_recipients() {
+    let orch = seeded_orch().await;
+    let (number, job, _) = seed_running_node(&orch).await;
+    let project_id = crate::mcp::handlers::run_context::project_id_by_key(&orch.db.local, "cairn")
+        .await
+        .unwrap();
+    let (_, cc_job, _) = seed_thread_session_run(&orch, &project_id, "hillclimbing").await;
+    let (_, other_job, _) = seed_thread_session_run(&orch, &project_id, "other").await;
+    let target = format!("cairn://p/cairn/{number}/messages");
+    let cc = serde_json::json!(["cairn://p/cairn/hillclimbing", "cairn://p/cairn/other"]);
+    apply(
+        &orch,
+        &change_item(
+            &target,
+            ChangeMode::Append,
+            Some(serde_json::json!({
+                "content": "channel and cc", "cc": cc, "urgency": "passive"
+            })),
+        ),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        orch.db
+            .local
+            .query_opt_i64(
+                "SELECT COUNT(*) FROM messages WHERE content = 'channel and cc'",
+                (),
+            )
+            .await
+            .unwrap(),
+        Some(2)
+    );
+    let notices = crate::messages::side_channel::peek_pending_side_channel_for_job_async(
+        &orch.db.local,
+        &job,
+    )
+    .await
+    .unwrap();
+    assert!(notices
+        .iter()
+        .any(|notice| notice.content.contains("channel and cc")));
+    for recipient in [&cc_job, &other_job] {
+        assert_eq!(orch.db.local.query_opt_i64(
+            "SELECT COUNT(*) FROM message_recipients mr JOIN messages m ON m.id = mr.message_id WHERE mr.recipient_job_id = ?1 AND m.content = 'channel and cc'",
+            (recipient.clone(),),
+        ).await.unwrap(), Some(1));
+    }
+
+    let message_id = orch
+        .db
+        .local
+        .query_one(
+            "SELECT id FROM messages WHERE channel_type = 'direct' AND content = 'channel and cc'",
+            (),
+            |row| crate::storage::RowExt::text(row, 0),
+        )
+        .await
+        .unwrap();
+    let message = crate::messages::db::get_message_by_id_async(&orch.db.local, &message_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        message.urgency,
+        Some(crate::messages::queued::DeliveryUrgency::Passive)
+    );
+    for (reader, other) in [
+        (&cc_job, "cairn://p/cairn/other"),
+        (&other_job, "cairn://p/cairn/hillclimbing"),
+    ] {
+        let rendered = cairn_attention::message_render::render_direct_message(&message, reader);
+        assert!(
+            rendered.contains(&format!("also sent to {other}")),
+            "{rendered}"
+        );
+    }
+
+    // Invalid cc refuses before either the board or direct stream changes.
+    let invalid = serde_json::json!({"content": "must not apply", "cc": ["not-an-address"]});
+    let issue_error = apply(
+        &orch,
+        &change_item(&target, ChangeMode::Append, Some(invalid.clone())),
+    )
+    .await
+    .unwrap_err()
+    .error;
+    let node_error = apply(
+        &orch,
+        &change_item(
+            &format!("cairn://p/cairn/{number}/1/builder/messages"),
+            ChangeMode::Append,
+            Some(invalid),
+        ),
+    )
+    .await
+    .unwrap_err()
+    .error;
+    assert_eq!(issue_error, node_error);
+    assert_eq!(
+        orch.db
+            .local
+            .query_opt_i64(
+                "SELECT COUNT(*) FROM messages WHERE content = 'must not apply'",
+                (),
+            )
+            .await
+            .unwrap(),
+        Some(0)
+    );
+}

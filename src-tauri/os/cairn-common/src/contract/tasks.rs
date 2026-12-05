@@ -142,7 +142,7 @@ pub(crate) const TASK_MESSAGES_CONTRACT: ResourceContract =
         mutations: &[MutationSpec {
             mode: ChangeMode::Append,
             required: &[CONTENT],
-            optional: &[MESSAGE_URGENCY, ESCALATE, MESSAGE_CC],
+            optional: DIRECT_MESSAGE_OPTIONS,
             label: "send direct message",
             example: "write({changes:[{target:\"cairn://p/PROJECT/NUMBER/EXEC/NODE/task/NAME/messages\",mode:\"append\",payload:{content:\"...\",cc:[\"cairn://p/PROJECT/NUMBER/EXEC/NODE\"]}}]})",
         }],

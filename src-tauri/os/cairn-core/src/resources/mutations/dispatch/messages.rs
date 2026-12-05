@@ -17,47 +17,29 @@ pub(super) async fn dispatch(
     resource: &CairnResource,
 ) -> ResourceMutationResult<Option<String>> {
     let summary = match (resource, item.mode) {
-        (CairnResource::ProjectMessages { project }, ChangeMode::Append) => {
+        (CairnResource::ProjectMessages { project }, ChangeMode::Append)
+        | (CairnResource::IssueMessages { project, .. }, ChangeMode::Append) => {
             let payload = append_payload(index, item)?;
             let content = payload_non_empty_str(payload, "content", &[])
                 .ok_or_else(|| build_failure(index, item, "payload.content is required"))?;
-            if dry_run {
-                format!(
-                    "Would append {} chars to project channel {project}",
-                    content.len()
-                )
-            } else {
-                messages::append_project_or_issue_message(
-                    orch,
-                    messages::MessageAuthor::Mcp(request),
-                    project,
-                    None,
-                    content,
-                )
-                .await
-                .map_err(|error| build_failure(index, item, error))?
-            }
-        }
-        (CairnResource::IssueMessages { project, number }, ChangeMode::Append) => {
-            let payload = append_payload(index, item)?;
-            let content = payload_non_empty_str(payload, "content", &[])
-                .ok_or_else(|| build_failure(index, item, "payload.content is required"))?;
-            if dry_run {
-                format!(
-                    "Would append {} chars to issue channel {project}/{number}",
-                    content.len()
-                )
-            } else {
-                messages::append_project_or_issue_message(
-                    orch,
-                    messages::MessageAuthor::Mcp(request),
-                    project,
-                    Some(*number),
-                    content,
-                )
-                .await
-                .map_err(|error| build_failure(index, item, error))?
-            }
+            let options = direct_options(request, payload)
+                .map_err(|error| build_failure(index, item, error))?;
+            let number = match resource {
+                CairnResource::IssueMessages { number, .. } => Some(*number),
+                _ => None,
+            };
+            messages::append_channel_message(
+                orch,
+                request,
+                project,
+                number,
+                content,
+                &options.cc,
+                options.urgency,
+                dry_run,
+            )
+            .await
+            .map_err(|error| build_failure(index, item, error))?
         }
         (
             CairnResource::Node {
@@ -199,7 +181,15 @@ struct DirectOptions {
     urgency: DeliveryUrgency,
 }
 
-fn direct_options(payload: &serde_json::Value) -> Result<DirectOptions, String> {
+fn direct_options(
+    request: &McpCallbackRequest,
+    payload: &serde_json::Value,
+) -> Result<DirectOptions, String> {
+    if let Some(origin) = request.api_client() {
+        if let Some(refusal) = crate::mcp::api_client::message_key_refusal(origin, payload) {
+            return Err(refusal);
+        }
+    }
     let cc = match payload.get("cc") {
         None | Some(serde_json::Value::Null) => Vec::new(),
         Some(serde_json::Value::Array(entries)) => entries
@@ -253,14 +243,8 @@ async fn append_node_or_task_message(
     let payload = append_payload(index, item)?;
     let content = payload_non_empty_str(payload, "content", &[])
         .ok_or_else(|| build_failure(index, item, "payload.content is required"))?;
-    // The keys read below are the ones that execute, after every correction
-    // the write made on the way in, so a client's limits are held here.
-    if let Some(origin) = request.api_client() {
-        if let Some(refusal) = crate::mcp::api_client::message_key_refusal(origin, payload) {
-            return Err(build_failure(index, item, refusal));
-        }
-    }
-    let options = direct_options(payload).map_err(|error| build_failure(index, item, error))?;
+    let options =
+        direct_options(request, payload).map_err(|error| build_failure(index, item, error))?;
     let address = messages::DirectAddress::new(
         target.project,
         target.number,
@@ -301,6 +285,10 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn direct_options(payload: &serde_json::Value) -> Result<DirectOptions, String> {
+        super::direct_options(&McpCallbackRequest::default(), payload)
+    }
+
     #[test]
     fn a_direct_append_parses_cc_urgency_and_escalate() {
         assert_eq!(
@@ -330,7 +318,7 @@ mod tests {
 
     #[test]
     fn a_malformed_direct_append_is_refused_naming_the_key() {
-        for (payload, _) in [
+        for (payload, expected) in [
             (
                 json!({"cc": "cairn://p/p/1/1/a"}),
                 "payload.cc must be an array",
@@ -344,7 +332,8 @@ mod tests {
                 "escalate:true means urgency `interrupt`",
             ),
         ] {
-            direct_options(&payload).unwrap_err();
+            let error = direct_options(&payload).unwrap_err();
+            assert!(error.contains(expected), "{error}");
         }
     }
 }

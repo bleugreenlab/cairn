@@ -466,7 +466,7 @@ pub(crate) const ISSUE_MESSAGES_CONTRACT: ResourceContract =
         kind: ResourceKind::IssueMessages,
         uri_template: "cairn://p/{project}/{number}/messages",
         name: "Issue messages",
-        description: "Messages between agents working on an issue",
+        description: "Messages between agents working on an issue. Appending records on the issue log and leaves the existing side-channel notices for active agents except the sender; it does not interrupt a single session. Optional cc receives direct delivery under urgency/escalate, independently of the issue notices.",
         read_projections: &[
             ProjectionSpec {
                 key: "before",
@@ -494,7 +494,7 @@ pub(crate) const ISSUE_MESSAGES_CONTRACT: ResourceContract =
         mutations: &[MutationSpec {
             mode: ChangeMode::Append,
             required: &[CONTENT],
-            optional: &[],
+            optional: DIRECT_MESSAGE_OPTIONS,
             label: "append message",
             example: "write({changes:[{target:\"cairn://p/PROJECT/NUMBER/messages\",mode:\"append\",payload:{content:\"...\"}}]})",
         }],

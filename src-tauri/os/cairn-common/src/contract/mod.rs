@@ -356,6 +356,31 @@ mod tests {
     }
 
     #[test]
+    fn message_append_affordances_share_the_direct_option_keys() {
+        let append_keys = |kind| {
+            let spec = contract_for(kind)
+                .unwrap()
+                .mutations
+                .iter()
+                .find(|spec| spec.mode == ChangeMode::Append)
+                .unwrap();
+            (
+                spec.required.iter().map(|key| key.key).collect::<Vec<_>>(),
+                spec.optional.iter().map(|key| key.key).collect::<Vec<_>>(),
+            )
+        };
+        let node = append_keys(ResourceKind::NodeMessages);
+        assert_eq!(node.1, vec!["urgency", "escalate", "cc"]);
+        for kind in [
+            ResourceKind::IssueMessages,
+            ResourceKind::ProjectMessages,
+            ResourceKind::TaskMessages,
+        ] {
+            assert_eq!(append_keys(kind), node, "{kind:?}");
+        }
+    }
+
+    #[test]
     fn every_kind_has_exactly_one_contract() {
         for kind in ResourceKind::ALL {
             let matches = RESOURCE_CONTRACTS

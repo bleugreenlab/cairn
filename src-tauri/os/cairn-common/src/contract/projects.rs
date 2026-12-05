@@ -433,7 +433,7 @@ pub(crate) const PROJECT_MESSAGES_CONTRACT: ResourceContract =
         kind: ResourceKind::ProjectMessages,
         uri_template: "cairn://p/{project}/messages",
         name: "Project messages",
-        description: "Project-wide message board: an append is stored for whoever reads this page and wakes no agent. To reach a live session, append to a thread (listed at cairn://p/{project}/threads) or to a node's /messages",
+        description: "Project-wide message board: an append is stored for whoever reads this page and wakes no agent on its own. Optional cc receives direct delivery under urgency/escalate, with each recipient governed by its own mutes. To address a live session directly, append to a thread or a node's /messages.",
         read_projections: &[
             ProjectionSpec {
                 key: "before",
@@ -461,7 +461,7 @@ pub(crate) const PROJECT_MESSAGES_CONTRACT: ResourceContract =
         mutations: &[MutationSpec {
             mode: ChangeMode::Append,
             required: &[CONTENT],
-            optional: &[],
+            optional: DIRECT_MESSAGE_OPTIONS,
             label: "append message",
             example: "write({changes:[{target:\"cairn://p/PROJECT/messages\",mode:\"append\",payload:{content:\"...\"}}]})",
         }],

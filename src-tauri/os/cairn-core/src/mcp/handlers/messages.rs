@@ -893,22 +893,31 @@ async fn resolve_recipient(
 async fn resolve_recipients(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
-    send: &DirectSend<'_>,
+    target_address: Option<&DirectAddress>,
+    target_uri: &str,
+    cc: &[String],
 ) -> Result<Recipients, String> {
-    let (target_uri, _) = send.target.addressed();
-    let target = resolve_recipient(
-        orch,
-        target_uri.clone(),
-        "target".to_string(),
-        send.target.clone(),
-    )
-    .await;
+    let target = if let Some(address) = target_address {
+        Some(
+            resolve_recipient(
+                orch,
+                target_uri.to_string(),
+                "target".to_string(),
+                address.clone(),
+            )
+            .await,
+        )
+    } else {
+        None
+    };
     let mut recipients = Recipients::default();
-    if send.cc.is_empty() {
+    if cc.is_empty() {
         // A single recipient keeps the error text it has always had.
-        match target? {
-            Recipient::Live(recipient) => recipients.live.push(recipient),
-            Recipient::IssueLog(log) => recipients.issue_logs.push(log),
+        if let Some(target) = target {
+            match target? {
+                Recipient::Live(recipient) => recipients.live.push(recipient),
+                Recipient::IssueLog(log) => recipients.issue_logs.push(log),
+            }
         }
         return Ok(recipients);
     }
@@ -925,12 +934,14 @@ async fn resolve_recipients(
         None => None,
     };
     let mut failures: Vec<(String, String)> = Vec::new();
-    match target {
-        Ok(Recipient::Live(recipient)) => recipients.live.push(recipient),
-        Ok(Recipient::IssueLog(log)) => recipients.issue_logs.push(log),
-        Err(error) => failures.push((target_uri.clone(), error)),
+    if let Some(target) = target {
+        match target {
+            Ok(Recipient::Live(recipient)) => recipients.live.push(recipient),
+            Ok(Recipient::IssueLog(log)) => recipients.issue_logs.push(log),
+            Err(error) => failures.push((target_uri.to_string(), error)),
+        }
     }
-    for (index, entry) in send.cc.iter().enumerate() {
+    for (index, entry) in cc.iter().enumerate() {
         let recipient = match resolve_cc_entry(orch, request, entry).await {
             Ok(address) => {
                 resolve_recipient(orch, entry.clone(), format!("cc[{index}]"), address).await
@@ -988,7 +999,7 @@ async fn resolve_recipients(
     if failures.is_empty() {
         return Ok(recipients);
     }
-    let total = send.cc.len() + 1;
+    let total = cc.len() + 1;
     let lines = failures
         .iter()
         .map(|(entry, reason)| format!("- {entry}: {}", reason.trim_end_matches('.')))
@@ -1145,19 +1156,94 @@ pub async fn send_direct_message(
     request: &McpCallbackRequest,
     send: DirectSend<'_>,
 ) -> Result<String, String> {
+    let recipients = resolve_recipients(
+        orch,
+        request,
+        Some(&send.target),
+        &send.target.uri(),
+        send.cc,
+    )
+    .await?;
+    deliver_resolved_message(
+        orch,
+        request,
+        send.content,
+        send.urgency,
+        send.mutation_key,
+        recipients,
+    )
+    .await
+}
+
+/// Channel delivery stays on its existing path; only explicit cc addresses
+/// enter direct delivery. Resolve them before recording anything on the board.
+#[allow(clippy::too_many_arguments)]
+pub async fn append_channel_message(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    project: &str,
+    number: Option<i32>,
+    content: &str,
+    cc: &[String],
+    urgency: crate::messages::queued::DeliveryUrgency,
+    dry_run: bool,
+) -> Result<String, String> {
+    let channel_uri = match number {
+        Some(number) => format!("cairn://p/{project}/{number}/messages"),
+        None => format!("cairn://p/{project}/messages"),
+    };
+    let recipients = resolve_recipients(orch, request, None, &channel_uri, cc).await?;
+    // Check the channel too, before any cc delivery or board write.
+    let db = orch.db.for_project(project).await;
+    resolve_channel_id(&db, project, number).await?;
+    if dry_run {
+        return Ok(format!(
+            "Would append {} chars to {channel_uri} and deliver cc ({}) to {}",
+            content.len(),
+            urgency.as_str(),
+            cc.join(", ")
+        ));
+    }
+    let summary = append_project_or_issue_message(
+        orch,
+        MessageAuthor::Mcp(request),
+        project,
+        number,
+        content,
+    )
+    .await?;
+    if cc.is_empty() {
+        return Ok(summary);
+    }
+    match deliver_resolved_message(orch, request, content, urgency, None, recipients).await {
+        Ok(direct) => Ok(format!("{summary}\\n{direct}")),
+        Err(error) => Ok(format!(
+            "{summary}\\nThe channel append applied, but cc delivery did not finish successfully: {error}\\nDo not repeat the channel append. Inspect the cc recipients' /messages before retrying a direct send."
+        )),
+    }
+}
+
+async fn deliver_resolved_message(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    content: &str,
+    urgency: crate::messages::queued::DeliveryUrgency,
+    mutation_key: Option<&str>,
+    resolved: Recipients,
+) -> Result<String, String> {
     use crate::orchestrator::attention_push::{self, Boundary, Wake};
 
-    if send.content.is_empty() {
+    if content.is_empty() {
         return Err("Message content cannot be empty".to_string());
     }
     let Recipients {
         live: recipients,
         issue_logs,
         adjustments,
-    } = resolve_recipients(orch, request, &send).await?;
+    } = resolved;
     let Some(first) = recipients.first() else {
         // Every address is on a resolved issue: the logs are the whole send.
-        return record_on_issue_logs(orch, request, send.content, &issue_logs)
+        return record_on_issue_logs(orch, request, content, &issue_logs)
             .await
             .into_iter()
             .collect::<Result<Vec<_>, _>>()
@@ -1167,10 +1253,10 @@ pub async fn send_direct_message(
     let project_key = project_key.as_str();
     let owning_db = first.db.clone();
 
+    let original_content = content;
     let content =
-        crate::durable_content::normalize_text(orch, request, project_key, send.content).await?;
+        crate::durable_content::normalize_text(orch, request, project_key, content).await?;
     let (sender_run_id, sender_name) = sender_context(&orch.db.local, request).await?;
-    let urgency = send.urgency;
     let requested_wake = delivery::direct_wake_for_urgency(urgency);
     // Mute is consulted on the direct's source axis (its sender), which is not in
     // the push key, so the shared `mute_downgrade` rule is applied here rather
@@ -1198,8 +1284,7 @@ pub async fn send_direct_message(
         planned.push(PlannedRecipient { recipient, wake });
     }
 
-    let message_id = send
-        .mutation_key
+    let message_id = mutation_key
         .map(|key| format!("remote-intent-message:{key}"))
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let direct = cairn_attention::direct::NewDirect {
@@ -1230,7 +1315,7 @@ pub async fn send_direct_message(
             )
         })
         .collect();
-    let idempotent = send.mutation_key.is_some();
+    let idempotent = mutation_key.is_some();
     owning_db
         .write(|conn| {
             let direct = direct.clone();
@@ -1408,7 +1493,7 @@ pub async fn send_direct_message(
         outcomes.push((plan.recipient.addressed_uri.clone(), wake));
     }
 
-    let logged = record_on_issue_logs(orch, request, send.content, &issue_logs).await;
+    let logged = record_on_issue_logs(orch, request, original_content, &issue_logs).await;
     let with_logs = |mut reply: String| {
         for line in &logged {
             reply.push('\n');

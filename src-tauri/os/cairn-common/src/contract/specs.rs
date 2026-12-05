@@ -58,9 +58,8 @@ pub(crate) const CHANNEL_MESSAGE_REPLY_TO: KeySpec = KeySpec::new(
     KeyType::Str,
     "the id of an `in` or `out` message this conversation's view shows; sent as a native reply where the provider has one",
 );
-/// Node/task direct messages only. A project or issue channel append ignores
-/// this key, so declaring it there would advertise a promise that surface does
-/// not keep.
+/// Direct recipients, including explicit cc on channel appends. Channel-side
+/// delivery itself remains a board write or an issue side-channel notice.
 pub(crate) const ESCALATE: KeySpec = KeySpec::new(
     "escalate",
     KeyType::Bool,
@@ -1228,3 +1227,5 @@ pub(crate) const FEED_ACK: KeySpec = KeySpec::new(
     KeyType::Str,
     "the acknowledgement token this home's last feed read returned; a position cannot be named",
 );
+
+pub(crate) const DIRECT_MESSAGE_OPTIONS: &[KeySpec] = &[MESSAGE_URGENCY, ESCALATE, MESSAGE_CC];

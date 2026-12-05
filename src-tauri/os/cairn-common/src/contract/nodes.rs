@@ -62,7 +62,7 @@ pub(crate) const NODE_MESSAGES_CONTRACT: ResourceContract =
         mutations: &[MutationSpec {
             mode: ChangeMode::Append,
             required: &[CONTENT],
-            optional: &[MESSAGE_URGENCY, ESCALATE, MESSAGE_CC],
+            optional: DIRECT_MESSAGE_OPTIONS,
             label: "send direct message",
             example: "write({changes:[{target:\"cairn://p/PROJECT/NUMBER/EXEC/NODE/messages\",mode:\"append\",payload:{content:\"...\",cc:[\"cairn://p/PROJECT/THREAD\"]}}]})",
         }],
