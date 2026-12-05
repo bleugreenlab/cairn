@@ -4,8 +4,8 @@
 //! Verifying a draft runs its runnable surface ([`runnable_surface`]) on the
 //! pool's machines, so the operator approves exactly that surface first. The
 //! question asking them is the server's, never the agent's: [`request_approval`]
-//! renders it from the draft as the inventory stores it, with the surface in
-//! full and its sha256, raises it as an ordinary question on the generation's
+//! renders a plain summary from the stored draft, binds its surface digest
+//! privately, raises it as an ordinary question on the generation's
 //! own run, and binds that prompt and run to the generation's current draft
 //! revision in the private `inference_generations` row. The agent can ask for
 //! it to be raised (`patch cairn://inference/generations/{id} {approve:{}}`)
@@ -105,34 +105,28 @@ pub(crate) async fn approval_draft(
     Ok(draft)
 }
 
-/// The one approval question for `draft`: its summary, its full runnable
-/// surface and sha256, Approve or Reject, neither recommended.
+/// The one approval question for `draft`: its summary and Approve or Reject,
+/// neither recommended. The surface digest is bound privately, not displayed.
 pub fn approval_question(generation: &GenerationRow, draft: &Draft) -> Question {
-    let surface =
-        serde_json::to_string_pretty(&draft.surface).unwrap_or_else(|_| draft.surface.to_string());
     let summary = draft
         .summary
         .as_ref()
         .map(|summary| format!("{}\n\n", super::summary::render(summary)))
-        .unwrap_or_default();
+        .unwrap_or_else(|| "Summary unavailable for this draft.\n\n".to_string());
     Question {
         question: format!(
-            "Generation {id} asks to verify its draft profile {profile} (revision {revision}) of {model} on pool {pool}. Verifying runs exactly this runnable surface on the pool's machines.\n\n{summary}sha256 {digest}\n\n```json\n{surface}\n```\n\n{APPROVE} lets verification run this surface as it stands; any change to it needs approving again. {REJECT} keeps it off the machines.",
+            "Generation {id} asks to verify its draft profile {profile} (revision {revision}) of {model} on pool {pool}.\n\n{summary}{APPROVE} lets verification run this surface as it stands; any change to it needs approving again. {REJECT} keeps it off the machines.",
             id = generation.id,
             profile = draft.profile,
             revision = draft.revision,
             model = generation.model,
             pool = draft.pool,
-            digest = draft.digest,
         ),
         header: Some(HEADER.to_string()),
         options: vec![
             QuestionOption {
                 label: APPROVE.to_string(),
-                description: format!(
-                    "Verify exactly this surface (sha256 {}) on {}",
-                    draft.digest, draft.pool
-                ),
+                description: format!("Verify this draft as stored on {}", draft.pool),
                 recommended: false,
             },
             QuestionOption {
@@ -666,6 +660,20 @@ async fn standing(
             None,
         ));
     }
+    let bound_digest = private
+        .query_one(
+            "SELECT approval_surface_digest FROM inference_generations WHERE id = ?1 AND approval_prompt_id = ?2",
+            params![generation.id.as_str(), prompt_id],
+            |row| row.opt_text(0),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    if bound_digest.as_deref() != Some(draft.digest.as_str()) {
+        return Ok(unasked(
+            "the draft's runnable surface needs fresh approval",
+            pending,
+        ));
+    }
     let canonical = serde_json::to_value(vec![approval_question(generation, draft)])
         .map_err(|error| error.to_string())?;
     let stored = serde_json::from_str::<Value>(&prompt.questions).unwrap_or(Value::Null);
@@ -769,7 +777,7 @@ async fn bind(
     let previous = generation.approval_prompt_id.clone().unwrap_or_default();
     db.execute(
         "UPDATE inference_generations \
-         SET approval_prompt_id = ?2, approval_run_id = ?3, approval_revision = ?4, approved_surface = NULL \
+         SET approval_prompt_id = ?2, approval_run_id = ?3, approval_revision = ?4, approved_surface = NULL, approval_surface_digest = ?7 \
          WHERE id = ?1 AND state = 'running' AND draft_revision = ?4 AND draft_profile = ?5 \
            AND COALESCE(approval_prompt_id, '') = ?6",
         params![
@@ -778,7 +786,8 @@ async fn bind(
             run_id,
             draft.revision,
             draft.profile.as_str(),
-            previous.as_str()
+            previous.as_str(),
+            draft.digest.as_str()
         ],
     )
     .await
@@ -1065,11 +1074,30 @@ requirements:
             serde_json::to_value(vec![approval_question(&generation, &draft)]).unwrap()
         );
         let text = stored[0]["question"].as_str().unwrap();
-        assert!(text.contains(&draft.digest), "{text}");
-        assert!(
-            text.contains(&serde_json::to_string_pretty(&draft.surface).unwrap()),
-            "the question shows the surface in full: {text}"
-        );
+        assert!(text.contains(&super::super::summary::render(
+            draft.summary.as_ref().unwrap()
+        )));
+        for forbidden in [
+            "```json",
+            "\"weights\"",
+            "\"args\"",
+            "sha256",
+            &draft.digest,
+            "cairn://inference/",
+        ] {
+            assert!(!text.contains(forbidden), "{forbidden} in {text}");
+            for option in stored[0]["options"].as_array().unwrap() {
+                assert!(!option["description"].as_str().unwrap().contains(forbidden));
+            }
+        }
+        let mut without_summary = draft.clone();
+        without_summary.summary = None;
+        let fallback = approval_question(&generation, &without_summary);
+        assert!(fallback
+            .question
+            .contains("Summary unavailable for this draft."));
+        assert!(!fallback.question.contains("```"));
+        assert!(!fallback.question.contains(&draft.digest));
         let options = stored[0]["options"].as_array().unwrap();
         assert_eq!(options.len(), 2);
         assert!(

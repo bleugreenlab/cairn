@@ -248,23 +248,19 @@ fn gib(bytes: u64) -> String {
     format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
 }
 
-/// The summary as the approval question shows it, above the surface.
+/// The plain summary as the approval question shows it, without execution pins.
 pub fn render(summary: &ApprovalSummary) -> String {
-    let mut lines = vec![
-        "In brief (Cairn's reading of the draft as written; the surface below is what you approve):"
-            .to_string(),
-    ];
+    let mut lines = vec!["In brief (Cairn's reading of the draft as written):".to_string()];
     let engine = &summary.engine;
     lines.push(format!(
-        "- engine: {} {}{}, pinned as {}",
+        "- engine: {} {}{}",
         engine.kind,
         engine.server,
         engine
             .version
             .as_deref()
             .map(|version| format!(" {version}"))
-            .unwrap_or_default(),
-        engine.pinned
+            .unwrap_or_default()
     ));
     if !summary.weights.is_empty() {
         lines.push(format!(
@@ -272,7 +268,7 @@ pub fn render(summary: &ApprovalSummary) -> String {
             summary
                 .weights
                 .iter()
-                .map(|w| format!("{}@{}", w.repo, w.revision))
+                .map(|w| w.repo.clone())
                 .collect::<Vec<_>>()
                 .join(", "),
             summary
@@ -546,6 +542,12 @@ requirements:
         assert_eq!(summary.sources.len(), 1);
         assert!(summary.unknown.is_empty(), "{:?}", summary.unknown);
         let text = render(&summary);
+        assert!(!text.contains("sha256"));
+        assert!(!text.contains(&summary.engine.pinned));
+        assert!(!text.contains("@abc"));
+        let mut pinned = summary.clone();
+        pinned.weights[0].revision = "a".repeat(40);
+        assert!(!render(&pinned).contains(&pinned.weights[0].revision));
         for said in [
             "2.0 GiB planned, the pinned weight files' recorded sizes",
             "8.0 GiB discrete on each of 1 machine(s), the profile's estimate",

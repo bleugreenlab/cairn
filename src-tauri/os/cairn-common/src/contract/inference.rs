@@ -217,7 +217,7 @@ const INFERENCE_OUTCOME: KeySpec = KeySpec::new(
 const INFERENCE_APPROVE: KeySpec = KeySpec::new(
     "approve",
     KeyType::Object,
-    "{} and nothing else: Cairn raises the operator's approval question itself, showing the draft's runnable surface and its sha256, and returns the same pending question when asked again; once the operator has answered, asking again records an Approve, which verifying that revision requires. Only the operator's own answer approves.",
+    "{} and nothing else: Cairn raises the operator's approval question itself, showing the draft's plain summary and privately binding its runnable surface by sha256, and returns the same pending question when asked again; once the operator has answered, asking again records an Approve, which verifying that revision requires. Only the operator's own answer approves.",
 );
 
 const FORMAT_JSON: ProjectionSpec = ProjectionSpec {
