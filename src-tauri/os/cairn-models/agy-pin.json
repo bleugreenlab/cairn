@@ -1,14 +1,14 @@
 {
   "integration": 3,
-  "version": "1.5.23",
-  "reason": "Integration 3: migrate Antigravity sessions from headless stream-json to agy acp (soft cancel, live streaming, resume, fork, cancelled warm-up, single-layer containment) on pinned 1.5.23. Merge by review only after agy:pin:check passes and agy:contract passes on the operator's signed-in Mac.",
+  "version": "1.5.25",
+  "reason": "Upstream stable bump from 1.5.23 with integration 3 unchanged; merges only by review, after agy-pin passes and agy-contract passes on the operator's signed-in Mac.",
   "skip": [],
   "packages": {
-    "mac_arm64": { "sha256": "98bd322ad95bb05f874082d401d6948ccc1cf653333b4c3e9e0235f4f51da407", "size": 87513136 },
-    "mac_x64": { "sha256": "c71caa59a73d76a3fe06062dfed8ed3772366f76716d70f3933aadc109a7650f", "size": 93239524 },
-    "linux_arm64": { "sha256": "ddfafac9ff4370d5d47b62ce941c54489c2baa3d9dfce941807abe98102e9bd9", "size": 96008628 },
-    "linux_x64": { "sha256": "c393f8dbcfc97c1b240b7475500ae18779e84036169b388fabd13f19e29f955c", "size": 105384468 },
-    "linux_arm64_musl": { "sha256": "382ed312f4a69dce5bc4dfd9e11e1e373f3e73538fb04321dcdbb8cc384409af", "size": 91637021 },
-    "linux_x64_musl": { "sha256": "93e0aed975269ceac5d413806ba5f9044e311324a534668a6d2961571cf08e39", "size": 97650655 }
+    "mac_arm64": { "sha256": "e9ed99d5c5fda4dd3e426382e1b4d89965f52bfedea5883f9539225cb3f408c7", "size": 90615429 },
+    "mac_x64": { "sha256": "bd2b65c41a0d5790f162de3b47b5769612d2919a264ef0115aa7eada95fe4782", "size": 96716938 },
+    "linux_arm64": { "sha256": "b0b2245872d8d1663d62567ecb8c58138c92597aca8ebaabcdfa30b03bfb9115", "size": 99467579 },
+    "linux_x64": { "sha256": "1b46028b579c9e14ddff352caa5d921a4e9c6bd81cdfa936ab4c48ec5c217210", "size": 108905425 },
+    "linux_arm64_musl": { "sha256": "85683f699b605ee5a1866b9e762e1f58bbe692e2cf46db9fcb5a0d7ae3397917", "size": 94648198 },
+    "linux_x64_musl": { "sha256": "e8f5894f3bc78d8139da53113110761cd3426aa85362f4e68d8c1b9991df9a9f", "size": 100877657 }
   }
 }
