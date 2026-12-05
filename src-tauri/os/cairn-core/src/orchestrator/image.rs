@@ -145,32 +145,28 @@ impl Orchestrator {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
-    use std::sync::{Arc, Mutex};
-    use std::time::Duration;
-
-    use base64::Engine;
-    use cairn_models::image_wire::ImageWireError;
-    use cairn_models::interface::image::ImageResult;
-    use cairn_models::interface::image::{
-        ImageBody, ImagePost, ImageReply, ImageRequest, ImageTransport,
-    };
-    use cairn_models::interface::SelectedOffer;
-    use serde_json::{json, Value};
-
+/// Fixtures these tests share with the resource-surface tests in cairn-resources.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing {
     use crate::credentials::{CustomModelPolicy, CustomProtocol, CustomSampling, ProviderAuth};
-    use crate::models::UpdateSettings;
+
     use crate::orchestrator::models::ModelRuntime;
     use crate::orchestrator::Orchestrator;
+    use base64::Engine;
+    use cairn_models::image_wire::ImageWireError;
 
-    pub(crate) const PNG: &[u8] = b"\x89PNG\r\n\x1a\nlighthouse";
+    use cairn_models::interface::image::{ImageBody, ImagePost, ImageReply, ImageTransport};
+
+    use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex};
+
+    pub const PNG: &[u8] = b"\x89PNG\r\n\x1a\nlighthouse";
 
     /// An OpenAI Images server that draws one PNG per call and records what
     /// it was sent, by the backend key the route is attributed to.
     #[derive(Default)]
-    pub(crate) struct Studio {
-        posts: Mutex<Vec<(String, Value)>>,
+    pub struct Studio {
+        pub posts: Mutex<Vec<(String, Value)>>,
     }
 
     impl ImageTransport for Studio {
@@ -190,15 +186,15 @@ pub(crate) mod tests {
     }
 
     impl Studio {
-        pub(crate) fn count(&self) -> usize {
+        pub fn count(&self) -> usize {
             self.posts.lock().unwrap().len()
         }
     }
 
     /// A workspace whose one image provider is a custom OpenAI Images server
     /// offering `gpt-image-1`, answered by [`Studio`].
-    pub(crate) async fn workspace() -> (Orchestrator, Arc<Studio>, String) {
-        let mut orch = crate::orchestrator::models::tests::bare_orchestrator().await;
+    pub async fn workspace() -> (Orchestrator, Arc<Studio>, String) {
+        let mut orch = crate::orchestrator::models::testing::bare_orchestrator().await;
         let studio = Arc::new(Studio::default());
         orch.models_runtime = ModelRuntime {
             images: studio.clone(),
@@ -231,7 +227,7 @@ pub(crate) mod tests {
 
     /// Rediscover `key`'s models off the async runtime: discovery posts with
     /// a blocking HTTP client, which may not be dropped on an async thread.
-    pub(crate) async fn refresh(orch: &Orchestrator, key: &str) {
+    pub async fn refresh(orch: &Orchestrator, key: &str) {
         let orch = orch.clone();
         let key = key.to_string();
         tokio::task::spawn_blocking(move || {
@@ -240,7 +236,21 @@ pub(crate) mod tests {
         .await
         .unwrap();
     }
+}
 
+#[cfg(test)]
+pub(crate) mod tests {
+    pub use super::testing::*;
+
+    use crate::models::UpdateSettings;
+
+    use crate::orchestrator::Orchestrator;
+
+    use cairn_models::interface::image::ImageRequest;
+    use cairn_models::interface::image::ImageResult;
+    use cairn_models::interface::SelectedOffer;
+
+    use std::time::Duration;
     async fn draw(
         orch: &Orchestrator,
         model: Option<&str>,
@@ -261,7 +271,6 @@ pub(crate) mod tests {
         .await
         .unwrap()
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn a_named_model_draws_on_its_own_provider_and_returns_the_bytes() {
         let (orch, studio, key) = workspace().await;
@@ -277,7 +286,6 @@ pub(crate) mod tests {
         assert_eq!(posts[0].0, key);
         assert_eq!(posts[0].1["model"], "gpt-image-1");
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn the_workspace_default_answers_only_a_request_that_names_no_model() {
         let (orch, studio, _) = workspace().await;
@@ -301,7 +309,6 @@ pub(crate) mod tests {
             "a named model is never answered by another"
         );
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn a_provider_that_does_not_offer_the_model_is_refused_before_any_call() {
         let (orch, studio, _) = workspace().await;

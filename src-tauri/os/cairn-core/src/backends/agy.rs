@@ -1283,7 +1283,7 @@ mod tests {
     /// Cairn's tools, so the backend never claims native tools are removed.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_registered_backend_serves_only_sessions() {
-        let orch = crate::orchestrator::models::tests::bare_orchestrator().await;
+        let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
         let backend = super::super::backend_for_name(Some(AGY_BACKEND_KEY));
         assert_eq!(backend.name(), AGY_BACKEND_NAME);
         assert_eq!(
@@ -1321,7 +1321,7 @@ mod tests {
     async fn an_explicit_antigravity_model_is_offered_only_for_a_session() {
         use cairn_models::interface::{ModelScope, Models, OfferQuery};
         use cairn_models::types::catalog::{VerbKind, AGY_MODELS};
-        let orch = crate::orchestrator::models::tests::bare_orchestrator().await;
+        let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
         let mut enabled = orch.enabled_providers();
         enabled.push(AGY_BACKEND_KEY.to_string());
         orch.update_settings(crate::models::UpdateSettings {
@@ -1462,7 +1462,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn agy_reader_host_keeps_process_warm_when_host_cancel_beats_transition_to_warm() {
-        let orch = crate::orchestrator::models::tests::bare_orchestrator().await;
+        let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
         let run_id = "run-agy-warm-cancel".to_string();
         let job_id = "job-agy-warm-cancel".to_string();
         let control: Arc<Mutex<Option<Box<dyn cairn_models::interface::session::SessionControl>>>> =
@@ -1604,9 +1604,14 @@ mod tests {
             agy: Arc::new(SignedOutAgy),
             ..base_runtime
         };
-        let orch = crate::orchestrator::OrchestratorBuilder::new(db_state, services, config_dir)
-            .models_runtime(runtime)
-            .build();
+        let orch = crate::orchestrator::OrchestratorBuilder::new(
+            db_state,
+            services,
+            config_dir,
+            crate::resource_support::testing::port(),
+        )
+        .models_runtime(runtime)
+        .build();
 
         let db = orch.db.local.clone();
         db.execute_batch(

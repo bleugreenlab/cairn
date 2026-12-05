@@ -515,7 +515,7 @@ pub(crate) async fn complete_blocking_report(
     db: &LocalDb,
     run_id: &str,
     tool_use_id: &str,
-    blocking: crate::resources::mutations::BlockingResult,
+    blocking: crate::resource_support::blocking::BlockingResult,
 ) -> Result<String, String> {
     let original = db
         .query_opt_text(
@@ -539,7 +539,7 @@ pub(crate) fn blocking_checkpoint_report(report: &str) -> Option<&str> {
 
 fn replace_blocking_payload(
     original: Option<&str>,
-    blocking: crate::resources::mutations::BlockingResult,
+    blocking: crate::resource_support::blocking::BlockingResult,
 ) -> Result<String, String> {
     let original = original.and_then(blocking_checkpoint_report);
     let (mut report, suffix) = match original {
@@ -644,7 +644,7 @@ pub(super) async fn recorded_report(db: &LocalDb, call: &WriteCall) -> Option<St
 
 /// The settled report recorded for one write call, for a reader: none while
 /// the call is still pending or when nothing was recorded.
-pub(crate) async fn recorded_write_report(
+pub async fn recorded_write_report(
     db: &LocalDb,
     run_id: &str,
     tool_use_id: &str,

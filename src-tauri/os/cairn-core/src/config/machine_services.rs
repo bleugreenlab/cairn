@@ -34,7 +34,7 @@ pub struct InstanceView {
     /// `placement: fleet`: delivered to the machine and launched on demand.
     pub fleet: bool,
     /// For a fleet service's ready host instance, what the host launches.
-    pub(crate) launch: Option<NativeLaunch>,
+    pub launch: Option<NativeLaunch>,
 }
 
 /// A machine a service could be selected on.
@@ -253,7 +253,7 @@ pub fn clear_selections(
 }
 
 /// The key of every service `lock` holds or has recorded as removed.
-pub(crate) fn service_keys(lock: &pack::PackLock) -> Vec<MachineServiceKey> {
+pub fn service_keys(lock: &pack::PackLock) -> Vec<MachineServiceKey> {
     lock.items
         .iter()
         .map(pack::PackLockItem::manifest_item)

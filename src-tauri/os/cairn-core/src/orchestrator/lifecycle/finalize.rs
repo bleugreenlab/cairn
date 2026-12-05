@@ -57,7 +57,7 @@ pub fn transition_to_warm_state(
 /// job launch authority, then short process-registry snapshots or database work,
 /// never the registry mutex across database work. All publication and turn-end
 /// callbacks run after launch authority is released: they can launch successors.
-pub(crate) fn transition_owned_completion_to_warm(
+pub fn transition_owned_completion_to_warm(
     orch: &Orchestrator,
     identity: &ProcessIdentity,
     owner: Option<&ProcessTurnOwner>,
@@ -71,7 +71,7 @@ pub(crate) fn transition_owned_completion_to_warm(
 
 /// `failure_owner` says who answers a failed `outcome`: the operator, unless
 /// the caller claims an automatic retry next.
-pub(crate) fn release_owned_completion(
+pub fn release_owned_completion(
     orch: &Orchestrator,
     identity: &ProcessIdentity,
     owner: Option<&ProcessTurnOwner>,
@@ -220,7 +220,7 @@ fn finish_warm_transition(orch: &Orchestrator, run_id: &str) -> bool {
 ///
 /// The handle is the only in-memory carrier for its generation-fenced provider
 /// claim, so release must always precede removal.
-pub(crate) fn release_and_stop_process(orch: &Orchestrator, run_id: &str) -> bool {
+pub fn release_and_stop_process(orch: &Orchestrator, run_id: &str) -> bool {
     if orch
         .resolution_responses
         .lock()
@@ -640,7 +640,7 @@ pub(crate) fn fail_run_with_cause(
 /// again. The first cause recorded on a run is its cause: a later one, a
 /// repeated terminal callback or another owner's, never replaces it. `None`
 /// for `exit_reason` leaves the exit reason to the caller's own finalization.
-pub(crate) fn record_run_failure_if_active(
+pub fn record_run_failure_if_active(
     orch: &Orchestrator,
     run_id: &str,
     exit_reason: Option<&str>,
@@ -681,7 +681,7 @@ pub(crate) fn record_run_failure_if_active(
 /// ([`crate::security::sanitize::failure_cause`]): it reaches another agent's
 /// prompt. Written through [`record_run_failure_if_active`], so a run another
 /// owner already settled, or one that already carries a cause, keeps its own.
-pub(crate) fn record_run_cause_if_active(orch: &Orchestrator, run_id: &str, cause: &str) {
+pub fn record_run_cause_if_active(orch: &Orchestrator, run_id: &str, cause: &str) {
     let Some(cause) = crate::security::sanitize::failure_cause(cause) else {
         return;
     };
@@ -698,7 +698,7 @@ pub(crate) fn record_run_cause_if_active(orch: &Orchestrator, run_id: &str, caus
 /// queued delivery that finalization flushes cold-launches on whatever account
 /// the session pin names by then — the caller persists health and the
 /// replacement pin first.
-pub(crate) fn interrupt_run_for_provider_depletion(orch: &Orchestrator, run_id: &str) {
+pub fn interrupt_run_for_provider_depletion(orch: &Orchestrator, run_id: &str) {
     let turn_id = orch
         .process_state
         .get_current_turn_id(run_id)
@@ -770,7 +770,7 @@ enum FinalizeEffects {
 /// "agent failed" entry is derived from the job's current turn, so the
 /// successor turn resolves it on its own; a successor that never launches
 /// leaves it open, which is the truth.
-pub(crate) fn finalize_run_for_recovery(
+pub fn finalize_run_for_recovery(
     orch: &Orchestrator,
     run_id: &str,
     status: RunStatus,
@@ -791,7 +791,7 @@ pub(crate) fn finalize_run_for_recovery(
 
 /// Finalize a run an operator Compact killed. See
 /// [`FinalizeEffects::OperatorCompact`].
-pub(crate) fn finalize_run_for_operator_compact(
+pub fn finalize_run_for_operator_compact(
     orch: &Orchestrator,
     run_id: &str,
     status: RunStatus,
@@ -819,7 +819,7 @@ struct TerminalCompletionClaim<'a> {
 
 /// Claim terminal completion under the same authority as successor launch.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn finalize_owned_completion(
+pub fn finalize_owned_completion(
     orch: &Orchestrator,
     identity: &ProcessIdentity,
     owner: Option<&ProcessTurnOwner>,
@@ -1479,9 +1479,9 @@ fn superseded_run_reason(orch: &Orchestrator, run_id: &str) -> Option<String> {
 
 /// A crashed run whose native resume handle the backend could not resolve, and
 /// the job that should be reseeded from its transcript digest to recover.
-pub(crate) struct DigestReseedFallback {
-    pub(crate) job_id: String,
-    pub(crate) session_id: String,
+pub struct DigestReseedFallback {
+    pub job_id: String,
+    pub session_id: String,
 }
 
 /// Which crashed run earns the digest-reseed fallback.
@@ -1514,7 +1514,7 @@ fn claim_reseed_fallback(
 
 /// The exit reason a launch guard records on a run it inserted and then
 /// abandoned before any process attached to it.
-pub(crate) const LAUNCH_ATTACH_FAILED_EXIT_REASON: &str = "launch_attach_failed";
+pub const LAUNCH_ATTACH_FAILED_EXIT_REASON: &str = "launch_attach_failed";
 
 /// React to a crashed run's session context.
 ///
@@ -1525,10 +1525,7 @@ pub(crate) const LAUNCH_ATTACH_FAILED_EXIT_REASON: &str = "launch_attach_failed"
 /// a `digest_reseed` session boundary whose reason is `session_unresolvable`.
 ///
 /// [`BackendFailure::SessionUnresolvable`]: crate::backends::BackendFailure::SessionUnresolvable
-pub(crate) fn handle_session_crash(
-    orch: &Orchestrator,
-    run_id: &str,
-) -> Option<DigestReseedFallback> {
+pub fn handle_session_crash(orch: &Orchestrator, run_id: &str) -> Option<DigestReseedFallback> {
     let dbs = orch.db.clone();
     let log_run_id = run_id.to_string();
     let query_run_id = run_id.to_string();
@@ -1653,7 +1650,7 @@ fn spawn_digest_reseed_fallback(orch: &Orchestrator, plan: DigestReseedFallback)
 /// boundary's reason, which is how the user learns this rebuild was a recovery.
 ///
 /// [`recover_unresolvable_session_from_digest`]: crate::execution::jobs::recover_unresolvable_session_from_digest
-pub(crate) fn run_digest_reseed_fallback(orch: &Orchestrator, plan: &DigestReseedFallback) {
+pub fn run_digest_reseed_fallback(orch: &Orchestrator, plan: &DigestReseedFallback) {
     if let Err(error) =
         crate::execution::jobs::recover_unresolvable_session_from_digest(orch, &plan.job_id)
     {

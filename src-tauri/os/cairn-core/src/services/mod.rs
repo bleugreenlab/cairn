@@ -109,13 +109,13 @@ pub mod testing {
     /// assert_eq!(services.clock.now(), 1234567890);
     /// ```
     pub struct TestServicesBuilder {
-        clock: Option<Arc<dyn Clock>>,
-        fs: Option<Arc<dyn FileSystem>>,
-        git: Option<Arc<dyn GitClient>>,
-        http: Option<Arc<dyn HttpClient>>,
-        process: Option<Arc<dyn ProcessSpawner>>,
-        emitter: Option<Arc<dyn EventEmitter>>,
-        pty_factory: Option<Arc<dyn PtyFactory>>,
+        pub clock: Option<Arc<dyn Clock>>,
+        pub fs: Option<Arc<dyn FileSystem>>,
+        pub git: Option<Arc<dyn GitClient>>,
+        pub http: Option<Arc<dyn HttpClient>>,
+        pub process: Option<Arc<dyn ProcessSpawner>>,
+        pub emitter: Option<Arc<dyn EventEmitter>>,
+        pub pty_factory: Option<Arc<dyn PtyFactory>>,
     }
 
     impl TestServicesBuilder {

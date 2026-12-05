@@ -21,23 +21,23 @@ use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 /// (`execution::recipe_resolution`).
 #[derive(Debug, Default, Clone)]
 pub struct CreateExecutionSpec {
-    pub(crate) principal: Option<crate::execution::gates::cancellation::Actor>,
-    pub(crate) recipe: Option<String>,
-    pub(crate) branch_target: Option<crate::models::BranchTarget>,
-    pub(crate) continuity: Option<crate::models::Continuity>,
+    pub principal: Option<crate::execution::gates::cancellation::Actor>,
+    pub recipe: Option<String>,
+    pub branch_target: Option<crate::models::BranchTarget>,
+    pub continuity: Option<crate::models::Continuity>,
     /// Who files it, for the resolution record.
-    pub(crate) creator: crate::execution::recipe_resolution::ResolutionCreator,
+    pub creator: crate::execution::recipe_resolution::ResolutionCreator,
     /// `overrides` exactly as written, for the resolution record.
-    pub(crate) overrides_filed: Option<serde_json::Value>,
+    pub overrides_filed: Option<serde_json::Value>,
     /// Ad-hoc adjustments to the recipe this launch freezes — the same grammar
     /// the executions-collection append takes, so "create a child and skip its
     /// review" is one call rather than a create, a start, and a patch that
     /// arrives after the jobs are already minted.
-    pub(crate) overrides: Option<crate::models::LaunchDeltas>,
+    pub overrides: Option<crate::models::LaunchDeltas>,
     /// `after:` gates: when non-empty the execution is filed HELD, starting only
     /// once every gate is satisfied. "Create the issue and a held execution on
     /// it" in one call.
-    pub(crate) after: Vec<crate::routes::TriggerClause>,
+    pub after: Vec<crate::routes::TriggerClause>,
 }
 
 /// Persist a new issue and emit the standard side effects (embed, sync,
@@ -159,11 +159,11 @@ fn created_issue_summary(ctx: &ProjectContext, issue: &Issue) -> String {
 /// resolve the created issue (drag target, live-node lookup) without parsing
 /// the summary string.
 pub struct CreatedIssueOutcome {
-    pub(crate) summary: String,
+    pub summary: String,
     pub issue_id: String,
-    pub(crate) project_key: String,
+    pub project_key: String,
     pub number: i32,
-    pub(crate) uri: String,
+    pub uri: String,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -296,7 +296,7 @@ async fn resolve_create_recipe(
 }
 
 /// What an issue create's `execution` would resolve to, for a dry run.
-pub(crate) async fn preview_create_recipe(
+pub async fn preview_create_recipe(
     orch: &Orchestrator,
     project_key: &str,
     title: &str,
@@ -523,7 +523,7 @@ async fn owning_thread_for_run(
 }
 
 /// Validate and canonicalize an issue or thread parent URI before insertion.
-pub(crate) fn canonicalize_parent_uri(value: &str) -> Result<String, String> {
+pub fn canonicalize_parent_uri(value: &str) -> Result<String, String> {
     let trimmed = value.trim();
     if trimmed.starts_with("cairn:~") {
         return Err(format!(
@@ -545,36 +545,36 @@ pub(crate) fn canonicalize_parent_uri(value: &str) -> Result<String, String> {
     }
 }
 
-pub(crate) struct IssuePatchFields {
-    pub(crate) title: Option<String>,
-    pub(crate) description: Option<String>,
-    pub(crate) labels: Option<Vec<String>>,
+pub struct IssuePatchFields {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub labels: Option<Vec<String>>,
     /// Resolution to apply via [`crate::issues::status::update_status`]. Only
     /// `merged`/`closed` are accepted at the URI layer; callers validate before
     /// setting this. `None` leaves the resolution untouched.
-    pub(crate) status: Option<String>,
+    pub status: Option<String>,
     /// Re-parenting. `None` leaves parent untouched; `Some(None)` orphans the
     /// issue (clears both parent columns); `Some(Some(uri))` adopts under the
     /// given canonical issue or thread URI. The URI is resolved to the edge it
     /// names, validated same-project, and — for an issue parent — checked for
     /// parent-chain cycles inside the update transaction.
-    pub(crate) parent: Option<Option<String>>,
+    pub parent: Option<Option<String>>,
     /// An in-place `{old_string, new_string}` edit of the title or description.
     /// It is applied inside the update transaction to the text as stored, and
     /// then written exactly as a whole-field value for that field would be.
-    pub(crate) text_edit: Option<IssueTextEdit>,
+    pub text_edit: Option<IssueTextEdit>,
 }
 
 /// The issue text an in-place edit applies to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum IssueTextField {
+pub enum IssueTextField {
     Title,
     Description,
 }
 
 impl IssueTextField {
     /// The payload key that sets this field whole.
-    pub(crate) fn key(self) -> &'static str {
+    pub fn key(self) -> &'static str {
         match self {
             Self::Title => "title",
             Self::Description => "description",
@@ -585,25 +585,25 @@ impl IssueTextField {
 /// An owned [`TextReplacement`] aimed at the issue's text, so it can travel
 /// into the update transaction.
 #[derive(Debug, Clone)]
-pub(crate) struct IssueTextEdit {
+pub struct IssueTextEdit {
     /// The field the caller named. `None` edits the description when it
     /// contains old_string, and otherwise the one other field that does
     /// ([`TextReplacement::apply_to_one_of`]).
-    pub(crate) field: Option<IssueTextField>,
-    pub(crate) old: String,
-    pub(crate) new: String,
-    pub(crate) replace_all: bool,
+    pub field: Option<IssueTextField>,
+    pub old: String,
+    pub new: String,
+    pub replace_all: bool,
 }
 
 /// An in-place edit applied to the issue's text as it stands.
 #[derive(Debug)]
-pub(crate) struct IssueTextEdited {
-    pub(crate) field: IssueTextField,
+pub struct IssueTextEdited {
+    pub field: IssueTextField,
     /// The edited field's whole new text.
-    pub(crate) text: String,
+    pub text: String,
     /// Present when the field was found by searching rather than named or
     /// defaulted, so the reply can say where the edit went.
-    pub(crate) adjustment: Option<cairn_common::adjustment::Adjustment>,
+    pub adjustment: Option<cairn_common::adjustment::Adjustment>,
 }
 
 impl IssueTextEdit {
@@ -654,7 +654,7 @@ impl IssueTextEdit {
 /// Validate an in-place edit against the issue as it stands, without writing:
 /// the preview of an `{old_string, new_string}` patch refuses what applying it
 /// would.
-pub(crate) async fn check_issue_text_edit(
+pub async fn check_issue_text_edit(
     orch: &Orchestrator,
     project_key: &str,
     issue_num: i32,
@@ -824,7 +824,7 @@ async fn update_issue_row(
     .await
 }
 
-pub(crate) async fn update_issue_by_project_number(
+pub async fn update_issue_by_project_number(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     project_key: &str,
@@ -977,7 +977,7 @@ pub(crate) async fn update_issue_by_project_number(
 /// announced the way an explicit reparent is, since it moves the issue into
 /// that thread's focus count and re-points its attention; an unchanged one
 /// announces nothing.
-pub(crate) async fn adopt_unparented_issue_into_thread(
+pub async fn adopt_unparented_issue_into_thread(
     orch: &Orchestrator,
     project_key: &str,
     number: i32,
@@ -1070,7 +1070,13 @@ mod tests {
         let search_index = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
         let db_state = Arc::new(DbState::new(Arc::new(db), search_index));
         let services = Arc::new(TestServicesBuilder::new().build());
-        OrchestratorBuilder::new(db_state, services, config_dir).build()
+        OrchestratorBuilder::new(
+            db_state,
+            services,
+            config_dir,
+            crate::resource_support::testing::port(),
+        )
+        .build()
     }
 
     fn request(run_id: Option<&str>) -> McpCallbackRequest {

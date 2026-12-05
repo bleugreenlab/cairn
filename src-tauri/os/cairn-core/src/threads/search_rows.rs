@@ -9,8 +9,10 @@
 use cairn_db::storage::{ThreadRowDoc, ThreadRowSource, THREAD_ROWS_OUTBOX_TABLE};
 use cairn_db::turso::Value;
 
-use crate::resources::db_rows::{coerce_for_column, load_shape, pk_segment};
-use crate::resources::sql_schema::{quote_identifier, CATALOG_TABLE_PREDICATE};
+use crate::resource_support::sql_rows::coerce_for_column;
+use crate::resource_support::sql_rows::load_shape;
+use crate::resource_support::sql_rows::pk_segment;
+use crate::resource_support::sql_schema::{quote_identifier, CATALOG_TABLE_PREDICATE};
 use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 
 /// Keys per `IN (...)` read of a table.

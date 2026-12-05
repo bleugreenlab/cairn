@@ -134,10 +134,7 @@ pub struct MootWhen {
 
 /// Validate a questions append's `moot_when`: clauses in the `after:`
 /// vocabulary that can still come true and are not all true yet.
-pub(crate) async fn question_moot_when(
-    orch: &Orchestrator,
-    value: &Value,
-) -> Result<MootWhen, String> {
+pub async fn question_moot_when(orch: &Orchestrator, value: &Value) -> Result<MootWhen, String> {
     let key = "payload.moot_when";
     let Some(assessed) = assess_until(orch, Some(value), key).await? else {
         return Err(format!(
@@ -947,7 +944,7 @@ mod tests {
     use super::*;
     use crate::execution::approvals::pending_approvals;
     use crate::execution::gates::sweep::sweep_at;
-    use crate::execution::gates::sweep::tests::{count, env, now, resolve_issue, Env, NOW};
+    use crate::execution::gates::sweep::testing::{count, env, now, resolve_issue, Env, NOW};
     use serde_json::json;
 
     const WAKES: &str = "SELECT COUNT(*) FROM messages WHERE id IN (SELECT message_id FROM message_recipients WHERE recipient_run_id = 'run-coord')";
@@ -1270,7 +1267,7 @@ mod tests {
     #[tokio::test]
     async fn the_owed_listing_reads_through_its_partial_index() {
         let env = env("ask-conditions-plan.db").await;
-        let plan = crate::execution::approvals::tests::query_plan(
+        let plan = crate::execution::approvals::testing::query_plan(
             &env.db,
             OWED_SQL.to_string(),
             Vec::new(),

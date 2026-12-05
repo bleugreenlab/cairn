@@ -326,7 +326,7 @@ pub fn usage_reset_spend(
 /// The authority a branch's catch-up mode write crosses. The act digest binds
 /// exactly what is set (mode, declared review paths, review mark as written),
 /// so approving one setting never covers another.
-pub(crate) fn branch_catch_up_request(
+pub fn branch_catch_up_request(
     project_id: &str,
     bookmark: &str,
     mode: &str,
@@ -366,7 +366,7 @@ pub(crate) fn branch_catch_up_request(
 }
 
 /// `a`, `a and b`, `a, b and c`.
-pub(crate) fn join_and(items: &[String]) -> String {
+pub fn join_and(items: &[String]) -> String {
     match items {
         [] => String::new(),
         [one] => one.clone(),

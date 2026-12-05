@@ -199,7 +199,7 @@ fn build_orchestrator(
         })
     });
 
-    let mut builder = Orchestrator::builder(db_state, services, config_dir)
+    let mut builder = Orchestrator::builder(db_state, services, config_dir, crate::resource_port())
         .boot_at(0)
         .process_state(process_state)
         .managed_tools(managed)

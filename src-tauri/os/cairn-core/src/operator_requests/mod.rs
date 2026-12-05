@@ -7,11 +7,11 @@
 
 pub(crate) mod chain;
 pub(crate) mod delivery;
-pub(crate) mod fenced_command;
+pub mod fenced_command;
 pub mod registry;
 #[cfg(test)]
 mod tests;
-pub(crate) mod wait;
+pub mod wait;
 
 use std::sync::Arc;
 

@@ -389,7 +389,7 @@ pub(crate) async fn record_issue_message_side_channel_by_issue_number(
     record_issue_message_side_channel_async(orch, &issue_id, source, content, exclude_job_id).await
 }
 
-pub(crate) async fn peek_pending_side_channel_for_job_async(
+pub async fn peek_pending_side_channel_for_job_async(
     db: &LocalDb,
     job_id: &str,
 ) -> Result<Vec<SideChannelNotice>, String> {
@@ -549,7 +549,13 @@ mod tests {
             Arc::new(SearchIndex::open_or_create(index_path).unwrap()),
         ));
         let services = Arc::new(TestServicesBuilder::new().build());
-        Orchestrator::builder(db_state, services, config_dir).build()
+        Orchestrator::builder(
+            db_state,
+            services,
+            config_dir,
+            crate::resource_support::testing::port(),
+        )
+        .build()
     }
 
     async fn seed_parent_job(db: &LocalDb, job_id: &str) {

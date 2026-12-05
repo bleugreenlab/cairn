@@ -112,7 +112,7 @@ pub(crate) const WORKSPACE: &str = "private-runtime";
 const MEMORY_EVICTION_COOLDOWN: Duration = Duration::from_secs(30);
 
 /// How long after boot the promoter bounds spawn warm-up. See the module doc.
-pub(crate) const BOOT_RAMP_HORIZON: Duration = Duration::from_secs(10 * 60);
+pub const BOOT_RAMP_HORIZON: Duration = Duration::from_secs(10 * 60);
 /// How many spawns may be warming at once while the boot ramp is on.
 pub(crate) const BOOT_RAMP_WINDOW: u32 = 4;
 /// A spawn with no output this long after its lease stops counting as warming,
@@ -549,7 +549,7 @@ impl PrivateLaneLedger {
 }
 
 /// Whether this boot is still inside its ramp horizon.
-pub(crate) fn boot_ramp_active(orch: &Orchestrator) -> bool {
+pub fn boot_ramp_active(orch: &Orchestrator) -> bool {
     chrono::Utc::now().timestamp()
         < orch
             .boot_at
@@ -618,13 +618,13 @@ pub(super) fn note_ramp_hold(orch: &Orchestrator, head_request_id: &str) {
 
 /// `run_id`'s backend reports its process's first output; the ramp keeps it
 /// warming until then.
-pub(crate) fn spawn_reports_first_output(orch: &Orchestrator, run_id: &str) {
+pub fn spawn_reports_first_output(orch: &Orchestrator, run_id: &str) {
     orch.private_lanes.expect_first_output(run_id);
 }
 
 /// `run_id`'s process produced its first output: it is no longer warming, and
 /// its slot admits the next background launch.
-pub(crate) fn spawn_produced_first_output(orch: &Orchestrator, run_id: &str) {
+pub fn spawn_produced_first_output(orch: &Orchestrator, run_id: &str) {
     if let Some(lane) = orch.private_lanes.release_warming(run_id, "first_output") {
         super::ordinary_admission::promote_private_lane(orch, &lane);
     }
@@ -701,7 +701,7 @@ fn lane_unit_holders(orch: &Orchestrator, lane: &str) -> Result<HashSet<String>,
 
 /// Every private lane holding a non-terminal admission row, with the budget
 /// its promoter last decided against and its current occupancy.
-pub(crate) async fn private_lane_budgets(
+pub async fn private_lane_budgets(
     orch: &Orchestrator,
 ) -> crate::storage::DbResult<Vec<LaneBudget>> {
     private_lane_budgets_from(
@@ -713,7 +713,7 @@ pub(crate) async fn private_lane_budgets(
     .await
 }
 
-pub(crate) async fn private_lane_budgets_from(
+pub async fn private_lane_budgets_from(
     db: &crate::storage::LocalDb,
     ledger: &PrivateLaneLedger,
     current_ceiling: Option<u32>,
@@ -774,7 +774,7 @@ fn lane_budget(
 /// recorded. The call promoter records only a lease or a hold, never an empty
 /// queue, so a recorded decision with no shortfall is an admission.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CallLaneBudget {
+pub struct CallLaneBudget {
     /// `ceiling` is the count bound the last lease applied: the fan-out cap on
     /// a measured host, the unmeasured-host bound otherwise. `shortfall` is
     /// why the head was held, while it still waits.
@@ -808,7 +808,7 @@ pub(crate) async fn call_lane_budgets_from(
         .collect())
 }
 
-pub(crate) async fn call_lane_budgets(
+pub async fn call_lane_budgets(
     orch: &Orchestrator,
 ) -> crate::storage::DbResult<Vec<CallLaneBudget>> {
     call_lane_budgets_from(&orch.db.local, &orch.private_lanes).await
@@ -820,7 +820,7 @@ fn gib(bytes: u64) -> String {
 
 /// One lane's budget in one line, shared by every surface that displays it so
 /// they all describe the same decision in the same words.
-pub(crate) fn describe_lane(budget: &LaneBudget, now: i64) -> String {
+pub fn describe_lane(budget: &LaneBudget, now: i64) -> String {
     let bound = match budget.ceiling {
         Some(ceiling) => format!(", operator ceiling {ceiling}"),
         None => ", no unit ceiling".to_string(),
@@ -830,7 +830,7 @@ pub(crate) fn describe_lane(budget: &LaneBudget, now: i64) -> String {
 
 /// An ephemeral-call lane's budget in the same shape as [`describe_lane`],
 /// named apart from the ordinary-session lane that shares its lane name.
-pub(crate) fn describe_call_lane(budget: &LaneBudget, now: i64) -> String {
+pub fn describe_call_lane(budget: &LaneBudget, now: i64) -> String {
     let bound = match (budget.measured_at, budget.ceiling, budget.memory) {
         // No pass has decided yet, so the bound it would apply is not known.
         (None, _, _) => String::new(),
@@ -887,7 +887,7 @@ fn lane_line(name: &str, bound: &str, budget: &LaneBudget, now: i64) -> String {
 }
 
 /// Why a lane's queue head is waiting, as a clause.
-pub(crate) fn describe_shortfall(shortfall: &LaneShortfall) -> String {
+pub fn describe_shortfall(shortfall: &LaneShortfall) -> String {
     match shortfall {
         LaneShortfall::Memory {
             available_bytes,
@@ -971,7 +971,7 @@ pub(crate) fn render_launch_line(
 }
 
 /// The launch line for `job_id`, if its latest launch is in ordinary admission.
-pub(crate) async fn describe_job_launch(orch: &Orchestrator, job_id: &str) -> Option<String> {
+pub async fn describe_job_launch(orch: &Orchestrator, job_id: &str) -> Option<String> {
     let published = crate::runtime_admission::published_provider_admission(orch)
         .await
         .ok()?;
@@ -992,7 +992,7 @@ pub(crate) async fn describe_job_launch(orch: &Orchestrator, job_id: &str) -> Op
 /// this so memory freed by anything other than an agent session (a finished
 /// build, a closed browser) still wakes the queue, and so each lane's recorded
 /// budget stays fresh for the surfaces that read it.
-pub(crate) fn promote_private_lanes_blocking(orch: &Orchestrator) {
+pub fn promote_private_lanes_blocking(orch: &Orchestrator) {
     let db = orch.db.local.clone();
     let lanes = match run_db(async move {
         db.query_all(
@@ -1028,7 +1028,7 @@ pub(crate) fn promote_private_lanes(orch: &Orchestrator) {
 /// so this backstops rows left by an older build and team runs, whose run lives
 /// in a replica the local admission row cannot share a transaction with.
 /// Returns how many rows were withdrawn.
-pub(crate) fn withdraw_orphaned_ordinary_admissions(orch: &Orchestrator) -> usize {
+pub fn withdraw_orphaned_ordinary_admissions(orch: &Orchestrator) -> usize {
     let queued = match run_db_borrowed(async {
         crate::storage::list_queued_ordinary_launches(&orch.db.local)
             .await

@@ -138,7 +138,7 @@ impl RegenerationFailure {
 
 /// One rule's stale paths on one branch, and the batch regenerating them.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Regeneration {
+pub struct Regeneration {
     pub(crate) id: i64,
     pub(crate) project_id: String,
     pub(crate) store_path: String,
@@ -441,7 +441,7 @@ pub(crate) async fn load(db: &LocalDb, id: i64) -> Result<Option<Regeneration>, 
 
 /// The newest row of `branch` in any state, the one that says whether its
 /// declared outputs are fresh.
-pub(crate) async fn latest(
+pub async fn latest(
     db: &LocalDb,
     project_id: &str,
     branch: &str,
@@ -1192,7 +1192,7 @@ pub(crate) async fn failed_lane_lines(
 }
 
 /// The rebase page's account of `row`, the branch's newest regeneration.
-pub(crate) fn page_section(row: &Regeneration) -> String {
+pub fn page_section(row: &Regeneration) -> String {
     let state = match row.state.as_str() {
         PENDING | RUNNING => format!(
             "{} carry this branch's own bytes after the base advance to `{}`, and are {}. \
@@ -1249,7 +1249,7 @@ pub(crate) fn page_section(row: &Regeneration) -> String {
 
 /// Run `branch`'s newest regeneration again at its current head, at its
 /// owner's request: after a failure, or to confirm a hand regeneration.
-pub(crate) async fn redispatch(
+pub async fn redispatch(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
     project_id: &str,

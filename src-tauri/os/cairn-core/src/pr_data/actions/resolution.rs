@@ -1698,7 +1698,7 @@ async fn resolve_pr_node_in_context(
 /// kept in once the resolved record is restored over it. Its own name keeps it
 /// out of the pull-request artifact's identity, so nothing ever syncs it to
 /// GitHub, and labels it wherever the node's artifacts are listed.
-pub(crate) const POST_MERGE_DRAFT_CHAIN: &str = "create-pr-post-merge-draft";
+pub const POST_MERGE_DRAFT_CHAIN: &str = "create-pr-post-merge-draft";
 
 const CREATE_PR_CHAIN: &str = "create-pr";
 

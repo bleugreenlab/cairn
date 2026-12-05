@@ -62,92 +62,13 @@ pub async fn prepare_batch(
             prepared.push((index, Prepared::Refused(refusal)));
             continue;
         }
-        if let Some(request) =
-            crate::resources::mutations::workspace_mcp_authority(orch, request, item).await
-        {
-            prepared.push((
-                index,
-                match request {
-                    Ok(request) => Prepared::Authority(request),
-                    Err(error) => Prepared::Invalid(error),
-                },
-            ));
-        }
-        // A sign-in through `cairn://models/accounts` reaches the same place a
-        // `cairn://settings` `accounts` patch does, so it is the same boundary.
-        if let Some(request) = crate::resources::mutations::models_account_authority(orch, item) {
-            prepared.push((
-                index,
-                match request {
-                    Ok(request) => Prepared::Authority(request),
-                    Err(error) => Prepared::Invalid(error),
-                },
-            ));
-        }
-        // Cairn's own inference records say what its inference machines run,
-        // shell included, which is the place the `inference` settings section
-        // reaches.
-        if let Some(request) = crate::resources::mutations::inference_records_authority(item) {
-            prepared.push((
-                index,
-                match request {
-                    Ok(request) => Prepared::Authority(request),
-                    Err(error) => Prepared::Invalid(error),
-                },
-            ));
-        }
-        // Minting, importing or granting remote use to a served-API client
-        // widens who may spend this workspace's models: the `servedApi`
-        // boundary, whichever carrier reaches it.
-        if let Some(request) =
-            crate::resources::mutations::models_clients::models_client_authority(orch, item).await
-        {
-            prepared.push((
-                index,
-                match request {
-                    Ok(request) => Prepared::Authority(request),
-                    Err(error) => Prepared::Invalid(error),
-                },
-            ));
-        }
-        // Moving, parking or unparking work in the asking thread's queue slice
-        // is the operator's to approve; a thread asks with a card.
-        if let Some(outcome) =
-            crate::resources::mutations::queue_authority(orch, request, item).await
-        {
-            prepared.push((index, outcome));
-        }
-        // Removing a stored object deletes its bytes for every reader; only
-        // the operator allows it, whoever owns the issue it was attached in.
-        if let Some(outcome) =
-            crate::resources::mutations::attachment_removal_authority(orch, request, item).await
-        {
-            prepared.push((index, outcome));
-        }
-        // Selecting a machine service runs a standing process outside every
-        // fence, so an agent's `machineServices` patch that widens what runs
-        // on a machine asks the operator with a card for exactly that act.
-        if let Some(outcome) =
-            crate::resources::mutations::machine_services_authority(orch, request, item).await
-        {
-            prepared.push((index, outcome));
-        }
-        // Exempting one branch from replay is the operator's to approve; an
-        // agent's `catch-up-mode` write on a node's rebase page asks with a card.
-        if let Some(outcome) =
-            crate::resources::mutations::rebase_authority(orch, request, item).await
-        {
-            prepared.push((index, outcome));
-        }
-        for request in crate::resources::mutations::workspace_settings_authority(orch, item) {
-            prepared.push((
-                index,
-                match request {
-                    Ok(request) => Prepared::Authority(request),
-                    Err(error) => Prepared::Invalid(error),
-                },
-            ));
-        }
+        prepared.extend(
+            orch.resources()
+                .item_authorities(orch, request, item)
+                .await
+                .into_iter()
+                .map(|outcome| (index, outcome)),
+        );
     }
     prepared
 }

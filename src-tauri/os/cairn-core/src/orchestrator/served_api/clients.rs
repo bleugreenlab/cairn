@@ -83,7 +83,7 @@ fn new_client_id() -> String {
     format!("cli_{}", hex(&rand::random::<[u8; 8]>()))
 }
 
-pub(crate) fn validate_name(name: &str) -> Result<String, String> {
+pub fn validate_name(name: &str) -> Result<String, String> {
     let name = name.trim();
     if name.is_empty() || name.len() > 64 {
         return Err("a client name is 1 to 64 characters".into());
@@ -246,7 +246,7 @@ pub struct ImportedKey {
 /// were issued (`bgllm`).
 /// Each imported key's validated name and hash, in order: refused when the
 /// import names no key, a name or hash is malformed, or one key appears twice.
-pub(crate) fn validate_import<'k>(
+pub fn validate_import<'k>(
     keys: impl IntoIterator<Item = &'k ImportedKey>,
 ) -> Result<Vec<(String, String)>, String> {
     let mut validated: Vec<(String, String)> = Vec::new();

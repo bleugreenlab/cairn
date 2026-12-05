@@ -10,7 +10,7 @@ use std::{
 use tokio::sync::RwLock;
 
 use crate::{
-    resources::{
+    resource_support::{
         sql_policy,
         sql_schema::{quote_identifier, CATALOG_TABLE_PREDICATE, USER_TABLE_PREDICATE},
     },
@@ -509,8 +509,9 @@ async fn execute_statements(
             let mut returned_key = None;
             while let Some(row) = rows.next().await.map_err(failed)? {
                 if returned_key.is_none() {
-                    returned_key =
-                        crate::resources::db_rows::pk_segment(&row.get_value(0).map_err(failed)?);
+                    returned_key = crate::resource_support::sql_rows::pk_segment(
+                        &row.get_value(0).map_err(failed)?,
+                    );
                 }
                 changed += 1;
             }
@@ -556,7 +557,7 @@ async fn failure_fix(
     statement: &WriteStatement,
     engine: &str,
 ) -> Option<String> {
-    use crate::resources::db_rows;
+    use crate::resource_support::sql_rows as db_rows;
     let target = || {
         statement
             .row
@@ -680,7 +681,7 @@ pub(crate) async fn open_cached(thread_id: &str) -> Option<Arc<LocalDb>> {
     cache().read().await.get(&store_path(thread_id)).cloned()
 }
 
-pub(crate) async fn open_path(path: PathBuf) -> Result<Arc<LocalDb>, String> {
+pub async fn open_path(path: PathBuf) -> Result<Arc<LocalDb>, String> {
     if let Some(db) = cache().read().await.get(&path).cloned() {
         return Ok(db);
     }

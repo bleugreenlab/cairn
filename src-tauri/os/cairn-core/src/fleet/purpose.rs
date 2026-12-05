@@ -91,7 +91,7 @@ use crate::storage::{LocalDb, RowExt};
 
 /// The question a dispatched work item answers.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) struct PurposeKey(String);
+pub struct PurposeKey(String);
 
 impl PurposeKey {
     /// The standing question "what is this check's whole-suite verdict on this
@@ -101,7 +101,7 @@ impl PurposeKey {
     /// answer to the same question. The cadence itself never arms a successor
     /// while a lane's run is live, so in practice this retires only a run an
     /// earlier process left behind.
-    pub(crate) fn main_cadence(project_id: &str, check: &str, platform: &str) -> Self {
+    pub fn main_cadence(project_id: &str, check: &str, platform: &str) -> Self {
         Self(format!("main-cadence:{project_id}:{check}:{platform}"))
     }
 
@@ -110,14 +110,14 @@ impl PurposeKey {
         Self(key)
     }
 
-    pub(crate) fn as_str(&self) -> &str {
+    pub fn as_str(&self) -> &str {
         &self.0
     }
 
     /// The suite and platform of a main-cadence question, or `None` for a key
     /// that names some other question. Read from the end, because a project
     /// id is the one part a caller does not choose the shape of.
-    pub(crate) fn main_cadence_lane(&self) -> Option<(&str, &str)> {
+    pub fn main_cadence_lane(&self) -> Option<(&str, &str)> {
         let rest = self.0.strip_prefix("main-cadence:")?;
         let (rest, platform) = rest.rsplit_once(':')?;
         let (_, check) = rest.rsplit_once(':')?;
@@ -140,7 +140,7 @@ impl std::fmt::Display for PurposeKey {
 /// other side of a wire, and stale copies of that truth are what this module
 /// exists to abolish.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ItemPhase {
+pub enum ItemPhase {
     /// Being placed and provisioned by the runner; not yet on the wire.
     Preparing,
     /// Handed to an executor.
@@ -185,21 +185,21 @@ pub(crate) fn stamp(unix_ms: u64) -> String {
 /// entry (a watchdog that gave up, a runner restart) still has to name the
 /// machine that may be running it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct DebtPlacement {
-    pub(crate) executor_id: String,
-    pub(crate) generation: u64,
-    pub(crate) dispatched_at_unix_ms: u64,
+pub struct DebtPlacement {
+    pub executor_id: String,
+    pub generation: u64,
+    pub dispatched_at_unix_ms: u64,
     /// Set on a debt reloaded at boot until that machine's first snapshot in
     /// this process has been read against it. Generations restart at boot, so
     /// the recorded one cannot be compared with a live connection's until that
     /// account rebases it.
-    pub(crate) awaiting_post_boot_account: bool,
+    pub awaiting_post_boot_account: bool,
 }
 
 /// Why an item stopped being its question's live answer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
-pub(crate) enum RetirementCause {
+pub enum RetirementCause {
     /// A newer answer to the same question took the key.
     Displaced { by: RequestIdentity },
     /// Someone asked for this work to stop and nothing replaced it.
@@ -230,7 +230,7 @@ impl RetirementCause {
 /// Why the runner can no longer expect this debt's own terminal outcome.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
-pub(crate) enum UnconfirmedReason {
+pub enum UnconfirmedReason {
     /// The runner stopped waiting on a grant it had delivered.
     GrantAbandoned { detail: String },
     /// The task waiting on the attempt panicked or was dropped.
@@ -254,7 +254,7 @@ impl UnconfirmedReason {
 /// Whether a debt's own terminal outcome is still on its way.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
-pub(crate) enum Confirmation {
+pub enum Confirmation {
     /// Something is still waiting on the attempt, and its answer will settle
     /// the debt.
     Awaiting,
@@ -359,7 +359,7 @@ pub(crate) struct PurposeDebtView {
 
 /// Whether a journaled item was the live answer or a debt when last written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DebtRowState {
+pub enum DebtRowState {
     Live,
     Retiring,
 }
@@ -375,16 +375,16 @@ impl DebtRowState {
 
 /// The durable form of one item that reached a machine.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PurposeDebtRow {
-    pub(crate) key: PurposeKey,
-    pub(crate) request: RequestIdentity,
-    pub(crate) state: DebtRowState,
-    pub(crate) phase: ItemPhase,
-    pub(crate) placement: DebtPlacement,
+pub struct PurposeDebtRow {
+    pub key: PurposeKey,
+    pub request: RequestIdentity,
+    pub state: DebtRowState,
+    pub phase: ItemPhase,
+    pub placement: DebtPlacement,
     /// Absent while the item is still the live answer.
-    pub(crate) cause: Option<RetirementCause>,
-    pub(crate) confirmation: Option<Confirmation>,
-    pub(crate) retired_at_unix_ms: Option<u64>,
+    pub cause: Option<RetirementCause>,
+    pub confirmation: Option<Confirmation>,
+    pub retired_at_unix_ms: Option<u64>,
 }
 
 /// One change to the durable set of placed items, in the order the registry
@@ -1397,7 +1397,7 @@ impl Default for PurposeDebtsLoaded {
 /// A batch that stated its own bound does not come here. `run` derives a horizon
 /// from the item timeouts the agent declared, because a batch that bounded all of
 /// its work said what that work is worth.
-pub(crate) fn default_wait_horizon_unix_ms(config: &FleetConfig) -> u64 {
+pub fn default_wait_horizon_unix_ms(config: &FleetConfig) -> u64 {
     unix_time_ms().saturating_add(config.capacity_wait_horizon_ms())
 }
 
@@ -1510,7 +1510,7 @@ impl Fleet {
     }
 
     /// The last failure to make a purpose debt change durable, if any.
-    pub(crate) fn purpose_debt_journal_error(&self) -> Option<String> {
+    pub fn purpose_debt_journal_error(&self) -> Option<String> {
         self.purpose_debt_journal_error.lock().unwrap().clone()
     }
 }
@@ -2012,8 +2012,8 @@ impl Fleet {
         self.purposes.lock().unwrap().pending_retirements(key) > 0
     }
 
-    #[cfg(test)]
-    pub(crate) fn admit_purpose_for_test(
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn admit_purpose_for_test(
         &self,
         key: &PurposeKey,
         request: &RequestIdentity,
@@ -2025,12 +2025,8 @@ impl Fleet {
             .admit(key.clone(), request.clone(), armed_at_unix_ms);
     }
 
-    #[cfg(test)]
-    pub(crate) fn reload_purpose_debts_for_test(
-        &self,
-        rows: Vec<PurposeDebtRow>,
-        boot_unix_ms: u64,
-    ) {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn reload_purpose_debts_for_test(&self, rows: Vec<PurposeDebtRow>, boot_unix_ms: u64) {
         self.purposes.lock().unwrap().reload(rows, boot_unix_ms);
     }
 

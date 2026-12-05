@@ -287,7 +287,7 @@ pub struct GrepPayload {
 impl GrepPayload {
     /// This grep shaped for the audience `request` reads for: whole lines for
     /// code, windowed long lines for a model's context.
-    pub(crate) fn for_reader(mut self, request: &McpCallbackRequest) -> Self {
+    pub fn for_reader(mut self, request: &McpCallbackRequest) -> Self {
         self.whole_lines = !request.is_model_facing();
         self
     }
@@ -798,7 +798,7 @@ fn grep_collect_into(
 /// Exported so the header-count projection can recognize an empty result in any
 /// output mode: a `files_with_matches` body is otherwise one line per matched
 /// file, and this message would count as a file.
-pub(crate) fn grep_no_matches_body(pattern: &str) -> String {
+pub fn grep_no_matches_body(pattern: &str) -> String {
     format!("No matches found for pattern '{}'", pattern)
 }
 
@@ -1481,7 +1481,7 @@ pub(crate) fn body_grep_payload(
 /// When `renderer_pages`, both keys belong to the resource (they choose the
 /// page grep runs over), so `offset` composes with grep and `limit` is not
 /// read as `head_limit`.
-pub(crate) fn body_grep_payload_with(
+pub fn body_grep_payload_with(
     params: &[QueryParam],
     allow_glob: bool,
     renderer_pages: bool,
@@ -1547,10 +1547,7 @@ pub(crate) fn body_grep_payload_with(
 /// rendered resource, web markdown, artifact, or transcript): grep the produced
 /// text through the same matcher, searcher, and window the single-file path
 /// uses, with path-less output. The window's counts are the body's own.
-pub(crate) fn grep_materialized_body(
-    body: &str,
-    payload: &GrepPayload,
-) -> Result<GrepWindow, String> {
+pub fn grep_materialized_body(body: &str, payload: &GrepPayload) -> Result<GrepWindow, String> {
     render_single_file_grep(body.as_bytes(), "", payload)
 }
 

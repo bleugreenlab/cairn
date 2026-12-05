@@ -199,7 +199,7 @@ async fn write_page(db: &LocalDb, rewrites: Arc<Vec<Rewrite>>, cursor: i64) -> D
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::execution::cache::tests::{cache_db, many_passes_result};
+    use crate::execution::cache::testing::{cache_db, many_passes_result};
     use crate::execution::check_parsers::ParsedCheckResult;
 
     async fn insert(db: &LocalDb, input: &str, json: &str) {

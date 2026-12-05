@@ -19,7 +19,7 @@
 //! that cannot nest one records a declared skip as well.
 
 use crate::common;
-use crate::node_scratch_acceptance::{node, MACHINE_A};
+use crate::node_scratch_acceptance_fixtures::{node, MACHINE_A};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -43,7 +43,7 @@ done"#
     )
 }
 
-fn handshake_dir(node: &crate::node_scratch_acceptance::Node) -> PathBuf {
+fn handshake_dir(node: &crate::node_scratch_acceptance_fixtures::Node) -> PathBuf {
     let dir = node.machines.temp.path().join("handshake");
     std::fs::create_dir_all(&dir).unwrap();
     dir

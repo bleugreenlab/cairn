@@ -738,8 +738,13 @@ fn shared_search_index() -> Arc<crate::storage::SearchIndex> {
 fn build_orchestrator(db: Arc<LocalDb>, config_dir: &Path) -> Orchestrator {
     let db_state = Arc::new(crate::db::DbState::new(db, shared_search_index()));
     let services = Arc::new(crate::services::testing::TestServicesBuilder::new().build());
-    crate::orchestrator::OrchestratorBuilder::new(db_state, services, config_dir.to_path_buf())
-        .build()
+    crate::orchestrator::OrchestratorBuilder::new(
+        db_state,
+        services,
+        config_dir.to_path_buf(),
+        crate::resource_support::testing::port(),
+    )
+    .build()
 }
 
 struct WaveRun {

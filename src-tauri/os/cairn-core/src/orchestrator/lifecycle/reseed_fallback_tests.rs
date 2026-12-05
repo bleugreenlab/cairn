@@ -1,24 +1,17 @@
-//! Database-backed coverage for the crashed-resume fallback: [`handle_session_crash`]
-//! decides and claims, and [`run_digest_reseed_fallback`] — the body the
-//! scheduling thread runs — rebuilds the session from its digest. The user is
-//! told why at the rebuild itself, as the `digest_reseed` boundary's
-//! `session_unresolvable` reason, so that is where the notice is asserted.
-
-use super::{handle_session_crash, run_digest_reseed_fallback};
+#![cfg_attr(not(test), allow(unused_imports, dead_code))]
+use super::handle_session_crash;
 use crate::db::DbState;
 use crate::orchestrator::{Orchestrator, OrchestratorBuilder};
 use crate::services::testing::TestServicesBuilder;
 use crate::storage::{LocalDb, SearchIndex};
 use std::sync::Arc;
-
-async fn test_db() -> LocalDb {
+pub async fn test_db() -> LocalDb {
     let temp = tempfile::tempdir().unwrap();
     LocalDb::open_migrated_for_test(temp.keep().join("reseed-fallback.db"))
         .await
         .unwrap()
 }
-
-fn test_orchestrator(db: LocalDb) -> Orchestrator {
+pub fn test_orchestrator(db: LocalDb) -> Orchestrator {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.keep();
     let config_dir = root.join("config");
@@ -27,13 +20,18 @@ fn test_orchestrator(db: LocalDb) -> Orchestrator {
     let search_index = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
     let db_state = Arc::new(DbState::new(Arc::new(db), search_index));
     let services = Arc::new(TestServicesBuilder::new().build());
-    OrchestratorBuilder::new(db_state, services, config_dir).build()
+    OrchestratorBuilder::new(
+        db_state,
+        services,
+        config_dir,
+        crate::resource_support::testing::port(),
+    )
+    .build()
 }
-
 /// Seed the shape `finalize_run` observes at a crashed resume: a job on an open
 /// session with a settled transcript to rebuild from, and a crashed run carrying
 /// that session, its start mode, and whatever exit reason the backend recorded.
-async fn seed_crashed_run(
+pub async fn seed_crashed_run(
     db: &LocalDb,
     run_id: &str,
     session_id: &str,
@@ -69,10 +67,9 @@ async fn seed_crashed_run(
     .await
     .unwrap();
 }
-
 /// Every session boundary on this job that tells the user its conversation was
 /// rebuilt because the native session could not be resumed.
-async fn reseed_notices(orch: &Orchestrator) -> Vec<serde_json::Value> {
+pub async fn reseed_notices(orch: &Orchestrator) -> Vec<serde_json::Value> {
     orch.db
         .local
         .read(|conn| {
@@ -100,66 +97,6 @@ async fn reseed_notices(orch: &Orchestrator) -> Vec<serde_json::Value> {
         .await
         .unwrap()
 }
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unresolvable_resume_plans_a_reseed_and_records_the_notice() {
-    let db = test_db().await;
-    seed_crashed_run(
-        &db,
-        "run-unresolvable",
-        "sess-unresolvable",
-        "resume",
-        Some("session_unresolvable"),
-    )
-    .await;
-    let orch = test_orchestrator(db);
-
-    let plan = handle_session_crash(&orch, "run-unresolvable")
-        .expect("a crashed unresolvable resume must plan a digest reseed");
-    assert_eq!(plan.job_id, "job-reseed");
-    assert_eq!(plan.session_id, "sess-unresolvable");
-
-    run_digest_reseed_fallback(&orch, &plan);
-
-    let notices = reseed_notices(&orch).await;
-    assert_eq!(
-        notices.len(),
-        1,
-        "the user must see why a digest-seeded turn is about to appear"
-    );
-    assert_eq!(notices[0]["kind"], "digest_reseed");
-    assert!(
-        notices[0]["seedBytes"].as_u64().unwrap_or(0) > 0,
-        "the rebuilt session is seeded from the job's own transcript"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_duplicate_finalize_does_not_plan_a_second_reseed() {
-    let db = test_db().await;
-    seed_crashed_run(
-        &db,
-        "run-dupe",
-        "sess-dupe",
-        "resume",
-        Some("session_unresolvable"),
-    )
-    .await;
-    let orch = test_orchestrator(db);
-
-    let plan = handle_session_crash(&orch, "run-dupe").expect("the first finalize plans");
-    run_digest_reseed_fallback(&orch, &plan);
-    assert!(
-        handle_session_crash(&orch, "run-dupe").is_none(),
-        "the per-session claim must hold across a duplicate finalize"
-    );
-    assert_eq!(
-        reseed_notices(&orch).await.len(),
-        1,
-        "a declined fallback must not add a second notice"
-    );
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_ordinary_crashed_resume_is_only_logged() {
     let db = test_db().await;
@@ -172,7 +109,6 @@ async fn an_ordinary_crashed_resume_is_only_logged() {
     );
     assert!(reseed_notices(&orch).await.is_empty());
 }
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fresh_run_never_plans_a_reseed() {
     let db = test_db().await;

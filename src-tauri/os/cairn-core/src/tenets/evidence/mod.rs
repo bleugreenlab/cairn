@@ -99,7 +99,7 @@ pub(crate) fn cap_chars(mut text: String, max: usize) -> String {
 }
 
 /// A UTC calendar date for a unix-seconds instant.
-pub(crate) fn utc_date(at: i64, format: &str) -> String {
+pub fn utc_date(at: i64, format: &str) -> String {
     chrono::DateTime::from_timestamp(at, 0)
         .map(|date| date.format(format).to_string())
         .unwrap_or_else(|| at.to_string())

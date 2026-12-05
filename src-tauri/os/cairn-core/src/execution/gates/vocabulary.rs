@@ -1847,8 +1847,13 @@ mod tests {
             db.clone(),
             Arc::new(SearchIndex::open_or_create(root.join("search.db")).unwrap()),
         ));
-        let orch = Orchestrator::builder(state, Arc::new(TestServicesBuilder::new().build()), root)
-            .build();
+        let orch = Orchestrator::builder(
+            state,
+            Arc::new(TestServicesBuilder::new().build()),
+            root,
+            crate::resource_support::testing::port(),
+        )
+        .build();
         db.execute_script(
             "
             INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
@@ -1915,9 +1920,13 @@ mod tests {
             reopened,
             Arc::new(SearchIndex::open_or_create(root.join("search.db")).unwrap()),
         ));
-        let rebooted =
-            Orchestrator::builder(state, Arc::new(TestServicesBuilder::new().build()), root)
-                .build();
+        let rebooted = Orchestrator::builder(
+            state,
+            Arc::new(TestServicesBuilder::new().build()),
+            root,
+            crate::resource_support::testing::port(),
+        )
+        .build();
         let ctx = GateContext::new(&rebooted, 2);
         assert_eq!(
             RequestFact.resolve(&ctx, &done).await.unwrap(),

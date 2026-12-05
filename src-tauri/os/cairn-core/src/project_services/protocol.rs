@@ -27,7 +27,7 @@ pub(crate) const VIOLATION_WINDOW: Duration = Duration::from_secs(10);
 /// call may do, and the authority it carries is [`CallAuthority`].
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct CallerFrame {
+pub struct CallerFrame {
     pub kind: CallerKind,
     /// The home whose authority the call was made in the context of: a page's
     /// owning thread, the calling agent's home, or for a scheduled call the
@@ -47,7 +47,7 @@ pub(crate) struct CallerFrame {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum CallerKind {
+pub enum CallerKind {
     Page,
     Agent,
     /// The supervisor, calling a `schedule` entry on the owner's behalf.
@@ -66,7 +66,7 @@ impl CallerKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct Instrument {
+pub struct Instrument {
     pub page: String,
     pub version: i64,
 }

@@ -7,13 +7,13 @@
 
 pub mod batch;
 pub mod file;
-pub(crate) mod object_read;
-pub(crate) mod overlay;
+pub mod object_read;
+pub mod overlay;
 mod summer2026;
 
 use cairn_common::read::ReadSegment;
 
-pub(crate) use batch::{
+pub use batch::{
     compose_read, handle_read_batch, read_batch, read_budget_for, Composed, ReadCursorState,
     ReadOptions,
 };

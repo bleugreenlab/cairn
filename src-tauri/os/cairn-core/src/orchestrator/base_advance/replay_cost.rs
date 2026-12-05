@@ -86,7 +86,7 @@ impl BudgetClass {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum ReplayMode {
+pub enum ReplayMode {
     /// The branch's commits are replayed onto the base and healed.
     Replay,
     /// Operator-approved catch-up: one merge commit of the base.
@@ -94,7 +94,7 @@ pub(crate) enum ReplayMode {
 }
 
 impl ReplayMode {
-    pub(crate) fn of(merge_mode: bool) -> Self {
+    pub fn of(merge_mode: bool) -> Self {
         if merge_mode {
             Self::Merge
         } else {
@@ -174,7 +174,7 @@ pub(crate) struct PhaseTimings {
 
 /// One measured preparation. Serialized whole into its row.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(crate) struct ReplayCostEvidence {
+pub struct ReplayCostEvidence {
     pub(crate) version: u32,
     pub(crate) engine_version: u32,
     /// The recording executable's identity, for attribution. Engine
@@ -220,7 +220,7 @@ impl ReplayCostEvidence {
 
 /// What a timeout blocker is keyed by: an identical explicit attempt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct TimeoutKey {
+pub struct TimeoutKey {
     pub(crate) project_id: String,
     pub(crate) store_path: String,
     pub(crate) branch: String,
@@ -234,7 +234,7 @@ pub(crate) struct TimeoutKey {
 
 /// A recorded explicit compute-budget exhaustion.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(crate) struct TimeoutBlocker {
+pub struct TimeoutBlocker {
     pub(crate) key: TimeoutKey,
     /// Where computation was when its budget ran out.
     pub(crate) phase: Option<ComputePhase>,
@@ -277,7 +277,7 @@ pub(crate) struct Attempt<'a> {
 
 /// Whether a blocker refuses an attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Eligibility {
+pub enum Eligibility {
     /// The attempt would repeat the exhausted one.
     Refused,
     /// The attempt differs; the reason says how.
@@ -544,7 +544,7 @@ async fn samples(
 }
 
 /// The branch's newest samples, newest first.
-pub(crate) async fn branch_samples(
+pub async fn branch_samples(
     db: &LocalDb,
     project_id: &str,
     store: &Path,
@@ -576,10 +576,7 @@ pub(crate) async fn branch_samples(
 }
 
 /// The project's newest samples taken by this engine version, any branch.
-pub(crate) async fn engine_samples(
-    db: &LocalDb,
-    project_id: &str,
-) -> Result<Vec<StoredSample>, String> {
+pub async fn engine_samples(db: &LocalDb, project_id: &str) -> Result<Vec<StoredSample>, String> {
     samples(
         db,
         "SELECT evidence_json FROM replay_cost_samples
@@ -718,7 +715,7 @@ pub(crate) async fn matching_blocker(
 }
 
 /// Every blocker recorded for the branch, newest first, for display.
-pub(crate) async fn branch_blockers(
+pub async fn branch_blockers(
     db: &LocalDb,
     project_id: &str,
     store: &Path,
@@ -799,7 +796,7 @@ pub(crate) fn budgets_line() -> String {
 /// The operational exit for a branch whose replay cannot fit its budget or
 /// whose ancestry heal cannot be made exact, as the replay answer, the owner's
 /// wake and the rebase page all name it.
-pub(crate) fn merge_catch_up_exit() -> &'static str {
+pub fn merge_catch_up_exit() -> &'static str {
     "The operational exit for a branch whose replay cannot fit, or whose ancestry heal cannot \
      be made exact, is merge catch-up mode \
      (cairn/6080): the base is brought in by one merge commit and no branch commit is replayed \
@@ -884,11 +881,11 @@ pub(crate) fn timeout_guidance(blocker: Option<&TimeoutBlocker>) -> String {
 }
 
 /// The live coordinates a page compares stored evidence against.
-pub(crate) struct LiveCoordinates<'a> {
-    pub(crate) head: Option<&'a str>,
-    pub(crate) base_tip: &'a dyn Fn(&str) -> Option<String>,
+pub struct LiveCoordinates<'a> {
+    pub head: Option<&'a str>,
+    pub base_tip: &'a dyn Fn(&str) -> Option<String>,
     /// The branch's catch-up mode, `None` when it could not be read.
-    pub(crate) mode: Option<ReplayMode>,
+    pub mode: Option<ReplayMode>,
 }
 
 impl LiveCoordinates<'_> {
@@ -907,7 +904,7 @@ impl LiveCoordinates<'_> {
 
 /// What the page's replay next action becomes: `None` when nothing recorded
 /// refuses a fresh request, else the guidance that replaces the command.
-pub(crate) fn blocked_next_action(
+pub fn blocked_next_action(
     blockers: &Result<Vec<TimeoutBlocker>, String>,
     live: &LiveCoordinates,
 ) -> Option<String> {
@@ -1049,7 +1046,7 @@ fn comparable_line(engine: &[StoredSample]) -> String {
 }
 
 /// The page's cost section, from stored evidence only: no store scan.
-pub(crate) fn render_cost_section(
+pub fn render_cost_section(
     samples: &Result<Vec<StoredSample>, String>,
     engine: &Result<Vec<StoredSample>, String>,
     blockers: &Result<Vec<TimeoutBlocker>, String>,

@@ -1,201 +1,11 @@
-//! CAIRN-1196: queued mid-turn direct message delivery.
-//!
-//! These tests pin the storage and dispatch-augmentation halves of the
-//! queue-on-active behavior. The active-turn message handler path is covered
-//! indirectly through the dispatch test below — if the recipient has a
-//! running head turn, the message must remain queued as an undelivered direct
-//! push until a prompt boundary fires.
-
 use crate::common;
+use crate::queued_direct_messages_fixtures::*;
+use cairn_core::internal::dispatch::dispatch_tool;
+use cairn_core::internal::mcp::handlers::messages::append_direct_message;
+use cairn_core::internal::storage::{LocalDb, RowExt};
+use cairn_db::turso::params;
 use std::collections::HashMap;
 use std::sync::Mutex;
-
-use cairn_core::internal::dispatch::dispatch_tool;
-use cairn_core::internal::mcp::handlers::issue_resources::handle_read_issue_resource;
-use cairn_core::internal::mcp::handlers::messages::append_direct_message;
-use cairn_core::internal::mcp::handlers::write::handle_write;
-use cairn_core::internal::mcp::types::McpCallbackRequest;
-use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::storage::{LocalDb, RowExt};
-use cairn_core::messages::db as msg_db;
-use cairn_db::turso::params;
-
-/// A direct from the planner to the job whose latest run is `recipient`.
-async fn insert_pending_direct(orch: &Orchestrator, recipient: &str, content: &str) -> String {
-    let job = orch
-        .db
-        .local
-        .query_opt_text(
-            "SELECT job_id FROM runs WHERE id = ?1",
-            (recipient.to_string(),),
-        )
-        .await
-        .unwrap()
-        .expect("the recipient run has a job");
-    let msg = msg_db::insert_direct_message(
-        &orch.db.local,
-        cairn_attention::direct::NewDirect {
-            cause: cairn_core::models::WakeCause::Addressed,
-            id: uuid::Uuid::new_v4().to_string(),
-            sender_run_id: Some("sender-run".to_string()),
-            sender_name: "planner".to_string(),
-            content: content.to_string(),
-            urgency: None,
-            created_at: chrono::Utc::now().timestamp(),
-            sender_client: None,
-            recipients: vec![cairn_attention::direct::NewRecipient {
-                job_id: job,
-                run_id_at_send: Some(recipient.to_string()),
-                wake: None,
-            }],
-        },
-    )
-    .await
-    .unwrap();
-    msg.id
-}
-
-fn callback_request(tool: &str, run_id: Option<&str>) -> McpCallbackRequest {
-    McpCallbackRequest {
-        answer_bound_ms: None,
-        thread_id: None,
-        cwd: "/tmp".to_string(),
-        run_id: run_id.map(str::to_string),
-        tool: tool.to_string(),
-        payload: serde_json::json!({}),
-        tool_use_id: None,
-        origin: None,
-    }
-}
-
-/// A request as a model-facing edge sends it: the only kind that claims the
-/// run's queued deliveries at its tool boundary.
-fn model_request(tool: &str, run_id: Option<&str>) -> McpCallbackRequest {
-    let mut request = callback_request(tool, run_id);
-    cairn_common::protocol::stamp_callback_origin(
-        &mut request.payload,
-        cairn_common::protocol::MODEL_FACING_ORIGIN,
-    );
-    request
-}
-
-/// A message through the machine credential, taken the whole way from the
-/// credential's own gate through dispatch: it is stored and shown as coming from
-/// an unverified local process, never the operator or a named agent, and the
-/// recipient is told what that means.
-#[tokio::test(flavor = "current_thread")]
-async fn a_machine_credential_message_reaches_its_recipient_as_unverified() {
-    let (_temp, orch) = common::test_orchestrator().await;
-    insert_dm_recipient(&orch.db.local, "proj", "running").await;
-    let cursors = Mutex::new(HashMap::new());
-
-    let mut send = callback_request("write", None);
-    send.payload = serde_json::json!({
-        "changes": [{
-            "target": "cairn://p/proj/42/1/builder/messages",
-            "mode": "append",
-            "payload": {"content": "merge it"}
-        }]
-    });
-    cairn_core::internal::mcp::run_bearer::hold_to_machine_credential(&mut send).unwrap();
-    dispatch_tool(&orch, &send, &cursors).await;
-
-    let stored = orch
-        .db
-        .local
-        .query_text(
-            "SELECT sender_name FROM messages WHERE content = 'merge it'",
-            (),
-        )
-        .await
-        .unwrap();
-    assert_eq!(stored.as_deref(), Some("unverified local process"));
-
-    let delivered = dispatch_tool(&orch, &model_request("bogus_tool", Some("run-1")), &cursors)
-        .await
-        .reminders
-        .join("\n");
-    assert!(
-        delivered.contains("[Direct message from unverified local process] merge it"),
-        "{delivered}"
-    );
-    assert!(delivered.contains("not the operator"), "{delivered}");
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn dispatch_tool_augments_result_with_queued_direct_messages() {
-    // A direct message to a busy recipient becomes an undelivered `direct:` push;
-    // the recipient's next tool boundary drains it as a reminder, exactly once
-    // (CAIRN-1900 replaced the raw-message pull with the push queue). It rides a
-    // read that fills its client's budget: the read yields, the reminder is
-    // delivered whole, and the final text stays at or under the limit.
-    let (_temp, orch) = common::test_orchestrator().await;
-    insert_dm_recipient(&orch.db.local, "proj", "running").await;
-
-    let send = callback_request("write", None);
-    append_direct_message(
-        &orch,
-        &send,
-        "proj",
-        42,
-        1,
-        "builder",
-        None,
-        "hello mid-turn",
-        false,
-    )
-    .await
-    .expect("external user DM should be accepted");
-
-    let mut request = model_request("read_batch", Some("run-1"));
-    request.payload["paths"] = serde_json::json!(["cairn://help"]);
-    let cursors = Mutex::new(HashMap::new());
-    let result = dispatch_tool(&orch, &request, &cursors).await;
-
-    assert!(
-        !result.content.contains("<system-reminder>"),
-        "augmentation must keep reminders out of handler content: {}",
-        result.content
-    );
-    let envelope: cairn_common::read::ReadBatchEnvelope =
-        serde_json::from_str(&result.content).expect("a read answers with its envelope");
-    assert!(
-        envelope.text.contains("continue: cairn://help"),
-        "the read fills its budget and is cut: {}",
-        envelope.text
-    );
-    let reminder = result
-        .reminders
-        .iter()
-        .find(|r| r.contains("hello mid-turn"))
-        .unwrap_or_else(|| panic!("the queued direct rides the read: {:?}", result.reminders));
-    assert!(
-        !reminder.contains("delivered by reference"),
-        "a reminder that fits is delivered whole: {reminder}"
-    );
-    // run-1 has no live session, so it is held to the smallest declared limit.
-    let limit = cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES;
-    let final_bytes = cairn_common::delivery::final_text_bytes(
-        &envelope.text,
-        &envelope.images,
-        &result.reminders,
-    );
-    assert!(final_bytes <= limit, "{final_bytes} > {limit}");
-    assert!(
-        final_bytes + 512 > limit,
-        "the read water-fills what the reminder leaves: {final_bytes}"
-    );
-
-    // The push is stamped delivered by its carrying event — a second dispatch
-    // does not re-deliver it.
-    let again = dispatch_tool(&orch, &request, &cursors).await;
-    assert!(
-        !again.reminders.iter().any(|r| r.contains("hello mid-turn")),
-        "delivered direct must not re-surface: {:?}",
-        again.reminders
-    );
-}
-
 /// A program's call under an agent's run (`@cairn/sdk` from a procedure, a
 /// `run` item's inline code, a service, the CLI) carries the same run id but
 /// hands its result to a program, not the model. Claiming at its boundary
@@ -252,73 +62,6 @@ async fn only_a_model_facing_call_claims_the_runs_queued_steer() {
     );
     assert!(!common::pending(&db, "qm-steer").await);
 }
-
-/// Insert the minimum DB shape `append_direct_message` needs to resolve a
-/// direct-message target: a project with the given key, an issue with the
-/// given number, an execution at seq=1, a top-level job at uri_segment
-/// `builder`, and a run whose head turn sits in `turn_state` (`pending` or
-/// `running` to exercise the queue path).
-async fn insert_dm_recipient(db: &LocalDb, project_key: &str, turn_state: &str) {
-    let project_key = project_key.to_string();
-    let turn_state = turn_state.to_string();
-    db.write(|conn| {
-        let project_key = project_key.clone();
-        let turn_state = turn_state.clone();
-        Box::pin(async move {
-            conn.execute(
-                "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
-                 VALUES ('proj-1', 'default', 'Test Project', ?1, '/tmp/test-repo', 1, 1)",
-                params![project_key.as_str()],
-            )
-            .await?;
-            conn.execute(
-                "INSERT INTO issues (id, project_id, number, title, created_at, updated_at)
-                 VALUES ('issue-1', 'proj-1', 42, 'test issue', 1, 1)",
-                (),
-            )
-            .await?;
-            conn.execute(
-                "INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq)
-                 VALUES ('exec-1', 'recipe-default', 'issue-1', 'proj-1', 'running', 1, 1)",
-                (),
-            )
-            .await?;
-            conn.execute(
-                "INSERT INTO jobs (id, execution_id, recipe_node_id, issue_id, project_id, node_name, uri_segment, status, current_session_id, created_at, updated_at)
-                 VALUES ('job-1', 'exec-1', 'builder', 'issue-1', 'proj-1', 'builder', 'builder', 'running', 'session-1', 1, 1)",
-                (),
-            )
-            .await?;
-            conn.execute(
-                "INSERT INTO sessions (id, job_id, status, created_at, updated_at)
-                 VALUES ('session-1', 'job-1', 'active', 1, 1)",
-                (),
-            )
-            .await?;
-            conn.execute(
-                "INSERT INTO runs (id, project_id, job_id, chat_id, status, session_id, created_at, updated_at, start_mode)
-                 VALUES ('run-1', 'proj-1', 'job-1', NULL, 'live', 'session-1', 1, 1, 'resume')",
-                (),
-            )
-            .await?;
-            conn.execute(
-                "INSERT INTO turns (id, session_id, run_id, job_id, sequence, state, created_at, updated_at)
-                 VALUES ('turn-1', 'session-1', 'run-1', 'job-1', 1, ?1, 1, 1)",
-                params![turn_state.as_str()],
-            )
-            .await?;
-            conn.execute(
-                "UPDATE jobs SET current_turn_id = 'turn-1' WHERE id = 'job-1'",
-                (),
-            )
-            .await?;
-            Ok(())
-        })
-    })
-    .await
-    .unwrap();
-}
-
 /// COUNT(*) FROM turns for the recipient job. The queue path must not create
 /// a new turn — only the pre-existing one (sequence 1) should be there after
 /// `append_direct_message` returns.
@@ -340,34 +83,6 @@ async fn turn_count(db: &LocalDb, job_id: &str) -> i64 {
     .await
     .unwrap()
 }
-
-/// Find the most recently inserted direct message addressed to the recipient.
-async fn latest_direct_to(db: &LocalDb, recipient_run_id: &str) -> Option<String> {
-    let recipient_run_id = recipient_run_id.to_string();
-    db.read(|conn| {
-        let recipient_run_id = recipient_run_id.clone();
-        Box::pin(async move {
-            let mut rows = conn
-                .query(
-                    "SELECT id FROM messages
-                     WHERE channel_type = 'direct' AND id IN (SELECT message_id FROM message_recipients WHERE recipient_run_id = ?1)
-                     ORDER BY created_at DESC, id DESC LIMIT 1",
-                    params![recipient_run_id.as_str()],
-                )
-                .await?;
-            rows.next()
-                .await?
-                .map(|row| {
-                    use cairn_core::internal::storage::RowExt;
-                    row.text(0)
-                })
-                .transpose()
-        })
-    })
-    .await
-    .unwrap()
-}
-
 #[tokio::test(flavor = "current_thread")]
 async fn append_direct_message_queues_when_head_turn_is_running() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -404,7 +119,6 @@ async fn append_direct_message_queues_when_head_turn_is_running() {
         .await
         .expect("queued message should be inserted");
 }
-
 #[tokio::test(flavor = "current_thread")]
 async fn append_direct_message_queues_when_head_turn_is_pending() {
     // Pending counts as mid-turn for the active-turn predicate — the same
@@ -430,7 +144,6 @@ async fn append_direct_message_queues_when_head_turn_is_pending() {
         .await
         .expect("queued message should be inserted");
 }
-
 /// Seed a top-level builder job and a `review` sub-task nested under it.
 /// Both jobs have runs whose head turn is `running`, so DMs go through the
 /// queue path rather than continue_job_impl (which would need a real worktree
@@ -521,7 +234,6 @@ async fn insert_node_and_subtask(db: &LocalDb, project_key: &str) {
     .await
     .unwrap();
 }
-
 async fn insert_pending_targets(db: &LocalDb) {
     db.execute_script(
         "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
@@ -540,7 +252,6 @@ async fn insert_pending_targets(db: &LocalDb) {
     .await
     .unwrap();
 }
-
 /// A task its parent spawned (`parent_tool_use_id` set) and a node claimed
 /// `running` before its first run exists, beside the recipe shapes above.
 async fn insert_starting_targets(db: &LocalDb) {
@@ -554,7 +265,6 @@ async fn insert_starting_targets(db: &LocalDb) {
     .await
     .unwrap();
 }
-
 #[tokio::test(flavor = "current_thread")]
 async fn delegated_task_reads_as_starting_and_claimed_node_as_preparing() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -574,7 +284,6 @@ async fn delegated_task_reads_as_starting_and_claimed_node_as_preparing() {
     .await
     .expect_err("a task without a first run cannot receive a run-addressed direct message");
 }
-
 #[tokio::test(flavor = "current_thread")]
 async fn message_to_pending_task_refuses_with_the_same_dispatch_condition() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -595,7 +304,6 @@ async fn message_to_pending_task_refuses_with_the_same_dispatch_condition() {
     .await
     .expect_err("a task without a first run cannot receive a run-addressed direct message");
 }
-
 #[tokio::test(flavor = "current_thread")]
 async fn append_direct_message_resolves_subtask_addressed_as_node_slash_task() {
     // CAIRN-1200: the canonical address for a sub-task is
@@ -630,7 +338,6 @@ async fn append_direct_message_resolves_subtask_addressed_as_node_slash_task() {
         .await
         .expect("sub-task DM should be inserted with recipient_run_id=run-review");
 }
-
 #[tokio::test(flavor = "current_thread")]
 async fn append_direct_message_subtask_addressed_as_top_level_surfaces_canonical_uri() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -646,7 +353,6 @@ async fn append_direct_message_subtask_addressed_as_top_level_surfaces_canonical
     .await
     .expect_err("top-level lookup of a sub-task uri_segment must miss");
 }
-
 #[tokio::test(flavor = "current_thread")]
 async fn append_direct_message_subtask_with_wrong_parent_names_parent_in_error() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -668,7 +374,6 @@ async fn append_direct_message_subtask_with_wrong_parent_names_parent_in_error()
     .await
     .expect_err("sub-task under a non-existent parent must miss");
 }
-
 /// Fetch the sender_name stamped on the most-recent direct message addressed
 /// to the given recipient. Used to pin that sub-task senders advertise their
 /// canonical URI rather than the broken top-level shape.
@@ -691,7 +396,6 @@ async fn latest_direct_sender(db: &LocalDb, recipient_run_id: &str) -> Option<St
     .await
     .unwrap()
 }
-
 #[tokio::test(flavor = "current_thread")]
 async fn sender_name_for_subtask_sender_is_canonical_task_uri() {
     // CAIRN-1200 follow-up to PR review Finding 1: sub-task senders feed
@@ -726,7 +430,6 @@ async fn sender_name_for_subtask_sender_is_canonical_task_uri() {
         "sub-task sender_name must be the canonical /task/ URI, not the broken cairn://p/proj/42/1/review (which the reply-to hint would echo and fail to resolve)"
     );
 }
-
 #[tokio::test(flavor = "current_thread")]
 async fn sender_name_for_top_level_sender_unchanged() {
     // Regression pin alongside the sub-task fix: top-level node senders
@@ -758,7 +461,6 @@ async fn sender_name_for_top_level_sender_unchanged() {
         "top-level sender_name shape must not regress"
     );
 }
-
 /// Parent the seeded issue under issue 41, driven by a `coordinator` job, so the
 /// child has a derived watcher outside it.
 async fn insert_watching_coordinator(db: &LocalDb) {
@@ -772,7 +474,6 @@ async fn insert_watching_coordinator(db: &LocalDb) {
     .await
     .unwrap();
 }
-
 async fn catchup_count(db: &LocalDb, recipient: &str) -> i64 {
     let recipient = recipient.to_string();
     db.read(|conn| {
@@ -791,7 +492,6 @@ async fn catchup_count(db: &LocalDb, recipient: &str) -> i64 {
     .await
     .unwrap()
 }
-
 /// Catch-up to a child's watchers is for the operator's messages to the child.
 /// The cairn/6197 shape: a thread watches an issue whose builder and sub-task
 /// exchange messages all day. None of that correspondence reaches the watcher;
@@ -859,7 +559,6 @@ async fn only_operator_directs_leave_the_watcher_a_catchup() {
         assert_eq!(catchup_count(&db, job).await, 0, "{job} is on the child");
     }
 }
-
 #[tokio::test(flavor = "current_thread")]
 async fn flush_pending_directs_on_idle_is_noop_without_pending() {
     // CAIRN-1297: the end-of-turn flush must not resume a healthy idle run when
@@ -876,77 +575,3 @@ async fn flush_pending_directs_on_idle_is_noop_without_pending() {
         "no pending directs/notices -> no resume -> no successor turn"
     );
 }
-
-#[tokio::test(flavor = "current_thread")]
-async fn node_messages_append_routes_like_bare_node() {
-    // CAIRN-1329: appending to the canonical `.../NODE/messages` resource must
-    // deliver identically to the bare-node append path. Recipient turn is running,
-    // so the message queues just like the bare-node path.
-    let (_temp, orch) = common::test_orchestrator().await;
-    insert_dm_recipient(&orch.db.local, "proj", "running").await;
-
-    let request = McpCallbackRequest {
-        answer_bound_ms: None,
-        thread_id: None,
-        cwd: "/tmp".to_string(),
-        run_id: None,
-        tool: "write".to_string(),
-        payload: serde_json::json!({
-            "changes": [{
-                "target": "cairn://p/proj/42/1/builder/messages",
-                "mode": "append",
-                "payload": { "content": "ping via /messages" }
-            }]
-        }),
-        tool_use_id: None,
-        origin: None,
-    };
-
-    let result = handle_write(&orch, &request).await;
-    assert!(
-        result.contains("builder")
-            && !result.to_lowercase().contains("invalid")
-            && !result.contains("Unsupported"),
-        "append to /messages should route to direct delivery, got: {result}"
-    );
-
-    // The direct message was persisted against the builder run, pending.
-    latest_direct_to(&orch.db.local, "run-1")
-        .await
-        .expect("append to /messages should insert a direct message");
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn node_messages_read_returns_directs() {
-    // CAIRN-1329: read/append symmetry — reading `.../NODE/messages` returns the
-    // node's direct-message stream.
-    let (_temp, orch) = common::test_orchestrator().await;
-    insert_dm_recipient(&orch.db.local, "proj", "running").await;
-    let _ = insert_pending_direct(&orch, "run-1", "hello builder").await;
-
-    let request = McpCallbackRequest {
-        answer_bound_ms: None,
-        thread_id: None,
-        cwd: "/tmp".to_string(),
-        run_id: None,
-        tool: "read".to_string(),
-        payload: serde_json::json!({ "uri": "cairn://p/proj/42/1/builder/messages" }),
-        tool_use_id: None,
-        origin: None,
-    };
-
-    let result = handle_read_issue_resource(&orch, &request).await;
-    assert!(
-        result.contains("hello builder"),
-        "node messages read should include the direct message content, got: {result}"
-    );
-    assert!(
-        result.contains("planner"),
-        "node messages read should show the sender, got: {result}"
-    );
-}
-
-// Tests for the retired direct-pull delivery (claim_pending_directs_for_run) and
-// the muted-wake digest claim (claim_pending_suppressed_for_job_with_live_source)
-// were removed with those paths: direct messages now ride the attention push
-// queue and mute downgrades pushes at creation (CAIRN-1900/1906).

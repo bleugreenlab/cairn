@@ -93,7 +93,7 @@ async fn job_for_node_uri(db: &LocalDb, node_uri: &str) -> Option<String> {
 
 /// The body a `child-unhanded:` push renders at delivery, re-derived from the
 /// live rows, so a child that has handed off since says so.
-pub(crate) async fn render_unhanded_push_body(
+pub async fn render_unhanded_push_body(
     orch: &Orchestrator,
     recipient_job_id: &str,
     node_uri: &str,

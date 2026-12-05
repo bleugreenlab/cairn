@@ -1,86 +1,11 @@
-use std::collections::BTreeMap;
-
-use cairn_config::allotment::{
-    parse_allotment, parse_model_ref, ExpandedAllotment, ModelsConfig, Pool, PoolKind, Rung,
-};
-use cairn_models::interface::{Catalog, CatalogProvider};
-use cairn_models::supply::SupplyInputs;
-use cairn_models::types::catalog::{
-    claude_models, descriptor, DiscoveredModel, DiscoveredReasoningEffort, ProviderModelCatalog,
-    ServedVerb, VerbKind, Wire, OPENCODE_BACKEND_KEY,
-};
-use cairn_models::types::usage::{ProviderUsageScope, ProviderUsageWindow};
-
+pub use super::testing::*;
 use super::*;
-
-const NOW: i64 = 10_000_000;
-
-fn discovered(id: &str, efforts: &[&str], maker: Option<&str>) -> DiscoveredModel {
-    let mut model = claude_models().remove(0);
-    model.id = id.into();
-    model.model = id.into();
-    model.maker = maker.map(str::to_string);
-    model.supported_reasoning_efforts = efforts
-        .iter()
-        .map(|e| DiscoveredReasoningEffort {
-            reasoning_effort: e.to_string(),
-            description: None,
-        })
-        .collect();
-    model
-}
-
-fn provider(key: &str, models: Vec<DiscoveredModel>) -> CatalogProvider {
-    CatalogProvider {
-        descriptor: descriptor(key).cloned().expect("shipped"),
-        installed: true,
-        models: Some(ProviderModelCatalog {
-            backend: key.into(),
-            models,
-            options: Vec::new(),
-            refreshed_at: Some(1),
-            error: None,
-        }),
-        serves: ServedVerb::conversation(Wire::OpenAiChatCompletions),
-        unable: Vec::new(),
-        alias_resolutions: Vec::new(),
-    }
-}
-
-pub(crate) fn catalog() -> Catalog {
-    Catalog {
-        providers: vec![
-            provider("claude", claude_models()),
-            provider(
-                "codex",
-                vec![
-                    discovered(
-                        "gpt-5.6-sol",
-                        &["low", "medium", "high", "xhigh", "ultra"],
-                        None,
-                    ),
-                    discovered("gpt-5.6-terra", &["low", "medium", "high"], None),
-                ],
-            ),
-            provider(
-                OPENCODE_BACKEND_KEY,
-                vec![discovered("glm-5.3", &["low", "high"], Some("z-ai"))],
-            ),
-        ],
-    }
-}
-
-pub(crate) fn rung(model: &str, band: &str) -> Rung {
-    Rung {
-        model: parse_model_ref(model).unwrap(),
-        band: Some(band.into()),
-        options: BTreeMap::new(),
-    }
-}
-
+use cairn_config::allotment::{parse_allotment, parse_model_ref, ExpandedAllotment, ModelsConfig};
+use cairn_models::supply::SupplyInputs;
+use cairn_models::types::catalog::VerbKind;
+use cairn_models::types::usage::{ProviderUsageScope, ProviderUsageWindow};
 /// A requirement that sets an effort on top of [`TopOfAllotment`]'s choice.
 struct TopAtEffort(f64);
-
 impl RequirementResolver for TopAtEffort {
     fn requirement(&self, allotment: &ExpandedAllotment) -> Requirement {
         Requirement {
@@ -89,7 +14,6 @@ impl RequirementResolver for TopAtEffort {
         }
     }
 }
-
 /// Effort is the requirement's alone: set, it is placed on the chosen
 /// model's scale; unset, the launch runs at the provider's default and the
 /// provenance says so.
@@ -125,111 +49,12 @@ fn effort_comes_from_the_requirement_else_the_providers_default() {
     let default = select_with(&TopOfAllotment);
     assert_eq!(default.extras.reasoning_effort, None);
 }
-
-fn band(id: &str) -> Pool {
-    Pool {
-        id: id.into(),
-        name: None,
-        description: format!("{id} work"),
-        kind: PoolKind::Band,
-    }
-}
-
-pub(crate) fn models() -> ModelsConfig {
-    ModelsConfig {
-        pools: vec![
-            band("lg"),
-            band("md"),
-            band("sm"),
-            Pool {
-                id: "myth".into(),
-                name: None,
-                description: "hand-picked".into(),
-                kind: PoolKind::Set {
-                    members: vec![parse_model_ref("claude/fable").unwrap()],
-                },
-            },
-        ],
-        ladder: vec![
-            rung("claude/haiku", "sm"),
-            rung("claude/sonnet", "md"),
-            rung("opencode-go/glm-5.3", "md"),
-            rung("claude/opus", "lg"),
-            rung("codex/gpt-5.6-sol", "lg"),
-        ],
-        ..ModelsConfig::default()
-    }
-}
-
-/// A Codex week with expiring allotment, as OpenCode-style windows: no
-/// credential store, so each provider's windows come from the usage book.
-pub(crate) fn windows(key: &str) -> Option<(Vec<ProviderUsageWindow>, i64)> {
-    let week = |used: f64, hours: i64| ProviderUsageWindow {
-        id: "week".into(),
-        label: "Weekly".into(),
-        scope: ProviderUsageScope::Weekly,
-        scope_target: None,
-        used_percent: used,
-        remaining_percent: 100.0 - used,
-        resets_at: Some(NOW + hours * 3600),
-        reset_at_text: None,
-        window_duration_mins: Some(7 * 24 * 60),
-    };
-    match key {
-        "codex" => Some((vec![week(36.0, 14)], NOW)),
-        "claude" => Some((vec![week(78.0, 120)], NOW)),
-        _ => None,
-    }
-}
-
 fn no_windows(_: &str) -> Option<(Vec<ProviderUsageWindow>, i64)> {
     None
 }
-
-pub(crate) fn run(
-    allotment: &[&str],
-    constraints: &ResolvedConstraints,
-    provider_windows: cairn_models::supply::ProviderWindows<'_>,
-) -> Result<SelectionRecord, SelectionRefusal> {
-    run_entries(
-        &parse_allotment(allotment).unwrap(),
-        constraints,
-        provider_windows,
-    )
-}
-
-/// [`run`] over parsed entries, for callers that hold an allotment already.
-pub(crate) fn run_entries(
-    allotment: &[AllotmentEntry],
-    constraints: &ResolvedConstraints,
-    provider_windows: cairn_models::supply::ProviderWindows<'_>,
-) -> Result<SelectionRecord, SelectionRefusal> {
-    let models = models();
-    let catalog = catalog();
-    let ctx = SelectionContext {
-        models: &models,
-        catalog: &catalog,
-        supply: SupplyInputs {
-            store: None,
-            project_id: None,
-            assignments: &[],
-            provider_windows,
-            now: NOW,
-        },
-    };
-    select(
-        &ctx,
-        allotment,
-        VerbKind::Session,
-        constraints,
-        &TopOfAllotment,
-    )
-}
-
 fn chosen(record: &SelectionRecord) -> String {
     model_ref(&record.chosen)
 }
-
 #[test]
 fn the_top_of_the_allotment_runs_and_supply_orders_the_band() {
     let record = run(
@@ -254,7 +79,6 @@ fn the_top_of_the_allotment_runs_and_supply_orders_the_band() {
     assert_eq!(small.band.as_deref(), Some("md"));
     assert_eq!(chosen(&small), "claude/sonnet");
 }
-
 /// Two models in one band at equal cost: provider order decides, then the
 /// model id. Nothing else about a model ranks it inside its band.
 #[test]
@@ -298,7 +122,6 @@ fn equal_cost_in_one_band_orders_by_provider_then_model_id() {
     );
     assert_eq!(chosen(&record), "claude/opus");
 }
-
 #[test]
 fn a_model_in_no_band_sits_at_the_top() {
     let record = run(
@@ -320,7 +143,6 @@ fn a_model_in_no_band_sits_at_the_top() {
     );
     assert_eq!(chosen(&record), "claude/fable");
 }
-
 /// A named model in no band takes the band the shipped benchmarks suggest
 /// from the bands' own members, instead of counting as the top; a band the
 /// operator set is never replaced.
@@ -419,7 +241,6 @@ fn a_named_model_in_no_band_takes_its_suggested_band() {
         Some(cairn_config::allotment::BandSource::Ladder)
     );
 }
-
 #[test]
 fn a_named_model_is_never_substituted() {
     let refused = run(
@@ -435,7 +256,6 @@ fn a_named_model_is_never_substituted() {
     let alone = run(&["claude/opus"], &ResolvedConstraints::default(), &windows).unwrap();
     assert_eq!(chosen(&alone), "claude/opus");
 }
-
 /// Every provider spent, each resetting at its own hour: Codex soonest.
 fn exhausted(key: &str) -> Option<(Vec<ProviderUsageWindow>, i64)> {
     let hours = match key {
@@ -458,7 +278,6 @@ fn exhausted(key: &str) -> Option<(Vec<ProviderUsageWindow>, i64)> {
         NOW,
     ))
 }
-
 #[test]
 fn a_named_model_out_of_usage_waits_for_its_reset() {
     let refused = run(
@@ -473,7 +292,6 @@ fn a_named_model_out_of_usage_waits_for_its_reset() {
     assert_eq!(refusal.subject, "claude/opus");
     assert_eq!(refusal.retry_at, Some(NOW + 120 * 3600));
 }
-
 #[test]
 fn an_allotment_with_every_candidate_out_waits_for_the_soonest_reset() {
     let refused = run(&["lg"], &ResolvedConstraints::default(), &exhausted).unwrap_err();
@@ -483,7 +301,6 @@ fn an_allotment_with_every_candidate_out_waits_for_the_soonest_reset() {
     assert_eq!(refusal.subject, "[lg]");
     assert_eq!(refusal.retry_at, Some(NOW + 14 * 3600));
 }
-
 fn builder(model: &str, band: Option<&str>, maker: Option<&str>) -> SelectionRecord {
     SelectionRecord {
         allotment: parse_allotment(&["sm", "md", "lg"]).unwrap(),
@@ -506,7 +323,6 @@ fn builder(model: &str, band: Option<&str>, maker: Option<&str>) -> SelectionRec
         subject: SelectionSubject::default(),
     }
 }
-
 fn reviewing(record: SelectionRecord) -> ResolvedConstraints {
     ResolvedConstraints {
         same_band_as: Some(("builder-1".into(), record.clone())),
@@ -514,7 +330,6 @@ fn reviewing(record: SelectionRecord) -> ResolvedConstraints {
         fork_provider: None,
     }
 }
-
 #[test]
 fn a_reviewer_takes_its_builders_band_from_another_maker() {
     let constraints = reviewing(builder("claude/opus", Some("lg"), Some("anthropic")));
@@ -522,7 +337,6 @@ fn a_reviewer_takes_its_builders_band_from_another_maker() {
     assert_eq!(chosen(&record), "codex/gpt-5.6-sol");
     assert!(record.relaxations.is_empty());
 }
-
 #[test]
 fn the_band_relaxes_up_then_down_but_never_the_maker() {
     // md's other-maker model is glm; drop it from the allotment by naming only
@@ -535,7 +349,6 @@ fn the_band_relaxes_up_then_down_but_never_the_maker() {
     let record = run(&["md", "claude/opus"], &down, &no_windows).unwrap();
     assert_eq!(chosen(&record), "opencode-go/glm-5.3");
 }
-
 /// With no other maker in any band, the maker rule gives way: the node
 /// selects as if it were absent, keeping the band rules, and says so.
 #[test]
@@ -550,7 +363,6 @@ fn no_other_maker_or_an_unknown_maker_selects_as_if_unconstrained() {
     let record = run(&["claude/sonnet", "claude/opus"], &md, &no_windows).unwrap();
     assert_eq!(chosen(&record), "claude/sonnet");
 }
-
 #[test]
 fn the_record_round_trips_through_json() {
     let record = run(
@@ -563,7 +375,6 @@ fn the_record_round_trips_through_json() {
     let back: SelectionRecord = serde_json::from_str(&json).unwrap();
     assert_eq!(back, record);
 }
-
 /// A record stored before bands became sets carries a requirement
 /// `capability` and candidate `level`s; it still reads, without them.
 #[test]

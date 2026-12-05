@@ -53,7 +53,7 @@ struct ByteLruInner {
 /// Every key must name content that can never change (an object id, or an
 /// answer keyed by resolved commit ids), so entries are only ever evicted for
 /// space, never invalidated.
-pub(crate) struct ByteLru {
+pub struct ByteLru {
     capacity: usize,
     inner: Mutex<ByteLruInner>,
     hits: AtomicU64,
@@ -63,7 +63,7 @@ pub(crate) struct ByteLru {
 }
 
 impl ByteLru {
-    pub(crate) fn new(capacity: usize) -> Self {
+    pub fn new(capacity: usize) -> Self {
         Self {
             capacity,
             inner: Mutex::new(ByteLruInner {
@@ -80,7 +80,7 @@ impl ByteLru {
 
     /// The cached bytes for `key`, refreshing its recency. Counts a hit or a
     /// miss.
-    pub(crate) fn get(&self, key: &str) -> Option<Arc<[u8]>> {
+    pub fn get(&self, key: &str) -> Option<Arc<[u8]>> {
         let mut inner = self.inner.lock().unwrap();
         let Some(bytes) = inner.entries.get(key).cloned() else {
             drop(inner);
@@ -99,7 +99,7 @@ impl ByteLru {
     /// make room, and return what the cache now holds for `key` (an entry a
     /// racing insert landed first wins). Bytes larger than the whole capacity
     /// are returned uncached.
-    pub(crate) fn insert(&self, key: &str, bytes: Arc<[u8]>) -> Arc<[u8]> {
+    pub fn insert(&self, key: &str, bytes: Arc<[u8]>) -> Arc<[u8]> {
         if bytes.len() > self.capacity {
             self.oversize_rejections.fetch_add(1, Ordering::Relaxed);
             return bytes;
@@ -475,7 +475,7 @@ impl<'a> QueryByteBudget<'a> {
 }
 
 #[derive(Default)]
-pub(crate) struct ProjectOverlayRegistry {
+pub struct ProjectOverlayRegistry {
     projects: Mutex<HashMap<(String, PathBuf), Arc<ProjectOverlay>>>,
     #[cfg(test)]
     query_capacity: Option<usize>,
@@ -499,7 +499,7 @@ impl ProjectOverlayRegistry {
             .clone()
     }
 
-    pub(crate) fn entries(
+    pub fn entries(
         &self,
         project_id: &str,
         repository_path: &Path,
@@ -512,7 +512,7 @@ impl ProjectOverlayRegistry {
             .entries(base_commit, head_commit, prefix, limits)
     }
 
-    pub(crate) fn load_entries(
+    pub fn load_entries(
         &self,
         project_id: &str,
         repository_path: &Path,

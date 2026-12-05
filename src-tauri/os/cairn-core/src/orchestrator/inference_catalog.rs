@@ -26,7 +26,7 @@ static REFRESHERS: LazyLock<Mutex<HashMap<PathBuf, (bool, u64)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Ask for the inference provider's catalog to be rediscovered.
-pub(crate) fn invalidate(orch: &Orchestrator) {
+pub fn invalidate(orch: &Orchestrator) {
     if !orch.catalog_rediscovery {
         return;
     }
@@ -128,8 +128,13 @@ machines:
             Arc::new(crate::storage::migrated_test_db("inference-catalog-refresh").await),
             Arc::new(SearchIndex::open_or_create(root.join("search.db")).unwrap()),
         ));
-        let orch = Orchestrator::builder(state, Arc::new(TestServicesBuilder::new().build()), root)
-            .build();
+        let orch = Orchestrator::builder(
+            state,
+            Arc::new(TestServicesBuilder::new().build()),
+            root,
+            crate::resource_support::testing::port(),
+        )
+        .build();
         let db = &orch.db.local;
         write_inventory(db, &Authoring::Replace(RECORDS.replace("SHA", SHA)))
             .await

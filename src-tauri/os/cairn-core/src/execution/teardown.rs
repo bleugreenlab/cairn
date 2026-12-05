@@ -1915,6 +1915,7 @@ mod tests {
             std::sync::Arc::new(crate::db::DbState::new(std::sync::Arc::new(db), search)),
             std::sync::Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             root.path().to_path_buf(),
+            crate::resource_support::testing::port(),
         )
         .build();
         // The fixture resolved the issue by raw SQL, so it records the owed
@@ -2249,6 +2250,7 @@ mod tests {
                     .build(),
             ),
             home.path().to_path_buf(),
+            crate::resource_support::testing::port(),
         )
         .jj_binary_path(bin.clone())
         .build();
@@ -2365,6 +2367,7 @@ mod tests {
             db_state,
             std::sync::Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             home.path().to_path_buf(),
+            crate::resource_support::testing::port(),
         )
         .jj_binary_path(bin.clone())
         .build();
@@ -2526,6 +2529,7 @@ mod tests {
                     .build(),
             ),
             home.path().to_path_buf(),
+            crate::resource_support::testing::port(),
         )
         .build();
         let store = crate::jj::project_store_dir(home.path(), &repo);
@@ -2625,6 +2629,7 @@ mod tests {
             db_state,
             std::sync::Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             home.path().to_path_buf(),
+            crate::resource_support::testing::port(),
         )
         .build();
 

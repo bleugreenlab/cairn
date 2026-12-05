@@ -142,7 +142,7 @@ pub(crate) async fn route_checks_settled_edge(orch: &Orchestrator, job_id: &str)
 
 /// What subscribing did, so the caller can say it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ChecksSubscribeOutcome {
+pub enum ChecksSubscribeOutcome {
     /// The lanes already held real verdicts; the resume is queued for turn end.
     AlreadySettled,
     /// The lanes read as settled but produced no verdicts, which is also what
@@ -180,7 +180,7 @@ pub(super) fn immediate_fire(settlement: &crate::execution::checks_settlement::S
 ///
 /// One-shot, like the terminal subscriptions: settlement is a moment, and a
 /// subscriber woken twice for it would have to work out which one it was.
-pub(crate) async fn subscribe_checks_settled_once(
+pub async fn subscribe_checks_settled_once(
     orch: &Orchestrator,
     subscriber_job_id: &str,
     target_job_id: &str,

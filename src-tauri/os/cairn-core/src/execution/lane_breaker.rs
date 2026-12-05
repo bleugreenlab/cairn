@@ -39,7 +39,7 @@ use crate::storage::{DbResult, RowExt};
 /// The same number as [`crate::execution::cache::OBSERVED_INFRA_FAILURE_BOUND`]
 /// for the same reason: three is enough to tell a transient stumble from a
 /// standing condition, and few enough that a transient one still gets retries.
-pub(crate) const LANE_IDENTICAL_FAILURE_BOUND: i64 = 3;
+pub const LANE_IDENTICAL_FAILURE_BOUND: i64 = 3;
 
 /// The scope a lane suppression reports itself under, followed by the failure
 /// signature it was tripped on. Never written as a counter row: a lane trip is
@@ -399,18 +399,18 @@ pub(crate) async fn held_lane_conn(
 
 /// A review lane the breaker holds, as the executors page lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct HeldLane {
-    pub(crate) project: String,
-    pub(crate) check_name: String,
-    pub(crate) job_id: Option<String>,
-    pub(crate) sentence: String,
+pub struct HeldLane {
+    pub project: String,
+    pub check_name: String,
+    pub job_id: Option<String>,
+    pub sentence: String,
 }
 
 /// Every review lane of live work the breaker holds, across every open
 /// database. Driven from unresolved issues' jobs and their infrastructure rows
 /// (the access path the dormant re-arm uses), so its cost follows live work
 /// rather than the check history.
-pub(crate) async fn held_review_lanes(dbs: &crate::db::DbState) -> Result<Vec<HeldLane>, String> {
+pub async fn held_review_lanes(dbs: &crate::db::DbState) -> Result<Vec<HeldLane>, String> {
     let mut held = Vec::new();
     for db in dbs.all_dbs().await {
         let lanes = db

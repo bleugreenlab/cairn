@@ -8370,6 +8370,7 @@ mod tests {
                     .build(),
             ),
             temp.join("config"),
+            crate::resource_support::testing::port(),
         )
         .build();
         let (router, _provider) = test_router(orch);
@@ -8546,6 +8547,7 @@ mod tests {
                     .build(),
             ),
             temp.join("config"),
+            crate::resource_support::testing::port(),
         )
         .build();
         // Building the orchestrator attaches the runner-event journal, whose own
@@ -10651,6 +10653,7 @@ mod tests {
             Arc::new(DbState::new(db.clone(), search)),
             Arc::new(TestServicesBuilder::new().build()),
             temp.path().join("config"),
+            crate::resource_support::testing::port(),
         )
         .boot_at(0)
         .build();
@@ -11249,7 +11252,7 @@ mod tests {
     #[tokio::test]
     async fn permission_record_foreign_answers_leave_the_operator_free_to_answer() {
         use crate::mcp::handlers::permission::{
-            resolve_permission_request, tests::desktop_approval, PermissionAnswer,
+            resolve_permission_request, testing::desktop_approval, PermissionAnswer,
         };
 
         for text in ["allow", "deny"] {
@@ -12057,6 +12060,7 @@ mod tests {
                     .build(),
             ),
             config,
+            crate::resource_support::testing::port(),
         )
         .boot_at(0)
         .build();

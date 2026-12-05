@@ -75,7 +75,13 @@ mod tests {
         let search_index = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
         let db_state = Arc::new(DbState::new(Arc::new(db), search_index));
         let services = Arc::new(TestServicesBuilder::new().build());
-        OrchestratorBuilder::new(db_state, services, config_dir).build()
+        OrchestratorBuilder::new(
+            db_state,
+            services,
+            config_dir,
+            crate::resource_support::testing::port(),
+        )
+        .build()
     }
 
     /// One session, one prior run: the launch prompt that opened the job, then

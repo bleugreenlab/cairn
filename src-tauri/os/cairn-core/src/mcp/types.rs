@@ -67,11 +67,11 @@ pub use cairn_common::contract::ChangeMode;
 /// `payload`, exactly where resource-target keys already do.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChangeItem {
-    pub(crate) target: String,
-    pub(crate) mode: ChangeMode,
+    pub target: String,
+    pub mode: ChangeMode,
     /// Structured payload carrying this item's keys (file and resource targets alike).
     #[serde(default)]
-    pub(crate) payload: Option<Value>,
+    pub payload: Option<Value>,
 }
 
 /// Payload for the canonical change tool.
@@ -102,7 +102,7 @@ pub enum TaskSessionMode {
 /// The refusal for a task or call payload that names a retired model key or an
 /// empty allotment, checked before the payload is read so the caller learns
 /// what replaced the key instead of watching it be ignored.
-pub(crate) fn model_keys_problem(payload: &serde_json::Value) -> Option<String> {
+pub fn model_keys_problem(payload: &serde_json::Value) -> Option<String> {
     let object = payload.as_object()?;
     for key in ["tier", "model", "backend", "backendPreference"] {
         if object.contains_key(key) {
@@ -130,27 +130,27 @@ pub struct TaskPayload {
     /// Required display title for the task: a short "what this task is" string.
     /// The tasks-collection contract lists it as required, so a missing key is
     /// rejected at deserialization (mirroring `subagentType`/`prompt`).
-    pub(crate) description: String,
-    pub(crate) prompt: String,
-    pub(crate) subagent_type: String,
+    pub description: String,
+    pub prompt: String,
+    pub subagent_type: String,
     /// The pools and `provider/model` pairs the task selects within, replacing
     /// its agent's allotment.
     #[serde(default)]
-    pub(crate) models: Option<Vec<cairn_config::allotment::AllotmentEntry>>,
+    pub models: Option<Vec<cairn_config::allotment::AllotmentEntry>>,
     /// Fire-and-forget when true: spawn and return the task URI without blocking.
     /// Accepts `runInBackground` (verb schema) or `background` (change-append payload).
     #[serde(default, alias = "background")]
-    pub(crate) run_in_background: Option<bool>,
+    pub run_in_background: Option<bool>,
     #[serde(default)]
-    pub(crate) session: Option<TaskSessionMode>,
+    pub session: Option<TaskSessionMode>,
     /// Task index for batch_tasks ordering (0, 1, 2...)
     #[serde(default)]
-    pub(crate) task_index: Option<i32>,
+    pub task_index: Option<i32>,
     /// Optional per-task output schema: a preset name (string) or an inline
     /// custom JSON Schema (object). Absent preserves the default `return`
     /// contract. Untagged, mirroring the recipe/agent `OutputSchema`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) output_schema: Option<crate::models::OutputSchema>,
+    pub output_schema: Option<crate::models::OutputSchema>,
 }
 
 /// Branch-coordinate policy for an ephemeral call.
@@ -170,39 +170,39 @@ pub enum CallBranchMode {
 #[serde(rename_all = "camelCase")]
 pub struct CallPayload {
     /// The call's instruction.
-    pub(crate) prompt: String,
+    pub prompt: String,
     /// Worker agent; defaults to `Explore` when absent.
     #[serde(default)]
-    pub(crate) subagent_type: Option<String>,
+    pub subagent_type: Option<String>,
     /// Display title; defaults to the label or a prompt prefix.
     #[serde(default)]
-    pub(crate) description: Option<String>,
+    pub description: Option<String>,
     /// The pools and `provider/model` pairs the call selects within, replacing
     /// its agent's allotment.
     #[serde(default)]
-    pub(crate) models: Option<Vec<cairn_config::allotment::AllotmentEntry>>,
+    pub models: Option<Vec<cairn_config::allotment::AllotmentEntry>>,
     /// Preset name (string) or an inline custom JSON Schema (object). Absent
     /// preserves the default `return` contract.
     #[serde(default)]
-    pub(crate) output_schema: Option<crate::models::OutputSchema>,
+    pub output_schema: Option<crate::models::OutputSchema>,
     #[serde(default)]
-    pub(crate) branch: Option<CallBranchMode>,
+    pub branch: Option<CallBranchMode>,
     /// Durable workflow tags (no UI yet).
     #[serde(default)]
-    pub(crate) label: Option<String>,
+    pub label: Option<String>,
     #[serde(default)]
-    pub(crate) phase: Option<String>,
+    pub phase: Option<String>,
     /// Fire-and-forget when true: spawn and return the call URI without blocking.
     #[serde(default, alias = "background")]
-    pub(crate) run_in_background: Option<bool>,
+    pub run_in_background: Option<bool>,
     #[serde(default)]
-    pub(crate) task_index: Option<i32>,
+    pub task_index: Option<i32>,
     /// The harness's per-run monotonic dispatch ordinal (CAIRN-2498). Present
     /// only for `agent()` calls from a workflow script; it keys the call into
     /// the workflow journal so a host-restart replay short-circuits already-
     /// resolved calls. Absent for ordinary `cairn:~/calls` appends.
     #[serde(default)]
-    pub(crate) ordinal: Option<i64>,
+    pub ordinal: Option<i64>,
 }
 
 // ============================================================================

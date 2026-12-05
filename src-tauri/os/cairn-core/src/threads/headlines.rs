@@ -102,7 +102,7 @@ pub async fn cursor(db: &LocalDb, thread_id: &str) -> Result<Option<HeadlineCurs
 }
 
 /// [`cursor`] on a connection a caller already holds.
-pub(crate) async fn cursor_conn(
+pub async fn cursor_conn(
     conn: &TrackedConnection,
     thread_id: &str,
 ) -> Result<Option<HeadlineCursor>, String> {

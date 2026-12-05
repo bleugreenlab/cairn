@@ -511,7 +511,7 @@ pub(crate) struct StoreLockWaiter {
 
 /// Who holds a store's lock, for how long, and who is queued behind it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct StoreLockStatus {
+pub struct StoreLockStatus {
     pub(crate) holder: Option<(String, Duration)>,
     /// In service order: the first is served next.
     pub(crate) waiters: Vec<StoreLockWaiter>,
@@ -529,11 +529,7 @@ impl StoreLockStatus {
 
 /// What a job's node page says while its branch preparation queues for the
 /// store, given where in the queue it is and when it began waiting.
-pub(crate) fn describe_preparation_wait(
-    status: &StoreLockStatus,
-    position: usize,
-    since: &str,
-) -> String {
+pub fn describe_preparation_wait(status: &StoreLockStatus, position: usize, since: &str) -> String {
     format!(
         "Preparing branch: waiting for the project's version-control store since {since} \
          (holder: {}; {position} ahead)",
@@ -748,7 +744,7 @@ impl Orchestrator {
     }
 
     /// Acquire a project store lock while recording slow waits and holds.
-    pub(crate) async fn acquire_jj_store_lock(
+    pub async fn acquire_jj_store_lock(
         &self,
         store_dir: &Path,
         class: StoreLockClass,
@@ -984,10 +980,7 @@ impl Orchestrator {
     /// Where a job's branch preparation stands in its store's queue: the
     /// store's status and how many waiters will be served before it. `None`
     /// when the preparation is not waiting.
-    pub(crate) fn branch_preparation_wait(
-        &self,
-        job_id: &str,
-    ) -> Option<(StoreLockStatus, usize, i64)> {
+    pub fn branch_preparation_wait(&self, job_id: &str) -> Option<(StoreLockStatus, usize, i64)> {
         let operation = branch_preparation_operation(job_id);
         let now = Instant::now();
         let all = self.jj_store_lock_metrics.lock().unwrap();
@@ -1318,7 +1311,7 @@ impl Drop for HeldSlot {
 }
 
 /// Reserved bookmarks of one store. Dropping it releases them.
-pub(crate) struct BranchReservation {
+pub struct BranchReservation {
     store: String,
     /// Sorted and distinct.
     names: Vec<String>,
@@ -1452,7 +1445,7 @@ impl BranchReservations {
 /// admission found them under the store lock. Its text is the refusal; the
 /// store and names say what to wait on ([`Orchestrator::reservations_released`]).
 #[derive(Debug, Clone)]
-pub(crate) struct ReservedElsewhere {
+pub struct ReservedElsewhere {
     pub(crate) store: std::path::PathBuf,
     /// Sorted and distinct.
     pub(crate) names: Vec<String>,
@@ -1591,7 +1584,7 @@ impl Orchestrator {
     ///
     /// Refused, without waiting, when the calling task holds `store`'s writer
     /// lock: reservations come before the store lock, never under it.
-    pub(crate) async fn reserve_branches(
+    pub async fn reserve_branches(
         &self,
         store: &Path,
         names: &[&str],

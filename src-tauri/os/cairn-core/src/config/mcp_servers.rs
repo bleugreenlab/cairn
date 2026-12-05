@@ -236,7 +236,7 @@ pub(crate) fn resolve_mcp_servers(
 }
 
 /// A connectable server and whose definition it is.
-pub(crate) struct ResolvedMcpServer {
+pub struct ResolvedMcpServer {
     /// What the gateway connects: the entry, or for a fleet service's
     /// `machine-service` entry the stdio launch the host resolved.
     pub config: McpServerConfig,
@@ -274,7 +274,7 @@ impl ResolvedMcpServer {
 }
 
 /// [`resolve_mcp_servers`], keeping each server's owner.
-pub(crate) fn resolve_mcp_server_entries(
+pub fn resolve_mcp_server_entries(
     config_dir: &Path,
     project_path: Option<&Path>,
     machines: &MachineServiceSnapshot,
@@ -405,7 +405,7 @@ pub fn machine_service_entry_named(
 /// reaches, for a surface that starts from the service (an executor's page)
 /// and must name the address an agent calls. A fleet service is left out: it is
 /// called at `cairn://mcp/<name>` with no machine to name.
-pub(crate) fn machine_service_server_names(
+pub fn machine_service_server_names(
     config_dir: &Path,
     project_path: Option<&Path>,
 ) -> BTreeMap<MachineServiceKey, Vec<String>> {

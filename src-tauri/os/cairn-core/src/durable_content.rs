@@ -246,7 +246,7 @@ async fn authority_for_run<'a>(
     }))
 }
 
-pub(crate) async fn normalize_text(
+pub async fn normalize_text(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     project_key: &str,

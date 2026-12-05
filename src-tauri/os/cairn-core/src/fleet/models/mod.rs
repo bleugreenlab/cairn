@@ -30,6 +30,157 @@ pub mod store;
 #[cfg(test)]
 pub(crate) mod tests;
 
+/// Fixtures these tests share with the resource-surface tests in cairn-resources.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing {
+    use super::requests::{Request, RequestId, RequestState};
+    use super::rules::Acquirable;
+    use super::settings::Ms;
+    use crate::fleet::pools::{Pool, PoolKey, PoolMember};
+    use crate::orchestrator::inference_control::LoadRow;
+    use cairn_inference::control::Phase;
+    use cairn_inference::DeploymentId;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    pub const SPARKS: &str = "sp1+sp2";
+
+    pub fn d(id: &str) -> DeploymentId {
+        id.into()
+    }
+
+    pub fn pool(machines: &[&str]) -> Pool {
+        Pool {
+            key: PoolKey::of(machines.iter().copied()),
+            members: machines
+                .iter()
+                .map(|machine| PoolMember {
+                    machine: machine.to_string(),
+                    link_address: None,
+                })
+                .collect(),
+            rate_gbps: (machines.len() > 1).then_some(200),
+        }
+    }
+
+    pub fn acquirable(id: &str, model: &str, machines: &[&str], pool: &str) -> Acquirable {
+        Acquirable {
+            deployment: d(id),
+            model: model.to_string(),
+            machines: machines.iter().map(|m| m.to_string()).collect(),
+            head: machines[0].to_string(),
+            pool: Some(pool.into()),
+            refused: None,
+            verbs: BTreeSet::new(),
+        }
+    }
+
+    /// sp1 and sp2 joined by a fast link: `dsv4f-tp2` spans both, `qwen36-fast`
+    /// is on sp1 and `other` on sp2.
+    pub fn catalog() -> BTreeMap<DeploymentId, Acquirable> {
+        [
+            acquirable("dsv4f-tp2", "deepseek", &["sp1", "sp2"], SPARKS),
+            acquirable("qwen36-fast", "qwen", &["sp1"], SPARKS),
+            acquirable("other", "other", &["sp2"], SPARKS),
+        ]
+        .into_iter()
+        .map(|a| (a.deployment.clone(), a))
+        .collect()
+    }
+
+    pub fn request(id: RequestId, deployment: &str, at: Ms) -> Request {
+        Request {
+            id,
+            pool: SPARKS.into(),
+            deployment: d(deployment),
+            model: deployment.to_string(),
+            requester: format!("agent-{id}"),
+            at,
+            state: RequestState::Waiting,
+        }
+    }
+
+    pub fn ready(mut request: Request, at: Ms) -> Request {
+        request.state = RequestState::Ready { at };
+        request
+    }
+
+    pub fn healthy(since_ms: Ms) -> Phase {
+        Phase::Healthy {
+            since_ms,
+            load_ms: None,
+        }
+    }
+
+    pub fn starting(since_ms: Ms) -> Phase {
+        Phase::Starting {
+            since_ms,
+            requested_ms: since_ms,
+        }
+    }
+
+    pub fn reserving(since_ms: Ms) -> Phase {
+        Phase::Reserving {
+            since_ms,
+            waiting_on: None,
+        }
+    }
+
+    pub fn failed(at_ms: Ms, reason: &str) -> Phase {
+        Phase::Failed {
+            at_ms,
+            reason: reason.into(),
+        }
+    }
+
+    pub fn machines(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|m| m.to_string()).collect()
+    }
+
+    pub fn inventory() -> cairn_inference::Inventory {
+        cairn_inference::Inventory::from_yaml(
+            r#"
+    models:
+      - {name: deepseek-ai/DeepSeek-V4-Flash}
+      - {name: nvidia/Qwen3.6-35B}
+      - {name: Qwen/Qwen3-Embedding-4B}
+    profiles:
+      - {id: dsv4f-tp2, model: {name: deepseek-ai/DeepSeek-V4-Flash}, servedName: deepseek-v4-flash, engine: {kind: command, start: ./start.sh}, requirements: {machines: 2}, aliases: [dsv4-flash]}
+      - {id: qwen36-fast, model: {name: nvidia/Qwen3.6-35B}, servedName: qwen36-fast, engine: {kind: command, start: ./start.sh}, requirements: {machines: 1}}
+      - {id: embed, model: {name: Qwen/Qwen3-Embedding-4B}, servedName: embed, engine: {kind: command, start: ./start.sh}, requirements: {machines: 1}}
+    deployments:
+      - {id: dsv4f-tp2, profile: dsv4f-tp2, machines: [sp1, sp2], head: sp1, apiPort: 8888, apiPath: /v1, healthPath: /v1/models}
+      - {id: qwen36-fast, profile: qwen36-fast, machines: [sp1], head: sp1, apiPort: 8001, apiPath: /v1, healthPath: /v1/models}
+      - {id: embed-fedora, profile: embed, machines: [fedora], head: fedora, apiPort: 8090, apiPath: /v1, healthPath: /health}
+      - {id: embed-bbs, profile: embed, machines: [bbs], head: bbs, apiPort: 8090, apiPath: /v1, healthPath: /health}
+    "#,
+        )
+        .unwrap()
+    }
+
+    /// A finished load whose engine loaded in `secs`, after `download` seconds
+    /// of fetching weights.
+    pub fn load(secs: u64, download: u64) -> LoadRow {
+        LoadRow {
+            profile: String::new(),
+            requested_at: 0,
+            sent_at: None,
+            finished_at: 0,
+            healthy: true,
+            load_ms: Some((secs + download) * 1_000),
+            reason: None,
+            footprint: None,
+            footprint_source: None,
+            peak: None,
+            timing: Some(cairn_common::executor_protocol::StartTiming {
+                total_ms: (secs + download) * 1_000,
+                download_ms: download * 1_000,
+                engine_load_ms: Some(secs * 1_000),
+                ..Default::default()
+            }),
+        }
+    }
+}
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -43,7 +194,7 @@ use serde::Serialize;
 use self::requests::{choose_deployment, describe_waiting, Hold, HoldCause, Request, RequestId};
 use self::requests::{RequestState, Wait};
 use self::room::{drain, Drain, GangMachine, Room};
-use self::rules::{
+pub use self::rules::{
     Acquirable, Activity, Departure, Input, Left, Pin, Plan, Preference, State, Why,
 };
 use self::settings::{EffectiveSettings, MeasuredLoad, Ms};
@@ -71,8 +222,8 @@ fn now_ms() -> Ms {
 
 /// What the last pass knew, for the pages and the doors.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Book {
-    state: State,
+pub struct Book {
+    pub state: State,
     waits: BTreeMap<RequestId, Wait>,
     holds: BTreeMap<DeploymentId, Option<Hold>>,
     /// Newest last.
@@ -86,7 +237,7 @@ pub(crate) struct Book {
 
 /// Placement's live account of the model residents, inside [`Fleet`].
 #[derive(Default)]
-pub(crate) struct ModelPlacement {
+pub struct ModelPlacement {
     /// Residents by machine public name, as placement weighs them. Replaced
     /// whole by each pass; attach stamps a new connection from it.
     by_machine: Mutex<HashMap<String, Vec<MachineModelResident>>>,
@@ -95,7 +246,7 @@ pub(crate) struct ModelPlacement {
     pub(in crate::fleet) refused: Mutex<BTreeSet<String>>,
     wake: tokio::sync::Notify,
     /// Serialises the passes and every door that changes what they read.
-    book: tokio::sync::Mutex<Book>,
+    pub book: tokio::sync::Mutex<Book>,
 }
 
 impl Fleet {
@@ -332,7 +483,7 @@ pub fn resident_live_usage(
 }
 
 /// What the pass needs of the fleet beyond the act side's [`Heads`].
-pub(crate) trait Host: Send + Sync {
+pub trait Host: Send + Sync {
     fn heads(&self) -> &dyn Heads;
     fn models(&self) -> &ModelPlacement;
     /// The pools detected now.
@@ -723,7 +874,7 @@ async fn pass_locked(
 }
 
 /// One pass of placement's model rules.
-pub(crate) async fn pass(db: &LocalDb, host: &dyn Host, now: Ms) -> Result<(), String> {
+pub async fn pass(db: &LocalDb, host: &dyn Host, now: Ms) -> Result<(), String> {
     let mut book = host.models().book.lock().await;
     pass_locked(db, host, &mut book, now).await
 }
@@ -827,7 +978,7 @@ pub async fn request_profile(
     .await
 }
 
-pub(crate) async fn request_with(
+pub async fn request_with(
     db: &LocalDb,
     host: &dyn Host,
     model: &str,
@@ -839,7 +990,7 @@ pub(crate) async fn request_with(
     request_selection_with(db, host, (model, None), verb, requester, pool, now).await
 }
 
-async fn request_selection_with(
+pub async fn request_selection_with(
     db: &LocalDb,
     host: &dyn Host,
     selection: (&str, Option<&str>),
@@ -881,7 +1032,7 @@ pub async fn request_status(orch: &Orchestrator, id: RequestId) -> Result<Reques
     status_with(&orch.db.local, orch.fleet.as_ref(), id).await
 }
 
-pub(crate) async fn status_with(
+pub async fn status_with(
     db: &LocalDb,
     host: &dyn Host,
     id: RequestId,
@@ -965,7 +1116,7 @@ pub async fn pin_outranking(
     .await
 }
 
-pub(crate) async fn pin_with(
+pub async fn pin_with(
     db: &LocalDb,
     host: &dyn Host,
     target: PinTarget,
@@ -975,7 +1126,7 @@ pub(crate) async fn pin_with(
     pin_inner(db, host, target, holder, false, now).await
 }
 
-pub(crate) async fn pin_inner(
+pub async fn pin_inner(
     db: &LocalDb,
     host: &dyn Host,
     target: PinTarget,
@@ -1079,7 +1230,7 @@ pub async fn release(
     .await
 }
 
-pub(crate) async fn release_with(
+pub async fn release_with(
     db: &LocalDb,
     host: &dyn Host,
     target: PinTarget,
@@ -1160,7 +1311,7 @@ pub async fn set_preference(
     .await
 }
 
-pub(crate) async fn preference_with(
+pub async fn preference_with(
     db: &LocalDb,
     host: &dyn Host,
     pool: &PoolKey,
@@ -1250,7 +1401,7 @@ pub async fn unload(
     .await
 }
 
-pub(crate) async fn unload_with(
+pub async fn unload_with(
     db: &LocalDb,
     host: &dyn Host,
     deployment: &DeploymentId,
@@ -1495,7 +1646,7 @@ pub async fn view(orch: &Orchestrator) -> Result<ModelsView, String> {
     view_with(&orch.db.local, orch.fleet.as_ref()).await
 }
 
-pub(crate) async fn view_with(db: &LocalDb, host: &dyn Host) -> Result<ModelsView, String> {
+pub async fn view_with(db: &LocalDb, host: &dyn Host) -> Result<ModelsView, String> {
     let inventory = load_inventory(db).await?;
     let phases = deployment_phases(db).await?;
     let requests = store::load_requests(db).await?;

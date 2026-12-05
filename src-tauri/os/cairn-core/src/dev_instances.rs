@@ -1726,9 +1726,14 @@ mod tests {
         let index = SearchIndex::open_or_create(config.path().join("search-index.db")).unwrap();
         let db_state = Arc::new(DbState::new(Arc::new(db), Arc::new(index)));
         let services = Arc::new(TestServicesBuilder::new().with_git(RealGitClient).build());
-        let orch = Orchestrator::builder(db_state, services, config.path().to_path_buf())
-            .jj_binary_path(jj_binary)
-            .build();
+        let orch = Orchestrator::builder(
+            db_state,
+            services,
+            config.path().to_path_buf(),
+            crate::resource_support::testing::port(),
+        )
+        .jj_binary_path(jj_binary)
+        .build();
         (orch, config)
     }
 

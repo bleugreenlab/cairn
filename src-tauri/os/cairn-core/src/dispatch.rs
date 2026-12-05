@@ -422,7 +422,7 @@ fn resanitize_placed_envelope(
 /// `process_info` response when the windowless runner has no desktop connected.
 /// This must never fall back to the runner's own pid: callers use the value to
 /// target the native GUI, and the daemon cannot own that window.
-pub(crate) const NO_ATTACHED_UI_PID: &str = "No desktop UI is attached";
+pub const NO_ATTACHED_UI_PID: &str = "No desktop UI is attached";
 
 /// Dispatch a tool call to the appropriate cairn-core handler.
 ///
@@ -2279,9 +2279,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap().keep();
         let index = Arc::new(SearchIndex::open_or_create(dir.join("idx.db")).unwrap());
         let db_state = Arc::new(DbState::new(Arc::new(db), index));
-        let orch =
-            Orchestrator::builder(db_state, Arc::new(TestServicesBuilder::new().build()), dir)
-                .build();
+        let orch = Orchestrator::builder(
+            db_state,
+            Arc::new(TestServicesBuilder::new().build()),
+            dir,
+            crate::resource_support::testing::port(),
+        )
+        .build();
         orch.process_state.processes.lock().unwrap().register(
             run_id.to_string(),
             crate::agent_process::process::RunHandle::test_handle(Some("s"), Some("j")),
@@ -2549,9 +2553,14 @@ mod job_process_tests {
         let dir = tempfile::tempdir().unwrap().keep();
         let index = Arc::new(SearchIndex::open_or_create(dir.join("idx.db")).unwrap());
         let db_state = Arc::new(DbState::new(Arc::new(db), index));
-        Orchestrator::builder(db_state, Arc::new(TestServicesBuilder::new().build()), dir)
-            .boot_at(BOOT)
-            .build()
+        Orchestrator::builder(
+            db_state,
+            Arc::new(TestServicesBuilder::new().build()),
+            dir,
+            crate::resource_support::testing::port(),
+        )
+        .boot_at(BOOT)
+        .build()
     }
 
     /// A read from `job`'s terminal, as its relay hands it on: the job-process

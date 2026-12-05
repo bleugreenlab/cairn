@@ -475,8 +475,9 @@ fn health_snapshot(
     }
 }
 
-#[cfg(test)]
-mod tests {
+/// Fixtures this module's tests share with the resource-surface tests in cairn-resources.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing {
     use super::*;
     use crate::credentials::{ApiProvider, ProviderAuth};
     use crate::db::DbState;
@@ -490,7 +491,7 @@ mod tests {
 
     /// An orchestrator over the database and configuration under `root`, so a
     /// second one built over the same root is a restart.
-    async fn orchestrator_at(root: &Path, homes: &TempHomes) -> Orchestrator {
+    pub async fn orchestrator_at(root: &Path, homes: &TempHomes) -> Orchestrator {
         let config_dir = root.join("config");
         std::fs::create_dir_all(&config_dir).unwrap();
         let db = LocalDb::open_migrated_for_test(root.join("orch.db"))
@@ -510,13 +511,14 @@ mod tests {
             Arc::new(DbState::new(Arc::new(db), search)),
             Arc::new(TestServicesBuilder::new().build()),
             config_dir,
+            crate::resource_support::testing::port(),
         )
         .credential_store(credentials)
         .subscriptions(Arc::new(homes.clone()))
         .build()
     }
 
-    fn measured(remaining: f64) -> ProviderUsageSnapshot {
+    pub fn measured(remaining: f64) -> ProviderUsageSnapshot {
         ProviderUsageSnapshot {
             backend: "claude".to_string(),
             source: "claude_usage_oauth".to_string(),
@@ -542,7 +544,7 @@ mod tests {
         }
     }
 
-    fn managed_claude(orch: &Orchestrator) -> String {
+    pub fn managed_claude(orch: &Orchestrator) -> String {
         orch.add_account(
             ApiProvider::Anthropic,
             "Max".to_string(),
@@ -553,21 +555,7 @@ mod tests {
         .id
     }
 
-    async fn page(orch: &Orchestrator, uri: &str) -> String {
-        let request = crate::mcp::types::McpCallbackRequest {
-            answer_bound_ms: None,
-            thread_id: None,
-            cwd: "/tmp".to_string(),
-            run_id: None,
-            tool: "read".to_string(),
-            payload: serde_json::json!({}),
-            tool_use_id: None,
-            origin: None,
-        };
-        crate::resources::read_cairn_resource(orch, &request, uri).await
-    }
-
-    fn health_windows(orch: &Orchestrator, id: &str) -> Vec<ProviderUsageWindow> {
+    pub fn health_windows(orch: &Orchestrator, id: &str) -> Vec<ProviderUsageWindow> {
         orch.get_credential_store()
             .unwrap()
             .accounts
@@ -577,24 +565,14 @@ mod tests {
             .map(|health| health.windows)
             .unwrap_or_default()
     }
+}
 
-    /// A refresh persists what it measured, so the account page and the usage
-    /// page agree with each other, and with a restarted orchestrator.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_refresh_persists_health_every_surface_reads() {
-        let root = tempfile::tempdir().unwrap().keep();
-        let homes = TempHomes::new(root.join("homes"));
-        let orch = orchestrator_at(&root, &homes).await;
-        let id = managed_claude(&orch);
-        homes.script_usage(measured(42.0), None);
+#[cfg(test)]
+mod tests {
+    pub use super::testing::*;
+    use super::*;
 
-        let refreshed = orch
-            .refresh_provider_usage("claude", UsageRefreshTarget::Account(Some(&id)))
-            .await;
-        assert_eq!(refreshed.len(), 1);
-        assert_eq!(refreshed[0].measurement, UsageMeasurement::Probed);
-        assert_eq!(health_windows(&orch, &id).len(), 1);
-    }
+    use cairn_models::subscription::testing::TempHomes;
 
     /// An account measured within the floor answers from that measurement
     /// without another provider request.
@@ -619,7 +597,6 @@ mod tests {
         ));
         assert_eq!(again[0].snapshot.windows.len(), 1);
     }
-
     /// An account already being measured is not probed a second time.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_held_reservation_reports_already_measuring() {
@@ -641,7 +618,6 @@ mod tests {
         assert_eq!(refreshed[0].measurement, UsageMeasurement::AlreadyMeasuring);
         assert_eq!(homes.probe_count(), 0);
     }
-
     /// A measurement that crossed a credential rewrite is discarded rather
     /// than recorded against the new credential.
     #[tokio::test(flavor = "multi_thread")]
@@ -658,65 +634,5 @@ mod tests {
             .await;
         assert_eq!(refreshed[0].measurement, UsageMeasurement::Discarded);
         assert!(health_windows(&orch, &id).is_empty());
-    }
-
-    /// A terms hold survives an automatic measurement, because the usage
-    /// endpoint can answer for an account whose completions are refused. An
-    /// explicit refresh lifts it so the next launch re-probes the account; a
-    /// credits hold waits for Mark available. Either way the accounts page
-    /// says what stands in the way and what to do.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn an_explicit_refresh_admits_a_terms_reprobe_and_nothing_else() {
-        use crate::credentials::AccountHoldKind;
-        let root = tempfile::tempdir().unwrap().keep();
-        let homes = TempHomes::new(root.join("homes"));
-        let orch = orchestrator_at(&root, &homes).await;
-        let terms = managed_claude(&orch);
-        let credits = managed_claude(&orch);
-        orch.update_account_metadata(&terms, Some("owner@example.com".to_string()), None)
-            .unwrap();
-        orch.record_account_hold(
-            &terms,
-            AccountHoldKind::TermsAcceptance,
-            "We've updated our Consumer Terms and Privacy Policy. You'll need to accept them in claude.ai with the email in /status to continue.".to_string(),
-        )
-        .unwrap();
-        orch.record_account_hold(
-            &credits,
-            AccountHoldKind::Credits,
-            "credits_required".into(),
-        )
-        .unwrap();
-        let held = |id: &str| {
-            orch.get_credential_store()
-                .unwrap()
-                .accounts
-                .into_iter()
-                .find(|account| account.id == id)
-                .and_then(|account| account.health?.held)
-        };
-
-        orch.record_account_health(&terms, measured(90.0).windows, None)
-            .unwrap();
-        assert!(held(&terms).is_some(), "a measurement is not acceptance");
-
-        let list = page(&orch, "cairn://models/accounts?provider=claude").await;
-        assert!(
-            list.contains("You'll need to accept them in claude.ai"),
-            "{list}"
-        );
-        assert!(
-            list.contains(&format!(
-                "Accept the updated Consumer Terms at claude.ai signed in as {terms}"
-            )),
-            "{list}"
-        );
-        assert!(!list.contains("owner@example.com"), "{list}");
-
-        homes.script_usage(measured(90.0), None);
-        orch.refresh_provider_usage("claude", UsageRefreshTarget::Pool { project_id: None })
-            .await;
-        assert!(held(&terms).is_none(), "the refresh admitted a re-probe");
-        assert!(held(&credits).is_some(), "a refresh cannot see a top-up");
     }
 }

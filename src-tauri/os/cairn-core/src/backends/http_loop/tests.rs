@@ -317,7 +317,13 @@ async fn streamed_reasoning_then_tool_call_persists_both_events() {
     let search_index = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
     let db_state = Arc::new(DbState::new(Arc::new(db), search_index));
     let services = Arc::new(TestServicesBuilder::new().build());
-    let orch = OrchestratorBuilder::new(db_state, services, config_dir).build();
+    let orch = OrchestratorBuilder::new(
+        db_state,
+        services,
+        config_dir,
+        crate::resource_support::testing::port(),
+    )
+    .build();
 
     let now = chrono::Utc::now().timestamp() as i32;
     orch.db
@@ -511,7 +517,13 @@ async fn each_familys_usage_persists_as_its_golden() {
     let search_index = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
     let db_state = Arc::new(DbState::new(Arc::new(db), search_index));
     let services = Arc::new(TestServicesBuilder::new().build());
-    let orch = OrchestratorBuilder::new(db_state, services, config_dir).build();
+    let orch = OrchestratorBuilder::new(
+        db_state,
+        services,
+        config_dir,
+        crate::resource_support::testing::port(),
+    )
+    .build();
 
     let mut golden = Vec::new();
     for (family, usage) in families {

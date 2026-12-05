@@ -29,7 +29,7 @@ use cairn_db::turso::params;
 
 /// What a turn end did about a task's missing `return`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MissingReturn {
+pub enum MissingReturn {
     /// Nothing is owed, or nothing is owed yet: the job is not a task that
     /// ended a completed work turn without its artifact, or it is still waiting
     /// on live children of its own.
@@ -48,7 +48,7 @@ pub(crate) enum MissingReturn {
 /// unwritten. Call after the turn end's recompute, which is what derives the
 /// missing output Blocked, and before the idle flush, which delivers the
 /// re-prompt this may queue.
-pub(crate) fn settle_missing_return(
+pub fn settle_missing_return(
     orch: &Orchestrator,
     job_id: &str,
     run_id: &str,
@@ -83,7 +83,7 @@ fn reprompt_text(artifact_name: &str) -> String {
 }
 
 /// A job's latest turn, as the job-status derivation orders it.
-pub(crate) struct WorkTurn {
+pub struct WorkTurn {
     pub(crate) id: String,
     pub(crate) state: String,
     /// The turn, or the run it ran on, was stopped by the operator.
@@ -105,7 +105,7 @@ impl WorkTurn {
     }
 }
 
-pub(crate) async fn latest_work_turn(
+pub async fn latest_work_turn(
     conn: &crate::storage::TrackedConnection,
     job_id: &str,
 ) -> DbResult<Option<WorkTurn>> {
@@ -163,7 +163,7 @@ where
 /// (`cairn_attention::push::revert_delivery`), so the evictor is what removes
 /// one alone. Its scope had no live run when archived, so the delivery precedes
 /// every turn that can end now, and it was seen.
-pub(crate) async fn system_direct_seen_by(
+pub async fn system_direct_seen_by(
     conn: &crate::storage::TrackedConnection,
     job_id: &str,
     idempotency_key: &str,

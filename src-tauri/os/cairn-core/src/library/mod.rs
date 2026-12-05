@@ -302,7 +302,7 @@ fn apply_content_updates(
             PendingUpdate::UpToDate => {}
             PendingUpdate::NeedsReview(_) => refresh.awaiting_review.push(lock.id.clone()),
             PendingUpdate::ContentOnly => {
-                match crate::resources::mutations::packs::install_library_entry(
+                match orch.resources().install_library_entry(
                     orch,
                     source,
                     verified,

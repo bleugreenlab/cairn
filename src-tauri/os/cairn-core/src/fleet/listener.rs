@@ -289,8 +289,8 @@ impl Fleet {
 
     /// [`Fleet::attach_executor`], advertising `toolchains` as a real executor
     /// does from its first frame, for a test whose work requires one.
-    #[cfg(test)]
-    pub(crate) fn attach_executor_with_toolchains(
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn attach_executor_with_toolchains(
         &self,
         sender: mpsc::UnboundedSender<ExecutorMessage>,
         toolchains: &[&str],

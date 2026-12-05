@@ -26,7 +26,7 @@ pub(crate) const SERVICES_DIR: &str = ".cairn/services";
 /// The manifest filename inside a service package.
 pub(crate) const MANIFEST_FILE: &str = "service.yaml";
 /// The entry a manifest that names none runs.
-pub(crate) const DEFAULT_ENTRY: &str = "main.ts";
+pub const DEFAULT_ENTRY: &str = "main.ts";
 
 pub(crate) const DEFAULT_MEMORY_MB: u32 = 256;
 pub(crate) const DEFAULT_CONCURRENCY: u32 = 8;
@@ -54,7 +54,7 @@ const MAX_PACKAGE_BYTES: usize = 8 * 1024 * 1024;
 /// When a service's first incarnation starts.
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum StartPolicy {
+pub enum StartPolicy {
     /// On its first call, or an explicit start.
     #[default]
     OnDemand,
@@ -63,7 +63,7 @@ pub(crate) enum StartPolicy {
 }
 
 impl StartPolicy {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             StartPolicy::OnDemand => "on_demand",
             StartPolicy::Launch => "launch",
@@ -118,7 +118,7 @@ enum RuntimeKind {
 /// How many instances of a service run.
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
-pub(crate) enum Placement {
+pub enum Placement {
     /// One instance, wherever its `executor` places it.
     #[default]
     Single,
@@ -143,7 +143,7 @@ impl Placement {
 /// What a service's stdio carries.
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
-pub(crate) enum Transport {
+pub enum Transport {
     /// The service protocol, one JSON frame per line (`@cairn/sdk/service`).
     Ndjson,
     /// An MCP server on stdio, which the gateway reaches through the cell.
@@ -155,7 +155,7 @@ pub(crate) enum Transport {
 /// Whether a service holds a Cairn callback bearer.
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
-pub(crate) enum Callback {
+pub enum Callback {
     /// A standing run and bearer, as every bun service has.
     Cairn,
     /// No run, no bearer, no `CAIRN_*` environment.
@@ -238,7 +238,7 @@ const MAX_PROBE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// One published artifact of a native service, for one target.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct NativeArtifact {
+pub struct NativeArtifact {
     pub url: String,
     pub sha256: String,
     pub size: u64,
@@ -264,7 +264,7 @@ pub(crate) struct ProbeSpec {
 
 /// A pinned native executable a pack ships per target.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct NativeSpec {
+pub struct NativeSpec {
     /// The resident's arguments.
     pub args: Vec<String>,
     pub version: String,
@@ -287,7 +287,7 @@ impl NativeSpec {
 
 /// What runs a validated service.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Runtime {
+pub enum Runtime {
     /// `bun` importing `entry` from the package, built on `@cairn/sdk/service`.
     Bun {
         entry: String,
@@ -298,7 +298,7 @@ pub(crate) enum Runtime {
 /// A method the supervisor calls on a fixed cadence, with no caller but the
 /// service's owner and no turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ScheduleEntry {
+pub struct ScheduleEntry {
     /// The interval as written, for display.
     pub every: String,
     pub every_ms: i64,
@@ -326,7 +326,7 @@ impl ScheduleEntry {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ServiceLimits {
+pub struct ServiceLimits {
     pub memory_mb: u32,
     pub concurrency: u32,
     pub call_timeout_seconds: u32,
@@ -353,7 +353,7 @@ impl ServiceLimits {
 /// A validated declaration: everything the supervisor needs to place and
 /// start a service, with every default resolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ServiceDeclaration {
+pub struct ServiceDeclaration {
     pub id: String,
     pub name: String,
     pub description: String,
@@ -384,7 +384,7 @@ impl ServiceDeclaration {
         }
     }
 
-    pub(crate) fn native(&self) -> Option<&NativeSpec> {
+    pub fn native(&self) -> Option<&NativeSpec> {
         match &self.runtime {
             Runtime::Native(native) => Some(native),
             Runtime::Bun { .. } => None,
@@ -394,7 +394,7 @@ impl ServiceDeclaration {
 
 /// A declaration together with the files it runs, read at one revision.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ServicePackage {
+pub struct ServicePackage {
     pub declaration: ServiceDeclaration,
     /// Package-relative paths, sorted, with their bytes.
     pub files: Vec<(String, Vec<u8>)>,
@@ -406,7 +406,7 @@ pub(crate) struct ServicePackage {
 
 /// The native executable one machine runs, and how it was chosen.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct NativeLaunch {
+pub struct NativeLaunch {
     /// The absolute override, or a managed-program intent the executor
     /// resolves under its home.
     pub program: String,
@@ -421,7 +421,7 @@ pub(crate) struct NativeLaunch {
 
 /// Whether a native launch runs the pack's artifact or an override.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LaunchSource {
+pub enum LaunchSource {
     Artifact,
     Override,
 }
@@ -472,7 +472,7 @@ impl NativeLaunch {
 /// One entry in a source's listing. A malformed declaration is listed with its
 /// error rather than hidden, so the index can say why a service will not start.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ServiceListing {
+pub struct ServiceListing {
     pub id: String,
     pub declaration: Result<ServiceDeclaration, String>,
 }
@@ -482,7 +482,7 @@ pub(crate) struct ServiceListing {
 /// One value describes one revision of one project's packages. Every method is
 /// synchronous because the only implementation reads the object store, which
 /// is blocking; callers run them off the async runtime.
-pub(crate) trait ServiceSource: Send + Sync {
+pub trait ServiceSource: Send + Sync {
     /// The revision this source reads, as it is shown to a person.
     fn revision(&self) -> &str;
     /// Every declared service, sorted by id.

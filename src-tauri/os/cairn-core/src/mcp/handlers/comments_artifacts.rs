@@ -182,7 +182,7 @@ async fn resolve_ctx_self_schemas(
 /// validates against, plus the terminal-interrupt and confirm inputs. Resolving
 /// this once keeps the read-side affordance (which schema the agent is told to
 /// write) and the write-side validation (which schema is enforced) from drifting.
-pub(crate) struct ResolvedArtifactContract {
+pub struct ResolvedArtifactContract {
     /// Confirm policy governing whether the written artifact auto-confirms.
     pub confirm_policy: ConfirmPolicy,
     /// Schema the addressed write validates against (`None` = no schema).
@@ -208,7 +208,7 @@ impl ResolvedArtifactContract {
 /// policy consult, so a read never describes a name differently from how a
 /// write treats it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AddressedArtifact {
+pub enum AddressedArtifact {
     /// The node's declared output artifact: its terminal name, the generic
     /// `/artifact` alias, or any name under a schema'd but unnamed contract
     /// (mirrors `output_artifact_name_matches`).
@@ -294,7 +294,7 @@ async fn load_job_output_contract(
 /// auto-confirms, and NEVER arms the terminal interrupt or satisfies the output
 /// contract (repeated create+patch across the run is normal). Anything else
 /// takes the terminal contract.
-pub(crate) async fn resolve_artifact_contract(
+pub async fn resolve_artifact_contract(
     orch: &Orchestrator,
     job_id: &str,
     task_name: Option<&str>,
@@ -476,7 +476,7 @@ fn drop_inherited_undeclared_keys(
 /// side effects: the job resolves read-only, legacy collections are not
 /// imported, and durable content is not stored.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn preview_artifact_change(
+pub async fn preview_artifact_change(
     orch: &Orchestrator,
     project_key: &str,
     number: i32,
@@ -490,7 +490,7 @@ pub(crate) async fn preview_artifact_change(
     refuse_generic_page(artifact_name)?;
     refuse_thread_session_artifact(number, exec_seq, node_name, task_name, artifact_name)?;
     let db = orch.db.for_project(project_key).await;
-    let job_id = crate::resources::resolve_node_or_task_job_id_for_read(
+    let job_id = crate::resource_support::node_owner::resolve_node_or_task_job_id_for_read(
         &db,
         project_key,
         number,
@@ -554,7 +554,7 @@ pub(crate) async fn preview_artifact_change(
 /// `/artifact` alias) is held to the same live read before its prose is
 /// synced.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn write_artifact_change(
+pub async fn write_artifact_change(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     project_key: &str,
@@ -577,7 +577,7 @@ pub(crate) async fn write_artifact_change(
     let db = orch.db.for_project(project_key).await;
 
     // 1. Resolve the owning job from the URI coordinates.
-    let job_id = crate::resources::resolve_node_or_task_job_id(
+    let job_id = crate::resource_support::node_owner::resolve_node_or_task_job_id(
         &db,
         project_key,
         number,
@@ -2167,6 +2167,7 @@ mod capture_tests {
             db,
             Arc::new(TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
+            crate::resource_support::testing::port(),
         )
         .build();
         (orch, local)

@@ -537,13 +537,14 @@ pub fn render_until(
         .join(" and ")
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+/// Fixtures this module's tests share with other modules' and crates' tests.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing {
     use super::*;
 
     /// Project `prj`, issue 4 on execution 1 with a planner job (stored
     /// `running`, as 4527's was while its plan waited).
-    pub(crate) async fn approvals_fixture(name: &str) -> LocalDb {
+    pub async fn approvals_fixture(name: &str) -> LocalDb {
         let db = crate::storage::migrated_test_db(name).await;
         db.execute_script(
             "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
@@ -560,7 +561,7 @@ pub(crate) mod tests {
         db
     }
 
-    pub(crate) async fn write_plan(db: &LocalDb, id: &str, version: i64, confirmed: i64, at: i64) {
+    pub async fn write_plan(db: &LocalDb, id: &str, version: i64, confirmed: i64, at: i64) {
         db.execute(
             "INSERT INTO artifacts(id, job_id, artifact_type, data, version, output_name, confirmed, created_at, updated_at)
              VALUES (?1, 'j-plan', 'plan', '{}', ?2, 'plan', ?3, ?4, ?4)",
@@ -570,12 +571,60 @@ pub(crate) mod tests {
         .unwrap();
     }
 
+    pub async fn query_plan(db: &LocalDb, sql: String, params: Vec<SqlValue>) -> String {
+        db.read(move |conn| {
+            let sql = format!("EXPLAIN QUERY PLAN {sql}");
+            let params = params.clone();
+            Box::pin(async move {
+                let mut rows = conn.query(&sql, params).await?;
+                let mut plan = Vec::new();
+                while let Some(row) = rows.next().await? {
+                    plan.push(row.text(3)?);
+                }
+                Ok(plan.join("\n"))
+            })
+        })
+        .await
+        .unwrap()
+    }
+
+    /// The plan steps that read `alias`, whether Turso names it bare
+    /// (`SCAN a …`) or with its table (`SCAN executions AS ex …`).
+    pub fn steps_reaching<'a>(plan: &'a str, alias: &str) -> Vec<&'a str> {
+        plan.lines()
+            .filter(|line| {
+                let words: Vec<&str> = line.split_whitespace().collect();
+                words.get(1) == Some(&alias)
+                    || (words.get(2) == Some(&"AS") && words.get(3) == Some(&alias))
+            })
+            .collect()
+    }
+
+    /// Every plan step that reaches `alias` reads only an index.
+    pub fn assert_index_only(plan: &str, aliases: &[&str]) {
+        for alias in aliases {
+            let steps = steps_reaching(plan, alias);
+            assert!(!steps.is_empty(), "no step reaches {alias}:\n{plan}");
+            for step in steps {
+                assert!(
+                    step.contains("COVERING INDEX"),
+                    "{alias} is read from its table, which assembles the whole wide row:\n{plan}"
+                );
+            }
+        }
+        assert!(!plan.contains("AUTOMATIC"), "{plan}");
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    pub use super::testing::*;
+    use super::*;
     async fn pending(db: &LocalDb) -> Vec<PendingApproval> {
         pending_approvals(db, ApprovalScope::Issues(vec!["i4".into()]))
             .await
             .unwrap()
     }
-
     #[tokio::test]
     async fn a_running_planner_with_an_unconfirmed_plan_is_pending() {
         let db = approvals_fixture("approvals-running.db").await;
@@ -595,7 +644,6 @@ pub(crate) mod tests {
             assert_eq!(pending_approvals(&db, scope).await.unwrap(), listed);
         }
     }
-
     #[tokio::test]
     async fn the_newest_unconfirmed_version_is_the_one_pending() {
         let db = approvals_fixture("approvals-revised.db").await;
@@ -611,7 +659,6 @@ pub(crate) mod tests {
         );
         assert_eq!(listed[0].pending_since, 700, "a revision restarts the wait");
     }
-
     #[tokio::test]
     async fn nothing_is_pending_once_it_cannot_be_approved() {
         let cases: [(&str, &str); 6] = [
@@ -637,7 +684,6 @@ pub(crate) mod tests {
             assert!(pending(&db).await.is_empty(), "{case}");
         }
     }
-
     /// A legacy chain with no `output_name` (openpnp-mcp/5's plan): only its
     /// newest version is pending, and confirming that one settles it.
     #[tokio::test]
@@ -668,7 +714,6 @@ pub(crate) mod tests {
             "the older version is not pending"
         );
     }
-
     #[tokio::test]
     async fn stale_is_a_week_undeferred() {
         let db = approvals_fixture("approvals-stale.db").await;
@@ -690,51 +735,6 @@ pub(crate) mod tests {
         assert!(!deferred.is_stale(10 * STALE_AFTER_SECS));
         assert_eq!(deferred.stale_from(), None);
     }
-
-    pub(crate) async fn query_plan(db: &LocalDb, sql: String, params: Vec<SqlValue>) -> String {
-        db.read(move |conn| {
-            let sql = format!("EXPLAIN QUERY PLAN {sql}");
-            let params = params.clone();
-            Box::pin(async move {
-                let mut rows = conn.query(&sql, params).await?;
-                let mut plan = Vec::new();
-                while let Some(row) = rows.next().await? {
-                    plan.push(row.text(3)?);
-                }
-                Ok(plan.join("\n"))
-            })
-        })
-        .await
-        .unwrap()
-    }
-
-    /// The plan steps that read `alias`, whether Turso names it bare
-    /// (`SCAN a …`) or with its table (`SCAN executions AS ex …`).
-    pub(crate) fn steps_reaching<'a>(plan: &'a str, alias: &str) -> Vec<&'a str> {
-        plan.lines()
-            .filter(|line| {
-                let words: Vec<&str> = line.split_whitespace().collect();
-                words.get(1) == Some(&alias)
-                    || (words.get(2) == Some(&"AS") && words.get(3) == Some(&alias))
-            })
-            .collect()
-    }
-
-    /// Every plan step that reaches `alias` reads only an index.
-    pub(crate) fn assert_index_only(plan: &str, aliases: &[&str]) {
-        for alias in aliases {
-            let steps = steps_reaching(plan, alias);
-            assert!(!steps.is_empty(), "no step reaches {alias}:\n{plan}");
-            for step in steps {
-                assert!(
-                    step.contains("COVERING INDEX"),
-                    "{alias} is read from its table, which assembles the whole wide row:\n{plan}"
-                );
-            }
-        }
-        assert!(!plan.contains("AUTOMATIC"), "{plan}");
-    }
-
     /// The loader runs on every census, notification rebuild and affordance
     /// render, so it must never read an artifact row (cairn/5894: a row read
     /// assembles the row's `data`). Every scope's plan is index-only on both
@@ -768,7 +768,6 @@ pub(crate) mod tests {
         assert!(plan.contains("idx_ask_conditions_ask"), "{plan}");
         assert!(!plan.contains("SCAN ask_conditions"), "{plan}");
     }
-
     /// The executions step is one primary-key seek per pending approval. It is
     /// index-only once cairn/5894's `idx_executions_hold_facts` (keyed by id,
     /// carrying `seq`) exists, applied here with that migration's exact DDL.

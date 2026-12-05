@@ -700,6 +700,7 @@ mod account_reach_tests {
             state,
             Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             root,
+            crate::resource_support::testing::port(),
         )
         .credential_store(Some(store))
         .build();
@@ -2628,7 +2629,13 @@ mod flush_pending_tests {
         let search_index = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
         let db_state = Arc::new(DbState::new(Arc::new(db), search_index));
         let services = Arc::new(TestServicesBuilder::new().build());
-        OrchestratorBuilder::new(db_state, services, config_dir).build()
+        OrchestratorBuilder::new(
+            db_state,
+            services,
+            config_dir,
+            crate::resource_support::testing::port(),
+        )
+        .build()
     }
 
     async fn insert_run(orch: &Orchestrator, id: &str) {

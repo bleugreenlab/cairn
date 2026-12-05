@@ -762,10 +762,10 @@ pub mod test_hooks {
     use crate::orchestrator::Orchestrator;
     use std::sync::Mutex;
 
-    type Hook = Box<dyn Fn(&Orchestrator, &str) + Send + Sync>;
-    static AFTER_SETTLE: Mutex<Option<Hook>> = Mutex::new(None);
-    type FailureHook = Box<dyn Fn(&Orchestrator) -> Option<String> + Send + Sync>;
-    static RECORD_FAILURE: Mutex<Option<FailureHook>> = Mutex::new(None);
+    pub type Hook = Box<dyn Fn(&Orchestrator, &str) + Send + Sync>;
+    pub static AFTER_SETTLE: Mutex<Option<Hook>> = Mutex::new(None);
+    pub type FailureHook = Box<dyn Fn(&Orchestrator) -> Option<String> + Send + Sync>;
+    pub static RECORD_FAILURE: Mutex<Option<FailureHook>> = Mutex::new(None);
 
     /// Fail the teardown record with whatever `hook` returns, standing in for
     /// a database failure after the kill. Like [`set_after_settle`], a hook
@@ -774,7 +774,7 @@ pub mod test_hooks {
         *RECORD_FAILURE.lock().unwrap_or_else(|p| p.into_inner()) = hook;
     }
 
-    pub(super) fn record_failure(orch: &Orchestrator) -> Option<String> {
+    pub fn record_failure(orch: &Orchestrator) -> Option<String> {
         RECORD_FAILURE
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -789,7 +789,7 @@ pub mod test_hooks {
         *AFTER_SETTLE.lock().unwrap_or_else(|p| p.into_inner()) = hook;
     }
 
-    pub(super) fn after_settle(orch: &Orchestrator, job_id: &str) {
+    pub fn after_settle(orch: &Orchestrator, job_id: &str) {
         if let Some(hook) = AFTER_SETTLE
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -854,6 +854,7 @@ mod tests {
             state,
             Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             root.path().to_path_buf(),
+            crate::resource_support::testing::port(),
         )
         .build();
         let lock = orch.job_launch_lock("job");

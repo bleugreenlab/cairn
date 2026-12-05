@@ -30,7 +30,7 @@ async fn find_thread_recipient_job(
     thread_name: &str,
     task_name: Option<&str>,
 ) -> Result<Option<(String, String)>, String> {
-    let job_id = crate::resources::resolve_node_or_task_job_id(
+    let job_id = crate::resource_support::node_owner::resolve_node_or_task_job_id(
         db,
         project_key,
         0,
@@ -756,7 +756,8 @@ async fn resolve_cc_entry(
     entry: &str,
 ) -> Result<DirectAddress, String> {
     let uri =
-        crate::resources::resolve_home_relative_resource_uri(&orch.db, request, entry).await?;
+        crate::resource_support::home::resolve_home_relative_resource_uri(&orch.db, request, entry)
+            .await?;
     let resource =
         cairn_uri::parse_uri(&uri).ok_or_else(|| "is not a cairn:// address".to_string())?;
     let resource = cairn_uri::delegate_thread_descendant(resource)?;

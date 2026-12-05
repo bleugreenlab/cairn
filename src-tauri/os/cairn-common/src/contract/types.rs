@@ -177,7 +177,7 @@ impl KeySpec {
 ///
 /// Editing a `label` or `example` here also changes the affordance blocks
 /// rendered on read, which the `affordance_for_*_kind_*` assertion tests in
-/// `cairn-core/src/resources/common.rs` consume verbatim. Those tests surface
+/// `cairn-resources/src/common.rs` consume verbatim. Those tests surface
 /// only at a full `bun run test:rust`, never at `bun run check:rust`, so update
 /// them in the same change.
 #[derive(Debug, Clone, Copy)]

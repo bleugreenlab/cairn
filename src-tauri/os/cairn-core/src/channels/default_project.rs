@@ -133,6 +133,7 @@ mod tests {
             Arc::new(DbState::new(Arc::new(local), search)),
             Arc::new(TestServicesBuilder::new().build()),
             config_dir,
+            crate::resource_support::testing::port(),
         )
         .build()
     }

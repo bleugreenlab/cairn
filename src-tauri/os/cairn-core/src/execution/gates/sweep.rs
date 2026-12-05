@@ -158,7 +158,7 @@ pub async fn sweep(orch: &Orchestrator) -> Result<SweepReport, String> {
     sweep_at(orch, orch.services.clock.now()).await
 }
 
-pub(crate) async fn sweep_at(orch: &Orchestrator, now: i64) -> Result<SweepReport, String> {
+pub async fn sweep_at(orch: &Orchestrator, now: i64) -> Result<SweepReport, String> {
     sweep_with(orch, &gate_vocabulary(), now).await
 }
 
@@ -1185,46 +1185,135 @@ pub async fn next_gate_due_after(orch: &Orchestrator, now: i64) -> Option<i64> {
     .min()
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+/// Fixtures this module's tests share with other modules' and crates' tests.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing {
     use super::*;
     use crate::db::DbState;
     use crate::effects::types::WorkflowEffect;
-    use crate::execution::gates::vocabulary::{
-        test_support::green_observation, CheckVerdictCoordinate, CheckVerdictFact, GateFact,
-    };
+
     use crate::execution::recipe::LaunchIntent;
-    use crate::mcp::handlers::executions::{
-        patch_execution_gates, start_execution_from_collection, GatePatch,
-    };
+    use crate::mcp::handlers::executions::start_execution_from_collection;
     use crate::orchestrator::OrchestratorBuilder;
-    use crate::routes::FieldKind;
+
     use crate::services::testing::{RecordingProcessSpawner, TestServicesBuilder};
     use crate::storage::{RowExt, SearchIndex};
-    use async_trait::async_trait;
-    use serde_json::{json, Value};
 
-    const RECIPE: &str = "build";
+    use serde_json::Value;
 
     /// The gate-sweep test world, shared with the execution queue's tests
-    pub(crate) struct Env {
-        _temp: tempfile::TempDir,
-        pub(crate) orch: Orchestrator,
-        pub(crate) db: Arc<LocalDb>,
-        pub(crate) effects: mpsc::UnboundedReceiver<WorkflowEffect>,
+    pub struct Env {
+        pub _temp: tempfile::TempDir,
+        pub orch: Orchestrator,
+        pub db: Arc<LocalDb>,
+        pub effects: mpsc::UnboundedReceiver<WorkflowEffect>,
     }
 
     /// A project `prj` with issues 1..=5 (all live), a parent issue 9 driven by
     /// a live coordinator node, and a real recipe on disk, so every filing below
     /// goes through the same launch path an agent's write does.
-    pub(crate) async fn env(name: &str) -> Env {
+    pub async fn env(name: &str) -> Env {
         let temp = tempfile::tempdir().unwrap();
         let db = Arc::new(crate::storage::migrated_test_db(name).await);
         env_over(temp, db).await
     }
 
+    /// `env` as after a restart: a new orchestrator over the same database
+    /// and configuration, with nothing it held in memory.
+    pub fn restarted(env: Env) -> Env {
+        let Env { _temp, db, .. } = env;
+        let (orch, effects) = orchestrator_over(_temp.path(), "search-restarted", db.clone());
+        Env {
+            _temp,
+            orch,
+            db,
+            effects,
+        }
+    }
+
+    pub async fn file(env: &Env, number: i32, after: Value) -> Result<String, String> {
+        let clauses = super::super::authoring::parse_after(Some(&after), "after")?;
+        let filing = crate::mcp::handlers::executions::resolve_filing(
+            &env.orch,
+            "prj",
+            number,
+            Some(RECIPE),
+            Default::default(),
+            None,
+        )
+        .await?;
+        start_execution_from_collection(
+            &env.orch,
+            "prj",
+            number,
+            filing,
+            None,
+            None,
+            None,
+            LaunchIntent::NewAttempt,
+            clauses,
+        )
+        .await
+    }
+
+    pub async fn resolve_issue(env: &Env, number: i32, status: &str) {
+        env.db
+            .execute(
+                format!("UPDATE issues SET status = ?1, {status}_at = 5 WHERE number = ?2"),
+                (status.to_string(), number),
+            )
+            .await
+            .unwrap();
+    }
+
+    /// The newest execution on issue `number`: (id, status, released_at, jobs).
+    pub async fn execution(env: &Env, number: i32) -> (String, String, Option<i64>, i64) {
+        env.db
+            .read(move |conn| {
+                Box::pin(async move {
+                    let mut rows = conn
+                        .query(
+                            "SELECT e.id, e.status, e.released_at,
+                                    (SELECT COUNT(*) FROM jobs j WHERE j.execution_id = e.id)
+                               FROM executions e JOIN issues i ON i.id = e.issue_id
+                              WHERE i.number = ?1 ORDER BY e.seq DESC LIMIT 1",
+                            params![number],
+                        )
+                        .await?;
+                    let row = rows.next().await?.unwrap();
+                    Ok((row.text(0)?, row.text(1)?, row.opt_i64(2)?, row.i64(3)?))
+                })
+            })
+            .await
+            .unwrap()
+    }
+
+    pub async fn count(env: &Env, sql: &str) -> i64 {
+        env.db.query_opt_i64(sql, ()).await.unwrap().unwrap()
+    }
+
+    pub fn advanced(env: &mut Env) -> Vec<String> {
+        let mut advanced = Vec::new();
+        while let Ok(effect) = env.effects.try_recv() {
+            if let WorkflowEffect::AdvanceDag { execution_id, .. } = effect {
+                advanced.push(execution_id);
+            }
+        }
+        advanced
+    }
+
+    /// The instant the test world stands at: the services clock and every
+    /// explicit sweep agree on it.
+    pub const NOW: i64 = 1_900_000_000;
+
+    pub fn now() -> i64 {
+        NOW
+    }
+
+    pub const RECIPE: &str = "build";
+
     /// [`env`] over a database the caller has already migrated.
-    async fn env_over(temp: tempfile::TempDir, db: Arc<LocalDb>) -> Env {
+    pub async fn env_over(temp: tempfile::TempDir, db: Arc<LocalDb>) -> Env {
         let config_dir = temp.path().join("config");
         let project_dir = temp.path().join("project");
         std::fs::create_dir_all(config_dir.join("agents")).unwrap();
@@ -1277,20 +1366,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// `env` as after a restart: a new orchestrator over the same database
-    /// and configuration, with nothing it held in memory.
-    pub(crate) fn restarted(env: Env) -> Env {
-        let Env { _temp, db, .. } = env;
-        let (orch, effects) = orchestrator_over(_temp.path(), "search-restarted", db.clone());
-        Env {
-            _temp,
-            orch,
-            db,
-            effects,
-        }
-    }
-
-    fn orchestrator_over(
+    pub fn orchestrator_over(
         root: &std::path::Path,
         search_dir: &str,
         db: Arc<LocalDb>,
@@ -1313,95 +1389,33 @@ pub(crate) mod tests {
             Arc::new(DbState::new(db.clone(), search)),
             services,
             config_dir,
+            crate::resource_support::testing::port(),
         )
         .effect_tx(Some(tx))
         .build();
         (orch, effects)
     }
+}
 
+#[cfg(test)]
+pub(crate) mod tests {
+    pub use super::testing::*;
+    use super::*;
+
+    use crate::execution::gates::vocabulary::{
+        test_support::green_observation, CheckVerdictCoordinate, CheckVerdictFact, GateFact,
+    };
+    use crate::execution::recipe::LaunchIntent;
+    use crate::mcp::handlers::executions::{patch_execution_gates, GatePatch};
+
+    use crate::routes::FieldKind;
+
+    use crate::storage::RowExt;
+    use async_trait::async_trait;
+    use serde_json::{json, Value};
     fn merged_after(number: i32) -> Value {
         json!([{"fact": "issue_resolution", "issue": format!("cairn://p/prj/{number}"), "resolution": "merged"}])
     }
-
-    pub(crate) async fn file(env: &Env, number: i32, after: Value) -> Result<String, String> {
-        let clauses = super::super::authoring::parse_after(Some(&after), "after")?;
-        let filing = crate::mcp::handlers::executions::resolve_filing(
-            &env.orch,
-            "prj",
-            number,
-            Some(RECIPE),
-            Default::default(),
-            None,
-        )
-        .await?;
-        start_execution_from_collection(
-            &env.orch,
-            "prj",
-            number,
-            filing,
-            None,
-            None,
-            None,
-            LaunchIntent::NewAttempt,
-            clauses,
-        )
-        .await
-    }
-
-    pub(crate) async fn resolve_issue(env: &Env, number: i32, status: &str) {
-        env.db
-            .execute(
-                format!("UPDATE issues SET status = ?1, {status}_at = 5 WHERE number = ?2"),
-                (status.to_string(), number),
-            )
-            .await
-            .unwrap();
-    }
-
-    /// The newest execution on issue `number`: (id, status, released_at, jobs).
-    pub(crate) async fn execution(env: &Env, number: i32) -> (String, String, Option<i64>, i64) {
-        env.db
-            .read(move |conn| {
-                Box::pin(async move {
-                    let mut rows = conn
-                        .query(
-                            "SELECT e.id, e.status, e.released_at,
-                                    (SELECT COUNT(*) FROM jobs j WHERE j.execution_id = e.id)
-                               FROM executions e JOIN issues i ON i.id = e.issue_id
-                              WHERE i.number = ?1 ORDER BY e.seq DESC LIMIT 1",
-                            params![number],
-                        )
-                        .await?;
-                    let row = rows.next().await?.unwrap();
-                    Ok((row.text(0)?, row.text(1)?, row.opt_i64(2)?, row.i64(3)?))
-                })
-            })
-            .await
-            .unwrap()
-    }
-
-    pub(crate) async fn count(env: &Env, sql: &str) -> i64 {
-        env.db.query_opt_i64(sql, ()).await.unwrap().unwrap()
-    }
-
-    pub(crate) fn advanced(env: &mut Env) -> Vec<String> {
-        let mut advanced = Vec::new();
-        while let Ok(effect) = env.effects.try_recv() {
-            if let WorkflowEffect::AdvanceDag { execution_id, .. } = effect {
-                advanced.push(execution_id);
-            }
-        }
-        advanced
-    }
-
-    /// The instant the test world stands at: the services clock and every
-    /// explicit sweep agree on it.
-    pub(crate) const NOW: i64 = 1_900_000_000;
-
-    pub(crate) fn now() -> i64 {
-        NOW
-    }
-
     /// A release whose node was claimed and never launched before the host
     /// stopped: the claim committed `running`, the run was never inserted. Boot
     /// reconciliation returns the job to pending and advances the execution
@@ -1502,7 +1516,6 @@ pub(crate) mod tests {
             "the DAG claims the same job again, to start it"
         );
     }
-
     #[tokio::test]
     async fn filing_an_unheld_attempt_refreshes_stale_completion_before_jobs_start() {
         let env = env("filing-unheld-progress.db").await;
@@ -1559,7 +1572,6 @@ pub(crate) mod tests {
             1
         );
     }
-
     #[tokio::test]
     async fn filing_a_held_attempt_projects_the_canonical_owner_or_backlog_without_one() {
         for (owner_status, expected) in [
@@ -1627,7 +1639,6 @@ pub(crate) mod tests {
             );
         }
     }
-
     /// Plan verification 2: held on creation, released in place on merge.
     #[tokio::test]
     async fn a_held_execution_mints_nothing_until_its_gate_and_then_advances_in_place() {
@@ -1691,7 +1702,6 @@ pub(crate) mod tests {
         assert_eq!(execution(&env, 2).await.3, jobs, "no second set of jobs");
         assert!(advanced(&mut env).is_empty());
     }
-
     /// Plan verification 4: foreclosure holds and wakes the filing thread once.
     #[tokio::test]
     async fn foreclosure_holds_the_execution_and_wakes_its_filer_exactly_once() {
@@ -1730,7 +1740,6 @@ pub(crate) mod tests {
             1
         );
     }
-
     /// Dismissing the pending foreclosure notification through the real dismiss
     /// path does not re-arm the wake: the message row is the delivery record.
     #[tokio::test]
@@ -1770,7 +1779,6 @@ pub(crate) mod tests {
         assert_eq!(count(&env, pushes).await, 0, "no replacement push");
         assert_eq!(count(&env, messages).await, 1, "no duplicate message");
     }
-
     /// A self-gate whose evidence is already in is no wait at all: it files with
     /// no live producer and releases at once. The same gate with no evidence and
     /// no producer is still refused.
@@ -1802,7 +1810,6 @@ pub(crate) mod tests {
 
         file(&env, 4, own_plan(4)).await.unwrap_err();
     }
-
     fn canonical(after: Value) -> Vec<String> {
         super::super::authoring::canonical_predicates(
             &super::super::authoring::parse_after(Some(&after), "after").unwrap(),
@@ -1810,7 +1817,6 @@ pub(crate) mod tests {
         )
         .unwrap()
     }
-
     /// The observation that waived a self-wait is latched with the gate on
     /// filing: the plan the preflight saw is gone by the time the filing
     /// commits, and nothing on the issue is live, yet the accepted gate keeps
@@ -1853,7 +1859,6 @@ pub(crate) mod tests {
             "released: {released_at:?}, {jobs} jobs"
         );
     }
-
     /// The same on patch: a newly added self-gate whose satisfaction was seen
     /// before the patch transaction keeps it, though the evidence is gone.
     #[tokio::test]
@@ -1895,7 +1900,6 @@ pub(crate) mod tests {
             "still held on prj/1"
         );
     }
-
     /// A held execution whose own-artifact gate already latched may have its
     /// gates patched without a live producer: the latched gate waits on nothing.
     #[tokio::test]
@@ -1949,7 +1953,6 @@ pub(crate) mod tests {
         .await
         .unwrap();
     }
-
     /// Deleting a `pr_state` gate's target forecloses the dependent and wakes
     /// its filer, rather than leaving it held behind a PR that can never open.
     #[tokio::test]
@@ -1977,7 +1980,6 @@ pub(crate) mod tests {
         let (_, status, released_at, jobs) = execution(&env, 2).await;
         assert_eq!((status.as_str(), released_at, jobs), ("held", None, 0));
     }
-
     /// A filer that cannot be addressed when its gate forecloses (its job has
     /// no run yet, as a freshly established thread session does not) is still
     /// owed the wake: it arrives on the first sweep after a run exists, once.
@@ -2027,7 +2029,6 @@ pub(crate) mod tests {
         let (_, status, released_at, jobs) = execution(&env, 2).await;
         assert_eq!((status.as_str(), released_at, jobs), ("held", None, 0));
     }
-
     /// Plan verification 5: a chain runs one link at a time, and a burst is
     /// released in ascending issue order.
     #[tokio::test]
@@ -2062,7 +2063,6 @@ pub(crate) mod tests {
         }
         assert_eq!(advanced(&mut env).len(), 3);
     }
-
     #[tokio::test]
     async fn a_burst_is_released_in_ascending_issue_order_without_a_cap() {
         let mut env = env("gate-sweep-burst.db").await;
@@ -2078,7 +2078,6 @@ pub(crate) mod tests {
         assert_eq!(report.released, expected, "all at once, in issue order");
         assert_eq!(advanced(&mut env), expected);
     }
-
     /// Plan verification 6, clock half.
     #[tokio::test]
     async fn a_clock_gate_in_the_past_releases_at_creation() {
@@ -2096,7 +2095,6 @@ pub(crate) mod tests {
         assert!(released_at.is_some() && jobs > 0);
         assert_eq!(advanced(&mut env), vec![id]);
     }
-
     /// A future `notBefore` bounds the sweep loop's sleep, and releases at the
     /// pass taken once it is due.
     #[tokio::test]
@@ -2129,13 +2127,11 @@ pub(crate) mod tests {
         assert_eq!(report.released, vec![execution(&env, 2).await.0]);
         assert_eq!(next_gate_due_after(&env.orch, now()).await, None);
     }
-
     /// `check_verdict` with its gated-ref coordinate pinned, so the sweep is
     /// exercised without a repository while the verdict itself is still judged
     /// by the real reuse guard.
     #[derive(Debug)]
     struct PinnedCheckVerdict(CheckVerdictCoordinate);
-
     #[async_trait]
     impl GateFact for PinnedCheckVerdict {
         fn fact(&self) -> &'static str {
@@ -2177,7 +2173,6 @@ pub(crate) mod tests {
             CheckVerdictFact.render(clause)
         }
     }
-
     /// Plan verification 6, check half: a reusable green from a lane that
     /// persists zero per-test rows (rust-fmt's shape) releases.
     #[tokio::test]
@@ -2227,7 +2222,6 @@ pub(crate) mod tests {
         let report = sweep_with(&env.orch, &vocabulary, now()).await.unwrap();
         assert_eq!(report.released, vec![execution(&env, 2).await.0]);
     }
-
     /// Sweeps racing each other, and a manual release racing them, start the
     /// execution exactly once: one set of jobs, one advancement.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2271,7 +2265,6 @@ pub(crate) mod tests {
         );
         assert_eq!(advanced(&mut env), vec![id]);
     }
-
     async fn patch(env: &Env, number: i32, patch: GatePatch) -> Result<String, String> {
         let request = CallbackRequest {
             answer_bound_ms: None,
@@ -2285,9 +2278,7 @@ pub(crate) mod tests {
         };
         patch_execution_gates(&env.orch, &request, "prj", number, 1, patch, false).await
     }
-
     use cairn_common::protocol::CallbackRequest;
-
     /// Plan verification 9: cycles are refused with their path.
     #[tokio::test]
     async fn a_wait_cycle_is_refused_naming_its_path() {
@@ -2310,7 +2301,6 @@ pub(crate) mod tests {
         patch(&env, 2, GatePatch::Release).await.unwrap();
         file(&env, 3, merged_after(2)).await.unwrap();
     }
-
     /// An artifact or check-verdict gate is a wait edge like a resolution: a
     /// cycle through one is refused on filing and on gate patch alike.
     #[tokio::test]
@@ -2338,7 +2328,6 @@ pub(crate) mod tests {
             .await
             .unwrap_err();
     }
-
     /// Waiting on your own issue's plan or verdict is legitimate while another
     /// live execution there can produce it, and refused, naming the way out,
     /// when none can. Waiting on your own resolution is always a cycle.
@@ -2372,7 +2361,6 @@ pub(crate) mod tests {
         file(&env, 3, own_green).await.unwrap();
         file(&env, 3, merged_after(3)).await.unwrap_err();
     }
-
     #[tokio::test]
     async fn a_cancelled_canonical_attempt_cannot_produce_self_gate_evidence() {
         let env = env("gate-sweep-cancelled-producer.db").await;
@@ -2396,7 +2384,6 @@ pub(crate) mod tests {
             "refused filings must leave no held successor",
         );
     }
-
     /// Plan verification 9: `{release:true}` records the principal, and gates on
     /// a released execution are frozen.
     #[tokio::test]
@@ -2435,7 +2422,6 @@ pub(crate) mod tests {
             .unwrap_err();
         patch(&env, 2, GatePatch::Release).await.unwrap_err();
     }
-
     #[tokio::test]
     async fn a_gate_patch_keeps_kept_evidence_and_emptying_it_starts_the_execution() {
         let mut env = env("gate-sweep-patch.db").await;
@@ -2485,7 +2471,6 @@ pub(crate) mod tests {
         assert!(released_at.is_some() && jobs > 0);
         assert_eq!(advanced(&mut env), vec![id]);
     }
-
     /// The held execution on issue `number` as the sweep enumerates it, and its
     /// gate list as of this moment — the snapshot a sweep resolves from.
     async fn snapshot(env: &Env, number: i32) -> (HeldExecution, Vec<ExecutionGate>) {
@@ -2508,12 +2493,10 @@ pub(crate) mod tests {
             .unwrap();
         (held, gates)
     }
-
     async fn replace(env: &Env, number: i32, after: Value) -> Result<String, String> {
         let clauses = super::super::authoring::parse_after(Some(&after), "after").unwrap();
         patch(env, number, GatePatch::Replace(clauses)).await
     }
-
     /// Review finding: a sweep resolves the gate list it READ, and a patch can
     /// land between that read and the release. Each case below is that exact
     /// interleaving, made deterministic by handing the evaluation the stale
@@ -2556,7 +2539,6 @@ pub(crate) mod tests {
         resolve_issue(&env, 3, "merged").await;
         assert_eq!(sweep_at(&env.orch, now()).await.unwrap().released.len(), 1);
     }
-
     #[tokio::test]
     async fn a_gate_swapped_out_while_a_sweep_runs_is_not_bypassed() {
         let env = env("gate-sweep-race-swap.db").await;
@@ -2574,7 +2556,6 @@ pub(crate) mod tests {
         assert!(!evaluation.released);
         assert_eq!(execution(&env, 2).await.3, 0, "no jobs were minted");
     }
-
     /// A gate naming a project this host cannot see is silence, not a
     /// foreclosure: the project may be a replica not yet open.
     #[tokio::test]
@@ -2598,7 +2579,6 @@ pub(crate) mod tests {
             0
         );
     }
-
     /// Review finding: resolving the issue that OWNS a held execution means it
     /// never starts, even once its gates come true, and it cannot be released
     /// by hand either.
@@ -2625,7 +2605,6 @@ pub(crate) mod tests {
         patch(&env, 2, GatePatch::Release).await.unwrap_err();
         assert!(advanced(&mut env).is_empty());
     }
-
     async fn lifecycle(env: &Env, id: &str) -> String {
         env.db
             .query_opt_text(
@@ -2636,7 +2615,6 @@ pub(crate) mod tests {
             .unwrap()
             .unwrap()
     }
-
     async fn seed_live_attempt(env: &Env) {
         env.db
             .execute_script(
@@ -2648,7 +2626,6 @@ pub(crate) mod tests {
             .await
             .unwrap();
     }
-
     #[tokio::test]
     async fn a_held_next_attempt_fences_nothing_until_it_starts() {
         let env = env("gate-sweep-pending.db").await;
@@ -2709,7 +2686,6 @@ pub(crate) mod tests {
             1
         );
     }
-
     /// If the attempt a held filing was waiting to follow finishes first, the
     /// release supersedes a finished execution and cancels nothing.
     #[tokio::test]
@@ -2747,7 +2723,6 @@ pub(crate) mod tests {
             1
         );
     }
-
     /// A queued execution none of whose nodes has launched can be held after
     /// all: it leaves the run queue keeping its number, its unclaimed jobs go,
     /// and the override names who decided. Once a node launches, the patch is

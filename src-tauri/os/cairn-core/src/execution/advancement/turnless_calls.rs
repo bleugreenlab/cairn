@@ -125,6 +125,7 @@ mod tests {
             std::sync::Arc::new(crate::db::DbState::new(db.clone(), search)),
             services,
             config,
+            crate::resource_support::testing::port(),
         )
         .build();
         db.execute_script(

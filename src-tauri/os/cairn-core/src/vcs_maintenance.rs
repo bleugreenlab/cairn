@@ -119,7 +119,7 @@ const DAY: u64 = 24 * 60 * 60;
 /// stranded and rescued refs younger than this are kept. A commit older than
 /// it that nothing references any more (a rewritten or abandoned commit cited
 /// in an old issue) stops resolving.
-pub(crate) const RETENTION: Duration = Duration::from_secs(30 * DAY);
+pub const RETENTION: Duration = Duration::from_secs(30 * DAY);
 
 /// How far back the operation log is kept. Every operation's view snapshots
 /// every ref and head (about 860 KB each on the Cairn store, written some
@@ -129,7 +129,7 @@ pub(crate) const RETENTION: Duration = Duration::from_secs(30 * DAY);
 /// truncation takes that lock. The window only decides how far back
 /// `jj op log` can look. A commit hidden longer ago than this loses its keep
 /// ref, but its objects stay in Git until the reclaim.
-pub(crate) const OP_LOG_WINDOW: Duration = Duration::from_secs(7 * DAY);
+pub const OP_LOG_WINDOW: Duration = Duration::from_secs(7 * DAY);
 
 /// Unreachable operations and views younger than this survive a collection:
 /// long enough for a writer outside the store lock to land the operation-head
@@ -177,35 +177,35 @@ const KEEP_REF_GRACE: Duration = Duration::from_secs(60 * 60);
 const CHECK_REF_GRACE: Duration = Duration::from_secs(60 * 60);
 
 pub(crate) const MEASURE_INTERVAL: Duration = Duration::from_secs(60 * 60);
-pub(crate) const PRUNE_INTERVAL: Duration = Duration::from_secs(DAY);
+pub const PRUNE_INTERVAL: Duration = Duration::from_secs(DAY);
 /// An enabled store whose operation log has gone this long without a
 /// truncation is not being bounded, whatever its ref sweeps report. Every
 /// prune truncates, so this matches [`PRUNE_OVERDUE`].
-pub(crate) const TRUNCATION_OVERDUE: Duration = Duration::from_secs(2 * DAY);
+pub const TRUNCATION_OVERDUE: Duration = Duration::from_secs(2 * DAY);
 /// An enabled store whose last successful prune is older than this is overdue.
-pub(crate) const PRUNE_OVERDUE: Duration = Duration::from_secs(2 * DAY);
+pub const PRUNE_OVERDUE: Duration = Duration::from_secs(2 * DAY);
 
 /// Above either threshold a prune is due at the next hourly pass, whatever the
 /// daily schedule says.
-pub(crate) const KEEP_REF_THRESHOLD: u64 = 50_000;
-pub(crate) const PACKED_BYTES_THRESHOLD: u64 = 4 * 1024 * 1024;
+pub const KEEP_REF_THRESHOLD: u64 = 50_000;
+pub const PACKED_BYTES_THRESHOLD: u64 = 4 * 1024 * 1024;
 
 /// Packs (kept packs aside) above which compaction runs: `gc.autoPackLimit`'s
 /// default. Past it the operator's own `git gc --auto` repacks everything into
 /// one pack, rewriting the base pack (28 minutes on the Cairn project), and
 /// every object lookup pays to open each pack; git does not count kept packs,
 /// and neither does this.
-pub(crate) const PACK_LIMIT: u64 = 50;
+pub const PACK_LIMIT: u64 = 50;
 /// Loose objects, estimated the way git estimates them, above which compaction
 /// runs: `gc.auto`'s default, past which `git gc --auto` runs.
-pub(crate) const LOOSE_OBJECT_LIMIT: u64 = 6_700;
+pub const LOOSE_OBJECT_LIMIT: u64 = 6_700;
 /// The cruft reclaim rewrites the base pack, so it runs at most once per
 /// retention window. An object is dropped by the first reclaim after it is a
 /// window older than its last repack (see `cairn_vcs::jj` maintenance for why
 /// compaction restamps it). Garbage written just after one reclaim is moved
 /// into a cruft pack by the next and dropped by the one after, so it lives
 /// between one and about two windows.
-pub(crate) const RECLAIM_INTERVAL: Duration = RETENTION;
+pub const RECLAIM_INTERVAL: Duration = RETENTION;
 /// How long the reclaim waits, with the objects it expired set aside, before
 /// checking that no commit written meanwhile needs one: time for a writer that
 /// found an expired tree or blob already present, and so did not rewrite it,
@@ -417,7 +417,7 @@ fn log_object_step(store: &Path, mode: &str, result: &Result<ObjectStoreCompacti
 
 /// How this machine treats a store's prune, as set through `refStorePrune`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum PrunePolicy {
+pub enum PrunePolicy {
     /// No choice recorded: prune, except a first prune of a store over a
     /// threshold, which waits for confirmation.
     #[default]
@@ -672,7 +672,7 @@ pub(crate) async fn prune_policy(db: &LocalDb, store: &Path) -> PrunePolicy {
 }
 
 /// Confirm this machine's prune of `store` (`true`) or opt it out (`false`).
-pub(crate) async fn set_prune_confirmed(
+pub async fn set_prune_confirmed(
     db: &LocalDb,
     project_id: &str,
     store: &Path,
@@ -2142,51 +2142,51 @@ async fn record_compaction(
 
 /// What the project page shows about a store.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct RefStoreOverview {
-    pub(crate) policy: PrunePolicy,
-    pub(crate) latest: Option<RefStoreSample>,
-    pub(crate) day_ago: Option<RefStoreSample>,
-    pub(crate) week_ago: Option<RefStoreSample>,
-    pub(crate) last_prune: Option<PruneSample>,
+pub struct RefStoreOverview {
+    pub policy: PrunePolicy,
+    pub latest: Option<RefStoreSample>,
+    pub day_ago: Option<RefStoreSample>,
+    pub week_ago: Option<RefStoreSample>,
+    pub last_prune: Option<PruneSample>,
     /// The last prune that swept refs, fully or partially.
-    pub(crate) last_ok_prune_at: Option<i64>,
+    pub last_ok_prune_at: Option<i64>,
     /// The last prune that also truncated the operation log.
-    pub(crate) last_truncation_at: Option<i64>,
+    pub last_truncation_at: Option<i64>,
     /// The latest census of the object database, from whichever row last took
     /// one. Its row records no cruft packs, so that count reads zero.
-    pub(crate) objects: Option<ObjectStoreCensus>,
-    pub(crate) last_compaction: Option<ObjectStepSample>,
+    pub objects: Option<ObjectStoreCensus>,
+    pub last_compaction: Option<ObjectStepSample>,
     /// The last prune that reclaimed unreferenced objects.
-    pub(crate) last_reclaim: Option<ObjectStepSample>,
+    pub last_reclaim: Option<ObjectStepSample>,
 }
 
 /// One compaction or reclaim as recorded.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct ObjectStepSample {
-    pub(crate) started_at: i64,
-    pub(crate) outcome: String,
-    pub(crate) duration_ms: i64,
-    pub(crate) before: Option<ObjectStoreCensus>,
-    pub(crate) after: Option<ObjectStoreCensus>,
+pub struct ObjectStepSample {
+    pub started_at: i64,
+    pub outcome: String,
+    pub duration_ms: i64,
+    pub before: Option<ObjectStoreCensus>,
+    pub after: Option<ObjectStoreCensus>,
 }
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct RefStoreSample {
-    pub(crate) at: i64,
-    pub(crate) packed_bytes: u64,
-    pub(crate) packed_entries: u64,
-    pub(crate) loose_refs: u64,
-    pub(crate) ref_locks: u64,
+pub struct RefStoreSample {
+    pub at: i64,
+    pub packed_bytes: u64,
+    pub packed_entries: u64,
+    pub loose_refs: u64,
+    pub ref_locks: u64,
     /// `(namespace, packed, loose)`, in the census's namespace order.
-    pub(crate) namespaces: Vec<(String, u64, u64)>,
+    pub namespaces: Vec<(String, u64, u64)>,
 }
 
 impl RefStoreSample {
-    pub(crate) fn total_refs(&self) -> u64 {
+    pub fn total_refs(&self) -> u64 {
         self.packed_entries + self.loose_refs
     }
 
-    pub(crate) fn namespace(&self, name: &str) -> (u64, u64) {
+    pub fn namespace(&self, name: &str) -> (u64, u64) {
         self.namespaces
             .iter()
             .find(|(namespace, _, _)| namespace == name)
@@ -2196,26 +2196,26 @@ impl RefStoreSample {
 }
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct PruneSample {
-    pub(crate) started_at: i64,
-    pub(crate) outcome: String,
-    pub(crate) duration_ms: i64,
-    pub(crate) removed_keep_refs: Option<i64>,
-    pub(crate) removed_cairn_refs: Option<i64>,
-    pub(crate) ops_abandoned: Option<i64>,
-    pub(crate) truncated: bool,
+pub struct PruneSample {
+    pub started_at: i64,
+    pub outcome: String,
+    pub duration_ms: i64,
+    pub removed_keep_refs: Option<i64>,
+    pub removed_cairn_refs: Option<i64>,
+    pub ops_abandoned: Option<i64>,
+    pub truncated: bool,
     /// Operation views the collection deleted, and the operation-store bytes
     /// that freed.
-    pub(crate) views_deleted: Option<u64>,
-    pub(crate) op_store_bytes_freed: Option<u64>,
+    pub views_deleted: Option<u64>,
+    pub op_store_bytes_freed: Option<u64>,
     /// Finished branches' bookmarks this prune retired, and how many it left
     /// for the next one.
-    pub(crate) bookmarks_retired: Option<u64>,
-    pub(crate) bookmarks_remaining: Option<u64>,
+    pub bookmarks_retired: Option<u64>,
+    pub bookmarks_remaining: Option<u64>,
     /// Why the reclaim this prune was due to run did not.
-    pub(crate) reclaim_skipped: Option<String>,
+    pub reclaim_skipped: Option<String>,
     /// git's error from this prune's reclaim.
-    pub(crate) reclaim_failed: Option<String>,
+    pub reclaim_failed: Option<String>,
 }
 
 const SAMPLE_COLUMNS: &str =
@@ -2266,7 +2266,7 @@ async fn sample_at_or_before(db: &LocalDb, project_id: &str, at: i64) -> Option<
 
 /// Everything the project page renders about a project's ref store on this
 /// machine.
-pub(crate) async fn ref_store_overview(
+pub async fn ref_store_overview(
     orch: &Orchestrator,
     project_id: &str,
     repo_path: &Path,

@@ -75,6 +75,7 @@ fn orchestrator(db: LocalDb, root: &Path) -> Orchestrator {
         Arc::new(DbState::new(Arc::new(db), search)),
         Arc::new(TestServicesBuilder::new().build()),
         root.to_path_buf(),
+        crate::resource_support::testing::port(),
     )
     .build()
 }

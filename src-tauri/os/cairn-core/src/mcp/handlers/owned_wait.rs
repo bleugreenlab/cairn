@@ -515,7 +515,7 @@ async fn normalize(
 /// A checks wait whose ref names check requests rather than a node's lanes:
 /// one request's URI, or `<node>/checks/requests` for every request that node
 /// has open now. `None` when the ref is a node's or task's checks.
-pub(crate) async fn check_requests_condition(
+pub async fn check_requests_condition(
     orch: &Orchestrator,
     reference: &str,
     home: Option<&str>,
@@ -523,11 +523,11 @@ pub(crate) async fn check_requests_condition(
 ) -> Result<Option<Condition>, String> {
     use crate::execution::checks::requests;
     let reference = reference.trim();
-    let expanded = if crate::resources::mutations::is_home_relative_target(reference) {
+    let expanded = if crate::resource_support::home::is_home_relative_target(reference) {
         let Some(home) = home else {
             return Ok(None);
         };
-        match crate::resources::resolve_home_relative_against(home, reference) {
+        match crate::resource_support::home::resolve_home_relative_against(home, reference) {
             Some(expanded) => expanded,
             None => return Ok(None),
         }
@@ -582,7 +582,7 @@ pub(crate) async fn check_requests_condition(
         return Err(error);
     }
     let db = orch.db.for_project(&project).await;
-    let job_id = crate::resources::resolve_node_or_task_job_id(
+    let job_id = crate::resource_support::node_owner::resolve_node_or_task_job_id(
         &db,
         &project,
         number,
@@ -1078,6 +1078,7 @@ mod tests {
             Arc::new(DbState::new(Arc::new(local), search)),
             Arc::new(TestServicesBuilder::new().build()),
             root,
+            crate::resource_support::testing::port(),
         )
         .build()
     }

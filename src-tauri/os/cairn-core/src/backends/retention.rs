@@ -196,8 +196,11 @@ pub(crate) fn private_endpoint(name: &str, base_url: &str) -> Result<ZdrMet, Str
 
 /// What tests of every verb share: OpenRouter's ZDR list as a script, and a
 /// workspace with OpenRouter installed on a key.
-#[cfg(test)]
-pub(crate) mod fixtures {
+#[cfg(any(test, feature = "test-utils"))]
+pub mod fixtures {
+    // Only `install_openrouter` is shared beyond this crate's own tests, so the
+    // rest reads as unused in a `test-utils` build.
+    #![cfg_attr(not(test), allow(dead_code))]
     use std::sync::Arc;
 
     use cairn_models::openrouter::{ZdrDirectory, ZdrEndpoint, ZdrSource};
@@ -207,7 +210,7 @@ pub(crate) mod fixtures {
     use crate::orchestrator::Orchestrator;
 
     /// A ZDR list read from a script, or an unreachable one.
-    struct Scripted(Result<Vec<ZdrEndpoint>, String>);
+    pub struct Scripted(Result<Vec<ZdrEndpoint>, String>);
 
     impl ZdrSource for Scripted {
         fn fetch(&self) -> Result<Vec<ZdrEndpoint>, String> {
@@ -216,10 +219,10 @@ pub(crate) mod fixtures {
     }
 
     /// One row of the list: `(model, provider, tag, safety_retention)`.
-    pub(crate) type Row<'a> = (&'a str, &'a str, &'a str, bool);
+    pub type Row<'a> = (&'a str, &'a str, &'a str, bool);
 
     /// `orch` reads `rows` as OpenRouter's ZDR list.
-    pub(crate) fn zdr_list(orch: &mut Orchestrator, rows: &[Row<'_>]) {
+    pub fn zdr_list(orch: &mut Orchestrator, rows: &[Row<'_>]) {
         let endpoints = rows
             .iter()
             .map(|(model, provider, tag, safety_retention)| ZdrEndpoint {
@@ -233,11 +236,11 @@ pub(crate) mod fixtures {
     }
 
     /// `orch` cannot read OpenRouter's ZDR list.
-    pub(crate) fn unreadable_zdr_list(orch: &mut Orchestrator) {
+    pub fn unreadable_zdr_list(orch: &mut Orchestrator) {
         set_source(orch, Err("OpenRouter is unreachable".to_string()));
     }
 
-    fn set_source(orch: &mut Orchestrator, source: Result<Vec<ZdrEndpoint>, String>) {
+    pub fn set_source(orch: &mut Orchestrator, source: Result<Vec<ZdrEndpoint>, String>) {
         let runtime = crate::orchestrator::models::ModelRuntime {
             openrouter_zdr: Arc::new(ZdrDirectory::new(Arc::new(Scripted(source)))),
             ..orch.models_runtime().clone()
@@ -246,7 +249,7 @@ pub(crate) mod fixtures {
     }
 
     /// Install OpenRouter in `orch` on the key `sk-or-test`.
-    pub(crate) fn install_openrouter(orch: &Orchestrator) {
+    pub fn install_openrouter(orch: &Orchestrator) {
         let mut enabled = orch.enabled_providers();
         enabled.push("openrouter".to_string());
         orch.update_settings(UpdateSettings {
@@ -266,7 +269,7 @@ pub(crate) mod fixtures {
     }
 
     /// Turn the workspace's OpenRouter zero-retention setting on.
-    pub(crate) fn require_zdr_of_openrouter(orch: &Orchestrator) {
+    pub fn require_zdr_of_openrouter(orch: &Orchestrator) {
         orch.update_settings(UpdateSettings {
             openrouter_routing: Some(crate::models::OpenRouterRouting {
                 zero_data_retention: true,
@@ -279,7 +282,7 @@ pub(crate) mod fixtures {
 
     /// Declare `providers` zero-retention, as an operator does in
     /// settings.yaml.
-    pub(crate) fn declare_zero_retention(orch: &Orchestrator, providers: &[&str]) {
+    pub fn declare_zero_retention(orch: &Orchestrator, providers: &[&str]) {
         let path = crate::config::settings::get_settings_path(&orch.config_dir);
         let mut text = std::fs::read_to_string(&path).unwrap_or_default();
         text.push_str("\nzeroDataRetentionProviders:\n");

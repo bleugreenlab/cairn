@@ -231,7 +231,7 @@ pub(crate) async fn reconcile_exited_terminal_wakes(
 /// stop. Chosen at creation, written on the row, and carried to the row a
 /// recovery restart re-mints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum RestartPolicy {
+pub enum RestartPolicy {
     /// Recovery starts the command again (the #2802 rule).
     #[default]
     Auto,
@@ -251,7 +251,7 @@ impl RestartPolicy {
 
     /// The policy a create payload names, refusing anything else with both
     /// accepted values.
-    pub(crate) fn parse(value: &str) -> Result<Self, String> {
+    pub fn parse(value: &str) -> Result<Self, String> {
         match value {
             "auto" => Ok(Self::Auto),
             "never" => Ok(Self::Never),
@@ -2399,7 +2399,7 @@ async fn resolve_terminal_resource_target(
                     .ok_or_else(|| {
                         crate::storage::DbError::Row(format!(
                             "No job owns the terminal target {address}. {}",
-                            crate::resources::node_job_not_found_message(
+                            crate::resource_support::node_owner::node_job_not_found_message(
                                 &project, number, exec_seq, &node_id
                             )
                         ))
@@ -2725,13 +2725,13 @@ async fn insert_terminal_resource(
 
 /// A running terminal that speaks for no run: its URI, and the run that created it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RunLessTerminal {
+pub struct RunLessTerminal {
     pub uri: String,
     pub created_by_run_id: Option<String>,
 }
 
 /// The running, run-less terminal whose process is `session_id`, if there is one.
-pub(crate) async fn run_less_terminal_for_session(
+pub async fn run_less_terminal_for_session(
     db: &LocalDb,
     session_id: &str,
 ) -> Result<Option<RunLessTerminal>, String> {
@@ -2821,7 +2821,7 @@ async fn terminal_slug_live_for_project(
 
 /// A job-owned terminal row, loaded for terminal-exit wake subscribe validation
 /// and the already-exited immediate-fire path.
-pub(crate) struct TerminalWakeRow {
+pub struct TerminalWakeRow {
     pub status: String,
     pub exit_code: Option<i32>,
     pub created_at: i64,
@@ -2843,7 +2843,7 @@ pub(crate) struct TerminalWakeRow {
 /// Look up the terminal one owner holds under `slug`, for a wake subscription or
 /// a `waitFor`. The owner is the whole scope: a job row never answers for a
 /// project, nor a project row for a job.
-pub(crate) async fn lookup_terminal_for_wake(
+pub async fn lookup_terminal_for_wake(
     db: &LocalDb,
     owner: &TerminalOwner,
     slug: &str,
@@ -2937,7 +2937,7 @@ async fn terminal_wake_row_from_rows(
     }))
 }
 
-pub(crate) async fn subscribe_terminal_exit_wake_once(
+pub async fn subscribe_terminal_exit_wake_once(
     orch: &Orchestrator,
     job_id: &str,
     slug: &str,
@@ -3005,7 +3005,7 @@ pub(crate) async fn subscribe_terminal_exit_wake_once(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn subscribe_terminal_output_wake_once(
+pub async fn subscribe_terminal_output_wake_once(
     orch: &Orchestrator,
     job_id: &str,
     slug: &str,
@@ -3785,13 +3785,13 @@ pub(crate) async fn settle_lost_terminal(
 }
 
 #[derive(Clone, Debug)]
-pub(crate) enum TerminalWakeSpec {
+pub enum TerminalWakeSpec {
     Exit,
     Output(String),
 }
 
 impl TerminalWakeSpec {
-    pub(crate) fn dry_run_suffix(&self) -> String {
+    pub fn dry_run_suffix(&self) -> String {
         match self {
             Self::Exit => " (wake on exit)".to_string(),
             Self::Output(phrase) => format!(" (wake on output \"{phrase}\")"),
@@ -3799,7 +3799,7 @@ impl TerminalWakeSpec {
     }
 }
 
-pub(crate) enum TerminalWakeSubscriptionOutcome {
+pub enum TerminalWakeSubscriptionOutcome {
     ExitSubscribed,
     ExitAlreadyQueued,
     OutputRegistered,
@@ -3809,14 +3809,14 @@ pub(crate) enum TerminalWakeSubscriptionOutcome {
 
 /// Who asked for a terminal and where and how it runs: what creation records
 /// on the target beyond the resource it names.
-pub(crate) struct TerminalPlacement<'a> {
-    pub(crate) caller_run_id: Option<&'a str>,
-    pub(crate) selector: Option<&'a ExecutorSelector>,
-    pub(crate) restart_policy: RestartPolicy,
+pub struct TerminalPlacement<'a> {
+    pub caller_run_id: Option<&'a str>,
+    pub selector: Option<&'a ExecutorSelector>,
+    pub restart_policy: RestartPolicy,
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn create_terminal_from_resource(
+pub async fn create_terminal_from_resource(
     orch: &Orchestrator,
     resource: &CairnResource,
     command: &str,
@@ -5609,9 +5609,14 @@ mod terminal_finalize_tests {
         let search = Arc::new(SearchIndex::open_or_create(config_dir.join("search")).unwrap());
         let db_state = Arc::new(DbState::new(Arc::new(db), search));
         let services = Arc::new(TestServicesBuilder::new().build());
-        Orchestrator::builder(db_state, services, config_dir)
-            .jj_binary_path(test_jj_binary_path())
-            .build()
+        Orchestrator::builder(
+            db_state,
+            services,
+            config_dir,
+            crate::resource_support::testing::port(),
+        )
+        .jj_binary_path(test_jj_binary_path())
+        .build()
     }
 
     fn test_jj_binary_path() -> &'static str {
@@ -5695,9 +5700,14 @@ mod terminal_finalize_tests {
                 .build(),
         );
         (
-            Orchestrator::builder(db_state, services, config_dir)
-                .jj_binary_path(test_jj_binary_path())
-                .build(),
+            Orchestrator::builder(
+                db_state,
+                services,
+                config_dir,
+                crate::resource_support::testing::port(),
+            )
+            .jj_binary_path(test_jj_binary_path())
+            .build(),
             emitter,
         )
     }

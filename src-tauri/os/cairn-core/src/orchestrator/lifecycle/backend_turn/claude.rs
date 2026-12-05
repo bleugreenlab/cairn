@@ -8,9 +8,9 @@ use crate::orchestrator::Orchestrator;
 use crate::services::EventEmitter;
 use std::sync::Arc;
 
-pub(crate) use cairn_session::agent_process::completion::ClaudeTurnContext;
+pub use cairn_session::agent_process::completion::ClaudeTurnContext;
 
-pub(crate) fn apply_claude_turn_completion(
+pub fn apply_claude_turn_completion(
     orch: &Orchestrator,
     emitter: &Arc<dyn EventEmitter>,
     run_id: &str,
@@ -56,7 +56,7 @@ pub(crate) fn apply_claude_turn_completion(
 }
 
 /// The work boundary precedes the delayed CLI interrupt acknowledgement.
-pub(crate) fn apply_claude_artifact_handoff(
+pub fn apply_claude_artifact_handoff(
     orch: &Orchestrator,
     emitter: &Arc<dyn EventEmitter>,
     run_id: &str,
@@ -86,6 +86,6 @@ fn warm_and_emit(
 /// Warm, not merely `Idle`: a launch whose first turn has not begun yet is
 /// `Idle` as well, and a CLI that dies in that window (a refused start) died on
 /// its own.
-pub(crate) fn was_host_interrupted(orch: &Orchestrator, run_id: &str) -> bool {
+pub fn was_host_interrupted(orch: &Orchestrator, run_id: &str) -> bool {
     orch.process_state.is_warm(run_id)
 }

@@ -34,7 +34,7 @@ pub(crate) const NODE_DEFAULT_LABEL: &str = "(node default)";
 /// session jobs and its default is the thread's. Every other home (an
 /// execution node, a sub-agent task, a thread's task) is keyed by its own job.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum DefaultOwner {
+pub enum DefaultOwner {
     Job(String),
     Thread(String),
 }
@@ -62,7 +62,7 @@ impl DefaultOwner {
         })
     }
 
-    pub(crate) async fn for_job(db: &LocalDb, job_id: &str) -> Result<Self, String> {
+    pub async fn for_job(db: &LocalDb, job_id: &str) -> Result<Self, String> {
         let job_id = job_id.to_string();
         db.read(move |conn| Box::pin(async move { Self::for_job_conn(conn, &job_id).await }))
             .await
@@ -86,8 +86,8 @@ pub(crate) struct Cleared {
 
 /// One home's placement default as stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PlacementDefault {
-    pub(crate) selector: ExecutorSelector,
+pub struct PlacementDefault {
+    pub selector: ExecutorSelector,
     /// The machine a `{name}` selector resolved to when it was set.
     pub(crate) executor_id: Option<String>,
     /// The writer's canonical home URI, or `operator`.
@@ -116,7 +116,7 @@ impl PlacementDefault {
     }
 
     /// The one-line render shared by every overview.
-    pub(crate) fn line(&self) -> String {
+    pub fn line(&self) -> String {
         match &self.cleared {
             None => format!(
                 "Placement default: {} ({}).",
@@ -220,7 +220,7 @@ pub(crate) fn parse_selector(value: &serde_json::Value) -> Result<ExecutorSelect
 
 /// A patch's `executor` object, validated and resolved, not yet stored.
 #[derive(Debug, Clone)]
-pub(crate) struct ResolvedDefault {
+pub struct ResolvedDefault {
     pub(crate) selector: ExecutorSelector,
     pub(crate) executor_id: Option<String>,
     warning: Option<String>,
@@ -386,7 +386,7 @@ const DEFAULT_COLUMNS: &str =
     "selector, executor_id, set_by, set_at, clear_noticed, cleared_reason, cleared_at";
 
 /// `owner`'s default as stored, cleared or not.
-pub(crate) async fn load_conn(
+pub async fn load_conn(
     conn: &cairn_db::storage::TrackedConnection,
     owner: &DefaultOwner,
 ) -> DbResult<Option<PlacementDefault>> {
@@ -403,10 +403,7 @@ pub(crate) async fn load_conn(
     }
 }
 
-pub(crate) async fn load(
-    db: &LocalDb,
-    owner: &DefaultOwner,
-) -> Result<Option<PlacementDefault>, String> {
+pub async fn load(db: &LocalDb, owner: &DefaultOwner) -> Result<Option<PlacementDefault>, String> {
     let owner = owner.clone();
     db.read(move |conn| Box::pin(async move { load_conn(conn, &owner).await }))
         .await
@@ -457,7 +454,7 @@ pub(crate) async fn for_job_work(
 /// The active default of the job a node- or task-scoped resource belongs to,
 /// for a terminal or REPL that job creates without naming a machine. A job
 /// that cannot be resolved has none: the create then reports its own error.
-pub(crate) async fn for_job_resource(
+pub async fn for_job_resource(
     orch: &Orchestrator,
     project: &str,
     number: i32,
@@ -466,7 +463,7 @@ pub(crate) async fn for_job_resource(
     task_name: Option<&str>,
 ) -> Option<PlacementDefault> {
     let db = orch.db.for_project(project).await;
-    let job_id = crate::resources::resolve_node_or_task_job_id_for_read(
+    let job_id = crate::resource_support::node_owner::resolve_node_or_task_job_id_for_read(
         &db, project, number, exec_seq, node_id, task_name,
     )
     .await
@@ -477,7 +474,7 @@ pub(crate) async fn for_job_resource(
 /// The active default `job_id`'s resident processes are placed by. Unlike
 /// [`for_job_work`] this never takes the cleared-default note: that note is
 /// owed to the node's next run result.
-pub(crate) async fn for_job(db: &LocalDb, job_id: &str) -> Option<PlacementDefault> {
+pub async fn for_job(db: &LocalDb, job_id: &str) -> Option<PlacementDefault> {
     let owner = DefaultOwner::for_job(db, job_id).await.ok()?;
     load(db, &owner)
         .await
@@ -490,7 +487,7 @@ pub(crate) async fn for_job(db: &LocalDb, job_id: &str) -> Option<PlacementDefau
 
 /// A resident create's selector: its own, else the job's default. The second
 /// half is the default that supplied it, for the label and refusals.
-pub(crate) fn resident_selector(
+pub fn resident_selector(
     own: Option<ExecutorSelector>,
     default: impl FnOnce() -> Option<PlacementDefault>,
 ) -> (Option<ExecutorSelector>, Option<PlacementDefault>) {
@@ -505,7 +502,7 @@ pub(crate) fn resident_selector(
 
 /// A resident create's result under the default that placed it: labelled when
 /// it started, explained when it was refused.
-pub(crate) fn resident_outcome(
+pub fn resident_outcome(
     default: Option<&PlacementDefault>,
     outcome: Result<String, String>,
 ) -> Result<String, String> {
@@ -723,7 +720,7 @@ pub(crate) async fn writer(
 
 /// Apply a patch's `executor` value to `owner`: an object sets the default,
 /// `null` clears it. Answers the line the write result echoes.
-pub(crate) async fn apply_patch(
+pub async fn apply_patch(
     orch: &Orchestrator,
     request: &crate::mcp::types::McpCallbackRequest,
     db: &LocalDb,
@@ -737,14 +734,14 @@ pub(crate) async fn apply_patch(
 
 /// A patch's `executor` value, validated: set this, or clear.
 #[derive(Debug, Clone)]
-pub(crate) enum PreparedPatch {
+pub enum PreparedPatch {
     Set(ResolvedDefault),
     Clear,
 }
 
 /// Validate a patch's `executor` value without writing anything, so a patch
 /// that carries it beside other keys can refuse before any of them applies.
-pub(crate) fn prepare_patch(
+pub fn prepare_patch(
     orch: &Orchestrator,
     value: &serde_json::Value,
 ) -> Result<PreparedPatch, String> {
@@ -761,7 +758,7 @@ pub(crate) fn prepare_patch(
 }
 
 /// Write a prepared patch to `owner`. Answers the line the write result echoes.
-pub(crate) async fn commit_patch(
+pub async fn commit_patch(
     orch: &Orchestrator,
     request: &crate::mcp::types::McpCallbackRequest,
     db: &LocalDb,

@@ -196,7 +196,7 @@ fn issue_uri_of(node_uri: &str) -> Option<String> {
 
 /// What a gated caller was about to do, which its refusal says did not happen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum GatedAct {
+pub enum GatedAct {
     /// Store a new version of the create-pr artifact.
     NewVersion,
     /// Push the pull request's branch.
@@ -262,7 +262,7 @@ pub(crate) fn sealed_refusal(
 /// A job with no merge request yet is writable: its first pull request has not
 /// opened. `act` is what the caller was about to do, which a refusal says did
 /// not happen.
-pub(crate) async fn ensure_pr_artifact_writable(
+pub async fn ensure_pr_artifact_writable(
     orch: &Orchestrator,
     job_id: &str,
     live: bool,
@@ -445,7 +445,7 @@ fn publish_outcome_message(
 ///
 /// A commit barrier first: commits earlier batches sealed on the branch but
 /// could not publish are republished, so the push carries them.
-pub(crate) async fn publish_pr_branch_for_job(
+pub async fn publish_pr_branch_for_job(
     orch: &Orchestrator,
     job_id: &str,
 ) -> Result<String, String> {
@@ -520,7 +520,7 @@ async fn publish_pr_branch_past_barrier(
 /// reviewer should see — both its *tree* and its prose — so the branch is
 /// published to origin first and only then are GitHub and the local
 /// `merge_requests` cache updated.
-pub(crate) async fn sync_create_pr_artifact_for_job(
+pub async fn sync_create_pr_artifact_for_job(
     orch: &Orchestrator,
     job_id: &str,
     title: &str,
@@ -533,7 +533,7 @@ pub(crate) async fn sync_create_pr_artifact_for_job(
 /// sync waits for the write to release its store lock. It stays in the report
 /// recorded at the seal, so an interrupted write is replayed as pending, never
 /// as synced; completion replaces it with what actually happened.
-pub(crate) const DEFERRED_PR_SYNC_PENDING: &str =
+pub const DEFERRED_PR_SYNC_PENDING: &str =
     "pull request sync pending until this write releases its store lock (if this write is \
      interrupted, patch the artifact with action:\"publish\" or save it again to sync)";
 
@@ -542,7 +542,7 @@ pub(crate) const DEFERRED_PR_SYNC_PENDING: &str =
 /// I/O that must not run under that lock, so the write runs this after it
 /// releases the lock and its branch reservation.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DeferredPrSync {
+pub struct DeferredPrSync {
     pub(crate) job_id: String,
     pub(crate) output_name: String,
     pub(crate) artifact_id: String,
@@ -550,7 +550,7 @@ pub(crate) struct DeferredPrSync {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum DeferredPrSyncOutcome {
+pub enum DeferredPrSyncOutcome {
     /// The pull request carries the artifact's latest version.
     Synced,
     /// The job has no pull request yet; there is nothing to sync.
@@ -608,7 +608,7 @@ async fn latest_artifact_version(
 /// version is that version's own write to sync. A version that lands during the
 /// edit is followed, a bounded number of times, so an older edit never has the
 /// last word.
-pub(crate) async fn complete_deferred_pr_sync(
+pub async fn complete_deferred_pr_sync(
     orch: &Orchestrator,
     deferral: &DeferredPrSync,
     published_branch: Option<&str>,

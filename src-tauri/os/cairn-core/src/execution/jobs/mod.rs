@@ -40,14 +40,14 @@ mod child_tasks;
 mod config_loading;
 mod goal_intent;
 mod inputs;
-mod lifecycle;
-pub(crate) mod liveness;
+pub mod lifecycle;
+pub mod liveness;
 pub(crate) mod node_selection;
 pub(crate) use node_selection::{pinned, probe_launch_supply};
 mod ordinary_admission;
-mod persistence;
+pub mod persistence;
 mod private_lane;
-pub(crate) use private_lane::{
+pub use private_lane::{
     boot_ramp_active, call_lane_budgets, describe_call_lane, describe_job_launch, describe_lane,
     describe_shortfall, private_lane_budgets, private_lane_budgets_from,
     promote_private_lanes_blocking, spawn_produced_first_output, spawn_reports_first_output,
@@ -173,7 +173,7 @@ pub(crate) use lifecycle::{
 #[cfg(test)]
 pub(crate) use lifecycle::{select_job_coordinate, CoordinateRequest, ParentCoordinate};
 pub use persistence::live_run_for_job;
-pub(crate) use persistence::load_job_conn;
+pub use persistence::load_job_conn;
 pub(crate) use slash_commands::resolve_skill_slash_command;
 pub(crate) use snapshots::queued_transcript_event;
 pub(crate) use turns::{admit_codex_goal_turn, CodexGoalTurnAdmission};
@@ -566,13 +566,13 @@ fn wake_waiters_after_start_failure(orch: &Orchestrator, job_id: &str, run_id: O
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateChildTaskInput {
-    pub(crate) parent_job_id: String,
-    pub(crate) description: String,
-    pub(crate) prompt: String,
-    pub(crate) subagent_type: String,
+    pub parent_job_id: String,
+    pub description: String,
+    pub prompt: String,
+    pub subagent_type: String,
     /// The task's allotment, replacing its agent's.
     #[serde(default)]
-    pub(crate) models: Option<Vec<cairn_config::allotment::AllotmentEntry>>,
+    pub models: Option<Vec<cairn_config::allotment::AllotmentEntry>>,
 }
 
 /// The single backend handoff for a prepared ordinary cold launch.
@@ -662,7 +662,7 @@ fn start_ordinary_session_now(
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateChildTaskResult {
-    pub(crate) job_id: String,
+    pub job_id: String,
     run_id: String,
 }
 
@@ -806,4 +806,5 @@ fn db_error(context: &str, error: DbError) -> String {
     format!("{context}: {error}")
 }
 
+#[cfg(test)]
 pub(crate) use inputs::is_long_running_node;

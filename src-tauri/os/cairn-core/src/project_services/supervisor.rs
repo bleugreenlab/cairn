@@ -77,10 +77,10 @@ const SCHEDULE_RECHECK: Duration = Duration::from_secs(60);
 /// How many times a scheduled occurrence the placement substrate refused is
 /// tried again, each at the schedule's recheck, before it is recorded as
 /// failed: a substrate that stays away that long is news to the owner.
-pub(crate) const PLACEMENT_RETRIES: u32 = 3;
+pub const PLACEMENT_RETRIES: u32 = 3;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum ServiceState {
+pub enum ServiceState {
     #[default]
     Stopped,
     Starting,
@@ -91,7 +91,7 @@ pub(crate) enum ServiceState {
 }
 
 impl ServiceState {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             ServiceState::Stopped => "stopped",
             ServiceState::Starting => "starting",
@@ -106,7 +106,7 @@ impl ServiceState {
 /// Why a call or an action did not happen. `code` is the stable word a page
 /// or an agent branches on.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CallError {
+pub struct CallError {
     pub code: String,
     pub message: String,
 }
@@ -135,7 +135,7 @@ pub(crate) const PLACEMENT_UNAVAILABLE: &str = "placement_unavailable";
 
 /// Why a host did not start a service process.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum LaunchError {
+pub enum LaunchError {
     /// The placement substrate refused without judging the service: it would
     /// not grant the service a residency, or could not route the start to the
     /// executor holding it. A fact about the substrate, not the service.
@@ -172,7 +172,7 @@ impl std::fmt::Display for LaunchError {
 
 /// What a host is asked to start.
 #[derive(Debug, Clone)]
-pub(crate) struct LaunchSpec {
+pub struct LaunchSpec {
     pub project_id: String,
     pub project_key: String,
     pub owner: ServiceOwner,
@@ -186,7 +186,7 @@ pub(crate) struct LaunchSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum HostEvent {
+pub enum HostEvent {
     Stdout(Vec<u8>),
     Stderr(Vec<u8>),
     /// The runner has judged this process's machine gone: unanswered past the
@@ -206,19 +206,19 @@ pub(crate) enum HostEvent {
 
 /// What a probe one-shot printed.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ProbeOutput {
+pub struct ProbeOutput {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub exit_code: Option<i32>,
 }
 
 #[async_trait]
-pub(crate) trait HostInput: Send + Sync {
+pub trait HostInput: Send + Sync {
     async fn write(&self, bytes: &[u8]) -> Result<(), String>;
     async fn kill(&self);
 }
 
-pub(crate) struct HostProcess {
+pub struct HostProcess {
     pub input: Arc<dyn HostInput>,
     pub events: mpsc::UnboundedReceiver<HostEvent>,
     pub executor: String,
@@ -226,7 +226,7 @@ pub(crate) struct HostProcess {
 
 /// Places service processes and carries their pipes.
 #[async_trait]
-pub(crate) trait ServiceHost: Send + Sync {
+pub trait ServiceHost: Send + Sync {
     /// Where the service `spec` names will call back from, decided by placing
     /// it, so its bearers can be bound there before they are minted. A host
     /// that places nothing elsewhere answers this runner's loopback.
@@ -272,7 +272,7 @@ pub(crate) trait ServiceHost: Send + Sync {
 
 /// Opens one owner's service packages.
 #[async_trait]
-pub(crate) trait SourceProvider: Send + Sync {
+pub trait SourceProvider: Send + Sync {
     async fn open(
         &self,
         orch: &Orchestrator,
@@ -403,7 +403,7 @@ impl Incarnation {
 
 /// The last calls, for the service's resource read.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CallRecord {
+pub struct CallRecord {
     pub at_ms: i64,
     pub method: String,
     pub caller_kind: String,
@@ -494,7 +494,7 @@ impl Cell {
 /// A scheduled occurrence the placement substrate refused and left due, to be
 /// tried again.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PlacementRetry {
+pub struct PlacementRetry {
     /// The occurrence first refused, epoch seconds.
     pub due: i64,
     /// Refusals so far, the first included.
@@ -505,7 +505,7 @@ pub(crate) struct PlacementRetry {
 
 /// A service's status, for `/status` and the index.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ServiceStatus {
+pub struct ServiceStatus {
     pub state: ServiceState,
     pub sticky_stop: bool,
     pub generation: Option<u64>,
@@ -538,7 +538,7 @@ fn cell_key(project_id: &str, owner: &ServiceOwner, service: &str) -> CellKey {
     )
 }
 
-pub(crate) struct ServiceSupervisor {
+pub struct ServiceSupervisor {
     host: RwLock<Arc<dyn ServiceHost>>,
     sources: RwLock<Arc<dyn SourceProvider>>,
     cells: StdMutex<HashMap<CellKey, Arc<Cell>>>,
@@ -563,12 +563,8 @@ impl Default for ServiceSupervisor {
 }
 
 impl ServiceSupervisor {
-    #[cfg(test)]
-    pub(crate) fn install_for_test(
-        &self,
-        host: Arc<dyn ServiceHost>,
-        sources: Arc<dyn SourceProvider>,
-    ) {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn install_for_test(&self, host: Arc<dyn ServiceHost>, sources: Arc<dyn SourceProvider>) {
         *self.host.write().unwrap() = host;
         *self.sources.write().unwrap() = sources;
     }
@@ -633,7 +629,7 @@ impl ServiceSupervisor {
     }
 
     /// A service's status, or `None` when this runner has never touched it.
-    pub(crate) fn status(
+    pub fn status(
         &self,
         project_id: &str,
         owner: &ServiceOwner,
@@ -1810,7 +1806,7 @@ async fn detached<T: Send + 'static>(
 
 /// Which service an action is for.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ServiceRef {
+pub struct ServiceRef {
     pub project_id: String,
     pub project_key: String,
     pub owner: ServiceOwner,
@@ -1819,7 +1815,7 @@ pub(crate) struct ServiceRef {
 
 impl ServiceRef {
     /// A service its project declares.
-    pub(crate) fn project(project_id: &str, project_key: &str, service: &str) -> Self {
+    pub fn project(project_id: &str, project_key: &str, service: &str) -> Self {
         Self {
             project_id: project_id.to_string(),
             project_key: project_key.to_string(),
@@ -1838,17 +1834,13 @@ impl ServiceRef {
     }
 
     /// This runner's view of the service, or `None` when it has never touched it.
-    pub(crate) fn status(&self, orch: &Orchestrator) -> Option<ServiceStatus> {
+    pub fn status(&self, orch: &Orchestrator) -> Option<ServiceStatus> {
         supervisor(orch).status(&self.project_id, &self.owner, &self.service)
     }
 }
 
 /// Start a service explicitly. Clears a sticky stop and a failure.
-pub(crate) async fn start(
-    orch: &Orchestrator,
-    target: &ServiceRef,
-    actor: &str,
-) -> Result<(), CallError> {
+pub async fn start(orch: &Orchestrator, target: &ServiceRef, actor: &str) -> Result<(), CallError> {
     let (orch, target, actor) = (orch.clone(), target.clone(), actor.to_string());
     detached(async move { start_attached(&orch, &target, &actor).await }).await
 }
@@ -1873,11 +1865,7 @@ async fn start_attached(
 }
 
 /// Stop a service. Sticky: calls are refused until a start or restart.
-pub(crate) async fn stop(
-    orch: &Orchestrator,
-    target: &ServiceRef,
-    actor: &str,
-) -> Result<(), CallError> {
+pub async fn stop(orch: &Orchestrator, target: &ServiceRef, actor: &str) -> Result<(), CallError> {
     let (orch, target, actor) = (orch.clone(), target.clone(), actor.to_string());
     detached(async move { stop_attached(&orch, &target, &actor).await }).await
 }
@@ -1910,7 +1898,7 @@ async fn stop_attached(
 }
 
 /// Restart a service: a rolling replace when it is serving, a start otherwise.
-pub(crate) async fn restart(
+pub async fn restart(
     orch: &Orchestrator,
     target: &ServiceRef,
     actor: &str,
@@ -2454,7 +2442,7 @@ pub(crate) async fn run_due(orch: &Orchestrator, target: &ServiceRef, now: i64) 
 /// written service as the one being deployed, and answer the status that
 /// leaves. Detached like every lifecycle action, so a caller that goes away
 /// mid-boot cannot strand the process it was starting.
-pub(crate) async fn deploy(
+pub async fn deploy(
     orch: &Orchestrator,
     target: &ServiceRef,
     actor: &str,
@@ -2476,7 +2464,7 @@ pub(crate) async fn deploy(
 }
 
 /// Every service the owner's source declares, and the revision read.
-pub(crate) async fn declarations(
+pub async fn declarations(
     orch: &Orchestrator,
     project_id: &str,
     owner: &ServiceOwner,
@@ -2675,7 +2663,7 @@ async fn project_repositories(orch: &Orchestrator) -> Vec<(String, String)> {
 }
 
 /// One call to a service.
-pub(crate) struct CallRequest {
+pub struct CallRequest {
     pub project_id: String,
     pub project_key: String,
     pub owner: ServiceOwner,
@@ -2689,7 +2677,7 @@ pub(crate) struct CallRequest {
 
 /// Call a service: start it if it is idle, pass the concurrency gate, mint
 /// the call's delegated run, and wait for the answer or the deadline.
-pub(crate) async fn call(orch: &Orchestrator, request: CallRequest) -> Result<Value, CallError> {
+pub async fn call(orch: &Orchestrator, request: CallRequest) -> Result<Value, CallError> {
     call_recording(orch, request).await.result
 }
 
@@ -3257,4 +3245,484 @@ async fn record_call(
 #[path = "supervisor_tests.rs"]
 pub(crate) mod tests;
 
-pub(crate) mod machine;
+/// Fixtures these tests share with the resource-surface tests in cairn-resources.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing {
+    use super::*;
+
+    use crate::project_services::declaration::{package_from_files, ServiceListing};
+
+    use std::sync::atomic::AtomicU64;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Boot {
+        Ready,
+        /// Exit as soon as `hello` arrives.
+        Exit,
+    }
+
+    #[derive(Default)]
+    pub struct FakeHost {
+        pub launches: AtomicU64,
+        pub envs: StdMutex<Vec<Vec<(String, String)>>>,
+        pub next_boot: StdMutex<Option<Boot>>,
+        pub frames: StdMutex<Vec<Value>>,
+        /// Bumped by [`FakeHost::release_slow`]. A watch rather than a `Notify`:
+        /// each host loop keeps its own last-seen version, so a release sent while
+        /// the loop is handling a frame, or in the same poll as one, is still seen
+        /// on its next turn instead of being dropped with an unpolled `notified()`.
+        pub releases: watch::Sender<u64>,
+        /// Refusals the next launches answer, in order, before any launch starts.
+        pub refuse: StdMutex<VecDeque<LaunchError>>,
+        /// Refusals the next placements answer, in order, before any bearer is
+        /// minted, as a lease host refuses an acquisition.
+        pub refuse_placement: StdMutex<VecDeque<LaunchError>>,
+        /// Every native resident started, in order.
+        pub native_launches: StdMutex<Vec<NativeLaunchRecord>>,
+        /// Ends the latest native resident on a machine.
+        pub native_exits: StdMutex<HashMap<String, NativeExit>>,
+        /// Native residents that have exited, by machine.
+        pub native_ended: StdMutex<Vec<String>>,
+        /// What the next probes answer: JSON text, or a failure. `None` answers ready.
+        pub probe_answer: StdMutex<Option<Result<String, String>>>,
+        pub probes: AtomicU64,
+        /// The machines the supervisor sees, in place of the fleet's.
+        pub machines: StdMutex<Option<Vec<machine::MachineView>>>,
+        /// What the next `scripted` calls answer, in order: a failure with the
+        /// error code, or `None` for success.
+        pub scripted: StdMutex<VecDeque<Option<&'static str>>>,
+    }
+
+    /// Ends a native resident: (exit code, whether the executor was lost).
+    pub type NativeExit = mpsc::UnboundedSender<(Option<i32>, bool)>;
+
+    #[derive(Debug, Clone)]
+    pub struct NativeLaunchRecord {
+        pub machine: String,
+        pub program: String,
+        pub args: Vec<String>,
+        pub env: Vec<(String, String)>,
+    }
+
+    impl FakeHost {
+        /// A native resident: echoes its stdin to its stdout, as a stand-in for
+        /// an MCP server, until it is killed or told to exit.
+        pub fn launch_native(
+            self: &Arc<Self>,
+            spec: &LaunchSpec,
+        ) -> Result<HostProcess, LaunchError> {
+            let ServiceOwner::Pack { machine, .. } = &spec.owner else {
+                panic!("a native launch is a machine service's");
+            };
+            let native = spec
+                .native
+                .clone()
+                .expect("a native launch names its program");
+            self.native_launches
+                .lock()
+                .unwrap()
+                .push(NativeLaunchRecord {
+                    machine: machine.clone(),
+                    program: native.program,
+                    args: native.args,
+                    env: spec.env.clone(),
+                });
+            let (lines, mut input) = mpsc::unbounded_channel::<Option<Vec<u8>>>();
+            let (exit, mut exits) = mpsc::unbounded_channel::<(Option<i32>, bool)>();
+            self.native_exits
+                .lock()
+                .unwrap()
+                .insert(machine.clone(), exit);
+            let (events, receiver) = mpsc::unbounded_channel();
+            let (host, ended) = (self.clone(), machine.clone());
+            cairn_common::task::spawn(async move {
+                let (code, detail, executor_lost) = loop {
+                    tokio::select! {
+                        line = input.recv() => match line {
+                            Some(Some(bytes)) => { let _ = events.send(HostEvent::Stdout(bytes)); }
+                            _ => break (None, "killed".to_string(), false),
+                        },
+                        exit = exits.recv() => {
+                            let (code, lost) = exit.unwrap_or((None, false));
+                            break (code, "the process exited".to_string(), lost);
+                        }
+                    }
+                };
+                host.native_ended.lock().unwrap().push(ended);
+                let _ = events.send(HostEvent::Exited {
+                    code,
+                    detail,
+                    executor_lost,
+                });
+            });
+            Ok(HostProcess {
+                input: Arc::new(FakeInput { lines }),
+                events: receiver,
+                executor: machine.clone(),
+            })
+        }
+    }
+
+    impl FakeHost {
+        /// Answer every `slow` call each live generation has parked by now; one
+        /// that arrives later waits for the next release.
+        pub fn release_slow(&self) {
+            self.releases.send_modify(|release| *release += 1);
+        }
+
+        pub fn frames_of(&self, kind: &str) -> Vec<Value> {
+            self.frames
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|frame| frame["type"] == kind)
+                .cloned()
+                .collect()
+        }
+    }
+
+    pub struct FakeInput {
+        pub lines: mpsc::UnboundedSender<Option<Vec<u8>>>,
+    }
+
+    #[async_trait]
+    impl HostInput for FakeInput {
+        async fn write(&self, bytes: &[u8]) -> Result<(), String> {
+            self.lines
+                .send(Some(bytes.to_vec()))
+                .map_err(|_| "the fake process is gone".to_string())
+        }
+
+        async fn kill(&self) {
+            let _ = self.lines.send(None);
+        }
+    }
+
+    pub fn out(events: &mpsc::UnboundedSender<HostEvent>, frame: Value) {
+        let mut line = serde_json::to_vec(&frame).unwrap();
+        line.push(b'\n');
+        let _ = events.send(HostEvent::Stdout(line));
+    }
+
+    #[async_trait]
+    impl ServiceHost for Arc<FakeHost> {
+        async fn callback(
+            &self,
+            orch: &Orchestrator,
+            _spec: &LaunchSpec,
+        ) -> Result<crate::fleet::residency::ResidentCallback, LaunchError> {
+            if let Some(refusal) = self.refuse_placement.lock().unwrap().pop_front() {
+                return Err(refusal);
+            }
+            Ok(crate::fleet::residency::ResidentCallback::Direct {
+                url: crate::fleet::residency::runner_callback_url(orch),
+            })
+        }
+
+        async fn launch(
+            &self,
+            _orch: &Orchestrator,
+            spec: &LaunchSpec,
+        ) -> Result<HostProcess, LaunchError> {
+            if let Some(refusal) = self.refuse.lock().unwrap().pop_front() {
+                return Err(refusal);
+            }
+            if spec.native.is_some() {
+                return self.launch_native(spec);
+            }
+            self.launches.fetch_add(1, Ordering::AcqRel);
+            self.envs.lock().unwrap().push(spec.env.clone());
+            let boot = self.next_boot.lock().unwrap().take().unwrap_or(Boot::Ready);
+            let generation = spec.generation;
+            let (lines, mut input) = mpsc::unbounded_channel::<Option<Vec<u8>>>();
+            let (events, receiver) = mpsc::unbounded_channel();
+            let host = self.clone();
+            let mut releases = self.releases.subscribe();
+            cairn_common::task::spawn(async move {
+                let mut slow: Vec<String> = Vec::new();
+                // Calls that answer only once they are cancelled, as a service
+                // that ignores cancellation and finishes anyway.
+                let mut lingering: Vec<Value> = Vec::new();
+                let mut draining = false;
+                let finish = |events: &mpsc::UnboundedSender<HostEvent>, code| {
+                    let _ = events.send(HostEvent::Exited {
+                        code,
+                        detail: "the process exited".into(),
+                        executor_lost: false,
+                    });
+                };
+                loop {
+                    tokio::select! {
+                        line = input.recv() => {
+                            let Some(Some(bytes)) = line else {
+                                finish(&events, None);
+                                return;
+                            };
+                            let frame: Value = serde_json::from_slice(&bytes).unwrap();
+                            host.frames.lock().unwrap().push(frame.clone());
+                            let id = frame["id"].clone();
+                            match frame["type"].as_str().unwrap() {
+                                "hello" if boot == Boot::Exit => {
+                                    let _ = events.send(HostEvent::Stderr(b"boot failed: syntax error\n".to_vec()));
+                                    finish(&events, Some(1));
+                                    return;
+                                }
+                                "hello" => out(&events, json!({"type": "ready", "methods": ["echo", "slow", "crash", "hang"]})),
+                                // As the SDK does: a draining service refuses new calls.
+                                "call" if draining => out(&events, json!({"type": "result", "id": id, "ok": false, "error": {"message": "the service is draining", "code": "draining"}})),
+                                "call" => match frame["method"].as_str().unwrap() {
+                                    "echo" => out(&events, json!({"type": "result", "id": id, "ok": true, "value": {"params": frame["params"], "generation": generation}})),
+                                    "slow" => slow.push(id.as_str().unwrap().to_string()),
+                                    "crash" => {
+                                        let _ = events.send(HostEvent::Stderr(b"panic: on purpose\n".to_vec()));
+                                        finish(&events, Some(3));
+                                        return;
+                                    }
+                                    "hang" => {}
+                                    "scripted" => match host.scripted.lock().unwrap().pop_front().flatten() {
+                                        None => out(&events, json!({"type": "result", "id": id, "ok": true, "value": {}})),
+                                        Some(code) => out(&events, json!({"type": "result", "id": id, "ok": false, "error": {"message": format!("scripted {code}"), "code": code}})),
+                                    },
+                                    "linger" => lingering.push(id),
+                                    // What a real lease delivers when the machine
+                                    // is lost and the service is placed elsewhere.
+                                    "lose" => {
+                                        let _ = events.send(HostEvent::MachineLost {
+                                            executor_id: "pi1".into(),
+                                        });
+                                        let _ = events.send(HostEvent::Exited {
+                                            code: None,
+                                            detail: "its event stream closed".into(),
+                                            executor_lost: false,
+                                        });
+                                        return;
+                                    }
+                                    other => out(&events, json!({"type": "result", "id": id, "ok": false, "error": {"message": format!("no {other}"), "code": "unknown_method"}})),
+                                },
+                                "drain" => {
+                                    draining = true;
+                                    if slow.is_empty() {
+                                        out(&events, json!({"type": "drained"}));
+                                        finish(&events, Some(0));
+                                        return;
+                                    }
+                                }
+                                "cancel" => {
+                                    if let Some(at) = lingering.iter().position(|call| frame["id"] == *call) {
+                                        lingering.remove(at);
+                                        out(&events, json!({"type": "result", "id": id, "ok": true, "value": {"late": true}}));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        Ok(()) = releases.changed() => {
+                            for id in slow.drain(..) {
+                                out(&events, json!({"type": "result", "id": id, "ok": true, "value": {"slow": true, "generation": generation}}));
+                            }
+                            if draining {
+                                out(&events, json!({"type": "drained"}));
+                                finish(&events, Some(0));
+                                return;
+                            }
+                        }
+                    }
+                }
+            });
+            Ok(HostProcess {
+                input: Arc::new(FakeInput { lines }),
+                events: receiver,
+                executor: "fake".into(),
+            })
+        }
+
+        async fn probe(
+            &self,
+            _orch: &Orchestrator,
+            _spec: &LaunchSpec,
+            _program: &str,
+            _args: Vec<String>,
+            _timeout: Duration,
+        ) -> Result<ProbeOutput, String> {
+            self.probes.fetch_add(1, Ordering::AcqRel);
+            match self.probe_answer.lock().unwrap().clone() {
+                None => Ok(ProbeOutput {
+                    stdout: br#"{"ready": true}"#.to_vec(),
+                    stderr: Vec::new(),
+                    exit_code: Some(0),
+                }),
+                Some(Ok(json)) => Ok(ProbeOutput {
+                    stdout: json.into_bytes(),
+                    stderr: Vec::new(),
+                    exit_code: Some(0),
+                }),
+                Some(Err(error)) => Err(error),
+            }
+        }
+
+        fn machines(&self, orch: &Orchestrator) -> Vec<machine::MachineView> {
+            self.machines
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| machine::attached_machines(orch))
+        }
+
+        async fn release(
+            &self,
+            _orch: &Orchestrator,
+            _project_id: &str,
+            _owner: &ServiceOwner,
+            _service: &str,
+        ) {
+        }
+    }
+
+    /// One package's files, by path.
+    pub type PackageFiles = Vec<(String, Vec<u8>)>;
+
+    /// Packages held in memory, editable mid-test.
+    #[derive(Default)]
+    pub struct FakeSource {
+        pub packages: RwLock<HashMap<String, PackageFiles>>,
+        /// An `on_demand` idle stop shorter than a manifest may declare, so a
+        /// test can watch one happen.
+        pub idle: StdMutex<Option<Duration>>,
+        /// A thread whose source reads wait until the test adds a permit.
+        pub held: StdMutex<Option<(String, Arc<tokio::sync::Semaphore>)>>,
+        /// The installed packs, in place of the workspace's.
+        pub packs: StdMutex<Vec<(String, Arc<dyn ServiceSource>)>>,
+    }
+
+    impl FakeSource {
+        pub fn build(&self, id: &str, files: PackageFiles) -> Result<ServicePackage, String> {
+            let mut package = package_from_files(id, files)?;
+            if let Some(idle) = *self.idle.lock().unwrap() {
+                if package.declaration.idle_stop_after.is_some() {
+                    package.declaration.idle_stop_after = Some(idle);
+                }
+            }
+            Ok(package)
+        }
+    }
+
+    impl FakeSource {
+        pub fn put(&self, id: &str, manifest: &str, main: &str) {
+            self.packages.write().unwrap().insert(
+                id.into(),
+                vec![
+                    ("service.yaml".into(), manifest.as_bytes().to_vec()),
+                    ("main.ts".into(), main.as_bytes().to_vec()),
+                ],
+            );
+        }
+    }
+
+    impl ServiceSource for FakeSource {
+        fn revision(&self) -> &str {
+            "fake"
+        }
+
+        fn list(&self) -> Result<Vec<ServiceListing>, String> {
+            let packages = self.packages.read().unwrap();
+            let mut ids: Vec<&String> = packages.keys().collect();
+            ids.sort();
+            Ok(ids
+                .into_iter()
+                .map(|id| ServiceListing {
+                    id: id.clone(),
+                    declaration: self.build(id, packages[id].clone()).map(|p| p.declaration),
+                })
+                .collect())
+        }
+
+        fn package(&self, id: &str) -> Result<Option<ServicePackage>, String> {
+            self.packages
+                .read()
+                .unwrap()
+                .get(id)
+                .map(|files| self.build(id, files.clone()))
+                .transpose()
+        }
+    }
+
+    pub struct FakeProvider(pub(crate) Arc<FakeSource>);
+
+    #[async_trait]
+    impl SourceProvider for FakeProvider {
+        async fn open(
+            &self,
+            orch: &Orchestrator,
+            project_id: &str,
+            owner: &ServiceOwner,
+        ) -> Result<Arc<dyn ServiceSource>, String> {
+            let held = self
+                .0
+                .held
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|(thread, _)| owner.thread_id() == Some(thread.as_str()))
+                .map(|(_, gate)| gate.clone());
+            if let Some(gate) = held {
+                let _ = gate.acquire().await;
+            }
+            match owner {
+                ServiceOwner::Project => Ok(self.0.clone()),
+                // A thread's services come from the real store, so a test writes
+                // them the way a thread does.
+                ServiceOwner::Thread { .. } => OwnerSources.open(orch, project_id, owner).await,
+                ServiceOwner::Pack { pack, machine, .. } => {
+                    machine::open_source(orch, self.packs(orch), pack, machine)
+                }
+            }
+        }
+
+        fn packs(&self, _orch: &Orchestrator) -> Vec<(String, Arc<dyn ServiceSource>)> {
+            self.0.packs.lock().unwrap().clone()
+        }
+    }
+
+    pub const ECHO: &str = "name: Echo\nlimits:\n  callTimeoutSeconds: 5\n";
+
+    /// Install a scripted host and an in-memory source declaring `echo`.
+    pub fn install_fakes(orch: &Orchestrator) -> (Arc<FakeHost>, Arc<FakeSource>) {
+        let host = Arc::new(FakeHost::default());
+        let source = Arc::new(FakeSource::default());
+        source.put("echo", ECHO, "serve({})");
+        orch.project_services.supervisor.install_for_test(
+            Arc::new(host.clone()),
+            Arc::new(FakeProvider(source.clone())),
+        );
+        (host, source)
+    }
+
+    pub struct Harness {
+        pub orch: Orchestrator,
+        pub host: Arc<FakeHost>,
+        pub source: Arc<FakeSource>,
+        pub _config: tempfile::TempDir,
+    }
+
+    pub fn probe_key() -> cairn_config::fleet::MachineServiceKey {
+        "kit/probe".parse().unwrap()
+    }
+
+    /// Select `kit/probe` on `machine`, running the operator's binary there.
+    pub fn select(h: &Harness, machine: &str) {
+        crate::config::settings::mutate_fleet(
+            &h.orch.config_dir,
+            |config| {
+                config.machine_services.select(
+                    probe_key(),
+                    machine,
+                    cairn_config::fleet::MachineSelection::overriding("/opt/probe/bin/probe"),
+                )
+            },
+            |_| {},
+        )
+        .unwrap();
+    }
+}
+
+pub mod machine;

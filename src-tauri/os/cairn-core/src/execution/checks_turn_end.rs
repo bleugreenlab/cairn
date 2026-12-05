@@ -328,10 +328,7 @@ impl TurnEndDisposition {
     }
 }
 
-pub(crate) fn request_turn_end_attempt(
-    orch: &Orchestrator,
-    job_id: &str,
-) -> Result<String, String> {
+pub fn request_turn_end_attempt(orch: &Orchestrator, job_id: &str) -> Result<String, String> {
     let attempt_id = cairn_common::ids::mint_child(job_id);
     let dbs = orch.db.clone();
     let job_id = job_id.to_string();
@@ -450,7 +447,7 @@ mod branch_advance_pause {
     }
 }
 
-pub(crate) fn transition_turn_end_attempt(
+pub fn transition_turn_end_attempt(
     orch: &Orchestrator,
     job_id: &str,
     attempt_id: &str,
@@ -495,7 +492,7 @@ pub(crate) fn transition_turn_end_attempt(
 /// must never overwrite a terminal state somebody else already wrote, such as
 /// the spawn-failure path's own more specific reason. A row that is already
 /// terminal, or missing, is not an error.
-pub(crate) fn abandon_turn_end_attempt(
+pub fn abandon_turn_end_attempt(
     orch: &Orchestrator,
     job_id: &str,
     attempt_id: &str,
@@ -3328,7 +3325,7 @@ fn short_id(job_id: &str) -> &str {
 /// callers omit the section entirely. Shared by the PR-node view and the `/checks`
 /// read projection; `detail` is how much of a queued lane's placement account
 /// each inlines.
-pub(crate) async fn render_turn_end_checks_section(
+pub async fn render_turn_end_checks_section(
     orch: &Orchestrator,
     job_id: &str,
     detail: PlacementDetail,
@@ -3521,7 +3518,7 @@ fn deferral_line(unreviewed_ms: u64, phase: ReviewWaitPhase) -> String {
 
 /// The same progress account as the section header when there are no lanes to
 /// render yet.
-pub(crate) async fn turn_end_checks_absence(orch: &Orchestrator, job_id: &str) -> String {
+pub async fn turn_end_checks_absence(orch: &Orchestrator, job_id: &str) -> String {
     let header = review_progress_header(orch, job_id).await;
     if orch.turn_end_check_runtime_status(job_id).is_none() {
         if let Err(error) = crate::execution::cache::resolve_job_logical_head(orch, job_id).await {
@@ -3593,7 +3590,7 @@ pub(crate) fn format_checks_section(
 
 /// How much of a queued lane's placement account a checks section inlines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PlacementDetail {
+pub enum PlacementDetail {
     /// Every lane's account whole: the `/checks` read, which is where the
     /// summaries point.
     Full,
@@ -5076,7 +5073,13 @@ mod tests {
             std::sync::Arc::new(crate::db::DbState::new(std::sync::Arc::new(db), search));
         let services =
             std::sync::Arc::new(crate::services::testing::TestServicesBuilder::new().build());
-        crate::orchestrator::OrchestratorBuilder::new(db_state, services, config_dir).build()
+        crate::orchestrator::OrchestratorBuilder::new(
+            db_state,
+            services,
+            config_dir,
+            crate::resource_support::testing::port(),
+        )
+        .build()
     }
 
     /// Diagnostic persistence cannot delay cancellation or consume the successor

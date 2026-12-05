@@ -1,45 +1,16 @@
-use std::path::{Path, PathBuf};
-
-use cairn_packs::provider::http::{self, Inputs, PreparedRequest};
-use tempfile::TempDir;
-
 use super::choices::Settled;
+pub use super::testing::*;
 use super::*;
 use crate::config::secrets::{self, mock_keychain};
 use crate::mcp::oauth::store::{self as oauth_store, StoredAuth};
 use crate::services::{RealFileSystem, RealGitClient};
-
+use cairn_packs::provider::http::{self, Inputs, PreparedRequest};
+use std::path::{Path, PathBuf};
+use tempfile::TempDir;
 /// The app's real resource directory: `src-tauri`, holding `packs/`.
 fn app_resources() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
-
-fn write(path: &Path, text: &str) {
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, text).unwrap();
-}
-
-/// A resource dir holding one search provider pack named `id`, whose
-/// credential var is `var`. Each test uses its own id, because the mock
-/// keychain is shared by every test in the process.
-fn fixture_pack(resources: &Path, id: &str, var: &str) {
-    let root = resources.join("packs").join(id);
-    write(
-        &root.join("cairn-pack.yaml"),
-        &format!("cairnVersion: 1\nid: {id}\nname: Fixture {id}\nversion: 1.0.0\ndescription: d\ndefault: false\n"),
-    );
-    write(
-        &root.join("credentials/api-key.yaml"),
-        &format!("label: Key\nkind: secret\nvar: {var}\nhosts: [api.{id}.test]\naccessors: [provider:web-search]\n"),
-    );
-    write(
-        &root.join("providers/web-search.yaml"),
-        &format!(
-            "label: Fixture\nprovides: web-search\ncredential: api-key\noptions:\n  - {{ key: count, label: Count, number: {{ min: 1, max: 9, integer: true }}, default: 3 }}\nadapter:\n  http:\n    request:\n      method: GET\n      url: https://api.{id}.test/?q=${{query|query}}&n=${{options.count|query}}\n      headers: {{ X-Key: \"${{credential}}\" }}\n    response:\n      results: results\n      fields: {{ url: [url] }}\n"
-        ),
-    );
-}
-
 /// A resource dir holding one PDF provider pack named `id`: an MCP server of
 /// the same name, and a binding that hands the URL to its `extract` tool.
 fn fixture_pdf_pack(resources: &Path, id: &str) {
@@ -59,26 +30,15 @@ fn fixture_pdf_pack(resources: &Path, id: &str) {
         ),
     );
 }
-
-fn settings(config: &Path, text: &str) {
-    write(&crate::config::settings::get_settings_path(config), text);
-}
-
-fn install(resources: &Path, config: &Path, id: &str) {
-    cairn_packs::sync_one_pack(&RealGitClient, &RealFileSystem, resources, config, id).unwrap();
-}
-
 fn provider_of(resolved: Resolved) -> Box<Active> {
     match resolved {
         Resolved::Provider(active) => active,
         other => panic!("expected a provider, got {other:?}"),
     }
 }
-
 fn secret_present(pack: &str, credential: &str, var: &str) -> bool {
     secrets::has_secret(&secrets::pack_credential_key(pack, credential), var).unwrap()
 }
-
 fn prepare(active: &Active, target: Option<&str>, credential: &str) -> PreparedRequest {
     http::prepare(
         &active.provider.provider,
@@ -91,7 +51,6 @@ fn prepare(active: &Active, target: Option<&str>, credential: &str) -> PreparedR
         },
     )
 }
-
 fn stored_auth(token: &str) -> StoredAuth {
     StoredAuth {
         issuer: Some("https://dash.cloudflare.com".into()),
@@ -110,7 +69,6 @@ fn stored_auth(token: &str) -> StoredAuth {
         rejected_at: None,
     }
 }
-
 #[test]
 fn resolution_follows_the_scalar_and_what_is_installed() {
     mock_keychain::install();
@@ -147,7 +105,6 @@ fn resolution_follows_the_scalar_and_what_is_installed() {
         Resolved::Unconfigured
     ));
 }
-
 /// The fetch slot's built-in is selectable by name and clears the scalar, and
 /// the slot view offers it beside the installed providers.
 #[test]
@@ -158,7 +115,6 @@ fn regular_is_the_fetch_slot_builtin() {
     set_active(&config, Slot::WebFetch, Some("regular")).unwrap();
     assert_eq!(active_name(&config, Slot::WebFetch), None);
 }
-
 #[test]
 fn readiness_is_needs_key_until_the_credential_is_stored() {
     mock_keychain::install();
@@ -188,7 +144,6 @@ fn readiness_is_needs_key_until_the_credential_is_stored() {
         Some(NotReady::MissingVars { .. })
     ));
 }
-
 #[test]
 fn a_credential_reaches_only_its_declared_hosts() {
     let hosts = vec!["api.example.test".to_string()];
@@ -199,7 +154,6 @@ fn a_credential_reaches_only_its_declared_hosts() {
     assert!(!at("https://api.example.test.evil.test/"));
     assert!(!at("https://evil.test/?h=api.example.test"));
 }
-
 /// The upgrade acceptance, against the packs the app really ships: a workspace
 /// that searched through Tavily and fetched through Jina keeps both, with no
 /// click, its keys move to the pack namespace, a stored key for an unselected
@@ -265,7 +219,6 @@ fn a_configured_workspace_keeps_working_after_upgrade() {
     let again = migrate_workspace(&RealGitClient, &RealFileSystem, &config, &app_resources());
     assert!(!again.changed(), "{again:?}");
 }
-
 /// A connected Cloudflare Browser Run keeps fetching after upgrade with no
 /// click: the pack installs, the OAuth record moves from `web-fetch/cloudflare`
 /// to the credential's account with its pending entry gone, a stored
@@ -404,7 +357,6 @@ fn a_connected_cloudflare_keeps_fetching_after_upgrade() {
     );
     oauth::resolve_relay(&config, "nobody").unwrap_err();
 }
-
 /// Authorizing an `oauth` credential sends exactly what its declaration says:
 /// a public PKCE S256 client, the relay redirect, and every declared scope.
 /// Cloudflare refuses an authorize with no scope and any scope its client does
@@ -456,7 +408,6 @@ async fn authorizing_an_oauth_credential_follows_its_declaration() {
     install(&app_resources(), &config, "jina");
     assert!(oauth::begin(&config, "jina", "api-key", None).is_err());
 }
-
 /// A workspace that already had the `cloudflare` connector pack installed at
 /// its old version gains Browser Run from the ordinary boot sync of bundled
 /// packs, with no click, so the migration needs no step of its own for it.
@@ -491,13 +442,10 @@ fn an_installed_old_cloudflare_gains_browser_run_at_the_boot_sync() {
         .expect("the boot sync installs the newly shipped provider");
     assert_eq!(provider.provider.label, "Cloudflare Browser Run");
 }
-
 /// The last tool call a [`MockGateway`] saw: server, tool, arguments, timeout.
 type RecordedCall = (String, String, serde_json::Value, Option<u32>);
-
 /// The text every [`MockGateway`] tool call returns.
 const MOCK_TEXT: &str = "# bmd markdown";
-
 #[derive(Default)]
 struct MockGateway {
     last: std::sync::Mutex<Option<RecordedCall>>,
@@ -505,7 +453,6 @@ struct MockGateway {
     /// a server won shows here.
     endpoint: std::sync::Mutex<Option<(String, Option<String>)>>,
 }
-
 #[async_trait::async_trait]
 impl crate::mcp::gateway::McpGateway for MockGateway {
     async fn list_tools(
@@ -549,7 +496,6 @@ impl crate::mcp::gateway::McpGateway for MockGateway {
     }
     async fn close_session(&self, _: &str) {}
 }
-
 /// `activeWebFetch: bmd` installs the bmd pack. Its server needs auth until
 /// connected, a settings server of the same name shadows it (and so keeps an
 /// existing connection), and the binding calls `fetch` with `{source}`.
@@ -579,7 +525,6 @@ async fn a_bmd_workspace_binds_the_bmd_server_fetch_tool() {
         "a server the user authored is the layer above the pack's"
     );
 }
-
 #[test]
 fn an_uninstalled_pack_is_not_reinstalled() {
     mock_keychain::install();
@@ -593,7 +538,6 @@ fn an_uninstalled_pack_is_not_reinstalled() {
     assert!(report.installed.is_empty());
     assert!(cairn_packs::lock::read_lock(&config, "wp-gone").is_none());
 }
-
 /// A slot scalar is writable with the session token, so it must never become
 /// a way to install a pack that runs a machine service, whichever slot names
 /// it.
@@ -643,7 +587,6 @@ fn a_pack_carrying_a_machine_service_is_never_installed_by_the_migration() {
         );
     }
 }
-
 /// `{pack}/{VAR}` is also the account a workspace MCP server named `{pack}`
 /// reads `${VAR}` from, so it is left where it is when such a server uses it.
 #[test]
@@ -663,70 +606,6 @@ fn a_key_an_mcp_server_of_the_same_name_uses_stays_put() {
     assert!(secrets::has_secret("wp-mcp", "WP_MCP_KEY").unwrap());
     assert!(!secret_present("wp-mcp", "api-key", "WP_MCP_KEY"));
 }
-
-/// An orchestrator over a scratch database whose config dir is `config`.
-async fn orchestrator(config: &Path) -> crate::orchestrator::Orchestrator {
-    use std::sync::Arc;
-    let local = crate::storage::LocalDb::open_migrated_for_test(
-        tempfile::tempdir().unwrap().keep().join("web-providers.db"),
-    )
-    .await
-    .unwrap();
-    let search = Arc::new(
-        crate::storage::SearchIndex::open_or_create(tempfile::tempdir().unwrap().keep()).unwrap(),
-    );
-    crate::orchestrator::OrchestratorBuilder::new(
-        Arc::new(crate::db::DbState::new(Arc::new(local), search)),
-        Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
-        config.to_path_buf(),
-    )
-    .build()
-}
-
-fn read_request() -> crate::mcp::types::McpCallbackRequest {
-    crate::mcp::types::McpCallbackRequest {
-        answer_bound_ms: None,
-        thread_id: None,
-        cwd: String::new(),
-        run_id: None,
-        tool: "read".to_string(),
-        payload: serde_json::json!({}),
-        tool_use_id: None,
-        origin: None,
-    }
-}
-
-/// `cairn://websearch` is windowed like any read, and a provider failure is a
-/// failed read whether or not a grep rides on it, never a zero-match result.
-/// The fixture's `.test` host cannot resolve, so its send fails at once.
-#[tokio::test]
-async fn a_web_search_read_windows_its_body_and_a_failure_stays_failed_under_grep() {
-    mock_keychain::install();
-    let temp = TempDir::new().unwrap();
-    let config = temp.path().join("home");
-    std::fs::create_dir_all(&config).unwrap();
-    let orch = orchestrator(&config).await;
-    let request = read_request();
-    let read = |uri: &'static str| crate::resources::produce_cairn_resource(&orch, &request, uri);
-
-    let windowed = read("cairn://websearch?q=rust&offset=10&limit=5").await;
-    assert!(!windowed.failed, "{}", windowed.content);
-    assert_eq!((windowed.offset, windowed.limit), (Some(10), Some(5)));
-
-    let resources = temp.path().join("res");
-    fixture_pack(&resources, "wp-read", "WP_READ_KEY");
-    install(&resources, &config, "wp-read");
-    settings(&config, "activeWebSearch: wp-read\n");
-    store_credential(&config, "wp-read", "api-key", "wr-Qz51Ve").unwrap();
-    for uri in [
-        "cairn://websearch?q=rust",
-        "cairn://websearch?q=rust&grep=anything",
-    ] {
-        let failed = read(uri).await;
-        assert!(failed.failed, "{uri}: {}", failed.content);
-    }
-}
-
 /// A search provider with a required option left blank is a configuration
 /// gap: guidance naming the option, and no credentialed request goes out
 /// (which, to this fixture's unresolvable host, would be an `Err`).
@@ -752,7 +631,6 @@ async fn a_search_with_a_blank_required_option_sends_nothing() {
         .await
         .unwrap();
 }
-
 /// A resource dir holding one fetch provider pack named `id` whose required
 /// `account` is a select fetched with its secret credential (var `var`) from
 /// `api.<id>.test`, which cannot resolve.
@@ -794,11 +672,9 @@ adapter:
         .replace("ID", id),
     );
 }
-
 fn accounts(items: &str) -> String {
     format!(r#"{{"success":true,"result":[{items}]}}"#)
 }
-
 /// The settle rule, against a real installed declaration: several choices are
 /// left for the operator, sorted; none and a failure are reported; one is
 /// stored beside the other options; and a stored value is never replaced.
@@ -881,7 +757,6 @@ fn a_fetched_choice_settles_by_one_rule() {
         prepared.url
     );
 }
-
 /// At use, a blank fetched choice is the credential's gap while the credential
 /// holds nothing, and once it does the listing really goes out through `send`:
 /// this fixture's host cannot resolve, so it fails, and the read fails naming
@@ -923,7 +798,6 @@ async fn a_fetch_fills_its_blank_choice_from_the_credential_or_says_why_not() {
     .await
     .unwrap_err();
 }
-
 /// A copy of the shipped Cloudflare pack under its own id, so the keychain
 /// account its token is stored under belongs to this test alone.
 fn cloudflare_copy(resources: &Path, id: &str) {
@@ -939,7 +813,6 @@ fn cloudflare_copy(resources: &Path, id: &str) {
         write(&resources.join("packs").join(id).join(rel), &text);
     }
 }
-
 /// A listing stand-in that records each request and answers with `answer`.
 fn listing(
     seen: &std::sync::Arc<std::sync::Mutex<Vec<PreparedRequest>>>,
@@ -951,11 +824,9 @@ fn listing(
         answer()
     })
 }
-
 fn answered(status: u16, body: &'static str) -> choices::test_listing::Answer {
     Box::pin(async move { Ok((status, body.to_string())) })
 }
-
 /// Connect's tail as `complete` runs it once the token is stored: the bounded
 /// settle, then what the connect reports it still needs.
 async fn connect_settles(
@@ -971,7 +842,6 @@ async fn connect_settles(
         .await;
     choices::still_needs(config, pack, "browser-run")
 }
-
 /// Against the shipped Cloudflare declaration with a stored login: a refused
 /// listing, a malformed one, and one that never answers each leave the login
 /// connected and still needing its account, within the connect's bound; one
@@ -1072,7 +942,6 @@ async fn a_connected_cloudflare_login_settles_its_account_or_says_what_it_still_
     let prepared = prepare(&active, Some("https://example.com/"), "cf-Qm71Tz");
     assert!(prepared.url.starts_with(account_url), "{}", prepared.url);
 }
-
 /// Reading a pack credential's value is a security decision: each site is a
 /// place the value leaves the keychain. Today the two slots read it to send
 /// their request, and the choice listing reads it to send its own.
@@ -1120,7 +989,6 @@ fn a_pack_credential_value_is_read_only_by_the_slots_and_their_choices() {
          spawn environment, then update this list."
     );
 }
-
 /// Read `target` the way `read` does for an `http(s)://` target.
 async fn read_web(
     orch: &crate::orchestrator::Orchestrator,
@@ -1133,7 +1001,6 @@ async fn read_web(
     };
     crate::mcp::handlers::web::read_web_markdown(orch, &request).await
 }
-
 /// A workspace whose `activePdf: bmd` the migration has carried onto the
 /// bundled bmd pack, with a recording gateway installed on its orchestrator.
 async fn bmd_pdf_workspace(
@@ -1152,7 +1019,6 @@ async fn bmd_pdf_workspace(
     assert!(orch.set_mcp_gateway(gateway.clone()).is_ok());
     (config, orch, gateway)
 }
-
 /// A remote PDF read with `activePdf: bmd` goes through the bmd pack's binding
 /// on the orchestrator's (sanitizing) gateway, and the reader gets exactly what
 /// the compiled bmd provider returned for the same call. A `bmd` server the
@@ -1185,7 +1051,6 @@ async fn a_remote_pdf_read_goes_through_the_bmd_pack_and_returns_its_text_verbat
     );
     assert_eq!(text, MOCK_TEXT);
 }
-
 /// The pack's own bmd server needs OAuth, so until it is connected a PDF read
 /// is guidance naming the server, and nothing reaches the gateway.
 #[tokio::test]
@@ -1199,7 +1064,6 @@ async fn a_remote_pdf_read_with_bmd_unconnected_is_guidance() {
         .unwrap();
     assert!(gateway.last.lock().unwrap().is_none());
 }
-
 /// A selected pack that is not installed is guidance, not a quiet fall back to
 /// the local extractor: a lost installation stays visible. The `.test` host
 /// cannot resolve, so a local download would have been an `Err`.

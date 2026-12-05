@@ -752,14 +752,15 @@ fn display_path(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-#[cfg(test)]
-mod tests {
+/// Fixtures this module's tests share with the resource-surface tests in cairn-resources.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing {
     use super::*;
     use cairn_common::security::{SecretCategory, SecretMaterial, SecretRegistry};
 
-    const VALUE: &str = "sk-live-Qa9Zm2Xp7Lr4Kt8Wd3Nv";
+    pub const VALUE: &str = "sk-live-Qa9Zm2Xp7Lr4Kt8Wd3Nv";
 
-    fn registry_with(id: &str, value: &str) -> (SecretRegistry, SecretId) {
+    pub fn registry_with(id: &str, value: &str) -> (SecretRegistry, SecretId) {
         let registry = SecretRegistry::new();
         let secret_id = SecretId::new(id);
         let guard = registry
@@ -774,6 +775,38 @@ mod tests {
         (registry, secret_id)
     }
 
+    /// The fixture execution with `VALUE` written into one of its events, then
+    /// packed and catalogued. Returns that event's id.
+    pub async fn packed_leak(db: &LocalDb, prefix: &str) -> String {
+        use cairn_db::storage::history_pack::testing::{publish_for_test, seed_fixture_execution};
+        let names = seed_fixture_execution(db, prefix).await;
+        db.execute(
+            "UPDATE events SET data = ?1 WHERE id = ?2",
+            (
+                serde_json::json!({"eventType": "user", "content": format!("use {VALUE} now")})
+                    .to_string(),
+                names.plain.clone(),
+            ),
+        )
+        .await
+        .unwrap();
+        publish_for_test(db, "exec-1").await;
+        names.plain
+    }
+
+    pub fn empty_roots() -> InventoryRoots {
+        InventoryRoots {
+            log_dir: tempfile::tempdir().unwrap().keep(),
+            scratch_root: tempfile::tempdir().unwrap().keep(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    pub use super::testing::*;
+    use super::*;
+    use cairn_common::security::{SecretCategory, SecretMaterial, SecretRegistry};
     #[test]
     fn counting_finds_encoded_forms_too() {
         // The same matcher the live seams use, so a base64-encoded credential in
@@ -785,7 +818,6 @@ mod tests {
         let encoded = base64::engine::general_purpose::STANDARD.encode(VALUE);
         assert!(count_occurrences(&snapshot, &secret, &encoded) > 0);
     }
-
     #[test]
     fn another_secrets_occurrences_are_not_attributed_to_this_one() {
         // Two credentials are registered at once in any real process. An
@@ -823,7 +855,6 @@ mod tests {
             1
         );
     }
-
     #[test]
     fn an_empty_registry_finds_nothing() {
         // The post-rotation state. Worth pinning because it is the failure mode
@@ -836,7 +867,6 @@ mod tests {
             0
         );
     }
-
     #[test]
     fn a_file_scan_reports_a_path_and_a_count_and_no_content() {
         let (registry, secret) = registry_with("provider-key", VALUE);
@@ -857,7 +887,6 @@ mod tests {
         // value because there is no such field.
         assert!(!record.locator.contains(VALUE));
     }
-
     /// A credential interpolated into a system prompt lands in a segment the
     /// file archive holds. The inventory finds it there, reports it once by its
     /// hash even while a not-yet-offloaded `archival_blobs` copy also exists,
@@ -941,76 +970,6 @@ mod tests {
         assert!(served[0].data.contains("incident-store-segment"));
         quarantine().install_for(db.path(), QuarantineSet::from_entries(Vec::new()));
     }
-
-    /// The fixture execution with `VALUE` written into one of its events, then
-    /// packed and catalogued. Returns that event's id.
-    async fn packed_leak(db: &LocalDb, prefix: &str) -> String {
-        use cairn_db::storage::history_pack::testing::{publish_for_test, seed_fixture_execution};
-        let names = seed_fixture_execution(db, prefix).await;
-        db.execute(
-            "UPDATE events SET data = ?1 WHERE id = ?2",
-            (
-                serde_json::json!({"eventType": "user", "content": format!("use {VALUE} now")})
-                    .to_string(),
-                names.plain.clone(),
-            ),
-        )
-        .await
-        .unwrap();
-        publish_for_test(db, "exec-1").await;
-        names.plain
-    }
-
-    fn empty_roots() -> InventoryRoots {
-        InventoryRoots {
-            log_dir: tempfile::tempdir().unwrap().keep(),
-            scratch_root: tempfile::tempdir().unwrap().keep(),
-        }
-    }
-
-    /// A packed copy of a leaked event is a second record, found by event id,
-    /// and a quarantine under the pack's key alone withholds it from a
-    /// pack-sourced read.
-    #[tokio::test]
-    async fn a_secret_in_a_history_pack_is_found_by_event_id_and_withheld() {
-        use cairn_db::storage::events::history::HistorySource;
-        use cairn_db::storage::quarantine::{quarantine, QuarantineSet, HISTORY_PACK_SINK};
-
-        let (registry, secret) = registry_with("pack-key", VALUE);
-        let snapshot = registry.snapshot();
-        let db = cairn_db::storage::migrated_test_db("remediation-history-pack.db").await;
-        let leaked = packed_leak(&db, "inv").await;
-
-        let found = take_inventory_in(&db, &snapshot, &secret, &empty_roots())
-            .await
-            .unwrap();
-        let by_sink = |sink: SinkKind| -> Vec<(String, usize)> {
-            found
-                .records
-                .iter()
-                .filter(|record| record.sink == sink)
-                .map(|record| (record.locator.clone(), record.occurrences))
-                .collect()
-        };
-        assert_eq!(by_sink(SinkKind::HistoryPack), [(leaked.clone(), 1)]);
-        assert_eq!(by_sink(SinkKind::TranscriptEvent), [(leaked.clone(), 1)]);
-
-        quarantine().install_for(
-            db.path(),
-            QuarantineSet::from_entries([(
-                HISTORY_PACK_SINK.to_string(),
-                leaked.clone(),
-                "incident-pack".to_string(),
-            )]),
-        );
-        db.set_history_source_override(Some(HistorySource::Pack));
-        let served = crate::resources::render_job_chat_raw_json(&db, "job-1").await;
-        db.set_history_source_override(None);
-        quarantine().install_for(db.path(), QuarantineSet::from_entries(Vec::new()));
-        assert!(!served.contains(VALUE), "withheld on a pack read");
-        assert!(served.contains("incident-pack"), "{served}");
-    }
-
     /// The search-outbox ops queued for `source_id`.
     async fn outbox_ops(db: &LocalDb, source_id: &str) -> Vec<String> {
         db.query_all(
@@ -1021,7 +980,6 @@ mod tests {
         .await
         .unwrap()
     }
-
     /// Once its scope is archived a leaked event lives only in its pack. The
     /// inventory addresses its turn from the pack, and the rebuild drops that
     /// turn's hot vector and has the index delete the event's document, since
@@ -1067,7 +1025,6 @@ mod tests {
             [SinkKind::Embedding.as_str(), SinkKind::SearchIndex.as_str()]
         );
     }
-
     /// While the hot row remains, the hot record repairs the index by
     /// re-reading it through the gate; its packed twin queues nothing more.
     #[tokio::test]
@@ -1084,7 +1041,6 @@ mod tests {
         super::super::rebuild::rebuild_derived(&db, &found).await;
         assert_eq!(outbox_ops(&db, &leaked).await, ["upsert"]);
     }
-
     #[tokio::test]
     async fn releasing_a_quarantine_drops_the_unevicted_pack_for_a_repack() {
         use crate::security::remediation::store::{open_incident, DiscoveredVia};
@@ -1146,7 +1102,6 @@ mod tests {
         );
         assert!(tier_entry(&db, "exec-1").await.unwrap().is_some());
     }
-
     #[test]
     fn a_file_scan_finds_a_credential_split_across_a_read_chunk() {
         // A gigabyte log is read in chunks, and a credential that straddles a

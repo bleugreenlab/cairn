@@ -11,7 +11,7 @@ use super::read::{is_page_read, PageReader};
 use super::store::{list_owner_pages, load_page, PageAddress, PageOwner, PageRow};
 use crate::mcp::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
-use crate::resources::paging::ReadLimits;
+use crate::resource_support::paging::ReadLimits;
 use crate::storage::LocalDb;
 
 const INDEX_DEFAULT_LIMIT: usize = 50;
@@ -118,7 +118,7 @@ fn badge_suffix(badge: Option<&PageBadgeState>) -> String {
 /// `.../pages/{name}`: the page rendered as text (what the operator sees), or
 /// `?format=json` for exactly what is stored; `?version=N` for an earlier
 /// version.
-pub(crate) async fn read_page(
+pub async fn read_page(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     db: &LocalDb,
@@ -329,7 +329,7 @@ fn rendered_body(
 }
 
 /// `.../pages`: the pages a thread (or, as drafts, an issue node) owns.
-pub(crate) async fn read_pages(
+pub async fn read_pages(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     db: &LocalDb,
@@ -413,7 +413,7 @@ fn actor_label(actor: &Value) -> String {
 }
 
 /// `.../pages/{name}/log`: what open frames of the page did, newest first.
-pub(crate) async fn read_page_log(
+pub async fn read_page_log(
     local: &LocalDb,
     db: &LocalDb,
     address: &PageAddress,
@@ -481,7 +481,7 @@ pub(crate) async fn read_page_log(
 }
 
 /// `cairn://p/{project}/pages`: the project's Pages index.
-pub(crate) async fn read_project_pages(
+pub async fn read_project_pages(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     db: &LocalDb,

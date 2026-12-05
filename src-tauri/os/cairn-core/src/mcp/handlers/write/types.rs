@@ -1,8 +1,9 @@
 use super::super::target::{target_family, TargetFamily};
 use crate::mcp::types::{ChangeItem, ChangeMode};
-use crate::resources::mutations::{
-    BlockingResult, ResourceAppliedChange, ResourceMutationFailure, ResourceTargetHash,
-};
+use crate::resource_support::blocking::BlockingResult;
+use crate::resource_support::values::ResourceAppliedChange;
+use crate::resource_support::values::ResourceMutationFailure;
+use crate::resource_support::values::ResourceTargetHash;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]

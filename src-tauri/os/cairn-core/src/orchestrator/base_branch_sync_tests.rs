@@ -50,7 +50,13 @@ fn test_orchestrator(db: LocalDb, git: Arc<dyn GitClient>) -> Orchestrator {
     ));
     let mut services = TestServicesBuilder::new().build();
     services.git = git;
-    Orchestrator::builder(db_state, Arc::new(services), config_dir).build()
+    Orchestrator::builder(
+        db_state,
+        Arc::new(services),
+        config_dir,
+        crate::resource_support::testing::port(),
+    )
+    .build()
 }
 
 async fn seed_project(db: &LocalDb, id: &str, repo_path: &str) {

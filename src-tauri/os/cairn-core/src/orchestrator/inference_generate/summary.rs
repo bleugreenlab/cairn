@@ -392,7 +392,7 @@ pub async fn stored(db: &LocalDb, generation: &GenerationRow) -> Option<DraftSum
 /// The summary of `generation`'s current draft revision: the snapshot, or
 /// derived now from the draft in `inventory` and the pool's hardware and
 /// snapshotted, so every later read shows the same.
-pub(crate) async fn snapshot(
+pub async fn snapshot(
     orch: &Orchestrator,
     generation: &GenerationRow,
     inventory: &Inventory,
@@ -588,8 +588,13 @@ requirements:
             Arc::new(crate::storage::migrated_test_db("inference-summary-snapshot").await),
             Arc::new(SearchIndex::open_or_create(root.join("search.db")).unwrap()),
         ));
-        let orch = Orchestrator::builder(state, Arc::new(TestServicesBuilder::new().build()), root)
-            .build();
+        let orch = Orchestrator::builder(
+            state,
+            Arc::new(TestServicesBuilder::new().build()),
+            root,
+            crate::resource_support::testing::port(),
+        )
+        .build();
         let db = &orch.db.local;
         let mut inventory = Inventory::from_yaml("models:\n  - {name: org/Model}\n").unwrap();
         inventory.insert_profile(profile(", size: 1073741824", ""));

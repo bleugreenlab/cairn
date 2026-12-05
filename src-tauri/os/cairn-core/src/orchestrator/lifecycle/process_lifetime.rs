@@ -42,7 +42,7 @@ struct LifetimeFacts {
 /// Why an idle provider process was retired, recorded as its run's exit
 /// reason.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RetireCause {
+pub enum RetireCause {
     SessionClosed,
     JobCancelled,
     IdlePastHorizon,
@@ -69,7 +69,7 @@ impl RetireCause {
 /// read under that lock show no work in its process. The grounds then add
 /// their own condition and name the cause.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RetireGrounds {
+pub enum RetireGrounds {
     /// The lifetime sweep: the session closed, the job was cancelled, or the
     /// provider's prefix cache went cold, judged at the sweep's own `now`.
     Lifetime { now: i64 },
@@ -84,7 +84,7 @@ pub(crate) enum RetireGrounds {
 /// Why a retire did not happen. None of these is an error: each is a fence
 /// doing its job.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum NotRetired {
+pub enum NotRetired {
     /// The run has no job, or its job could not be read.
     NoJob,
     /// A launch or resume holds the job's launch lock.
@@ -120,7 +120,7 @@ impl NotRetired {
 
 /// A retired run and what it was.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Retired {
+pub struct Retired {
     pub cause: RetireCause,
     pub session_id: String,
     pub job_id: String,
@@ -230,7 +230,7 @@ async fn load_lifetime_facts(dbs: &DbState, run_ids: &[String]) -> HashMap<Strin
 
 /// Enforce session lifetime and provider cache horizons for registered idle
 /// processes only. Background terminals belong to the job, not its provider.
-pub(crate) fn sweep_process_lifetimes(orch: &Orchestrator) {
+pub fn sweep_process_lifetimes(orch: &Orchestrator) {
     let warm = orch.process_state.warm_processes();
     let inspected = warm.len();
     let dbs = orch.db.clone();
@@ -287,7 +287,7 @@ pub(crate) fn sweep_process_lifetimes(orch: &Orchestrator) {
 /// stays open and its next delivery resumes it), and the run is finalized
 /// outside the lock, because finalization can launch the job's next turn and
 /// the lock is not reentrant.
-pub(crate) fn retire_unowned_idle(
+pub fn retire_unowned_idle(
     orch: &Orchestrator,
     run_id: &str,
     grounds: RetireGrounds,
@@ -420,7 +420,7 @@ fn warm_collector_protects(orch: &Orchestrator, run_id: &str, job_id: &str) -> b
 
 /// Each run's session and backend, for the runs whose facts read. A run
 /// whose facts did not read is absent.
-pub(crate) fn run_sessions(
+pub fn run_sessions(
     orch: &Orchestrator,
     run_ids: Vec<String>,
 ) -> HashMap<String, (String, String)> {
@@ -438,7 +438,7 @@ pub(crate) fn run_sessions(
 /// run has not been stopped or settled meanwhile, and the admission claim it
 /// launched under, if any, is still current. A run with no row reads as
 /// wanted.
-pub(crate) fn launch_still_wanted(
+pub fn launch_still_wanted(
     orch: &Orchestrator,
     run_id: &str,
     claim: Option<&(String, i64)>,

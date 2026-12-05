@@ -655,7 +655,7 @@ mod tests {
     /// rank issues, and a per-issue seek of it to select executions.
     #[tokio::test]
     async fn active_graph_reads_never_touch_an_execution_row() {
-        use crate::execution::approvals::tests::{assert_index_only, query_plan, steps_reaching};
+        use crate::execution::approvals::testing::{assert_index_only, query_plan, steps_reaching};
         let db = projection_db().await;
         for (name, sql, params) in active_graph_statements() {
             let plan = query_plan(&db, sql, params).await;

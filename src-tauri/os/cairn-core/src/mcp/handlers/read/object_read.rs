@@ -9,7 +9,7 @@ const SERVE_MAX_ENTRIES: usize = 100_000;
 const SERVE_MAX_BLOB_BYTES: usize = 32 * 1024 * 1024;
 const SERVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-pub(crate) struct ObjectReadService {
+pub struct ObjectReadService {
     commit_id: String,
     prefix: String,
     store: ObjectStore,
@@ -203,7 +203,7 @@ impl ObjectReadService {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ContentEntry {
+pub struct ContentEntry {
     pub path: String,
     pub oid: String,
     pub mode: u16,

@@ -1,59 +1,29 @@
-//! Question answers resume through the shared host-wait successor handoff
-//! (cairn/4963), the one cairn/4936 introduced for permissions.
-//!
-//! An answer mints its `prompt_response` successor inside the transaction that
-//! records it, classified the way a permission answer is: a successor of its
-//! own, a provider turn still open, a busy job, a foreign successor, or no
-//! owner. The job continues into that successor by id; a busy job or a foreign
-//! successor gets the answer through its queue; a refusal settles the unserved
-//! successor `question_resume_refused` and is recorded on the question; an open
-//! asking turn carries the answer at its next tool boundary. In every case the
-//! answer itself is reported as applied.
+//! Late question answers that resume their asker, as cairn-core sees them; the
+//! tests that reach the resource surface live in cairn-resources' `tests/main`.
+//! Both seed questions and answers through `question_late_answer_resume_fixtures`.
 
 use crate::common;
-
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-
+use crate::question_late_answer_resume_fixtures::*;
 use cairn_common::identity::AppearanceTransport;
 use cairn_core::internal::dispatch::dispatch_tool;
 use cairn_core::internal::mcp::handlers::host_wait_successor::{
     HostWaitContinuation, HostWaitSuccessor,
 };
 use cairn_core::internal::mcp::handlers::permission::record_permission_response;
-use cairn_core::internal::mcp::handlers::planning::{answer_prompt_id, PromptAnswerOutcome};
-use cairn_core::internal::mcp::types::McpCallbackRequest;
+use cairn_core::internal::mcp::handlers::planning::answer_prompt_id;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::storage::{LocalDb, RowExt};
 use cairn_core::messages::delivery::nudge_job_for_urgency;
 use cairn_core::messages::queued::Delivery;
-use cairn_core::models::question::{PromptAnswers, QuestionAnswer};
 use cairn_core::turns::queries::ResolutionProvenance;
 use cairn_db::turso::params;
-
-/// How the asking turn stands when the answer arrives.
-struct Asked {
-    /// The asking turn's state: `yielded` for a blocking ask that outlived its
-    /// inline budget, `running` for a non-blocking ask whose turn carried on.
-    turn_state: &'static str,
-    /// The originating `write` call, set only for a blocking ask.
-    tool_use_id: Option<&'static str>,
-    /// Whether the ask was non-blocking.
-    background: bool,
-}
-
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 const BLOCKING: Asked = Asked {
     turn_state: "yielded",
     tool_use_id: Some("toolu-q"),
     background: false,
 };
-
-const BACKGROUND_MID_TURN: Asked = Asked {
-    turn_state: "running",
-    tool_use_id: None,
-    background: true,
-};
-
 /// A non-blocking ask whose turn has since yielded: a background ask never
 /// yields, so another wait holds it.
 const BACKGROUND_HELD: Asked = Asked {
@@ -61,88 +31,6 @@ const BACKGROUND_HELD: Asked = Asked {
     tool_use_id: None,
     background: true,
 };
-
-/// A job with an open session, its asking turn, and one pending question
-/// `prompt-1` (`q-1`) raised by that turn.
-async fn seed_question(db: &LocalDb, asked: &Asked) {
-    let project_id = common::create_project(db, "lateq").await;
-    for sql in [
-        "INSERT INTO issues (id, project_id, number, title, status, created_at, updated_at)
-         VALUES ('issue-1', ?1, 1, 'late question', 'active', 1, 1)",
-        "INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq)
-         VALUES ('exec-1', 'recipe-default', 'issue-1', ?1, 'running', 1, 1)",
-        "INSERT INTO jobs (id, execution_id, issue_id, project_id, node_name, uri_segment,
-                           status, created_at, updated_at)
-         VALUES ('job-1', 'exec-1', 'issue-1', ?1, 'Builder', 'builder', 'running', 1, 1)",
-        "INSERT INTO runs (id, issue_id, project_id, job_id, status, created_at, updated_at, start_mode)
-         VALUES ('run-1', 'issue-1', ?1, 'job-1', 'live', 1, 1, 'resume')",
-    ] {
-        db.execute(sql, params![project_id.as_str()]).await.unwrap();
-    }
-    let yield_reason = (asked.turn_state == "yielded").then_some("user_input");
-    for sql in [
-        "INSERT INTO sessions (id, job_id, status, backend_id, created_at, updated_at)
-         VALUES ('session-1', 'job-1', 'open', 'handle-1', 1, 1)",
-        "UPDATE runs SET session_id = 'session-1' WHERE id = 'run-1'",
-    ] {
-        db.execute(sql, ()).await.unwrap();
-    }
-    db.execute(
-        "INSERT INTO turns (id, session_id, run_id, job_id, sequence, state, yield_reason,
-                            start_reason, created_at, updated_at)
-         VALUES ('turn-ask', 'session-1', 'run-1', 'job-1', 1, ?1, ?2, 'user_message', 1, 1)",
-        params![asked.turn_state, yield_reason],
-    )
-    .await
-    .unwrap();
-    db.execute(
-        "UPDATE jobs SET current_session_id = 'session-1', current_turn_id = 'turn-ask'
-         WHERE id = 'job-1'",
-        (),
-    )
-    .await
-    .unwrap();
-    db.execute(
-        "INSERT INTO prompts (id, run_id, job_id, questions, created_at, turn_id, uri_segment,
-                              tool_use_id, background)
-         VALUES ('prompt-1', 'run-1', 'job-1',
-                 '[{\"question\":\"Which approach?\",\"options\":[]}]', 1, 'turn-ask', 'q-1', ?1, ?2)",
-        params![asked.tool_use_id, i64::from(asked.background)],
-    )
-    .await
-    .unwrap();
-}
-
-fn answer(text: &str) -> PromptAnswers {
-    PromptAnswers::new(
-        1,
-        vec![QuestionAnswer {
-            index: 0,
-            answer: text.to_string(),
-            selections: Vec::new(),
-        }],
-    )
-    .unwrap()
-}
-
-fn provenance() -> ResolutionProvenance {
-    ResolutionProvenance {
-        id: "answer-resolution".to_string(),
-        surface: AppearanceTransport::ResourcePatch,
-        provider: None,
-        conversation: None,
-        actor: Some("cairn://p/lateq/1/1/builder".to_string()),
-    }
-}
-
-async fn answer_q1(orch: &Orchestrator, text: &str) -> Result<PromptAnswerOutcome, String> {
-    answer_prompt_id(orch, "prompt-1", answer(text), provenance()).await
-}
-
-async fn count(db: &LocalDb, sql: &'static str) -> i64 {
-    db.query_one(sql, (), |row| row.i64(0)).await.unwrap()
-}
-
 /// The orchestrator over a seeded database, with the job's warm process
 /// parked: the asking call outlived its inline budget and durably suspended.
 fn late_answer_host(
@@ -154,11 +42,9 @@ fn late_answer_host(
     orch.process_state.transition_to_warm("run-1");
     (orch, delivered)
 }
-
 fn delivered_text(delivered: &Arc<Mutex<Vec<u8>>>) -> String {
     String::from_utf8_lossy(&delivered.lock().unwrap()).into_owned()
 }
-
 /// `(id, state, run_id, end_reason)` of every `prompt_response` turn.
 async fn prompt_response_turns(
     db: &LocalDb,
@@ -187,7 +73,6 @@ async fn prompt_response_turns(
     .await
     .unwrap()
 }
-
 /// Running turns with zero events that no live process is serving.
 async fn stranded_running_turns(orch: &Orchestrator, db: &LocalDb) -> Vec<String> {
     let candidates = db
@@ -219,7 +104,6 @@ async fn stranded_running_turns(orch: &Orchestrator, db: &LocalDb) -> Vec<String
         .map(|(turn_id, _)| turn_id)
         .collect()
 }
-
 /// A turn on the asking turn's job, as something other than the answer left it.
 async fn insert_turn(
     db: &LocalDb,
@@ -246,7 +130,6 @@ async fn insert_turn(
         .unwrap();
     }
 }
-
 /// The positive witness: a blocking question answered after its inline budget
 /// resumes the job into exactly one `prompt_response` successor, started on
 /// the warm run and served by its process, with the answer stored in place as
@@ -297,7 +180,6 @@ async fn late_question_answer_resumes_into_its_successor() {
     );
     assert!(stranded_running_turns(&orch, &db).await.is_empty());
 }
-
 /// Specimens #1 and #2 on this issue: the asking turn was already continued by
 /// a running follow-up when the answer arrived. The answer is applied, the
 /// follow-up is not adopted, and the answer is queued for the job's next
@@ -355,7 +237,6 @@ async fn answer_with_a_foreign_successor_queues_and_reports_applied() {
     );
     assert_eq!(count(&db, "SELECT COUNT(*) FROM queued_messages").await, 1);
 }
-
 /// A sibling launch (a steer adopting the pending head, or an earlier answer
 /// from the same turn) already started the answer's successor when its driver
 /// runs. Only a still-pending successor enters the launch funnel; this one is
@@ -419,7 +300,6 @@ async fn answer_whose_successor_was_started_early_queues() {
         "a queued answer records no refusal"
     );
 }
-
 /// When the job refuses to continue (here its session closed), the minted
 /// successor is settled `question_resume_refused`, the refusal is recorded on
 /// the question, and the answer is still reported as applied. On the base the
@@ -476,7 +356,6 @@ async fn a_refused_question_resume_settles_the_successor_and_records_why() {
         "nothing was prompted"
     );
 }
-
 /// A launch that starts the successor and then fails to deliver its prompt (a
 /// warm process whose stdin is broken) unwinds it as `question_resume_refused`
 /// before releasing the job's launch lock.
@@ -529,7 +408,6 @@ async fn a_question_launch_that_fails_to_deliver_unwinds_its_successor() {
         0
     );
 }
-
 /// The inline waiter can wake on the broadcast and leave `AwaitingHost` before
 /// the answer path looks. The answer snapshots the wait before it broadcasts,
 /// so the inline answer is never also resumed on the slow path.
@@ -575,7 +453,6 @@ async fn inline_waiter_snapshot_precedes_broadcast() {
         "no slow-path prompt"
     );
 }
-
 /// A second answer to an answered question changes nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn duplicate_question_answer_mints_nothing() {
@@ -611,7 +488,6 @@ async fn duplicate_question_answer_mints_nothing() {
     );
     assert_eq!(count(&db, "SELECT COUNT(*) FROM queued_messages").await, 0);
 }
-
 /// A non-blocking question answered while the turn that asked it is still
 /// running. The answer is recorded and nothing is minted, resumed, or
 /// interrupted: that open turn takes the answer at its next tool boundary. On
@@ -666,62 +542,6 @@ async fn background_question_answered_mid_turn_mints_nothing() {
         "nothing is prompted"
     );
 }
-
-/// A tool call as the asking agent's model makes it, reading `paths`. A tool no
-/// handler answers, when `paths` is empty: the test then measures delivery alone.
-fn model_call(run_id: Option<&str>, paths: &[&str]) -> McpCallbackRequest {
-    let tool = if paths.is_empty() {
-        "bogus_tool"
-    } else {
-        "read_batch"
-    };
-    let mut payload = serde_json::json!({ "paths": paths });
-    cairn_common::protocol::stamp_callback_origin(
-        &mut payload,
-        cairn_common::protocol::MODEL_FACING_ORIGIN,
-    );
-    McpCallbackRequest {
-        answer_bound_ms: None,
-        thread_id: None,
-        cwd: "/tmp".to_string(),
-        run_id: run_id.map(str::to_string),
-        tool: tool.to_string(),
-        payload,
-        tool_use_id: None,
-        origin: None,
-    }
-}
-
-/// How many of this tool boundary's reminders carry q-1's answer.
-async fn answers_at_boundary(orch: &Orchestrator) -> usize {
-    let cursors = Mutex::new(HashMap::new());
-    let output = dispatch_tool(orch, &model_call(Some("run-1"), &[]), &cursors)
-        .await
-        .into_inner();
-    output
-        .reminders
-        .iter()
-        .filter(|reminder| is_framed_answer(reminder))
-        .count()
-}
-
-/// The answer as the asker reads it: the question's URI and first line, then
-/// the answer.
-fn is_framed_answer(text: &str) -> bool {
-    text.contains("answered your question cairn://")
-        && text.contains("/questions/q-1 (")
-        && text.contains("):")
-}
-
-async fn pending_answer_rows(db: &LocalDb) -> i64 {
-    count(
-        db,
-        "SELECT COUNT(*) FROM queued_messages
-         WHERE id = 'prompt-1' AND delivery = 'steer' AND delivered_at IS NULL",
-    )
-    .await
-}
-
 /// An operator answers while the asker is running: the answer is recorded, no
 /// turn is minted, and the asker's next tool boundary carries it exactly once,
 /// however often the answer is replayed.
@@ -807,72 +627,6 @@ async fn an_answer_to_an_open_turn_reaches_its_next_tool_boundary_once() {
         "nothing is prompted"
     );
 }
-
-/// The asking job's own `?wait` read hands it the answer, so its boundary does
-/// not repeat it. Another job's reader takes nothing: the asker is still untold.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_wait_read_by_the_asking_job_takes_the_boundary_delivery() {
-    const WAIT: &str = "cairn://p/lateq/1/1/builder/questions/q-1?wait";
-    let (temp, db) = common::migrated_db().await;
-    let db = Arc::new(db);
-    seed_question(&db, &BACKGROUND_MID_TURN).await;
-    db.execute(
-        "INSERT INTO jobs (id, execution_id, issue_id, project_id, node_name, uri_segment,
-                           status, created_at, updated_at)
-         SELECT 'job-other', execution_id, issue_id, project_id, 'Other', 'other',
-                'running', 1, 1 FROM jobs WHERE id = 'job-1'",
-        (),
-    )
-    .await
-    .unwrap();
-    db.execute(
-        "INSERT INTO runs (id, issue_id, project_id, job_id, status, created_at, updated_at,
-                           start_mode)
-         SELECT 'run-other', issue_id, project_id, 'job-other', 'live', 1, 1, 'resume'
-         FROM runs WHERE id = 'run-1'",
-        (),
-    )
-    .await
-    .unwrap();
-    let orch = common::orchestrator(&temp, db.clone());
-    common::register_recording_process(&orch, "run-1", "session-1");
-    answer_q1(&orch, "Option A")
-        .await
-        .expect("the answer applies");
-    let cursors = Mutex::new(HashMap::new());
-
-    let foreign = dispatch_tool(&orch, &model_call(Some("run-other"), &[WAIT]), &cursors)
-        .await
-        .into_inner();
-    assert!(
-        foreign.content.contains("Option A"),
-        "another job reads the answer: {}",
-        foreign.content
-    );
-    assert_eq!(
-        pending_answer_rows(&db).await,
-        1,
-        "and leaves the asker's delivery"
-    );
-
-    let own = dispatch_tool(&orch, &model_call(Some("run-1"), &[WAIT]), &cursors)
-        .await
-        .into_inner();
-    assert!(
-        own.content.contains("Option A"),
-        "the asker reads the answer: {}",
-        own.content
-    );
-    assert!(
-        !own.reminders
-            .iter()
-            .any(|reminder| is_framed_answer(reminder)),
-        "the same call's boundary does not repeat it: {:?}",
-        own.reminders
-    );
-    assert_eq!(answers_at_boundary(&orch).await, 0, "nor does a later one");
-}
-
 /// A background question asked before non-blocking asks stopped storing their
 /// call id, as the live specimen on cairn/6070 was: the stored id must not make
 /// its answer read as a blocking call's result while its turn is still open.
@@ -911,7 +665,6 @@ async fn an_open_turn_carries_the_answer_of_a_question_that_stored_its_call() {
         "its call already returned, so no synthetic result"
     );
 }
-
 /// A blocking ask whose yield failed leaves its turn open with its own inline
 /// waiter. The waiter takes the answer itself, so no row repeats it at the tool
 /// boundary.
@@ -942,7 +695,6 @@ async fn an_inline_waiter_on_an_open_turn_takes_the_answer_alone() {
     );
     assert_eq!(count(&db, "SELECT COUNT(*) FROM queued_messages").await, 0);
 }
-
 /// A turn that ends before any tool boundary leaves the answer pending, and the
 /// job's next resume claims it: it is never stranded on a turn that ended.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -985,7 +737,6 @@ async fn an_answer_outlives_a_turn_that_ends_before_its_next_tool_boundary() {
     );
     assert_eq!(pending_answer_rows(&db).await, 0, "the row is claimed");
 }
-
 /// A pending permission raised by the turn that asked, which that turn yielded to.
 async fn raise_permission_on_asking_turn(db: &LocalDb) {
     db.execute(
@@ -1005,7 +756,6 @@ async fn raise_permission_on_asking_turn(db: &LocalDb) {
     .await
     .unwrap();
 }
-
 async fn passive_answer_rows(db: &LocalDb) -> i64 {
     count(
         db,
@@ -1014,7 +764,6 @@ async fn passive_answer_rows(db: &LocalDb) -> i64 {
     )
     .await
 }
-
 /// The operator answers a background question while the same turn waits inline
 /// on a permission. The answer takes nothing from the permission: no turn is
 /// minted, the permission still mints its own successor, and the answer reaches
@@ -1082,7 +831,6 @@ async fn a_background_answer_leaves_the_turn_to_the_permission_holding_it() {
     );
     assert_eq!(answers_at_boundary(&orch).await, 0, "and only once");
 }
-
 /// The same with no inline waiter: the turn is durably parked. Deliberately no
 /// resume around the wait, which keeps its turn; the answer rides its resume.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1113,7 +861,6 @@ async fn a_background_answer_never_resumes_around_a_durable_park() {
     );
     assert_eq!(passive_answer_rows(&db).await, 1);
 }
-
 /// Once the wait that held the turn has moved on and its successor finished, the
 /// turn only reads as yielded. Nothing is holding it, so the answer must still
 /// reach an idle job: it takes the waking queue path.
@@ -1148,7 +895,6 @@ async fn a_background_answer_after_the_wait_moved_on_takes_the_waking_queue() {
     );
     assert!(prompt_response_turns(&db).await.is_empty());
 }
-
 /// A sibling blocking question's pending successor is that answer's to start, and
 /// its inline waiter belongs to that answer too. A background answer neither
 /// drives the turn nor mistakes that waiter for its own: it queues.
@@ -1190,7 +936,6 @@ async fn a_background_answer_never_drives_a_siblings_successor() {
         "nothing is prompted"
     );
 }
-
 /// A Codex approval waits inline without yielding its turn. A background answer
 /// on that open turn is not the waiter's, so it still takes the steer row.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1212,9 +957,7 @@ async fn a_background_answer_on_an_open_turn_another_wait_holds_still_reaches_th
     );
     assert_eq!(pending_answer_rows(&db).await, 1);
 }
-
 const ANSWERING_NODE: &str = "cairn://p/lateq/execution";
-
 async fn assert_answer_author_delivery(operator: bool, resume: bool) {
     let (temp, db) = common::migrated_db().await;
     let db = Arc::new(db);
@@ -1278,27 +1021,22 @@ async fn assert_answer_author_delivery(operator: bool, resume: bool) {
         "SELECT COUNT(*) FROM events WHERE event_type = 'user' AND data LIKE '%Author sentinel%'"
     ).await, 0, "an answer is not an operator-authored chat message");
 }
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn answer_author_operator_at_tool_boundary() {
     assert_answer_author_delivery(true, false).await;
 }
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn answer_author_node_at_tool_boundary() {
     assert_answer_author_delivery(false, false).await;
 }
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn answer_author_operator_on_resume_claim() {
     assert_answer_author_delivery(true, true).await;
 }
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn answer_author_node_on_resume_claim() {
     assert_answer_author_delivery(false, true).await;
 }
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn answer_author_is_not_a_composer_draft() {
     let (temp, db) = common::migrated_db().await;

@@ -11,19 +11,12 @@ use std::path::Path;
 
 use cairn_common::test_seal::SEALED_ENV;
 
-/// Tests the child runs: one serves the executor callback socket, one
-/// provisions a project repository for a file change.
-const PROBES: [&str; 2] = [
-    "effects_checkpoint_loop::rerun_rejects_non_checkpoint",
-    "mcp_file_changes::change_rejects_malformed_diff_before_apply",
-];
-
 #[test]
 fn a_test_process_leaves_nothing_in_its_temp_directory_or_in_tmp() {
     let temp = tempfile::tempdir().unwrap();
     let child = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "--test-threads", "1"])
-        .args(PROBES)
+        .args(crate::LITTER_PROBES)
         // Unsealed, so the child seals itself under `temp` as a bare `cargo test`
         // would, and owns removing that root.
         .env_remove(SEALED_ENV)
@@ -39,7 +32,8 @@ fn a_test_process_leaves_nothing_in_its_temp_directory_or_in_tmp() {
     let output = child.wait_with_output().unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        output.status.success() && stdout.contains(&format!("{} passed", PROBES.len())),
+        output.status.success()
+            && stdout.contains(&format!("{} passed", crate::LITTER_PROBES.len())),
         "the probe tests did not all run and pass:\n{stdout}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );

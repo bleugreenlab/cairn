@@ -1,3 +1,4 @@
+#![cfg_attr(not(test), allow(unused_imports, dead_code))]
 use super::*;
 
 use crate::sessions::queries::RotationReason;
@@ -17,7 +18,7 @@ pub(crate) const CONTINUATION_LOG_TARGET: &str = "cairn::continuation";
 // ============================================================================
 
 #[derive(Debug)]
-enum PushJobCoordinate {
+pub enum PushJobCoordinate {
     Node {
         project: String,
         number: i32,
@@ -101,7 +102,7 @@ pub(super) fn deliver_prepared_warm_continuation(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum GoalReactivation {
+pub enum GoalReactivation {
     Operator {
         kind: &'static str,
         id: Option<String>,
@@ -142,7 +143,7 @@ impl GoalReactivation {
 }
 
 #[derive(Debug, Clone)]
-struct SessionBoundary {
+pub struct SessionBoundary {
     kind: &'static str,
     from_backend: Option<String>,
     to_backend: Option<String>,
@@ -185,7 +186,7 @@ impl SessionBoundary {
         }
     }
 
-    fn digest_reseed(backend: String, seed_bytes: usize) -> Self {
+    pub fn digest_reseed(backend: String, seed_bytes: usize) -> Self {
         Self {
             kind: "digest_reseed",
             from_backend: Some(backend.clone()),
@@ -205,7 +206,7 @@ impl SessionBoundary {
         self
     }
 
-    fn native_resume(model: Option<&str>, backend: Option<&str>) -> Self {
+    pub fn native_resume(model: Option<&str>, backend: Option<&str>) -> Self {
         Self {
             kind: "native_resume_new_process",
             from_backend: backend.map(str::to_string),
@@ -235,7 +236,7 @@ impl SessionBoundary {
     /// `Option` so the caller threads one variable through both the rebuild and
     /// the native-resume construction sites, which is what keeps the label and
     /// the detail from being set by different branches.
-    fn with_cache(mut self, cache: Option<CacheDecision>) -> Self {
+    pub fn with_cache(mut self, cache: Option<CacheDecision>) -> Self {
         self.cache = cache;
         self
     }
@@ -245,7 +246,7 @@ impl SessionBoundary {
         self
     }
 
-    fn raw(&self) -> serde_json::Value {
+    pub fn raw(&self) -> serde_json::Value {
         let mut raw = serde_json::json!({
             "kind": self.kind,
             "fromBackend": self.from_backend,
@@ -370,7 +371,7 @@ impl Drop for ClaimedMessagesLaunchGuard<'_> {
 /// Owns a newly-created successor until it is attached to a run. Any `?` in
 /// launch preparation therefore terminalizes the pending head instead of
 /// leaving the job permanently unsendable.
-pub(super) struct PendingLaunchTurnGuard<'a> {
+pub struct PendingLaunchTurnGuard<'a> {
     orch: &'a Orchestrator,
     db: std::sync::Arc<crate::storage::LocalDb>,
     turn_id: Option<String>,
@@ -672,7 +673,7 @@ pub(crate) async fn current_session_refuses_turns(
     matches!(session, Ok(Some(session)) if closed_session_refusal(&session).is_some())
 }
 
-fn push_job_coordinate(content_ref: &str) -> Option<PushJobCoordinate> {
+pub fn push_job_coordinate(content_ref: &str) -> Option<PushJobCoordinate> {
     use cairn_uri::CairnResource;
     match cairn_uri::parse_uri(content_ref)? {
         CairnResource::Node {
@@ -1030,7 +1031,7 @@ async fn retain_resolvable_pushes(
 /// Rendering stays independent of full resource reads: every push carries its
 /// canonical URI and a compact summary, and only bounded, targeted database
 /// details are resolved for direct messages, catch-up, and terminal outcomes.
-async fn drain_resume_pushes(
+pub async fn drain_resume_pushes(
     orch: &Orchestrator,
     db: &LocalDb,
     job_id: &str,
@@ -1118,7 +1119,7 @@ pub async fn on_job_complete_impl(orch: &Orchestrator, job_id: &str) -> Result<V
 /// always yields something — down to jj's root commit on an unborn repository —
 /// so a parent whose branch has vanished entirely degrades to a real coordinate
 /// instead of refusing to start.
-fn inherited_head<F>(
+pub fn inherited_head<F>(
     jj: &crate::jj::JjEnv,
     store: &Path,
     branch: &str,
@@ -1155,7 +1156,7 @@ where
 }
 
 /// The parent's durable coordinate, as an inheriting child needs to see it.
-pub(crate) struct ParentCoordinate {
+pub struct ParentCoordinate {
     /// The branch the child continues. Its absence preserves a deliberately
     /// branchless parent's base coordinate.
     pub branch: Option<String>,
@@ -1165,7 +1166,7 @@ pub(crate) struct ParentCoordinate {
 }
 
 /// The job facts coordinate selection reads, without the rest of the row.
-pub(crate) struct CoordinateRequest<'a> {
+pub struct CoordinateRequest<'a> {
     pub job_id: &'a str,
     pub parent_job_id: Option<&'a str>,
     /// A branch already recorded on the row, honored instead of minting a fresh
@@ -1222,7 +1223,7 @@ pub(crate) struct CoordinateRequest<'a> {
 /// coordinate, and `mint_name` derives a fresh branch name (it is only called
 /// when a mint actually needs one). That keeps the whole decision testable
 /// against a real jj store without an orchestrator.
-pub(crate) fn select_job_coordinate<P, M, F>(
+pub fn select_job_coordinate<P, M, F>(
     behavior: &crate::execution::step_behavior::StepBehavior,
     request: CoordinateRequest<'_>,
     jj: &crate::jj::JjEnv,
@@ -1340,7 +1341,7 @@ where
 /// actually are now, and the policy — which head is the latest, what counts as
 /// superseded, when there is no single answer — is pure and testable without
 /// either. This function is only the seam that joins them.
-fn resolve_continuation<F>(
+pub fn resolve_continuation<F>(
     orch: &Orchestrator,
     jj: &crate::jj::JjEnv,
     store: &Path,
@@ -1436,7 +1437,7 @@ where
 
 /// Where a job's work lives in the shared project store, as job preparation
 /// resolved it, and what continuity decided about earlier executions' work.
-pub(crate) struct StoreCoordinate {
+pub struct StoreCoordinate {
     pub(crate) branch: Option<String>,
     pub(crate) base_commit: Option<String>,
     pub(crate) continuation: crate::execution::continuity::Continuation,
@@ -1444,7 +1445,7 @@ pub(crate) struct StoreCoordinate {
 
 /// Why job preparation could not resolve a store coordinate.
 #[derive(Debug)]
-pub(crate) enum CoordinateRefusal {
+pub enum CoordinateRefusal {
     /// The store-wide step could move a branch another operation reserves for
     /// publication. Not a verdict on the job: it is held, and started again
     /// once those reservations are released.
@@ -1487,7 +1488,7 @@ impl std::fmt::Display for CoordinateRefusal {
 /// a conflicting sibling rebase held the lock, the rebase rolled back, and every
 /// read, write, and command the session made afterwards failed to resolve it.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn prepare_store_coordinate<F, P, M>(
+pub fn prepare_store_coordinate<F, P, M>(
     orch: &Orchestrator,
     jj: &crate::jj::JjEnv,
     store: &Path,
@@ -1629,7 +1630,7 @@ where
 ///
 /// `db` is project `project_id`'s owning database, whose acceptance journal the
 /// import is bracketed against (see [`Orchestrator::bracket_store_mutation`]).
-pub(crate) fn import_project_store_locked(
+pub fn import_project_store_locked(
     orch: &Orchestrator,
     db: &std::sync::Arc<crate::storage::LocalDb>,
     project_id: &str,
@@ -2225,7 +2226,7 @@ enum ContinuationIntent {
 /// Where an operator Compact's `digest_reseed` boundary is written: the old
 /// session's last run, at the turn the Compact cancelled.
 #[derive(Debug, Clone)]
-pub(crate) struct OperatorBoundary {
+pub struct OperatorBoundary {
     pub(crate) run_id: String,
     pub(crate) turn_id: Option<String>,
 }
@@ -2433,7 +2434,7 @@ pub fn continue_job_or_enqueue(
     continue_job_or_enqueue_inner(orch, job_id, message, identity_override, request_id, || {})
 }
 
-fn enqueue_continuation_message(
+pub fn enqueue_continuation_message(
     db: &LocalDb,
     job_id: &str,
     content: &str,
@@ -2548,40 +2549,40 @@ pub fn continue_job_or_enqueue_with_before_resume_for_test(
 /// forwarded to the agent so the model sees it in context.
 #[derive(Debug, Clone, Default)]
 pub struct ResumeContext {
-    pub(crate) resolving_hold_id: Option<String>,
+    pub resolving_hold_id: Option<String>,
     /// When true, skip storing the resume message as a `user` transcript event.
-    pub(crate) suppress_user_event: bool,
+    pub suppress_user_event: bool,
     /// Suppress the self-suspend framing note when the hidden trigger belongs to
     /// another typed lifecycle action, such as manual digest resume.
-    pub(crate) suppress_self_suspend_note: bool,
+    pub suppress_self_suspend_note: bool,
     /// Consume this already-claimed pending retry turn instead of creating a
     /// follow-up. Used only by best-effort automatic backend retries.
-    pub(crate) preclaimed_retry_turn_id: Option<String>,
+    pub preclaimed_retry_turn_id: Option<String>,
     /// User-facing continuation may take over an unstarted automatic retry.
     /// Reclassifying that pending head as a follow-up resets the retry budget
     /// and makes the sleeping timer's retry-head check fail.
-    pub(crate) supersede_pending_retry: bool,
+    pub supersede_pending_retry: bool,
     /// Typed operator attention that may reactivate a paused goal. Passive
     /// bookkeeping resumes leave this absent.
-    pub(crate) goal_reactivation: Option<GoalReactivation>,
+    pub goal_reactivation: Option<GoalReactivation>,
     /// Reuse this pre-created, still-pending successor turn (an owned-wait
     /// resolution's `WaitResolved` turn, or a late permission answer's
     /// `permission_response` turn) instead of allocating a follow-up. It is
     /// started on the resumed run here — exactly once. Distinct from
     /// `preclaimed_retry_turn_id`, which carries automatic-retry claim semantics.
-    pub(crate) preclaimed_successor_turn_id: Option<String>,
+    pub preclaimed_successor_turn_id: Option<String>,
     /// If this launch starts `preclaimed_successor_turn_id` and then fails to
     /// deliver its prompt, settle that turn `cancelled` with this end reason
     /// before the job's launch lock is released, rather than leaving it
     /// `running` for the caller. Under the lock, a `running` preclaimed
     /// successor then always means some launch delivered it.
-    pub(crate) unwind_preclaimed_start_as: Option<crate::models::TurnEndReason>,
+    pub unwind_preclaimed_start_as: Option<crate::models::TurnEndReason>,
     /// The resume delivers a result into a tool call the native conversation is
     /// still waiting on (a durable-suspend resolution, a permission answer). Only
     /// that conversation can receive it, so such a resume never rotates onto a
     /// rebuilt session. A provider-limit resolution delivers nothing and leaves
     /// this false.
-    pub(crate) answers_open_tool_call: bool,
+    pub answers_open_tool_call: bool,
 }
 
 /// Persist refused continuation inputs and their cause, never credentials or
@@ -4370,7 +4371,9 @@ fn continue_job_launch_locked_inner(
         if operator_text.contains("cairn://") || operator_text.contains("file:") {
             crate::storage::run_db_blocking(|| async {
                 Ok::<_, String>(
-                    crate::resources::references::references_block(orch, &operator_text).await,
+                    orch.resources()
+                        .references_block(orch, &operator_text)
+                        .await,
                 )
             })
             .unwrap_or_default()
@@ -4979,7 +4982,7 @@ fn artifact_handoff_resume_note(
 }
 
 /// The immediate message a resume leads with, and whether Cairn wrote it.
-struct ResumeTrigger {
+pub struct ResumeTrigger {
     /// Text that becomes the resume prompt's immediate message. Empty when the
     /// content is carried entirely by queued follow-ups or attention pushes,
     /// which are assembled (and stored) as their own blocks.
@@ -5107,7 +5110,7 @@ mod continuation_author_tests {
 /// A blank message is no message: it reaches this seam only from a caller with
 /// nothing to say, and treating it as operator content would store an empty
 /// "You" block.
-fn resolve_resume_trigger(
+pub fn resolve_resume_trigger(
     message: Option<&str>,
     has_queued: bool,
     has_pushes: bool,
@@ -5143,7 +5146,7 @@ fn resolve_resume_trigger(
 /// misattribution (CAIRN-3162): that note rebuts a *suspension* the CLI rendered
 /// as a user rejection, while this text is the *prompt* for a resume nobody
 /// asked for. A self-suspend resume with no message carries both.
-const SYNTHETIC_CONTINUATION_PROMPT: &str = "Automatic resume: Cairn restarted this turn after the previous one ended without completing. No message accompanies it — nobody asked you to continue, and there is no new instruction here. Pick your own work back up from where it stopped; if it was already finished, close the turn with a short status rather than starting something new.";
+pub const SYNTHETIC_CONTINUATION_PROMPT: &str = "Automatic resume: Cairn restarted this turn after the previous one ended without completing. No message accompanies it — nobody asked you to continue, and there is no new instruction here. Pick your own work back up from where it stopped; if it was already finished, close the turn with a short status rather than starting something new.";
 
 /// Short note that leads the forwarded prompt on a durable self-suspend resume.
 ///
@@ -5167,7 +5170,10 @@ fn prepend_resume_stamp(
     )
 }
 
-fn previous_turn_end_for_resume(db: Arc<LocalDb>, turn_id: &str) -> Result<Option<i64>, String> {
+pub fn previous_turn_end_for_resume(
+    db: Arc<LocalDb>,
+    turn_id: &str,
+) -> Result<Option<i64>, String> {
     let turn_id = turn_id.to_string();
     run_db(async move {
         db.read(|conn| {
@@ -5205,7 +5211,7 @@ fn previous_turn_end_for_resume(db: Arc<LocalDb>, turn_id: &str) -> Result<Optio
 /// attention pushes keep their established position after the immediate
 /// message. Falls back to the generic continue placeholder when every part is
 /// empty.
-fn assemble_resume_prompt(
+pub fn assemble_resume_prompt(
     resume_note: Option<&str>,
     queued_block: Option<String>,
     base_prompt: &str,
@@ -5256,7 +5262,7 @@ fn assemble_resume_prompt(
 /// follow. A thread is never finished, so the framing points at what keeps it
 /// cheap rather than apologizing for a reconstruction: the intent and journal
 /// are the only part of this context nothing can regenerate.
-const THREAD_SEED_HEADER: &str = "This thread's session was rebuilt so it stays cheap to run indefinitely. Below: your intent and journal, the tenets you proposed, a table of contents for history that has been compacted away, and the most recent turns verbatim. Every compacted chapter names what it was and where to read it in full — read one only when it bears on what you are doing now, because re-reading costs more than it saves unless the range is genuinely load-bearing. Re-read any file whose content still matters. Keep `cairn:~/db/intent/1` current and journal what you decide, learn and watch in `cairn:~/db/journal`: they are the only things here that cannot be rebuilt from the transcript.";
+pub const THREAD_SEED_HEADER: &str = "This thread's session was rebuilt so it stays cheap to run indefinitely. Below: your intent and journal, the tenets you proposed, a table of contents for history that has been compacted away, and the most recent turns verbatim. Every compacted chapter names what it was and where to read it in full — read one only when it bears on what you are doing now, because re-reading costs more than it saves unless the range is genuinely load-bearing. Re-read any file whose content still matters. Keep `cairn:~/db/intent/1` current and journal what you decide, learn and watch in `cairn:~/db/journal`: they are the only things here that cannot be rebuilt from the transcript.";
 
 /// Header that leads a non-thread node's seed, framing the three sections that
 /// follow.
@@ -5270,18 +5276,23 @@ const RESEED_SEED_HEADER: &str = "Your underlying agent session was rebuilt, so 
 /// it could not be read. Either keeps the caller on native resume rather than
 /// rebuilding against a number it does not have, but only the second is a
 /// failure worth reporting.
-fn verbatim_prefix_bytes(owning_db: &Arc<LocalDb>, job_id: &str) -> Result<Option<i64>, String> {
+fn verbatim_prefix_bytes(
+    resources: &Arc<dyn crate::resource_support::port::ResourcePort>,
+    owning_db: &Arc<LocalDb>,
+    job_id: &str,
+) -> Result<Option<i64>, String> {
     run_db({
+        let resources = resources.clone();
         let db = owning_db.clone();
         let job_id = job_id.to_string();
-        async move { crate::resources::reseed_verbatim_baseline_bytes(&db, &job_id).await }
+        async move { resources.reseed_verbatim_baseline_bytes(&db, &job_id).await }
     })
 }
 
 /// The seed content delivered and stored on a non-thread reseed: the header,
 /// then the composed body (`header + body`). The trigger is appended separately
 /// at delivery and stored as its own verbatim `user` event.
-fn build_reseed_seed_content(composed: &str) -> String {
+pub fn build_reseed_seed_content(composed: &str) -> String {
     format!("{RESEED_SEED_HEADER}\n\n{composed}")
 }
 
@@ -5305,7 +5316,7 @@ fn build_thread_seed_content(composed: &str, idle_secs: Option<i64>) -> String {
 
 /// Prepend the reseed seed to the trigger prompt when this resume reseeded;
 /// identity otherwise. Keeps the seed-before-trigger ordering in one place.
-fn apply_reseed_seed(prompt: String, reseed: Option<&ReseedOutcome>) -> String {
+pub fn apply_reseed_seed(prompt: String, reseed: Option<&ReseedOutcome>) -> String {
     match reseed {
         Some(outcome) => format!("{}\n\n{}", outcome.seed_content, prompt),
         None => prompt,
@@ -5314,9 +5325,9 @@ fn apply_reseed_seed(prompt: String, reseed: Option<&ReseedOutcome>) -> String {
 
 /// A successful automatic rebuild: the fresh session that was rotated in, and
 /// the seed (header + composed body) to deliver and store.
-struct ReseedOutcome {
-    new_session_id: String,
-    seed_content: String,
+pub struct ReseedOutcome {
+    pub new_session_id: String,
+    pub seed_content: String,
 }
 
 /// How a continuation resolved, and what reading chose it.
@@ -5344,7 +5355,7 @@ struct ContinuationReadings {
     prefix_cache: PrefixCacheState,
 }
 
-enum ReseedDecision {
+pub enum ReseedDecision {
     /// A fresh session was rotated in; the caller spawns it and stores the seed.
     /// `Some` names a rebuild that cache economics chose; `None` is a
     /// window-pressure rebuild, which the clock had no part in and whose
@@ -5425,7 +5436,7 @@ fn launch_account_for_continuation(
     .unwrap_or_else(|_| session.account_id.clone())
 }
 
-fn attempt_session_reseed(
+pub fn attempt_session_reseed(
     orch: &Orchestrator,
     owning_db: &Arc<LocalDb>,
     job: &DbJob,
@@ -5482,7 +5493,8 @@ fn attempt_session_reseed(
             // here, loudly. The seed budget makes this unreachable at default
             // settings; this is what keeps a budget too large for its window from
             // looping.
-            let seed_tokens = crate::resources::seed_tokens(composed.framed()) as i64;
+            let seed_tokens =
+                crate::resource_support::values::seed_tokens(composed.framed()) as i64;
             if window_pressure_reached(Some((seed_tokens, window)), threshold) {
                 refuse_window_rotation(
                     orch,
@@ -5536,7 +5548,7 @@ fn attempt_session_reseed(
     // would send instead — the budgeted seed, framed, the very string rotation
     // delivers below. Composing at all costs a transcript read, which is why
     // nothing above this line pays for it.
-    let prefix_bytes = match verbatim_prefix_bytes(owning_db, &job.id) {
+    let prefix_bytes = match verbatim_prefix_bytes(orch.resources(), owning_db, &job.id) {
         Ok(Some(bytes)) => bytes,
         Ok(None) => return ReseedDecision::NativeResume(None),
         Err(error) => {
@@ -5686,7 +5698,7 @@ enum ComposedReseed {
     /// A thread compacts. The composition also carries the accounting its
     /// generation record needs, so applying it costs no second composition.
     Thread {
-        seed: Box<crate::resources::ThreadSeed>,
+        seed: Box<crate::resource_support::values::ThreadSeed>,
         framed: String,
     },
     /// Any other node reseeds from its budgeted node seed.
@@ -5766,7 +5778,8 @@ fn compose_forced_reseed(
     let composed = {
         let db = owning_db.clone();
         let job = job.clone();
-        run_db(async move { crate::resources::compose_node_seed(&db, &job, budget).await })
+        let resources = orch.resources().clone();
+        run_db(async move { resources.compose_node_seed(&db, &job, budget).await })
             .map_err(ComposeRefusal::Failed)?
     };
     let Some(composed) = composed.filter(|body| !body.trim().is_empty()) else {
@@ -5834,7 +5847,7 @@ fn job_event_rows_exist(owning_db: &Arc<LocalDb>, job_id: &str) -> Result<bool, 
     })
 }
 
-fn force_session_reseed(
+pub fn force_session_reseed(
     orch: &Orchestrator,
     owning_db: &Arc<LocalDb>,
     job: &DbJob,
@@ -6123,7 +6136,7 @@ struct Rotation<'a> {
 /// Whether this job's session compacts as a thread. One resolution point, in
 /// `crate::threads`; a failure to resolve reads as "not a thread", which keeps
 /// the ordinary path.
-fn thread_compaction_capability(owning_db: &Arc<LocalDb>, job_id: &str) -> ThreadCompaction {
+pub fn thread_compaction_capability(owning_db: &Arc<LocalDb>, job_id: &str) -> ThreadCompaction {
     let db = owning_db.clone();
     let job_id = job_id.to_string();
     run_db(async move {
@@ -6178,7 +6191,7 @@ pub(crate) fn warn_native_thread_compaction(
 /// `None` — no snapshot yet, an unrecognized model, a backend catalog without a
 /// window — leaves a warm session alone rather than guessing at a number this
 /// lossy a decision turns on.
-fn session_occupancy(orch: &Orchestrator, session_id: &str) -> Option<(i64, i64)> {
+pub fn session_occupancy(orch: &Orchestrator, session_id: &str) -> Option<(i64, i64)> {
     let orch = orch.clone();
     let session_id = session_id.to_string();
     let state =
@@ -6192,7 +6205,7 @@ fn compose_thread_seed_blocking(
     orch: &Orchestrator,
     owning_db: &Arc<LocalDb>,
     job: &DbJob,
-) -> Result<crate::resources::ThreadSeed, String> {
+) -> Result<crate::resource_support::values::ThreadSeed, String> {
     let db = owning_db.clone();
     let job_id = job.id.clone();
     let now = orch.services.clock.now();
@@ -6200,7 +6213,8 @@ fn compose_thread_seed_blocking(
     let orch = orch.clone();
     run_db(async move {
         let observer = crate::execution::jobs::liveness::WorkObserver::read(&orch).await?;
-        crate::resources::compose_thread_seed_with_policy(&db, &job_id, now, policy, &observer)
+        orch.resources()
+            .compose_thread_seed_with_policy(&db, &job_id, now, policy, &observer)
             .await
     })
 }
@@ -6211,7 +6225,7 @@ fn seed_policy_for_job(
     orch: &Orchestrator,
     owning_db: &Arc<LocalDb>,
     job: &DbJob,
-) -> crate::resources::SeedPolicy {
+) -> crate::resource_support::values::SeedPolicy {
     let settings = orch.get_settings();
     let snapshot_policy = match (job.execution_id.clone(), job.agent_config_id.clone()) {
         (Some(execution_id), Some(agent_config_id)) => run_db({
@@ -6227,7 +6241,7 @@ fn seed_policy_for_job(
         .flatten(),
         _ => None,
     };
-    crate::resources::SeedPolicy {
+    crate::resource_support::values::SeedPolicy {
         budget_tokens: snapshot_policy
             .and_then(|(budget, _)| (budget > 0).then_some(budget))
             .unwrap_or(settings.seed_budget_tokens)
@@ -6313,7 +6327,7 @@ fn attempt_thread_compaction(
         // seed's OWN digest projection, which already elides tool-result bodies,
         // so pricing against it would compare a seed with a seed and hide most
         // of what a compaction actually saves.
-        let prefix_bytes = match verbatim_prefix_bytes(owning_db, &job.id) {
+        let prefix_bytes = match verbatim_prefix_bytes(orch.resources(), owning_db, &job.id) {
             Ok(Some(bytes)) => bytes,
             Ok(None) => return ReseedDecision::NativeResume(None),
             Err(error) => {
@@ -6379,7 +6393,7 @@ fn attempt_thread_compaction(
 /// the generation records are the bytes rotation delivers, and the occupancy the
 /// log reports is the occupancy the decision turned on.
 struct DecidedCompaction {
-    seed: crate::resources::ThreadSeed,
+    seed: crate::resource_support::values::ThreadSeed,
     /// The seed exactly as it will be delivered, header and bridge line applied.
     framed: String,
     trigger: CompactionTrigger,
@@ -6474,7 +6488,7 @@ fn apply_thread_compaction(
 
 /// Outcome of reconciling a reusable process against the job's requested model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ReuseDecision {
+pub enum ReuseDecision {
     /// The live process already matches (or can serve) the requested model — reuse it.
     Reuse,
     /// The live process cannot serve the requested model and must be restarted.
@@ -6506,7 +6520,7 @@ fn run_row_is_closed(db: &Arc<LocalDb>, run_id: &str) -> Result<bool, String> {
 /// A process's provider credentials are immutable after spawn, so a moved pin
 /// can only be honoured by a cold restart, and only an idle child may be
 /// evicted for one.
-fn ensure_reused_process_account(
+pub fn ensure_reused_process_account(
     process_state: &crate::agent_process::process::AgentProcessState,
     run_id: &str,
     desired_account: Option<&str>,
@@ -6541,7 +6555,7 @@ fn ensure_reused_process_account(
 /// confirmed. Restart (cold resume of the same session with the new model) is
 /// deterministic. If a restart would be required but the process is not idle,
 /// returns an error rather than killing an active or host-blocked turn.
-fn ensure_reused_process_model(
+pub fn ensure_reused_process_model(
     process_state: &crate::agent_process::process::AgentProcessState,
     run_id: &str,
     desired_model: Option<&str>,
@@ -6759,8 +6773,422 @@ pub fn reconcile_stale_active_turn_for_continue_for_test(
     reconcile_stale_active_turn_for_continue(orch, job_id, session_id)
 }
 
+/// Fixtures this module's tests share with the resource-surface tests in cairn-resources.
+#[cfg(any(test, feature = "test-utils"))]
+#[cfg_attr(not(test), allow(unused_imports, dead_code))]
+pub mod testing {
+
+    use crate::agent_process::process::RunHandle;
+    use crate::db::DbState;
+
+    use crate::orchestrator::Orchestrator;
+    use crate::services::testing::TestServicesBuilder;
+
+    use crate::storage::migrated_test_db;
+    use crate::storage::SearchIndex;
+    use cairn_db::turso::params;
+    use cairn_models::continuation::{prefix_cache_state, PrefixCacheState, ResumeBackend};
+
+    use std::sync::{Arc, Mutex};
+
+    pub fn test_orchestrator(db: crate::storage::LocalDb) -> Orchestrator {
+        let root = tempfile::tempdir().unwrap().keep();
+        let state = Arc::new(DbState::new(
+            Arc::new(db),
+            Arc::new(SearchIndex::open_or_create(root.join("search.db")).unwrap()),
+        ));
+        Orchestrator::builder(
+            state,
+            Arc::new(TestServicesBuilder::new().build()),
+            root,
+            crate::resource_support::testing::port(),
+        )
+        .build()
+    }
+
+    /// Registers a process for each launch and serves its turn, so a cold
+    /// continuation completes its admission without a real provider. Like the
+    /// Claude backend, it writes the launch's opening line through a
+    /// `ClaudeControl`, here into the stdin it holds.
+    #[derive(Default)]
+    pub struct RegisteringBackend(pub Arc<Mutex<Vec<u8>>>);
+
+    impl crate::backends::AgentBackend for RegisteringBackend {
+        fn name(&self) -> &str {
+            "Claude"
+        }
+        fn is_available(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn discover_models(
+            &self,
+        ) -> Result<Vec<cairn_models::types::catalog::DiscoveredModel>, String> {
+            Ok(Vec::new())
+        }
+        fn serves(
+            &self,
+            _: &crate::orchestrator::Orchestrator,
+            _: Option<&str>,
+        ) -> Vec<cairn_models::types::catalog::ServedVerb> {
+            Vec::new()
+        }
+        fn supports_resume(&self) -> bool {
+            true
+        }
+        fn supports_warm_processes(&self) -> bool {
+            true
+        }
+        fn start_session(
+            &self,
+            config: crate::backends::SessionConfig,
+            orch: &Orchestrator,
+            _admitted: crate::backends::Admitted,
+        ) -> Result<(), String> {
+            use cairn_models::interface::session::SessionControl as _;
+            let session_id = config.session_start.session_id().to_string();
+            orch.process_state
+                .register_process(
+                    config.run_id.clone(),
+                    RunHandle::test_handle(Some(&session_id), Some("j")),
+                )
+                .map_err(|error| error.to_string())?;
+            cairn_models::session::claude::ClaudeControl::new(Box::new(CapturedStdin(
+                self.0.clone(),
+            )))
+            .open_turn(&config.message_content, config.opening_author)
+        }
+    }
+
+    /// A Claude job whose last turn completed and whose process is gone, so its
+    /// next continuation launches cold through ordinary admission.
+    pub async fn idle_cold_job(name: &str) -> Orchestrator {
+        let orch = test_orchestrator(migrated_test_db(name).await);
+        orch.db.local.execute_script(
+            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
+             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','w','P','p','/tmp/p',1,1);
+             INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at) VALUES('i','p',1,'I','active',1,1);
+             INSERT INTO jobs(id,project_id,issue_id,status,node_name,uri_segment,current_session_id,model,created_at,updated_at)
+               VALUES('j','p','i','running','builder','builder','sess-a','opus',1,1);
+             INSERT INTO sessions(id,job_id,backend,backend_id,status,sequence,created_at,updated_at)
+               VALUES('sess-a','j','claude',NULL,'open',1,1,1);
+             INSERT INTO runs(id,job_id,session_id,status,started_at,start_mode,created_at,updated_at)
+               VALUES('run-0','j','sess-a','exited',2,'fresh',1,3);
+             INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,ended_at,updated_at)
+               VALUES('turn-0','sess-a','run-0','j',1,'complete','initial',1,3,3);
+             INSERT INTO events(id,run_id,session_id,turn_id,sequence,timestamp,event_type,data,parent_tool_use_id,created_at)
+               VALUES('e-0','run-0','sess-a','turn-0',1,2,'user','{\"content\":\"start the work\"}',NULL,2);",
+        )
+        .await
+        .unwrap();
+        orch
+    }
+
+    /// A direct message to `j` from `sender_run_id` (`None` is a human), with
+    /// the push its delivery creates.
+    pub async fn direct_message(orch: &Orchestrator, id: &str, sender_run_id: Option<&str>) {
+        orch.db
+            .local
+            .execute(
+                "INSERT INTO messages(id,channel_type,channel_id,sender_run_id,sender_name,content,created_at) VALUES(?1,'direct',NULL,?2,'sender','please look',2)",
+                params![id, sender_run_id],
+            )
+            .await
+            .unwrap();
+        orch.db
+            .local
+            .execute(
+                "INSERT INTO message_recipients(message_id,position,recipient_job_id,recipient_run_id,created_at) VALUES(?1,0,'j','run-0',2)",
+                params![id],
+            )
+            .await
+            .unwrap();
+        let operator_trigger = sender_run_id.is_none().then_some(id);
+        let (orch, id, operator_trigger) = (
+            orch.clone(),
+            id.to_string(),
+            operator_trigger.map(str::to_string),
+        );
+        tokio::task::spawn_blocking(move || {
+            crate::messages::delivery::enqueue_direct_push_with_operator_trigger(
+                &orch,
+                "j",
+                &id,
+                crate::messages::queued::Delivery::Queue,
+                operator_trigger.as_deref(),
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    }
+
+    /// Resume `j` cold and return its admission row's priority and the origin
+    /// its prepared launch recorded.
+    pub async fn continue_cold(
+        orch: &Orchestrator,
+        message: Option<&'static str>,
+        resume: Option<super::ResumeContext>,
+    ) -> (i64, String) {
+        use crate::storage::RowExt as _;
+        let _backend =
+            crate::orchestrator::session::install_orchestrator_test_session_backend(orch, || {
+                Box::new(RegisteringBackend::default())
+            });
+        let launcher = orch.clone();
+        tokio::task::spawn_blocking(move || {
+            super::continue_job_impl(
+                crate::execution::jobs::WakeCause::Addressed,
+                &launcher,
+                "j",
+                message,
+                None,
+                resume,
+            )
+        })
+        .await
+        .unwrap()
+        .expect("the continuation is admitted");
+        orch.db
+            .local
+            .query_opt(
+                "SELECT r.priority, p.origin FROM runtime_admission_requests r JOIN prepared_ordinary_launches p USING(request_id) WHERE p.job_id='j' ORDER BY r.enqueue_seq DESC LIMIT 1",
+                (),
+                |row| Ok((row.i64(0)?, row.text(1)?)),
+            )
+            .await
+            .unwrap()
+            .expect("a cold continuation enqueues an admission row")
+    }
+
+    /// Records every byte a test process's stdin receives.
+    #[derive(Clone)]
+    pub struct CapturedStdin(pub Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedStdin {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The admission row of the job's newest prepared launch, once it has left
+    /// the queue: its state and failure detail.
+    pub async fn settled_admission(orch: &Orchestrator) -> (String, Option<String>) {
+        use crate::storage::RowExt as _;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let row = orch
+                .db
+                .local
+                .query_opt(
+                    "SELECT r.state, r.failure_detail FROM runtime_admission_requests r JOIN prepared_ordinary_launches p USING(request_id) WHERE p.job_id='j' ORDER BY r.enqueue_seq DESC LIMIT 1",
+                    (),
+                    |row| Ok((row.text(0)?, row.opt_text(1)?)),
+                )
+                .await
+                .unwrap()
+                .expect("a cold continuation enqueues an admission row");
+            if !["queued", "leased", "starting"].contains(&row.0.as_str()) {
+                return row;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the launch never left admission: {row:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    /// A node with exactly one provider request on record, at `t = 0`. Later
+    /// events are added by each test to say what does and does not refresh the
+    /// prompt-cache horizon measured from it.
+    pub async fn node_with_a_provider_request(
+        name: &str,
+    ) -> (Orchestrator, Arc<crate::storage::LocalDb>) {
+        let orch = test_orchestrator(migrated_test_db(name).await);
+        let db = orch.db.local.clone();
+        db.execute_script(
+            "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w','W',1,1);
+             INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+               VALUES('p','w','P','p','/tmp/p',1,1);
+             INSERT INTO jobs(id, project_id, status, node_name, uri_segment,
+                              current_session_id, model, created_at, updated_at)
+               VALUES('j','p','blocked','builder','builder','s1','opus',1,1);
+             INSERT INTO sessions(id, job_id, backend, backend_id, status, sequence, created_at, updated_at)
+               VALUES('s1','j','claude','native-thread-1','open',1,1,1);
+             INSERT INTO runs(id, job_id, session_id, status, created_at, updated_at)
+               VALUES('r1','j','s1','live',1,1);
+             INSERT INTO events(id, run_id, session_id, sequence, timestamp, event_type, data,
+                                parent_tool_use_id, created_at, input_tokens, output_tokens)
+               VALUES('e-request','r1','s1',1,0,'assistant','{\"content\":\"working\"}',NULL,0,1200,300);",
+        )
+        .await
+        .unwrap();
+        (orch, db)
+    }
+
+    pub async fn node_with_a_rebuildable_prefix(
+        name: &str,
+    ) -> (Orchestrator, Arc<crate::storage::LocalDb>) {
+        let (orch, db) = node_with_a_provider_request(name).await;
+        // Eight results past `COLD_RESEED_MIN_PREFIX_BYTES` together, so a cold
+        // rebuild is priced on its ratio rather than refused on size.
+        let body = "tool output line that a resumed conversation would re-send\n".repeat(480);
+        let data = serde_json::json!({ "toolResult": body, "toolName": "run" }).to_string();
+        for index in 0..8i64 {
+            db.execute(
+                "INSERT INTO events(id, run_id, session_id, sequence, timestamp, event_type, data,
+                                    parent_tool_use_id, created_at)
+                 VALUES(?1, 'r1', 's1', ?2, 0, 'tool_result', ?3, NULL, 0)",
+                params![format!("e-tool-{index}"), index + 10, data.clone()],
+            )
+            .await
+            .unwrap();
+        }
+        (orch, db)
+    }
+
+    /// The prefix cache state this node's session is in at `now`, read the way
+    /// the continuation path reads it — through the freshness query, not a value
+    /// the test made up.
+    pub async fn cache_state_at(db: &Arc<crate::storage::LocalDb>, now: i64) -> PrefixCacheState {
+        prefix_cache_state(
+            ResumeBackend::from_key("claude"),
+            super::load_last_provider_request_for_session(db.clone(), "s1".to_string())
+                .await
+                .unwrap()
+                .map(|last| last.at),
+            now,
+        )
+    }
+
+    /// A job held at a provider limit and failed over: the session is now pinned
+    /// to `acct-b`, while its last provider request, seconds ago, ran on
+    /// `acct-a`. The held turn issued a tool call whose result is on record; a
+    /// `heavy` transcript carries enough tool output for a digest to pay.
+    pub async fn failed_over_node(
+        name: &str,
+        heavy: bool,
+    ) -> (Orchestrator, Arc<crate::storage::LocalDb>) {
+        let orch = test_orchestrator(migrated_test_db(name).await);
+        let db = orch.db.local.clone();
+        let now = orch.services.clock.now();
+        db.execute_script(
+            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
+             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','w','P','p','/tmp/p',1,1);
+             INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at) VALUES('i','p',1,'I','active',1,1);
+             INSERT INTO jobs(id,project_id,issue_id,status,node_name,uri_segment,current_session_id,model,created_at,updated_at)
+               VALUES('j','p','i','running','builder','builder','s1','opus',1,1);
+             INSERT INTO sessions(id,job_id,backend,backend_id,account_id,status,sequence,created_at,updated_at)
+               VALUES('s1','j','claude','native-thread-1','acct-b','open',1,1,1);
+             INSERT INTO runs(id,job_id,session_id,account_id,status,start_mode,created_at,updated_at)
+               VALUES('r1','j','s1','acct-a','exited','resume',1,1);
+             INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,yield_reason,start_reason,created_at,updated_at)
+               VALUES('held','s1','r1','j',1,'yielded','provider_limit','initial',1,1);
+             INSERT INTO turns(id,session_id,job_id,sequence,predecessor_id,state,start_reason,created_at,updated_at)
+               VALUES('successor','s1','j',2,'held','pending','wait_resolved',1,1);
+             UPDATE jobs SET current_turn_id='successor' WHERE id='j';",
+        )
+        .await
+        .unwrap();
+        let at = now - 5;
+        let call = serde_json::json!({
+            "content": "Reading the failing check first.",
+            "toolUses": [{"id": "tu-held", "name": "run", "input": {"command": "bun run check:held-turn-marker"}}],
+        });
+        let body = if heavy {
+            // On its own past `COLD_RESEED_MIN_PREFIX_BYTES`, so the rebuild is
+            // priced on its ratio rather than refused on size.
+            "held-turn tool output a resumed conversation would re-send\n".repeat(3_000)
+        } else {
+            "held-turn tool output\n".to_string()
+        } + "Exit code: 0";
+        let result =
+            serde_json::json!({"toolResult": body, "toolName": "run", "toolUseId": "tu-held"});
+        let rows = [
+            (
+                "e-user",
+                "user",
+                serde_json::json!({"content": "fix the failing check"}),
+                None,
+            ),
+            ("e-call", "assistant", call, Some(1200)),
+            ("e-result", "tool_result", result.clone(), None),
+        ];
+        for (sequence, (id, kind, data, tokens)) in rows.into_iter().enumerate() {
+            db.execute(
+                "INSERT INTO events(id, run_id, session_id, turn_id, sequence, timestamp, event_type, data,
+                                    parent_tool_use_id, created_at, input_tokens, output_tokens)
+                 VALUES(?1, 'r1', 's1', 'held', ?2, ?3, ?4, ?5, NULL, ?3, ?6, ?6)",
+                params![id, sequence as i64, at, kind, data.to_string(), tokens],
+            )
+            .await
+            .unwrap();
+        }
+        if heavy {
+            for index in 0..8i64 {
+                db.execute(
+                    "INSERT INTO events(id, run_id, session_id, turn_id, sequence, timestamp, event_type, data,
+                                        parent_tool_use_id, created_at)
+                     VALUES(?1, 'r1', 's1', 'held', ?2, ?3, 'tool_result', ?4, NULL, ?3)",
+                    params![format!("e-bulk-{index}"), index + 10, at, result.to_string()],
+                )
+                .await
+                .unwrap();
+            }
+        }
+        (orch, db)
+    }
+
+    pub fn hold_resolution(answers_open_tool_call: bool) -> super::ResumeContext {
+        super::ResumeContext {
+            preclaimed_successor_turn_id: Some("successor".to_string()),
+            suppress_user_event: true,
+            suppress_self_suspend_note: true,
+            answers_open_tool_call,
+            ..Default::default()
+        }
+    }
+
+    pub async fn session_boundaries(db: &crate::storage::LocalDb) -> Vec<serde_json::Value> {
+        db.query_all(
+            "SELECT data FROM events WHERE event_type = 'system:session_boundary' ORDER BY created_at, sequence",
+            (),
+            |row| crate::storage::RowExt::text(row, 0),
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|data| serde_json::from_str::<serde_json::Value>(&data).unwrap()["raw"].clone())
+        .collect()
+    }
+
+    pub async fn current_session(db: &crate::storage::LocalDb) -> String {
+        db.query_opt_text("SELECT current_session_id FROM jobs WHERE id = 'j'", ())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    pub fn prepared(preparation: super::super::JobPreparation) -> Box<super::super::PreparedJob> {
+        match preparation {
+            super::super::JobPreparation::Prepared(prepared) => prepared,
+            super::super::JobPreparation::AlreadyLaunching { run_id } => {
+                panic!("expected a prepared launch; run {run_id} already owns it")
+            }
+            super::super::JobPreparation::HeldForReservation { reason } => {
+                panic!("expected a prepared launch; it was held: {reason}")
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    pub use super::testing::*;
     #[test]
     fn held_context_preserves_forced_recovery_and_retry_supersession() {
         let context = super::ResumeContext {
@@ -6786,13 +7214,12 @@ mod tests {
         );
         assert_eq!(decoded.message.as_deref(), Some("reseed"));
     }
-
     use super::{
-        apply_reseed_seed, assemble_resume_prompt, build_reseed_seed_content, drain_resume_pushes,
+        apply_reseed_seed, assemble_resume_prompt, build_reseed_seed_content,
         ensure_reused_process_account, ensure_reused_process_model, previous_turn_end_for_resume,
         push_job_coordinate, resolve_resume_trigger, PendingLaunchTurnGuard, PushJobCoordinate,
         ReseedDecision, ReseedOutcome, ReuseDecision, SessionBoundary,
-        SYNTHETIC_CONTINUATION_PROMPT, THREAD_SEED_HEADER,
+        SYNTHETIC_CONTINUATION_PROMPT,
     };
     use crate::agent_process::process::{AgentProcessState, RunHandle, RunOccupancy};
     use crate::db::DbState;
@@ -6802,12 +7229,8 @@ mod tests {
     use crate::storage::migrated_test_db;
     use crate::storage::SearchIndex;
     use cairn_db::turso::params;
-    use cairn_models::continuation::{
-        decide_continue_action, prefix_cache_state, window_pressure_reached, ContinueAction,
-        PrefixCacheState, ResumeBackend,
-    };
+    use cairn_models::continuation::{decide_continue_action, ContinueAction, PrefixCacheState};
     use std::sync::{Arc, Mutex};
-
     #[test]
     fn process_loss_resume_prompt_includes_stop_answers_but_warm_stop_does_not() {
         use crate::orchestrator::lifecycle::{
@@ -6924,7 +7347,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn session_boundary_payloads_use_the_transcript_contract() {
         let boundaries = [
@@ -6954,71 +7376,6 @@ mod tests {
             assert!(boundary.raw().get("reason").is_none());
         }
     }
-
-    fn test_orchestrator(db: crate::storage::LocalDb) -> Orchestrator {
-        let root = tempfile::tempdir().unwrap().keep();
-        let state = Arc::new(DbState::new(
-            Arc::new(db),
-            Arc::new(SearchIndex::open_or_create(root.join("search.db")).unwrap()),
-        ));
-        Orchestrator::builder(state, Arc::new(TestServicesBuilder::new().build()), root).build()
-    }
-
-    /// A thread's session outlives its runs. A passive system direct, raised
-    /// against a run that then crashed and under a coalescing key of its own,
-    /// must ride along with the next resume, on the replacement run, as its own
-    /// words rather than as a pointer to the thread's home.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_passive_push_to_a_crashed_thread_run_rides_the_next_resume_inline() {
-        let orch = test_orchestrator(migrated_test_db("passive-push-crashed-run").await);
-        let db = orch.db.local.clone();
-        db.execute_script(
-            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
-             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','w','P','p','/tmp/p',1,1);
-             INSERT INTO threads(id,project_id,name,created_at,updated_at) VALUES('t','p','ux',1,1);
-             INSERT INTO jobs(id,project_id,thread_id,status,uri_segment,created_at,updated_at) VALUES('j','p','t','running','thread',1,1);
-             INSERT INTO runs(id,job_id,project_id,status,created_at,updated_at) VALUES('r1','j','p','live',1,1);",
-        )
-        .await
-        .unwrap();
-        db.write(|conn| {
-            Box::pin(async move {
-                cairn_attention::direct::insert_system_direct_push_with_message_id_conn(
-                    conn,
-                    "j",
-                    "r1",
-                    "tenet #7 approved: keep main green",
-                    crate::messages::queued::DeliveryUrgency::Passive,
-                    Some("tenet-verdict:tenet-7"),
-                    "verdict-message",
-                )
-                .await?;
-                Ok(())
-            })
-        })
-        .await
-        .unwrap();
-        db.execute_script(
-            "UPDATE runs SET status='crashed', exit_reason='crash' WHERE id='r1';
-             INSERT INTO runs(id,job_id,project_id,status,created_at,updated_at) VALUES('r2','j','p','live',2,2);",
-        )
-        .await
-        .unwrap();
-
-        let (pushes, prompt) = drain_resume_pushes(&orch, &db, "j").await;
-
-        assert_eq!(pushes.len(), 1, "{pushes:?}");
-        let prompt = prompt.expect("the passive push renders into the resume prompt");
-        assert!(
-            prompt.starts_with("Attention update (passive): cairn://p/p/ux"),
-            "{prompt}"
-        );
-        assert!(
-            prompt.contains("[Direct message from system] tenet #7 approved: keep main green"),
-            "{prompt}"
-        );
-    }
-
     #[tokio::test(flavor = "current_thread")]
     async fn precreated_successor_is_live_during_prologue_and_cancelled_on_launch_failure() {
         let orch = test_orchestrator(migrated_test_db("precreated-successor-rollback").await);
@@ -7081,7 +7438,6 @@ mod tests {
         assert_eq!(head.state, crate::models::TurnState::Cancelled);
         assert!(!crate::messages::delivery::head_turn_active_sync(&db, "j"));
     }
-
     /// The cairn/4710/4742/4908 leak: a push arriving seconds after a merge
     /// nudged a `complete` builder whose session the merge had closed. The launch
     /// refused, but only after writing a follow-up turn and `running`. Refused
@@ -7127,7 +7483,6 @@ mod tests {
             "a refused launch never writes the job running"
         );
     }
-
     /// A cancelled job seeded with the shape older builds left behind: its
     /// current session still `open`, with `session_status`/`terminal_reason`
     /// overriding that when given.
@@ -7156,7 +7511,6 @@ mod tests {
         .unwrap();
         (orch, db)
     }
-
     /// The funnel's Running write refuses Cancelled to Running, but a failed
     /// write there is only logged, so a cancelled job holding an open session
     /// used to launch anyway. The shared predicate refuses it first, and nothing
@@ -7198,7 +7552,6 @@ mod tests {
             "the job stays cancelled"
         );
     }
-
     /// An empty digest rendering is not an empty history. Only a successful read
     /// that found no event rows may rotate a session without a seed.
     #[test]
@@ -7216,7 +7569,6 @@ mod tests {
             super::ComposeRefusal::Failed(_)
         ));
     }
-
     #[test]
     fn only_a_proven_empty_history_rotates_without_a_seed() {
         assert!(matches!(
@@ -7232,7 +7584,6 @@ mod tests {
             super::ComposeRefusal::Failed(_)
         ));
     }
-
     /// Archiving drains a job's hot events into its history pack. The job still
     /// has a transcript, so an empty digest of it must read as a failure to
     /// render, never as an empty history that rotates without a seed.
@@ -7268,161 +7619,6 @@ mod tests {
         assert_eq!(exists("job-1").await, Ok(true));
         assert_eq!(exists("no-such-job").await, Ok(false));
     }
-
-    /// Registers a process for each launch and serves its turn, so a cold
-    /// continuation completes its admission without a real provider. Like the
-    /// Claude backend, it writes the launch's opening line through a
-    /// `ClaudeControl`, here into the stdin it holds.
-    #[derive(Default)]
-    struct RegisteringBackend(Arc<Mutex<Vec<u8>>>);
-
-    impl crate::backends::AgentBackend for RegisteringBackend {
-        fn name(&self) -> &str {
-            "Claude"
-        }
-        fn is_available(&self) -> Result<(), String> {
-            Ok(())
-        }
-        fn discover_models(
-            &self,
-        ) -> Result<Vec<cairn_models::types::catalog::DiscoveredModel>, String> {
-            Ok(Vec::new())
-        }
-        fn serves(
-            &self,
-            _: &crate::orchestrator::Orchestrator,
-            _: Option<&str>,
-        ) -> Vec<cairn_models::types::catalog::ServedVerb> {
-            Vec::new()
-        }
-        fn supports_resume(&self) -> bool {
-            true
-        }
-        fn supports_warm_processes(&self) -> bool {
-            true
-        }
-        fn start_session(
-            &self,
-            config: crate::backends::SessionConfig,
-            orch: &Orchestrator,
-            _admitted: crate::backends::Admitted,
-        ) -> Result<(), String> {
-            use cairn_models::interface::session::SessionControl as _;
-            let session_id = config.session_start.session_id().to_string();
-            orch.process_state
-                .register_process(
-                    config.run_id.clone(),
-                    RunHandle::test_handle(Some(&session_id), Some("j")),
-                )
-                .map_err(|error| error.to_string())?;
-            cairn_models::session::claude::ClaudeControl::new(Box::new(CapturedStdin(
-                self.0.clone(),
-            )))
-            .open_turn(&config.message_content, config.opening_author)
-        }
-    }
-
-    /// A Claude job whose last turn completed and whose process is gone, so its
-    /// next continuation launches cold through ordinary admission.
-    async fn idle_cold_job(name: &str) -> Orchestrator {
-        let orch = test_orchestrator(migrated_test_db(name).await);
-        orch.db.local.execute_script(
-            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
-             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','w','P','p','/tmp/p',1,1);
-             INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at) VALUES('i','p',1,'I','active',1,1);
-             INSERT INTO jobs(id,project_id,issue_id,status,node_name,uri_segment,current_session_id,model,created_at,updated_at)
-               VALUES('j','p','i','running','builder','builder','sess-a','opus',1,1);
-             INSERT INTO sessions(id,job_id,backend,backend_id,status,sequence,created_at,updated_at)
-               VALUES('sess-a','j','claude',NULL,'open',1,1,1);
-             INSERT INTO runs(id,job_id,session_id,status,started_at,start_mode,created_at,updated_at)
-               VALUES('run-0','j','sess-a','exited',2,'fresh',1,3);
-             INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,ended_at,updated_at)
-               VALUES('turn-0','sess-a','run-0','j',1,'complete','initial',1,3,3);
-             INSERT INTO events(id,run_id,session_id,turn_id,sequence,timestamp,event_type,data,parent_tool_use_id,created_at)
-               VALUES('e-0','run-0','sess-a','turn-0',1,2,'user','{\"content\":\"start the work\"}',NULL,2);",
-        )
-        .await
-        .unwrap();
-        orch
-    }
-
-    /// A direct message to `j` from `sender_run_id` (`None` is a human), with
-    /// the push its delivery creates.
-    async fn direct_message(orch: &Orchestrator, id: &str, sender_run_id: Option<&str>) {
-        orch.db
-            .local
-            .execute(
-                "INSERT INTO messages(id,channel_type,channel_id,sender_run_id,sender_name,content,created_at) VALUES(?1,'direct',NULL,?2,'sender','please look',2)",
-                params![id, sender_run_id],
-            )
-            .await
-            .unwrap();
-        orch.db
-            .local
-            .execute(
-                "INSERT INTO message_recipients(message_id,position,recipient_job_id,recipient_run_id,created_at) VALUES(?1,0,'j','run-0',2)",
-                params![id],
-            )
-            .await
-            .unwrap();
-        let operator_trigger = sender_run_id.is_none().then_some(id);
-        let (orch, id, operator_trigger) = (
-            orch.clone(),
-            id.to_string(),
-            operator_trigger.map(str::to_string),
-        );
-        tokio::task::spawn_blocking(move || {
-            crate::messages::delivery::enqueue_direct_push_with_operator_trigger(
-                &orch,
-                "j",
-                &id,
-                crate::messages::queued::Delivery::Queue,
-                operator_trigger.as_deref(),
-            )
-        })
-        .await
-        .unwrap()
-        .unwrap();
-    }
-
-    /// Resume `j` cold and return its admission row's priority and the origin
-    /// its prepared launch recorded.
-    async fn continue_cold(
-        orch: &Orchestrator,
-        message: Option<&'static str>,
-        resume: Option<super::ResumeContext>,
-    ) -> (i64, String) {
-        use crate::storage::RowExt as _;
-        let _backend =
-            crate::orchestrator::session::install_orchestrator_test_session_backend(orch, || {
-                Box::new(RegisteringBackend::default())
-            });
-        let launcher = orch.clone();
-        tokio::task::spawn_blocking(move || {
-            super::continue_job_impl(
-                crate::execution::jobs::WakeCause::Addressed,
-                &launcher,
-                "j",
-                message,
-                None,
-                resume,
-            )
-        })
-        .await
-        .unwrap()
-        .expect("the continuation is admitted");
-        orch.db
-            .local
-            .query_opt(
-                "SELECT r.priority, p.origin FROM runtime_admission_requests r JOIN prepared_ordinary_launches p USING(request_id) WHERE p.job_id='j' ORDER BY r.enqueue_seq DESC LIMIT 1",
-                (),
-                |row| Ok((row.i64(0)?, row.text(1)?)),
-            )
-            .await
-            .unwrap()
-            .expect("a cold continuation enqueues an admission row")
-    }
-
     /// An operator's composer send to an idle session is admitted ahead of
     /// background work, and its prepared launch says why.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7434,7 +7630,6 @@ mod tests {
             (1, "operator".to_string())
         );
     }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_agent_to_agent_message_enqueues_ordinary() {
         let orch = idle_cold_job("origin-peer-message").await;
@@ -7444,7 +7639,6 @@ mod tests {
             (0, "background".to_string())
         );
     }
-
     /// A machinery resume (an owned-wait resolution, a delegation result) carries
     /// its text in memory. Carrying a message does not make it the operator's.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7463,250 +7657,6 @@ mod tests {
             (0, "background".to_string())
         );
     }
-
-    /// Resume `j` cold, woken by whatever the test queued for it, and return
-    /// the one line its new process was sent.
-    async fn cold_opening_line(orch: &Orchestrator) -> serde_json::Value {
-        let stdin = Arc::new(Mutex::new(Vec::new()));
-        let _backend = {
-            let stdin = stdin.clone();
-            crate::orchestrator::session::install_orchestrator_test_session_backend(
-                orch,
-                move || Box::new(RegisteringBackend(stdin.clone())),
-            )
-        };
-        let launcher = orch.clone();
-        tokio::task::spawn_blocking(move || {
-            super::continue_job_impl(
-                crate::execution::jobs::WakeCause::Addressed,
-                &launcher,
-                "j",
-                None,
-                None,
-                None,
-            )
-        })
-        .await
-        .unwrap()
-        .expect("the continuation is admitted");
-        assert_eq!(settled_admission(orch).await, ("active".to_string(), None));
-        let sent = String::from_utf8(stdin.lock().unwrap().clone()).unwrap();
-        let lines: Vec<&str> = sent.lines().collect();
-        assert_eq!(
-            lines.len(),
-            1,
-            "a cold start sends one opening line: {sent}"
-        );
-        serde_json::from_str(lines[0]).unwrap()
-    }
-
-    /// A cold start's opening line is marked as not the operator's exactly
-    /// when a warm resume carrying the same content would be: woken only by a
-    /// peer or by a Cairn notice it is, and once operator text rides in the
-    /// same line it is not, because one line is one CLI turn.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_cold_start_is_sent_synthetic_unless_it_serves_the_operator() {
-        const BATCH_NOTICE: &str = "Your run batch finished.";
-        for (case, carried, synthetic) in [
-            ("operator", &["ship it"][..], false),
-            ("peer", &["please look"][..], true),
-            ("notice", &[BATCH_NOTICE][..], true),
-            ("mixed", &["ship it", "please look"][..], false),
-        ] {
-            let orch = idle_cold_job(&format!("cold-opening-author-{case}")).await;
-            if matches!(case, "operator" | "mixed") {
-                super::enqueue_continuation_message(&orch.db.local, "j", "ship it", None).unwrap();
-            }
-            if matches!(case, "peer" | "mixed") {
-                direct_message(&orch, "m-peer", Some("peer-run")).await;
-            }
-            if case == "notice" {
-                orch.db
-                    .local
-                    .write(|conn| {
-                        Box::pin(async move {
-                            crate::mcp::handlers::run::detached::queue_notice(
-                                conn,
-                                "j",
-                                "req-1",
-                                BATCH_NOTICE,
-                                // Notices older than the delivery horizon are
-                                // never claimed.
-                                chrono::Utc::now().timestamp(),
-                            )
-                            .await
-                        })
-                    })
-                    .await
-                    .unwrap();
-            }
-            let opening = cold_opening_line(&orch).await;
-            let text = opening["message"]["content"].to_string();
-            for content in carried {
-                assert!(
-                    text.contains(content),
-                    "{case}: {content:?} not in {opening}"
-                );
-            }
-            assert_eq!(
-                opening.get("isSynthetic").cloned(),
-                synthetic.then_some(serde_json::Value::Bool(true)),
-                "{case}: {opening}"
-            );
-        }
-    }
-
-    /// Records every byte a test process's stdin receives.
-    #[derive(Clone)]
-    struct CapturedStdin(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for CapturedStdin {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    /// The admission row of the job's newest prepared launch, once it has left
-    /// the queue: its state and failure detail.
-    async fn settled_admission(orch: &Orchestrator) -> (String, Option<String>) {
-        use crate::storage::RowExt as _;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        loop {
-            let row = orch
-                .db
-                .local
-                .query_opt(
-                    "SELECT r.state, r.failure_detail FROM runtime_admission_requests r JOIN prepared_ordinary_launches p USING(request_id) WHERE p.job_id='j' ORDER BY r.enqueue_seq DESC LIMIT 1",
-                    (),
-                    |row| Ok((row.text(0)?, row.opt_text(1)?)),
-                )
-                .await
-                .unwrap()
-                .expect("a cold continuation enqueues an admission row");
-            if !["queued", "leased", "starting"].contains(&row.0.as_str()) {
-                return row;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the launch never left admission: {row:?}"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    }
-
-    /// cairn/5050: a warm process for the same session that overtakes a queued
-    /// cold wake takes the wake, and what it is sent is the prompt admission
-    /// prepared. That prompt is assembled from several durable events on the
-    /// turn plus the resume stamp, so no one event holds it: a bare passive
-    /// wake's newest event is its session boundary, which carries no prompt, and
-    /// a passive wake carrying a push has the briefing's wake card as its newest.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_warm_process_overtaking_a_queued_cold_wake_receives_the_prepared_prompt() {
-        use crate::storage::RowExt as _;
-        for with_push in [false, true] {
-            let mut orch = idle_cold_job(&format!("warm-overtakes-cold-wake-{with_push}")).await;
-            // Held before readiness, the launch waits durably in the queue.
-            orch.startup_readiness = crate::orchestrator::StartupReadiness::pending();
-            if with_push {
-                direct_message(&orch, "m-peer", Some("peer-run")).await;
-            }
-            continue_cold(
-                &orch,
-                None,
-                Some(super::ResumeContext {
-                    suppress_user_event: true,
-                    suppress_self_suspend_note: true,
-                    ..Default::default()
-                }),
-            )
-            .await;
-            let (cold_run, prompt, holders, briefings) = orch
-                .db
-                .local
-                .query_opt(
-                    "SELECT p.run_id, p.prompt,
-                            (SELECT COUNT(*) FROM events e WHERE e.turn_id=p.turn_id AND json_extract(e.data,'$.content')=p.prompt),
-                            (SELECT COUNT(*) FROM events e WHERE e.turn_id=p.turn_id AND e.event_type='attention:briefing')
-                       FROM prepared_ordinary_launches p WHERE p.job_id='j'",
-                    (),
-                    |row| Ok((row.text(0)?, row.text(1)?, row.i64(2)?, row.i64(3)?)),
-                )
-                .await
-                .unwrap()
-                .expect("the wake is prepared");
-            assert_eq!(holders, 0, "no event on the turn holds the prepared prompt");
-            assert_eq!(briefings, i64::from(with_push));
-
-            orch.db
-                .local
-                .execute(
-                    "INSERT INTO runs(id,job_id,session_id,status,started_at,start_mode,created_at,updated_at) VALUES('warm','j','sess-a','live',5,'resume',5,5)",
-                    (),
-                )
-                .await
-                .unwrap();
-            let stdin = Arc::new(Mutex::new(Vec::new()));
-            orch.process_state
-                .register_process(
-                    "warm".into(),
-                    RunHandle::new(
-                        Arc::new(Mutex::new(None)),
-                        Arc::new(Mutex::new(Some(
-                            cairn_models::session::claude::ClaudeControl::boxed(Box::new(
-                                CapturedStdin(stdin.clone()),
-                            )),
-                        ))),
-                        Some("sess-a".into()),
-                        Some("j".into()),
-                    ),
-                )
-                .unwrap();
-            orch.process_state.transition_to_warm("warm");
-            orch.mark_startup_recovery_ready();
-
-            let (state, detail) = settled_admission(&orch).await;
-            assert_eq!(
-                (state.as_str(), detail.as_deref()),
-                (
-                    "cancelled",
-                    Some("warm process won queued cold launch race")
-                ),
-                "with_push={with_push}: the warm process takes the wake"
-            );
-            // The race closes the lease before it delivers; settling the unused
-            // cold run is its last step.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-            let cold_outcome = loop {
-                let outcome = orch
-                    .db
-                    .local
-                    .query_opt(
-                        "SELECT status || ':' || COALESCE(exit_reason, '') FROM runs WHERE id=?1",
-                        (cold_run.clone(),),
-                        |row| row.text(0),
-                    )
-                    .await
-                    .unwrap()
-                    .expect("the cold run");
-                if outcome != "starting:" || std::time::Instant::now() >= deadline {
-                    break outcome;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            };
-            assert_eq!(cold_outcome, "exited:warm_race_reused");
-            let sent = String::from_utf8(stdin.lock().unwrap().clone()).unwrap();
-            let escaped = serde_json::to_string(&prompt).unwrap();
-            assert!(
-                sent.contains(&escaped[1..escaped.len() - 1]),
-                "with_push={with_push}: the warm process must be sent the prepared prompt {prompt:?}, got {sent:?}"
-            );
-        }
-    }
-
     /// cairn/5050: an automatic retry reserves its turn `running` before it
     /// launches, so an operator message arriving meanwhile queues as steering
     /// instead of launching the same turn again. A retry whose process is gone
@@ -7774,7 +7724,6 @@ mod tests {
             Some(RunOccupancy::ServingTurn(retry))
         );
     }
-
     #[tokio::test(flavor = "current_thread")]
     async fn launch_rollback_cannot_clear_a_successor_or_replacement_process() {
         let orch = test_orchestrator(migrated_test_db("launch-rollback-owner").await);
@@ -7809,7 +7758,6 @@ mod tests {
             );
         }
     }
-
     #[tokio::test(flavor = "current_thread")]
     async fn adopted_launch_keeps_precreated_successor_serving() {
         let orch = test_orchestrator(migrated_test_db("adopted-launch-occupancy").await);
@@ -7849,7 +7797,6 @@ mod tests {
             "the provider's turn-start notification must still see the launch turn"
         );
     }
-
     #[tokio::test(flavor = "current_thread")]
     async fn exiting_old_run_does_not_fail_rotation_successor() {
         let orch = test_orchestrator(migrated_test_db("rotation-finalize-successor").await);
@@ -7890,7 +7837,6 @@ mod tests {
             Some("running:r2:s2")
         );
     }
-
     #[tokio::test(flavor = "current_thread")]
     async fn clean_exit_still_fails_pending_turn_owned_by_run() {
         let orch = test_orchestrator(migrated_test_db("owned-pending-finalize").await);
@@ -7905,7 +7851,6 @@ mod tests {
             Some("failed")
         );
     }
-
     #[tokio::test(flavor = "current_thread")]
     async fn launch_guard_crashes_inserted_run_when_start_cannot_attach_turn() {
         let orch = test_orchestrator(migrated_test_db("unattached-run-cleanup").await);
@@ -7940,7 +7885,6 @@ mod tests {
             Some("crashed:launch_attach_failed:1")
         );
     }
-
     #[test]
     fn wake_coordinate_parser_distinguishes_nested_tasks() {
         match push_job_coordinate("cairn://p/cairn/42/2/builder/task/review-rust/checks") {
@@ -7967,59 +7911,6 @@ mod tests {
         assert!(push_job_coordinate("cairn://p/cairn/42").is_none());
         assert!(push_job_coordinate("not-a-cairn-uri").is_none());
     }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn manual_compaction_carries_channel_cursor_through_rotation() {
-        let orch = test_orchestrator(migrated_test_db("manual-compaction-channel-cursor").await);
-        let db = orch.db.local.clone();
-        db.execute_script(
-            "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w','W',1,1);
-             INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
-               VALUES('p','w','P','proj','/tmp/p',1,1);
-             INSERT INTO jobs(id, project_id, status, current_session_id, created_at, updated_at)
-               VALUES('j','p','running','s1',1,1);
-             INSERT INTO sessions(id, job_id, backend, status, sequence, channel_cursor_rowid, created_at, updated_at)
-               VALUES('s1','j','claude','open',1,42,1,1);
-             INSERT INTO runs(id, job_id, project_id, session_id, status, created_at, updated_at)
-               VALUES('r1','j','p','s1','exited',1,1);
-             INSERT INTO events(id, run_id, session_id, sequence, timestamp, event_type, data, created_at)
-               VALUES('e1','r1','s1',1,1,'assistant','{\"type\":\"assistant\",\"content\":\"prior work\"}',1);",
-        )
-        .await
-        .unwrap();
-
-        let source = crate::sessions::queries::get(&db, "s1").await.unwrap();
-        let job = db
-            .read(|conn| {
-                Box::pin(async move {
-                    super::load_job_conn(conn, "j")
-                        .await?
-                        .ok_or_else(|| crate::storage::DbError::Row("job not found".to_string()))
-                })
-            })
-            .await
-            .unwrap();
-
-        let outcome = super::force_session_reseed(
-            &orch,
-            &db,
-            &job,
-            &source,
-            Some("claude"),
-            crate::sessions::queries::RotationReason::Reseed,
-            None,
-        )
-        .expect("the manual digest action composes history and rotates the session");
-        let cursor = db
-            .query_opt_i64(
-                "SELECT channel_cursor_rowid FROM sessions WHERE id = ?1",
-                params![outcome.new_session_id.as_str()],
-            )
-            .await
-            .unwrap();
-        assert_eq!(cursor, Some(42));
-    }
-
     #[tokio::test(flavor = "current_thread")]
     async fn resume_elapsed_uses_stored_predecessor_turn_end() {
         let db = Arc::new(migrated_test_db("resume-clock-predecessor").await);
@@ -8044,7 +7935,6 @@ mod tests {
             Some(1000)
         );
     }
-
     /// Mixed provenance at the seam where it actually mixes (CAIRN-4608): the
     /// operator's own queued text and a passive child catch-up reach one prompt,
     /// and each keeps its own. The queued block IS the operator speaking to this
@@ -8079,13 +7969,11 @@ mod tests {
             "the operator's own words carry no child attribution: {prompt}"
         );
     }
-
     #[test]
     fn queued_only_resume_has_no_placeholder() {
         let prompt = assemble_resume_prompt(None, Some("A".to_string()), "", None, None);
         assert_eq!(prompt, "A");
     }
-
     #[test]
     fn empty_resume_falls_back_to_the_synthetic_continuation() {
         // Second construction site: every part came back empty, so the assembled
@@ -8093,7 +7981,6 @@ mod tests {
         let prompt = assemble_resume_prompt(None, None, "", None, None);
         assert_eq!(prompt, SYNTHETIC_CONTINUATION_PROMPT);
     }
-
     #[test]
     fn resume_without_operator_content_is_synthetic() {
         // First construction site: no message, no queued follow-up, no attention
@@ -8102,7 +7989,6 @@ mod tests {
         assert!(trigger.synthetic);
         assert_eq!(trigger.message, SYNTHETIC_CONTINUATION_PROMPT);
     }
-
     #[test]
     fn blank_operator_message_is_no_message() {
         // A whitespace-only message carries no operator intent, so it resolves to
@@ -8111,14 +7997,12 @@ mod tests {
         assert!(trigger.synthetic);
         assert_eq!(trigger.message, SYNTHETIC_CONTINUATION_PROMPT);
     }
-
     #[test]
     fn operator_message_resume_keeps_its_attribution() {
         let trigger = resolve_resume_trigger(Some("ship the fix"), false, false);
         assert!(!trigger.synthetic);
         assert_eq!(trigger.message, "ship the fix");
     }
-
     #[test]
     fn queued_or_pushed_content_leaves_the_trigger_empty() {
         // Queued follow-ups and attention pushes are assembled and stored as their
@@ -8130,7 +8014,6 @@ mod tests {
             assert!(!trigger.synthetic);
         }
     }
-
     #[test]
     fn self_suspend_note_leads_the_resume_prompt() {
         // On a durable self-suspend resume the note frames the whole turn, so it
@@ -8145,14 +8028,12 @@ mod tests {
         );
         assert_eq!(prompt, "NOTE\n\nA\n\nB\n\nside\n\npush");
     }
-
     #[test]
     fn absent_self_suspend_note_is_omitted() {
         // A normal (non-suspended) resume passes no note and is unchanged.
         let prompt = assemble_resume_prompt(None, None, "B", None, None);
         assert_eq!(prompt, "B");
     }
-
     /// Seed a standing node holding one open Claude session on a native thread,
     /// with a warm process bound to it so a continuation reuses that process
     /// instead of spawning a provider the test environment has no account for.
@@ -8191,7 +8072,6 @@ mod tests {
         }
         (orch, db)
     }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn queue_displacement_keeps_the_call_result_and_resumes_the_warm_session() {
         use crate::orchestrator::lifecycle::park_queue_boundary;
@@ -8280,7 +8160,6 @@ mod tests {
             Some("build succeeded")
         );
     }
-
     /// cairn/7804: with the one seat taken, moving another entry above the
     /// line seats it and displaces the running entry it pushes below. The
     /// displaced turn's batch in flight completes and keeps its result, the
@@ -8376,70 +8255,6 @@ mod tests {
             Some(RunOccupancy::ServingTurn(successor))
         );
     }
-
-    /// A node with exactly one provider request on record, at `t = 0`. Later
-    /// events are added by each test to say what does and does not refresh the
-    /// prompt-cache horizon measured from it.
-    async fn node_with_a_provider_request(
-        name: &str,
-    ) -> (Orchestrator, Arc<crate::storage::LocalDb>) {
-        let orch = test_orchestrator(migrated_test_db(name).await);
-        let db = orch.db.local.clone();
-        db.execute_script(
-            "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w','W',1,1);
-             INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
-               VALUES('p','w','P','p','/tmp/p',1,1);
-             INSERT INTO jobs(id, project_id, status, node_name, uri_segment,
-                              current_session_id, model, created_at, updated_at)
-               VALUES('j','p','blocked','builder','builder','s1','opus',1,1);
-             INSERT INTO sessions(id, job_id, backend, backend_id, status, sequence, created_at, updated_at)
-               VALUES('s1','j','claude','native-thread-1','open',1,1,1);
-             INSERT INTO runs(id, job_id, session_id, status, created_at, updated_at)
-               VALUES('r1','j','s1','live',1,1);
-             INSERT INTO events(id, run_id, session_id, sequence, timestamp, event_type, data,
-                                parent_tool_use_id, created_at, input_tokens, output_tokens)
-               VALUES('e-request','r1','s1',1,0,'assistant','{\"content\":\"working\"}',NULL,0,1200,300);",
-        )
-        .await
-        .unwrap();
-        (orch, db)
-    }
-
-    async fn node_with_a_rebuildable_prefix(
-        name: &str,
-    ) -> (Orchestrator, Arc<crate::storage::LocalDb>) {
-        let (orch, db) = node_with_a_provider_request(name).await;
-        // Eight results past `COLD_RESEED_MIN_PREFIX_BYTES` together, so a cold
-        // rebuild is priced on its ratio rather than refused on size.
-        let body = "tool output line that a resumed conversation would re-send\n".repeat(480);
-        let data = serde_json::json!({ "toolResult": body, "toolName": "run" }).to_string();
-        for index in 0..8i64 {
-            db.execute(
-                "INSERT INTO events(id, run_id, session_id, sequence, timestamp, event_type, data,
-                                    parent_tool_use_id, created_at)
-                 VALUES(?1, 'r1', 's1', ?2, 0, 'tool_result', ?3, NULL, 0)",
-                params![format!("e-tool-{index}"), index + 10, data.clone()],
-            )
-            .await
-            .unwrap();
-        }
-        (orch, db)
-    }
-
-    /// The prefix cache state this node's session is in at `now`, read the way
-    /// the continuation path reads it — through the freshness query, not a value
-    /// the test made up.
-    async fn cache_state_at(db: &Arc<crate::storage::LocalDb>, now: i64) -> PrefixCacheState {
-        prefix_cache_state(
-            ResumeBackend::from_key("claude"),
-            super::load_last_provider_request_for_session(db.clone(), "s1".to_string())
-                .await
-                .unwrap()
-                .map(|last| last.at),
-            now,
-        )
-    }
-
     /// Acceptance 3. A busy node is not a node talking to its provider. None of
     /// this reached the API, so none of it may extend the horizon.
     #[tokio::test(flavor = "current_thread")]
@@ -8466,7 +8281,6 @@ mod tests {
             "local activity extended a horizon only the provider can refresh"
         );
     }
-
     /// Acceptance 4. A request that the provider itself reported usage for — here
     /// a cache read, the cheap outcome the horizon exists to protect — moves the
     /// horizon forward.
@@ -8493,7 +8307,6 @@ mod tests {
             PrefixCacheState::Cold
         );
     }
-
     /// A sub-agent's requests run against their own prefix, so they refresh their
     /// own cache and not the parent conversation's.
     #[tokio::test(flavor = "current_thread")]
@@ -8514,178 +8327,6 @@ mod tests {
             "a sub-agent's own prefix was mistaken for the parent's"
         );
     }
-
-    /// A thread with history worth folding: eight turns, the earlier ones
-    /// carrying heavy tool output and naming a child that has since settled.
-    ///
-    /// `RECENCY_FLOOR_TURNS` keeps the last three verbatim, so turns 0..4 are
-    /// foldable — which is what gives the composition a real `source_bytes` to
-    /// price a compaction against.
-    async fn thread_with_foldable_history(
-        name: &str,
-    ) -> (Orchestrator, Arc<crate::storage::LocalDb>) {
-        let (orch, db) = node_with_a_provider_request(name).await;
-        db.execute_script(
-            "INSERT INTO threads(id, project_id, name, status, attention, created_at, updated_at)
-               VALUES('t','p','general','active','none',1,1);
-             UPDATE jobs SET thread_id = 't' WHERE id = 'j';",
-        )
-        .await
-        .unwrap();
-
-        let child_uri = "cairn://p/p/41";
-        // Heavy enough that the whole prefix clears `COLD_RESEED_MIN_PREFIX_BYTES`.
-        let body = "tool output a resumed conversation would re-send verbatim\n".repeat(480);
-        for turn in 0..8i64 {
-            let turn_id = format!("turn-{turn}");
-            db.execute(
-                "INSERT INTO turns(id, session_id, sequence, state, created_at, updated_at)
-                 VALUES(?1, 's1', ?2, 'complete', ?2, ?2)",
-                params![turn_id.clone(), turn + 1],
-            )
-            .await
-            .unwrap();
-            // The user turn names the child, so the fold reads as that child's
-            // chapter rather than undifferentiated interstitial conversation.
-            db.execute(
-                "INSERT INTO events(id, run_id, session_id, turn_id, sequence, timestamp,
-                                    event_type, data, parent_tool_use_id, created_at)
-                 VALUES(?1, 'r1', 's1', ?2, ?3, 0, 'user', ?4, NULL, 0)",
-                params![
-                    format!("e-user-{turn}"),
-                    turn_id.clone(),
-                    turn * 10 + 100,
-                    serde_json::json!({ "content": format!("check on {child_uri}") }).to_string(),
-                ],
-            )
-            .await
-            .unwrap();
-            db.execute(
-                "INSERT INTO events(id, run_id, session_id, turn_id, sequence, timestamp,
-                                    event_type, data, parent_tool_use_id, created_at)
-                 VALUES(?1, 'r1', 's1', ?2, ?3, 0, 'tool_result', ?4, NULL, 0)",
-                params![
-                    format!("e-tool-{turn}"),
-                    turn_id,
-                    turn * 10 + 101,
-                    serde_json::json!({ "toolResult": body, "toolName": "run" }).to_string(),
-                ],
-            )
-            .await
-            .unwrap();
-        }
-
-        // The child settled, which is what made those turns compactable.
-        crate::threads::compaction::mark_child_terminal(
-            &db,
-            "j",
-            &crate::threads::compaction::ChildMark {
-                child_issue_id: "child-41".to_string(),
-                child_issue_uri: child_uri.to_string(),
-                child_title: "Settled child".to_string(),
-                final_status: "merged".to_string(),
-                marked_at: 1,
-            },
-        )
-        .await
-        .unwrap();
-
-        (orch, db)
-    }
-
-    /// The trigger the most recent compaction generation recorded.
-    async fn compaction_trigger(db: &Arc<crate::storage::LocalDb>) -> Option<String> {
-        db.query_opt(
-            "SELECT trigger FROM thread_compactions WHERE job_id = 'j'
-              ORDER BY generation DESC LIMIT 1",
-            (),
-            |row| crate::storage::RowExt::text(row, 0),
-        )
-        .await
-        .unwrap()
-    }
-
-    /// Acceptance 2 on the thread path, end to end.
-    ///
-    /// This is the branch nothing else reaches: `attempt_thread_compaction`
-    /// computes its own `prefix_bytes` from the seed's construction, selects
-    /// `CompactionTrigger::Expiry`, persists a generation, and rotates with
-    /// `RotationReason::CacheExpiry`. The digest path shares the guard but none
-    /// of those effects.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_cold_thread_with_foldable_chapters_compacts() {
-        use crate::sessions::queries::get as get_session;
-
-        let (orch, db) = thread_with_foldable_history("cold-thread-compacts").await;
-        let job = super::load_job(db.clone(), "j".to_string(), "cold thread compacts")
-            .await
-            .unwrap();
-        let session = get_session(&db, "s1").await.unwrap();
-
-        // The window is measured and nowhere near full, so capacity cannot be
-        // what fires this — only the cold prefix can.
-        let occupancy = super::session_occupancy(&orch, "s1");
-        assert!(
-            !window_pressure_reached(occupancy, orch.get_settings().thread_compact_threshold),
-            "the fixture reached window pressure, so this would prove nothing: {occupancy:?}"
-        );
-
-        let now = 2 * 60 * 60;
-        let prefix_cache = cache_state_at(&db, now).await;
-        assert_eq!(prefix_cache, PrefixCacheState::Cold);
-
-        let ReseedDecision::Rebuilt(outcome, Some(decision)) = super::attempt_session_reseed(
-            &orch,
-            &db,
-            &job,
-            &session,
-            now,
-            Some("claude"),
-            prefix_cache,
-        ) else {
-            panic!("a cold thread with settled history to fold must compact, and say why");
-        };
-
-        // The seed replaced the folded turns rather than carrying them.
-        assert!(outcome.seed_content.contains(THREAD_SEED_HEADER));
-        assert_eq!(decision.decision, "digest_reseed");
-        assert_eq!(decision.cache_state, "cold");
-        assert!(decision.reseed_skipped.is_none());
-
-        // A generation was persisted, and it names expiry — the trigger whose
-        // production writer CAIRN-4618 removed and this restores.
-        assert_eq!(compaction_trigger(&db).await.as_deref(), Some("expiry"));
-
-        // The thread moved to a successor session, and the predecessor names the
-        // cause separably from a capacity compaction.
-        assert_ne!(outcome.new_session_id, "s1");
-        let replaced = get_session(&db, "s1").await.unwrap();
-        assert_eq!(
-            replaced.terminal_reason.as_deref(),
-            Some("rotated_cache_expiry")
-        );
-        assert_eq!(
-            db.query_opt(
-                "SELECT current_session_id FROM jobs WHERE id = 'j'",
-                (),
-                |row| crate::storage::RowExt::text(row, 0)
-            )
-            .await
-            .unwrap()
-            .as_deref(),
-            Some(outcome.new_session_id.as_str())
-        );
-
-        // Acceptance 6: the boundary says a rebuild happened, with a real size.
-        let raw = SessionBoundary::digest_reseed("claude".into(), outcome.seed_content.len())
-            .with_cache(Some(decision))
-            .raw();
-        assert_eq!(raw["kind"], "digest_reseed");
-        assert!(raw["seedBytes"].as_u64().unwrap() > 0);
-        assert_eq!(raw["cacheState"], "cold");
-        assert!(raw["reseedSkipped"].is_null());
-    }
-
     /// What the node's session looks like after something ran: how many there
     /// are, and the id and native thread of the one the job is on.
     async fn session_state(db: &crate::storage::LocalDb) -> (i64, Option<String>, Option<String>) {
@@ -8702,7 +8343,6 @@ mod tests {
         .unwrap()
         .unwrap()
     }
-
     /// An ordinary reply, driven all the way through the real launch path rather
     /// than through the rotation decision alone, so a rotation anywhere in
     /// `continue_job_impl` would show up here (CAIRN-4618).
@@ -8802,600 +8442,6 @@ mod tests {
         );
     }
 
-    /// A passive wake: no user message, the suppressed-event shape the wake path
-    /// uses. This drives `continue_job_launch_locked_for_recovery`, which is not a
-    /// test-only door — it is the exact entry point a watchdog successor and the
-    /// stranded-jobs sweep launch through. So this is also the end-to-end proof
-    /// that a recovery successor lands on the session it was recovering rather
-    /// than a replacement, which is what `needs_fresh_session` used to guarantee
-    /// it would not (CAIRN-4618).
-    ///
-    /// A passive wake on a warm process writes no event for its turn, so the
-    /// launch has to report the turn it opened. The positive witness below is that
-    /// it did, and that the warm process is serving exactly that turn; without it
-    /// the session assertions would also pass for a wake that never landed.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_passive_wake_launch_leaves_the_session_alone() {
-        use super::{continue_job_launch_locked_for_recovery, RecoveryContinuation, ResumeContext};
-
-        let (orch, db) = standing_node("standing-node-wake").await;
-        let before = session_state(&db).await;
-        let launch_lock = orch.job_launch_lock("j");
-        let launch_guard = launch_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-        let launch = continue_job_launch_locked_for_recovery(
-            &orch,
-            "j",
-            Some(ResumeContext {
-                suppress_user_event: true,
-                suppress_self_suspend_note: true,
-                ..ResumeContext::default()
-            }),
-            launch_guard,
-        )
-        .unwrap();
-
-        assert_eq!(session_state(&db).await, before);
-        assert_eq!(before.1.as_deref(), Some("s1"));
-        assert_eq!(before.2.as_deref(), Some("native-thread-1"));
-        let RecoveryContinuation::Started { run, turn_id } = launch else {
-            panic!("a wake on a warm process starts there, got {launch:?}");
-        };
-        assert_eq!(run.id, "r1", "the wake lands on the warm process's run");
-        assert_eq!(
-            orch.process_state.get_occupancy("r1"),
-            Some(RunOccupancy::ServingTurn(turn_id)),
-            "the warm process must be serving the turn the launch reported"
-        );
-    }
-
-    /// The standing-thread canary (CAIRN-4618).
-    ///
-    /// A long-lived node takes turn after turn over days, going quiet between
-    /// them. This drives the one function on the continuation path that is
-    /// allowed to replace a session, thirty times, across a clock that advances
-    /// two hours per cycle and a transcript that grows every cycle — and asserts
-    /// that after all of it there is still exactly one session row, still open,
-    /// still the job's current one, still carrying the same native `backend_id`.
-    ///
-    /// Each cycle records the wake's own provider request and then goes quiet for
-    /// half an hour, which is what an ordinary standing thread does: it keeps
-    /// talking to the provider, so its prefix never leaves the cache-readable
-    /// window and there is nothing to price. Under the old staleness rule every
-    /// one of those cycles was a rotation anyway — that is how the reference
-    /// install's outlier reached 78 sessions on one job. The number to watch here
-    /// is not that the assertions pass but that `sessions` stays at 1.
-    ///
-    /// Its sibling, `a_cold_prefix_is_priced_before_it_replaces_a_conversation`,
-    /// covers the other half: what happens once the thread does go quiet past the
-    /// horizon.
-    ///
-    /// The rotation that IS supposed to happen is the last step, written out
-    /// explicitly: once the provider reports the window nearly full, the session
-    /// is rebuilt. Expected rotations are test steps; there is no tolerated
-    /// background churn for an idle session to hide in.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_standing_session_takes_thirty_continuations_without_rotating() {
-        use crate::sessions::queries::get as get_session;
-        use crate::storage::RowExt;
-
-        let orch = test_orchestrator(migrated_test_db("standing-thread-canary").await);
-        let db = orch.db.local.clone();
-        db.execute_script(
-            "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w','W',1,1);
-             INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
-               VALUES('p','w','P','p','/tmp/p',1,1);
-             INSERT INTO jobs(id, project_id, status, node_name, uri_segment,
-                              current_session_id, model, created_at, updated_at)
-               VALUES('j','p','blocked','builder','builder','s1','opus',1,1);
-             INSERT INTO sessions(id, job_id, backend, backend_id, status, sequence, created_at, updated_at)
-               VALUES('s1','j','claude','native-thread-1','open',1,1,1);
-             INSERT INTO runs(id, job_id, session_id, status, created_at, updated_at)
-               VALUES('r1','j','s1','live',1,1);",
-        )
-        .await
-        .unwrap();
-
-        // A warm process bound to this session, so each continuation reuses it
-        // instead of spawning a provider the test environment has no account for.
-        // Reuse is the ordinary warm path, and it is the path a standing thread
-        // actually takes between wakes.
-        {
-            let mut processes = orch.process_state.processes.lock().unwrap();
-            let mut handle = RunHandle::new(
-                Arc::new(Mutex::new(None)),
-                Arc::new(Mutex::new(Some(
-                    cairn_models::session::claude::ClaudeControl::boxed(Box::new(Vec::<u8>::new())),
-                ))),
-                Some("s1".to_string()),
-                Some("j".to_string()),
-            );
-            handle.transition_to_warm();
-            handle.model = Some("opus".to_string());
-            handle.backend = Some("claude".to_string());
-            processes.register("r1".to_string(), handle);
-        }
-
-        let original = {
-            let session = get_session(&db, "s1").await.unwrap();
-            (session.id.clone(), session.backend_id.clone())
-        };
-
-        // A reading the provider actually took, comfortably below the threshold.
-        // Without one, "no rebuild" would be the absence of evidence rather than a
-        // decision, and the canary would pass on a session nobody could measure.
-        let occupancy = |used: i64| crate::models::ContextTokenState {
-            run_id: "r1".to_string(),
-            session_id: Some("s1".to_string()),
-            backend: "claude".to_string(),
-            model: Some("opus".to_string()),
-            used_tokens: used,
-            context_window: Some(200_000),
-            auto_compact_limit: None,
-            reasoning_tokens: None,
-            last_output_tokens: None,
-            captured_at: 1,
-            estimate: false,
-        };
-        orch.store_context_token_snapshot(occupancy(20_000));
-
-        let job = super::load_job(db.clone(), "j".to_string(), "standing-thread canary")
-            .await
-            .unwrap();
-
-        let identity = |db: Arc<crate::storage::LocalDb>| async move {
-            let session = get_session(&db, "s1").await.unwrap();
-            (session.id.clone(), session.backend_id.clone())
-        };
-
-        let mut now = 1_000_000_i64;
-        for cycle in 0..30 {
-            // The wake's own provider request, carrying the usage the provider
-            // reported for it. Token columns are what mark it as provider
-            // traffic, and provider traffic is the only thing that refreshes a
-            // prompt cache.
-            db.execute(
-                "INSERT INTO events(id, run_id, session_id, sequence, timestamp, event_type, data, created_at, input_tokens, output_tokens)
-                 VALUES(?1, 'r1', 's1', ?2, ?3, 'assistant', '{}', ?3, 1200, 300)",
-                params![format!("e{cycle}"), cycle as i64, now],
-            )
-            .await
-            .unwrap();
-
-            let session = get_session(&db, "s1").await.unwrap();
-            let prefix_cache = prefix_cache_state(
-                ResumeBackend::from_key(&session.backend),
-                super::load_last_provider_request_for_session(db.clone(), "s1".to_string())
-                    .await
-                    .unwrap()
-                    .map(|last| last.at),
-                now,
-            );
-            assert_eq!(
-                prefix_cache,
-                PrefixCacheState::Warm,
-                "cycle {cycle} let a thread that just talked to the provider read as cold"
-            );
-            // How this session continues.
-            assert_eq!(
-                decide_continue_action(
-                    &session.backend,
-                    session.backend_id.as_deref(),
-                    Some("claude"),
-                    prefix_cache,
-                    false
-                ),
-                ContinueAction::MaybeReseed,
-                "cycle {cycle} changed how this session continues"
-            );
-            // And the only step on that path that can replace it.
-            assert!(
-                matches!(
-                    super::attempt_session_reseed(
-                        &orch,
-                        &db,
-                        &job,
-                        &session,
-                        now,
-                        Some("claude"),
-                        prefix_cache
-                    ),
-                    ReseedDecision::NativeResume(None)
-                ),
-                "cycle {cycle} rebuilt a session whose window was never measured as full"
-            );
-
-            assert_eq!(
-                identity(db.clone()).await,
-                original,
-                "cycle {cycle} moved the session or its native thread"
-            );
-
-            // The node goes quiet for half an hour between turns — well inside
-            // the hour Claude keeps the prefix cache-readable.
-            now += 30 * 60;
-        }
-
-        let sessions = db
-            .query_opt(
-                "SELECT COUNT(*) FROM sessions WHERE job_id = 'j'",
-                (),
-                |row| row.i64(0),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            sessions,
-            Some(1),
-            "thirty continuations over seventy simulated hours minted a replacement conversation"
-        );
-        assert_eq!(
-            db.query_opt(
-                "SELECT current_session_id FROM jobs WHERE id = 'j'",
-                (),
-                |row| row.text(0)
-            )
-            .await
-            .unwrap()
-            .as_deref(),
-            Some("s1")
-        );
-
-        // The expected rotation, as an explicit step. Nothing about the session
-        // changed except the one thing that is allowed to move it: the provider
-        // now reports the window nearly full.
-        orch.store_context_token_snapshot(occupancy(190_000));
-        let session = get_session(&db, "s1").await.unwrap();
-        let ReseedDecision::Rebuilt(rebuilt, decision) = super::attempt_session_reseed(
-            &orch,
-            &db,
-            &job,
-            &session,
-            now,
-            Some("claude"),
-            PrefixCacheState::Warm,
-        ) else {
-            panic!("a session at 95% of its window must give something up");
-        };
-        assert_ne!(rebuilt.new_session_id, "s1");
-        // Window pressure chose this, so no cache reading is recorded on it. The
-        // boundary a capacity rebuild emits is byte-identical to what it has
-        // always been — a `cacheState` here would attribute the rebuild to an
-        // economic decision that never happened.
-        assert!(
-            decision.is_none(),
-            "a window-pressure rebuild recorded a cache decision: {decision:?}"
-        );
-        let raw = SessionBoundary::digest_reseed("claude".into(), rebuilt.seed_content.len())
-            .with_cache(decision)
-            .raw();
-        assert_eq!(raw["kind"], "digest_reseed");
-        for economics in [
-            "decision",
-            "cacheState",
-            "reseedSkipped",
-            "prefixBytes",
-            "candidateSeedBytes",
-            "savingsThreshold",
-        ] {
-            assert!(
-                raw.get(economics).is_none(),
-                "capacity boundary grew a `{economics}` field"
-            );
-        }
-        assert_eq!(
-            db.query_opt(
-                "SELECT current_session_id FROM jobs WHERE id = 'j'",
-                (),
-                |row| row.text(0)
-            )
-            .await
-            .unwrap()
-            .as_deref(),
-            Some(rebuilt.new_session_id.as_str()),
-            "the measured rebuild did not become the job's session"
-        );
-    }
-
-    /// A cold prefix on a session with almost nothing behind it. The rebuild
-    /// would send MORE than the conversation it replaces — the framing header
-    /// alone outweighs the transcript — so the conversation is kept, and the
-    /// refusal is recorded with the numbers that produced it.
-    ///
-    /// This is the case CAIRN-4618 was right about, reached now by measurement
-    /// rather than by refusing to look.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_cold_prefix_is_priced_before_it_replaces_a_conversation() {
-        use crate::sessions::queries::get as get_session;
-        use crate::storage::RowExt;
-
-        let (orch, db) = node_with_a_provider_request("cold-prefix-priced").await;
-        let job = super::load_job(db.clone(), "j".to_string(), "cold prefix")
-            .await
-            .unwrap();
-        let session = get_session(&db, "s1").await.unwrap();
-
-        // Two hours on, with no provider request since the first.
-        let now = 2 * 60 * 60;
-        let prefix_cache = cache_state_at(&db, now).await;
-        assert_eq!(prefix_cache, PrefixCacheState::Cold);
-        // A cold Claude session is sent to be priced rather than resumed blind.
-        assert_eq!(
-            decide_continue_action(
-                &session.backend,
-                session.backend_id.as_deref(),
-                Some("claude"),
-                prefix_cache,
-                false
-            ),
-            ContinueAction::MaybeReseed
-        );
-
-        let ReseedDecision::NativeResume(Some(decision)) = super::attempt_session_reseed(
-            &orch,
-            &db,
-            &job,
-            &session,
-            now,
-            Some("claude"),
-            prefix_cache,
-        ) else {
-            panic!("a rebuild that saves nothing must keep the conversation and say why");
-        };
-
-        assert_eq!(decision.decision, "native_resume");
-        assert_eq!(decision.cache_state, "cold");
-        assert_eq!(decision.reseed_skipped, Some("insufficient_savings"));
-        assert!(
-            decision.candidate_seed_bytes > decision.prefix_bytes,
-            "the refusal must carry the measurement it refused on: {decision:?}"
-        );
-
-        // Nothing moved. Same session, same native handle, one row.
-        let after = get_session(&db, "s1").await.unwrap();
-        assert_eq!(after.backend_id.as_deref(), Some("native-thread-1"));
-        assert_eq!(
-            db.query_opt(
-                "SELECT COUNT(*) FROM sessions WHERE job_id = 'j'",
-                (),
-                |row| row.i64(0)
-            )
-            .await
-            .unwrap(),
-            Some(1)
-        );
-        assert_eq!(
-            db.query_opt(
-                "SELECT current_session_id FROM jobs WHERE id = 'j'",
-                (),
-                |row| row.text(0)
-            )
-            .await
-            .unwrap()
-            .as_deref(),
-            Some("s1")
-        );
-
-        // Acceptance 6: the boundary the caller builds from this decision says
-        // native resume, and carries the refusal as detail rather than as a kind.
-        let raw = SessionBoundary::native_resume(Some("opus"), Some("claude"))
-            .with_cache(Some(decision))
-            .raw();
-        assert_eq!(raw["kind"], "native_resume_new_process");
-        assert!(raw["seedBytes"].is_null());
-        assert_eq!(raw["decision"], "native_resume");
-        assert_eq!(raw["cacheState"], "cold");
-        assert_eq!(raw["reseedSkipped"], "insufficient_savings");
-        assert_eq!(raw["savingsThreshold"], 0.5);
-    }
-
-    /// A coordinator on issue 7 whose `turns` turns each weigh about 1,300
-    /// tokens, on a Claude session `s1` with run `r1`. The newest reply carries
-    /// `NEWEST_TURN_MARKER`.
-    async fn long_running_node(
-        name: &str,
-        turns: i64,
-    ) -> (Orchestrator, Arc<crate::storage::LocalDb>) {
-        let orch = test_orchestrator(migrated_test_db(name).await);
-        let db = orch.db.local.clone();
-        db.execute_script(
-            "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w','W',1,1);
-             INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
-               VALUES('p','w','P','p','/tmp/p',1,1);
-             INSERT INTO issues(id, project_id, number, title, status, attention, created_at, updated_at)
-               VALUES('i','p',7,'Port the parser','active','none',1,1);
-             INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq)
-               VALUES('e','recipe','i','p','running',1,1);
-             INSERT INTO jobs(id, execution_id, issue_id, project_id, status, node_name, uri_segment,
-                              current_session_id, model, created_at, updated_at)
-               VALUES('j','e','i','p','blocked','coordinator','coordinator','s1','opus',1,1);
-             INSERT INTO sessions(id, job_id, backend, backend_id, status, sequence, created_at, updated_at)
-               VALUES('s1','j','claude','native-thread-1','open',1,1,1);
-             INSERT INTO runs(id, job_id, issue_id, session_id, status, created_at, updated_at)
-               VALUES('r1','j','i','s1','exited',1,1);",
-        )
-        .await
-        .unwrap();
-        let body = "analysis of the parser module and its callers ".repeat(60);
-        for sequence in 1..=turns {
-            let turn_id = format!("t{sequence}");
-            db.execute(
-                "INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, start_reason, created_at, updated_at)
-                 VALUES (?1,'s1','r1','j',?2,'complete','follow_up',?2,?2)",
-                params![turn_id.as_str(), sequence],
-            )
-            .await
-            .unwrap();
-            let reply = if sequence == turns {
-                format!("NEWEST_TURN_MARKER {body}")
-            } else {
-                format!("Reply {sequence}. {body}")
-            };
-            for (offset, kind, content) in [
-                (0, "user", format!("Step {sequence}: carry on. {body}")),
-                (1, "assistant", reply),
-            ] {
-                db.execute(
-                    "INSERT INTO events(id, run_id, session_id, sequence, timestamp, event_type, data, created_at, turn_id)
-                     VALUES (?1,'r1','s1',?2,?2,?3,?4,?2,?5)",
-                    params![
-                        format!("e{sequence}-{kind}"),
-                        sequence * 10 + offset,
-                        kind,
-                        serde_json::json!({ "content": content }).to_string(),
-                        turn_id.as_str()
-                    ],
-                )
-                .await
-                .unwrap();
-            }
-        }
-        (orch, db)
-    }
-
-    fn occupancy_of(session_id: &str, used: i64, window: i64) -> crate::models::ContextTokenState {
-        crate::models::ContextTokenState {
-            run_id: "r1".to_string(),
-            session_id: Some(session_id.to_string()),
-            backend: "claude".to_string(),
-            model: Some("opus".to_string()),
-            used_tokens: used,
-            context_window: Some(window),
-            auto_compact_limit: None,
-            reasoning_tokens: None,
-            last_output_tokens: None,
-            captured_at: 1,
-            estimate: false,
-        }
-    }
-
-    async fn session_count(db: &Arc<crate::storage::LocalDb>) -> i64 {
-        use crate::storage::RowExt;
-        db.query_one(
-            "SELECT COUNT(*) FROM sessions WHERE job_id = 'j'",
-            (),
-            |row| row.i64(0),
-        )
-        .await
-        .unwrap()
-    }
-
-    /// A window rotation whose seed would open the successor at or above the
-    /// trigger only buys the next rotation, so it is refused: no rotation, the
-    /// session untouched, and a visible record naming both sizes.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_window_rotation_that_would_not_relieve_pressure_is_refused() {
-        use crate::sessions::queries::get as get_session;
-
-        let (orch, db) = long_running_node("node-window-refused", 40).await;
-        // A window far smaller than the seed budget: the misconfiguration the
-        // guard exists for.
-        let window = 5_000;
-        orch.store_context_token_snapshot(occupancy_of("s1", 4_500, window));
-        let job = super::load_job(db.clone(), "j".to_string(), "refused rotation")
-            .await
-            .unwrap();
-        let session = get_session(&db, "s1").await.unwrap();
-
-        assert!(matches!(
-            super::attempt_session_reseed(
-                &orch,
-                &db,
-                &job,
-                &session,
-                0,
-                Some("claude"),
-                PrefixCacheState::Warm,
-            ),
-            ReseedDecision::NativeResume(None)
-        ));
-
-        assert_eq!(session_count(&db).await, 1);
-        let after = get_session(&db, "s1").await.unwrap();
-        assert_eq!(after.backend_id.as_deref(), Some("native-thread-1"));
-        assert_eq!(
-            db.query_opt_text("SELECT current_session_id FROM jobs WHERE id = 'j'", ())
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("s1")
-        );
-        let record = db
-            .query_opt_text(
-                "SELECT data FROM events WHERE session_id = 's1' AND event_type = 'system:message'",
-                (),
-            )
-            .await
-            .unwrap()
-            .expect("the refusal is recorded on the session");
-        assert!(record.contains("window_rotation_refused"), "{record}");
-        assert!(record.contains("\"windowTokens\":5000"), "{record}");
-        assert!(record.contains("\"seedTokens\":"), "{record}");
-    }
-
-    /// A thread whose window is running out compacts for capacity, and records
-    /// no cache reading for it — the same rule the ordinary node follows, on the
-    /// path that has its own trigger and rotation reason.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_thread_compacting_for_capacity_records_no_cache_decision() {
-        use crate::sessions::queries::get as get_session;
-
-        let (orch, db) = thread_with_foldable_history("thread-capacity-no-cache-decision").await;
-        orch.store_context_token_snapshot(crate::models::ContextTokenState {
-            run_id: "r1".to_string(),
-            session_id: Some("s1".to_string()),
-            backend: "claude".to_string(),
-            model: Some("opus".to_string()),
-            used_tokens: 190_000,
-            context_window: Some(200_000),
-            auto_compact_limit: None,
-            reasoning_tokens: None,
-            last_output_tokens: None,
-            captured_at: 1,
-            estimate: false,
-        });
-
-        let job = super::load_job(db.clone(), "j".to_string(), "thread capacity")
-            .await
-            .unwrap();
-        let session = get_session(&db, "s1").await.unwrap();
-
-        // Warm prefix, full window: capacity is the only thing choosing this.
-        let ReseedDecision::Rebuilt(outcome, decision) = super::attempt_session_reseed(
-            &orch,
-            &db,
-            &job,
-            &session,
-            0,
-            Some("claude"),
-            PrefixCacheState::Warm,
-        ) else {
-            panic!("a thread at 95% of its window must give something up");
-        };
-        assert_ne!(outcome.new_session_id, "s1");
-        assert!(
-            decision.is_none(),
-            "a capacity compaction recorded a cache decision: {decision:?}"
-        );
-
-        // And it is still a capacity compaction end to end, not an expiry one.
-        assert_eq!(
-            compaction_trigger(&db).await.as_deref(),
-            Some("capacity"),
-            "the generation named the wrong trigger"
-        );
-        assert_eq!(
-            get_session(&db, "s1")
-                .await
-                .unwrap()
-                .terminal_reason
-                .as_deref(),
-            Some("rotated_compaction")
-        );
-    }
-
     /// A provider compaction on a thread's session bypassed the thread's arc,
     /// and says so naming the job and how full the window was; on an ordinary
     /// node it is the provider doing its job, and says nothing.
@@ -9448,81 +8494,54 @@ mod tests {
         assert!(warning.contains("arc was not carried forward"), "{warning}");
     }
 
-    /// A thread pays for a rebuild in its own reasoning, and a thread with
-    /// nothing settled to fold has nothing to show for it.
+    /// A passive wake: no user message, the suppressed-event shape the wake path
+    /// uses. This drives `continue_job_launch_locked_for_recovery`, which is not a
+    /// test-only door — it is the exact entry point a watchdog successor and the
+    /// stranded-jobs sweep launch through. So this is also the end-to-end proof
+    /// that a recovery successor lands on the session it was recovering rather
+    /// than a replacement, which is what `needs_fresh_session` used to guarantee
+    /// it would not (CAIRN-4618).
     ///
-    /// This is refused on continuity rather than on price, and the distinction
-    /// matters: on a tool-heavy transcript the seed's digest projection can be
-    /// under half the verbatim prefix even when the composition folds *nothing*,
-    /// so the ratio test alone would have rotated a thread that reclaimed no
-    /// history at all. Hence a separate reason, and a separate assertion.
+    /// A passive wake on a warm process writes no event for its turn, so the
+    /// launch has to report the turn it opened. The positive witness below is that
+    /// it did, and that the warm process is serving exactly that turn; without it
+    /// the session assertions would also pass for a wake that never landed.
     #[tokio::test(flavor = "current_thread")]
-    async fn a_cold_thread_with_nothing_foldable_keeps_its_conversation() {
-        use crate::sessions::queries::get as get_session;
+    async fn a_passive_wake_launch_leaves_the_session_alone() {
+        use super::{continue_job_launch_locked_for_recovery, RecoveryContinuation, ResumeContext};
 
-        let (orch, db) = node_with_a_provider_request("cold-thread-nothing-foldable").await;
-        // Make this session a thread's, which is what routes it to compaction
-        // rather than the whole-transcript digest.
-        db.execute_script(
-            "INSERT INTO threads(id, project_id, name, status, attention, created_at, updated_at)
-               VALUES('t','p','general','active','none',1,1);
-             UPDATE jobs SET thread_id = 't' WHERE id = 'j';",
-        )
-        .await
-        .unwrap();
-        assert!(
-            super::thread_compaction_capability(&db, "j").is_enabled(),
-            "the fixture no longer models a thread, so this asserts nothing"
-        );
+        let (orch, db) = standing_node("standing-node-wake").await;
+        let before = session_state(&db).await;
+        let launch_lock = orch.job_launch_lock("j");
+        let launch_guard = launch_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        let job = super::load_job(db.clone(), "j".to_string(), "cold thread")
-            .await
-            .unwrap();
-        let session = get_session(&db, "s1").await.unwrap();
-        let now = 2 * 60 * 60;
-        let prefix_cache = cache_state_at(&db, now).await;
-        assert_eq!(prefix_cache, PrefixCacheState::Cold);
-
-        let ReseedDecision::NativeResume(Some(decision)) = super::attempt_session_reseed(
+        let launch = continue_job_launch_locked_for_recovery(
             &orch,
-            &db,
-            &job,
-            &session,
-            now,
-            Some("claude"),
-            prefix_cache,
-        ) else {
-            panic!("a thread with nothing settled to fold must keep its conversation and say why");
+            "j",
+            Some(ResumeContext {
+                suppress_user_event: true,
+                suppress_self_suspend_note: true,
+                ..ResumeContext::default()
+            }),
+            launch_guard,
+        )
+        .unwrap();
+
+        assert_eq!(session_state(&db).await, before);
+        assert_eq!(before.1.as_deref(), Some("s1"));
+        assert_eq!(before.2.as_deref(), Some("native-thread-1"));
+        let RecoveryContinuation::Started { run, turn_id } = launch else {
+            panic!("a wake on a warm process starts there, got {launch:?}");
         };
-
-        assert_eq!(decision.decision, "native_resume");
-        assert_eq!(decision.cache_state, "cold");
-        assert_eq!(decision.reseed_skipped, Some("nothing_to_fold"));
-        assert!(
-            decision.prefix_bytes.is_none() && decision.candidate_seed_bytes.is_none(),
-            "a continuity refusal carried a price it was not decided on: {decision:?}"
-        );
-
-        // The thread stayed where it was, and no compaction generation was
-        // written for an attempt that never rotated.
-        assert!(compaction_trigger(&db).await.is_none());
+        assert_eq!(run.id, "r1", "the wake lands on the warm process's run");
         assert_eq!(
-            get_session(&db, "s1").await.unwrap().status,
-            crate::models::SessionStatus::Open
-        );
-        assert_eq!(
-            db.query_opt(
-                "SELECT current_session_id FROM jobs WHERE id = 'j'",
-                (),
-                |row| crate::storage::RowExt::text(row, 0)
-            )
-            .await
-            .unwrap()
-            .as_deref(),
-            Some("s1")
+            orch.process_state.get_occupancy("r1"),
+            Some(RunOccupancy::ServingTurn(turn_id)),
+            "the warm process must be serving the turn the launch reported"
         );
     }
-
     #[tokio::test(flavor = "current_thread")]
     async fn rotation_refuses_a_claimed_launch_before_changing_the_session() {
         let (orch, db) = node_with_a_provider_request("rotation-claimed-launch").await;
@@ -9582,7 +8601,6 @@ mod tests {
             "rotation can proceed after the preparation claim ends"
         );
     }
-
     #[tokio::test(flavor = "current_thread")]
     async fn rotation_refuses_a_durable_queued_launch_and_promotion_uses_the_open_session() {
         let (orch, db) = node_with_a_rebuildable_prefix("rotation-queued-launch").await;
@@ -9712,7 +8730,6 @@ mod tests {
             crate::models::SessionStatus::Open
         );
     }
-
     #[tokio::test(flavor = "current_thread")]
     async fn rotation_refuses_a_team_launch_from_the_runner_local_ledger() {
         let (_replica_orch, replica) = node_with_a_provider_request("rotation-team-replica").await;
@@ -9784,7 +8801,6 @@ mod tests {
             Some("s1")
         );
     }
-
     #[tokio::test(flavor = "current_thread")]
     async fn rotation_release_failure_keeps_the_process_session_and_successor_unchanged() {
         let (orch, db) = standing_node("rotation-release-failure").await;
@@ -9911,74 +8927,6 @@ mod tests {
             Some("released")
         );
     }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn next_delivery_after_the_lifetime_sweep_takes_the_cold_reseed_path() {
-        let (orch, db) = node_with_a_rebuildable_prefix("cold-after-lifetime-sweep").await;
-        // The injected fixture clock is zero; the provider last saw this prefix
-        // two hours earlier, independent of wall-clock execution time.
-        db.execute(
-            "UPDATE events SET created_at=-7200 WHERE id='e-request'",
-            (),
-        )
-        .await
-        .unwrap();
-        orch.process_state
-            .register_process("r1".into(), RunHandle::test_handle(Some("s1"), Some("j")))
-            .unwrap();
-        orch.process_state.transition_to_warm("r1");
-        assert!(orch.process_state.is_warm("r1"));
-        crate::orchestrator::lifecycle::sweep_process_lifetimes(&orch);
-        assert!(!orch.process_state.has_process("r1").unwrap_or(false));
-        assert_eq!(
-            db.query_opt_text(
-                "SELECT status || ':' || exit_reason FROM runs WHERE id='r1'",
-                ()
-            )
-            .await
-            .unwrap()
-            .as_deref(),
-            Some("exited:cache_horizon_idle")
-        );
-
-        let session = crate::sessions::queries::get(&db, "s1").await.unwrap();
-        let job = super::load_job(db.clone(), "j".into(), "after lifetime sweep")
-            .await
-            .unwrap();
-        assert!(orch.process_state.find_warm_by_session("s1").is_none());
-        let now = orch.services.clock.now();
-        let prefix = cache_state_at(&db, now).await;
-        assert_eq!(prefix, PrefixCacheState::Cold);
-        assert_eq!(
-            decide_continue_action(
-                "claude",
-                Some("native-thread-1"),
-                Some("claude"),
-                prefix,
-                false
-            ),
-            ContinueAction::MaybeReseed
-        );
-        let launch_lock = orch.job_launch_lock("j");
-        let reseed = {
-            let _guard = launch_lock.lock().unwrap();
-            super::attempt_session_reseed(&orch, &db, &job, &session, now, Some("claude"), prefix)
-        };
-        let ReseedDecision::Rebuilt(outcome, Some(decision)) = reseed else {
-            panic!("the next delivery must rebuild a cold prefix when the seed pays");
-        };
-        assert_ne!(outcome.new_session_id, "s1");
-        assert_eq!(decision.cache_state, "cold");
-        assert_eq!(
-            crate::sessions::queries::get(&db, "s1")
-                .await
-                .unwrap()
-                .terminal_reason
-                .as_deref(),
-            Some("rotated_cache_expiry")
-        );
-    }
-
     /// Break every later read of the transcript: the `events` table is gone, so
     /// any load of a job's history fails rather than returning rows.
     async fn make_the_transcript_unreadable(db: &Arc<crate::storage::LocalDb>) {
@@ -9992,7 +8940,6 @@ mod tests {
         .await
         .unwrap();
     }
-
     /// A cold prefix whose transcript cannot be read is not rebuilt: there is no
     /// baseline to price against, so the session stays open and nothing rotates.
     #[tokio::test(flavor = "current_thread")]
@@ -10038,184 +8985,6 @@ mod tests {
             "no successor session may exist"
         );
     }
-
-    /// A job held at a provider limit and failed over: the session is now pinned
-    /// to `acct-b`, while its last provider request, seconds ago, ran on
-    /// `acct-a`. The held turn issued a tool call whose result is on record; a
-    /// `heavy` transcript carries enough tool output for a digest to pay.
-    async fn failed_over_node(
-        name: &str,
-        heavy: bool,
-    ) -> (Orchestrator, Arc<crate::storage::LocalDb>) {
-        let orch = test_orchestrator(migrated_test_db(name).await);
-        let db = orch.db.local.clone();
-        let now = orch.services.clock.now();
-        db.execute_script(
-            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
-             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','w','P','p','/tmp/p',1,1);
-             INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at) VALUES('i','p',1,'I','active',1,1);
-             INSERT INTO jobs(id,project_id,issue_id,status,node_name,uri_segment,current_session_id,model,created_at,updated_at)
-               VALUES('j','p','i','running','builder','builder','s1','opus',1,1);
-             INSERT INTO sessions(id,job_id,backend,backend_id,account_id,status,sequence,created_at,updated_at)
-               VALUES('s1','j','claude','native-thread-1','acct-b','open',1,1,1);
-             INSERT INTO runs(id,job_id,session_id,account_id,status,start_mode,created_at,updated_at)
-               VALUES('r1','j','s1','acct-a','exited','resume',1,1);
-             INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,yield_reason,start_reason,created_at,updated_at)
-               VALUES('held','s1','r1','j',1,'yielded','provider_limit','initial',1,1);
-             INSERT INTO turns(id,session_id,job_id,sequence,predecessor_id,state,start_reason,created_at,updated_at)
-               VALUES('successor','s1','j',2,'held','pending','wait_resolved',1,1);
-             UPDATE jobs SET current_turn_id='successor' WHERE id='j';",
-        )
-        .await
-        .unwrap();
-        let at = now - 5;
-        let call = serde_json::json!({
-            "content": "Reading the failing check first.",
-            "toolUses": [{"id": "tu-held", "name": "run", "input": {"command": "bun run check:held-turn-marker"}}],
-        });
-        let body = if heavy {
-            // On its own past `COLD_RESEED_MIN_PREFIX_BYTES`, so the rebuild is
-            // priced on its ratio rather than refused on size.
-            "held-turn tool output a resumed conversation would re-send\n".repeat(3_000)
-        } else {
-            "held-turn tool output\n".to_string()
-        } + "Exit code: 0";
-        let result =
-            serde_json::json!({"toolResult": body, "toolName": "run", "toolUseId": "tu-held"});
-        let rows = [
-            (
-                "e-user",
-                "user",
-                serde_json::json!({"content": "fix the failing check"}),
-                None,
-            ),
-            ("e-call", "assistant", call, Some(1200)),
-            ("e-result", "tool_result", result.clone(), None),
-        ];
-        for (sequence, (id, kind, data, tokens)) in rows.into_iter().enumerate() {
-            db.execute(
-                "INSERT INTO events(id, run_id, session_id, turn_id, sequence, timestamp, event_type, data,
-                                    parent_tool_use_id, created_at, input_tokens, output_tokens)
-                 VALUES(?1, 'r1', 's1', 'held', ?2, ?3, ?4, ?5, NULL, ?3, ?6, ?6)",
-                params![id, sequence as i64, at, kind, data.to_string(), tokens],
-            )
-            .await
-            .unwrap();
-        }
-        if heavy {
-            for index in 0..8i64 {
-                db.execute(
-                    "INSERT INTO events(id, run_id, session_id, turn_id, sequence, timestamp, event_type, data,
-                                        parent_tool_use_id, created_at)
-                     VALUES(?1, 'r1', 's1', 'held', ?2, ?3, 'tool_result', ?4, NULL, ?3)",
-                    params![format!("e-bulk-{index}"), index + 10, at, result.to_string()],
-                )
-                .await
-                .unwrap();
-            }
-        }
-        (orch, db)
-    }
-
-    fn hold_resolution(answers_open_tool_call: bool) -> super::ResumeContext {
-        super::ResumeContext {
-            preclaimed_successor_turn_id: Some("successor".to_string()),
-            suppress_user_event: true,
-            suppress_self_suspend_note: true,
-            answers_open_tool_call,
-            ..Default::default()
-        }
-    }
-
-    async fn session_boundaries(db: &crate::storage::LocalDb) -> Vec<serde_json::Value> {
-        db.query_all(
-            "SELECT data FROM events WHERE event_type = 'system:session_boundary' ORDER BY created_at, sequence",
-            (),
-            |row| crate::storage::RowExt::text(row, 0),
-        )
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|data| serde_json::from_str::<serde_json::Value>(&data).unwrap()["raw"].clone())
-        .collect()
-    }
-
-    async fn current_session(db: &crate::storage::LocalDb) -> String {
-        db.query_opt_text("SELECT current_session_id FROM jobs WHERE id = 'j'", ())
-            .await
-            .unwrap()
-            .unwrap()
-    }
-
-    /// Acceptance 1. The account moved seconds after the last request, so the
-    /// prefix reads cold on the new organization, the resolution of the hold
-    /// takes the digest, and exactly one boundary names why. With the account
-    /// comparison removed, or with the blanket owned-wait guard restored, this
-    /// resumes natively instead.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_failover_resume_reseeds_from_the_digest_when_it_pays() {
-        let (orch, db) = failed_over_node("failover-reseeds", true).await;
-        super::continue_job_impl(
-            crate::execution::jobs::WakeCause::Addressed,
-            &orch,
-            "j",
-            None,
-            None,
-            Some(hold_resolution(false)),
-        )
-        .expect("the hold's resolution launches");
-
-        let successor_session = current_session(&db).await;
-        assert_ne!(successor_session, "s1", "the failover resumed natively");
-        let boundaries = session_boundaries(&db).await;
-        assert_eq!(boundaries.len(), 1, "{boundaries:?}");
-        assert_eq!(boundaries[0]["kind"], "digest_reseed");
-        assert_eq!(boundaries[0]["cacheState"], "cold");
-        assert_eq!(boundaries[0]["coldCause"], "account_changed");
-        // The preclaimed successor moved onto the rebuilt session with the job.
-        assert_eq!(
-            db.query_opt_text("SELECT session_id FROM turns WHERE id = 'successor'", ())
-                .await
-                .unwrap()
-                .as_deref(),
-            Some(successor_session.as_str())
-        );
-        // The seed carries the held turn's tool call paired with its result, so
-        // the yielded work is not lost to the rebuild. Result bodies are elided
-        // as in every digest; the pairing shows as the result's figure, where an
-        // unpaired call would read `[pending]`.
-        let seed = db
-            .query_opt_text(
-                "SELECT data FROM events WHERE session_id = ?1 AND event_type = 'user:seed'",
-                params![successor_session.clone()],
-            )
-            .await
-            .unwrap()
-            .expect("the rebuilt session is seeded");
-        assert!(seed.contains("check:held-turn-marker"), "{seed}");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_failover_resume_keeps_native_when_the_seed_would_not_pay() {
-        let (orch, db) = failed_over_node("failover-keeps-native", false).await;
-        super::continue_job_impl(
-            crate::execution::jobs::WakeCause::Addressed,
-            &orch,
-            "j",
-            None,
-            None,
-            Some(hold_resolution(false)),
-        )
-        .expect("the hold's resolution launches");
-
-        assert_eq!(current_session(&db).await, "s1");
-        let boundaries = session_boundaries(&db).await;
-        assert_eq!(boundaries.len(), 1, "{boundaries:?}");
-        assert_eq!(boundaries[0]["decision"], "native_resume");
-        assert_eq!(boundaries[0]["reseedSkipped"], "insufficient_savings");
-        assert_eq!(boundaries[0]["coldCause"], "account_changed");
-    }
-
     /// A durable-suspend or permission answer is delivered into the tool call
     /// the native conversation is waiting on, so it never rotates.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -10236,45 +9005,6 @@ mod tests {
             assert_ne!(boundary["kind"], "digest_reseed", "{boundary}");
         }
     }
-
-    /// An idle process still holding the refused account's credential is no
-    /// warm cache for a launch on another account: it is restarted, and the
-    /// restart is priced as the cold launch it is.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_idle_process_on_the_old_account_does_not_read_warm() {
-        let (orch, db) = failed_over_node("idle-old-account", false).await;
-        {
-            let mut processes = orch.process_state.processes.lock().unwrap();
-            let mut handle = RunHandle::new(
-                Arc::new(Mutex::new(None)),
-                Arc::new(Mutex::new(Some(
-                    cairn_models::session::claude::ClaudeControl::boxed(Box::new(Vec::<u8>::new())),
-                ))),
-                Some("s1".to_string()),
-                Some("j".to_string()),
-            );
-            handle.transition_to_warm();
-            handle.model = Some("opus".to_string());
-            handle.backend = Some("claude".to_string());
-            handle.account_id = Some("acct-a".to_string());
-            processes.register("r1".to_string(), handle);
-        }
-        super::continue_job_impl(
-            crate::execution::jobs::WakeCause::Addressed,
-            &orch,
-            "j",
-            None,
-            None,
-            Some(hold_resolution(false)),
-        )
-        .expect("the hold's resolution launches");
-
-        let boundaries = session_boundaries(&db).await;
-        assert_eq!(boundaries.len(), 1, "{boundaries:?}");
-        assert_eq!(boundaries[0]["cacheState"], "cold", "{boundaries:?}");
-        assert_eq!(boundaries[0]["coldCause"], "account_changed");
-    }
-
     /// Acceptance 6. The last-request lookup prices the launch and may never
     /// gate it: with the lookup failing, the continuation launches on today's
     /// reading and says why in the log.
@@ -10300,7 +9030,6 @@ mod tests {
 
         assert_eq!(current_session(&db).await, "s1", "unknown is not cold");
     }
-
     /// The pin the cache reading compares against is the one the launch will
     /// use: an unavailable pin is repinned before the reading, and a healthy pin
     /// is left exactly as it is.
@@ -10323,6 +9052,7 @@ mod tests {
                 orch.db.clone(),
                 orch.services.clone(),
                 orch.config_dir.clone(),
+                crate::resource_support::testing::port(),
             )
             .credential_store(Some(store))
             .build()
@@ -10383,7 +9113,6 @@ mod tests {
             Some(replacement.as_str())
         );
     }
-
     #[test]
     fn reseed_seed_orders_header_digest_then_trigger() {
         // The seed content is HEADER + digest; applying it to the trigger yields
@@ -10398,7 +9127,6 @@ mod tests {
         let delivered = apply_reseed_seed("TRIGGER".to_string(), Some(&outcome));
         assert_eq!(delivered, format!("{seed_content}\n\nTRIGGER"));
     }
-
     /// Register a warm process with a recorded model and backend. The stdin is an
     /// in-memory writer so a live `send_set_model` (Claude) succeeds in tests.
     fn register_run(
@@ -10420,7 +9148,6 @@ mod tests {
         handle.account_id = account_id.map(str::to_string);
         processes.register(run_id.to_string(), handle);
     }
-
     #[test]
     fn matching_provider_account_reuses_warm_process() {
         let state = AgentProcessState::default();
@@ -10430,7 +9157,6 @@ mod tests {
             ReuseDecision::Reuse
         );
     }
-
     #[test]
     fn changed_provider_account_restarts_only_when_idle() {
         let state = AgentProcessState::default();
@@ -10442,7 +9168,6 @@ mod tests {
         state.begin_turn("run-account", "turn-1");
         ensure_reused_process_account(&state, "run-account", Some("account-b")).unwrap_err();
     }
-
     #[test]
     fn a_move_back_off_codex_rotates_too() {
         // The other direction of the same change, which used to be invisible.
@@ -10463,7 +9188,6 @@ mod tests {
             ContinueAction::RotateToBackend("claude".to_string())
         );
     }
-
     /// CAIRN-3798, at the boundary that produced it. An ongoing thread carries
     /// its model on `jobs.model`; the Thread agent's own default has since
     /// resolved to a Codex model. Resuming must leave the Claude session exactly
@@ -10478,7 +9202,6 @@ mod tests {
             crate::backends::effective_backend_name(Some(&thread_agent_default), Some("fable"));
         assert_eq!(desired.as_deref(), Some("claude"));
     }
-
     /// The other half of the same rule: a model the operator actually chose in
     /// the thread's model menu still moves the session onto its provider. What
     /// changed is who may name the provider, not whether a switch takes effect.
@@ -10492,7 +9215,6 @@ mod tests {
         );
         assert_eq!(desired.as_deref(), Some("codex"));
     }
-
     #[test]
     fn matching_model_reuses_without_set_model() {
         let state = AgentProcessState::default();
@@ -10500,7 +9222,6 @@ mod tests {
         let decision = ensure_reused_process_model(&state, "run-1", Some("opus")).unwrap();
         assert_eq!(decision, ReuseDecision::Reuse);
     }
-
     fn assert_agy_model_reuses(selected: &str, effort: Option<&str>) {
         let state = AgentProcessState::default();
         let (resolved, _) =
@@ -10533,17 +9254,14 @@ mod tests {
         assert_eq!(state.get_model("run-agy").as_deref(), Some(selected));
         assert_eq!(state.reported_model_and_window("run-agy").0, Some(resolved));
     }
-
     #[test]
     fn agy_legacy_suffixed_model_reuses() {
         assert_agy_model_reuses("gemini-4-neon-high", None);
     }
-
     #[test]
     fn agy_base_model_with_effort_reuses() {
         assert_agy_model_reuses("gemini-4-neon", Some("high"));
     }
-
     #[test]
     fn no_desired_model_reuses() {
         let state = AgentProcessState::default();
@@ -10551,7 +9269,6 @@ mod tests {
         let decision = ensure_reused_process_model(&state, "run-1", None).unwrap();
         assert_eq!(decision, ReuseDecision::Reuse);
     }
-
     #[test]
     fn changed_model_requests_restart_when_idle() {
         let state = AgentProcessState::default();
@@ -10562,7 +9279,6 @@ mod tests {
         // fresh process records the new model at startup.
         assert_eq!(state.get_model("run-1"), Some("sonnet".to_string()));
     }
-
     #[test]
     fn changed_model_errors_when_busy() {
         let state = AgentProcessState::default();
@@ -10571,23 +9287,11 @@ mod tests {
         state.begin_turn("run-1", "turn-1");
         ensure_reused_process_model(&state, "run-1", Some("sonnet")).unwrap_err();
     }
-
-    // ---- The inherit ladder ---------------------------------------------
-    //
-    // Where a job that inherits its parent's branch starts is the one place a
-    // recorded `jobs.base_commit` can still influence where work begins, so
-    // every rung is pinned against a real jj store rather than reasoned about.
-    // Two properties matter: a commit the store cannot produce is never chosen,
-    // and no rung fails. A job minted at an unresolvable coordinate does not
-    // fail here — it fails inside materialization, far from the row that
-    // caused it.
-
     use super::inherited_head;
     use crate::jj::tests::{git, git_stdout, init_project, jj_bin};
     use crate::jj::{create_bookmark_at, ensure_project_store, JjEnv};
     use std::path::PathBuf;
     use tempfile::TempDir;
-
     /// A store holding two real commits on `main`, with the tempdirs that keep
     /// it alive.
     struct InheritFixture {
@@ -10598,7 +9302,6 @@ mod tests {
         first: String,
         second: String,
     }
-
     /// `None` when jj is not resolvable on this machine, matching the skip
     /// convention the rest of the real-store suites use.
     fn inherit_fixture() -> Option<InheritFixture> {
@@ -10624,11 +9327,9 @@ mod tests {
             second,
         })
     }
-
     /// A commit id that is well-formed and absent from the store — the shape a
     /// recorded row takes after its commit is abandoned or was never fetched.
     const ABSENT_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
-
     /// Rung one: the store is the authority. A resolvable recorded base does not
     /// get a say while the branch itself still resolves.
     #[test]
@@ -10654,7 +9355,6 @@ mod tests {
             "the branch's own bookmark is where the branch is; the recorded row is not"
         );
     }
-
     /// Rung two: the recorded base is used, but only once the branch is gone AND
     /// the store can still produce the commit it names.
     #[test]
@@ -10681,7 +9381,6 @@ mod tests {
             "a recorded commit the store can still produce is a legitimate degraded start"
         );
     }
-
     /// Rung three, and the whole point of the rung: a recorded commit the store
     /// cannot resolve is refused, not carried forward. This is the case that
     /// used to mint a job at a coordinate materialization would later fail on.
@@ -10708,7 +9407,6 @@ mod tests {
             "the floor is the job's own base branch, resolved live"
         );
     }
-
     /// The same floor carries a job whose parent recorded nothing at all — the
     /// state every sub-agent task, call, and workflow child is in when its
     /// parent's row was never written.
@@ -10732,16 +9430,8 @@ mod tests {
 
         assert_eq!(head, fx.second);
     }
-
-    // ---- Mode dispatch ---------------------------------------------------
-    //
-    // The ladder above answers "where does an inheriting job start?". These
-    // answer the question one level up: which jobs ask it at all, and what
-    // happens to a job that asks with no lineage to answer from.
-
     use super::{select_job_coordinate, CoordinateRequest, ParentCoordinate};
     use crate::execution::step_behavior::StepBehavior;
-
     /// Plain inheritance: degrades through the ladder when the parent's branch
     /// cannot be resolved. The strict grade the delegation edge uses is pinned
     /// beside the node that emits it.
@@ -10752,7 +9442,6 @@ mod tests {
             requires_parent_head: false,
         }
     }
-
     fn child_request(parent_job_id: Option<&str>) -> CoordinateRequest<'_> {
         CoordinateRequest {
             adopt_head: None,
@@ -10763,7 +9452,6 @@ mod tests {
             base_ref: "main",
         }
     }
-
     #[test]
     #[serial_test::serial(jj)]
     fn startup_refuses_scaffolded_continuity_inheritance_and_restart() {
@@ -10855,7 +9543,6 @@ mod tests {
             "{error}"
         );
     }
-
     /// A branchless mode is not "no opinion": it puts the job on its base
     /// branch. That is right for a node authored that way and wrong for a
     /// delegated task, which is the substance of CAIRN-3309.
@@ -10891,7 +9578,6 @@ mod tests {
             "it starts at its base branch, regardless of where any parent's branch sits"
         );
     }
-
     /// A branchless parent is a real authored coordinate, not broken lineage.
     /// Its child remains branchless and resolves the parent's inherited base ref
     /// live rather than minting a writable branch.
@@ -10923,7 +9609,6 @@ mod tests {
         assert_eq!(branch, None);
         assert_eq!(base_commit.as_deref(), Some(fx.second.as_str()));
     }
-
     /// The same refusal one step earlier: a job that inherits but was never
     /// re-parented has no edge to follow at all.
     #[test]
@@ -10945,7 +9630,6 @@ mod tests {
         )
         .expect_err("an inheriting job with no parent_job_id must not fall through to base");
     }
-
     // ---- Continuity across executions -----------------------------------
     //
     /// A real project with a claimed job about to prepare for the first time, as
@@ -10985,22 +9669,15 @@ mod tests {
         services.git = Arc::new(crate::services::RealGitClient);
         Some((
             project,
-            Orchestrator::builder(state, Arc::new(services), config_dir).build(),
+            Orchestrator::builder(
+                state,
+                Arc::new(services),
+                config_dir,
+                crate::resource_support::testing::port(),
+            )
+            .build(),
         ))
     }
-
-    fn prepared(preparation: super::super::JobPreparation) -> Box<super::super::PreparedJob> {
-        match preparation {
-            super::super::JobPreparation::Prepared(prepared) => prepared,
-            super::super::JobPreparation::AlreadyLaunching { run_id } => {
-                panic!("expected a prepared launch; run {run_id} already owns it")
-            }
-            super::super::JobPreparation::HeldForReservation { reason } => {
-                panic!("expected a prepared launch; it was held: {reason}")
-            }
-        }
-    }
-
     /// A second start that waited on the launch lock behind the first's
     /// preparation finds that launch and does nothing. Preparing again would be
     /// refused at the initial turn, and failing that start fails the winner.
@@ -11322,7 +9999,6 @@ mod tests {
             "the next continuation after delivery hears nothing"
         );
     }
-
     /// Make the fixture's job PlanBuild's builder, fed by a completed planner
     /// whose confirmed plan v1 names `a.rs` and `b.rs` and was written at
     /// `written`; `main` then advances to `moved` by changing `a.rs` only.
@@ -11417,7 +10093,6 @@ mod tests {
         .unwrap();
         (written, moved)
     }
-
     /// A warm process keeps its run `live` with no turn active. That run does not
     /// own a launch, so a start against it still prepares one, and admission
     /// decides later whether the warm process serves it.
@@ -11451,7 +10126,6 @@ mod tests {
             Some(1)
         );
     }
-
     /// cairn/5387 replayed. A builder owns a branch ahead of its base; a resume
     /// finds no provider account and is refused before any process receives it,
     /// leaving a `launch_refused` turn and a run that never attached. The node
@@ -11562,15 +10236,6 @@ mod tests {
             "and the job is still measured against the base it recorded"
         );
     }
-
-    // The specimen: execution 1 commits real work and then dies for a reason
-    // that has nothing to do with that work, and execution 2 is started on the
-    // same issue. These drive the actual composition `prepare_job` drives — a
-    // migrated database, a real jj store, `resolve_continuation`, and
-    // `select_job_coordinate` — because the failure they exist to prevent was
-    // never in any one of those pieces. It was in what they did NOT say to each
-    // other.
-
     use super::super::persistence::load_job;
     use super::import_project_store_locked;
     use super::prepare_store_coordinate;
@@ -11578,7 +10243,6 @@ mod tests {
     use crate::db_records::DbJob;
     use crate::execution::continuity::Continuation;
     use crate::models::Continuity;
-
     /// A project whose `main` holds two commits and whose
     /// `agent/proj-1-builder-0` holds one more — the shape execution 1's death
     /// left behind — with the store that can see both.
@@ -11590,12 +10254,10 @@ mod tests {
         base: String,
         dead_head: String,
     }
-
     const DEAD_BRANCH: &str = "agent/proj-1-builder-0";
     /// A file that exists ONLY in execution 1's commit, so "did the successor
     /// inherit it" is answered by the tree rather than by a commit id alone.
     const UNIQUE_FILE: &str = "packed_refs.rs";
-
     fn successor_fixture() -> Option<SuccessorFixture> {
         let bin = jj_bin()?;
         let home = TempDir::new().unwrap();
@@ -11638,7 +10300,6 @@ mod tests {
             dead_head,
         })
     }
-
     /// Seed the two executions. Execution 1's job is `failed` with its branch on
     /// the row; its session is deliberately left `open` with a NULL terminal
     /// reason, exactly as cairn/4602's was, so nothing here can quietly come to
@@ -11742,7 +10403,6 @@ mod tests {
         .await
         .unwrap()
     }
-
     fn mints() -> StepBehavior {
         StepBehavior {
             mints_branch: true,
@@ -11750,7 +10410,6 @@ mod tests {
             requires_parent_head: false,
         }
     }
-
     /// The acceptance case. Execution 1 committed a unique change and died
     /// before publishing an artifact; execution 2's branch must open with that
     /// commit in its history rather than at the issue's base.
@@ -11821,7 +10480,6 @@ mod tests {
              job ships, so its diff and PR must still measure against main"
         );
     }
-
     /// A job restarting on the branch it already owns (cairn/5387: a builder 928
     /// commits ahead of its base, re-dispatched after a refused resume) keeps that
     /// branch where it is and keeps its recorded base. The fresh-mint collision
@@ -11861,7 +10519,6 @@ mod tests {
             "the restart leaves the branch's committed work where it was"
         );
     }
-
     /// The recorded base is the job's, not the live tip: base-advance moved it
     /// with the branch, and a restart that overwrote it with the base branch's
     /// current tip would measure the job's diff against code it never rebased on.
@@ -11892,7 +10549,6 @@ mod tests {
 
         assert_eq!(base_commit.as_deref(), Some("recorded-base"));
     }
-
     /// A restart whose branch the store cannot resolve refuses by name. Before,
     /// it fell through to the mint and re-created the bookmark at the base: the
     /// job resumed on an empty branch wearing its old name.
@@ -11928,7 +10584,6 @@ mod tests {
             "nothing was created under the lost name"
         );
     }
-
     /// The fresh-mint guard still holds: a name this preparation is about to
     /// create that already sits at another commit belongs to something else.
     #[test]
@@ -11957,7 +10612,6 @@ mod tests {
         )
         .expect_err("a freshly minted name colliding with other work refuses");
     }
-
     /// The intentional start-over. `clean` mints at the base, and the successor
     /// is told the prior work exists and was deliberately not carried — so
     /// "start clean" never means "start uninformed".
@@ -12010,7 +10664,6 @@ mod tests {
             "and does not contain the superseded work"
         );
     }
-
     /// A coordinate that names nothing refuses even when NOTHING was
     /// enumerated — the case an "is the candidate list empty?" fast path used to
     /// swallow before the mode was ever read, minting ordinary work at the base
@@ -12055,7 +10708,6 @@ mod tests {
             .refusal()
             .expect("an unanswerable coordinate must not mint at the base in silence");
     }
-
     /// Work a reviewer closed is superseded, not retried. The successor starts
     /// at the base without anyone having to say so, and is still told the branch
     /// exists and why it was skipped.
@@ -12081,7 +10733,6 @@ mod tests {
             .briefing()
             .expect("a rejected branch is still named");
     }
-
     /// The ladder has no failing rung. With the branch gone, nothing recorded,
     /// an unresolvable base ref, and a git that answers nothing, it still yields
     /// a coordinate — jj's always-present root commit. Refusing to start over
@@ -12108,7 +10759,6 @@ mod tests {
             "the ladder degrades to jj's root commit rather than failing the spawn"
         );
     }
-
     /// A branch reserved for publication elsewhere in the store holds up
     /// neither a bulk import nor a mint off main: both spare it. On the
     /// 11-09 specimen (cairn/6681) the retirement of a merged branch failed
@@ -12227,7 +10877,6 @@ mod tests {
             incoming
         );
     }
-
     /// Creating a store is blind (`jj git init` imports every ref unscoped),
     /// so it is still refused while a branch of that store is reserved, typed
     /// so job preparation holds rather than fails, and goes ahead once the
@@ -12290,7 +10939,6 @@ mod tests {
         let prepared = prepare().expect("the store is created once the reservation is released");
         assert_eq!(prepared.branch.as_deref(), Some(MINTED));
     }
-
     /// A start refused for a reservation is held, never failed: the job goes
     /// back to `pending` with the refusal on its held run (which no projection
     /// reads as failure), the execution's advance is durably owed, and it is
@@ -12307,6 +10955,7 @@ mod tests {
             state,
             Arc::new(TestServicesBuilder::new().build()),
             root.clone(),
+            crate::resource_support::testing::port(),
         )
         .effect_tx(Some(effects))
         .build();
@@ -12409,7 +11058,6 @@ mod tests {
             other => panic!("unexpected effect {other:?}"),
         }
     }
-
     #[tokio::test]
     #[serial_test::serial(jj)]
     async fn unrelated_preparation_preserves_a_fenced_branch_after_git_changes() {
@@ -12571,15 +11219,6 @@ mod tests {
             .expect("unreadable fences must refuse")
             .contains("could not be read"));
     }
-
-    // ---- The mint and a locked writer's rollback ------------------------
-    //
-    // The specimen is cairn/4897. A base-advance rebase of a sibling branch took
-    // the per-store lock, snapshotted the op log, rebased, hit a content
-    // conflict, and rolled back by restoring that snapshot. A job prepared while
-    // it ran created its own branch in the middle of that window, without the
-    // lock, and the restore erased it.
-
     /// A mint that arrives while another writer holds the store lock waits for
     /// that writer to finish, including its rollback, so the branch it creates
     /// survives. Before the fix the mint ran inside the window and the restore
@@ -12653,7 +11292,6 @@ mod tests {
             "the job's branch exists after the rollback, at the base it was minted from"
         );
     }
-
     /// The same race for a bare import. A git ref that appears in the project
     /// while a locked writer is mid-transaction is imported only after that
     /// writer's rollback, so the rollback's re-export cannot delete it from git.
@@ -12716,200 +11354,6 @@ mod tests {
             crate::jj::bookmark_commit(&fx.jj, &fx.store, ARRIVED).as_deref(),
             Some(fx.base.as_str()),
             "the store holds the imported ref after the rollback"
-        );
-    }
-
-    /// cairn/4978: a Claude session whose first launch was rejected at init
-    /// after the CLI had already created its conversation. Retrying under the
-    /// same id is refused by the CLI forever ("Session ID ... is already in
-    /// use"), so the next continuation must rotate to a fresh id and carry the
-    /// pending input there.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_unconfirmed_spawned_session_rotates_on_its_next_continuation() {
-        let orch = test_orchestrator(migrated_test_db("unconfirmed-start-rotation").await);
-        let db = orch.db.local.clone();
-        db.execute_script(
-            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
-             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','w','P','p','/tmp/p',1,1);
-             INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at) VALUES('i','p',1,'I','active',1,1);
-             INSERT INTO jobs(id,project_id,issue_id,status,node_name,uri_segment,current_session_id,model,created_at,updated_at)
-               VALUES('j','p','i','running','builder','builder','sess-a','opus',1,1);
-             INSERT INTO sessions(id,job_id,backend,backend_id,status,sequence,created_at,updated_at)
-               VALUES('sess-a','j','claude',NULL,'open',24,1,1);
-             INSERT INTO runs(id,job_id,session_id,status,started_at,exit_reason,error_message,start_mode,created_at,updated_at)
-               VALUES('run-1','j','sess-a','crashed',2,'session_start_rejected','missing Cairn tools','fresh',1,3);
-             INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,ended_at,updated_at)
-               VALUES('turn-1','sess-a','run-1','j',1,'interrupted','initial',1,3,3);
-             INSERT INTO events(id,run_id,session_id,turn_id,sequence,timestamp,event_type,data,parent_tool_use_id,created_at)
-               VALUES('e-1','run-1','sess-a','turn-1',1,2,'user','{\"content\":\"start the work\"}',NULL,2),
-                     ('e-2','run-1','sess-a','turn-1',2,3,'error','{\"message\":\"missing Cairn tools\"}',NULL,3);",
-        )
-        .await
-        .unwrap();
-
-        let continued = super::continue_job_impl(
-            crate::execution::jobs::WakeCause::Addressed,
-            &orch,
-            "j",
-            Some("carry this forward"),
-            None,
-            None,
-        );
-
-        let successor = db
-            .query_opt_text("SELECT current_session_id FROM jobs WHERE id = 'j'", ())
-            .await
-            .unwrap()
-            .expect("the job points at a session");
-        assert_ne!(
-            successor, "sess-a",
-            "the continuation relaunched the id the CLI refuses: {continued:?}"
-        );
-        assert_eq!(
-            db.query_opt_text(
-                "SELECT status || ':' || terminal_reason || ':' || replaced_by_id FROM sessions WHERE id = 'sess-a'",
-                (),
-            )
-            .await
-            .unwrap()
-            .as_deref(),
-            Some(format!("closed:rotated_unconfirmed_start:{successor}").as_str())
-        );
-        assert_eq!(
-            db.query_opt_i64(
-                "SELECT sequence FROM sessions WHERE id = ?1",
-                params![successor.clone()],
-            )
-            .await
-            .unwrap(),
-            Some(25),
-            "the successor is the next lineage generation"
-        );
-
-        let run = continued.expect("the continuation launched on the successor");
-        assert_eq!(run.session_id.as_deref(), Some(successor.as_str()));
-        let start: serde_json::Value = serde_json::from_str(
-            &db.query_opt_text(
-                "SELECT session_start_json FROM prepared_ordinary_launches WHERE run_id = ?1",
-                params![run.id.clone()],
-            )
-            .await
-            .unwrap()
-            .expect("the launch was prepared"),
-        )
-        .unwrap();
-        assert_eq!(
-            serde_json::from_value::<crate::storage::PreparedSessionStart>(start).unwrap(),
-            crate::storage::PreparedSessionStart::New {
-                session_id: successor.clone()
-            },
-            "the successor launches fresh under its own id"
-        );
-
-        let boundary: serde_json::Value = serde_json::from_str(
-            &db.query_opt_text(
-                "SELECT data FROM events WHERE session_id = ?1 AND event_type = 'system:session_boundary'",
-                params![successor.clone()],
-            )
-            .await
-            .unwrap()
-            .expect("the rotation left a boundary"),
-        )
-        .unwrap();
-        assert_eq!(boundary["raw"]["kind"], "digest_reseed");
-        assert_eq!(boundary["raw"]["reason"], "unconfirmed_first_launch");
-        assert!(
-            boundary["raw"]["seedBytes"].as_u64().unwrap_or(0) > 0,
-            "the successor is seeded from the job's own transcript"
-        );
-
-        let carried = db
-            .query_opt_i64(
-                "SELECT COUNT(*) FROM events WHERE session_id = ?1 AND data LIKE '%carry this forward%'",
-                params![successor.clone()],
-            )
-            .await
-            .unwrap();
-        assert_eq!(carried, Some(1), "the pending input reached the successor");
-    }
-
-    /// A launch that spawned and crashed before writing a single event leaves
-    /// nothing to carry: the successor launches unseeded under a fresh id, which
-    /// is exactly what a same-id retry would have sent.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_unconfirmed_session_with_no_events_rotates_unseeded() {
-        let orch = test_orchestrator(migrated_test_db("unconfirmed-start-unseeded").await);
-        let db = orch.db.local.clone();
-        db.execute_script(
-            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
-             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','w','P','p','/tmp/p',1,1);
-             INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at) VALUES('i','p',1,'I','active',1,1);
-             INSERT INTO jobs(id,project_id,issue_id,status,node_name,uri_segment,current_session_id,model,created_at,updated_at)
-               VALUES('j','p','i','running','builder','builder','sess-a','opus',1,1);
-             INSERT INTO sessions(id,job_id,backend,backend_id,status,sequence,created_at,updated_at)
-               VALUES('sess-a','j','claude',NULL,'open',3,1,1);
-             INSERT INTO runs(id,job_id,session_id,status,started_at,exit_reason,start_mode,created_at,updated_at)
-               VALUES('run-1','j','sess-a','crashed',2,'crash','fresh',1,3);
-             INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,ended_at,updated_at)
-               VALUES('turn-1','sess-a','run-1','j',1,'interrupted','initial',1,3,3);",
-        )
-        .await
-        .unwrap();
-
-        let run = super::continue_job_impl(
-            crate::execution::jobs::WakeCause::Addressed,
-            &orch,
-            "j",
-            Some("carry this forward"),
-            None,
-            None,
-        )
-        .expect("the continuation launches on a successor");
-        let successor = run.session_id.clone().expect("the run names its session");
-        assert_ne!(successor, "sess-a");
-        assert_eq!(
-            db.query_opt_text(
-                "SELECT terminal_reason FROM sessions WHERE id = 'sess-a'",
-                ()
-            )
-            .await
-            .unwrap()
-            .as_deref(),
-            Some("rotated_unconfirmed_start")
-        );
-        let boundary: serde_json::Value = serde_json::from_str(
-            &db.query_opt_text(
-                "SELECT data FROM events WHERE session_id = ?1 AND event_type = 'system:session_boundary'",
-                params![successor.clone()],
-            )
-            .await
-            .unwrap()
-            .expect("the rotation left a boundary"),
-        )
-        .unwrap();
-        assert_eq!(boundary["raw"]["reason"], "unconfirmed_first_launch");
-        assert_eq!(boundary["raw"]["seedBytes"], 0);
-        assert_eq!(
-            db.query_opt_i64(
-                "SELECT COUNT(*) FROM events WHERE session_id = ?1 AND event_type = 'user:seed'",
-                params![successor.clone()],
-            )
-            .await
-            .unwrap(),
-            Some(0),
-            "nothing was composed, so nothing is seeded"
-        );
-    }
-
-    /// An operator's thread message arrives as a direct push keyed with the
-    /// operator-message marker; that typed fact, not its urgency, makes it urgent.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_operator_thread_message_enqueues_urgent() {
-        let orch = idle_cold_job("origin-operator-thread").await;
-        direct_message(&orch, "m-operator", None).await;
-        assert_eq!(
-            continue_cold(&orch, None, None).await,
-            (1, "operator".to_string())
         );
     }
 }

@@ -167,10 +167,15 @@ async fn setup_clean_merge_seeded(
         let search = Arc::new(SearchIndex::open_or_create(config_dir.join("search")).unwrap());
         let db_state = Arc::new(DbState::new(Arc::new(db), search));
         let services = Arc::new(TestServicesBuilder::new().with_git(git_client).build());
-        Orchestrator::builder(db_state, services, config_dir.clone())
-            .jj_binary_path(bin.to_string())
-            .landing_preparation_budget(FIXTURE_PREPARATION_BUDGET)
-            .build()
+        Orchestrator::builder(
+            db_state,
+            services,
+            config_dir.clone(),
+            crate::resource_support::testing::port(),
+        )
+        .jj_binary_path(bin.to_string())
+        .landing_preparation_budget(FIXTURE_PREPARATION_BUDGET)
+        .build()
     };
     let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let repo_path = proj.path().to_string_lossy().into_owned();
@@ -272,7 +277,13 @@ async fn a_landing_without_an_override_prepares_under_the_production_budget() {
         let search = Arc::new(SearchIndex::open_or_create(config_dir.join("search")).unwrap());
         let db_state = Arc::new(DbState::new(Arc::new(migrated_db().await), search));
         let services = Arc::new(TestServicesBuilder::new().build());
-        Orchestrator::builder(db_state, services, config_dir).build()
+        Orchestrator::builder(
+            db_state,
+            services,
+            config_dir,
+            crate::resource_support::testing::port(),
+        )
+        .build()
     };
     let ctx = MergeMrContext {
         mr: MrContext {

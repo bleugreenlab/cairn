@@ -199,7 +199,7 @@ fn water_fill_budgets(natural: &[usize], total: usize) -> Vec<usize> {
 /// mirroring the read-batch envelope.
 /// Serializing a struct of string/array fields does not fail in practice; the
 /// fallback returns the bare text so a run never errors on rendering.
-pub(super) fn run_envelope(text: String, images: Vec<ImageBlock>) -> String {
+pub fn run_envelope(text: String, images: Vec<ImageBlock>) -> String {
     encode_envelope(RunBatchEnvelope {
         images,
         ..RunBatchEnvelope::text(text)

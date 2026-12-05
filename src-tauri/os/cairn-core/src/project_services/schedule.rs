@@ -55,7 +55,7 @@ pub(crate) const NOTICE_WINDOW_SECS: i64 = 24 * 60 * 60;
 /// ones included. Kept as the row's `notice_window` JSON, so a runner restart
 /// neither reopens nor forgets it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct NoticeWindow {
+pub struct NoticeWindow {
     /// Epoch seconds the opening notice was sent.
     pub opened_at: i64,
     /// Failure kinds the window's notices named, in the order they were seen.
@@ -70,14 +70,14 @@ pub(crate) struct NoticeWindow {
 }
 
 impl NoticeWindow {
-    pub(crate) fn closes_at(&self) -> i64 {
+    pub fn closes_at(&self) -> i64 {
         self.opened_at + NOTICE_WINDOW_SECS
     }
 
     /// Whether a streak beginning now, under `source_hash`, stays quiet when
     /// its kind was already reported. An unknown source on either side is no
     /// evidence of a rewrite.
-    pub(crate) fn quiet(&self, now: i64, source_hash: Option<&str>) -> bool {
+    pub fn quiet(&self, now: i64, source_hash: Option<&str>) -> bool {
         !self.closed
             && now < self.closes_at()
             && match (self.source_hash.as_deref(), source_hash) {
@@ -164,7 +164,7 @@ fn window_json(window: &Option<NoticeWindow>) -> Option<String> {
 
 /// One declared entry's cadence and last outcome.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ScheduleRow {
+pub struct ScheduleRow {
     pub entry_key: String,
     pub method: String,
     pub args: Value,
@@ -182,19 +182,19 @@ pub(crate) struct ScheduleRow {
 
 impl ScheduleRow {
     /// The newest occurrence at or before `now` that has not been run.
-    pub(crate) fn due_at(&self, now: i64) -> Option<i64> {
+    pub fn due_at(&self, now: i64) -> Option<i64> {
         crate::orchestrator::wakes::due_occurrence(self.anchor_at, self.every_ms, now)
             .filter(|due| self.last_fired_occurrence_at.is_none_or(|last| *due > last))
     }
 
     /// The first occurrence after `now`.
-    pub(crate) fn next_due_at(&self, now: i64) -> Option<i64> {
+    pub fn next_due_at(&self, now: i64) -> Option<i64> {
         crate::orchestrator::wakes::next_occurrence(self.anchor_at, self.every_ms, now)
     }
 }
 
 /// An interval as a person writes it: `15m`, `1h`, `2d`.
-pub(crate) fn every_text(every_ms: i64) -> String {
+pub fn every_text(every_ms: i64) -> String {
     const UNITS: [(i64, &str); 4] = [
         (86_400_000, "d"),
         (3_600_000, "h"),
@@ -229,7 +229,7 @@ fn row_of(row: &cairn_db::turso::Row) -> DbResult<ScheduleRow> {
 }
 
 /// A service's schedule rows, in method order.
-pub(crate) async fn list(
+pub async fn list(
     db: &LocalDb,
     project_id: &str,
     owner: &ServiceOwner,
@@ -683,7 +683,7 @@ fn kinds_text(kinds: &[String]) -> String {
 }
 
 /// A window's counts as a notice or the status page reports them.
-pub(crate) fn window_summary(window: &NoticeWindow) -> String {
+pub fn window_summary(window: &NoticeWindow) -> String {
     format!(
         "{} streaks, {} failed occurrences since {} (kinds: {})",
         window.streaks,

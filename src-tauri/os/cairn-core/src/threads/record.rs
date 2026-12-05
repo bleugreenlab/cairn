@@ -160,7 +160,7 @@ async fn read_store(
 
 /// The store's live headlines, newest first, and how many are live in all.
 /// Liveness is read against the store's own clock, as the insert cap is.
-pub(crate) async fn read_headlines(store: &LocalDb) -> Result<(Vec<HeadlineRow>, usize), String> {
+pub async fn read_headlines(store: &LocalDb) -> Result<(Vec<HeadlineRow>, usize), String> {
     const LIVE: &str = "until > strftime('%Y-%m-%dT%H:%M:%SZ','now')";
     let rows = store
         .query_all(

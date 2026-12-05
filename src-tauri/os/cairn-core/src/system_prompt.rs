@@ -224,7 +224,7 @@ fn resource_read_catalog() -> String {
 /// The full self-describing help page: grammar + mechanics, the read catalog,
 /// and the mutation matrix. Served by `cairn://help` as the complete on-demand
 /// resource reference.
-pub(crate) fn cairn_help() -> String {
+pub fn cairn_help() -> String {
     format!(
         "{}\n{}\n{}",
         HELP_GRAMMAR,

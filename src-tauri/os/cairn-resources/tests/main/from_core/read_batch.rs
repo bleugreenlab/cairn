@@ -1,0 +1,440 @@
+//! Moved from cairn-core `mcp/handlers/read/batch.rs` (`tests`).
+
+use cairn_common::read::{NaturalUnit, SegmentKind};
+use cairn_core::internal::mcp::handlers::read::batch::testing::*;
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_uri::CairnResource;
+
+/// End-to-end proof of the fix through the real batch dispatch: an image read
+/// composes a durable reference into the text the transcript keeps, while
+/// still handing the agent its inline block. Before this, an image read's
+/// section was empty and the user saw nothing at all.
+///
+/// A stored-image target is the one image read that needs no repository:
+/// `file:` reads under an authenticated run are object-backed from the
+/// project's logical head, which a unit test cannot stand up. Everything from
+/// the producer's image block onward — promotion, the composer's trailer, the
+/// envelope — is one shared path for every image read.
+#[tokio::test]
+async fn read_batch_references_a_read_image_in_the_text_it_records() {
+    let orch = seeded_orch().await;
+    seed_home_run(&orch).await;
+
+    let bytes: &[u8] = b"\x89PNG\r\n\x1a\nfixture-bytes";
+    let scope = cairn_core::attachments::AttachmentScope::new("proj-rb", "RB");
+    let target = cairn_core::attachments::store_image_base64(&orch.db.local, &scope, &{
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    })
+    .await
+    .unwrap();
+
+    let envelope =
+        read_batch_envelope_for_run(&orch, serde_json::json!([target]), Some("run-rb")).await;
+
+    // The agent's inline block is untouched, and now names its durable copy.
+    let image = envelope
+        .images
+        .first()
+        .unwrap_or_else(|| panic!("no image block; text was:\n{}", envelope.text));
+    assert_eq!(image.mime_type, "image/png");
+    assert!(!image.data.is_empty());
+    // Reading an image by its address cites that address; it does not mint
+    // a second reference to the blob it just resolved.
+    assert_eq!(image.uri.as_deref(), Some(target.as_str()));
+
+    // The text half — the only half a transcript keeps — now carries it,
+    // exactly once: the renderer's labeled reference, and no second one.
+    let label = target.rsplit('/').next().unwrap();
+    assert!(
+        envelope.text.contains(&format!("![{label}]({target})")),
+        "{}",
+        envelope.text
+    );
+    assert_eq!(
+        envelope.text.matches(&format!("]({target})")).count(),
+        1,
+        "{}",
+        envelope.text
+    );
+
+    // The address contains no content hash, and still resolves to the bytes.
+    assert!(
+        !regex::Regex::new(r"[0-9a-f]{64}")
+            .unwrap()
+            .is_match(&envelope.text),
+        "a rendered image read must carry no content hash: {}",
+        envelope.text
+    );
+    let reference = cairn_uri::parse_uri(&target).unwrap();
+    let CairnResource::ProjectImage { reference, .. } = reference else {
+        panic!("a minted image URI parses as a stored image: {target}");
+    };
+    let stored =
+        cairn_core::attachments::fetch_image(&orch.db.local, "proj-rb", "READBATCH", &reference)
+            .await
+            .unwrap();
+    assert_eq!(stored.bytes, bytes);
+}
+
+#[tokio::test]
+async fn read_batch_bare_home_resolves_to_node_summary() {
+    let orch = seeded_orch().await;
+    seed_home_run(&orch).await;
+
+    let envelope =
+        read_batch_envelope_for_run(&orch, serde_json::json!(["cairn:~"]), Some("run-rb")).await;
+
+    assert!(
+        envelope.text.contains("cairn://p/rb/1/1/builder/chat"),
+        "{}",
+        envelope.text
+    );
+    assert_eq!(envelope.segments[0].kind, SegmentKind::Resource);
+}
+
+#[tokio::test]
+async fn read_batch_project_relative_targets_resolve_against_the_run_project() {
+    let orch = seeded_orch().await;
+    seed_home_run(&orch).await;
+
+    let envelope = read_batch_envelope_for_run(
+        &orch,
+        serde_json::json!(["cairn:@", "cairn:@/issues"]),
+        Some("run-rb"),
+    )
+    .await;
+
+    assert_eq!(envelope.segments.len(), 2, "{}", envelope.text);
+    for segment in &envelope.segments {
+        assert_eq!(segment.kind, SegmentKind::Resource, "{}", envelope.text);
+    }
+    // The collection is the run's project's: its seeded issue is listed.
+    assert!(envelope.text.contains("First"), "{}", envelope.text);
+    exec(
+        &orch,
+        "INSERT INTO file_changes(id, job_id, file_path, status, additions, deletions, created_at)
+         VALUES ('fc-relative', 'job-rb', 'src/keep.rs', 'modified', 1, 0, 1)",
+    )
+    .await;
+    let envelope = read_batch_envelope_for_run(
+        &orch,
+        serde_json::json!([
+            "cairn:@/1/changed?grep=keep glob=*.rs",
+            "cairn:@/1/changed?grep=keep&glob=*.rs",
+            "cairn:@/issues?grep=First&output_mode=files_with_matches head_limit=1"
+        ]),
+        Some("run-rb"),
+    )
+    .await;
+    assert!(!envelope.text.contains("[error]"), "{}", envelope.text);
+    assert_eq!(
+        envelope.segments[0].match_count,
+        Some(1),
+        "{}",
+        envelope.text
+    );
+    assert_eq!(
+        envelope.segments[0].match_count,
+        envelope.segments[1].match_count
+    );
+    assert!(!envelope.segments[0].adjustments.is_empty());
+    assert_eq!(
+        envelope.segments[2].match_count,
+        Some(1),
+        "{}",
+        envelope.text
+    );
+}
+
+async fn seed_eras(orch: &Orchestrator, count: i64) {
+    for seq in 1..=count {
+        let sql = format!(
+            "INSERT INTO thread_eras (
+                 job_id, seq, start_block, end_block, started_at, ended_at, summary,
+                 summary_status, summary_model, minted_generation, created_at
+             ) VALUES ('job-rb', {seq}, {seq}, {seq}, 10, 20, 'Era summary {seq}.', 'fallback', NULL, 1, 30)"
+        );
+        orch.db
+            .local
+            .write(move |conn| {
+                let sql = sql.clone();
+                Box::pin(async move {
+                    conn.execute(&sql, ()).await?;
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap();
+    }
+}
+
+/// A resource that pages its own records receives its `offset`/`limit`
+/// rather than having them taken as a line window, and its page continues
+/// in its own unit. Eras list newest first, so skipping one leaves 4 and 3.
+#[tokio::test]
+async fn read_batch_self_paging_resource_pages_and_continues_in_records() {
+    let orch = seeded_orch().await;
+    seed_home_run(&orch).await;
+    seed_eras(&orch, 5).await;
+
+    let envelope = read_batch_envelope(
+        &orch,
+        serde_json::json!(["cairn://p/RB/1/1/builder/eras?limit=2&offset=1"]),
+    )
+    .await;
+
+    let seg = &envelope.segments[0];
+    assert_eq!(seg.natural_unit, NaturalUnit::Record, "{}", envelope.text);
+    assert!(
+        envelope.text.contains("Era summary 4."),
+        "{}",
+        envelope.text
+    );
+    assert!(
+        envelope.text.contains("Era summary 3."),
+        "{}",
+        envelope.text
+    );
+    assert!(
+        !envelope.text.contains("Era summary 5."),
+        "{}",
+        envelope.text
+    );
+    assert!(
+        envelope
+            .text
+            .contains("continue: cairn://p/RB/1/1/builder/eras?limit=2&offset=3]"),
+        "{}",
+        envelope.text
+    );
+}
+
+#[tokio::test]
+async fn grep_composes_with_a_self_paging_resources_offset() {
+    let orch = seeded_orch().await;
+    seed_home_run(&orch).await;
+    seed_eras(&orch, 5).await;
+
+    let envelope = read_batch_envelope(
+        &orch,
+        serde_json::json!(["cairn://p/RB/1/1/builder/eras?offset=3&grep=Era summary"]),
+    )
+    .await;
+
+    let seg = &envelope.segments[0];
+    assert_eq!(seg.kind, SegmentKind::Grep, "{}", envelope.text);
+    // Only the eras past the offset are searched.
+    // Eras list newest first: past an offset of 3 only eras 2 and 1 remain.
+    assert_eq!(seg.match_count, Some(2), "{}", envelope.text);
+    assert!(
+        envelope.text.contains("Era summary 1."),
+        "{}",
+        envelope.text
+    );
+}
+
+#[tokio::test]
+async fn grep_over_issues_greps_full_filtered_set() {
+    // Under grep, `/issues` must render the entire filtered set rather than
+    // the default 20-issue page, so matches in issues that would fall on a
+    // later page are still found. The five `RareNeedle` issues are the
+    // oldest (page 2+), so a paged render would miss them entirely.
+    let orch = seeded_orch().await;
+    seed_project(&orch).await;
+    for number in 1..=25 {
+        let title = if number <= 5 { "RareNeedle" } else { "Common" };
+        let sql = format!(
+            "INSERT INTO issues(id, project_id, number, title, status, created_at, updated_at) VALUES ('issue-rb-{number}', 'proj-rb', {number}, '{title}', 'active', 1, {number})"
+        );
+        orch.db
+            .local
+            .write(move |conn| {
+                let sql = sql.clone();
+                Box::pin(async move {
+                    conn.execute(&sql, ()).await?;
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap();
+    }
+
+    let envelope = read_batch_envelope(
+        &orch,
+        serde_json::json!(["cairn://p/RB/issues?status=active&grep=RareNeedle"]),
+    )
+    .await;
+
+    let seg = &envelope.segments[0];
+    assert_eq!(seg.kind, SegmentKind::Grep);
+    assert_eq!(seg.match_count, Some(5), "{}", envelope.text);
+}
+
+/// A `cairn://` resource grep is where this defect bites hardest: a
+/// materialized body cannot be re-queried with `output_mode=count`, so the
+/// header count is the only number on offer and there is no second query to
+/// check it against. With `-C=1` a match costs three rendered lines, so the
+/// old line-counting window kept one match per three of the limit and
+/// reported that fragment as the total.
+///
+/// The assertions are on the composed text, not just the metadata: a
+/// truncated read and a complete one must be different documents to the
+/// agent reading them.
+#[tokio::test]
+async fn grep_over_a_resource_body_marks_its_head_limit_window() {
+    let orch = seeded_orch().await;
+    seed_project(&orch).await;
+    exec(
+        &orch,
+        "INSERT INTO issues(id, project_id, number, title, status, created_at, updated_at)
+         VALUES ('issue-rb-1', 'proj-rb', 1, 'First', 'active', 1, 1)",
+    )
+    .await;
+    exec(
+        &orch,
+        "INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq)
+         VALUES ('exec-rb', 'recipe', 'issue-rb-1', 'proj-rb', 'running', 1, 1)",
+    )
+    .await;
+    exec(
+        &orch,
+        "INSERT INTO jobs(id, execution_id, issue_id, project_id, node_name, status, created_at, updated_at, uri_segment, branch)
+         VALUES ('job-rb', 'exec-rb', 'issue-rb-1', 'proj-rb', 'Planner', 'complete', 1, 1, 'planner', 'agent/planner')",
+    )
+    .await;
+    // Eight matches, each padded so rendered lines and match count diverge:
+    // with -C=1 the complete body runs 24 lines for 8 matches.
+    exec(
+        &orch,
+        "INSERT INTO artifacts(id, job_id, artifact_type, schema_version, data, version, output_name, created_at, updated_at)
+         VALUES ('art-rb', 'job-rb', 'result', 1, '{\"content\":\"pad 1a\\nNEEDLE 1\\npad 1b\\npad 2a\\nNEEDLE 2\\npad 2b\\npad 3a\\nNEEDLE 3\\npad 3b\\npad 4a\\nNEEDLE 4\\npad 4b\\npad 5a\\nNEEDLE 5\\npad 5b\\npad 6a\\nNEEDLE 6\\npad 6b\\npad 7a\\nNEEDLE 7\\npad 7b\\npad 8a\\nNEEDLE 8\\npad 8b\"}', 1, 'result', 1, 1)",
+    )
+    .await;
+
+    let capped = read_batch_envelope(
+        &orch,
+        serde_json::json!(["cairn://p/RB/1/1/planner/result?grep=NEEDLE&-C=1&head_limit=3"]),
+    )
+    .await;
+    let seg = &capped.segments[0];
+    assert_eq!(seg.kind, SegmentKind::Grep);
+    // The count answers "how many are there", not "how many did I print".
+    assert_eq!(seg.match_count, Some(8), "{}", capped.text);
+    assert_eq!(seg.grep_shown, Some(3), "{}", capped.text);
+    assert!(seg.truncated, "{}", capped.text);
+    // Three matches with their context, not three rendered lines.
+    for index in 1..=3 {
+        assert!(
+            capped.text.contains(&format!("NEEDLE {index}")),
+            "{}",
+            capped.text
+        );
+    }
+    assert!(!capped.text.contains("NEEDLE 4"), "{}", capped.text);
+    // Visible at the surface it is read from: header and continue footer.
+    assert!(
+        capped
+            .text
+            .contains("[matches 1\u{2013}3 of 8 \u{2014} continue:"),
+        "{}",
+        capped.text
+    );
+
+    // The complete read of the same body is a different document.
+    let complete = read_batch_envelope(
+        &orch,
+        serde_json::json!(["cairn://p/RB/1/1/planner/result?grep=NEEDLE&-C=1"]),
+    )
+    .await;
+    assert_eq!(complete.segments[0].match_count, Some(8));
+    assert_eq!(complete.segments[0].grep_shown, None);
+    assert!(complete.text.contains("NEEDLE 8"), "{}", complete.text);
+}
+
+#[tokio::test]
+async fn grep_over_changed_composes_with_glob_pushdown() {
+    let orch = seeded_orch().await;
+    seed_project(&orch).await;
+    exec(
+        &orch,
+        "INSERT INTO issues(id, project_id, number, title, status, created_at, updated_at)
+         VALUES ('issue-rb-1', 'proj-rb', 1, 'First', 'active', 1, 1)",
+    )
+    .await;
+    exec(
+        &orch,
+        "INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq)
+         VALUES ('exec-rb', 'recipe', 'issue-rb-1', 'proj-rb', 'running', 1, 1)",
+    )
+    .await;
+    exec(
+        &orch,
+        "INSERT INTO jobs(id, execution_id, issue_id, project_id, node_name, status, created_at, updated_at, uri_segment, branch)
+         VALUES ('job-rb', 'exec-rb', 'issue-rb-1', 'proj-rb', 'Planner', 'complete', 1, 1, 'planner', 'agent/planner')",
+    )
+    .await;
+    exec(
+        &orch,
+        "INSERT INTO file_changes(id, job_id, file_path, status, additions, deletions, created_at)
+         VALUES ('fc-1', 'job-rb', 'src/keep.rs', 'modified', 1, 0, 1)",
+    )
+    .await;
+    exec(
+        &orch,
+        "INSERT INTO file_changes(id, job_id, file_path, status, additions, deletions, created_at)
+         VALUES ('fc-2', 'job-rb', 'notes.md', 'modified', 1, 0, 1)",
+    )
+    .await;
+
+    let envelope = read_batch_envelope(
+        &orch,
+        serde_json::json!(["cairn://p/RB/1/changed?glob=**/*.rs&grep=keep"]),
+    )
+    .await;
+
+    let seg = &envelope.segments[0];
+    assert_eq!(seg.kind, SegmentKind::Grep);
+    // glob pushdown drops notes.md before grep; only src/keep.rs remains.
+    assert_eq!(seg.match_count, Some(1), "{}", envelope.text);
+    assert!(envelope.text.contains("keep.rs"), "{}", envelope.text);
+    assert!(!envelope.text.contains("notes.md"), "{}", envelope.text);
+}
+
+#[tokio::test]
+async fn grep_beside_offset_searches_the_window_and_an_unread_key_is_set_aside() {
+    let orch = seeded_orch().await;
+    seed_project(&orch).await;
+    exec(
+        &orch,
+        "INSERT INTO issues(id, project_id, number, title, status, created_at, updated_at)
+         VALUES ('issue-rb-1', 'proj-rb', 1, 'First', 'active', 1, 1)",
+    )
+    .await;
+
+    let text = read_batch_text(
+        &orch,
+        serde_json::json!(["cairn://p/RB/1?grep=First offset=0 limit=5"]),
+    )
+    .await;
+    assert!(
+        text.contains("Adjusted: `?offset` beside grep \u{2192} grep searched lines 1\u{2013}5")
+            && text.contains("First")
+            && !text.contains("does not combine"),
+        "{text}"
+    );
+
+    // The issues collection does not read `bogus`: it reads the rest and
+    // names the key it set aside, with the keys it does read.
+    let text = read_batch_text(
+        &orch,
+        serde_json::json!(["cairn://p/RB/issues?bogus=1&status=active"]),
+    )
+    .await;
+    assert!(
+        text.contains("Adjusted: `?bogus` `bogus` \u{2192} ignored (this resource reads status")
+            && text.contains("First")
+            && !text.contains("[error]"),
+        "{text}"
+    );
+}

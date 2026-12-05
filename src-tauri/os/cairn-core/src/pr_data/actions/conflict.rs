@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 /// head merges a split operation log and writes the merge, outside the store
 /// writer's lock. A view is pinned to the store's one settled operation, found
 /// without running jj, so nothing read through it can do that.
-pub(crate) enum StoreView {
+pub enum StoreView {
     /// Every command loads at the store's one settled operation.
     Pinned {
         jj: crate::jj::JjEnv,
@@ -25,7 +25,7 @@ pub(crate) enum StoreView {
 }
 
 impl StoreView {
-    pub(crate) fn capture(jj_binary_path: &str, config_dir: &Path, repo_path: &str) -> Self {
+    pub fn capture(jj_binary_path: &str, config_dir: &Path, repo_path: &str) -> Self {
         let store = crate::jj::project_store_dir(config_dir, Path::new(repo_path));
         if !crate::jj::is_jj_dir(&store) {
             return Self::Absent;
@@ -37,7 +37,7 @@ impl StoreView {
     }
 
     /// The pinned environment and store, or why this view cannot answer.
-    pub(crate) fn pinned(&self) -> Result<(&crate::jj::JjEnv, &Path), String> {
+    pub fn pinned(&self) -> Result<(&crate::jj::JjEnv, &Path), String> {
         match self {
             Self::Pinned { jj, store } => Ok((jj, store.as_path())),
             Self::Absent => {
@@ -49,7 +49,7 @@ impl StoreView {
 
     /// The commit `branch` names in this view; `None` when it is absent or the
     /// view cannot answer.
-    pub(crate) fn bookmark_commit(&self, branch: &str) -> Option<String> {
+    pub fn bookmark_commit(&self, branch: &str) -> Option<String> {
         match self {
             Self::Pinned { jj, store } if !branch.is_empty() => {
                 crate::jj::bookmark_commit_checked(jj, store, branch)
@@ -75,7 +75,7 @@ impl StoreView {
 /// A read of exact commit IDs in `store`, pinned to an operation whose index
 /// holds them all. Such a read needs no bookmark view, so a split operation log
 /// does not refuse it; an absent store is refused rather than created.
-pub(crate) fn immutable_store_read(
+pub fn immutable_store_read(
     jj_binary_path: &str,
     config_dir: &Path,
     store: &Path,
@@ -89,7 +89,7 @@ pub(crate) fn immutable_store_read(
 
 /// What a PR source branch's history says about conflicts, read through one
 /// [`StoreView`].
-pub(crate) enum SourceConflicts {
+pub enum SourceConflicts {
     /// No recorded conflict in the source's range, or no store to record one.
     Clean,
     Conflicted(SourceConflictReport),
@@ -99,7 +99,7 @@ pub(crate) enum SourceConflicts {
 }
 
 impl SourceConflicts {
-    pub(crate) fn report(&self) -> Option<&SourceConflictReport> {
+    pub fn report(&self) -> Option<&SourceConflictReport> {
         match self {
             Self::Conflicted(report) => Some(report),
             Self::Clean | Self::Unknown(_) => None,
@@ -110,7 +110,7 @@ impl SourceConflicts {
         self.report().is_some_and(|report| report.tip_conflicted)
     }
 
-    pub(crate) fn unknown(&self) -> Option<&str> {
+    pub fn unknown(&self) -> Option<&str> {
         match self {
             Self::Unknown(reason) => Some(reason),
             Self::Clean | Self::Conflicted(_) => None,
@@ -119,7 +119,7 @@ impl SourceConflicts {
 }
 
 /// The sentence every surface renders for [`SourceConflicts::Unknown`].
-pub(crate) fn unknown_conflict_note(reason: &str) -> String {
+pub fn unknown_conflict_note(reason: &str) -> String {
     format!(
         "⚠️ Conflict state unknown: the branch store could not be read without changing it \
          ({reason}). Mergeability is not reported until a later read can see it; a merge checks \
@@ -130,7 +130,7 @@ pub(crate) fn unknown_conflict_note(reason: &str) -> String {
 /// A conflicted-history report for a PR source branch: the conflicted commits
 /// (with files) that block the merge. Built only when the source actually
 /// carries a conflict, so `commits` is never empty.
-pub(crate) struct SourceConflictReport {
+pub struct SourceConflictReport {
     pub commits: Vec<crate::jj::ConflictedCommit>,
     /// Whether the source bookmark's TIP carries a recorded conflict. A conflicted
     /// tip is a HARD block — a flatten preserves the tip tree, so only the agent
@@ -153,7 +153,7 @@ pub(crate) struct SourceConflictReport {
 /// GitHub mergeable bit. A read-side advisory: an unpinnable store or a failed
 /// probe is [`SourceConflicts::Unknown`], never clean, and the merge boundary
 /// decides from the store itself.
-pub(crate) fn source_conflict_report(
+pub fn source_conflict_report(
     view: &StoreView,
     source_branch: &str,
     target_branch: Option<&str>,
@@ -185,7 +185,7 @@ pub(crate) fn source_conflict_report(
 /// Render a conflicted-commit list as compact markdown bullets, one per commit,
 /// naming the short commit id, description, and conflicted files. Shared by every
 /// surface so the wording is identical wherever a conflicted history is reported.
-pub(crate) fn format_conflicted_commits(commits: &[crate::jj::ConflictedCommit]) -> String {
+pub fn format_conflicted_commits(commits: &[crate::jj::ConflictedCommit]) -> String {
     commits
         .iter()
         .map(|c| {
@@ -208,7 +208,7 @@ pub(crate) fn format_conflicted_commits(commits: &[crate::jj::ConflictedCommit])
 /// The concrete recovery sentence shared across all conflicted-history surfaces:
 /// resolve the markers in the workspace and re-seal, or rebuild the branch
 /// conflict-free onto the current target tip (resolve-at-base).
-pub(crate) fn conflict_recovery_hint(source_branch: &str, target_branch: Option<&str>) -> String {
+pub fn conflict_recovery_hint(source_branch: &str, target_branch: Option<&str>) -> String {
     let target = target_branch.unwrap_or("target");
     format!(
         "Recovery: resolve the conflict markers in `{source_branch}`'s workspace and let it re-seal, or rebuild `{source_branch}` conflict-free onto the current `{target}` tip (resolve-at-base)."

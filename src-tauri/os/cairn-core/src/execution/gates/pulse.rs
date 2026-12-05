@@ -474,7 +474,7 @@ pub(crate) fn spawn_sweep_watchdog(pulse: Arc<SweepPulse>, clock: Arc<dyn Clock>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::execution::gates::sweep::tests::{env, execution, file, Env};
+    use crate::execution::gates::sweep::testing::{env, execution, file, Env};
     use serde_json::json;
 
     fn readings(progress_at: Option<i64>) -> StallReadings {

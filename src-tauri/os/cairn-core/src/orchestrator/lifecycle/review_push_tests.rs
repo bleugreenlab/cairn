@@ -712,7 +712,13 @@ fn test_orchestrator(db: LocalDb) -> Orchestrator {
     let search_index = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
     let db_state = Arc::new(DbState::new(Arc::new(db), search_index));
     let services = Arc::new(TestServicesBuilder::new().build());
-    OrchestratorBuilder::new(db_state, services, config_dir).build()
+    OrchestratorBuilder::new(
+        db_state,
+        services,
+        config_dir,
+        crate::resource_support::testing::port(),
+    )
+    .build()
 }
 
 /// Producing builder node `j-prod` (issue `i-rev` / `cairn://p/prj/7`, exec
@@ -2570,6 +2576,7 @@ async fn every_move_of_a_review_waves_board_announces_a_check_change() {
         Arc::new(DbState::new(Arc::new(db), search_index)),
         services,
         config_dir,
+        crate::resource_support::testing::port(),
     )
     .build();
     let plan = crate::execution::selection::CheckPlan {

@@ -1099,8 +1099,13 @@ async fn sidebar_reads_at_production_row_counts() {
         db.clone(),
         Arc::new(SearchIndex::open_or_create(root.join("search.db")).unwrap()),
     ));
-    let orch =
-        Orchestrator::builder(state, Arc::new(TestServicesBuilder::new().build()), root).build();
+    let orch = Orchestrator::builder(
+        state,
+        Arc::new(TestServicesBuilder::new().build()),
+        root,
+        crate::resource_support::testing::port(),
+    )
+    .build();
     let dbs = orch.db.clone();
 
     let issues =

@@ -25,10 +25,8 @@ use crate::orchestrator::base_advance::preparation::{
     prepare_branch, PreparationPurpose, PreparationRequest, PreparedBranch, PREPARATION_ATTEMPTS,
 };
 use crate::orchestrator::Orchestrator;
-use crate::resources::mutations::{
-    blocking_append_kind, dispatch_resource_change_under_store, project_write_crossing_path,
-    run_blocking_group, validate_blocking_group,
-};
+use crate::resource_support::blocking::blocking_append_kind;
+use crate::resource_support::blocking::validate_blocking_group;
 use crate::storage::RowExt;
 use cairn_common::authorization::AuthorityRequest;
 use cairn_platform::stack::off_frame;
@@ -36,7 +34,7 @@ use cairn_platform::stack::off_frame;
 /// Whether a recorded tool-use name is the write verb, under its bare or
 /// MCP-qualified (`mcp__cairn__write`) name. The legacy `change` name is
 /// accepted too: transcripts recorded before the rename still carry it.
-pub(crate) fn is_change_tool_name(name: &str) -> bool {
+pub fn is_change_tool_name(name: &str) -> bool {
     name == "write" || name.ends_with("__write") || name == "change" || name.ends_with("__change")
 }
 
@@ -80,7 +78,10 @@ fn pr_action_item_index(changes: &[crate::mcp::types::ChangeItem]) -> Option<usi
 /// [`target_is_rebase`] for a target as a transcript recorded it, which may still
 /// be home-relative. Only the address's shape is read, so any node home answers.
 fn recorded_target_is_rebase(target: &str) -> bool {
-    match crate::resources::resolve_home_relative_against("cairn://p/any/1/1/any", target) {
+    match crate::resource_support::home::resolve_home_relative_against(
+        "cairn://p/any/1/1/any",
+        target,
+    ) {
         Some(canonical) => target_is_rebase(&canonical),
         None => target_is_rebase(target),
     }
@@ -379,10 +380,10 @@ async fn serve_write(
         if let Ok(mut items) =
             serde_json::from_value::<Vec<crate::mcp::types::ChangeItem>>(raw_items)
         {
-            match crate::resources::mutations::normalize_resource_payloads(
-                orch, request, &mut items,
-            )
-            .await
+            match orch
+                .resources()
+                .normalize_payloads(orch, request, &mut items)
+                .await
             {
                 Ok(mapped) => {
                     adjustments.extend(mapped);
@@ -1584,7 +1585,7 @@ async fn handle_write_attempt(
     // detection is async.
     let mut project_crossing = None;
     for (index, item) in payload.changes.iter().enumerate() {
-        if let Some(crossing) = project_write_crossing_path(orch, item).await {
+        if let Some(crossing) = orch.resources().project_write_crossing(orch, item).await {
             project_crossing = Some((index, crossing));
             break;
         }
@@ -2415,7 +2416,7 @@ async fn handle_write_attempt(
             // A batch with file targets holds its store guard through here; a
             // resource item on that store runs under it.
             let dispatched = off_frame(|| {
-                dispatch_resource_change_under_store(
+                orch.resources().dispatch_change(
                     orch,
                     request,
                     index,
@@ -3102,14 +3103,16 @@ async fn handle_write_attempt(
             match checkpoint {
                 Ok(()) => {
                     blocking_checkpointed = write_call.is_some();
-                    let outcome = run_blocking_group(
-                        orch,
-                        &blocking_request,
-                        &payload.changes,
-                        &blocking_indices,
-                        kind,
-                    )
-                    .await;
+                    let outcome = orch
+                        .resources()
+                        .run_blocking_group(
+                            orch,
+                            &blocking_request,
+                            &payload.changes,
+                            &blocking_indices,
+                            kind,
+                        )
+                        .await;
                     let lists_effects = !outcome.applied.is_empty() || !outcome.failures.is_empty();
                     for applied in outcome.applied {
                         let item = &payload.changes[applied.index];

@@ -30,7 +30,7 @@ use std::collections::HashMap;
 /// under and the servers it can see. A tool call resolves the same two things
 /// (`run::resolve`), which is what lets a read report on, and a restart drop,
 /// the very connection that run's calls use.
-pub(crate) struct McpCaller {
+pub struct McpCaller {
     session_key: String,
     project_path: Option<std::path::PathBuf>,
     project_id: Option<String>,
@@ -42,7 +42,7 @@ pub(crate) struct McpCaller {
 impl McpCaller {
     /// Reads tolerate a missing run context (workspace-only servers, pooled
     /// under the request's cwd), exactly as tool calls do.
-    pub(crate) async fn resolve(orch: &Orchestrator, request: &McpCallbackRequest) -> Self {
+    pub async fn resolve(orch: &Orchestrator, request: &McpCallbackRequest) -> Self {
         let run_context = super::run_context::lookup_run(&orch.db.local, request)
             .await
             .ok();
@@ -86,7 +86,7 @@ impl McpCaller {
 
     /// `(session key, server key)` for this run's pooled connection to
     /// `server`, or the unknown-server message.
-    pub(crate) fn connection_key(
+    pub fn connection_key(
         &self,
         config_dir: &std::path::Path,
         server: &str,
@@ -101,7 +101,7 @@ impl McpCaller {
 }
 
 /// Handle `read cairn://mcp...`.
-pub(crate) async fn handle_mcp_read(
+pub async fn handle_mcp_read(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     server: Option<String>,

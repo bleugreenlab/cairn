@@ -16,7 +16,7 @@ pub(crate) fn run_item_index(stream_id: &str) -> Option<usize> {
 /// disambiguates the two so the runner can record a budget kill AS a timeout
 /// rather than an opaque crash. Combined stdout+stderr rides in `output`.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct CheckExecResult {
+pub struct CheckExecResult {
     pub exit_code: Option<i32>,
     pub output: String,
     pub timed_out: bool,

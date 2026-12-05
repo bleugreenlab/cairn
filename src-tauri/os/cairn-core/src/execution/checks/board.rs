@@ -55,7 +55,7 @@ pub(crate) enum BatchProgress {
 pub(crate) type BatchObserver = Arc<dyn Fn(BatchProgress) + Send + Sync>;
 
 #[derive(Clone)]
-pub(crate) struct CheckStatusBoard {
+pub struct CheckStatusBoard {
     pub(super) entries: Arc<std::sync::Mutex<Vec<CheckStatusEntry>>>,
     /// The phase of a board whose lanes share one request: a lease, or a
     /// one-item board.

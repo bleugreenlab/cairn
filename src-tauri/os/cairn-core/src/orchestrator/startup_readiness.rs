@@ -145,7 +145,9 @@ mod tests {
     /// `source` without its top-level inline test modules. Each
     /// `#[cfg(test)] mod x {` block, of any visibility, is dropped through its
     /// closing brace, which rustfmt places alone at column 0; production code
-    /// between and after such blocks is kept.
+    /// between and after such blocks is kept. A fixture module gated
+    /// `#[cfg(any(test, feature = "test-utils"))]` (shared with cairn-resources'
+    /// tests, never in a production build) is test code too, attributes and all.
     fn strip_test_modules(source: &str) -> String {
         let opens_module = |line: &str| {
             let line = ["pub(crate) ", "pub(super) ", "pub "]
@@ -157,12 +159,25 @@ mod tests {
         let mut kept = String::new();
         let mut lines = source.lines().peekable();
         while let Some(line) = lines.next() {
-            let opens_test_module =
-                line == "#[cfg(test)]" && lines.peek().is_some_and(|next| opens_module(next));
-            if opens_test_module {
-                for skipped in lines.by_ref() {
-                    if skipped == "}" {
+            if line == "#[cfg(test)]" || line == "#[cfg(any(test, feature = \"test-utils\"))]" {
+                let mut attributes = vec![line];
+                while let Some(&next) = lines.peek() {
+                    if !next.starts_with("#[") {
                         break;
+                    }
+                    attributes.push(next);
+                    lines.next();
+                }
+                if lines.peek().is_some_and(|next| opens_module(next)) {
+                    for skipped in lines.by_ref() {
+                        if skipped == "}" {
+                            break;
+                        }
+                    }
+                } else {
+                    for attribute in attributes {
+                        kept.push_str(attribute);
+                        kept.push('\n');
                     }
                 }
                 continue;

@@ -37,7 +37,7 @@ use crossbeam_channel::{unbounded, Receiver, Sender};
 use serde_json::{json, Value};
 
 use super::decide::DecisionFailure;
-use super::models::tests::seeded_orchestrator;
+use super::models::testing::seeded_orchestrator;
 use super::models::ModelRuntime;
 use super::Orchestrator;
 use crate::agent_process::process::PauseIntent;
@@ -1418,7 +1418,7 @@ async fn claude_and_codex_serve_responses_through_the_facet() {
     use cairn_models::subscription::testing::TempHomes;
 
     let recorder = Arc::new(Recorder::default());
-    let mut orch = super::models::tests::bare_orchestrator().await;
+    let mut orch = super::models::testing::bare_orchestrator().await;
     orch.models_runtime = ModelRuntime {
         complete: Arc::new(RecordingComplete(recorder.clone())),
         claude: Arc::new(RecordingClaude(recorder.clone())),
@@ -1668,7 +1668,7 @@ async fn a_refused_claude_one_shot_names_the_account_it_ran_on() {
     use cairn_models::subscription::testing::TempHomes;
 
     let recorder = Arc::new(Recorder::default());
-    let mut orch = super::models::tests::bare_orchestrator().await;
+    let mut orch = super::models::testing::bare_orchestrator().await;
     orch.models_runtime = ModelRuntime {
         complete: Arc::new(RecordingComplete(recorder.clone())),
         claude: Arc::new(TermsRefusingClaude(recorder.clone(), None)),
@@ -1757,7 +1757,7 @@ async fn a_terms_refused_claude_one_shot_is_served_on_the_next_account() {
     use cairn_models::types::usage::{ProviderUsageScope, ProviderUsageWindow};
 
     let recorder = Arc::new(Recorder::default());
-    let mut orch = super::models::tests::bare_orchestrator().await;
+    let mut orch = super::models::testing::bare_orchestrator().await;
     let homes = TempHomes::new(orch.config_dir.join("claude-profiles"));
     orch.subscriptions = Arc::new(homes.clone());
     orch.update_settings(crate::models::UpdateSettings {
@@ -1839,7 +1839,7 @@ async fn decisions_launch_only_on_a_decision_capable_offer() {
     use cairn_models::subscription::testing::TempHomes;
 
     let recorder = Arc::new(Recorder::default());
-    let mut orch = super::models::tests::bare_orchestrator().await;
+    let mut orch = super::models::testing::bare_orchestrator().await;
     orch.models_runtime = ModelRuntime {
         complete: Arc::new(RecordingComplete(recorder.clone())),
         claude: Arc::new(RecordingClaude(recorder.clone())),

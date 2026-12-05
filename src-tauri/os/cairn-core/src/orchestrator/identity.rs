@@ -152,13 +152,13 @@ impl Orchestrator {
 
     /// Replace the facet implementations, for a test outside this module
     /// that scripts a provider.
-    #[cfg(test)]
-    pub(crate) fn set_models_runtime_for_test(&mut self, runtime: super::models::ModelRuntime) {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn set_models_runtime_for_test(&mut self, runtime: super::models::ModelRuntime) {
         self.models_runtime = runtime;
     }
 
     /// Get the full identity store.
-    pub(crate) fn get_credential_store(&self) -> Option<CredentialStore> {
+    pub fn get_credential_store(&self) -> Option<CredentialStore> {
         self.credential_store.get()
     }
 
@@ -473,7 +473,7 @@ impl Orchestrator {
     ///
     /// Returns the account's display label, for the message a caller reporting
     /// a block writes into the session.
-    pub(crate) fn record_account_health(
+    pub fn record_account_health(
         &self,
         id: &str,
         windows: Vec<cairn_models::types::usage::ProviderUsageWindow>,
@@ -512,7 +512,7 @@ impl Orchestrator {
     /// Hold an account out of rotation for a refusal no clock heals: credit
     /// exhaustion, or terms its owner has not accepted. Unlike a rolling
     /// provider block, it stays unavailable until an operator acts.
-    pub(crate) fn record_account_hold(
+    pub fn record_account_hold(
         &self,
         id: &str,
         kind: crate::credentials::AccountHoldKind,
@@ -1132,8 +1132,13 @@ mod tests {
         let search = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
         let db_state = Arc::new(DbState::new(Arc::new(db), search));
         let services = Arc::new(TestServicesBuilder::new().build());
-        OrchestratorBuilder::new(db_state, services, config_dir.clone())
-            .subscriptions(Arc::new(TempHomes::new(config_dir.join("claude-profiles"))))
+        OrchestratorBuilder::new(
+            db_state,
+            services,
+            config_dir.clone(),
+            crate::resource_support::testing::port(),
+        )
+        .subscriptions(Arc::new(TempHomes::new(config_dir.join("claude-profiles"))))
     }
 
     /// Reports whatever credential generation a test sets; every other
@@ -1283,9 +1288,14 @@ mod tests {
         let search = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
         let db_state = Arc::new(DbState::new(Arc::new(db), search));
         let services = Arc::new(TestServicesBuilder::new().build());
-        OrchestratorBuilder::new(db_state, services, config_dir)
-            .subscriptions(subscriptions)
-            .build()
+        OrchestratorBuilder::new(
+            db_state,
+            services,
+            config_dir,
+            crate::resource_support::testing::port(),
+        )
+        .subscriptions(subscriptions)
+        .build()
     }
 
     /// A build without subscription support still resolves a managed Claude
@@ -1425,9 +1435,14 @@ mod tests {
         let services = orch.services.clone();
         let config_dir = orch.config_dir.clone();
         drop(orch);
-        let restarted = OrchestratorBuilder::new(db, services, config_dir)
-            .credential_store(Some(loaded))
-            .build();
+        let restarted = OrchestratorBuilder::new(
+            db,
+            services,
+            config_dir,
+            crate::resource_support::testing::port(),
+        )
+        .credential_store(Some(loaded))
+        .build();
 
         assert_eq!(
             restarted

@@ -1860,7 +1860,13 @@ mod tests {
                 .with_http(github.clone())
                 .with_git(git)
                 .build();
-            Orchestrator::builder(state, Arc::new(services), root.join("config")).build()
+            Orchestrator::builder(
+                state,
+                Arc::new(services),
+                root.join("config"),
+                crate::resource_support::testing::port(),
+            )
+            .build()
         }
 
         async fn text(&self, sql: &'static str) -> Option<String> {

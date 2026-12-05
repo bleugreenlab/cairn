@@ -1143,7 +1143,7 @@ impl Fleet {
     /// request: the check board, and through it a check request's durable
     /// row, are written from this same phase. `None` once a machine has
     /// claimed it or it has left the queue.
-    pub(crate) fn queued_request_account(&self, request_id: &str) -> Option<CheckDispatchPhase> {
+    pub fn queued_request_account(&self, request_id: &str) -> Option<CheckDispatchPhase> {
         let identity = self.queue.attempt_identity_of(request_id)?;
         match self.request_dispatch_phase(&identity)? {
             phase @ CheckDispatchPhase::Placing { .. } => Some(phase),
@@ -1579,7 +1579,7 @@ impl Fleet {
     /// remote batches are still running, so a miss is evidence of death only
     /// for a request this incarnation placed, or once its machine has
     /// reattached without rebinding it (tenets 308, 309 and 311).
-    pub(crate) fn is_request_in_flight(&self, request_id: &str) -> bool {
+    pub fn is_request_in_flight(&self, request_id: &str) -> bool {
         self.in_flight
             .lock()
             .unwrap()
@@ -1589,8 +1589,8 @@ impl Fleet {
     }
 
     /// Whether any attempt of `request_id` was retired (told to cancel).
-    #[cfg(test)]
-    pub(crate) fn was_retired_for_test(&self, request_id: &str) -> bool {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn was_retired_for_test(&self, request_id: &str) -> bool {
         self.cancelled_leaders
             .lock()
             .unwrap()
@@ -4276,7 +4276,7 @@ impl Fleet {
         }
     }
 
-    pub(crate) fn claimed_executor_of(&self, request_id: &str) -> Option<String> {
+    pub fn claimed_executor_of(&self, request_id: &str) -> Option<String> {
         let (attempt_id, _, _) = self.queue.attempt_binding_of(request_id)?;
         self.queue
             .claimed_binding_of(&(request_id.to_string(), attempt_id))
@@ -5390,7 +5390,7 @@ pub(super) fn describe_runner_stop(stopped_at_unix_ms: u64) -> String {
 
 /// A batch's level-triggered stop, shared with preparation and placement.
 /// Waiting after a stop observes it immediately; no wakeup can be missed.
-pub(crate) struct PlacementStop {
+pub struct PlacementStop {
     stopped: tokio::sync::watch::Sender<bool>,
 }
 
@@ -5406,7 +5406,7 @@ impl PlacementStop {
         self.stopped.send_replace(true);
     }
 
-    pub(crate) fn is_stopped(&self) -> bool {
+    pub fn is_stopped(&self) -> bool {
         *self.stopped.borrow()
     }
 

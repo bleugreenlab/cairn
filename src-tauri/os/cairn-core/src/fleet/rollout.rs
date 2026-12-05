@@ -48,7 +48,7 @@ pub(crate) const ACT_BUDGET_MS: u64 = 2 * 60 * 1000;
 /// How long a directed machine may stay away before the runner concludes the
 /// update stranded it: the artifact download's own fifteen-minute bound plus
 /// the replacement's rollback deadline, with margin.
-pub(crate) const RETURN_BUDGET_MS: u64 = 25 * 60 * 1000;
+pub const RETURN_BUDGET_MS: u64 = 25 * 60 * 1000;
 /// Snapshots that must arrive after the hold before an empty machine is
 /// believed empty. An executor holds at most one outbound snapshot, so the
 /// second one received after a moment was built after it.

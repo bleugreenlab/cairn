@@ -588,7 +588,13 @@ mod tests {
                 .with_process(RecordingProcessSpawner::new())
                 .build(),
         );
-        let orch = Orchestrator::builder(state, services, config_dir.path().to_path_buf()).build();
+        let orch = Orchestrator::builder(
+            state,
+            services,
+            config_dir.path().to_path_buf(),
+            crate::resource_support::testing::port(),
+        )
+        .build();
         db.execute_script(
             "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
                VALUES ('p','default','P','prj','/tmp/p',1,1);

@@ -351,6 +351,7 @@ async fn assert_superseded_summary_restart(orch: &Orchestrator, config_dir: &Pat
         orch.db.clone(),
         Arc::new(TestServicesBuilder::new().build()),
         config_dir.to_path_buf(),
+        crate::resource_support::testing::port(),
     )
     .jj_binary_path(bin.to_string())
     .build();
@@ -383,6 +384,7 @@ async fn assert_superseded_summary_restart(orch: &Orchestrator, config_dir: &Pat
         orch.db.clone(),
         Arc::new(TestServicesBuilder::new().build()),
         config_dir.to_path_buf(),
+        crate::resource_support::testing::port(),
     )
     .jj_binary_path(bin.to_string())
     .build();
@@ -434,6 +436,7 @@ async fn assert_superseded_summary_restart(orch: &Orchestrator, config_dir: &Pat
         orch.db.clone(),
         Arc::new(TestServicesBuilder::new().build()),
         config_dir.to_path_buf(),
+        crate::resource_support::testing::port(),
     )
     .jj_binary_path(bin.to_string())
     .build();
@@ -599,6 +602,7 @@ async fn project(bin: &str, job: &str, contract: &str) -> Project {
         Arc::new(DbState::new(Arc::new(local), search)),
         Arc::new(TestServicesBuilder::new().build()),
         config_dir.clone(),
+        crate::resource_support::testing::port(),
     )
     .jj_binary_path(bin.to_string())
     .build();
@@ -756,6 +760,7 @@ async fn fixers_chain_as_requests_and_each_verdict_is_its_own_request_recorded_a
         orch.db.clone(),
         Arc::new(TestServicesBuilder::new().build()),
         config_dir.clone(),
+        crate::resource_support::testing::port(),
     )
     .jj_binary_path(bin.clone())
     .build();
@@ -800,6 +805,7 @@ async fn fixers_chain_as_requests_and_each_verdict_is_its_own_request_recorded_a
         orch.db.clone(),
         Arc::new(TestServicesBuilder::new().build()),
         config_dir.clone(),
+        crate::resource_support::testing::port(),
     )
     .jj_binary_path(bin.clone())
     .build();
@@ -847,6 +853,7 @@ async fn fixers_chain_as_requests_and_each_verdict_is_its_own_request_recorded_a
         orch.db.clone(),
         Arc::new(TestServicesBuilder::new().build()),
         config_dir.clone(),
+        crate::resource_support::testing::port(),
     )
     .jj_binary_path(bin.clone())
     .build();

@@ -76,7 +76,7 @@ impl ReplLang {
         }
     }
 
-    pub(crate) fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Python => "python",
             Self::Typescript => "typescript",
@@ -1573,7 +1573,7 @@ pub fn render_status(
 /// query: `repl/<slug>` from a thread normalized, reached dispatch, and then
 /// failed here with a `0/0` placeholder in the error — exactly the leak the
 /// reserved coordinate exists to prevent.
-pub(crate) async fn resolve_node_repl_job_id(
+pub async fn resolve_node_repl_job_id(
     db: &crate::storage::LocalDb,
     project_key: &str,
     number: i32,

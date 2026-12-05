@@ -99,7 +99,7 @@ impl Orchestrator {
     }
 
     /// The floor's answer now, admitting or not, for the surfaces that show it.
-    pub(crate) fn process_floor(&self) -> PipeHealthAssessment {
+    pub fn process_floor(&self) -> PipeHealthAssessment {
         self.pipe_health.assess_now()
     }
 
@@ -187,7 +187,7 @@ impl Orchestrator {
     /// This host's latest floor engagement as the executor page shows it: its
     /// census, each release and the verdict, and whether releases are on.
     /// Reads rows only; nothing here probes.
-    pub(crate) async fn pipe_floor_record(&self) -> String {
+    pub async fn pipe_floor_record(&self) -> String {
         let db = &self.db.local;
         let latest = store::latest_engagement(db, LOCAL_EXECUTOR_NAME).await;
         let disabled =

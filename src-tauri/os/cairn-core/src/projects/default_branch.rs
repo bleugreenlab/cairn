@@ -153,3 +153,92 @@ async fn write_project_settings_within<T>(
 #[cfg(test)]
 #[path = "default_branch_tests.rs"]
 mod tests;
+
+/// Fixtures these tests share with the resource-surface tests in cairn-resources.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing {
+    use super::*;
+    use crate::config::project_settings::load_project_settings_read_only;
+    use crate::db::DbState;
+
+    use crate::services::testing::TestServicesBuilder;
+    use crate::storage::SearchIndex;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    pub struct Fixture {
+        pub orch: Orchestrator,
+        pub repo: PathBuf,
+        pub _root: tempfile::TempDir,
+    }
+
+    impl Fixture {
+        pub fn store(&self) -> PathBuf {
+            crate::jj::project_store_dir(&self.orch.config_dir, &self.repo)
+        }
+
+        pub async fn stored_default(&self) -> Option<String> {
+            crate::projects::crud::get_db(&self.orch.db.local, "p")
+                .await
+                .unwrap()
+                .unwrap()
+                .default_branch
+        }
+
+        pub fn declared_default(&self) -> Option<String> {
+            load_project_settings_read_only(&self.repo).default_branch
+        }
+    }
+
+    pub fn git(args: &[&str], dir: &Path) {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    /// A project `p` (key `demo`) whose checkout is a fresh git repository and
+    /// whose stored default is `main`.
+    pub async fn fixture() -> Fixture {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&["init", "-q", "-b", "main"], &repo);
+        git(&["config", "user.email", "t@e.com"], &repo);
+        git(&["config", "user.name", "T"], &repo);
+        let config_dir = root.path().join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let db = crate::storage::LocalDb::open_migrated_for_test(root.path().join("cairn.db"))
+            .await
+            .unwrap();
+        let repo_path = repo.to_string_lossy().into_owned();
+        db.execute(
+            "INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w', 'W', 1, 1)",
+            (),
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "INSERT INTO projects (id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at)
+             VALUES ('p', 'w', 'Demo', 'demo', ?1, 'main', 1, 1)",
+            (repo_path.as_str(),),
+        )
+        .await
+        .unwrap();
+        let search = Arc::new(SearchIndex::open_or_create(root.path().join("search")).unwrap());
+        let orch = Orchestrator::builder(
+            Arc::new(DbState::new(Arc::new(db), search)),
+            Arc::new(TestServicesBuilder::new().build()),
+            config_dir,
+            crate::resource_support::testing::port(),
+        )
+        .build();
+        Fixture {
+            orch,
+            repo,
+            _root: root,
+        }
+    }
+}

@@ -85,7 +85,7 @@ fn provider_name(account: &ProviderAccount) -> &'static str {
 }
 
 /// `in 2 days`, `in 5 hours`, `in under an hour`.
-pub(crate) fn time_left(now: i64, at: i64) -> String {
+pub fn time_left(now: i64, at: i64) -> String {
     let left = at - now;
     let days = left / (24 * 60 * 60);
     let hours = left / (60 * 60);

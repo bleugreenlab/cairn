@@ -37,7 +37,7 @@ const SAMPLE_EVERY: Duration = Duration::from_secs(30);
 
 /// How a request's call ended. Exactly one is written per request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum End {
+pub enum End {
     /// The call carried the batch's result.
     Answered,
     /// The call parked, and the batch's result resumed its turn.
@@ -67,14 +67,14 @@ impl End {
 
 /// What a request became once its items resolved.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct Description {
-    pub(crate) label: Option<String>,
-    pub(crate) item_count: usize,
-    pub(crate) sequential: bool,
-    pub(crate) declared_timeout_ms: Option<i64>,
-    pub(crate) verdict_branch: Option<String>,
-    pub(crate) cwd: String,
-    pub(crate) selector_json: Option<String>,
+pub struct Description {
+    pub label: Option<String>,
+    pub item_count: usize,
+    pub sequential: bool,
+    pub declared_timeout_ms: Option<i64>,
+    pub verdict_branch: Option<String>,
+    pub cwd: String,
+    pub selector_json: Option<String>,
 }
 
 /// The bound a batch declares: the sum of its items' timeouts when they run
@@ -95,19 +95,19 @@ pub(crate) fn declared_timeout_ms(timeouts: &[Option<u32>], sequential: bool) ->
 
 /// One look at where the request's command runs, from its machine's report.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct Execution {
-    pub(crate) attempt_id: String,
-    pub(crate) executor_id: String,
-    pub(crate) machine: String,
-    pub(crate) generation: Option<i64>,
-    pub(crate) cell_id: Option<String>,
-    pub(crate) pid: Option<i64>,
-    pub(crate) started_ms: i64,
+pub struct Execution {
+    pub attempt_id: String,
+    pub executor_id: String,
+    pub machine: String,
+    pub generation: Option<i64>,
+    pub cell_id: Option<String>,
+    pub pid: Option<i64>,
+    pub started_ms: i64,
     /// Cores times 1000 over the latest measured window.
-    pub(crate) cpu_milli: Option<i64>,
-    pub(crate) resident_bytes: Option<i64>,
+    pub cpu_milli: Option<i64>,
+    pub resident_bytes: Option<i64>,
     /// When the machine last measured the command's tree.
-    pub(crate) measured_ms: Option<i64>,
+    pub measured_ms: Option<i64>,
 }
 
 impl Execution {
@@ -480,12 +480,13 @@ async fn end(
     .map_err(|error| error.to_string())
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+/// Fixtures this module's tests share with other modules' and crates' tests.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing {
     use super::*;
 
     /// Seed a ledger row the way receipt writes it, for readers' tests.
-    pub(crate) async fn seed(
+    pub async fn seed(
         db: &LocalDb,
         request_id: &str,
         tool_use_id: &str,
@@ -512,19 +513,15 @@ pub(crate) mod tests {
         .unwrap();
     }
 
-    pub(crate) async fn seed_description(
-        db: &LocalDb,
-        request_id: &str,
-        description: &Description,
-    ) {
+    pub async fn seed_description(db: &LocalDb, request_id: &str, description: &Description) {
         describe(db, request_id, description).await.unwrap();
     }
 
-    pub(crate) async fn seed_execution(db: &LocalDb, request_id: &str, execution: &Execution) {
+    pub async fn seed_execution(db: &LocalDb, request_id: &str, execution: &Execution) {
         record_execution(db, request_id, execution).await.unwrap();
     }
 
-    pub(crate) async fn seed_end(
+    pub async fn seed_end(
         db: &LocalDb,
         request_id: &str,
         kind: End,
@@ -535,7 +532,12 @@ pub(crate) mod tests {
             .await
             .unwrap();
     }
+}
 
+#[cfg(test)]
+pub(crate) mod tests {
+
+    use super::*;
     #[test]
     fn a_declared_timeout_sums_in_order_and_takes_the_longest_together() {
         assert_eq!(declared_timeout_ms(&[Some(10), Some(20)], true), Some(30));
@@ -543,7 +545,6 @@ pub(crate) mod tests {
         assert_eq!(declared_timeout_ms(&[Some(10), None], true), None);
         assert_eq!(declared_timeout_ms(&[], true), None);
     }
-
     #[test]
     fn an_execution_reads_cores_as_milli_and_the_first_pid() {
         let request: cairn_common::executor_protocol::ExecutingCellRequest =

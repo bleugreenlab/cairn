@@ -66,7 +66,7 @@ const DAY_MS: i64 = 86_400_000;
 
 /// The worker's bounds, from the workspace `eventLog` settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct EventLogPolicy {
+pub struct EventLogPolicy {
     pub(crate) default_retention_ms: i64,
     pub(crate) retention_ms: HashMap<String, i64>,
     pub(crate) dispatch_timeout: Duration,
@@ -252,10 +252,7 @@ async fn route_loop(orch: Orchestrator, policy: EventLogPolicy) {
 }
 
 /// Index every unindexed row. Returns how many rows it indexed.
-pub(crate) async fn index_pass(
-    orch: &Orchestrator,
-    policy: &EventLogPolicy,
-) -> Result<usize, String> {
+pub async fn index_pass(orch: &Orchestrator, policy: &EventLogPolicy) -> Result<usize, String> {
     let mut indexed = 0;
     while let Some(row) =
         crate::storage::claim_for_index(&orch.db.local, chrono::Utc::now().timestamp_millis())
@@ -303,7 +300,7 @@ pub(crate) async fn route_pass(
 }
 
 /// The canonical URI of one fact log row.
-pub(crate) fn fact_row_uri(project_key: Option<&str>, id: i64) -> String {
+pub fn fact_row_uri(project_key: Option<&str>, id: i64) -> String {
     match project_key {
         Some(project) => cairn_uri::build_project_event_uri(project, id),
         None => cairn_uri::build_workspace_event_uri(id),
@@ -316,7 +313,7 @@ pub async fn event_uri(orch: &Orchestrator, row: &FactRow) -> String {
     fact_row_uri(project_key(orch, row).await.as_deref(), row.id)
 }
 
-pub(crate) async fn project_key(orch: &Orchestrator, row: &FactRow) -> Option<String> {
+pub async fn project_key(orch: &Orchestrator, row: &FactRow) -> Option<String> {
     let project_id = row.project_id.clone()?;
     orch.db
         .local
@@ -854,7 +851,7 @@ async fn recipient_job(orch: &Orchestrator, recipient: &StableRecipient) -> Opti
 /// claimed. Each wake is claimed before it is sent; a claim a restart caught
 /// is delivered again, and its receipts keep that from delivering anything
 /// twice.
-pub(crate) async fn flush_due_wakes(orch: &Orchestrator, due_by_ms: i64) -> Result<usize, String> {
+pub async fn flush_due_wakes(orch: &Orchestrator, due_by_ms: i64) -> Result<usize, String> {
     flush_due_wakes_with(orch, due_by_ms, &|recipient, project_id| {
         wake_deferral(orch, recipient, project_id)
     })
@@ -866,7 +863,7 @@ pub(crate) type DeferralFn<'a> =
     dyn Fn(&StableRecipient, Option<&str>) -> Option<DeferUntil> + Send + Sync + 'a;
 
 /// [`flush_due_wakes`] under a given deferral predicate.
-pub(crate) async fn flush_due_wakes_with(
+pub async fn flush_due_wakes_with(
     orch: &Orchestrator,
     due_by_ms: i64,
     deferral: &DeferralFn<'_>,
@@ -926,11 +923,11 @@ const WAKE_RETRY_MS: i64 = 30_000;
 /// horizon and brought due by the reversal itself ([`rearm_held_wakes`], on a
 /// thread reopening). At the horizon it gets one last attempt, and a recipient
 /// still not deliverable then drops it, the drop listed on its `/wakes`.
-pub(crate) const HELD_HORIZON_MS: i64 = 7 * 24 * 60 * 60_000;
+pub const HELD_HORIZON_MS: i64 = 7 * 24 * 60 * 60_000;
 
 /// Bring due now the pending wakes that carry `recipient`'s held receipts: the
 /// reversal they wait for (a thread reopened) has happened.
-pub(crate) async fn rearm_held_wakes(orch: &Orchestrator, recipient: &StableRecipient) {
+pub async fn rearm_held_wakes(orch: &Orchestrator, recipient: &StableRecipient) {
     let now = chrono::Utc::now().timestamp_millis();
     let rearmed = orch
         .db
@@ -1580,18 +1577,18 @@ async fn events_range_uri(orch: &Orchestrator, wake: &FactWake) -> String {
 
 /// One standing trigger clause of a thread, evaluated against one row.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ClauseVerdict {
-    pub(crate) clause_ref: String,
+pub struct ClauseVerdict {
+    pub clause_ref: String,
     /// Why the row would not wake the thread through this clause; empty when
     /// it would.
-    pub(crate) reasons: Vec<String>,
+    pub reasons: Vec<String>,
 }
 
 /// Evaluate the standing triggers of the thread at `home_uri` on `row`'s
 /// source exactly as the index lane would: the same consumers, hydration,
 /// scope rule, and matcher, so a reason given here is the reason the lane
 /// acted on. Empty when the thread has no trigger on the row's source.
-pub(crate) async fn explain_thread_triggers(
+pub async fn explain_thread_triggers(
     orch: &Orchestrator,
     row: &FactRow,
     home_uri: &str,
@@ -1671,7 +1668,7 @@ pub(crate) async fn explain_thread_triggers(
 /// The addressee field through which `row` names the home at `home_uri`, if
 /// it names it at all. Such a home is woken by the row itself, whatever its
 /// standing triggers say, subject to the same actor and jurisdiction rules.
-pub(crate) async fn addressed_via(
+pub async fn addressed_via(
     orch: &Orchestrator,
     row: &FactRow,
     home_uri: &str,
@@ -1846,14 +1843,14 @@ async fn prune_pass(orch: &Orchestrator, policy: &EventLogPolicy) -> Result<(), 
 
 /// Run both lanes until neither has work left, delivering every pending wake
 /// as though its window had closed. Tests mint, then drain.
-#[cfg(test)]
-pub(crate) async fn drain_fact_log(orch: &Orchestrator) {
+#[cfg(any(test, feature = "test-utils"))]
+pub async fn drain_fact_log(orch: &Orchestrator) {
     drain_fact_log_within(orch, EventLogPolicy::default().dispatch_timeout).await;
 }
 
 /// [`drain_fact_log`] with the route lane bounded by `dispatch_timeout`.
-#[cfg(test)]
-pub(crate) async fn drain_fact_log_within(orch: &Orchestrator, dispatch_timeout: Duration) {
+#[cfg(any(test, feature = "test-utils"))]
+pub async fn drain_fact_log_within(orch: &Orchestrator, dispatch_timeout: Duration) {
     let policy = EventLogPolicy {
         dispatch_timeout,
         ..EventLogPolicy::default()
@@ -1871,8 +1868,8 @@ pub(crate) async fn drain_fact_log_within(orch: &Orchestrator, dispatch_timeout:
 }
 
 /// A project with an issue node that writes files and a thread that watches.
-#[cfg(test)]
-pub(crate) mod fixture {
+#[cfg(any(test, feature = "test-utils"))]
+pub mod fixture {
     use std::path::Path;
     use std::sync::Arc;
 
@@ -1881,7 +1878,7 @@ pub(crate) mod fixture {
     use crate::services::testing::TestServicesBuilder;
     use crate::storage::{migrated_test_db, LocalDb, SearchIndex};
 
-    pub(crate) const SQL: &str = "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
+    pub const SQL: &str = "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
          INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','w','Cairn','cairn','/tmp/cairn',1,1);
          INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at) VALUES('i','p',42,'Target','active',1,1);
          INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq) VALUES('e','build','i','p','running',1,1);
@@ -1890,7 +1887,7 @@ pub(crate) mod fixture {
          INSERT INTO jobs(id,thread_id,project_id,status,uri_segment,created_at,updated_at) VALUES('watcher','t','p','running','thread',1,1);
          INSERT INTO runs(id,job_id,status,created_at,updated_at) VALUES('watcher-run','watcher','running',1,1);";
 
-    pub(crate) async fn orchestrator(
+    pub async fn orchestrator(
         temp: &Path,
         routes: &[(&str, &str)],
     ) -> (Orchestrator, Arc<LocalDb>) {
@@ -1899,7 +1896,7 @@ pub(crate) mod fixture {
 
     /// [`orchestrator`] over the given services, for a test that needs a git
     /// or HTTP mock of its own.
-    pub(crate) async fn orchestrator_with(
+    pub async fn orchestrator_with(
         temp: &Path,
         routes: &[(&str, &str)],
         services: TestServicesBuilder,
@@ -1924,6 +1921,7 @@ pub(crate) mod fixture {
             Arc::new(DbState::new(db.clone(), search)),
             Arc::new(services.build()),
             config,
+            crate::resource_support::testing::port(),
         )
         .boot_at(0)
         .build();
@@ -1931,7 +1929,7 @@ pub(crate) mod fixture {
     }
 
     /// Give `job` the thread standing triggers in `triggers` (JSON clauses).
-    pub(crate) async fn standing_triggers(db: &LocalDb, job: &str, triggers: &str) {
+    pub async fn standing_triggers(db: &LocalDb, job: &str, triggers: &str) {
         let triggers: Vec<crate::routes::TriggerClause> = serde_json::from_str(triggers).unwrap();
         let job = job.to_string();
         db.write(move |conn| {
@@ -1950,7 +1948,7 @@ pub(crate) mod fixture {
 
     /// Record one agent write the way the write handler does and wait for its
     /// fact to land. Returns the `file_changes` id.
-    pub(crate) async fn agent_write(
+    pub async fn agent_write(
         orch: &Orchestrator,
         db: &Arc<LocalDb>,
         job: &str,
@@ -1997,27 +1995,584 @@ pub(crate) mod fixture {
     use std::time::Duration;
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 #[path = "worker_posts_tests.rs"]
-mod posts_tests;
+pub mod posts_tests;
 
-#[cfg(test)]
-#[path = "worker_ambient_tests.rs"]
-mod ambient_tests;
-
-#[cfg(test)]
-#[path = "worker_post_relevance_tests.rs"]
-mod post_relevance_tests;
-
-#[cfg(test)]
-mod tests {
-    use super::fixture::*;
+/// Fixtures these tests share with the resource-surface tests in cairn-resources.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod posts_testing {
+    pub use super::fixture::*;
     use super::*;
-    use crate::resources::paging::ReadLimits;
+    use crate::models::{CreatePost, CreatePostComment, Post, PostComment};
+    use crate::storage::{LocalDb, RowExt};
+    use cairn_common::identity::{
+        Address, AppearanceEvidence, AppearanceSnapshot, AppearanceTransport, PrincipalRef,
+        VerificationMethod, VerificationRecord, VerificationStatus, VerificationStrength,
+    };
+
+    pub const FEED: &str = r#"{"fact":"post_created"}"#;
+
+    pub const WRITER_HOME: &str = "cairn://p/cairn/42/1/builder";
+
+    /// Beside the fixture's `writer` node and `ui` thread (`watcher`): a run for
+    /// the writer, two more threads in `cairn` (`other` is `watcher2`, `feed` is
+    /// `reader`), and a project `other` whose `ui` thread is `outsider`.
+    pub async fn homes(db: &LocalDb) {
+        db.execute_batch(
+            "INSERT INTO runs(id,job_id,status,created_at,updated_at) VALUES('writer-run','writer','running',1,1);
+             INSERT INTO threads(id,project_id,name,status,created_at,updated_at) VALUES('t2','p','other','active',1,1);
+             INSERT INTO jobs(id,thread_id,project_id,status,uri_segment,created_at,updated_at) VALUES('watcher2','t2','p','running','thread',1,1);
+             INSERT INTO runs(id,job_id,status,created_at,updated_at) VALUES('watcher2-run','watcher2','running',1,1);
+             INSERT INTO threads(id,project_id,name,status,created_at,updated_at) VALUES('t3','p','feed','active',1,1);
+             INSERT INTO jobs(id,thread_id,project_id,status,uri_segment,created_at,updated_at) VALUES('reader','t3','p','running','thread',1,1);
+             INSERT INTO runs(id,job_id,status,created_at,updated_at) VALUES('reader-run','reader','running',1,1);
+             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('q','w','Other','other','/tmp/other',1,1);
+             INSERT INTO threads(id,project_id,name,status,created_at,updated_at) VALUES('tq','q','ui','active',1,1);
+             INSERT INTO jobs(id,thread_id,project_id,status,uri_segment,created_at,updated_at) VALUES('outsider','tq','q','running','thread',1,1);
+             INSERT INTO runs(id,job_id,status,created_at,updated_at) VALUES('outsider-run','outsider','running',1,1);",
+        )
+        .await
+        .unwrap();
+    }
+
+    pub fn agent(node: &str) -> (PrincipalRef, AppearanceSnapshot) {
+        let run = "d575806b-1a4d-4a1e-9b0e-2f3c4d5e6f70";
+        let author = PrincipalRef::Agent {
+            node: node.to_string(),
+            run_id: Some(run.to_string()),
+        };
+        let verification = VerificationRecord::new(
+            VerificationMethod::NodeSession,
+            VerificationStatus::Verified,
+            None,
+            None,
+            Some(run.to_string()),
+            None,
+            VerificationStrength::new("session-bound").unwrap(),
+            900,
+        )
+        .unwrap();
+        let evidence = AppearanceEvidence::new(
+            AppearanceTransport::ResourcePatch,
+            Address::Resource {
+                node: node.to_string(),
+            },
+            verification,
+            900,
+            None,
+        )
+        .unwrap();
+        let appearance = AppearanceSnapshot::new(author.clone(), evidence, vec![], None).unwrap();
+        (author, appearance)
+    }
+
+    pub fn human() -> (PrincipalRef, AppearanceSnapshot) {
+        let author = PrincipalRef::Human {
+            issuer: "https://identity.example".to_string(),
+            subject: "operator".to_string(),
+            organization: None,
+        };
+        let verification = VerificationRecord::new(
+            VerificationMethod::JwtOperator,
+            VerificationStatus::Verified,
+            Some("https://identity.example".to_string()),
+            Some("operator".to_string()),
+            None,
+            None,
+            VerificationStrength::new("strong").unwrap(),
+            900,
+        )
+        .unwrap();
+        let evidence = AppearanceEvidence::new(
+            AppearanceTransport::AuthenticatedOperator,
+            Address::Invoke { origin: None },
+            verification,
+            900,
+            None,
+        )
+        .unwrap();
+        let appearance = AppearanceSnapshot::new(author.clone(), evidence, vec![], None).unwrap();
+        (author, appearance)
+    }
+
+    /// Write a post the way the write sites do: the row, then its fact.
+    pub async fn post(
+        orch: &Orchestrator,
+        project: Option<&str>,
+        title: &str,
+        content: &str,
+        (author, appearance): (PrincipalRef, AppearanceSnapshot),
+        actor: Option<&str>,
+    ) -> Post {
+        let post = orch
+            .db
+            .local
+            .create_post(CreatePost {
+                project_id: project.map(str::to_owned),
+                camp_id: None,
+                title: Some(title.to_string()),
+                content: content.to_string(),
+                author,
+                appearance,
+            })
+            .await
+            .unwrap();
+        let event = crate::orchestrator::wakes::mint_post_created(orch, &post, actor)
+            .await
+            .unwrap()
+            .expect("a new post mints a row");
+        let id = orch
+            .db
+            .local
+            .query_opt_i64(
+                "SELECT id FROM fact_log WHERE identity = ?1",
+                (format!("cairn://posts/{}", post.id),),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(event.ends_with(&format!("/events/{id}")), "{event}");
+        post
+    }
+
+    pub async fn comment(
+        orch: &Orchestrator,
+        post: &Post,
+        content: &str,
+        (author, appearance): (PrincipalRef, AppearanceSnapshot),
+        actor: Option<&str>,
+    ) -> PostComment {
+        let comment = orch
+            .db
+            .local
+            .create_post_comment(CreatePostComment {
+                post_id: post.id,
+                content: content.to_string(),
+                author,
+                appearance,
+            })
+            .await
+            .unwrap();
+        crate::orchestrator::wakes::mint_post_commented(orch, post, &comment, actor)
+            .await
+            .unwrap()
+            .expect("a new comment mints a row");
+        comment
+    }
+
+    pub fn post_uri(post: &Post) -> String {
+        format!("cairn://posts/{}", post.id)
+    }
+
+    pub async fn row_of(db: &LocalDb, identity: &str) -> FactRow {
+        let id = db
+            .query_opt_i64(
+                "SELECT id FROM fact_log WHERE identity = ?1",
+                (identity.to_string(),),
+            )
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("no fact row for {identity}"));
+        crate::storage::get_fact(db, id).await.unwrap().unwrap()
+    }
+
+    pub fn fields(row: &FactRow) -> BTreeMap<String, Value> {
+        serde_json::from_str(&row.fields_json).unwrap()
+    }
+
+    /// Who a row woke, as `(job, via)` sorted by job: `via` names the addressee
+    /// field that reached a job, `None` a standing trigger.
+    pub async fn woke(db: &LocalDb, identity: &str) -> Vec<(String, Option<String>)> {
+        let wakes: Vec<Value> = row_of(db, identity)
+            .await
+            .wakes_json
+            .map(|json| serde_json::from_str(&json).unwrap())
+            .unwrap_or_default();
+        let mut woke: Vec<(String, Option<String>)> = wakes
+            .iter()
+            .map(|wake| {
+                assert_eq!(wake["action"], "coalesced", "{wake}");
+                (
+                    wake["job"].as_str().unwrap().to_owned(),
+                    wake["via"].as_str().map(str::to_owned),
+                )
+            })
+            .collect();
+        woke.sort();
+        woke
+    }
+
+    pub fn job(name: &str, via: Option<&str>) -> (String, Option<String>) {
+        (name.to_string(), via.map(str::to_owned))
+    }
+
+    pub async fn events_received(db: &LocalDb, run: &str) -> Vec<String> {
+        db.query_all(
+            "SELECT content FROM messages WHERE id IN (SELECT message_id FROM message_recipients WHERE recipient_run_id = ?1) AND content LIKE '[Event]%' ORDER BY rowid",
+            (run.to_string(),),
+            |row| row.text(0),
+        )
+        .await
+        .unwrap()
+    }
+
+    pub async fn watch_posts(db: &LocalDb, job: &str) {
+        crate::orchestrator::wakes::subscribe(
+            db,
+            job,
+            "fact",
+            Some(FEED),
+            Some(&["post_created".to_string()]),
+            "agent",
+        )
+        .await
+        .unwrap();
+    }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+#[path = "worker_ambient_tests.rs"]
+pub mod ambient_tests;
+
+#[cfg(any(test, feature = "test-utils"))]
+#[path = "worker_post_relevance_tests.rs"]
+pub mod post_relevance_tests;
+
+/// Fixtures these tests share with the resource-surface tests in cairn-resources.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod post_relevance_testing {
+    use super::posts_testing::post;
+    use super::*;
+
+    use crate::models::Post;
+    use crate::orchestrator::decide_fixtures::{self, Scripted};
+    use crate::routes::decision::revision;
+    use crate::storage::RowExt;
+    use cairn_common::identity::{AppearanceSnapshot, PrincipalRef};
+
+    use serde_json::json;
+    use std::sync::Arc;
+
+    /// The route's id: the shipped file's stem.
+    pub const ROUTE: &str = "post-relevance";
+
+    pub const PROJECT: &str = "cairn";
+
+    pub const SENDER: &str = "route:post-relevance";
+
+    pub const FEED: &str = r#"{"fact":"post_created"}"#;
+
+    /// The project's chartered threads, in option (name) order.
+    pub const CHARTERS: [(&str, &str); 10] = [
+        ("api", "The public API."),
+        ("billing", "Plans and invoices."),
+        ("cli", "The command line."),
+        ("design", "Visual design."),
+        ("devops", "How the project builds and ships."),
+        ("docs", "The documentation."),
+        ("infra", "Servers and networks."),
+        ("mobile", "The phone apps."),
+        ("security", "Threats and secrets."),
+        ("ui", "The interface."),
+    ];
+
+    pub fn charter(name: &str) -> &'static str {
+        CHARTERS
+            .iter()
+            .find(|(chartered, _)| *chartered == name)
+            .map(|(_, charter)| *charter)
+            .unwrap()
+    }
+
+    /// The route exactly as the core pack ships it, read when the test runs.
+    pub fn shipped_route() -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packs/core/routes/post-relevance.yaml");
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("reading {}: {error}", path.display()))
+    }
+
+    pub fn session(thread: &str) -> String {
+        format!("j-{thread}")
+    }
+
+    /// Project `cairn`, its ten chartered threads each with a running session,
+    /// and `reader`, an unchartered thread that watches the Posts feed. The
+    /// shipped route is installed as a workspace route when `with_route`.
+    pub async fn install(orch: &Orchestrator, with_route: bool) {
+        std::fs::create_dir_all(orch.config_dir.join("routes")).unwrap();
+        if with_route {
+            std::fs::write(
+                orch.config_dir.join(format!("routes/{ROUTE}.yaml")),
+                shipped_route(),
+            )
+            .unwrap();
+        }
+        let mut sql = String::from(
+            "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w', 'W', 1, 1);
+             INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+               VALUES('p', 'w', 'Cairn', 'cairn', '/tmp/cairn', 1, 1);",
+        );
+        let threads = CHARTERS
+            .iter()
+            .map(|(name, charter)| (*name, format!("'{charter}'")))
+            .chain([("reader", "NULL".to_string())]);
+        for (name, jurisdiction) in threads {
+            sql.push_str(&format!(
+                "INSERT INTO threads(id, project_id, name, jurisdiction, status, attention, created_at, updated_at)
+                   VALUES('t-{name}', 'p', '{name}', {jurisdiction}, 'active', 'none', 1, 1);
+                 INSERT INTO jobs(id, thread_id, project_id, status, uri_segment, created_at, updated_at)
+                   VALUES('j-{name}', 't-{name}', 'p', 'running', 'thread', 1, 1);
+                 INSERT INTO runs(id, job_id, status, created_at, updated_at)
+                   VALUES('r-{name}', 'j-{name}', 'running', 1, 1);"
+            ));
+        }
+        orch.db.local.execute_batch(&sql).await.unwrap();
+        super::fixture::standing_triggers(&orch.db.local, &session("reader"), &format!("[{FEED}]"))
+            .await;
+    }
+
+    /// A workspace whose one decision offer is a native Decisions server answering
+    /// from `replies`, with the route installed.
+    pub async fn workspace(replies: Vec<Value>) -> (Orchestrator, Arc<Scripted>) {
+        let (orch, scripted, _) = decide_fixtures::workspace_with_server(
+            crate::credentials::CustomProtocol::Decisions,
+            Some("gateway-key"),
+            "typesafe-ai/jev",
+            replies,
+        )
+        .await;
+        install(&orch, true).await;
+        (orch, scripted)
+    }
+
+    /// Every chartered thread's probability: `named` as given, the remaining mass
+    /// spread evenly over the rest.
+    pub fn distribution(named: &[(&str, f64)]) -> Vec<(&'static str, f64)> {
+        let rest = (1.0 - named.iter().map(|(_, p)| p).sum::<f64>())
+            / (CHARTERS.len() - named.len()) as f64;
+        CHARTERS
+            .iter()
+            .map(|(name, _)| {
+                let given = named.iter().find(|(named, _)| named == name);
+                (*name, given.map_or(rest, |(_, p)| *p))
+            })
+            .collect()
+    }
+
+    /// A Decisions reply picking `choice` over [`distribution`]`(named)`.
+    pub fn choice_reply(choice: &str, named: &[(&str, f64)]) -> Value {
+        json!({
+            "model": "typesafe-ai/jev",
+            "answers": [{
+                "type": "choice", "name": "route", "choice": choice,
+                "probabilities": distribution(named).iter().map(|(value, probability)| json!({"value": value, "probability": probability})).collect::<Vec<_>>()
+            }],
+            "usage": {"input_tokens": 30, "output_tokens": 0}
+        })
+    }
+
+    /// One post as the lane saw it.
+    pub struct Published {
+        pub post: Post,
+        pub row: FactRow,
+    }
+
+    impl Published {
+        pub fn uri(&self) -> String {
+            format!("cairn://posts/{}", self.post.id)
+        }
+
+        pub fn event(&self) -> String {
+            fact_row_uri(Some(PROJECT), self.row.id)
+        }
+
+        pub fn fields(&self) -> BTreeMap<String, Value> {
+            serde_json::from_str(&self.row.fields_json).unwrap()
+        }
+    }
+
+    /// Publish a post where posts are written, drain the log, and keep its row.
+    /// The stored row never carries the writing: the lane hydrates `text`.
+    pub async fn publish(
+        orch: &Orchestrator,
+        project: Option<&str>,
+        content: &str,
+        author: (PrincipalRef, AppearanceSnapshot),
+    ) -> Published {
+        let post = post(orch, project, "Release notes", content, author, None).await;
+        let subject = format!("cairn://posts/{}", post.id);
+        let stored =
+            crate::storage::latest_fact_for_subject(&orch.db.local, "post_created", &subject)
+                .await
+                .unwrap()
+                .expect("the post's row");
+        let stored_fields: BTreeMap<String, Value> =
+            serde_json::from_str(&stored.fields_json).unwrap();
+        assert!(
+            !stored_fields.contains_key("text") && !stored.fields_json.contains(content),
+            "the row stores pointers and labels, not the post: {}",
+            stored.fields_json
+        );
+        drain_fact_log(orch).await;
+        let row = crate::storage::get_fact(&orch.db.local, stored.id)
+            .await
+            .unwrap()
+            .unwrap();
+        Published { post, row }
+    }
+
+    /// `(thread name, sender, content)` of every thread message, by name.
+    pub async fn thread_messages(orch: &Orchestrator) -> Vec<(String, String, String)> {
+        orch.db
+            .local
+            .query_all(
+                "SELECT t.name, m.sender_name, m.content FROM messages m JOIN threads t ON t.id = m.channel_id
+                  WHERE m.channel_type = 'thread' ORDER BY t.name, m.created_at",
+                (),
+                |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?)),
+            )
+            .await
+            .unwrap()
+    }
+
+    /// `(recipient job, urgency)` of every direct message `sender` wrote: the
+    /// delivery a wake persists for a session.
+    pub async fn directs_from(orch: &Orchestrator, sender: &str) -> Vec<(String, Option<String>)> {
+        orch.db
+            .local
+            .query_all(
+                "SELECT r.recipient_job_id, m.urgency FROM messages m JOIN message_recipients r ON r.message_id = m.id
+                  WHERE m.channel_type = 'direct' AND m.sender_name = ?1 ORDER BY r.recipient_job_id",
+                (sender.to_string(),),
+                |row| Ok((row.text(0)?, row.opt_text(1)?)),
+            )
+            .await
+            .unwrap()
+    }
+
+    /// How many pushes marked their turn as the operator's own.
+    pub async fn operator_pushes(orch: &Orchestrator) -> i64 {
+        orch.db
+            .local
+            .query_opt_i64(
+                "SELECT COUNT(*) FROM attention_pushes WHERE key LIKE '%:operator_message:%'",
+                (),
+            )
+            .await
+            .unwrap()
+            .unwrap_or_default()
+    }
+
+    /// Who the row woke, as `(job, via)` sorted by job.
+    pub fn woke(row: &FactRow) -> Vec<(String, Option<String>)> {
+        let wakes: Vec<Value> = row
+            .wakes_json
+            .as_deref()
+            .map(|json| serde_json::from_str(json).unwrap())
+            .unwrap_or_default();
+        let mut woke: Vec<_> = wakes
+            .iter()
+            .map(|wake| {
+                (
+                    wake["job"].as_str().unwrap().to_owned(),
+                    wake["via"].as_str().map(str::to_owned),
+                )
+            })
+            .collect();
+        woke.sort();
+        woke
+    }
+
+    pub async fn firings(orch: &Orchestrator) -> Vec<crate::storage::RouteFiringRecord> {
+        let mut firings =
+            crate::storage::list_route_firings(&orch.db.local, "workspace", ROUTE, 100)
+                .await
+                .unwrap();
+        firings.sort_by_key(|firing| firing.seq);
+        firings
+    }
+
+    /// The one decision record a firing's journal carries.
+    pub fn decision_record(firing: &crate::storage::RouteFiringRecord) -> Value {
+        let history: Vec<Value> = serde_json::from_str(
+            firing
+                .transforms_json
+                .as_deref()
+                .expect("a journaled decision"),
+        )
+        .unwrap();
+        let [entry] = history.as_slice() else {
+            panic!("one decision on the path: {history:?}");
+        };
+        assert_eq!(entry["decision"], "relevance");
+        assert_eq!(
+            entry["asked"]["thresholds"],
+            json!({"native": 0.4, "logprobs": 0.6}),
+            "the route's own method-keyed floors"
+        );
+        entry.clone()
+    }
+
+    /// The one unrouted firing a non-admitted outcome journals, as
+    /// `(outcome, reason)`.
+    pub async fn one_unrouted(orch: &Orchestrator, published: &Published) -> (String, String) {
+        let firings = firings(orch).await;
+        let [firing] = firings.as_slice() else {
+            panic!("exactly one journaled row: {firings:#?}");
+        };
+        assert_eq!(
+            (
+                firing.status.as_str(),
+                firing.drop_reason.as_deref(),
+                firing.fact_log_id
+            ),
+            ("dropped", Some("unrouted"), Some(published.row.id))
+        );
+        let answers = &decision_record(firing)["answers"]["route"];
+        (
+            answers["outcome"].as_str().unwrap().to_string(),
+            answers["reason"].as_str().unwrap().to_string(),
+        )
+    }
+
+    pub fn citation(name: &str, probability: &str, method: &str) -> String {
+        format!(
+            "{name} ({probability}, {method}, rev {})",
+            revision(charter(name))
+        )
+    }
+
+    /// The message the route delivers, whole.
+    pub async fn delivered(orch: &Orchestrator, citations: &str, published: &Published) -> String {
+        let text = crate::orchestrator::wakes::render_post_wake(&orch.db.local, &published.uri())
+            .await
+            .expect("the post renders");
+        let (post, event) = (published.uri(), published.event());
+        format!(
+            "Decision: {citations}.\nPost {post} named no thread; this route judged it yours. Event {event}.\nIf this isn't yours, answer the event: write cairn:@/events/feedback {{event: \"{event}\", verdict: not_mine | reroute, to?}}.\n\n{text}\n"
+        )
+    }
+
+    pub async fn assert_nothing_delivered(orch: &Orchestrator) {
+        assert!(thread_messages(orch).await.is_empty());
+        assert!(directs_from(orch, SENDER).await.is_empty());
+    }
+
+    pub const UNADDRESSED: &str = "The release notes build fails on every tag since Tuesday.";
+}
+
+/// Fixtures this module's tests share with the resource-surface tests in cairn-resources.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing {
+    pub use super::fixture::*;
+    use super::*;
+
     use crate::routes::{Mint, Presence, RouteFact};
     use std::collections::BTreeMap;
 
-    fn github_fact(comment: u64) -> RouteFact {
+    pub fn github_fact(comment: u64) -> RouteFact {
         RouteFact {
             source: "github_comment".into(),
             identity: format!("github-comment:{comment}"),
@@ -2038,7 +2593,7 @@ mod tests {
         }
     }
 
-    async fn mint_github(orch: &Orchestrator, comment: u64) -> Option<i64> {
+    pub async fn mint_github(orch: &Orchestrator, comment: u64) -> Option<i64> {
         crate::routes::mint(
             orch,
             Mint {
@@ -2054,135 +2609,19 @@ mod tests {
         .unwrap()
     }
 
-    async fn row(db: &crate::storage::LocalDb, id: i64) -> FactRow {
+    pub async fn row(db: &crate::storage::LocalDb, id: i64) -> FactRow {
         crate::storage::get_fact(db, id).await.unwrap().unwrap()
     }
+}
 
-    const MESSAGE_ROUTE: &str = "name: Mentions to the issue\ndescription: test\nnodes:\n  - id: in\n    type: trigger\n    when: { fact: github_comment }\n  - id: out\n    type: sink\n    sink: { kind: message, target: 'cairn://p/cairn/42' }\nedges:\n  - { from: in, to: out }\n";
+#[cfg(test)]
+mod tests {
 
-    #[tokio::test]
-    async fn an_unmatched_fact_still_has_a_readable_row_whose_ref_resolves() {
-        let temp = tempfile::tempdir().unwrap();
-        let (orch, db) = orchestrator(temp.path(), &[]).await;
-        let id = mint_github(&orch, 77).await.unwrap();
-        drain_fact_log(&orch).await;
+    pub use super::testing::*;
+    use super::*;
 
-        let stored = row(&db, id).await;
-        assert_eq!(stored.route_state, route_state::UNMATCHED);
-        assert_eq!(stored.record_id.as_deref(), Some("77"));
-
-        let list =
-            crate::resources::events::list(&orch, Some("cairn"), &[], ReadLimits::Paged).await;
-        assert!(
-            list.contains(&format!("[#{id}](cairn://p/cairn/events/{id})")),
-            "{list}"
-        );
-        assert!(list.contains("routes: unmatched"), "{list}");
-        assert!(
-            list.contains("record: https://github.com/o/r/issues/1#issuecomment-77"),
-            "{list}"
-        );
-        let member = crate::resources::events::member(&orch, Some("cairn"), id, &[]).await;
-        assert!(member.contains("- GitHub comment id: 77"), "{member}");
-        assert!(
-            member.contains("- ref: https://github.com/o/r/issues/1#issuecomment-77"),
-            "{member}"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_matched_fact_joins_its_firing_to_its_row() {
-        let temp = tempfile::tempdir().unwrap();
-        let (orch, db) = orchestrator(temp.path(), &[("to-issue", MESSAGE_ROUTE)]).await;
-        let id = mint_github(&orch, 5).await.unwrap();
-        drain_fact_log(&orch).await;
-
-        assert_eq!(row(&db, id).await.route_state, route_state::DONE);
-        let firings = crate::storage::list_firings_for_fact(&db, id)
-            .await
-            .unwrap();
-        let firing = firings
-            .iter()
-            .find(|firing| firing.route_id == "to-issue")
-            .expect("the route's firing joins the row");
-        assert_eq!(firing.status, "fired");
-        let list =
-            crate::resources::events::list(&orch, Some("cairn"), &[], ReadLimits::Paged).await;
-        assert!(
-            list.contains(&format!(
-                "[to-issue #{}](cairn://routes/to-issue/history/{})",
-                firing.seq, firing.seq
-            )),
-            "{list}"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_file_changed_path_prefix_wakes_the_thread_only_under_its_prefix() {
-        let temp = tempfile::tempdir().unwrap();
-        let (orch, db) = orchestrator(temp.path(), &[]).await;
-        standing_triggers(
-            &db,
-            "watcher",
-            r#"[{"fact":"file_changed","pathPrefix":"src/a/"}]"#,
-        )
-        .await;
-        assert_eq!(
-            db.query_text(
-                "SELECT source_kind || ':' || fact_kinds_json FROM wake_subscriptions WHERE job_id = 'watcher' AND id LIKE 'derived:thread:%'",
-                (),
-            )
-            .await
-            .unwrap()
-            .as_deref(),
-            Some(r#"fact:["file_changed"]"#),
-            "the trigger compiles to an ordinary derived wake subscription"
-        );
-
-        let inside = agent_write(&orch, &db, "writer", "src/a/x.rs").await;
-        let outside = agent_write(&orch, &db, "writer", "src/b/x.rs").await;
-        drain_fact_log(&orch).await;
-
-        let wakes = |file: String| {
-            let db = db.clone();
-            async move {
-                db.query_opt_text(
-                    "SELECT wakes_json FROM fact_log WHERE identity = ?1",
-                    (format!("file-change:{file}"),),
-                )
-                .await
-                .unwrap()
-            }
-        };
-        let woke: Vec<Value> = serde_json::from_str(&wakes(inside).await.unwrap()).unwrap();
-        assert_eq!(woke.len(), 1);
-        assert_eq!(
-            (woke[0]["job"].as_str(), woke[0]["action"].as_str()),
-            (Some("watcher"), Some("coalesced"))
-        );
-        assert!(woke[0]["wake"].is_i64(), "{woke:?}");
-        assert_eq!(
-            wakes(outside).await,
-            None,
-            "a write outside the prefix wakes nothing"
-        );
-        assert_eq!(
-            db.query_opt_i64(
-                "SELECT COUNT(*) FROM messages WHERE id IN (SELECT message_id FROM message_recipients WHERE recipient_run_id = 'watcher-run') AND content LIKE '[Event] src/a/x.rs modified%'",
-                (),
-            )
-            .await
-            .unwrap(),
-            Some(1),
-            "the wake reached the thread's session"
-        );
-        let list =
-            crate::resources::events::list(&orch, Some("cairn"), &[], ReadLimits::Paged).await;
-        assert!(list.contains("woke 1 thread: "), "{list}");
-        assert!(list.contains("routes: unmatched"), "{list}");
-        assert!(list.contains("by cairn://p/cairn/42/1/builder"), "{list}");
-    }
-
+    use crate::routes::{Mint, Presence};
+    use std::collections::BTreeMap;
     #[tokio::test]
     async fn a_thread_is_never_woken_by_its_own_write() {
         let temp = tempfile::tempdir().unwrap();
@@ -2205,7 +2644,6 @@ mod tests {
             None
         );
     }
-
     #[tokio::test]
     async fn a_file_changed_row_holds_pointers_and_registry_fields_only() {
         let temp = tempfile::tempdir().unwrap();
@@ -2257,7 +2695,6 @@ mod tests {
             "the pointer reaches the canonical row"
         );
     }
-
     /// The cache of thread consumers must follow an edit that keeps the same
     /// number of clauses, which a rebuild can store under the same rowids.
     #[tokio::test]
@@ -2302,7 +2739,6 @@ mod tests {
         );
         assert_eq!(wakes(replaced).await, None, "the replaced clause is gone");
     }
-
     /// A relayed comment has no other local record, so its row is the whole
     /// comment: a long mention must reach the bundled route's issue intact.
     #[tokio::test]
@@ -2359,7 +2795,6 @@ mod tests {
         );
         assert!(description.ends_with("MARKER-PAST-2000"), "{description}");
     }
-
     #[tokio::test]
     async fn a_hung_route_delays_neither_producers_nor_thread_wakes() {
         let temp = tempfile::tempdir().unwrap();
@@ -2435,7 +2870,6 @@ mod tests {
             (route_state::FAILED, Some("timeout"))
         );
     }
-
     /// A second project, key `other`, with two thread sessions:
     /// `other-watcher` and `other-writer`.
     async fn other_project_thread(db: &crate::storage::LocalDb) {
@@ -2451,7 +2885,6 @@ mod tests {
         .await
         .unwrap();
     }
-
     fn woken_jobs(wakes_json: Option<String>) -> Vec<String> {
         let wakes: Vec<Value> = wakes_json
             .map(|json| serde_json::from_str(&json).unwrap())
@@ -2467,7 +2900,6 @@ mod tests {
         jobs.sort();
         jobs
     }
-
     #[tokio::test]
     async fn a_project_scoped_row_wakes_only_threads_in_its_project() {
         let temp = tempfile::tempdir().unwrap();
@@ -2521,7 +2953,6 @@ mod tests {
             ]
         );
     }
-
     async fn file_change_wakes(db: &crate::storage::LocalDb, change: &str) -> Vec<String> {
         woken_jobs(
             db.query_opt_text(
@@ -2532,7 +2963,6 @@ mod tests {
             .unwrap(),
         )
     }
-
     /// Naming `project` replaces the own-project default rather than adding to
     /// it: the A thread watching B hears B and no longer hears A.
     #[tokio::test]
@@ -2557,7 +2987,6 @@ mod tests {
             "an explicit project replaces the default scope"
         );
     }
-
     /// The thread-scoped explanation is reachable: an event read with
     /// `?explain=<thread>` names which scope kept the row out, or that it wakes.
     #[tokio::test]
@@ -2579,7 +3008,6 @@ mod tests {
         assert_eq!(file_change_wakes(&db, &in_other).await, vec!["watcher"]);
         assert_eq!(file_change_wakes(&db, &in_own).await, vec!["watcher"]);
     }
-
     /// A project-less row reaches every consumer on the default scope, in any
     /// project, and no consumer that names projects, even when the row's own
     /// `project` field would pass that test.
@@ -2619,42 +3047,6 @@ mod tests {
             vec!["other-watcher", "watcher"]
         );
     }
-
-    #[tokio::test]
-    async fn a_project_less_fact_is_a_workspace_event_only() {
-        let temp = tempfile::tempdir().unwrap();
-        let (orch, _db) = orchestrator(temp.path(), &[]).await;
-        let id = crate::routes::mint(
-            &orch,
-            Mint {
-                fact: github_fact(9),
-                record_ref: "https://github.com/o/r/issues/1#issuecomment-9".into(),
-                record_id: Some("9".into()),
-                project_id: None,
-                presence: Presence::Away,
-                actor_job_id: None,
-            },
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        drain_fact_log(&orch).await;
-        let workspace = crate::resources::events::list(&orch, None, &[], ReadLimits::Paged).await;
-        assert!(
-            workspace.contains(&format!("[#{id}](cairn://routes/events/{id})")),
-            "{workspace}"
-        );
-        let project =
-            crate::resources::events::list(&orch, Some("cairn"), &[], ReadLimits::Paged).await;
-        assert!(project.contains("No events match."), "{project}");
-        assert!(
-            crate::resources::events::member(&orch, Some("cairn"), id, &[])
-                .await
-                .starts_with("Event not found"),
-            "a project view never shows another scope's row"
-        );
-    }
-
     #[test]
     fn policy_defaults_and_overrides_come_from_event_log_settings() {
         let temp = tempfile::tempdir().unwrap();
@@ -2700,500 +3092,5 @@ mod tests {
         assert_eq!(policy.wake_window("github_comment").settle_ms, 10_000);
         assert_eq!(policy.wake_window("file_changed").settle_ms, 60_000);
         assert_eq!(policy.wake_max_window_ms, 60_000);
-    }
-
-    /// Coalesced thread wakes, driven on synthetic mint times so the settle
-    /// window and cap are exact.
-    mod coalescing {
-        use super::*;
-
-        /// Mint time of the first row; any value far from 0 works.
-        const T0: i64 = 1_000_000_000;
-        const SECOND: i64 = 1000;
-
-        /// A second thread, `watcher2`, beside the fixture's `watcher`.
-        async fn second_thread(db: &crate::storage::LocalDb) {
-            db.execute_batch(
-                "INSERT INTO threads(id,project_id,name,status,created_at,updated_at) VALUES('t2','p','other','active',1,1);
-                 INSERT INTO jobs(id,thread_id,project_id,status,uri_segment,created_at,updated_at) VALUES('watcher2','t2','p','running','thread',1,1);
-                 INSERT INTO runs(id,job_id,status,created_at,updated_at) VALUES('watcher2-run','watcher2','running',1,1);",
-            )
-            .await
-            .unwrap();
-        }
-
-        /// Insert one `github_comment` row minted at `at`, by `actor`.
-        async fn row_at(db: &crate::storage::LocalDb, n: i64, at: i64, actor: Option<&str>) -> i64 {
-            crate::storage::insert_fact(
-                db,
-                crate::storage::NewFact {
-                    project_id: Some("p".into()),
-                    source: "github_comment".into(),
-                    identity: format!("github-comment:{n}"),
-                    record_ref: format!("https://github.com/o/r/issues/1#issuecomment-{n}"),
-                    record_id: Some(n.to_string()),
-                    fields_json: serde_json::json!({"project": "cairn", "title": "GitHub mention"})
-                        .to_string(),
-                    summary: Some(format!("GitHub mention {n}")),
-                    presence: "away".into(),
-                    actor_job_id: actor.map(str::to_owned),
-                    origin_principal_json: None,
-                    origin_appearance_json: None,
-                    route_provenance: None,
-                    minted_at: at,
-                },
-                crate::storage::LogDedupe::Unique,
-            )
-            .await
-            .unwrap()
-            .unwrap()
-        }
-
-        /// The `[Event]` messages a thread's session received, oldest first.
-        async fn events_received(db: &crate::storage::LocalDb, run: &str) -> Vec<String> {
-            db.query_all(
-                "SELECT content FROM messages WHERE id IN (SELECT message_id FROM message_recipients WHERE recipient_run_id = ?1) AND content LIKE '[Event]%' ORDER BY rowid",
-                (run.to_string(),),
-                |row| crate::storage::RowExt::text(row, 0),
-            )
-            .await
-            .unwrap()
-        }
-
-        async fn messages_to(db: &crate::storage::LocalDb, run: &str) -> Vec<String> {
-            db.query_all(
-                "SELECT id FROM messages WHERE id IN (SELECT message_id FROM message_recipients WHERE recipient_run_id = ?1) ORDER BY rowid",
-                (run.to_string(),),
-                |row| crate::storage::RowExt::text(row, 0),
-            )
-            .await
-            .unwrap()
-        }
-
-        /// B2: a crash after a wake's receipts were bound to their message
-        /// re-settles exactly that message, and a receipt that arrived before
-        /// the retry goes in a later message alone. No receipt is carried twice.
-        #[tokio::test]
-        async fn a_bound_wake_resettles_its_message_and_a_late_receipt_goes_alone() {
-            let temp = tempfile::tempdir().unwrap();
-            let (orch, db) = orchestrator(temp.path(), &[]).await;
-            standing_triggers(&db, "watcher", r#"[{"fact":"github_comment"}]"#).await;
-            let policy = EventLogPolicy::default();
-            row_at(&db, 1, T0, None).await;
-            row_at(&db, 2, T0 + SECOND, None).await;
-            index_pass(&orch, &policy).await.unwrap();
-
-            let wake = crate::storage::claim_due_fact_wake(&db, i64::MAX, T0 + 60 * SECOND)
-                .await
-                .unwrap()
-                .unwrap();
-            let bound = cairn_attention::wakes::receipts_for_wake(&db, wake.id)
-                .await
-                .unwrap();
-            assert_eq!(bound.len(), 2);
-            let keys: Vec<&str> = bound.iter().map(|r| r.fact_key.as_str()).collect();
-            let message_id = cairn_attention::wakes::delivery_message_id(
-                &StableRecipient::Thread("t".into()),
-                &keys,
-            );
-            let ids: Vec<String> = bound.iter().map(|r| r.id.clone()).collect();
-            cairn_attention::wakes::bind_receipts(&db, &ids, &message_id)
-                .await
-                .unwrap();
-            // The runner stops here, before the settlement transaction.
-            crate::storage::recover_fact_log(&db, T0 + 120 * SECOND, 0)
-                .await
-                .unwrap();
-            row_at(&db, 3, T0 + 2 * SECOND, None).await;
-            drain_fact_log(&orch).await;
-
-            let messages = messages_to(&db, "watcher-run").await;
-            assert_eq!(messages.len(), 2, "{messages:?}");
-            assert_eq!(
-                messages[0], message_id,
-                "the bound set re-settles its own message"
-            );
-            let carried = db
-                .query_all(
-                    "SELECT message_id FROM delivery_receipts WHERE state = 'delivered' ORDER BY created_at, id",
-                    (),
-                    |row| crate::storage::RowExt::text(row, 0),
-                )
-                .await
-                .unwrap();
-            assert_eq!(carried.len(), 3, "every receipt is delivered once");
-            assert_eq!(
-                carried.iter().filter(|id| **id == message_id).count(),
-                2,
-                "the late receipt went in a message of its own"
-            );
-        }
-
-        /// A thread that rotates sessions between indexing and delivery is told
-        /// on its new session.
-        #[tokio::test]
-        async fn a_rotated_session_receives_the_wake_owed_to_its_thread() {
-            let temp = tempfile::tempdir().unwrap();
-            let (orch, db) = orchestrator(temp.path(), &[]).await;
-            standing_triggers(&db, "watcher", r#"[{"fact":"github_comment"}]"#).await;
-            row_at(&db, 1, T0, None).await;
-            index_pass(&orch, &EventLogPolicy::default()).await.unwrap();
-            db.execute_batch(
-                "INSERT INTO jobs(id,thread_id,project_id,status,uri_segment,created_at,updated_at) VALUES('watcher-new','t','p','running','thread',5,5);
-                 INSERT INTO runs(id,job_id,status,created_at,updated_at) VALUES('watcher-new-run','watcher-new','running',5,5);",
-            )
-            .await
-            .unwrap();
-            drain_fact_log(&orch).await;
-            assert_eq!(events_received(&db, "watcher-new-run").await.len(), 1);
-            assert!(events_received(&db, "watcher-run").await.is_empty());
-        }
-
-        /// A deferral holds a wake at its stored level until its deadline, and
-        /// a predicate that never clears still admits once the deadline passes.
-        #[tokio::test]
-        async fn a_deferred_wake_keeps_its_level_and_admits_at_its_deadline() {
-            let temp = tempfile::tempdir().unwrap();
-            let (orch, db) = orchestrator(temp.path(), &[]).await;
-            standing_triggers(&db, "watcher", r#"[{"fact":"github_comment"}]"#).await;
-            row_at(&db, 1, T0, None).await;
-            index_pass(&orch, &EventLogPolicy::default()).await.unwrap();
-            let now = chrono::Utc::now().timestamp_millis();
-            let later = |_: &StableRecipient, _: Option<&str>| {
-                Some(DeferUntil {
-                    deadline_ms: now + 3_600_000,
-                    reason: "never clears".into(),
-                })
-            };
-            flush_due_wakes_with(&orch, i64::MAX, &later).await.unwrap();
-            assert!(events_received(&db, "watcher-run").await.is_empty());
-            let held = db
-                .query_one(
-                    "SELECT state, level, last_refusal FROM delivery_receipts",
-                    (),
-                    |row| {
-                        Ok((
-                            crate::storage::RowExt::text(row, 0)?,
-                            crate::storage::RowExt::text(row, 1)?,
-                            crate::storage::RowExt::opt_text(row, 2)?,
-                        ))
-                    },
-                )
-                .await
-                .unwrap();
-            assert_eq!(
-                held,
-                (
-                    "queued".to_string(),
-                    "wake".to_string(),
-                    Some("deferred: never clears".to_string())
-                ),
-                "a deferral never rewrites the stored level"
-            );
-
-            let passed = |_: &StableRecipient, _: Option<&str>| {
-                Some(DeferUntil {
-                    deadline_ms: now - 1,
-                    reason: "never clears".into(),
-                })
-            };
-            crate::storage::requeue_fact_wake(&db, 1, 0).await.unwrap();
-            flush_due_wakes_with(&orch, i64::MAX, &passed)
-                .await
-                .unwrap();
-            assert_eq!(events_received(&db, "watcher-run").await.len(), 1);
-        }
-
-        async fn wake_rows(db: &crate::storage::LocalDb) -> Vec<(String, i64, i64, i64)> {
-            db.query_all(
-                "SELECT job_id, count, first_row_id, last_row_id FROM fact_log_wakes ORDER BY id",
-                (),
-                |row| {
-                    Ok((
-                        crate::storage::RowExt::text(row, 0)?,
-                        crate::storage::RowExt::i64(row, 1)?,
-                        crate::storage::RowExt::i64(row, 2)?,
-                        crate::storage::RowExt::i64(row, 3)?,
-                    ))
-                },
-            )
-            .await
-            .unwrap()
-        }
-
-        fn query(pairs: &[(&str, String)]) -> Vec<cairn_common::query::QueryParam> {
-            pairs
-                .iter()
-                .map(|(key, value)| cairn_common::query::QueryParam {
-                    key: (*key).into(),
-                    value: value.clone(),
-                })
-                .collect()
-        }
-
-        #[tokio::test]
-        async fn a_burst_of_twenty_rows_is_one_wake_carrying_its_count_and_range() {
-            let temp = tempfile::tempdir().unwrap();
-            let (orch, db) = orchestrator(temp.path(), &[]).await;
-            standing_triggers(&db, "watcher", r#"[{"fact":"github_comment"}]"#).await;
-            let policy = EventLogPolicy::default();
-            let mut ids = Vec::new();
-            for n in 0..20 {
-                ids.push(row_at(&db, n, T0 + n * SECOND, None).await);
-                index_pass(&orch, &policy).await.unwrap();
-                flush_due_wakes(&orch, T0 + n * SECOND).await.unwrap();
-            }
-            let (first, last) = (ids[0], ids[19]);
-            let quiet_from = T0 + 19 * SECOND;
-
-            let list =
-                crate::resources::events::list(&orch, Some("cairn"), &[], ReadLimits::Paged).await;
-            assert!(
-                list.contains("woke 0 threads, 1 pending: ")
-                    && list.contains("(coalesced, pending: 20 rows so far)"),
-                "{list}"
-            );
-            assert_eq!(
-                flush_due_wakes(&orch, quiet_from + 30 * SECOND - 1)
-                    .await
-                    .unwrap(),
-                0,
-                "the wake waits out the settle window after the last row"
-            );
-            assert_eq!(
-                flush_due_wakes(&orch, quiet_from + 30 * SECOND)
-                    .await
-                    .unwrap(),
-                1
-            );
-            assert_eq!(flush_due_wakes(&orch, i64::MAX).await.unwrap(), 0);
-
-            assert_eq!(
-                wake_rows(&db).await,
-                vec![("watcher".to_string(), 20, first, last)]
-            );
-            let received = events_received(&db, "watcher-run").await;
-            assert_eq!(
-                received.len(),
-                1,
-                "the thread's session receives the batch once"
-            );
-            let max = cairn_attention::message_render::MAX_WAKE_LINES;
-            let lines: Vec<&str> = received[0].lines().collect();
-            assert_eq!(lines.len(), max + 1, "{}", received[0]);
-            for (n, line) in lines[..max].iter().enumerate() {
-                assert_eq!(
-                    *line,
-                    format!(
-                        "[Event] GitHub mention {n} (github_comment): cairn://p/cairn/events/{}",
-                        ids[n]
-                    ),
-                    "one line per fact"
-                );
-            }
-            assert_eq!(
-                lines[max],
-                format!(
-                    "+{} more \u{2014} cairn://p/cairn/events?source=github_comment&from={first}&to={last}",
-                    20 - max
-                ),
-                "bounded, with the rest counted and pointed at"
-            );
-
-            let list =
-                crate::resources::events::list(&orch, Some("cairn"), &[], ReadLimits::Paged).await;
-            assert_eq!(
-                list.matches("(coalesced, 20 rows)").count(),
-                20,
-                "every coalesced row shows the delivered batch: {list}"
-            );
-            assert!(list.contains("woke 1 thread: "), "{list}");
-            let member = crate::resources::events::member(&orch, Some("cairn"), ids[7], &[]).await;
-            assert!(
-                member.contains(&format!(
-                    "coalesced into wake #1 (20 rows, ids {first}\u{2013}{last}): delivered"
-                )),
-                "{member}"
-            );
-
-            let ranged = crate::resources::events::list(
-                &orch,
-                Some("cairn"),
-                &query(&[
-                    ("source", "github_comment".into()),
-                    ("from", (first + 1).to_string()),
-                    ("to", (last - 1).to_string()),
-                ]),
-                ReadLimits::Paged,
-            )
-            .await;
-            let listed: Vec<i64> = ids
-                .iter()
-                .copied()
-                .filter(|id| ranged.contains(&format!("[#{id}](")))
-                .collect();
-            assert_eq!(listed, ids[1..19].to_vec(), "{ranged}");
-        }
-
-        #[tokio::test]
-        async fn one_isolated_row_wakes_within_one_settle_window_with_its_own_message() {
-            let temp = tempfile::tempdir().unwrap();
-            let (orch, db) = orchestrator(temp.path(), &[]).await;
-            standing_triggers(&db, "watcher", r#"[{"fact":"github_comment"}]"#).await;
-            let policy = EventLogPolicy::default();
-            let id = row_at(&db, 1, T0, None).await;
-            index_pass(&orch, &policy).await.unwrap();
-            assert_eq!(
-                flush_due_wakes(&orch, T0 + 30 * SECOND - 1).await.unwrap(),
-                0
-            );
-            assert_eq!(flush_due_wakes(&orch, T0 + 30 * SECOND).await.unwrap(), 1);
-            assert_eq!(
-                events_received(&db, "watcher-run").await,
-                vec![format!(
-                    "[Event] GitHub mention 1 (github_comment): cairn://p/cairn/events/{id}"
-                )],
-                "one event still reads as one event"
-            );
-            let list =
-                crate::resources::events::list(&orch, Some("cairn"), &[], ReadLimits::Paged).await;
-            assert!(list.contains("woke 1 thread: "), "{list}");
-            assert!(!list.contains("coalesced, 1 row"), "{list}");
-        }
-
-        #[tokio::test]
-        async fn a_wake_caught_by_a_restart_is_delivered_once_with_its_count() {
-            let temp = tempfile::tempdir().unwrap();
-            let (orch, db) = orchestrator(temp.path(), &[]).await;
-            second_thread(&db).await;
-            for job in ["watcher", "watcher2"] {
-                standing_triggers(&db, job, r#"[{"fact":"github_comment"}]"#).await;
-            }
-            let policy = EventLogPolicy::default();
-            let mut ids = Vec::new();
-            for n in 0..5 {
-                ids.push(row_at(&db, n, T0 + n * SECOND, None).await);
-            }
-            index_pass(&orch, &policy).await.unwrap();
-            // The runner stops after claiming watcher's wake for delivery and
-            // before recording what became of it; watcher2's is still pending.
-            let claimed = crate::storage::claim_due_fact_wake(&db, i64::MAX, T0 + 60 * SECOND)
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(claimed.recipient_key, "thread:t");
-
-            let recovery = crate::storage::recover_fact_log(&db, T0 + 120 * SECOND, 0)
-                .await
-                .unwrap();
-            assert_eq!(recovery.requeued_wakes, 1);
-            assert_eq!(flush_due_wakes(&orch, T0 + 120 * SECOND).await.unwrap(), 2);
-            assert_eq!(flush_due_wakes(&orch, i64::MAX).await.unwrap(), 0);
-
-            let expected = vec![ids
-                .iter()
-                .enumerate()
-                .map(|(n, id)| {
-                    format!(
-                        "[Event] GitHub mention {n} (github_comment): cairn://p/cairn/events/{id}"
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n")];
-            assert_eq!(
-                events_received(&db, "watcher2-run").await,
-                expected,
-                "the pending wake survives the restart with its count and range"
-            );
-            assert_eq!(
-                events_received(&db, "watcher-run").await,
-                expected,
-                "a wake caught mid-delivery is delivered again, once: its receipts were still owed"
-            );
-            assert_eq!(
-                flush_due_wakes(&orch, i64::MAX).await.unwrap(),
-                0,
-                "and nothing is owed after it"
-            );
-        }
-
-        #[tokio::test]
-        async fn the_actors_own_rows_never_wake_it_even_inside_a_batch() {
-            let temp = tempfile::tempdir().unwrap();
-            let (orch, db) = orchestrator(temp.path(), &[]).await;
-            standing_triggers(&db, "watcher", r#"[{"fact":"github_comment"}]"#).await;
-            let policy = EventLogPolicy::default();
-            let mut own = Vec::new();
-            for n in 0..6 {
-                let actor = (n % 2 == 0).then_some("watcher");
-                let id = row_at(&db, n, T0 + n * SECOND, actor).await;
-                if actor.is_some() {
-                    own.push(id);
-                }
-            }
-            index_pass(&orch, &policy).await.unwrap();
-            flush_due_wakes(&orch, i64::MAX).await.unwrap();
-            let wakes = wake_rows(&db).await;
-            assert_eq!(
-                wakes.iter().map(|w| w.1).collect::<Vec<_>>(),
-                vec![3],
-                "only the three rows others wrote"
-            );
-            for id in own {
-                assert_eq!(row(&db, id).await.wakes_json, None);
-            }
-            let received = events_received(&db, "watcher-run").await;
-            assert_eq!(received.len(), 1);
-            let mentions: Vec<&str> = received[0]
-                .lines()
-                .map(|line| line.split(" (github_comment)").next().unwrap_or_default())
-                .collect();
-            assert_eq!(
-                mentions,
-                [
-                    "[Event] GitHub mention 1",
-                    "[Event] GitHub mention 3",
-                    "[Event] GitHub mention 5"
-                ],
-                "{received:?}"
-            );
-        }
-
-        #[tokio::test]
-        async fn each_thread_gets_its_own_wake_and_two_matching_clauses_make_one() {
-            let temp = tempfile::tempdir().unwrap();
-            let (orch, db) = orchestrator(temp.path(), &[]).await;
-            second_thread(&db).await;
-            standing_triggers(
-                &db,
-                "watcher",
-                r#"[{"fact":"github_comment"},{"fact":"github_comment","project":"cairn"}]"#,
-            )
-            .await;
-            standing_triggers(&db, "watcher2", r#"[{"fact":"github_comment"}]"#).await;
-            let policy = EventLogPolicy::default();
-            for n in 0..4 {
-                row_at(&db, n, T0 + n * SECOND, None).await;
-            }
-            index_pass(&orch, &policy).await.unwrap();
-            flush_due_wakes(&orch, i64::MAX).await.unwrap();
-            let wakes = wake_rows(&db).await;
-            assert_eq!(
-                wakes
-                    .iter()
-                    .map(|w| (w.0.as_str(), w.1))
-                    .collect::<Vec<_>>(),
-                vec![("watcher", 4), ("watcher2", 4)]
-            );
-            for run in ["watcher-run", "watcher2-run"] {
-                let received = events_received(&db, run).await;
-                assert_eq!(received.len(), 1, "{run}: {received:?}");
-                assert_eq!(
-                    received[0].lines().count(),
-                    4,
-                    "one line per row: {received:?}"
-                );
-            }
-        }
     }
 }

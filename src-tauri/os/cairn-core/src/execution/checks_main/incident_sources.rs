@@ -411,7 +411,13 @@ mod tests {
             Arc::new(SearchIndex::open_or_create(temp.path().join("search.db")).unwrap()),
         ));
         let services = Arc::new(TestServicesBuilder::new().build());
-        let orch = Orchestrator::builder(state, services, temp.path().join("config")).build();
+        let orch = Orchestrator::builder(
+            state,
+            services,
+            temp.path().join("config"),
+            crate::resource_support::testing::port(),
+        )
+        .build();
         if suppress_notices {
             // Filing-only fixtures need not wake provider-backed thread sessions.
             orch.main_cadence

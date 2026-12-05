@@ -88,6 +88,7 @@ mod tests {
             db,
             Arc::new(TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
+            crate::resource_support::testing::port(),
         )
         .build()
     }

@@ -31,7 +31,7 @@ use crate::orchestrator::Orchestrator;
 
 pub(crate) mod consumer;
 pub(crate) mod declared;
-pub(crate) mod offer;
+pub mod offer;
 pub(crate) use offer::offer_for;
 
 pub(crate) const KIND: &str = "fenced_command";
@@ -632,12 +632,12 @@ pub(crate) async fn freeze(
 
 /// The canonical stored target: one encoding, so the store, the digest and
 /// the coalescing key all name the same bytes.
-pub(crate) fn encode_act(act: &FencedCommandAct) -> Result<String, String> {
+pub fn encode_act(act: &FencedCommandAct) -> Result<String, String> {
     serde_json::to_string(act)
         .map_err(|error| format!("fenced_command act is unencodable: {error}"))
 }
 
-pub(crate) fn decode_act(target: Option<&str>) -> Result<FencedCommandAct, String> {
+pub fn decode_act(target: Option<&str>) -> Result<FencedCommandAct, String> {
     let target = target.ok_or("fenced_command request has no frozen act")?;
     let act: FencedCommandAct = serde_json::from_str(target)
         .map_err(|error| format!("fenced_command frozen act is unreadable: {error}"))?;
@@ -1000,7 +1000,7 @@ mod tests {
     #[test]
     fn an_executor_older_than_the_login_shell_cannot_take_the_act() {
         let gate = PeerFeature::OperatorLoginShell;
-        let mut remote = crate::resources::executors::tests::inspection("studio", false);
+        let mut remote = crate::resource_support::executors::testing::inspection("studio", false);
         for version in [None, Some(gate.since() - 1)] {
             remote.protocol_version = version;
             let error = floor_of(&remote).unwrap_err();
@@ -1014,7 +1014,7 @@ mod tests {
         remote.protocol_version = Some(gate.since());
         let floor = floor_of(&remote).unwrap_err();
         assert!(!floor.contains("login shell"), "{floor}");
-        let desktop = crate::resources::executors::tests::inspection("local", true);
+        let desktop = crate::resource_support::executors::testing::inspection("local", true);
         assert!(!floor_of(&desktop).unwrap_err().contains("login shell"));
     }
 

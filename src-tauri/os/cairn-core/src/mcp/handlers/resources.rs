@@ -86,7 +86,7 @@ pub(crate) fn thread_db_hint(uri: &str) -> Option<String> {
 /// address's named replacement when there is one, otherwise the grammar's own
 /// account of whether the address is garbled or names something this runner
 /// does not have.
-pub(crate) fn unparsed_uri_refusal(uri: &str, refusal: &cairn_uri::UriRefusal) -> String {
+pub fn unparsed_uri_refusal(uri: &str, refusal: &cairn_uri::UriRefusal) -> String {
     resource_uri_hint(uri)
         .unwrap_or_else(|| cairn_common::uri_refusal::refusal_message(uri, refusal))
 }
@@ -294,7 +294,12 @@ async fn thread_without_session_reason(db: &LocalDb, parsed: &ParsedTerminalUri)
     .ok()
     .flatten();
     session.is_none().then(|| {
-        crate::resources::node_job_not_found_message(&parsed.project_key, number, exec_seq, node_id)
+        crate::resource_support::node_owner::node_job_not_found_message(
+            &parsed.project_key,
+            number,
+            exec_seq,
+            node_id,
+        )
     })
 }
 
@@ -1243,6 +1248,7 @@ mod tests {
             db,
             Arc::new(TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
+            crate::resource_support::testing::port(),
         )
         .build()
     }

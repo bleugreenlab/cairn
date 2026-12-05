@@ -27,11 +27,7 @@ pub fn provider_uri(provider: ConversationProvider) -> String {
 /// The Discord channel name Cairn gives the surface bound to `target_uri`: the
 /// target's last segment, lowercased, with anything Discord would refuse turned
 /// into `-`. A project's ambient channel is always `ambient`.
-pub(crate) fn discord_channel_name(
-    target_uri: Option<&str>,
-    project_key: &str,
-    ambient: bool,
-) -> String {
+pub fn discord_channel_name(target_uri: Option<&str>, project_key: &str, ambient: bool) -> String {
     if ambient {
         return "ambient".into();
     }

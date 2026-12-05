@@ -33,10 +33,12 @@ use super::resource::{
 };
 use crate::mcp::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
-use crate::resources::db_rows::{coerce_for_column, load_shape, pk_segment};
-use crate::resources::paging::{record_end, ReadLimits, RecordPage};
-use crate::resources::sql_policy::validate_read_only_sql;
-use crate::resources::sql_schema::quote_identifier;
+use crate::resource_support::paging::{record_end, ReadLimits, RecordPage};
+use crate::resource_support::sql_policy::validate_read_only_sql;
+use crate::resource_support::sql_rows::coerce_for_column;
+use crate::resource_support::sql_rows::load_shape;
+use crate::resource_support::sql_rows::pk_segment;
+use crate::resource_support::sql_schema::quote_identifier;
 use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 
 /// Ranked keys one `hits()` call contributes at most to a model-facing read;
@@ -818,7 +820,7 @@ async fn execute(
 ) -> DbResult<Page> {
     db.read_ad_hoc(read, move |conn| {
         Box::pin(async move {
-            crate::resources::enter_query_only(conn).await;
+            crate::resource_support::sql_values::enter_query_only(conn).await;
             let mut rows = conn.query(&sql, ()).await?;
             let columns = rows.column_names();
             let mut skipped = 0;
@@ -944,7 +946,9 @@ async fn thread_rows_json(keys: &BTreeSet<String>) -> HashMap<String, String> {
                 for (index, name) in columns.iter().enumerate() {
                     object.insert(
                         name.clone(),
-                        crate::resources::sql_value_to_json(row.get_value(index)?),
+                        crate::resource_support::sql_values::sql_value_to_json(
+                            row.get_value(index)?,
+                        ),
                     );
                 }
                 Ok((pk_segment(&row.get_value(pk_index)?), object))
@@ -1157,7 +1161,7 @@ pub(super) async fn run(
         .metadata_db()
         .await
         .map_err(|error| format!("Search metadata unavailable: {error}"))?;
-    let mut read = crate::resources::agent_sql_read(orch, request, params).await;
+    let mut read = orch.resources().agent_sql_read(orch, request, params).await;
     read.bound = SEARCH_SQL_READ_BOUND;
     let mut page = match execute(&metadata, statement, offset, limit, read).await {
         Ok(page) => page,
@@ -1186,7 +1190,7 @@ pub(super) async fn run(
         out.push('\n');
         out.push_str(
             &row.into_iter()
-                .map(|value| crate::resources::render_sql_value(value, limits))
+                .map(|value| crate::resource_support::sql_values::render_sql_value(value, limits))
                 .collect::<Vec<_>>()
                 .join("\t"),
         );

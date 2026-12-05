@@ -576,6 +576,6 @@ fn settle_stranded_thread_tasks(
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 #[path = "restart_resume_tests.rs"]
-mod restart_resume_tests;
+pub mod restart_resume_tests;

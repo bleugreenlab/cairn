@@ -674,7 +674,7 @@ pub(super) const CAPACITY_ATTRIBUTION_CHARS: usize = 120;
 /// The agent message carries a bounded copy too: a failure row must name its
 /// failing step without requiring a second log surface.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct SubstrateFailure {
+pub struct SubstrateFailure {
     pub(super) shape: SubstrateFailureShape,
     /// Placement has already exhausted its wait and answered the request.
     /// Retryable on a new placement fact, not by restarting the same wait.
@@ -809,7 +809,7 @@ impl SubstrateFailure {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) enum CheckExecutionFailure {
+pub enum CheckExecutionFailure {
     /// The runner stopped waiting, but the remote lane remains owned.
     LeftRunning(crate::fleet::LeftRunningAttempt),
     /// The check's own process failed — output the agent owns and can act on.

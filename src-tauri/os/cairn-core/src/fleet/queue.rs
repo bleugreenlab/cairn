@@ -523,19 +523,19 @@ pub(crate) type CadencePrecedence = HashMap<RequestIdentity, super::purpose::Pur
 
 /// The main-cadence lane a request waits behind for one machine's freed room.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CadenceAhead {
-    pub(crate) request_id: String,
-    pub(crate) waiting_since_unix_ms: u64,
-    pub(crate) key: super::purpose::PurposeKey,
+pub struct CadenceAhead {
+    pub request_id: String,
+    pub waiting_since_unix_ms: u64,
+    pub key: super::purpose::PurposeKey,
 }
 
 /// One machine's room line: the main-cadence lanes waiting for its freed
 /// room, front first, and how many other requests' latest placement passed
 /// the machine over behind one of them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct RoomLine {
-    pub(crate) holders: Vec<CadenceAhead>,
-    pub(crate) behind: usize,
+pub struct RoomLine {
+    pub holders: Vec<CadenceAhead>,
+    pub behind: usize,
 }
 
 struct PendingReoffer {
@@ -1712,7 +1712,7 @@ impl ExecutionQueue {
 
 /// A room closure in its own words, or its measured conditions when it
 /// states none.
-pub(crate) fn closure_detail(closure: &cairn_common::executor_protocol::RoomClosure) -> String {
+pub fn closure_detail(closure: &cairn_common::executor_protocol::RoomClosure) -> String {
     match &closure.detail {
         Some(detail) => format!("{:?} room closed: {detail}", closure.scope),
         None => format!(

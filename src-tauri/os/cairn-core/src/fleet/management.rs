@@ -1603,7 +1603,7 @@ impl From<&ThreadDrainActor> for RemovalActor {
 
 /// A run's authenticated ancestry, not an owner supplied in a write payload.
 pub struct ThreadDrainActor {
-    pub(crate) thread_id: String,
+    pub thread_id: String,
     principal: cairn_common::identity::PrincipalRef,
 }
 
@@ -2781,7 +2781,7 @@ pub async fn set_machine_services(
 /// The refusal for a plan that would run an override from inside a place an
 /// agent can write, whoever asks. The door checks it before raising a card,
 /// since no approval can make it land, and the writer checks it again.
-pub(crate) async fn agent_writable_override_refusal(
+pub async fn agent_writable_override_refusal(
     orch: &Orchestrator,
     plan: &MachineServicePlan,
 ) -> Option<String> {
@@ -3177,12 +3177,12 @@ impl RoleOutcome {
 /// A diagnostic selects a registered runner run, never caller-supplied kernel identity.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct MemoryDiagnosticSelection {
+pub struct MemoryDiagnosticSelection {
     pub run_id: String,
     pub duration_ms: u64,
 }
 
-pub(crate) fn resolve_memory_diagnostic(
+pub fn resolve_memory_diagnostic(
     orch: &Orchestrator,
     name: &str,
     expected_generation: u64,
@@ -3207,7 +3207,7 @@ pub(crate) fn resolve_memory_diagnostic(
     }).transpose()
 }
 
-pub(crate) async fn set_memory_diagnostic(
+pub async fn set_memory_diagnostic(
     orch: &Orchestrator,
     name: &str,
     expected_generation: u64,
@@ -3255,6 +3255,7 @@ mod tests {
             std::sync::Arc::new(DbState::new(std::sync::Arc::new(local), search)),
             std::sync::Arc::new(TestServicesBuilder::new().build()),
             config_dir.to_path_buf(),
+            crate::resource_support::testing::port(),
         )
         .build()
     }

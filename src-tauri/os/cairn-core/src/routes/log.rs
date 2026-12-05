@@ -67,7 +67,7 @@ pub(crate) fn presence_str(presence: Presence) -> &'static str {
     }
 }
 
-pub(crate) fn presence_from_str(value: &str) -> Presence {
+pub fn presence_from_str(value: &str) -> Presence {
     match value {
         "active" => Presence::Active,
         _ => Presence::Away,

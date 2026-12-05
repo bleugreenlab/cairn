@@ -683,3 +683,80 @@ async fn call_binding(
 
 #[cfg(test)]
 mod tests;
+
+/// Fixtures these tests share with the resource-surface tests in cairn-resources.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing {
+
+    use crate::services::{RealFileSystem, RealGitClient};
+
+    use std::path::Path;
+
+    pub fn write(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    /// A resource dir holding one search provider pack named `id`, whose
+    /// credential var is `var`. Each test uses its own id, because the mock
+    /// keychain is shared by every test in the process.
+    pub fn fixture_pack(resources: &Path, id: &str, var: &str) {
+        let root = resources.join("packs").join(id);
+        write(
+            &root.join("cairn-pack.yaml"),
+            &format!("cairnVersion: 1\nid: {id}\nname: Fixture {id}\nversion: 1.0.0\ndescription: d\ndefault: false\n"),
+        );
+        write(
+            &root.join("credentials/api-key.yaml"),
+            &format!("label: Key\nkind: secret\nvar: {var}\nhosts: [api.{id}.test]\naccessors: [provider:web-search]\n"),
+        );
+        write(
+            &root.join("providers/web-search.yaml"),
+            &format!(
+                "label: Fixture\nprovides: web-search\ncredential: api-key\noptions:\n  - {{ key: count, label: Count, number: {{ min: 1, max: 9, integer: true }}, default: 3 }}\nadapter:\n  http:\n    request:\n      method: GET\n      url: https://api.{id}.test/?q=${{query|query}}&n=${{options.count|query}}\n      headers: {{ X-Key: \"${{credential}}\" }}\n    response:\n      results: results\n      fields: {{ url: [url] }}\n"
+            ),
+        );
+    }
+
+    pub fn settings(config: &Path, text: &str) {
+        write(&crate::config::settings::get_settings_path(config), text);
+    }
+
+    pub fn install(resources: &Path, config: &Path, id: &str) {
+        cairn_packs::sync_one_pack(&RealGitClient, &RealFileSystem, resources, config, id).unwrap();
+    }
+
+    /// An orchestrator over a scratch database whose config dir is `config`.
+    pub async fn orchestrator(config: &Path) -> crate::orchestrator::Orchestrator {
+        use std::sync::Arc;
+        let local = crate::storage::LocalDb::open_migrated_for_test(
+            tempfile::tempdir().unwrap().keep().join("web-providers.db"),
+        )
+        .await
+        .unwrap();
+        let search = Arc::new(
+            crate::storage::SearchIndex::open_or_create(tempfile::tempdir().unwrap().keep())
+                .unwrap(),
+        );
+        crate::orchestrator::OrchestratorBuilder::new(
+            Arc::new(crate::db::DbState::new(Arc::new(local), search)),
+            Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
+            config.to_path_buf(),
+            crate::resource_support::testing::port(),
+        )
+        .build()
+    }
+
+    pub fn read_request() -> crate::mcp::types::McpCallbackRequest {
+        crate::mcp::types::McpCallbackRequest {
+            answer_bound_ms: None,
+            thread_id: None,
+            cwd: String::new(),
+            run_id: None,
+            tool: "read".to_string(),
+            payload: serde_json::json!({}),
+            tool_use_id: None,
+            origin: None,
+        }
+    }
+}

@@ -27,7 +27,7 @@ use std::time::Duration;
 
 /// The batch running in a job's home.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Occupant {
+pub struct Occupant {
     pub(crate) request_id: String,
     /// The batch's caller-home-relative handle, `cairn:~/batches/{n}`: how a
     /// reply names it. A checkout reconciliation's reservation is never named.

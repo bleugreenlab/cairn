@@ -11,7 +11,6 @@ use super::types::{
 use crate::mcp::handlers::target::{target_family, TargetFamily};
 use crate::mcp::types::{ChangeMode, ChangePayload, McpCallbackRequest};
 use crate::orchestrator::Orchestrator;
-use crate::resources::mutations::{dispatch_resource_change, hash_resource_target};
 use crate::storage::RowExt;
 use cairn_db::turso::params;
 use cairn_uri::{parse_uri, CairnResource};
@@ -554,7 +553,11 @@ pub(super) async fn preview_change(
         };
 
         if family == TargetFamily::Resource {
-            match dispatch_resource_change(orch, request, index, item, true).await {
+            match orch
+                .resources()
+                .dispatch_change(orch, request, index, item, true, None)
+                .await
+            {
                 Ok(change) => applied.push(change.into()),
                 Err(failure) => {
                     let failure = resource_failure(failure);
@@ -568,7 +571,7 @@ pub(super) async fn preview_change(
                     .unwrap_or_else(|e| format!("Failed to serialize change report: {e}"));
                 }
             }
-            match hash_resource_target(orch, request, item).await {
+            match orch.resources().hash_target(orch, request, item).await {
                 Ok(hash) => target_hashes.push(hash.into()),
                 Err(error) => {
                     let failure = build_failure(index, item, error);
@@ -912,7 +915,8 @@ pub(super) async fn handle_apply_change(
                 stale.push(format!("{}: missing original change", expected.target));
                 continue;
             };
-            hash_resource_target(orch, request, item)
+            orch.resources()
+                .hash_target(orch, request, item)
                 .await
                 .map(Into::into)
         };

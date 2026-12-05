@@ -45,7 +45,7 @@ use crate::orchestrator::Orchestrator;
 use cairn_uri::CairnResource;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ServiceRunRole {
+pub enum ServiceRunRole {
     Standing,
     Delegated {
         caller_kind: CallerKind,
@@ -57,7 +57,7 @@ pub(crate) enum ServiceRunRole {
 /// What a call's delegated run may do: the service's authority intersected
 /// with its caller's, as far as that intersection can be represented.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum DelegatedScope {
+pub enum DelegatedScope {
     /// An agent in the service's own project: project resources, under the
     /// service's fence, with the narrowings [`classify_delegated`] applies,
     /// plus the database of the agent's own thread when it is one.
@@ -84,7 +84,7 @@ pub(crate) enum DelegatedScope {
 
 impl DelegatedScope {
     /// The thread whose database a call may write, if any.
-    pub(crate) fn writable_thread(&self) -> Option<&str> {
+    pub fn writable_thread(&self) -> Option<&str> {
         match self {
             DelegatedScope::ProjectAgent { thread } => thread.as_deref(),
             DelegatedScope::Owner { thread } | DelegatedScope::PageCall { thread } => Some(thread),
@@ -154,7 +154,7 @@ pub(crate) fn admit_caller(
 /// operator's decision on cairn/5518; that it may also run code, only as a
 /// page-call batch, is the operator's ruling on cairn/5709 (tenet 1330).
 /// Nothing else a page's call can reach comes from the owner.
-pub(crate) fn delegation_for(
+pub fn delegation_for(
     owner: &super::ServiceOwner,
     caller: &super::protocol::CallerFrame,
 ) -> DelegatedScope {
@@ -189,7 +189,7 @@ pub(crate) fn delegation_for(
 
 /// A live service run, as the gate needs to know it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ServiceRun {
+pub struct ServiceRun {
     pub project_id: String,
     pub project_key: String,
     pub owner: super::ServiceOwner,
@@ -210,7 +210,7 @@ impl ServiceRun {
 /// Process-local on purpose, like the bearers the runs authenticate with: a
 /// restart drops both, and startup finalizes the rows a predecessor left live.
 #[derive(Debug, Default)]
-pub(crate) struct ServiceRuns {
+pub struct ServiceRuns {
     runs: RwLock<HashMap<String, ServiceRun>>,
     /// Runs already shown not to belong to a service. A run's job never
     /// changes, so a confirmation holds for the run's life; the set is a
@@ -275,14 +275,14 @@ impl std::fmt::Debug for HeldBatches {
 const ORDINARY_RUNS_REMEMBERED: usize = 50_000;
 
 impl ServiceRuns {
-    pub(crate) fn insert(&self, run_id: &str, run: ServiceRun) {
+    pub fn insert(&self, run_id: &str, run: ServiceRun) {
         self.runs
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(run_id.to_string(), run);
     }
 
-    pub(crate) fn remove(&self, run_id: &str) -> Option<ServiceRun> {
+    pub fn remove(&self, run_id: &str) -> Option<ServiceRun> {
         self.ended
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -293,7 +293,7 @@ impl ServiceRuns {
             .remove(run_id)
     }
 
-    pub(crate) fn get(&self, run_id: &str) -> Option<ServiceRun> {
+    pub fn get(&self, run_id: &str) -> Option<ServiceRun> {
         self.runs
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -738,7 +738,7 @@ fn classify_standing(run: &ServiceRun, tool: &str, payload: &Value) -> Result<()
         // home-relative suffix can expand outside the home (attachments
         // resolve to the project).
         let target = without_query(path);
-        let resolved = crate::resources::resolve_home_relative_against(&home, target)
+        let resolved = crate::resource_support::home::resolve_home_relative_against(&home, target)
             .unwrap_or_else(|| target.to_string());
         if !is_at_or_under(&without_query(&resolved).to_ascii_lowercase(), &home) {
             return Err(outside(format!("`{path}` is outside it")));
@@ -1287,7 +1287,7 @@ mod tests {
     /// an ordinary run's are never held.
     #[tokio::test]
     async fn a_call_holds_its_batches_and_its_end_stops_what_is_in_flight() {
-        let orch = crate::mcp::handlers::permission::tests::test_orchestrator().await;
+        let orch = crate::mcp::handlers::permission::testing::test_orchestrator().await;
         let runs = ServiceRuns::default();
         runs.insert("run-1", page_call());
         let settled = std::sync::Arc::new(CountingStop::default());

@@ -1,0 +1,716 @@
+//! Issue and comment resource mutation dispatch, relocated from dispatch.rs.
+
+use super::super::{
+    build_failure, payload_non_empty_str, payload_str, payload_trimmed_non_empty_str, payload_value,
+};
+use super::append_payload;
+use cairn_core::internal::mcp::handlers::{comments_artifacts, issues};
+use cairn_core::internal::mcp::text_replacement::TextReplacement;
+use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::internal::resource_support::values::ResourceMutationResult;
+use cairn_uri::CairnResource;
+
+pub(super) async fn dispatch(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    index: usize,
+    item: &ChangeItem,
+    dry_run: bool,
+    resource: &CairnResource,
+    applied_data: &mut Option<serde_json::Value>,
+) -> ResourceMutationResult<Option<String>> {
+    let summary = match (resource, item.mode) {
+        (CairnResource::ProjectIssues { project }, ChangeMode::Append) => {
+            let payload = append_payload(index, item)?;
+            let title = payload_trimmed_non_empty_str(payload, "title", &[]).ok_or_else(|| {
+                build_failure(
+                    index,
+                    item,
+                    "payload.title is required and must be a non-empty string",
+                )
+            })?;
+            if let Some(description) = payload.get("description") {
+                if !description.is_string() {
+                    return Err(build_failure(
+                        index,
+                        item,
+                        "payload.description must be a string",
+                    ));
+                }
+            }
+            // The same shape gate the patch path takes, so "what may parent an
+            // issue" reads identically whether the issue is being created under
+            // a parent or adopted by one later.
+            let parent = if let Some(parent) = payload.get("parent") {
+                let Some(parent) = parent
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                else {
+                    return Err(build_failure(
+                        index,
+                        item,
+                        "payload.parent must be a non-empty string",
+                    ));
+                };
+                Some(
+                    issues::canonicalize_parent_uri(parent)
+                        .map_err(|e| build_failure(index, item, e))?,
+                )
+            } else {
+                None
+            };
+            let mut execution = parse_create_execution_spec(index, item, payload)?;
+            let labels = parse_string_array_field(index, item, payload, "labels", &[])?;
+            if let Some(spec) = execution.as_mut() {
+                spec.principal =
+                    cairn_core::internal::execution::gates::cancellation::filing_actor(
+                        orch, request,
+                    )
+                    .await
+                    .map_err(|error| build_failure(index, item, error))?;
+                spec.creator = cairn_core::internal::execution::recipe_resolution::ResolutionCreator::of_request(
+                    orch, request,
+                )
+                .await;
+            }
+            if dry_run {
+                match &execution {
+                    Some(spec) => {
+                        let resolution = issues::preview_create_recipe(
+                            orch,
+                            project,
+                            title,
+                            payload_str(payload, "description", &[]),
+                            labels.as_deref(),
+                            parent.as_deref(),
+                            spec.recipe.as_deref(),
+                        )
+                        .await
+                        .map_err(|error| build_failure(index, item, error))?;
+                        format!(
+                            "Would create issue in project {project}: {title} and start an \
+                             execution\n{}",
+                            resolution.line()
+                        )
+                    }
+                    None => format!("Would create issue in project {project}: {title}"),
+                }
+            } else {
+                let agent = cairn_core::internal::mcp::handlers::run_context::authenticated_agent(
+                    &orch.db, request,
+                )
+                .await
+                .map_err(|error| build_failure(index, item, error))?;
+                let (author, appearance) = agent
+                    .appearance(orch.services.clock.now())
+                    .map_err(|error| build_failure(index, item, error))?;
+                let authorship = cairn_core::issues::crud::IssueAuthorship::new(author, appearance)
+                    .map_err(|error| build_failure(index, item, error.to_string()))?;
+                let description = match payload_str(payload, "description", &[]) {
+                    Some(description) => Some(
+                        cairn_core::internal::durable_content::normalize_text(
+                            orch,
+                            request,
+                            project,
+                            description,
+                        )
+                        .await
+                        .map_err(|error| build_failure(index, item, error))?,
+                    ),
+                    None => None,
+                };
+                let outcome = issues::create_issue_in_project(
+                    orch,
+                    project,
+                    title.to_string(),
+                    description,
+                    labels,
+                    execution,
+                    parent,
+                    // The calling run identifies the node filing this child, so
+                    // a child issue records the node that spawned it
+                    // (`docs/wakes.md`, "Child attention follows the spawning
+                    // node"). Without this the child has no owner to route its
+                    // questions, reviews, and messages back to.
+                    request.run_id.clone(),
+                    authorship,
+                )
+                .await
+                .map_err(|error| build_failure(index, item, error))?;
+                *applied_data = Some(serde_json::json!({
+                    "projectKey": outcome.project_key,
+                    "number": outcome.number,
+                    "uri": outcome.uri,
+                }));
+                outcome.summary
+            }
+        }
+        (
+            CairnResource::IssueComment {
+                project,
+                number,
+                comment_seq,
+            },
+            ChangeMode::Patch,
+        ) => {
+            let payload = item
+                .payload
+                .as_ref()
+                .ok_or_else(|| build_failure(index, item, "mode=patch requires payload"))?;
+            let content = payload_non_empty_str(payload, "content", &[])
+                .ok_or_else(|| build_failure(index, item, "payload.content is required"))?;
+            if dry_run {
+                format!("Would edit comment {comment_seq} on issue {project}/{number}")
+            } else {
+                // Route to the owning project's database (CAIRN-2132); a local
+                // project resolves to the private DB, a shared one to its replica.
+                let db = orch.db.for_project(project).await;
+                let comment_id =
+                    resolve_issue_comment_id(&db, index, item, project, *number, *comment_seq)
+                        .await?;
+                cairn_core::issues::comments::update(&db, &comment_id, content)
+                    .await
+                    .map_err(|error| build_failure(index, item, error.to_string()))?;
+                format!("Edited comment {comment_seq} on issue {project}/{number}")
+            }
+        }
+        (
+            CairnResource::IssueComment {
+                project,
+                number,
+                comment_seq,
+            },
+            ChangeMode::Delete,
+        ) => {
+            if dry_run {
+                format!("Would delete comment {comment_seq} on issue {project}/{number}")
+            } else {
+                let db = orch.db.for_project(project).await;
+                let comment_id =
+                    resolve_issue_comment_id(&db, index, item, project, *number, *comment_seq)
+                        .await?;
+                cairn_core::issues::comments::delete(&db, &comment_id)
+                    .await
+                    .map_err(|error| build_failure(index, item, error.to_string()))?;
+                format!("Deleted comment {comment_seq} on issue {project}/{number}")
+            }
+        }
+        (CairnResource::Issue { project, number }, ChangeMode::Patch) => {
+            let payload = item
+                .payload
+                .as_ref()
+                .ok_or_else(|| build_failure(index, item, "mode=patch requires payload"))?;
+            if let Some(title) = payload.get("title") {
+                if !title.is_string() {
+                    return Err(build_failure(index, item, "payload.title must be a string"));
+                }
+            }
+            if let Some(description) = payload.get("description") {
+                if !description.is_string() {
+                    return Err(build_failure(
+                        index,
+                        item,
+                        "payload.description must be a string",
+                    ));
+                }
+            }
+            let labels = parse_string_array_field(index, item, payload, "labels", &[])?;
+            let mut text_edit = parse_issue_text_edit(index, item, payload)?;
+            // `status` is the resolution the UI's IssueMenu sets. Only the two
+            // settable resolutions are accepted here: `backlog` is a derived
+            // state, not a value a user sets, so it is rejected like any other.
+            let status = match payload.get("status") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(value) => {
+                    let status = value.as_str().ok_or_else(|| {
+                        build_failure(index, item, "payload.status must be a string")
+                    })?;
+                    if !matches!(status, "merged" | "closed") {
+                        return Err(build_failure(
+                            index,
+                            item,
+                            format!("Invalid status '{status}'. Allowed values: merged, closed"),
+                        ));
+                    }
+                    Some(status.to_string())
+                }
+            };
+            // Re-parenting: absent leaves the parent untouched, null/empty
+            // orphans the issue, a string adopts it under that canonical issue
+            // or thread URI. Only the URI's shape is decided here; which edge it
+            // names, plus existence, same-project, and cycle checks, happen in
+            // the txn through the same resolver the create path uses.
+            let parent = match payload.get("parent") {
+                None => None,
+                Some(serde_json::Value::Null) => Some(None),
+                Some(value) => {
+                    let raw = value.as_str().ok_or_else(|| {
+                        build_failure(
+                            index,
+                            item,
+                            "payload.parent must be an issue or thread URI string, or null",
+                        )
+                    })?;
+                    if raw.trim().is_empty() {
+                        Some(None)
+                    } else {
+                        let canonical = issues::canonicalize_parent_uri(raw)
+                            .map_err(|e| build_failure(index, item, e))?;
+                        Some(Some(canonical))
+                    }
+                }
+            };
+            if dry_run {
+                let mut details = Vec::new();
+                let mut adjustments = Vec::new();
+                if let Some(edit) = &text_edit {
+                    let edited = issues::check_issue_text_edit(orch, project, *number, edit)
+                        .await
+                        .map_err(|error| build_failure(index, item, error))?;
+                    details.push(format!("{} edited in place", edited.field.key()));
+                    adjustments.extend(edited.adjustment);
+                }
+                if let Some(status) = status.as_deref() {
+                    details.push(format!("status={status}"));
+                }
+                match &parent {
+                    None => {}
+                    Some(None) => details.push("parent=cleared".to_string()),
+                    Some(Some(uri)) => details.push(format!("parent={uri}")),
+                }
+                let summary = if details.is_empty() {
+                    format!("Would patch issue {project}/{number}")
+                } else {
+                    format!(
+                        "Would patch issue {project}/{number} ({})",
+                        details.join(", ")
+                    )
+                };
+                cairn_common::adjustment::with_summary(summary, &adjustments)
+            } else {
+                let title = payload_str(payload, "title", &[]).map(ToOwned::to_owned);
+                let description = match payload_str(payload, "description", &[]) {
+                    Some(description) => Some(
+                        cairn_core::internal::durable_content::normalize_text(
+                            orch,
+                            request,
+                            project,
+                            description,
+                        )
+                        .await
+                        .map_err(|error| build_failure(index, item, error))?,
+                    ),
+                    None => None,
+                };
+                // Inserted description text is normalized as a whole description
+                // is, so the stored result matches what a full resend would store.
+                // An edit naming no field is normalized too: it lands in the
+                // description unless only the title contains old_string.
+                if let Some(edit) = text_edit
+                    .as_mut()
+                    .filter(|edit| edit.field != Some(issues::IssueTextField::Title))
+                {
+                    edit.new = cairn_core::internal::durable_content::normalize_text(
+                        orch, request, project, &edit.new,
+                    )
+                    .await
+                    .map_err(|error| build_failure(index, item, error))?;
+                }
+                let mut reply = issues::update_issue_by_project_number(
+                    orch,
+                    request,
+                    project,
+                    *number,
+                    issues::IssuePatchFields {
+                        title,
+                        description,
+                        labels,
+                        status,
+                        parent,
+                        text_edit,
+                    },
+                )
+                .await
+                .map_err(|error| build_failure(index, item, error))?;
+                // `confirm` is a retired key the dispatcher still accepts; the
+                // reply says it was ignored rather than drop it without a word.
+                if payload.get("confirm").is_some() {
+                    reply.push_str(
+                        "\n`confirm` is no longer needed: a resolution stops live work on the first call. It was ignored.",
+                    );
+                }
+                reply
+            }
+        }
+        (CairnResource::Issue { project, number }, ChangeMode::Delete) => {
+            // Resolve against the owning DB (CAIRN-2181): a team project's issue
+            // row lives in its team replica, so the lookup must route there or a
+            // team-project delete would falsely report "not found".
+            let owning_db = orch.db.for_project(project).await;
+            let issue_id = cairn_core::issues::relations::issue_id_for_project_number(
+                &owning_db, project, *number,
+            )
+            .await
+            .map_err(|error| build_failure(index, item, error.to_string()))?
+            .ok_or_else(|| {
+                build_failure(index, item, format!("Issue {project}/{number} not found"))
+            })?;
+            if dry_run {
+                format!("Would delete issue {project}/{number}")
+            } else {
+                cairn_core::issues::delete::delete_issue(orch, &issue_id)
+                    .await
+                    .map_err(|error| build_failure(index, item, error))?;
+                format!("Deleted issue {project}/{number}")
+            }
+        }
+        (CairnResource::Issue { project, number }, ChangeMode::Append) => {
+            let payload = append_payload(index, item)?;
+            let content = payload_non_empty_str(payload, "content", &[])
+                .ok_or_else(|| build_failure(index, item, "payload.content is required"))?;
+            if dry_run {
+                format!(
+                    "Would append {} chars as a comment to issue {project}/{number}",
+                    content.len()
+                )
+            } else {
+                comments_artifacts::append_issue_comment(orch, request, project, *number, content)
+                    .await
+                    .map_err(|error| build_failure(index, item, error))?
+            }
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(summary))
+}
+
+fn parse_string_array_field(
+    index: usize,
+    item: &ChangeItem,
+    payload: &serde_json::Value,
+    key: &str,
+    aliases: &[&str],
+) -> ResourceMutationResult<Option<Vec<String>>> {
+    let value = payload_value(payload, key, aliases);
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let values = value.as_array().ok_or_else(|| {
+        build_failure(
+            index,
+            item,
+            format!("payload.{key} must be an array of non-empty strings"),
+        )
+    })?;
+    let mut parsed = Vec::with_capacity(values.len());
+    for value in values {
+        let item_value = value
+            .as_str()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                build_failure(
+                    index,
+                    item,
+                    format!("payload.{key} must be an array of non-empty strings"),
+                )
+            })?;
+        parsed.push(item_value.to_string());
+    }
+    Ok(Some(parsed))
+}
+
+/// Parse an issue patch's in-place text edit: `{old_string, new_string,
+/// replace_all?, field?}`, where `field` is `description` or `title`. With no
+/// `field`, the description takes the edit when it contains old_string, and
+/// otherwise the title when only it does. It cannot share an item with a whole
+/// value for the field it edits, since the two would disagree about what that
+/// field ends up holding; other keys (`labels`, `status`, the other field)
+/// combine freely, and a whole title leaves the description as the only field
+/// a field-less edit can mean.
+fn parse_issue_text_edit(
+    index: usize,
+    item: &ChangeItem,
+    payload: &serde_json::Value,
+) -> ResourceMutationResult<Option<issues::IssueTextEdit>> {
+    let Some(edit) = TextReplacement::from_payload(payload)
+        .map_err(|error| build_failure(index, item, error))?
+    else {
+        if let Some(key) = ["field", "replace_all"]
+            .into_iter()
+            .find(|key| payload.get(key).is_some())
+        {
+            return Err(build_failure(
+                index,
+                item,
+                format!(
+                    "payload.{key} only qualifies an in-place edit; send it with old_string and new_string"
+                ),
+            ));
+        }
+        return Ok(None);
+    };
+    let named = match payload.get("field") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => match value.as_str() {
+            Some("description") => Some(issues::IssueTextField::Description),
+            Some("title") => Some(issues::IssueTextField::Title),
+            _ => {
+                return Err(build_failure(
+                    index,
+                    item,
+                    "payload.field must be \"description\" (the default) or \"title\": the issue text old_string/new_string edits",
+                ))
+            }
+        },
+    };
+    let key = named.unwrap_or(issues::IssueTextField::Description).key();
+    if payload.get(key).is_some() {
+        return Err(build_failure(
+            index,
+            item,
+            format!(
+                "payload.{key} cannot be combined with old_string/new_string editing the {key}; \
+                 send the whole {key} OR one targeted text replacement"
+            ),
+        ));
+    }
+    let field = named.or_else(|| {
+        payload
+            .get(issues::IssueTextField::Title.key())
+            .map(|_| issues::IssueTextField::Description)
+    });
+    Ok(Some(issues::IssueTextEdit {
+        field,
+        old: edit.old.to_string(),
+        new: edit.new.to_string(),
+        replace_all: edit.replace_all,
+    }))
+}
+
+/// Resolve a per-issue comment `seq` to its stable comment id, mapping a missing
+/// issue or comment to a clean not-found failure. The member URI embeds the
+/// issue number, so a seq that belongs to a different issue is rejected too.
+async fn resolve_issue_comment_id(
+    db: &cairn_core::internal::storage::LocalDb,
+    index: usize,
+    item: &ChangeItem,
+    project: &str,
+    number: i32,
+    comment_seq: i32,
+) -> ResourceMutationResult<String> {
+    let issue_id = cairn_core::issues::relations::issue_id_for_project_number(db, project, number)
+        .await
+        .map_err(|error| build_failure(index, item, error.to_string()))?
+        .ok_or_else(|| build_failure(index, item, format!("Issue {project}/{number} not found")))?;
+    cairn_core::issues::comments::id_for_issue_seq(db, &issue_id, comment_seq as i64)
+        .await
+        .map_err(|error| build_failure(index, item, error.to_string()))?
+        .ok_or_else(|| {
+            build_failure(
+                index,
+                item,
+                format!("Comment {comment_seq} not found on issue {project}/{number}"),
+            )
+        })
+}
+
+/// Parse the optional `execution` key on an issue-create payload into a
+/// create+start spec. Absent or null -> None (create only). `true` is an
+/// empty spec: start, with Cairn choosing the recipe. Otherwise it must be an
+/// object whose `recipe`, if set, is a string.
+fn parse_create_execution_spec(
+    index: usize,
+    item: &ChangeItem,
+    payload: &serde_json::Value,
+) -> ResourceMutationResult<Option<issues::CreateExecutionSpec>> {
+    let value = match payload.get("execution") {
+        None | Some(serde_json::Value::Null) => return Ok(None),
+        Some(serde_json::Value::Bool(true)) => {
+            return Ok(Some(issues::CreateExecutionSpec::default()))
+        }
+        Some(value) => value,
+    };
+    let obj = value.as_object().ok_or_else(|| {
+        build_failure(
+            index,
+            item,
+            "payload.execution must be true (start, Cairn chooses the recipe) or an object \
+             {recipe?, overrides?, after?, place?}; omit it to create the issue without starting \
+             one",
+        )
+    })?;
+    if let Some(refusal) =
+        cairn_core::tenets::filing_tenet_keys_refusal(Some(value), "payload.execution.")
+    {
+        return Err(build_failure(index, item, refusal));
+    }
+    let str_field = |key: &str| -> ResourceMutationResult<Option<String>> {
+        match obj.get(key) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(value) => value.as_str().map(|s| Some(s.to_string())).ok_or_else(|| {
+                build_failure(
+                    index,
+                    item,
+                    format!("payload.execution.{key} must be a string"),
+                )
+            }),
+        }
+    };
+    if obj.contains_key("backend") {
+        return Err(build_failure(
+            index,
+            item,
+            super::executions::RETIRED_EXECUTION_BACKEND.replace("payload.", "payload.execution."),
+        ));
+    }
+    Ok(Some(issues::CreateExecutionSpec {
+        principal: None,
+        recipe: str_field("recipe")?,
+        branch_target: str_field("branch")?
+            .map(|raw| {
+                raw.parse().map_err(|error| {
+                    build_failure(index, item, format!("payload.execution.branch: {error}"))
+                })
+            })
+            .transpose()?,
+        continuity: str_field("continuity")?
+            .map(|raw| {
+                raw.parse().map_err(|error| {
+                    build_failure(
+                        index,
+                        item,
+                        format!("payload.execution.continuity: {error}"),
+                    )
+                })
+            })
+            .transpose()?,
+        creator: Default::default(),
+        overrides_filed: obj.get("overrides").cloned(),
+        overrides: super::executions::parse_launch_overrides(index, item, Some(value)).map_err(
+            |mut failure| {
+                // The key is `execution.overrides` here, not the top-level
+                // `overrides` the collection append takes.
+                failure.error = failure
+                    .error
+                    .replace("payload.overrides", "payload.execution.overrides");
+                failure
+            },
+        )?,
+        after: {
+            super::executions::refuse_place(
+                index,
+                item,
+                obj.get("place"),
+                "payload.execution.place",
+            )?;
+            super::executions::parse_after_clauses(
+                index,
+                item,
+                obj.get("after"),
+                "payload.execution.after",
+            )?
+        },
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cairn_core::internal::db::DbState;
+    use cairn_core::internal::orchestrator::OrchestratorBuilder;
+    use cairn_core::internal::services::testing::TestServicesBuilder;
+    use cairn_core::internal::storage::{LocalDb, RowExt, SearchIndex};
+    use std::sync::Arc;
+
+    fn test_orchestrator(db: LocalDb) -> Orchestrator {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.keep();
+        let config_dir = root.join("config");
+        std::fs::create_dir_all(config_dir.join("agents")).unwrap();
+        std::fs::create_dir_all(config_dir.join("recipes")).unwrap();
+        let search_index = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
+        let db_state = Arc::new(DbState::new(Arc::new(db), search_index));
+        OrchestratorBuilder::new(
+            db_state,
+            Arc::new(TestServicesBuilder::new().build()),
+            config_dir,
+            std::sync::Arc::new(crate::ResourcesHost),
+        )
+        .build()
+    }
+
+    #[tokio::test]
+    async fn appending_children_to_both_thread_addresses_records_the_thread_edge() {
+        let db = cairn_core::internal::storage::migrated_test_db("thread-child-dispatch.db").await;
+        db.execute_script(
+            "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w','W',1,1);
+             INSERT INTO projects(id, workspace_id, name, key, repo_path, next_issue_number, created_at, updated_at)
+               VALUES('p','w','Project','proj','/tmp/repo',1,1,1);
+             INSERT INTO threads(id, project_id, name, status, attention, migrated_from_number, created_at, updated_at)
+               VALUES('thread','p','general','active','none',3404,1,1);
+             INSERT INTO jobs(id, project_id, thread_id, node_name, status, uri_segment, created_at, updated_at)
+               VALUES('thread-session','p','thread','Thread','running','thread',1,1);
+             INSERT INTO runs(id, project_id, job_id, status, created_at, updated_at)
+               VALUES('run-thread-session','p','thread-session','live',1,1);",
+        )
+        .await
+        .unwrap();
+        let orch = test_orchestrator(db);
+        let request = McpCallbackRequest {
+            answer_bound_ms: None,
+            thread_id: None,
+            cwd: "/tmp/repo".to_string(),
+            run_id: Some("run-thread-session".to_string()),
+            tool: "write".to_string(),
+            payload: serde_json::Value::Null,
+            tool_use_id: None,
+            origin: None,
+        };
+
+        for (title, parent) in [
+            ("Name child", "cairn://p/proj/general"),
+            ("Alias child", "cairn://p/proj/3404"),
+        ] {
+            let item = ChangeItem {
+                target: "cairn://p/proj/issues".to_string(),
+                mode: ChangeMode::Append,
+                payload: Some(serde_json::json!({"title": title, "parent": parent})),
+            };
+            let mut applied_data = None;
+            dispatch(
+                &orch,
+                &request,
+                0,
+                &item,
+                false,
+                &CairnResource::ProjectIssues {
+                    project: "proj".to_string(),
+                },
+                &mut applied_data,
+            )
+            .await
+            .unwrap();
+        }
+
+        let edges = orch
+            .db
+            .local
+            .query_all(
+                "SELECT parent_issue_id, parent_thread_id, parent_job_id FROM issues ORDER BY number",
+                (),
+                |row| Ok((row.opt_text(0)?, row.opt_text(1)?, row.opt_text(2)?)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            edges,
+            vec![
+                (None, Some("thread".into()), Some("thread-session".into())),
+                (None, Some("thread".into()), Some("thread-session".into()))
+            ]
+        );
+    }
+}

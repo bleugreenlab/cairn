@@ -30,7 +30,7 @@ pub mod codex;
 pub mod custom;
 mod http_loop;
 pub mod inference;
-pub(crate) mod launch;
+pub mod launch;
 pub use launch::Admitted;
 pub mod ollama;
 mod one_shot;
@@ -528,7 +528,7 @@ pub(crate) fn run_takes_input_only_between_turns(
 
 /// Create an AgentBackend for the given backend name.
 /// Returns ClaudeBackend for None, "claude", or a name no backend recognizes.
-pub(crate) fn backend_for_name(name: Option<&str>) -> Box<dyn AgentBackend> {
+pub fn backend_for_name(name: Option<&str>) -> Box<dyn AgentBackend> {
     name.and_then(known_backend)
         .unwrap_or_else(|| Box::new(claude::ClaudeBackend))
 }
@@ -743,7 +743,7 @@ pub(crate) fn assert_golden_file(path: &str, rendered: &str) {
 
 pub(crate) use cairn_models::types::catalog::resolved_backend_for_model;
 
-pub(crate) use cairn_config::providers::effective_backend_name;
+pub use cairn_config::providers::effective_backend_name;
 
 #[cfg(test)]
 mod catalog_coverage_tests {

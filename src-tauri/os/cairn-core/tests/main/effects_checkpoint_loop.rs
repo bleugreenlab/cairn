@@ -52,7 +52,13 @@ async fn ctx() -> Ctx {
     let search_index = Arc::new(SearchIndex::open_or_create(temp.path().join("search")).unwrap());
     let db_state = Arc::new(DbState::new(db.clone(), search_index));
     let services = Arc::new(TestServicesBuilder::new().build());
-    let orch = Orchestrator::builder(db_state, services, config_dir.clone()).build();
+    let orch = Orchestrator::builder(
+        db_state,
+        services,
+        config_dir.clone(),
+        crate::resource_port(),
+    )
+    .build();
     common::load_fleet_settings(&orch);
     common::attach_test_executor(&orch);
     Ctx {

@@ -48,6 +48,7 @@ async fn orchestrator(dir: &std::path::Path) -> Arc<Orchestrator> {
             Arc::new(DbState::new(Arc::new(local), search)),
             Arc::new(TestServicesBuilder::new().build()),
             dir.to_path_buf(),
+            crate::resource_support::testing::port(),
         )
         .build(),
     )

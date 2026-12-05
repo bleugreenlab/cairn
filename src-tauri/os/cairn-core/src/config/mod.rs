@@ -357,7 +357,7 @@ pub(crate) use cairn_config::slugify_resource_segment;
 /// What every bare name of every library kind resolves to across `roots`:
 /// the origin in force, or the collision that refuses it. A project row that
 /// is skipped as untrusted is left out, since it is in force for nothing.
-pub(crate) fn library_index(
+pub fn library_index(
     roots: &library::LibraryRoots,
 ) -> std::collections::BTreeMap<
     (library::LibraryKind, String),

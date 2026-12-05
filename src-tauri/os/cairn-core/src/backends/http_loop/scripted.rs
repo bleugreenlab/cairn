@@ -99,9 +99,14 @@ pub(in crate::backends) async fn orchestrator(
         cairn_models::managed::ManagedTools::for_host(),
     );
     runtime.complete = complete;
-    let orch = OrchestratorBuilder::new(db_state, services, config_dir)
-        .models_runtime(runtime)
-        .build();
+    let orch = OrchestratorBuilder::new(
+        db_state,
+        services,
+        config_dir,
+        crate::resource_support::testing::port(),
+    )
+    .models_runtime(runtime)
+    .build();
     (orch, db_dir)
 }
 

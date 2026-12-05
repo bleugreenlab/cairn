@@ -8,8 +8,8 @@
 //! table.
 //!
 //! Adding a mutable resource is two edits: a table entry here and a dispatch
-//! arm in `cairn-core`. The `contract_mutations_all_have_dispatch_arms` parity
-//! test in `cairn-core` (`resources/mutations/dispatch.rs`) pins the two
+//! arm in `cairn-resources`. The `contract_mutations_all_have_dispatch_arms` parity
+//! test in `cairn-resources` (`mutations/dispatch.rs`) pins the two
 //! together so neither can drift without failing CI — it must live there, not
 //! here, because `cairn-common` cannot see `CairnResource` or the dispatcher.
 

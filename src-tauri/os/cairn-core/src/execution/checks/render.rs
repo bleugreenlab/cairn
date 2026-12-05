@@ -52,7 +52,7 @@ pub(super) fn decline_reason_words(
 }
 
 /// One machine's decline in its own words, and the room it was given under.
-pub(crate) fn describe_decline(decline: &crate::fleet::CheckDispatchDecline) -> String {
+pub fn describe_decline(decline: &crate::fleet::CheckDispatchDecline) -> String {
     let reason = decline_reason_words(decline.reason);
     let mut words = match decline
         .detail
@@ -83,7 +83,7 @@ pub(super) fn describe_declines(declines: &[crate::fleet::CheckDispatchDecline])
 /// request (cairn/6499): the check board writes it on a check request's
 /// row, an executor's placement view renders it for any queued request, and
 /// a run's wait text quotes it.
-pub(crate) fn describe_queued_hold(
+pub fn describe_queued_hold(
     declines: &[crate::fleet::CheckDispatchDecline],
     placement: Option<&crate::fleet::CheckPlacementAccount>,
     turn: Option<&String>,
@@ -489,7 +489,7 @@ pub(super) const SUPPRESSION_MACHINE_DIAGNOSTIC_CHARS: usize = 800;
 /// trains an agent to keep committing at a broken machine. The stored diagnostic
 /// follows inline so the reader sees the cause without chasing an operator-only
 /// log.
-pub(crate) fn suppressed_check_message(suppressed: &SuppressedCheck) -> String {
+pub fn suppressed_check_message(suppressed: &SuppressedCheck) -> String {
     let streak = suppressed.streak();
     match suppressed.domain {
         InfraRepairDomain::Head => {
@@ -593,7 +593,7 @@ pub(crate) fn suppressed_check_message(suppressed: &SuppressedCheck) -> String {
 /// The one sentence a held review lane is named by, on every surface: how
 /// many identical failures tripped it, the persisted signature they share and
 /// the line it was computed from, and the facts that release it.
-pub(crate) fn lane_breaker_sentence(suppressed: &SuppressedCheck) -> String {
+pub fn lane_breaker_sentence(suppressed: &SuppressedCheck) -> String {
     let signature = suppressed.lane_signature().unwrap_or_default();
     format!(
         "tripped after {} identical infrastructure failures (sig {}: \"{}\"); waits for a new input, a change in the machines that can run it, or a genuine verdict for this input",
@@ -612,7 +612,7 @@ pub(crate) fn lane_breaker_sentence(suppressed: &SuppressedCheck) -> String {
 /// base already fails (`3 of 900 failed; 1 is this branch's`) and lists its
 /// failures by bucket, as the turn-checks wake does. Pure, so it is unit-tested
 /// directly.
-pub(crate) fn format_check_summary(
+pub fn format_check_summary(
     results: &[CheckOutcome],
     attributions: &HashMap<String, crate::execution::checks_base::BaseAttribution>,
 ) -> String {

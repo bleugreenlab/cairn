@@ -126,7 +126,7 @@ const OUTCOME_CONFLICTED: &str = "conflicted";
 /// Why a branch is being prepared. Only an owner's own commit or merge is
 /// actionable: it may open a conflict session and wake the owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PreparationPurpose {
+pub enum PreparationPurpose {
     /// A committing write or a run batch's sealed publication.
     OwnerCommit,
     /// Landing the branch.
@@ -326,7 +326,7 @@ pub(crate) enum PreparedExport {
 
 /// An immutable prepared coordinate.
 #[derive(Debug, Clone)]
-pub(crate) struct PreparedBranch {
+pub struct PreparedBranch {
     pub(crate) project_id: String,
     pub(crate) store: PathBuf,
     pub(crate) branch: String,
@@ -564,7 +564,7 @@ pub(crate) enum ConflictRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum BusyReason {
+pub enum BusyReason {
     StoreLock {
         holder: Option<String>,
     },
@@ -595,7 +595,7 @@ pub(crate) enum BusyReason {
 
 /// Where a branch conflicts with its base, and what preparation recorded of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct BaseConflict {
+pub struct BaseConflict {
     pub(crate) branch: String,
     pub(crate) head: String,
     pub(crate) base_branch: String,
@@ -608,7 +608,7 @@ pub(crate) struct BaseConflict {
 /// this preparation in every case but a [`Self::Fenced`] this preparation
 /// recorded itself, which says the branch is not known to be unchanged.
 #[derive(Debug, Clone)]
-pub(crate) enum PreparationRefusal {
+pub enum PreparationRefusal {
     /// No live job manages this branch (or the named owner is not on it).
     Unmanaged {
         branch: String,
@@ -913,14 +913,14 @@ impl std::fmt::Display for PreparationRefusal {
 
 /// A branch held behind its immediate parent's open conflict session.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ParentConflictHold {
-    pub(crate) branch: String,
-    pub(crate) parent: String,
+pub struct ParentConflictHold {
+    pub branch: String,
+    pub parent: String,
     /// The parent's session: its reconcile intent id.
-    pub(crate) session: String,
+    pub session: String,
     /// What the parent conflicts with: its own base and that base's commit.
-    pub(crate) parent_base: String,
-    pub(crate) parent_destination: String,
+    pub parent_base: String,
+    pub parent_destination: String,
 }
 
 /// Whether `branch` is held because `parent`, its immediate base, has an open
@@ -934,7 +934,7 @@ pub(crate) struct ParentConflictHold {
 /// purpose. Any other surface that would move or rebuild a descendant, such
 /// as a rebase resource `rebuild` action, reads this same function rather
 /// than keeping a hold of its own.
-pub(crate) async fn held_by_parent_conflict(
+pub async fn held_by_parent_conflict(
     db: &LocalDb,
     store: &Path,
     branch: &str,
@@ -1273,16 +1273,16 @@ enum Inherited {
 
 /// An acceptance journal row still owed: `pending` or `unknown`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub(crate) struct AcceptanceDebt {
-    pub(crate) id: String,
-    pub(crate) status: String,
-    pub(crate) head_before: String,
-    pub(crate) head_after: String,
+pub struct AcceptanceDebt {
+    pub id: String,
+    pub status: String,
+    pub head_before: String,
+    pub head_after: String,
     /// A store-wide mutation's fence, if one is set: its id and the bookmark
     /// and Git ref it read before mutating (`None` = absent).
-    pub(crate) bracket_id: Option<String>,
-    pub(crate) bracket_bookmark: Option<String>,
-    pub(crate) bracket_git_ref: Option<String>,
+    pub bracket_id: Option<String>,
+    pub bracket_bookmark: Option<String>,
+    pub bracket_git_ref: Option<String>,
 }
 
 /// One owed row a store-wide mutation fences before it mutates.
@@ -1375,7 +1375,7 @@ pub(crate) async fn resolve_acceptance_fences(
 /// history and never authorizes a claim. Repeating the same dismissal (same
 /// head and reason) is a no-op; anything else is refused.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn dismiss_unknown_acceptance(
+pub async fn dismiss_unknown_acceptance(
     db: &LocalDb,
     guard: &JjStoreGuard,
     reservation: &crate::orchestrator::BranchReservation,
@@ -1478,7 +1478,7 @@ pub(crate) async fn dismiss_unknown_acceptance(
 
 /// What [`dismiss_unknown_acceptance`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AcceptanceDismissal {
+pub enum AcceptanceDismissal {
     Dismissed,
     AlreadyDismissed,
 }
@@ -1488,7 +1488,7 @@ pub(crate) enum AcceptanceDismissal {
 /// so an alias, `..` or symlink spelling of a store finds the same rows. An
 /// existing store that cannot be resolved fails closed rather than fall back
 /// to the raw spelling, which could miss outstanding debt.
-pub(crate) fn journal_store_key(store: &Path) -> Result<String, String> {
+pub fn journal_store_key(store: &Path) -> Result<String, String> {
     std::fs::canonicalize(store)
         .map(|path| path.to_string_lossy().into_owned())
         .map_err(|error| {
@@ -1501,7 +1501,7 @@ pub(crate) fn journal_store_key(store: &Path) -> Result<String, String> {
 
 /// The branch's unsettled acceptance rows. A writer of the branch's bookmark
 /// must not move it while any exists (except the preparation that settles it).
-pub(crate) async fn outstanding_acceptances(
+pub async fn outstanding_acceptances(
     db: &LocalDb,
     project_id: &str,
     store: &Path,
@@ -6509,3 +6509,310 @@ fn build_preparation_conflict_sharer_note(
 #[cfg(test)]
 #[path = "preparation_tests.rs"]
 pub(super) mod tests;
+
+/// Fixtures these tests share with the resource-surface tests in cairn-resources.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing {
+    use super::*;
+    use crate::storage::DbError;
+    #[allow(unused_imports)]
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use tempfile::TempDir;
+
+    pub type Barrier = Box<dyn FnMut(u32) + Send>;
+
+    pub fn barriers() -> &'static Mutex<HashMap<PathBuf, Barrier>> {
+        static BARRIERS: OnceLock<Mutex<HashMap<PathBuf, Barrier>>> = OnceLock::new();
+        BARRIERS.get_or_init(Default::default)
+    }
+
+    pub const JOB: &str = "job-prep";
+
+    pub const RUN: &str = "run-prep";
+
+    pub const BRANCH: &str = "agent/prep";
+
+    pub const MAIN_LINE: &str = "agent/main-line";
+
+    /// A real store, migrated database and orchestrator; shared with sibling
+    /// real-store test modules under `base_advance`.
+    pub struct Harness {
+        pub _home: TempDir,
+        pub _repo: TempDir,
+        pub workspaces: TempDir,
+        pub repo: PathBuf,
+        pub jj: crate::jj::JjEnv,
+        pub store: PathBuf,
+        pub db: Arc<LocalDb>,
+        pub orch: Orchestrator,
+        pub main_ws: PathBuf,
+        pub branch_ws: PathBuf,
+    }
+
+    impl Drop for Harness {
+        fn drop(&mut self) {
+            barriers().lock().unwrap().remove(&self.store);
+            compute_hooks().lock().unwrap().remove(&self.store);
+            unbounded_computes().lock().unwrap().remove(&self.store);
+            replay_observations().lock().unwrap().remove(&self.store);
+        }
+    }
+
+    pub fn git(repo: &Path, args: &[&str]) -> String {
+        let out = crate::env::git()
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    pub async fn harness(bin: &str, name: &str) -> Harness {
+        use crate::db::DbState;
+        use crate::services::testing::TestServicesBuilder;
+        use crate::storage::SearchIndex;
+
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let workspaces = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join("shared.txt"), "original\n").unwrap();
+        git(repo.path(), &["init", "-q", "-b", "main"]);
+        git(repo.path(), &["config", "user.email", "tests@cairn.local"]);
+        git(repo.path(), &["config", "user.name", "Cairn tests"]);
+        git(repo.path(), &["add", "-A"]);
+        git(repo.path(), &["commit", "-q", "-m", "base"]);
+
+        let jj = crate::jj::environment(bin, home.path());
+        let store = crate::jj::project_store_dir(home.path(), repo.path());
+        crate::jj::ensure_project_store(&jj, &store, repo.path()).unwrap();
+        let main_ws = workspaces.path().join("main-line");
+        crate::jj::add_workspace(&jj, &store, &main_ws, MAIN_LINE, "main", None).unwrap();
+        let branch_ws = workspaces.path().join("branch");
+        crate::jj::add_workspace(&jj, &store, &branch_ws, BRANCH, "main", None).unwrap();
+
+        let db = Arc::new(crate::storage::migrated_test_db(name).await);
+        let repo_sql = repo.path().to_string_lossy().replace('\'', "''");
+        db.execute_script(format!(
+            "INSERT INTO projects (id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at)
+               VALUES ('proj-1', 'default', 'Project', 'proj', '{repo_sql}', 'main', 1, 1);
+             INSERT INTO issues (id, project_id, number, title, status, created_at, updated_at)
+               VALUES ('issue-1', 'proj-1', 1, 'Issue', 'active', 1, 1);
+             INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq)
+               VALUES ('exec-1', 'recipe-default', 'issue-1', 'proj-1', 'running', 1, 1);
+             INSERT INTO jobs (id, execution_id, recipe_node_id, issue_id, project_id, status, branch, base_branch, created_at, updated_at)
+               VALUES ('{JOB}', 'exec-1', 'node', 'issue-1', 'proj-1', 'running', '{BRANCH}', NULL, 1, 1);
+             INSERT INTO runs (id, issue_id, project_id, job_id, status, created_at, updated_at)
+               VALUES ('{RUN}', 'issue-1', 'proj-1', '{JOB}', 'live', 1, 1);"
+        ))
+        .await
+        .unwrap();
+        let orch = Orchestrator::builder(
+            Arc::new(DbState::new(
+                db.clone(),
+                Arc::new(SearchIndex::open_or_create(home.path().join("search")).unwrap()),
+            )),
+            Arc::new(TestServicesBuilder::new().build()),
+            home.path().to_path_buf(),
+            crate::resource_support::testing::port(),
+        )
+        .jj_binary_path(bin)
+        .build();
+        Harness {
+            repo: repo.path().to_path_buf(),
+            _home: home,
+            _repo: repo,
+            workspaces,
+            jj,
+            store,
+            db,
+            orch,
+            main_ws,
+            branch_ws,
+        }
+    }
+
+    impl Harness {
+        pub fn commit(
+            &self,
+            workspace: &Path,
+            bookmark: &str,
+            file: &str,
+            content: &str,
+        ) -> String {
+            let _ = crate::jj::update_stale(&self.jj, workspace);
+            std::fs::write(workspace.join(file), content).unwrap();
+            let message = format!("edit {file}");
+            if let Err(error) = crate::jj::seal(&self.jj, workspace, &message, None) {
+                // An installed advance moved the bookmark past this workspace and
+                // seal refuses from behind its tip: commit on the tip instead.
+                let error = error.to_string();
+                assert!(error.contains("behind its branch tip"), "seal: {error}");
+                self.jj
+                    .run(workspace, &["new", bookmark], "start on the bookmark tip")
+                    .unwrap();
+                std::fs::write(workspace.join(file), content).unwrap();
+                crate::jj::seal(&self.jj, workspace, &message, None).unwrap();
+            }
+            self.tip(bookmark)
+        }
+
+        pub fn tip(&self, bookmark: &str) -> String {
+            crate::jj::bookmark_commit(&self.jj, &self.store, bookmark).unwrap()
+        }
+
+        pub fn set_bookmark(&self, bookmark: &str, revision: &str) {
+            self.jj
+                .run(
+                    &self.store,
+                    &[
+                        "bookmark",
+                        "set",
+                        bookmark,
+                        "-r",
+                        revision,
+                        "--allow-backwards",
+                        "--ignore-working-copy",
+                    ],
+                    "move bookmark",
+                )
+                .unwrap();
+        }
+
+        /// Land `content` in `file` on main through the main line.
+        pub fn advance_main(&self, file: &str, content: &str) -> String {
+            let tip = self.commit(&self.main_ws, MAIN_LINE, file, content);
+            self.set_bookmark("main", &tip);
+            tip
+        }
+
+        pub fn is_ancestor(&self, ancestor: &str, descendant: &str) -> bool {
+            crate::env::git()
+                .args(["merge-base", "--is-ancestor", ancestor, descendant])
+                .current_dir(&self.repo)
+                .status()
+                .unwrap()
+                .success()
+        }
+
+        pub async fn prepare(
+            &self,
+            purpose: PreparationPurpose,
+        ) -> Result<PreparedBranch, PreparationRefusal> {
+            prepare_branch(
+                &self.orch,
+                PreparationRequest::new("proj-1", BRANCH, Some(JOB.to_string()), purpose),
+            )
+            .await
+        }
+
+        pub async fn messages(&self) -> Vec<(String, String)> {
+            self.db
+                .read(|conn| {
+                    Box::pin(async move {
+                        let mut rows = conn
+                            .query(
+                                "SELECT m.content, COALESCE(
+                                    (SELECT wake FROM attention_pushes a WHERE a.recipient = ?1
+                                      ORDER BY a.rowid DESC LIMIT 1), '')
+                                   FROM messages m ORDER BY m.created_at",
+                                (JOB,),
+                            )
+                            .await?;
+                        let mut all = Vec::new();
+                        while let Some(row) = rows.next().await? {
+                            all.push((row.text(0)?, row.text(1)?));
+                        }
+                        Ok::<_, DbError>(all)
+                    })
+                })
+                .await
+                .unwrap()
+        }
+
+        pub async fn wakes(&self) -> Vec<String> {
+            self.db
+                .read(|conn| {
+                    Box::pin(async move {
+                        let mut rows = conn
+                            .query("SELECT wake FROM attention_pushes ORDER BY rowid", ())
+                            .await?;
+                        let mut all = Vec::new();
+                        while let Some(row) = rows.next().await? {
+                            all.push(row.text(0)?);
+                        }
+                        Ok::<_, DbError>(all)
+                    })
+                })
+                .await
+                .unwrap()
+        }
+    }
+
+    pub fn compute_hooks() -> &'static Mutex<HashMap<PathBuf, Barrier>> {
+        static HOOKS: OnceLock<Mutex<HashMap<PathBuf, Barrier>>> = OnceLock::new();
+        HOOKS.get_or_init(Default::default)
+    }
+
+    pub fn unbounded_computes() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
+        static STORES: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
+        STORES.get_or_init(Default::default)
+    }
+
+    #[derive(Clone)]
+    pub enum ReplayAdmissionObservation {
+        Lookup {
+            key: super::super::replay_cost::TimeoutKey,
+            allowance: Duration,
+            candidates: Vec<(
+                super::super::replay_cost::TimeoutBlocker,
+                super::super::replay_cost::Eligibility,
+            )>,
+            unreadable_rows: usize,
+        },
+        Dependents,
+        Compute {
+            allowance: crate::jj::ComputeBudget,
+        },
+        Timeout {
+            phase: String,
+        },
+    }
+
+    impl std::fmt::Debug for ReplayAdmissionObservation {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::Lookup {
+                    key,
+                    allowance,
+                    candidates,
+                    unreadable_rows,
+                } => f
+                    .debug_struct("Lookup")
+                    .field("key", key)
+                    .field("allowance", allowance)
+                    .field("candidates", candidates)
+                    .field("unreadable_rows", unreadable_rows)
+                    .finish(),
+                Self::Dependents => f.write_str("Dependents"),
+                Self::Compute { allowance } => f
+                    .debug_struct("Compute")
+                    .field("allowance", allowance)
+                    .finish(),
+                Self::Timeout { phase } => f.debug_struct("Timeout").field("phase", phase).finish(),
+            }
+        }
+    }
+
+    pub fn replay_observations() -> &'static Mutex<HashMap<PathBuf, Vec<ReplayAdmissionObservation>>>
+    {
+        static OBSERVATIONS: OnceLock<Mutex<HashMap<PathBuf, Vec<ReplayAdmissionObservation>>>> =
+            OnceLock::new();
+        OBSERVATIONS.get_or_init(Default::default)
+    }
+}

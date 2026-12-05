@@ -288,7 +288,7 @@ async fn job_home_prices(
 /// worktree — acquires over the project's live checkout instead. The split is the
 /// same one a terminal makes, and it lives here so every surface of a job
 /// converges on ONE cell rather than each rediscovering the rule.
-pub(crate) async fn job_residency_acquisition(
+pub async fn job_residency_acquisition(
     orch: &Orchestrator,
     db: &LocalDb,
     job_id: &str,
@@ -334,7 +334,7 @@ pub(crate) async fn job_residency_acquisition(
 /// The path comes back from the executor rather than being predicted here, which
 /// is what entitles the caller to state it: a runner that could not read where
 /// the bytes landed must not claim they landed.
-pub(crate) async fn materialize_attachment(
+pub async fn materialize_attachment(
     orch: &Orchestrator,
     fence: &ResidencyFence,
     request: cairn_common::executor_protocol::AttachmentMaterializationRequest,
@@ -383,7 +383,7 @@ pub(crate) async fn resolve_logical_commit(
 /// caller able to wait needs: acquiring an environment is a cell placement, so
 /// "the machine had no room for it just now" and "this environment cannot be
 /// created" arrive here as the same shape and must not be answered the same way.
-pub(crate) async fn acquire(
+pub async fn acquire(
     orch: &Orchestrator,
     request: ResidencyAcquireRequest,
 ) -> Result<ResidencyFence, PlacementRefusal> {
@@ -792,7 +792,7 @@ impl ResidentLanding {
 
 /// Where a resident process's callbacks to this runner go.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ResidentCallback {
+pub enum ResidentCallback {
     /// The process shares this runner's machine and calls its loopback.
     Direct { url: String },
     /// The process is on another machine and calls its executor's relay.
@@ -995,9 +995,7 @@ pub(crate) fn refuse_runner_secret_in_start(
 /// Parse the `executor` a terminal or REPL create carries: the same selector
 /// `run` takes (`{name}` or `{os}`, optionally with `requiredToolchains`), and
 /// nothing a create cannot honour.
-pub(crate) fn parse_resident_selector(
-    value: &serde_json::Value,
-) -> Result<ExecutorSelector, String> {
+pub fn parse_resident_selector(value: &serde_json::Value) -> Result<ExecutorSelector, String> {
     let selector: ExecutorSelector = serde_json::from_value(value.clone()).map_err(|_| {
         "payload.executor takes `name` (one machine, as cairn://executors lists it) or `os` (any machine on that platform), optionally with `requiredToolchains`".to_string()
     })?;
@@ -1151,6 +1149,7 @@ mod resident_callback_tests {
             db_state,
             Arc::new(TestServicesBuilder::new().build()),
             config_dir,
+            crate::resource_support::testing::port(),
         )
         .build()
     }

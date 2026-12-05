@@ -1,5 +1,5 @@
 use super::*;
-use crate::execution::gates::sweep::tests::{env, resolve_issue};
+use crate::execution::gates::sweep::testing::{env, resolve_issue};
 use serde_json::json;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

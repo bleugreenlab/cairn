@@ -1973,7 +1973,7 @@ impl Fleet {
                         holds.len(),
                         if holds.len() > 1 { "the longest " } else { "" },
                         hold.label,
-                        crate::resources::executors::hold_remaining(hold, now_unix_ms),
+                        crate::resource_support::executors::hold_remaining(hold, now_unix_ms),
                         match residents {
                             [] => String::new(),
                             residents =>
@@ -2071,7 +2071,7 @@ impl Fleet {
     /// its own need; none when it waits only for room to free). A machine's
     /// own queue counts only what it has been offered, so this is what waits
     /// for it that nothing else there shows.
-    pub(crate) fn parked_against(&self, executor_id: &str) -> Vec<ParkedRequest> {
+    pub fn parked_against(&self, executor_id: &str) -> Vec<ParkedRequest> {
         let placing = self.lock_placing();
         let waiting: Vec<_> = placing
             .core
@@ -2435,11 +2435,11 @@ impl Fleet {
 
 /// One request waiting for room on a machine, with the closures of that
 /// machine's room that hold it.
-pub(crate) struct ParkedRequest {
-    pub(crate) request_id: String,
-    pub(crate) project_id: String,
-    pub(crate) since_unix_ms: u64,
-    pub(crate) holds: Vec<cairn_common::executor_protocol::RoomClosure>,
+pub struct ParkedRequest {
+    pub request_id: String,
+    pub project_id: String,
+    pub since_unix_ms: u64,
+    pub holds: Vec<cairn_common::executor_protocol::RoomClosure>,
 }
 
 /// The closures holding `entry_id` on each machine it may run on, in the

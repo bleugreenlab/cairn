@@ -430,7 +430,7 @@ macro_rules! live_executions_sql {
 ///
 /// The runnable half scans the partial `idx_executions_live`, whose predicate
 /// the bound spells, so it costs the executions running now.
-const RUNNABLE_EXECUTIONS_SQL: &str = live_executions_sql!(
+pub const RUNNABLE_EXECUTIONS_SQL: &str = live_executions_sql!(
     "INDEXED BY idx_executions_live",
     cairn_db::runnable_execution_status_sql!()
 );
@@ -440,16 +440,16 @@ const RUNNABLE_EXECUTIONS_SQL: &str = live_executions_sql!(
 /// equality, and turns an `IN` list under the hint into a scan of the whole
 /// index (docs/database.md). Unhinted, each id seeks the covering
 /// `idx_executions_hold_facts`.
-const LISTED_EXECUTIONS_SQL: &str = live_executions_sql!("", "e.id IN ");
+pub const LISTED_EXECUTIONS_SQL: &str = live_executions_sql!("", "e.id IN ");
 
 /// Which of the listed ids this database knows at all, live or not, closed by
 /// [`listed_ids`]. Unhinted for the same reason as [`LISTED_EXECUTIONS_SQL`].
-const PRESENT_EXECUTIONS_SQL: &str = "SELECT e.id FROM executions e WHERE e.id IN ";
+pub const PRESENT_EXECUTIONS_SQL: &str = "SELECT e.id FROM executions e WHERE e.id IN ";
 
 /// The bound id list that closes [`LISTED_EXECUTIONS_SQL`] or
 /// [`PRESENT_EXECUTIONS_SQL`]: `count` values numbered from `?2`, after the
 /// runner's `?1`.
-fn listed_ids(count: usize) -> String {
+pub fn listed_ids(count: usize) -> String {
     let markers: Vec<String> = (2..count + 2).map(|n| format!("?{n}")).collect();
     format!("({})", markers.join(", "))
 }
@@ -468,7 +468,7 @@ async fn stored_rows_conn(conn: &TrackedConnection) -> DbResult<Vec<StoredRow>> 
     Ok(out)
 }
 
-async fn stored_rows(db: &LocalDb) -> DbResult<Vec<StoredRow>> {
+pub async fn stored_rows(db: &LocalDb) -> DbResult<Vec<StoredRow>> {
     db.read(|conn| Box::pin(async move { stored_rows_conn(conn).await }))
         .await
 }
@@ -549,7 +549,7 @@ async fn read_live(
 /// The live executions on this runner the list can need, across every open
 /// database (see [`RUNNABLE_EXECUTIONS_SQL`]), and which of the listed
 /// executions those databases know of at all.
-async fn execution_facts(
+pub async fn execution_facts(
     orch: &Orchestrator,
     stored: &[StoredRow],
 ) -> Result<(HashMap<String, ExecutionFact>, HashSet<String>, Located), String> {
@@ -619,7 +619,7 @@ async fn execution_facts(
 /// `queued` while it is below the line with work due or being displaced,
 /// `parked` when parked, none when it is seated or has nothing due (it then
 /// reads as what it waits on).
-fn recorded_state(item: &QueueItem) -> Option<&'static str> {
+pub fn recorded_state(item: &QueueItem) -> Option<&'static str> {
     match (item.parked, item.runs, item.activity) {
         (true, _, _) => Some("parked"),
         (false, false, Activity::Wanting | Activity::Active) => Some("queued"),
@@ -888,3 +888,219 @@ async fn act(orch: &Orchestrator, state: &QueueState, located: &Located) -> Acts
 #[cfg(test)]
 #[path = "queue_tests.rs"]
 pub(crate) mod tests;
+
+/// Fixtures these tests share with the resource-surface tests in cairn-resources.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing {
+    use super::*;
+    use std::collections::{HashMap, HashSet};
+
+    pub const CAP: usize = 2;
+
+    pub fn fact(issue: &str, thread: Option<&str>, joinable: bool, since: i64) -> ExecutionFact {
+        ExecutionFact {
+            issue_id: issue.into(),
+            thread_id: thread.map(str::to_owned),
+            joinable,
+            since,
+            activity: Activity::Wanting,
+        }
+    }
+
+    /// Executions `<id>` on issues `issue-<id>`, all live, in the given threads
+    /// and doing the given things.
+    pub fn facts(spec: &[(&str, Option<&str>, Activity)]) -> HashMap<String, ExecutionFact> {
+        spec.iter()
+            .enumerate()
+            .map(|(at, (id, thread, activity))| {
+                let mut fact = fact(&format!("issue-{id}"), *thread, true, at as i64);
+                fact.activity = *activity;
+                ((*id).to_string(), fact)
+            })
+            .collect()
+    }
+
+    pub fn known(facts: &HashMap<String, ExecutionFact>) -> HashSet<String> {
+        facts.keys().cloned().collect()
+    }
+
+    pub fn order(rows: &[StoredRow]) -> Vec<&str> {
+        rows.iter()
+            .filter(|row| !row.parked)
+            .map(|row| row.execution_id.as_str())
+            .collect()
+    }
+
+    /// The rule the queue derived on every read until cairn/7675 stored its
+    /// facts, kept here, in tests only, as the oracle every stored value is
+    /// checked against. Production has no copy: `cairn_db::stored_status::jobs`
+    /// is the one definition.
+    pub const ORACLE_ACTIVITY_SQL: &str = "CASE WHEN EXISTS (
+            SELECT 1 FROM jobs aj LEFT JOIN turns ht ON ht.id = aj.current_turn_id
+             WHERE aj.execution_id = e.id AND aj.status IN ('running', 'pending') AND (
+                   ht.state IN ('pending', 'running')
+                OR (ht.state = 'complete' AND ht.start_reason = 'dependency_unblock'
+                    AND ht.run_id IS NULL AND ht.end_reason IS NULL)
+                OR (aj.status = 'running' AND aj.current_turn_id IS NULL)
+                OR EXISTS (SELECT 1 FROM agent_waits aw WHERE aw.job_id = aj.id
+                             AND (aw.state = 'resolving'
+                                  OR (aw.state = 'pending'
+                                      AND COALESCE(aw.kind, json_extract(aw.condition_json, '$.kind'))
+                                          NOT IN ('operator_request'))))
+                OR EXISTS (SELECT 1 FROM provider_limit_holds ah WHERE ah.job_id = aj.id
+                             AND ah.state = 'active' AND ah.boundary_source <> 'queue'
+                             AND ah.retry_not_before IS NOT NULL AND ah.resume_gate IS NULL)))
+          OR EXISTS (
+            SELECT 1 FROM jobs cj
+             WHERE cj.execution_id = e.id AND (
+                   EXISTS (SELECT 1 FROM turn_end_check_attempts ta WHERE ta.id = cj.turn_end_check_attempt_id
+                             AND ta.state IN ('requested', 'claimed', 'runtime_started', 'deferred', 'submitted'))
+                OR EXISTS (SELECT 1 FROM check_requests cr WHERE cr.requester_job_id = cj.id
+                             AND cr.state IN ('accepted', 'queued', 'granted', 'running'))))
+         THEN 'active'
+         WHEN EXISTS (
+            SELECT 1 FROM jobs wj JOIN provider_limit_holds wh ON wh.job_id = wj.id
+             WHERE wj.execution_id = e.id AND wh.state = 'active' AND wh.boundary_source = 'queue')
+         THEN 'wanting'
+         ELSE 'dormant' END";
+
+    pub async fn oracle(db: &LocalDb, execution: &str) -> String {
+        db.query_opt_text(
+            format!("SELECT {ORACLE_ACTIVITY_SQL} FROM executions e WHERE e.id = ?1"),
+            (execution.to_string(),),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    }
+
+    /// Each stored fact of `job` beside the value its source rows give it, as
+    /// `(fact, stored, derived)`. The derivations are the oracle for the facts.
+    pub const JOB_FACTS_SQL: &str = "SELECT j.head_turn,
+            CASE WHEN t.state IN ('pending', 'running') THEN 'running'
+                 WHEN t.state = 'complete' AND t.start_reason = 'dependency_unblock'
+                      AND t.run_id IS NULL AND t.end_reason IS NULL THEN 'resume_owed'
+                 ELSE 'idle' END,
+            COALESCE(j.turn_end_attempt_state, '-'),
+            COALESCE((SELECT ta.state FROM turn_end_check_attempts ta WHERE ta.id = j.turn_end_check_attempt_id), '-'),
+            CAST(j.open_cairn_waits AS TEXT),
+            CAST((SELECT COUNT(*) FROM agent_waits aw WHERE aw.job_id = j.id
+                   AND (aw.state = 'resolving' OR (aw.state = 'pending' AND aw.kind NOT IN ('operator_request')))) AS TEXT),
+            j.hold_standing,
+            COALESCE((SELECT CASE WHEN h.boundary_source = 'queue' THEN 'queue'
+                                  WHEN h.retry_not_before IS NOT NULL AND h.resume_gate IS NULL THEN 'timer'
+                                  ELSE 'other' END
+                        FROM provider_limit_holds h WHERE h.job_id = j.id AND h.state = 'active'), 'none'),
+            CAST(j.open_check_requests AS TEXT),
+            CAST((SELECT COUNT(*) FROM check_requests cr WHERE cr.requester_job_id = j.id
+                   AND cr.state IN ('accepted', 'queued', 'granted', 'running')) AS TEXT)
+       FROM jobs j LEFT JOIN turns t ON t.id = j.current_turn_id WHERE j.id = ?1";
+
+    /// Assert every stored fact of every job of `execution` equals the value its
+    /// source rows give it.
+    pub async fn assert_job_facts(db: &LocalDb, execution: &str, step: &str) {
+        let jobs = db
+            .query_all(
+                "SELECT id FROM jobs WHERE execution_id = ?1",
+                (execution.to_string(),),
+                |row| row.text(0),
+            )
+            .await
+            .unwrap();
+        for job in jobs {
+            let pairs = db
+                .query_one(JOB_FACTS_SQL, (job.clone(),), |row| {
+                    (0..5)
+                        .map(|i| Ok((row.text(2 * i)?, row.text(2 * i + 1)?)))
+                        .collect::<cairn_db::storage::DbResult<Vec<_>>>()
+                })
+                .await
+                .unwrap();
+            for (fact, (stored, derived)) in [
+                "head_turn",
+                "turn_end_attempt_state",
+                "open_cairn_waits",
+                "hold_standing",
+                "open_check_requests",
+            ]
+            .iter()
+            .zip(pairs)
+            {
+                assert_eq!(stored, derived, "{fact} of {job} after {step}");
+            }
+        }
+    }
+
+    /// What the queue reads for `execution`.
+    pub async fn stored(db: &LocalDb, execution: &str) -> String {
+        let doing = db
+            .read(|conn| {
+                Box::pin(async move {
+                    cairn_db::stored_status::jobs::non_dormant_executions(conn).await
+                })
+            })
+            .await
+            .unwrap();
+        doing
+            .get(execution)
+            .copied()
+            .unwrap_or(Activity::Dormant)
+            .as_str()
+            .to_string()
+    }
+
+    /// Give raw-seeded rows their stored facts (fixtures only; see
+    /// `cairn_db::stored_status::jobs::seed_from_sources_for_test`).
+    pub async fn seed_stored_status(db: &LocalDb) {
+        cairn_db::stored_status::jobs::seed_from_sources_for_test(db)
+            .await
+            .unwrap();
+    }
+
+    pub async fn seed_project(db: &LocalDb) {
+        db.execute_script(
+            "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w','W',1,1);
+             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
+               VALUES('p','w','P','p','/tmp/p',1,1);",
+        )
+        .await
+        .unwrap();
+    }
+
+    /// Execution `id` on issue `i-{id}`, number `n`.
+    pub async fn seed_execution(db: &LocalDb, n: usize, id: &str) {
+        db.execute_script(format!(
+            "INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
+               VALUES('i-{id}','p',{n},'I','active',1,1);
+             INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq)
+               VALUES('{id}','recipe-default','i-{id}','p','running',1,1);"
+        ))
+        .await
+        .unwrap();
+    }
+
+    /// Job `job` of `execution` in `status`, with session `s-{job}` and live run
+    /// `r-{job}`, and no turn.
+    pub async fn seed_job(db: &LocalDb, execution: &str, job: &str, status: &str) {
+        db.execute_script(format!(
+            "INSERT INTO jobs(id,execution_id,issue_id,project_id,status,created_at,updated_at)
+               VALUES('{job}','{execution}',(SELECT issue_id FROM executions WHERE id='{execution}'),'p','{status}',1,1);
+             INSERT INTO sessions(id,job_id,backend,backend_id,status,sequence,created_at,updated_at)
+               VALUES('s-{job}','{job}','claude','native-{job}','open',1,1,1);
+             INSERT INTO runs(id,job_id,session_id,status,created_at,updated_at)
+               VALUES('r-{job}','{job}','s-{job}','live',1,1);"
+        ))
+        .await
+        .unwrap();
+    }
+
+    /// Assert that after `step` the queue reads `expected` for `execution`, that
+    /// the read-time rule agrees, and that every stored fact of its jobs equals
+    /// its source rows. Writer tests call this right after a production write,
+    /// with nothing of their own written in between.
+    pub async fn assert_activity(db: &LocalDb, execution: &str, expected: &str, step: &str) {
+        assert_eq!(oracle(db, execution).await, expected, "rule after {step}");
+        assert_eq!(stored(db, execution).await, expected, "stored after {step}");
+        assert_job_facts(db, execution, step).await;
+    }
+}

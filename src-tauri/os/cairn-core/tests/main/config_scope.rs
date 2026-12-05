@@ -52,9 +52,14 @@ async fn test_config_orchestrator() -> TestOrchestrator {
     .await
     .unwrap();
 
-    let orch = Orchestrator::builder(db_state, services, config_dir.clone())
-        .mcp_binary_path(String::new())
-        .build();
+    let orch = Orchestrator::builder(
+        db_state,
+        services,
+        config_dir.clone(),
+        crate::resource_port(),
+    )
+    .mcp_binary_path(String::new())
+    .build();
 
     TestOrchestrator {
         orch,

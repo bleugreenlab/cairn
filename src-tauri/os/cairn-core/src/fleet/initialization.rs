@@ -159,6 +159,7 @@ mod tests {
             Arc::new(DbState::new(db, search)),
             Arc::new(TestServicesBuilder::new().build()),
             temp.path().to_path_buf(),
+            crate::resource_support::testing::port(),
         )
         .build();
         {

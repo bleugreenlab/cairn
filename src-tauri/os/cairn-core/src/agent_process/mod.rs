@@ -4,7 +4,7 @@
 //! `cairn-session`. Core resolves attachment images and supplies workflow
 //! protection and relevance policy to warm-process eviction.
 
-pub(crate) mod completion;
+pub mod completion;
 pub mod gc;
 pub mod live_memory;
 pub mod memory;

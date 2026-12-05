@@ -431,7 +431,7 @@ pub(super) fn turn_end_reason(orch: &Orchestrator, turn_id: &str) -> Option<Stri
     )
 }
 
-pub(super) fn turn_state(orch: &Orchestrator, turn_id: &str) -> Option<String> {
+pub fn turn_state(orch: &Orchestrator, turn_id: &str) -> Option<String> {
     blocking_text_lookup(
         orch,
         turn_id,

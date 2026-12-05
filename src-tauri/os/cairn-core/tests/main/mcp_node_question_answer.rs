@@ -1,226 +1,21 @@
 use crate::common;
-
-use std::sync::Arc;
-
 use crate::common::orchestrator;
+use crate::mcp_node_question_answer_fixtures::*;
 use cairn_core::internal::mcp::handlers::read::handle_read_file;
-use cairn_core::internal::mcp::handlers::write::handle_write;
 use cairn_core::internal::mcp::types::McpCallbackRequest;
 use cairn_core::internal::storage::{LocalDb, RowExt};
 use cairn_core::models::question::{PromptAnswers, StoredAnswer};
 use cairn_db::turso::params;
 use serde_json::json;
-
-async fn insert_question_fixture(db: &LocalDb) {
-    let project_id = common::create_project(db, "tqa").await;
-    db.write(|conn| {
-        let project_id = project_id.clone();
-        Box::pin(async move {
-            conn.execute(
-                "INSERT INTO issues(id, project_id, number, title, status, attention, created_at, updated_at)
-                 VALUES ('issue-1', ?1, 1, 'Question answer test', 'active', 'needs_input', 1, 1)",
-                params![project_id.as_str()],
-            )
-            .await?;
-            conn.execute(
-                "INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq, snapshot, triggered_by)
-                 VALUES ('exec-1', 'recipe-1', 'issue-1', ?1, 'running', 1, 1, '{}', 'manual')",
-                params![project_id.as_str()],
-            )
-            .await?;
-            conn.execute(
-                "INSERT INTO jobs(id, execution_id, issue_id, project_id, node_name, status, current_session_id, uri_segment, created_at, updated_at)
-                 VALUES ('job-1', 'exec-1', 'issue-1', ?1, 'builder', 'running', 'session-1', 'builder', 1, 1)",
-                params![project_id.as_str()],
-            )
-            .await?;
-            conn.execute(
-                "INSERT INTO sessions(id, job_id, status, created_at, updated_at)
-                 VALUES ('session-1', 'job-1', 'active', 1, 1)",
-                (),
-            )
-            .await?;
-            conn.execute(
-                "INSERT INTO runs(id, project_id, issue_id, job_id, status, session_id, created_at, updated_at, start_mode)
-                 VALUES ('run-1', ?1, 'issue-1', 'job-1', 'live', 'session-1', 1, 1, 'resume')",
-                params![project_id.as_str()],
-            )
-            .await?;
-            conn.execute(
-                "INSERT INTO prompts(id, run_id, job_id, questions, response, created_at, answered_at, uri_segment, tool_use_id)
-                 VALUES ('prompt-1', 'run-1', 'job-1', '[{\"question\":\"Proceed?\",\"header\":\"Confirm\",\"options\":[{\"label\":\"Yes\",\"description\":\"Proceed\"}],\"multiSelect\":false}]', NULL, 1, NULL, 'q-1', 'toolu-question')",
-                (),
-            )
-            .await?;
-            Ok(())
-        })
-    })
-    .await
-    .unwrap();
-}
-
-const THREAD_QUESTIONS: &str = r#"[{"question":"Proceed?","header":"Confirm","options":[{"label":"Yes","description":"Proceed"}],"multiSelect":false}]"#;
-
-/// The PRODUCTION shape of a thread that has actually run, holding a pending
-/// question on its session job.
-///
-/// Hand-written because the shared `test_support::seed_thread_session` helper is
-/// `pub(crate)` and an integration test cannot reach it. These columns mirror it
-/// and must keep doing so: session job with `issue_id` NULL and `thread_id` set,
-/// a synthetic host execution carrying `issue_id` NULL and `seq` NULL, and the
-/// reserved `thread` uri_segment with no parent job that `SESSION_JOB_SHAPE`
-/// keys on. A fixture that gave the thread an issue would prove nothing about
-/// the path under test.
-async fn insert_thread_question_fixture(db: &LocalDb) {
-    let project_id = common::create_project(db, "tqt").await;
-    db.write(|conn| {
-        let project_id = project_id.clone();
-        Box::pin(async move {
-            conn.execute(
-                "INSERT INTO threads(id, project_id, name, status, attention, created_at, updated_at)
-                 VALUES ('thread-1', ?1, 'design', 'active', 'needs_input', 1, 1)",
-                params![project_id.as_str()],
-            )
-            .await?;
-            conn.execute(
-                "INSERT INTO executions(id, recipe_id, project_id, status, started_at)
-                 VALUES ('host-exec-1', 'host-thread-job-1', ?1, 'running', 1)",
-                params![project_id.as_str()],
-            )
-            .await?;
-            conn.execute(
-                "INSERT INTO jobs(id, execution_id, thread_id, project_id, node_name, status, current_session_id, uri_segment, created_at, updated_at)
-                 VALUES ('thread-job-1', 'host-exec-1', 'thread-1', ?1, 'Thread', 'running', 'thread-session-1', 'thread', 1, 1)",
-                params![project_id.as_str()],
-            )
-            .await?;
-            conn.execute(
-                "INSERT INTO sessions(id, job_id, status, created_at, updated_at)
-                 VALUES ('thread-session-1', 'thread-job-1', 'active', 1, 1)",
-                (),
-            )
-            .await?;
-            conn.execute(
-                "INSERT INTO runs(id, project_id, job_id, status, session_id, created_at, updated_at, start_mode)
-                 VALUES ('run-t1', ?1, 'thread-job-1', 'live', 'thread-session-1', 1, 1, 'resume')",
-                params![project_id.as_str()],
-            )
-            .await?;
-            conn.execute(
-                "INSERT INTO prompts(id, run_id, job_id, questions, response, created_at, answered_at, uri_segment, tool_use_id)
-                 VALUES ('prompt-t1', 'run-t1', 'thread-job-1', ?1, NULL, 1, NULL, 'q-1', 'toolu-thread')",
-                params![THREAD_QUESTIONS],
-            )
-            .await?;
-            Ok(())
-        })
-    })
-    .await
-    .unwrap();
-}
-
-/// A thread answering its own question must record the thread's CANONICAL home
-/// as the resolution actor.
-///
-/// The repair that made this URI resolvable routes through the reserved
-/// `(0, 0, thread-name)` coordinate. Provenance built by reassembling those
-/// arguments would persist `cairn://p/tqt/0/0/design` — a sentinel that resolves
-/// to nothing — into the receipt, and every later audit of who answered would
-/// read it that way forever. Asserting the DISPLAYED target cannot catch this;
-/// the stored actor is the thing that has to be right.
-#[tokio::test]
-async fn a_thread_answering_its_question_records_the_canonical_thread_actor() {
-    let (temp, db) = common::migrated_db().await;
-    let db = Arc::new(db);
-    insert_thread_question_fixture(&db).await;
-    let orch = orchestrator(&temp, db.clone());
-
-    handle_write(
-        &orch,
-        &McpCallbackRequest {
-            run_id: Some("run-t1".to_string()),
-            ..change_request(json!({
-                "changes": [{
-                    "target": "cairn://p/tqt/design/questions/q-1",
-                    "mode": "patch",
-                    "payload": {"answer": "Yes"}
-                }]
-            }))
-        },
-    )
-    .await;
-
-    let actor = db
-        .read(|conn| {
-            Box::pin(async move {
-                let mut rows = conn
-                    .query(
-                        "SELECT winner_actor FROM channel_ask_resolution WHERE action_ref = 'prompt-t1'",
-                        (),
-                    )
-                    .await?;
-                rows.next().await?.map(|row| row.text(0)).transpose()
-            })
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        actor.as_deref(),
-        Some("cairn://p/tqt/design"),
-        "the receipt must name the thread's canonical home, not a 0/0 sentinel"
-    );
-}
-
-/// Answering a thread's only open question clears the thread's persisted
-/// attention in the same write: nothing else will recompute it, and a thread
-/// left reading `needs_input` asks the operator for an answer already given.
-#[tokio::test]
-async fn answering_a_threads_question_clears_its_attention() {
-    let (temp, db) = common::migrated_db().await;
-    let db = Arc::new(db);
-    insert_thread_question_fixture(&db).await;
-    let orch = orchestrator(&temp, db.clone());
-
-    handle_write(
-        &orch,
-        &McpCallbackRequest {
-            run_id: Some("run-t1".to_string()),
-            ..change_request(json!({
-                "changes": [{
-                    "target": "cairn://p/tqt/design/questions/q-1",
-                    "mode": "patch",
-                    "payload": {"answer": "Yes"}
-                }]
-            }))
-        },
-    )
-    .await;
-
-    let attention = db
-        .read(|conn| {
-            Box::pin(async move {
-                let mut rows = conn
-                    .query("SELECT attention FROM threads WHERE id = 'thread-1'", ())
-                    .await?;
-                rows.next().await?.map(|row| row.text(0)).transpose()
-            })
-        })
-        .await
-        .unwrap();
-    assert_eq!(attention.as_deref(), Some("none"));
-}
-
+use std::sync::Arc;
 /// An answer body that carries every structure an answer must survive:
 /// paragraphs, a numbered list at line starts, a bulleted list, and a fenced
 /// code block (cairn/4560).
 const STRUCTURED_BODY: &str = "First paragraph of the decision.\n\nSecond paragraph, with a numbered list:\n\n1. a\n2. b\n\n- bullet one\n- bullet two\n\n```rust\nfn main() {\n    println!(\"Question 2: not a boundary\");\n}\n```\n\nClosing line.";
-
 const SECOND_BODY: &str = "Another answer.\n\nIt also spans\nseveral lines.";
-
 const FREE_ONE: &str =
     r#"[{"question":"Which path, and why?","header":null,"options":[],"multiSelect":false}]"#;
 const FREE_TWO: &str = r#"[{"question":"Which path?","header":null,"options":[],"multiSelect":false},{"question":"What risks?","header":null,"options":[],"multiSelect":false}]"#;
-
 /// Add free-text prompts beside the base question fixture: two one-question
 /// prompts (`q-2`, `q-3`) and one two-question prompt (`q-4`).
 async fn insert_free_text_prompts(db: &LocalDb) {
@@ -244,7 +39,6 @@ async fn insert_free_text_prompts(db: &LocalDb) {
     .await
     .unwrap();
 }
-
 async fn stored_response(db: &LocalDb, prompt_id: &str) -> Option<String> {
     let prompt_id = prompt_id.to_string();
     db.read(|conn| {
@@ -263,7 +57,6 @@ async fn stored_response(db: &LocalDb, prompt_id: &str) -> Option<String> {
     .unwrap()
     .flatten()
 }
-
 /// A multi-paragraph, list- and code-bearing answer is accepted on a
 /// one-question prompt through both payload shapes, and inside one answer of a
 /// two-question prompt.
@@ -343,7 +136,6 @@ async fn structured_multi_line_answers_are_accepted() {
         assert_eq!(bodies, expected, "{prompt_id} bodies");
     }
 }
-
 /// The typed line format still parses on a two-question prompt, and a
 /// two-answer claim on a one-question prompt is refused naming the extra index.
 #[tokio::test]
@@ -388,7 +180,6 @@ async fn typed_lines_parse_and_phantom_answers_are_refused() {
     assert_eq!(answers.answers()[0].answer, STRUCTURED_BODY);
     assert_eq!(answers.answers()[1].answer, SECOND_BODY);
 }
-
 /// A prompt with no questions could never be answered by index, so asking one
 /// is refused before anything is stored.
 #[tokio::test]
@@ -419,68 +210,6 @@ async fn asking_no_questions_is_refused() {
         .unwrap();
     assert_eq!(stored, Some(0));
 }
-
-fn change_request(payload: serde_json::Value) -> McpCallbackRequest {
-    McpCallbackRequest {
-        answer_bound_ms: None,
-        thread_id: None,
-        cwd: String::new(),
-        run_id: None,
-        tool: "write".to_string(),
-        payload,
-        tool_use_id: None,
-        origin: None,
-    }
-}
-
-async fn prompt_response(db: &LocalDb) -> Option<String> {
-    db.read(|conn| {
-        Box::pin(async move {
-            let mut rows = conn
-                .query("SELECT response FROM prompts WHERE id = 'prompt-1'", ())
-                .await?;
-            rows.next().await?.map(|row| row.opt_text(0)).transpose()
-        })
-    })
-    .await
-    .unwrap()
-    .flatten()
-}
-
-#[tokio::test]
-async fn node_question_patch_answers_prompt_once() {
-    let (temp, db) = common::migrated_db().await;
-    let db = Arc::new(db);
-    insert_question_fixture(&db).await;
-    let orch = orchestrator(&temp, db.clone());
-
-    let target = "cairn://p/tqa/1/1/builder/questions/q-1";
-    handle_write(
-        &orch,
-        &McpCallbackRequest {
-            run_id: Some("run-1".to_string()),
-            ..change_request(json!({
-                "changes": [{"target": target, "mode": "patch", "payload": {"answer": "Yes"}}]
-            }))
-        },
-    )
-    .await;
-    let yes = r#"[{"index":0,"answer":"Yes"}]"#;
-    assert_eq!(prompt_response(&db).await.as_deref(), Some(yes));
-
-    handle_write(
-        &orch,
-        &McpCallbackRequest {
-            run_id: Some("run-1".to_string()),
-            ..change_request(json!({
-                "changes": [{"target": target, "mode": "patch", "payload": {"answer": "Yes"}}]
-            }))
-        },
-    )
-    .await;
-    assert_eq!(prompt_response(&db).await.as_deref(), Some(yes));
-}
-
 #[tokio::test]
 async fn file_read_returns_structured_text_without_implicit_2000_line_cap() {
     let (temp, db) = common::migrated_db().await;
@@ -530,7 +259,6 @@ async fn file_read_returns_structured_text_without_implicit_2000_line_cap() {
     // gutter-numbered lines. The full file is present (past the old 2000 cap).
     assert!(output.contains("line 2105"), "{output}");
 }
-
 #[tokio::test]
 async fn file_read_preview_is_bounded_but_reports_true_total() {
     let (temp, db) = common::migrated_db().await;
@@ -565,7 +293,6 @@ async fn file_read_preview_is_bounded_but_reports_true_total() {
     );
     assert!(!output.contains("line 5000"), "{output}");
 }
-
 #[tokio::test]
 async fn file_read_negative_offset_resolves_to_tail_window() {
     let (temp, db) = common::migrated_db().await;

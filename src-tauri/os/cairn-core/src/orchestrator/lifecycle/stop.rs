@@ -1562,7 +1562,7 @@ async fn cancelled_turns_written(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum StopReason {
+pub enum StopReason {
     /// Operator Stop and cascade cancellation reap inline commands and hard-kill
     /// if interrupt delivery fails. The native goal is paused as interrupted;
     /// whether it continues once the job runs again is the job's goal intent,
@@ -1610,7 +1610,7 @@ impl StopReason {
 ///
 /// A self-suspend preserves a parallel batch's inline siblings so its results
 /// can settle. Operator Stop cancels those siblings and the owned wait itself.
-pub(crate) fn stop_session_internal(
+pub fn stop_session_internal(
     orch: &Orchestrator,
     run_id: &str,
     reason: StopReason,

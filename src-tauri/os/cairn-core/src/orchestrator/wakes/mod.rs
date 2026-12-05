@@ -26,7 +26,7 @@ mod types;
 mod tests;
 
 pub(crate) use addressed::*;
-pub(crate) use checks::*;
+pub use checks::*;
 pub use child::*;
 pub use launch_admission::*;
 pub use matching::*;

@@ -80,6 +80,7 @@ pub(super) async fn boot(home: &Path, local: Arc<LocalDb>) -> Orchestrator {
         Arc::new(DbState::new(local, search)),
         Arc::new(TestServicesBuilder::new().build()),
         home.to_path_buf(),
+        crate::resource_support::testing::port(),
     )
     .jj_binary_path(crate::jj::tests::jj_bin().unwrap_or_else(|| "jj".into()))
     .build();
@@ -2840,6 +2841,7 @@ async fn write_delta_returned_before_checkpoint_survives_a_fresh_runner_without_
         db,
         Arc::new(TestServicesBuilder::new().build()),
         home.path().to_path_buf(),
+        crate::resource_support::testing::port(),
     )
     .jj_binary_path(crate::jj::tests::jj_bin().unwrap_or_else(|| "jj".into()))
     .build();

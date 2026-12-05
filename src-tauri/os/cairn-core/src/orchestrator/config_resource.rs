@@ -1281,7 +1281,13 @@ mod tests {
         let search_index = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
         let db_state = Arc::new(DbState::new(Arc::new(db), search_index));
         let services = Arc::new(TestServicesBuilder::new().build());
-        let orch = OrchestratorBuilder::new(db_state, services, config_dir.clone()).build();
+        let orch = OrchestratorBuilder::new(
+            db_state,
+            services,
+            config_dir.clone(),
+            crate::resource_support::testing::port(),
+        )
+        .build();
 
         orch.create_agent_config(CreateAgentConfig {
             id: "planner".to_string(),
@@ -1430,7 +1436,13 @@ mod tests {
         let search_index = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
         let db_state = Arc::new(DbState::new(Arc::new(db), search_index));
         let services = Arc::new(TestServicesBuilder::new().build());
-        let orch = OrchestratorBuilder::new(db_state, services, config_dir.clone()).build();
+        let orch = OrchestratorBuilder::new(
+            db_state,
+            services,
+            config_dir.clone(),
+            crate::resource_support::testing::port(),
+        )
+        .build();
 
         orch.create_agent_config(CreateAgentConfig {
             id: "planner".to_string(),
@@ -1553,7 +1565,13 @@ mod tests {
                     Arc::new(SearchIndex::open_or_create(temp.path().join("search")).unwrap());
                 let db = Arc::new(DbState::new(Arc::new(db), search));
                 let services = Arc::new(TestServicesBuilder::new().build());
-                let orch = OrchestratorBuilder::new(db, services, config_dir.clone()).build();
+                let orch = OrchestratorBuilder::new(
+                    db,
+                    services,
+                    config_dir.clone(),
+                    crate::resource_support::testing::port(),
+                )
+                .build();
                 Self {
                     _temp: temp,
                     config_dir,

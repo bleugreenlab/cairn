@@ -112,7 +112,7 @@ pub(crate) mod handoff;
 mod manual;
 mod planning;
 mod render;
-pub(crate) mod requests;
+pub mod requests;
 mod write_wave;
 
 #[cfg(test)]
@@ -189,7 +189,7 @@ use render::{
     check_dispatch, clock_utc, describe_ms, live_node_base, narrate_dispatch, summary_annotation,
     tail, write_check_attributions,
 };
-pub(crate) use render::{
+pub use render::{
     describe_decline, describe_queued_hold, format_check_summary, lane_breaker_sentence,
     suppressed_check_message,
 };
@@ -1100,7 +1100,7 @@ pub(crate) enum CheckAdoptionResultShape {
 /// The logical owner of a check, independent of its scheduling priority or log label.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum CheckConsumer {
+pub enum CheckConsumer {
     Requested,
     Write,
     TurnEnd,
@@ -1129,7 +1129,7 @@ impl CheckConsumer {
 
 /// Producer authority travels with the immutable plan; diagnostic streams carry none.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct CheckProducer {
+pub struct CheckProducer {
     pub(crate) consumer: CheckConsumer,
     pub(crate) consumer_ref: String,
     pub(crate) request_id: Option<String>,
@@ -1148,7 +1148,7 @@ impl CheckProducer {
 /// The immutable recording contract of an item actually granted to a machine.
 /// Recording a retained partial run must not replan it as a whole-suite run.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub(crate) struct CheckAdoptionRecordingPlan {
+pub struct CheckAdoptionRecordingPlan {
     pub(crate) producer: CheckProducer,
     #[serde(default)]
     pub(crate) result_shape: CheckAdoptionResultShape,
@@ -1190,7 +1190,7 @@ impl CheckAdoptionRecordingPlan {
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct PlannedCheckBatchItem {
+pub struct PlannedCheckBatchItem {
     pub recording_plan: Option<CheckAdoptionRecordingPlan>,
     pub index: usize,
     pub name: String,
@@ -1249,7 +1249,7 @@ pub(crate) const OBSERVATION_WRITE_FAILED: &str = "the observation write failed:
 /// requests concurrently. [`submit_planned_check`] asks for a verdict;
 /// [`submit_planned_fix`] runs a declared fixer whose changes come back.
 #[derive(Clone)]
-pub(crate) struct PlannedCheckRequest {
+pub struct PlannedCheckRequest {
     pub producer: CheckProducer,
     pub project_id: String,
     pub repository: String,
@@ -1934,7 +1934,7 @@ fn diff_tree_entries_for_selector(
 /// tail used as the excerpt fallback. Carried out of [`run_planned_checks`] so
 /// the inline summary can render WHAT failed, not just the exit code.
 #[derive(Clone)]
-pub(crate) struct CheckOutcome {
+pub struct CheckOutcome {
     pub(crate) consumer_guard: Option<Arc<crate::fleet::CheckConsumerGuard>>,
     pub(crate) left_running: Option<crate::fleet::LeftRunningAttempt>,
     pub(crate) name: String,

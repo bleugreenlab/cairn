@@ -574,7 +574,7 @@ fn has_thread_sink(definition: &super::RouteDefinition) -> bool {
         }))
 }
 
-async fn current_routes(
+pub async fn current_routes(
     orch: &Orchestrator,
     fact: &FactRow,
     now: i64,
@@ -1016,7 +1016,7 @@ async fn check_engagement(orch: &Orchestrator, now: i64) -> Result<u64, String> 
 
 /// Who is labelling: a chartered thread (never a task or node), or the operator.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Labeller {
+pub enum Labeller {
     Thread {
         uri: String,
         project_key: String,
@@ -1054,7 +1054,7 @@ const RUN_LESS_LABEL_REFUSAL: &str = "Refused: this request speaks for no run an
 /// carry an authenticated run whose home is a chartered thread. A run-less
 /// write without the operator's stamp, including one from a process holding
 /// only the machine credential, is refused rather than trusted.
-pub(crate) async fn labeller(
+pub async fn labeller(
     orch: &Orchestrator,
     request: &crate::mcp::types::McpCallbackRequest,
 ) -> Result<Labeller, String> {
@@ -1089,7 +1089,7 @@ pub(crate) async fn labeller(
 
 /// One feedback write's payload, as the gate admitted it.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct LabelPayload {
+pub struct LabelPayload {
     pub event: Value,
     pub verdict: String,
     pub to: Option<String>,
@@ -1108,7 +1108,7 @@ fn optional_text(payload: &Value, key: &str) -> Result<Option<String>, String> {
 impl LabelPayload {
     /// The payload's shape, checked before anything is read: `reroute` needs
     /// `to`, and `not_mine` refuses one.
-    pub(crate) fn parse(payload: &Value) -> Result<Self, String> {
+    pub fn parse(payload: &Value) -> Result<Self, String> {
         let verdict = optional_text(payload, "verdict")?
             .ok_or("payload.verdict is required: not_mine or reroute.")?;
         let to = optional_text(payload, "to")?;
@@ -1288,7 +1288,7 @@ fn original_citations(firings: &[RouteFiringRecord], row: &RouteFeedbackRow) -> 
 /// label on its row, and a reroute there delivers the original message once to
 /// the target thread. Anyone else (another thread, the operator) records where
 /// the event ended up on its refused-side row, which delivers nothing.
-pub(crate) async fn apply_label(
+pub async fn apply_label(
     orch: &Orchestrator,
     request: &crate::mcp::types::McpCallbackRequest,
     project: &str,
@@ -1463,3 +1463,194 @@ pub(crate) async fn apply_label(
 #[cfg(test)]
 #[path = "feedback_tests.rs"]
 mod tests;
+
+/// Fixtures these tests share with the resource-surface tests in cairn-resources.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing {
+    use super::*;
+
+    use crate::storage::{LogDedupe, NewFact, NewRouteFiring};
+
+    use serde_json::json;
+
+    pub const AMBIENT_ROUTE: &str = "ambient-channel";
+
+    pub const T0: i64 = 1_790_000_000;
+
+    pub const CONVERSATION: &str = "discord:1/2";
+
+    pub const DEVOPS: &str = "cairn://p/cairn/devops";
+
+    pub const DOCS: &str = "cairn://p/cairn/docs";
+
+    /// An ambient message's inbound record and its fact, settled in `state`,
+    /// minted at `at` (epoch seconds).
+    pub async fn fact(
+        orch: &Orchestrator,
+        n: i64,
+        at: i64,
+        state: &str,
+        binding_kind: &str,
+    ) -> i64 {
+        let local = &orch.db.local;
+        let inbound = format!("in-{n}");
+        crate::channels::ledger::insert_inbound(
+            local,
+            &crate::channels::ledger::InboundRecord {
+                id: inbound.clone(),
+                channel: "discord".into(),
+                provider_guid: None,
+                sender: "ada".into(),
+                text: format!("message {n}"),
+                received_at: at * 1000,
+                rejection_reason: None,
+                acknowledged_at: None,
+                conversation: Some(CONVERSATION.into()),
+                target_uri: Some("cairn://p/cairn".into()),
+                binding_kind: Some(binding_kind.into()),
+                addressed_by: None,
+                message_guid: None,
+            },
+        )
+        .await
+        .unwrap();
+        let fields = json!({
+            "project": "cairn", "provider": "discord", "conversation": CONVERSATION,
+            "sender": "ada", "bindingKind": binding_kind, "addressed": false,
+            "target": "cairn://p/cairn", "receivedAt": at * 1000,
+        });
+        let id = crate::storage::insert_fact(
+            local,
+            NewFact {
+                project_id: Some("p".into()),
+                source: "channel_message".into(),
+                identity: format!("channel-message:{inbound}"),
+                record_ref: CairnResource::ChannelsConversation {
+                    provider: "discord".into(),
+                    path: vec!["cairn".into()],
+                }
+                .to_uri(),
+                record_id: Some(inbound),
+                fields_json: fields.to_string(),
+                summary: None,
+                presence: "away".into(),
+                actor_job_id: None,
+                origin_principal_json: None,
+                origin_appearance_json: None,
+                route_provenance: None,
+                minted_at: at * 1000,
+            },
+            LogDedupe::Unique,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        crate::storage::finish_fact(local, id, state, None)
+            .await
+            .unwrap();
+        id
+    }
+
+    /// The journal entry the dispatcher writes for the `pick` decision.
+    pub fn journal(outcome: &str, picks: &[(&str, f64)]) -> String {
+        let citation = |(name, p): &(&str, f64)| format!("{name} ({p}, native, rev rev-{name})");
+        let admitted = outcome == "admitted";
+        let mut answer = json!({
+            "name": "thread",
+            "outcome": outcome,
+            "pick": picks.first().map(|(name, _)| *name),
+            "picks": if admitted { picks.iter().map(|(name, _)| *name).collect::<Vec<_>>() } else { vec![] },
+            "citations": if admitted { picks.iter().map(citation).collect::<Vec<_>>() } else { vec![] },
+            "measuredBy": "native",
+            "probabilities": picks.iter().map(|(name, p)| json!([name, p])).collect::<Vec<_>>(),
+        });
+        if admitted {
+            answer["addresses"] = json!(picks
+                .iter()
+                .map(|(name, _)| format!("cairn://p/cairn/{name}"))
+                .collect::<Vec<_>>());
+        }
+        if let Some(closest) = picks.first().filter(|_| !admitted) {
+            answer["citation"] = json!(citation(closest));
+        }
+        json!([{
+            "decision": "pick",
+            "status": "ok",
+            "asked": {"questions": [{"name": "thread", "instructions": "Which thread owns this?", "type": "choice", "topK": 2, "options": [
+                {"value": "devops", "address": DEVOPS, "revision": "rev-devops"},
+                {"value": "docs", "address": DOCS, "revision": "rev-docs"}
+            ]}]},
+            "answers": {"thread": answer},
+            "error": null
+        }])
+        .to_string()
+    }
+
+    pub async fn firing(
+        orch: &Orchestrator,
+        fact_id: i64,
+        journal: &str,
+        sink_kind: &str,
+        sink: &str,
+    ) {
+        firing_for_route(
+            orch,
+            AMBIENT_ROUTE,
+            "channel_message",
+            fact_id,
+            journal,
+            sink_kind,
+            sink,
+        )
+        .await;
+    }
+
+    pub async fn firing_for_route(
+        orch: &Orchestrator,
+        route: &str,
+        source: &str,
+        fact_id: i64,
+        journal: &str,
+        sink_kind: &str,
+        sink: &str,
+    ) {
+        crate::storage::insert_route_firing(
+            &orch.db.local,
+            NewRouteFiring {
+                route_id: route.into(),
+                scope_key: "workspace".into(),
+                project_id: Some("p".into()),
+                trigger_source: source.into(),
+                fact_identity: format!("channel-message:in-{fact_id}"),
+                fact_summary: None,
+                status: "fired".into(),
+                drop_reason: None,
+                transforms_json: Some(journal.to_string()),
+                sink_kind: sink_kind.into(),
+                sink_ref: Some(sink.into()),
+                payload_text: None,
+                error: None,
+                created_at: T0 * 1000,
+                fact_log_id: Some(fact_id),
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    pub fn event(id: i64) -> String {
+        format!("cairn://p/cairn/events/{id}")
+    }
+
+    pub async fn message(orch: &Orchestrator, run: &str, at: i64, content: &str) {
+        orch.db
+            .local
+            .execute(
+                "INSERT INTO messages (id, channel_type, channel_id, sender_run_id, sender_name, content, created_at)
+                 VALUES (?1, 'thread', 't-devops', ?2, 'agent', ?3, ?4)",
+                (uuid::Uuid::new_v4().to_string(), run.to_string(), content.to_string(), at),
+            )
+            .await
+            .unwrap();
+    }
+}

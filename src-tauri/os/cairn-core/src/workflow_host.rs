@@ -16,7 +16,7 @@ use cairn_workflow::{
 };
 use std::{collections::HashSet, path::Path, sync::Arc};
 
-pub(crate) fn runtime(orch: &Orchestrator) -> WorkflowRuntime {
+pub fn runtime(orch: &Orchestrator) -> WorkflowRuntime {
     WorkflowRuntime::new(
         Arc::new(CoreWorkflowHost(orch.clone())),
         orch.db.local.clone(),
@@ -531,7 +531,13 @@ mod failed_resolution_integration_tests {
         let search = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
         let state = Arc::new(crate::db::DbState::new(Arc::new(db), search));
         let services = Arc::new(crate::services::testing::TestServicesBuilder::new().build());
-        crate::orchestrator::OrchestratorBuilder::new(state, services, config_dir).build()
+        crate::orchestrator::OrchestratorBuilder::new(
+            state,
+            services,
+            config_dir,
+            crate::resource_support::testing::port(),
+        )
+        .build()
     }
 
     async fn restart_before_projection(orch: Orchestrator) -> Orchestrator {

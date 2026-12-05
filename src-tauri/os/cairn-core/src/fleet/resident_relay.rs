@@ -77,7 +77,7 @@ pub(crate) enum ResidentRelayAuthority {
 
 /// Which service incarnation a bearer's run must belong to.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ServiceIncarnation {
+pub struct ServiceIncarnation {
     pub project_id: String,
     /// [`crate::project_services::ServiceOwner::key`]: empty for the project.
     pub owner_key: String,
@@ -87,7 +87,7 @@ pub(crate) struct ServiceIncarnation {
 
 /// A verified service bearer: its run and the incarnation the run belongs to.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct VerifiedServiceRun {
+pub struct VerifiedServiceRun {
     pub run_id: String,
     pub incarnation: ServiceIncarnation,
     /// The incarnation's own run, as opposed to one call's delegation. A call
@@ -126,7 +126,7 @@ pub struct ResidentRelayCall<'a> {
 
 /// Every live resident relay this runner holds.
 #[derive(Default)]
-pub(crate) struct ResidentRelays {
+pub struct ResidentRelays {
     contexts: HashMap<ResidentRelayId, ResidentRelayContext>,
 }
 
@@ -166,7 +166,7 @@ fn register_capability(
 
 /// A capability minted for a terminal or REPL, and the relay grant that
 /// carries its calls.
-pub(crate) struct MintedResidentRelay {
+pub struct MintedResidentRelay {
     pub grant: ResidentRelayGrant,
     /// The per-process capability, sent in the start's `CAIRN_MCP_SECRET` (the
     /// executor strips it there on unix and attaches it on the lineage socket);
@@ -180,7 +180,7 @@ impl ResidentRelays {
     ///
     /// `run_id` is the run a terminal or REPL speaks for; `service` names the
     /// incarnation a service's bearers must belong to. Exactly one applies.
-    pub(crate) fn register(
+    pub fn register(
         &mut self,
         executor_id: &str,
         holder: &ResidencyHolder,
@@ -240,7 +240,7 @@ impl ResidentRelays {
     }
 
     /// Bind a context to the link its start is being sent on.
-    pub(crate) fn bind(
+    pub fn bind(
         &mut self,
         relay_id: &ResidentRelayId,
         executor_id: &str,
@@ -280,7 +280,7 @@ impl ResidentRelays {
     }
 
     /// End the context of whatever runs, or ran, at `process_key`.
-    pub(crate) fn revoke_process(&mut self, holder: &ResidencyHolder, process_key: &str) {
+    pub fn revoke_process(&mut self, holder: &ResidencyHolder, process_key: &str) {
         self.contexts.retain(|_, context| {
             !(context.holder == *holder && context.process_key == process_key)
         });
@@ -385,7 +385,7 @@ impl ResidentRelays {
     ///
     /// `verify_service` verifies a service's bearer against an audience and
     /// says which incarnation its run belongs to.
-    pub(crate) fn authorize(
+    pub fn authorize(
         &mut self,
         executor_id: &str,
         generation: u64,
@@ -526,7 +526,7 @@ impl ResidentRelays {
 }
 
 /// Who a new relay context will authorize.
-pub(crate) enum RegisteredAuthority {
+pub enum RegisteredAuthority {
     /// A process that speaks for one fixed run (a workflow runtime), or for
     /// none (a project terminal).
     Run {

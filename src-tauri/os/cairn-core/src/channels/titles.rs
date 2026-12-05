@@ -119,8 +119,9 @@ pub async fn conversation_title(
         .await
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+/// Fixtures this module's tests share with other modules' and crates' tests.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing {
     use super::*;
     use crate::channels::{
         ChannelCapabilities, ChannelHealth, InboundEvent, OutboundMessage, SentIds,
@@ -130,14 +131,14 @@ pub(crate) mod tests {
 
     /// A running provider that names every conversation `title`, counts the
     /// asks, and replies natively when `native_reply` says so.
-    pub(crate) struct TitledProvider {
+    pub struct TitledProvider {
         pub title: Option<String>,
         pub asks: AtomicUsize,
         pub native_reply: bool,
     }
 
     impl TitledProvider {
-        pub(crate) fn new(title: Option<&str>) -> Arc<Self> {
+        pub fn new(title: Option<&str>) -> Arc<Self> {
             Arc::new(Self {
                 title: title.map(str::to_string),
                 asks: AtomicUsize::new(0),
@@ -145,7 +146,7 @@ pub(crate) mod tests {
             })
         }
 
-        pub(crate) fn replying(native_reply: bool) -> Arc<Self> {
+        pub fn replying(native_reply: bool) -> Arc<Self> {
             Arc::new(Self {
                 title: None,
                 asks: AtomicUsize::new(0),
@@ -176,6 +177,14 @@ pub(crate) mod tests {
             Ok(self.title.clone())
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    pub use super::testing::*;
+    use super::*;
+
+    use std::sync::atomic::Ordering;
 
     #[tokio::test]
     async fn a_fresh_title_is_served_without_asking_the_provider() {
@@ -192,7 +201,6 @@ pub(crate) mod tests {
         }
         assert_eq!(provider.asks.load(Ordering::SeqCst), 1);
     }
-
     #[tokio::test]
     async fn an_expired_title_is_fetched_again() {
         let titles = ConversationTitles::with_ttl(Duration::ZERO);
@@ -205,7 +213,6 @@ pub(crate) mod tests {
             .await;
         assert_eq!(provider.asks.load(Ordering::SeqCst), 2);
     }
-
     #[tokio::test]
     async fn no_title_is_cached_too_but_no_runtime_is_not() {
         let titles = ConversationTitles::default();
@@ -221,7 +228,6 @@ pub(crate) mod tests {
         }
         assert_eq!(provider.asks.load(Ordering::SeqCst), 1);
     }
-
     #[test]
     fn a_title_is_one_trimmed_bounded_line() {
         assert_eq!(sanitize("  Ops \nmore").as_deref(), Some("Ops"));

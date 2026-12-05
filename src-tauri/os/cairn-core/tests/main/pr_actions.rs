@@ -1,32 +1,19 @@
-//! Integration tests for the host-agnostic PR lifecycle actions
-//! (`cairn_core::pr_data::actions`): merge / close / refresh keyed by job_id,
-//! plus the live-PR read section.
-
 use crate::common;
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::Arc;
-
-use cairn_core::internal::jj;
-
-use cairn_core::models::{
-    ExecutionSnapshot, RecipeSnapshot, RecipeTrigger, TriggerContext, TriggerType,
-};
-
+use crate::pr_actions_fixtures::*;
 use cairn_core::internal::db::DbState;
 use cairn_core::internal::effects::types::WorkflowEffect;
+use cairn_core::internal::jj;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::services::testing::{MockGitClient, MockHttpClient, TestServicesBuilder};
 use cairn_core::internal::services::HttpResponse;
 use cairn_core::internal::storage::{LocalDb, RowExt, SearchIndex};
 use cairn_core::pr_data::actions;
 use cairn_db::turso::params;
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
 use tempfile::TempDir;
 use tokio::sync::mpsc::UnboundedReceiver;
-
-const TEST_KEY: &str = include_str!("../fixtures/test_rsa_key.pem");
-
 /// A temp git repo whose `origin` remote points at github.com/octo/widget, so
 /// `get_owner_repo` (which shells out to git) resolves to (octo, widget).
 fn temp_git_repo() -> TempDir {
@@ -48,28 +35,6 @@ fn temp_git_repo() -> TempDir {
     ]);
     dir
 }
-
-/// A throwaway git project with a committed `main`, suitable for backing a jj
-/// store (no remote: the local fold path never pushes).
-fn temp_jj_project() -> TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    let run = |args: &[&str]| {
-        let status = Command::new("git")
-            .args(args)
-            .current_dir(dir.path())
-            .status()
-            .unwrap();
-        assert!(status.success(), "git {:?} failed", args);
-    };
-    run(&["init", "-q", "-b", "main"]);
-    run(&["config", "user.email", "t@e.com"]);
-    run(&["config", "user.name", "T"]);
-    std::fs::write(dir.path().join("base.txt"), "base\n").unwrap();
-    run(&["add", "-A"]);
-    run(&["commit", "-q", "-m", "base"]);
-    dir
-}
-
 /// Commit `contents` at `path` on a [`temp_jj_project`]'s `main`, before a store
 /// is provisioned from it.
 fn commit_to_project(repo: &Path, path: &str, contents: &str) {
@@ -85,19 +50,6 @@ fn commit_to_project(repo: &Path, path: &str, contents: &str) {
         assert!(status.success(), "git {args:?} failed");
     }
 }
-
-/// Provision a jj store for `repo` under `config_dir` with `feature` sealed one
-/// commit ahead of `main`, so a fold of feature→main is a real forward merge.
-/// `config_dir` matches the orchestrator's config dir so `merge_pr_for_job`
-/// resolves the same store.
-fn provision_jj_merge(config_dir: &Path, repo: &Path) {
-    let ws = config_dir.join("feature-ws");
-    common::provision_jj_workspace(config_dir, repo, &ws, "feature");
-    let jj = jj::environment("jj", config_dir);
-    std::fs::write(ws.join("change.txt"), "feature change\n").unwrap();
-    jj::seal(&jj, &ws, "feature work", None).unwrap();
-}
-
 /// Provision a jj store whose `feature` bookmark carries a RECORDED conflict on
 /// `shared.txt`: feature edits the file, `main` then advances with a conflicting
 /// edit to the same path, and feature is rebased onto the advanced main — the
@@ -148,7 +100,6 @@ fn provision_jj_conflict(bin: &str, config_dir: &Path, repo: &Path) {
         "feature must carry a recorded conflict after rebase onto advanced main"
     );
 }
-
 /// Point a project repo's `origin` at github so `get_owner_repo` resolves the
 /// live-PR rendering path to (octo, widget).
 fn add_github_origin(repo: &Path) {
@@ -164,92 +115,9 @@ fn add_github_origin(repo: &Path) {
         .unwrap();
     assert!(status.success(), "git remote add origin failed");
 }
-
-/// Give `repo` an origin a landing can fetch: a local bare repository holding
-/// `main`, at a path ending `github.com/octo/widget.git` so the repository
-/// still reads as GitHub's `octo/widget` for the mocked API. Every landing
-/// judges against origin's actual target, so a remote-PR fixture needs one.
-/// Returns the directory holding it (keep it alive) and the bare repository.
-fn add_fetchable_github_origin(repo: &Path) -> (TempDir, PathBuf) {
-    let host = tempfile::tempdir().unwrap();
-    let origin = host.path().join("github.com/octo/widget.git");
-    std::fs::create_dir_all(&origin).unwrap();
-    let origin_url = origin.to_string_lossy().into_owned();
-    for (dir, args) in [
-        (
-            origin.as_path(),
-            &["init", "-q", "--bare", "-b", "main"][..],
-        ),
-        (repo, &["remote", "add", "origin", origin_url.as_str()][..]),
-        (repo, &["push", "-q", "origin", "main"][..]),
-    ] {
-        let status = Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .status()
-            .unwrap();
-        assert!(status.success(), "git {args:?} failed");
-    }
-    (host, origin)
-}
-
-/// The commit `branch` names in a git repository.
-fn git_rev_parse(repo: &Path, branch: &str) -> String {
-    let out = Command::new("git")
-        .args(["rev-parse", branch])
-        .current_dir(repo)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git rev-parse {branch} failed");
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
-/// Run a jj template query against a project's shared store and return trimmed
-/// stdout. Wired exactly like the in-crate `JjEnv` (same managed config path and
-/// non-interactive env), with `--ignore-working-copy` so the scratch `@` is never
-/// snapshotted.
-fn jj_template(bin: &str, config_dir: &Path, repo: &Path, revset: &str, template: &str) -> String {
-    let store = jj::project_store_dir(config_dir, repo);
-    let cfg = config_dir.join("jj").join("config.toml");
-    let out = Command::new(bin)
-        .args([
-            "log",
-            "-r",
-            revset,
-            "--no-graph",
-            "--ignore-working-copy",
-            "-T",
-            template,
-        ])
-        .current_dir(&store)
-        .env("JJ_CONFIG", &cfg)
-        .env("EDITOR", "true")
-        .env("JJ_EDITOR", "true")
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "jj log failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
-/// Commit id a bookmark resolves to in a project's shared store.
-fn jj_bookmark_commit(bin: &str, config_dir: &Path, repo: &Path, bookmark: &str) -> String {
-    jj_template(
-        bin,
-        config_dir,
-        repo,
-        &format!("bookmarks(exact:{bookmark:?})"),
-        "commit_id",
-    )
-}
-
 async fn orchestrator_with_http(db: LocalDb, http: MockHttpClient) -> (TempDir, Orchestrator) {
     orchestrator_with_http_and_git(db, http, MockGitClient::new()).await
 }
-
 /// Like [`orchestrator_with_http`], but rooted at a caller-owned temp dir.
 ///
 /// Needed whenever the jj store must be provisioned BEFORE the HTTP mock is
@@ -273,32 +141,14 @@ async fn orchestrator_with_http_in(
             .with_git(git)
             .build(),
     );
-    Orchestrator::builder(db_state, services, cfg.path().join("config")).build()
+    Orchestrator::builder(
+        db_state,
+        services,
+        cfg.path().join("config"),
+        crate::resource_port(),
+    )
+    .build()
 }
-
-async fn orchestrator_with_http_and_git(
-    db: LocalDb,
-    http: MockHttpClient,
-    mut git: MockGitClient,
-) -> (TempDir, Orchestrator) {
-    git.expect_status()
-        .times(0..)
-        .returning(|_| Ok(String::new()));
-
-    let cfg = tempfile::tempdir().unwrap();
-    let db = Arc::new(db);
-    let search = Arc::new(SearchIndex::open_or_create(cfg.path().join("search")).unwrap());
-    let db_state = Arc::new(DbState::new(db, search));
-    let services = Arc::new(
-        TestServicesBuilder::new()
-            .with_http(http)
-            .with_git(git)
-            .build(),
-    );
-    let orch = Orchestrator::builder(db_state, services, cfg.path().join("config")).build();
-    (cfg, orch)
-}
-
 /// Build an orchestrator with a channel-backed `effect_tx` so tests can
 /// observe `WorkflowEffect`s pushed by code under test.
 async fn orchestrator_with_effect_channel(
@@ -320,81 +170,16 @@ async fn orchestrator_with_effect_channel(
             .with_git(git)
             .build(),
     );
-    let orch = Orchestrator::builder(db_state, services, cfg.path().join("config"))
-        .effect_tx(Some(tx))
-        .build();
+    let orch = Orchestrator::builder(
+        db_state,
+        services,
+        cfg.path().join("config"),
+        crate::resource_port(),
+    )
+    .effect_tx(Some(tx))
+    .build();
     (cfg, orch, rx)
 }
-
-async fn insert_execution(db: &LocalDb, id: &str, project_id: &str, issue_id: &str) {
-    // A real execution always carries a snapshot; resolving a PR recomputes the
-    // producing execution, which loads it. A minimal empty-graph snapshot is
-    // enough for these PR-resolution tests (the producing job has no node).
-    let snapshot_json = ExecutionSnapshot::new(
-        RecipeSnapshot {
-            id: "recipe-1".to_string(),
-            name: "PR test".to_string(),
-            description: None,
-            trigger: RecipeTrigger::Manual,
-            nodes: Vec::new(),
-            edges: Vec::new(),
-        },
-        HashMap::new(),
-        HashMap::new(),
-        TriggerContext {
-            issue_id: Some(issue_id.to_string()),
-            project_id: project_id.to_string(),
-            trigger_type: TriggerType::Manual,
-            event_payload: None,
-            initiated_via: None,
-        },
-    )
-    .to_json()
-    .unwrap();
-    let id = id.to_string();
-    let project_id = project_id.to_string();
-    let issue_id = issue_id.to_string();
-    db.execute(
-        "INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq, snapshot)
-         VALUES (?1, 'recipe-1', ?2, ?3, 'running', 1, 1, ?4)",
-        params![
-            id.as_str(),
-            issue_id.as_str(),
-            project_id.as_str(),
-            snapshot_json.as_str()
-        ],
-    )
-    .await
-    .unwrap();
-}
-
-async fn create_job_with_execution(
-    db: &LocalDb,
-    project_id: &str,
-    issue_id: &str,
-    execution_id: Option<&str>,
-) -> String {
-    let id = uuid::Uuid::new_v4().to_string();
-    let project_id = project_id.to_string();
-    let issue_id = issue_id.to_string();
-    let execution_id = execution_id.map(str::to_string);
-    let now = chrono::Utc::now().timestamp();
-    db.execute(
-        "INSERT INTO jobs (id, project_id, issue_id, execution_id, status, branch, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, 'complete', 'feature', ?5, ?5)",
-        params![
-            id.as_str(),
-            project_id.as_str(),
-            issue_id.as_str(),
-            execution_id.as_deref(),
-            now,
-        ],
-    )
-    .await
-    .unwrap();
-    id
-}
-
 async fn create_action_run(
     db: &LocalDb,
     project_id: &str,
@@ -423,7 +208,6 @@ async fn create_action_run(
     .unwrap();
     id
 }
-
 async fn file_change_count_for_job(db: &LocalDb, job_id: &str) -> i64 {
     let job_id = job_id.to_string();
     db.read(|conn| {
@@ -442,7 +226,6 @@ async fn file_change_count_for_job(db: &LocalDb, job_id: &str) -> i64 {
     .await
     .unwrap()
 }
-
 async fn outbox_entries_for(db: &LocalDb, kind: &str, dedupe_key: &str) -> Vec<(String, String)> {
     let kind = kind.to_string();
     let dedupe_key = dedupe_key.to_string();
@@ -468,7 +251,6 @@ async fn outbox_entries_for(db: &LocalDb, kind: &str, dedupe_key: &str) -> Vec<(
     .await
     .unwrap()
 }
-
 fn drain_effects(rx: &mut UnboundedReceiver<WorkflowEffect>) -> Vec<WorkflowEffect> {
     let mut effects = Vec::new();
     while let Ok(effect) = rx.try_recv() {
@@ -476,100 +258,6 @@ fn drain_effects(rx: &mut UnboundedReceiver<WorkflowEffect>) -> Vec<WorkflowEffe
     }
     effects
 }
-
-async fn insert_github_app(db: &LocalDb) {
-    db.write(|conn| {
-        Box::pin(async move {
-            conn.execute(
-                "INSERT INTO github_app (id, app_id, private_key, installation_id)
-                 VALUES ('default', 123, ?1, 999)",
-                params![TEST_KEY],
-            )
-            .await?;
-            Ok(())
-        })
-    })
-    .await
-    .unwrap();
-}
-
-async fn create_project(db: &LocalDb, key: &str, repo_path: &str) -> String {
-    let id = uuid::Uuid::new_v4().to_string();
-    let key = key.to_string();
-    let repo_path = repo_path.to_string();
-    let now = chrono::Utc::now().timestamp();
-    db.execute(
-        "INSERT INTO projects (id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at)
-         VALUES (?1, 'default', 'Test Project', ?2, ?3, 'main', ?4, ?4)",
-        params![id.as_str(), key.as_str(), repo_path.as_str(), now],
-    )
-    .await
-    .unwrap();
-    id
-}
-
-async fn create_issue(db: &LocalDb, project_id: &str, number: i64) -> String {
-    let id = uuid::Uuid::new_v4().to_string();
-    let project_id = project_id.to_string();
-    let now = chrono::Utc::now().timestamp();
-    db.execute(
-        "INSERT INTO issues (id, project_id, number, title, status, progress, attention, created_at, updated_at)
-         VALUES (?1, ?2, ?3, 'Issue', 'active', 'idle', 'none', ?4, ?4)",
-        params![id.as_str(), project_id.as_str(), number, now],
-    )
-    .await
-    .unwrap();
-    id
-}
-
-async fn create_job(db: &LocalDb, project_id: &str, issue_id: &str) -> String {
-    let id = uuid::Uuid::new_v4().to_string();
-    let project_id = project_id.to_string();
-    let issue_id = issue_id.to_string();
-    let now = chrono::Utc::now().timestamp();
-    db.execute(
-        "INSERT INTO jobs (id, project_id, issue_id, status, branch, created_at, updated_at)
-         VALUES (?1, ?2, ?3, 'complete', 'feature', ?4, ?4)",
-        params![id.as_str(), project_id.as_str(), issue_id.as_str(), now],
-    )
-    .await
-    .unwrap();
-    id
-}
-
-async fn create_merge_request(
-    db: &LocalDb,
-    job_id: &str,
-    project_id: &str,
-    issue_id: &str,
-    pr_number: i64,
-) -> String {
-    let id = uuid::Uuid::new_v4().to_string();
-    let job_id = job_id.to_string();
-    let project_id = project_id.to_string();
-    let issue_id = issue_id.to_string();
-    let now = chrono::Utc::now().timestamp();
-    let url = format!("https://github.com/octo/widget/pull/{}", pr_number);
-    db.execute(
-        "INSERT INTO merge_requests (
-            id, job_id, project_id, issue_id, title, source_branch, target_branch,
-            status, merge_method, opened_at, updated_at, github_pr_number, github_pr_url
-         ) VALUES (?1, ?2, ?3, ?4, 'PR', 'feature', 'main', 'open', 'squash', ?5, ?5, ?6, ?7)",
-        params![
-            id.as_str(),
-            job_id.as_str(),
-            project_id.as_str(),
-            issue_id.as_str(),
-            now,
-            pr_number,
-            url.as_str()
-        ],
-    )
-    .await
-    .unwrap();
-    id
-}
-
 /// A local (no-remote) merge request: the jj store fold owns the merge, so there
 /// is no `github_pr_number` and `is_local` is set.
 async fn create_local_merge_request(
@@ -591,130 +279,6 @@ async fn create_local_merge_request(
     .unwrap();
     id
 }
-
-async fn mr_status(db: &LocalDb, mr_id: &str) -> String {
-    let mr_id = mr_id.to_string();
-    db.read(|conn| {
-        let mr_id = mr_id.clone();
-        Box::pin(async move {
-            let mut rows = conn
-                .query(
-                    "SELECT status FROM merge_requests WHERE id = ?1",
-                    params![mr_id.as_str()],
-                )
-                .await?;
-            rows.next().await?.unwrap().text(0)
-        })
-    })
-    .await
-    .unwrap()
-}
-
-async fn issue_status(db: &LocalDb, issue_id: &str) -> String {
-    let issue_id = issue_id.to_string();
-    db.read(|conn| {
-        let issue_id = issue_id.clone();
-        Box::pin(async move {
-            let mut rows = conn
-                .query(
-                    "SELECT status FROM issues WHERE id = ?1",
-                    params![issue_id.as_str()],
-                )
-                .await?;
-            rows.next().await?.unwrap().text(0)
-        })
-    })
-    .await
-    .unwrap()
-}
-
-fn token_response() -> HttpResponse {
-    HttpResponse::new(
-        201,
-        serde_json::to_vec(&serde_json::json!({
-            "token": "ghs_test",
-            "expires_at": "2099-01-01T00:00:00Z"
-        }))
-        .unwrap(),
-    )
-}
-
-fn pr_response(state: &str, merged: bool) -> HttpResponse {
-    pr_response_with_heads(state, merged, "abc123", None)
-}
-
-/// A PR response whose head SHA is chosen by the caller.
-///
-/// The head matters wherever the branch store is real: the artifact compares
-/// GitHub's head against the branch's current commit, so a test that means to
-/// exercise something OTHER than head divergence has to hand GitHub the commit
-/// the branch actually holds.
-fn pr_response_with_heads(
-    state: &str,
-    merged: bool,
-    head_sha: &str,
-    base_sha: Option<&str>,
-) -> HttpResponse {
-    HttpResponse::new(
-        200,
-        serde_json::to_vec(&serde_json::json!({
-            "title": "My PR",
-            "body": "A description",
-            "state": state,
-            "draft": false,
-            "mergeable": true,
-            "mergeable_state": "clean",
-            "additions": 12,
-            "deletions": 3,
-            "merged": merged,
-            "head": { "sha": head_sha },
-            "base": base_sha.map(|sha| serde_json::json!({ "sha": sha }))
-        }))
-        .unwrap(),
-    )
-}
-
-fn empty_array_response() -> HttpResponse {
-    HttpResponse::new(200, b"[]".to_vec())
-}
-
-fn check_runs_response() -> HttpResponse {
-    HttpResponse::new(
-        200,
-        serde_json::to_vec(&serde_json::json!({
-            "check_runs": [
-                { "name": "build", "status": "completed", "conclusion": "success",
-                  "html_url": "https://example.com/1", "output": { "summary": null } }
-            ]
-        }))
-        .unwrap(),
-    )
-}
-
-fn files_response() -> HttpResponse {
-    HttpResponse::new(
-        200,
-        serde_json::to_vec(&serde_json::json!([
-            { "filename": "src/lib.rs", "status": "modified", "additions": 10,
-              "deletions": 2, "changes": 12, "patch": "@@ -1 +1 @@\n-old\n+new" }
-        ]))
-        .unwrap(),
-    )
-}
-
-/// A GitHub PUT `/merge` response with the given status. 200 is the success
-/// shape; 405 is GitHub's "not mergeable" refusal.
-fn merge_response(status: u16) -> HttpResponse {
-    HttpResponse::new(
-        status,
-        serde_json::to_vec(&serde_json::json!({
-            "merged": status == 200,
-            "message": "Pull Request is not mergeable"
-        }))
-        .unwrap(),
-    )
-}
-
 #[tokio::test]
 async fn try_resolve_and_render_are_none_for_non_pr_job() {
     let (_temp, db) = common::migrated_db().await;
@@ -730,7 +294,6 @@ async fn try_resolve_and_render_are_none_for_non_pr_job() {
         "non-PR artifact should get no live PR section"
     );
 }
-
 #[tokio::test]
 async fn refresh_pr_for_job_updates_cache() {
     let (_temp, db) = common::migrated_db().await;
@@ -773,7 +336,6 @@ async fn refresh_pr_for_job_updates_cache() {
         .unwrap();
     assert_eq!(state.as_deref(), Some("OPEN"));
 }
-
 #[tokio::test]
 async fn refresh_pr_for_job_populates_github_state_fields() {
     let Some(bin) = common::jj_bin() else {
@@ -836,7 +398,6 @@ async fn refresh_pr_for_job_populates_github_state_fields() {
     assert_eq!(review, None);
     assert_eq!(checks.as_deref(), Some("SUCCESS"));
 }
-
 #[tokio::test]
 async fn render_live_pr_section_includes_actions_and_honors_diff_full() {
     let (_temp, db) = common::migrated_db().await;
@@ -886,7 +447,6 @@ async fn render_live_pr_section_includes_actions_and_honors_diff_full() {
         assert!(section.contains("src/lib.rs"), "{section}");
     }
 }
-
 /// A merged pull request as GitHub reports it, carrying the merge commit.
 fn merged_pr_response(merge_commit: &str) -> HttpResponse {
     HttpResponse::new(
@@ -907,23 +467,6 @@ fn merged_pr_response(merge_commit: &str) -> HttpResponse {
         .unwrap(),
     )
 }
-
-async fn text_column(db: &LocalDb, sql: &'static str, id: &str) -> Option<String> {
-    let id = id.to_string();
-    db.read(|conn| {
-        let id = id.clone();
-        Box::pin(async move {
-            let mut rows = conn.query(sql, params![id.as_str()]).await?;
-            match rows.next().await? {
-                Some(row) => row.opt_text(0),
-                None => Ok(None),
-            }
-        })
-    })
-    .await
-    .unwrap()
-}
-
 /// A merge made in GitHub's web UI resolves the merge request the first time a
 /// refresh sees it, exactly as a Cairn merge would: the row with GitHub's merge
 /// commit, the issue, and the `pr` node's blocked action run. The first reader
@@ -1054,7 +597,6 @@ async fn a_merge_made_on_github_resolves_on_refresh_exactly_once() {
         "a second refresh moves nothing"
     );
 }
-
 #[tokio::test]
 async fn reconcile_after_merge_for_action_run_owner_stores_files_under_parent_job() {
     let (_temp, db) = common::migrated_db().await;
@@ -1106,7 +648,6 @@ async fn reconcile_after_merge_for_action_run_owner_stores_files_under_parent_jo
         0
     );
 }
-
 const PIN_BUMP_CONFIG: &str = "checks:
   pin-tests:
     command: cargo nextest run pin
@@ -1118,11 +659,9 @@ pinBumps:
     checks: [pin-tests]
     platforms: [linux, macos]
 ";
-
 fn tool_pin(version: &str) -> String {
     format!("{{\"integration\": 1, \"version\": \"{version}\", \"skip\": []}}\n")
 }
-
 /// A project whose `main` declares a pinBumps gate over `tools/tool-pin.json`
 /// at 1.0.0, with `feature` sealed one commit ahead bumping only that pin to
 /// 1.1.0. Returns the feature head commit.
@@ -1151,7 +690,6 @@ fn provision_pin_bump(bin: &str, config_dir: &Path) -> (TempDir, String) {
     let head = jj_bookmark_commit(bin, config_dir, repo.path(), "feature");
     (repo, head)
 }
-
 /// `(sequence, state, detail)` for every journal event of one merge request.
 async fn merge_journal(db: &LocalDb, mr_id: &str) -> Vec<(i64, String, Option<String>)> {
     let mr_id = mr_id.to_string();
@@ -1175,7 +713,6 @@ async fn merge_journal(db: &LocalDb, mr_id: &str) -> Vec<(i64, String, Option<St
     .await
     .unwrap()
 }
-
 /// Without verdicts at the head, a pin bump is refused naming the missing
 /// verdict, journaled as a `violation`, and nothing lands.
 #[tokio::test]
@@ -1216,7 +753,6 @@ async fn pin_bump_merge_refuses_without_head_verdicts_and_journals_the_violation
         "nothing landed"
     );
 }
-
 /// A real remote PR landing on the default branch lands by the store fold,
 /// published to origin by a leased fast-forward of `main`; GitHub's merge API is
 /// not a landing route, so it is not mocked here and a call to it would fail
@@ -1281,7 +817,6 @@ async fn merge_pr_for_job_remote_default_branch_lands_by_a_leased_push_to_origin
         "refresh retries cleanup without landing a second time",
     );
 }
-
 /// FAIL-CLOSED: when origin refuses the landing's push (its receiver protects
 /// `main`), Cairn surfaces the refusal and marks NOTHING — the merge request
 /// stays open, the issue stays active, and neither origin's nor the store's
@@ -1329,7 +864,6 @@ async fn merge_pr_for_job_remote_refused_publication_leaves_unmarked() {
     );
     assert_eq!(git_rev_parse(&origin, "main"), origin_before);
 }
-
 /// The landing rules a project declares for the binder tests: one numbered
 /// directory, one version heading, and the version-paragraphs merge that
 /// keeps two branches' protocol paragraphs.
@@ -1348,10 +882,8 @@ const LANDING_CONFIG: &str = "landing:
     kind: version-paragraphs
     anchor: EXECUTOR_PROTOCOL_VERSION
 ";
-
 const PROTOCOL_AT_7: &str =
     "/// Version 7 adds the base.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = 7;\n";
-
 /// A project whose `main` declares [`LANDING_CONFIG`] and holds migration
 /// 0001 and protocol version 7.
 fn binding_project() -> TempDir {
@@ -1365,7 +897,6 @@ fn binding_project() -> TempDir {
     commit_to_project(repo.path(), "protocol.rs", PROTOCOL_AT_7);
     repo
 }
-
 /// A producing job on `branch` with its own issue and execution, and a local
 /// merge request from `branch` into `main`.
 async fn branch_merge_request(
@@ -1405,7 +936,6 @@ async fn branch_merge_request(
     .unwrap();
     (issue, job, mr)
 }
-
 /// Cut `branch` from `main` and seal `files` on it.
 fn seal_branch(config_dir: &Path, repo: &Path, branch: &str, files: &[(&str, &str)]) {
     let ws = config_dir.join(format!("{}-ws", branch.replace('/', "-")));
@@ -1417,7 +947,6 @@ fn seal_branch(config_dir: &Path, repo: &Path, branch: &str, files: &[(&str, &st
     }
     jj::seal(&jj::environment("jj", config_dir), &ws, branch, None).unwrap();
 }
-
 /// One change takes one version: a branch that heads two protocol versions is
 /// refused when it would land, and nothing moves.
 #[tokio::test]
@@ -1453,7 +982,6 @@ async fn a_branch_heading_two_protocol_versions_is_refused_before_it_lands() {
         main_before
     );
 }
-
 /// cairn/5926: a branch whose test selects its provisional migration by
 /// version, `"NEXT_gamma"`, is refused when it would land, naming the site,
 /// rather than rewritten to the stem `0002_gamma` while the bound version is
@@ -1503,7 +1031,6 @@ async fn a_branch_quoting_a_provisional_version_is_refused_before_it_lands() {
         "the prospective bind is undone"
     );
 }
-
 /// Review regression: a divergent head AND a conflicted current tip.
 ///
 /// These two probes have different subjects — GitHub's mergeability is about the
@@ -1572,7 +1099,6 @@ async fn render_live_pr_section_publishes_no_verdict_for_a_conflicted_tip_at_a_s
         .unwrap();
     assert_eq!(cached.as_deref(), Some("UNKNOWN"));
 }
-
 /// CAIRN-3197: a pull request whose head lags its branch read OPEN / MERGEABLE
 /// while the entire merge-blocking fix sat in commits the pull request did not
 /// contain. Every green signal described a tree nobody had validated.
@@ -1660,17 +1186,6 @@ async fn render_live_pr_section_flags_a_pull_request_behind_its_branch() {
         .unwrap();
     assert_eq!(cached.as_deref(), Some("UNKNOWN"));
 }
-
-// ----------------------------------------------------------------------------
-// DAG advancement after PR resolution
-//
-// Every path that terminates a PR — webhook merge/close, in-app merge/close —
-// must enqueue an `AdvanceDag` for the execution that produced the PR so
-// downstream nodes gated on PR-merged-ness wake. The helper
-// `advance_producing_execution_after_pr_resolution` is the single shared point
-// these paths converge on.
-// ----------------------------------------------------------------------------
-
 #[tokio::test]
 async fn helper_advances_when_mr_has_producing_execution() {
     let (_temp, db) = common::migrated_db().await;
@@ -1711,7 +1226,6 @@ async fn helper_advances_when_mr_has_producing_execution() {
     );
     assert_eq!(entries[0].1, "pending");
 }
-
 #[tokio::test]
 async fn helper_is_noop_when_mr_id_unknown() {
     // No merge_requests row exists for this id at all — the JOIN returns
@@ -1731,7 +1245,6 @@ async fn helper_is_noop_when_mr_id_unknown() {
         effects
     );
 }
-
 #[tokio::test]
 async fn helper_is_noop_when_job_has_no_execution_id() {
     let (_temp, db) = common::migrated_db().await;
@@ -1753,7 +1266,6 @@ async fn helper_is_noop_when_job_has_no_execution_id() {
         "job without execution_id should not advance any DAG"
     );
 }
-
 #[tokio::test]
 async fn close_pr_for_job_advances_producing_execution() {
     let (_temp, db) = common::migrated_db().await;
@@ -1794,7 +1306,6 @@ async fn close_pr_for_job_advances_producing_execution() {
         "in-app close must persist an advance_dag outbox row"
     );
 }
-
 #[tokio::test]
 async fn merge_pr_for_job_advances_producing_execution() {
     let Some(_bin) = common::jj_bin() else {
@@ -1836,116 +1347,6 @@ async fn merge_pr_for_job_advances_producing_execution() {
         "in-app merge must persist an advance_dag outbox row"
     );
 }
-
-/// Persist the live-work mix without supplying executor exit evidence.
-async fn attach_merge_live_work(
-    db: &LocalDb,
-    project: &str,
-    issue: &str,
-    producer: &str,
-) -> (String, String) {
-    let task = create_job_with_execution(db, project, issue, Some("exec-gh")).await;
-    let queued = create_job_with_execution(db, project, issue, Some("exec-gh")).await;
-    for (job, parent, segment, status) in [
-        (task.as_str(), producer, "mutator", "running"),
-        (queued.as_str(), task.as_str(), "queued", "pending"),
-    ] {
-        db.execute(
-            "UPDATE jobs SET status=?1, parent_job_id=?2, uri_segment=?3 WHERE id=?4",
-            params![status, parent, segment, job],
-        )
-        .await
-        .unwrap();
-    }
-    db.execute(
-        "UPDATE jobs SET uri_segment='builder' WHERE id=?1",
-        params![producer],
-    )
-    .await
-    .unwrap();
-    db.execute(
-        "INSERT INTO run_batch_detached
-         (request_id,job_id,run_id,commits,holds_branch,state,reason,created_ms)
-         VALUES ('github-merge-mutating',?1,'old-run',1,1,'running','runner restarted',1)",
-        params![task.as_str()],
-    )
-    .await
-    .unwrap();
-    db.execute(
-        "INSERT INTO job_terminals
-         (id,job_id,project_id,session_id,command,status,created_at,slug)
-         VALUES ('github-merge-terminal',?1,?2,'unconfirmed-terminal','watch','running',1,'watch')",
-        params![producer, project],
-    )
-    .await
-    .unwrap();
-    for job in [producer, task.as_str(), queued.as_str()] {
-        db.execute(
-            "INSERT INTO sessions
-             (id,job_id,backend,status,sequence,created_at,updated_at)
-             VALUES (?1,?1,'claude','open',1,1,1)",
-            params![job],
-        )
-        .await
-        .unwrap();
-    }
-    (task, queued)
-}
-
-async fn assert_merge_live_work_settled(db: &LocalDb, producer: &str, task: &str, queued: &str) {
-    for job in [producer, task, queued] {
-        assert_eq!(
-            text_column(
-                db,
-                "SELECT status || ':' || terminal_reason FROM sessions WHERE job_id=?1",
-                job,
-            )
-            .await
-            .as_deref(),
-            Some("closed:issue_merged"),
-            "all affected sessions retain the typed merge terminal cause",
-        );
-    }
-    for job in [task, queued] {
-        assert_eq!(
-            text_column(db, "SELECT status FROM jobs WHERE id=?1", job)
-                .await
-                .as_deref(),
-            Some("cancelled"),
-        );
-    }
-    assert_eq!(
-        text_column(db, "SELECT status FROM jobs WHERE id=?1", producer)
-            .await
-            .as_deref(),
-        Some("complete"),
-        "terminal cleanup preserves the producer's completed work",
-    );
-    assert_eq!(
-        text_column(
-            db,
-            "SELECT state FROM run_batch_detached WHERE request_id=?1",
-            "github-merge-mutating",
-        )
-        .await
-        .as_deref(),
-        Some("running"),
-        "requesting cancellation is not proof the admitted mutator exited",
-    );
-    assert_eq!(
-        text_column(
-            db,
-            "SELECT status || ':' || restart_policy || ':' || exit_reason
-             FROM job_terminals WHERE id=?1",
-            "github-merge-terminal",
-        )
-        .await
-        .as_deref(),
-        Some("running:never:issue resolved: merged"),
-        "retain the merge resolution cause without inventing terminal exit evidence",
-    );
-}
-
 /// Durable admitted work must not turn a public merge into a live-work refusal.
 /// The missing executor deliberately supplies no exit proof: landing succeeds,
 /// cancellation is requested, and the response must still report cleanup pending.
@@ -2064,7 +1465,6 @@ async fn public_local_merge_lands_before_settling_an_admitted_mutating_batch() {
         "the resolution cause is retained without inventing terminal exit evidence",
     );
 }
-
 /// A failed record cannot undo a target installation or erase its recovery intent.
 #[tokio::test]
 async fn public_local_merge_recovers_after_its_mr_record_fails() {
@@ -2229,328 +1629,4 @@ async fn public_local_merge_recovers_after_its_mr_record_fails() {
             "recovery must run the canonical descendant settlement",
         );
     }
-}
-
-/// The composed public merge: the PR artifact's `action:merge` patch, through
-/// the same write handler an agent or the operator calls. Origin accepts the
-/// landing, and the store then refuses to record it, so the store's `main` is
-/// left stale. That fault comes from an origin `post-receive` hook, which runs
-/// only after receive-pack accepted the update: it writes an unreadable
-/// unrecorded-recovery marker, and the post-push writer admission refuses on
-/// it. The caller must still be told the merge LANDED, and the issue must
-/// settle. That settlement covers the full live-work mix and an open check
-/// request the producer filed. The request is cancelled and reported by its
-/// canonical URI, and the caller and the issue's `Resolved` attention fact
-/// receive the one same report. The control is an open request filed from
-/// another issue's node: the settlement census never enumerates it, so it
-/// stays queued and uncancelled, and neither copy of the report names it.
-#[cfg(unix)]
-#[tokio::test]
-async fn public_merge_artifact_settles_an_open_check_request_when_origin_lands_but_local_recording_fails(
-) {
-    composed_public_merge(false).await;
-}
-
-/// The control for the composed merge: the same fixture, merge and fault with
-/// the producer's request made uncancellable by a test-only trigger that
-/// ignores every update to its row. Each detector the composed test relies on
-/// must see the missing cancellation independently: the row stays queued with
-/// no cancel recorded, and neither the caller's report nor the resolution
-/// fact's carries the `cancelled` entry. Both name the request as cleanup
-/// pending instead.
-#[cfg(unix)]
-#[tokio::test]
-async fn public_merge_artifact_control_detects_a_disabled_check_request_cancellation() {
-    composed_public_merge(true).await;
-}
-
-#[cfg(unix)]
-async fn composed_public_merge(disable_cancel: bool) {
-    use cairn_core::internal::mcp::handlers::write::handle_write;
-    use cairn_core::internal::mcp::types::McpCallbackRequest;
-    use cairn_core::internal::orchestrator::AttentionFact;
-    use std::os::unix::fs::PermissionsExt;
-
-    let Some(bin) = common::jj_bin() else {
-        eprintln!("skipping the composed public merge (disable_cancel={disable_cancel}): jj not resolvable");
-        return;
-    };
-    let (_temp, db) = common::migrated_db().await;
-    let repo = temp_jj_project();
-    let (_origin_dir, origin) = add_fetchable_github_origin(repo.path());
-    insert_github_app(&db).await;
-    let project = create_project(&db, "gh", repo.path().to_str().unwrap()).await;
-    let issue = create_issue(&db, &project, 1).await;
-    insert_execution(&db, "exec-gh", &project, &issue).await;
-    let job = create_job_with_execution(&db, &project, &issue, Some("exec-gh")).await;
-    let mr = create_merge_request(&db, &job, &project, &issue, 5).await;
-    let (task, queued) = attach_merge_live_work(&db, &project, &issue, &job).await;
-    // The completed producer is the requester: it is never stopped, so only
-    // the resolution's own request settlement can cancel its request.
-    let other_issue = create_issue(&db, &project, 2).await;
-    let other_job = create_job(&db, &project, &other_issue).await;
-    for (id, requester) in [
-        ("merge-open-check", job.as_str()),
-        ("other-issue-check", other_job.as_str()),
-    ] {
-        db.execute(
-            "INSERT INTO check_requests(id,project_id,suite,subject_job_id,consumer,requester_ref,
-                requester_job_id,priority,state,accepted_at_ms,state_since_ms,updated_ms)
-             VALUES(?1,?2,'rust-tests',?3,'requested','operator',?3,'review_check','queued',1,1,1)",
-            params![id, project.as_str(), requester],
-        )
-        .await
-        .unwrap();
-    }
-    // A raw insert is not a writer: give each requester the count it carries.
-    cairn_db::stored_status::jobs::seed_from_sources_for_test(&db)
-        .await
-        .unwrap();
-    if disable_cancel {
-        db.execute_script(
-            "CREATE TRIGGER disable_merge_check_cancel BEFORE UPDATE ON check_requests
-             WHEN OLD.id = 'merge-open-check' BEGIN SELECT RAISE(IGNORE); END;",
-        )
-        .await
-        .unwrap();
-    }
-    // Each request is addressed by the number it took within the project, in
-    // the order inserted above.
-    let request_uri = "cairn://p/gh/check-requests/1";
-    let control_uri = "cairn://p/gh/check-requests/2";
-
-    let http = MockHttpClient::new()
-        .respond_to("access_tokens", token_response())
-        .respond_to("/git/refs/heads/feature", merge_response(200))
-        .respond_to("/pulls/5/files", files_response())
-        .respond_to("/pulls/5/reviews", empty_array_response())
-        .respond_to("/check-runs", check_runs_response())
-        .respond_to("/pulls/5", pr_response("closed", true));
-    // Recovery releases the landing pin once it records the landing.
-    let mut git = MockGitClient::new();
-    git.expect_run()
-        .withf(|_, args| {
-            args.len() == 3
-                && args[0] == "update-ref"
-                && args[1] == "-d"
-                && args[2].starts_with("refs/cairn/landing/")
-        })
-        .times(1)
-        .returning(|repo, args| {
-            let output = Command::new("git")
-                .args(args)
-                .current_dir(repo)
-                .output()
-                .map_err(|error| error.to_string())?;
-            Ok(cairn_core::internal::services::GitOutput {
-                success: output.status.success(),
-                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-            })
-        });
-    let (cfg, orch) = orchestrator_with_http_and_git(db, http, git).await;
-    let config_dir = cfg.path().join("config");
-    provision_jj_merge(&config_dir, repo.path());
-    let base_before = jj_bookmark_commit(&bin, &config_dir, repo.path(), "main");
-    assert_eq!(git_rev_parse(&origin, "main"), base_before);
-
-    let marker = jj::project_store_dir(&config_dir, repo.path())
-        .join(".jj")
-        .join("cairn-unrecorded-recoveries.json");
-    let hook = origin.join("hooks").join("post-receive");
-    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-    std::fs::write(
-        &hook,
-        format!(
-            "#!/bin/sh\nif grep -q ' refs/heads/main$'; then printf 'not a recovery record' > '{}'; fi\n",
-            marker.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-    let mut attention = orch.attention_changed.subscribe();
-    let request = McpCallbackRequest {
-        answer_bound_ms: None,
-        thread_id: None,
-        cwd: std::env::temp_dir().to_string_lossy().to_string(),
-        run_id: None,
-        tool: "write".to_string(),
-        payload: serde_json::json!({
-            "changes": [{
-                "target": "cairn://p/gh/1/1/builder/create-pr",
-                "mode": "patch",
-                "payload": {"action": "merge"}
-            }]
-        }),
-        tool_use_id: None,
-        origin: None,
-    };
-    let raw = handle_write(&orch, &request).await;
-    let written: serde_json::Value = serde_json::from_str(&raw).expect(&raw);
-    assert!(
-        written["failures"].as_array().is_none_or(Vec::is_empty),
-        "a landing origin accepted is never refused: {raw}"
-    );
-    let reply = written["applied"][0]["summary"]
-        .as_str()
-        .unwrap_or_else(|| panic!("the merge answers its caller: {raw}"));
-
-    // Origin took the landing; the store's own `main` was never moved to it.
-    assert!(marker.exists(), "the fault fired after origin's acceptance");
-    let landed = git_rev_parse(&origin, "main");
-    assert_ne!(landed, base_before, "origin's `main` holds the landing");
-    assert_eq!(
-        jj_bookmark_commit(&bin, &config_dir, repo.path(), "main"),
-        base_before,
-        "the store's `main` is stale: recording the landing locally failed"
-    );
-    assert!(reply.contains("PR merged successfully"), "{reply}");
-    assert!(
-        reply.contains("Merge landed on origin; local recording pending"),
-        "the caller is told the merge LANDED: {reply}"
-    );
-    assert!(
-        reply.contains("Do not retry the merge"),
-        "the caller is warned off a second landing: {reply}"
-    );
-    assert!(!reply.contains("Merge postcondition failed"), "{reply}");
-    assert!(
-        !reply.contains("source branch is intact; retry the merge"),
-        "{reply}"
-    );
-    assert_eq!(mr_status(&orch.db.local, &mr).await, "merged");
-    assert_eq!(issue_status(&orch.db.local, &issue).await, "merged");
-    assert_eq!(
-        text_column(
-            &orch.db.local,
-            "SELECT merged_commit FROM merge_requests WHERE id=?1",
-            &mr
-        )
-        .await,
-        Some(landed.clone()),
-        "the merge is recorded at the commit origin accepted"
-    );
-    assert_merge_live_work_settled(&orch.db.local, &job, &task, &queued).await;
-
-    // The producer's request settled; the other issue's did not.
-    let settled = if disable_cancel {
-        "queued:0"
-    } else {
-        "cancelled:1"
-    };
-    for (id, expected) in [
-        ("merge-open-check", Some(settled)),
-        ("other-issue-check", Some("queued:0")),
-    ] {
-        assert_eq!(
-            text_column(
-                &orch.db.local,
-                "SELECT state || ':' || (cancel_requested_by IS NOT NULL)
-                 FROM check_requests WHERE id=?1",
-                id,
-            )
-            .await
-            .as_deref(),
-            expected,
-            "{id}"
-        );
-    }
-    let entry_line = |report: &str, outcome: &str| {
-        let entry = format!("- {request_uri}: {outcome}");
-        report
-            .lines()
-            .any(|line| line == entry || line.starts_with(&format!("{entry} (")))
-    };
-    let (reported, unreported) = if disable_cancel {
-        ("cleanup pending", "cancelled")
-    } else {
-        ("cancelled", "cleanup pending")
-    };
-    assert_eq!(
-        (entry_line(reply, reported), entry_line(reply, unreported)),
-        (true, false),
-        "the caller's report names the request by its canonical URI as {reported}: {reply}"
-    );
-    assert!(!reply.contains(control_uri), "{reply}");
-
-    // The issue's resolution attention fact carries the very same report.
-    let mut settlement = None;
-    loop {
-        match attention.try_recv() {
-            Ok(event) if event.issue_id == issue => {
-                if let AttentionFact::Resolved {
-                    final_status,
-                    settlement: report,
-                } = event.fact
-                {
-                    assert_eq!(final_status.to_string(), "merged");
-                    assert!(settlement.is_none(), "the resolution is announced once");
-                    settlement = Some(report.expect("the resolution carries its settlement"));
-                }
-            }
-            Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
-            Err(_) => break,
-        }
-    }
-    let settlement = settlement.expect("the merge announces its resolution");
-    assert_eq!(
-        (
-            entry_line(&settlement, reported),
-            entry_line(&settlement, unreported)
-        ),
-        (true, false),
-        "the resolution fact names the request as {reported}: {settlement}"
-    );
-    assert!(!settlement.contains(control_uri), "{settlement}");
-    assert!(
-        reply.contains(settlement.trim_end()),
-        "the caller and the resolution fact receive one report:\ncaller: {reply}\nfact: {settlement}"
-    );
-
-    // Recording is left to publication-intent recovery: the intent origin
-    // accepted stays executing until the store records the landing.
-    let intent = orch
-        .db
-        .local
-        .query_one(
-            "SELECT attempt_id FROM merge_attempt_events
-             WHERE merge_request_id=?1 AND state='executing'
-               AND json_extract(detail, '$.local')=0
-               AND json_extract(detail, '$.publication.landingCommit')=?2",
-            params![mr.as_str(), landed.as_str()],
-            |row| row.text(0),
-        )
-        .await
-        .unwrap();
-    let intent_state = || {
-        text_column(
-            &orch.db.local,
-            "SELECT state FROM merge_attempt_events WHERE attempt_id=?1
-             ORDER BY sequence DESC LIMIT 1",
-            &intent,
-        )
-    };
-    assert_eq!(
-        intent_state().await.as_deref(),
-        Some("executing"),
-        "an accepted publication the store has not recorded is not journaled accepted"
-    );
-    std::fs::remove_file(&marker).unwrap();
-    let outcomes = actions::reconcile_pending_landings(&orch).await;
-    assert_eq!(
-        jj_bookmark_commit(&bin, &config_dir, repo.path(), "main"),
-        landed,
-        "recovery records origin's landing in the store: {outcomes:?}"
-    );
-    assert_eq!(
-        intent_state().await.as_deref(),
-        Some("succeeded"),
-        "{outcomes:?}"
-    );
-    assert_eq!(
-        git_rev_parse(&origin, "main"),
-        landed,
-        "nothing landed twice"
-    );
 }

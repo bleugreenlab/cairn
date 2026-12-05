@@ -84,7 +84,7 @@ pub const UNOWNED_QUIET_OUTSIDE_PRESSURE: Duration = Duration::from_secs(7 * 24 
 /// fixed floor, rather than a share of the ask, gives an author one rule to
 /// read, where a share would spare a file under one ask and take it under the
 /// next.
-pub(crate) const UNOWNED_SIZE_FLOOR: u64 = 1024 * 1024;
+pub const UNOWNED_SIZE_FLOOR: u64 = 1024 * 1024;
 /// What an entry is renamed to before its removal starts, so nothing resolves
 /// its name to a half-deleted tree, and a removal the runner dies in the middle
 /// of is finished by the next tick.

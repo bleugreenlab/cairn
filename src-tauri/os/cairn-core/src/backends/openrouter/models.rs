@@ -195,7 +195,7 @@ fn discover_decision_models_blocking() -> Result<Vec<DiscoveredModel>, String> {
 ///
 /// Only an entry whose outputs name `decisions` is declared, so a listing
 /// that ignored its filter cannot turn chat models into decision offers.
-pub(crate) fn decode_decision_models(body: &str) -> Result<Vec<DiscoveredModel>, String> {
+pub fn decode_decision_models(body: &str) -> Result<Vec<DiscoveredModel>, String> {
     let response: ModelsResponse = serde_json::from_str(body)
         .map_err(|error| format!("OpenRouter decision model catalog JSON failed: {error}"))?;
     let decisions = Modality::from(DECISIONS_MODALITY);

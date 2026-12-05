@@ -182,7 +182,7 @@ pub async fn execute_action_node(
 }
 
 /// Load an action_run from the database.
-pub(crate) async fn get_action_run_for_orchestrator(
+pub async fn get_action_run_for_orchestrator(
     orch: &Orchestrator,
     action_run_id: &str,
 ) -> Result<ActionRun, String> {
@@ -2242,6 +2242,7 @@ mod tests {
             )),
             std::sync::Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             root,
+            crate::resource_support::testing::port(),
         )
         .build()
     }
@@ -3234,6 +3235,7 @@ mod tests {
                 db,
                 Arc::new(TestServicesBuilder::new().build()),
                 temp.path().join("config"),
+                crate::resource_support::testing::port(),
             )
             .boot_at(0)
             .build();

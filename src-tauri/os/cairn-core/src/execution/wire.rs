@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 // key; boxing the larger variant would buy an allocation and nothing else.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) enum CheckResourceIdentityInput {
+pub enum CheckResourceIdentityInput {
     Configured { name: String, check: CheckCommand },
     Checkpoint { name: String, command: String },
 }

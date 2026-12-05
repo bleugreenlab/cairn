@@ -75,7 +75,7 @@ use super::log::{record, PageCall, PageCallOutcome, PageCallVerb};
 use super::store::{load_page, PageAddress, PageOwner, PageRow};
 use crate::mcp::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
-use crate::resources::sql_policy::{referenced_tables, CatalogEntry};
+use crate::resource_support::sql_policy::{referenced_tables, CatalogEntry};
 use crate::storage::{LocalDb, RowExt};
 
 /// Why a bridged read is being made.
@@ -161,7 +161,7 @@ impl PageReader {
     /// The reader of a resource read: the authenticated agent run behind
     /// `request`, the operator for a run-less read, or unrepresentable when a
     /// run id does not resolve to an agent.
-    pub(crate) async fn for_request(orch: &Orchestrator, request: &McpCallbackRequest) -> Self {
+    pub async fn for_request(orch: &Orchestrator, request: &McpCallbackRequest) -> Self {
         let Some(run_id) = request.run_id.as_deref() else {
             return Self::Operator;
         };
@@ -321,7 +321,7 @@ pub(crate) enum PageReadShape {
 
 /// One admitted page target.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PageTarget {
+pub struct PageTarget {
     /// The canonical target the read dispatches: deictics expanded against the
     /// owner, the page's own window kept, `format=json`.
     pub(crate) uri: String,
@@ -333,7 +333,7 @@ pub(crate) struct PageTarget {
 ///
 /// Refusal is all-or-nothing: a batch with one refused target reads nothing,
 /// so a page never receives a partial answer it might mistake for a whole one.
-pub(crate) fn gate_targets(
+pub fn gate_targets(
     address: &PageAddress,
     paths: &[String],
 ) -> Result<Vec<PageTarget>, Vec<String>> {
@@ -361,14 +361,14 @@ fn gate_target(
     owner_project: &str,
     target: &str,
 ) -> Result<PageTarget, String> {
-    let resolved = if crate::resources::mutations::is_home_relative_target(target) {
+    let resolved = if crate::resource_support::home::is_home_relative_target(target) {
         if address.thread_name().is_none() && target.starts_with("cairn:~/db") {
             return Err(
                 "a draft page has no thread database; its thread adopts it first, and then cairn:~/db is that thread's"
                     .to_string(),
             );
         }
-        crate::resources::resolve_home_relative_against(home, target)
+        crate::resource_support::home::resolve_home_relative_against(home, target)
             .ok_or_else(|| format!("could not resolve against the page's owner {home}"))?
     } else {
         target.to_string()
@@ -485,7 +485,9 @@ pub(crate) async fn target_scope(
         PageReadShape::Sql { sql } => match &target.store {
             PageStore::App => Some(statement_tables(&orch.db.local, sql).await?),
             PageStore::Thread { project, name } => {
-                match crate::resources::open_thread_store(orch, project, name)
+                match orch
+                    .resources()
+                    .open_thread_store(orch, project, name)
                     .await
                     .map_err(PageCallError::Failed)?
                 {
@@ -540,7 +542,7 @@ async fn statement_tables(db: &LocalDb, sql: &str) -> Result<Vec<String>, PageCa
 
 /// Run the batch as the owner would: deictics already expanded, no run id,
 /// every target whole, bounded only by an explicit caller window.
-pub(crate) async fn dispatch_as_owner(
+pub async fn dispatch_as_owner(
     orch: &Orchestrator,
     targets: &[String],
     include_bodies: bool,
@@ -573,7 +575,7 @@ pub(crate) async fn dispatch_as_owner(
 /// on a permission answer comes back as a plain message rather than an
 /// envelope; a page has no one to answer it, so that is an error here, never a
 /// suspension.
-pub(crate) fn envelope_or_error(raw: &str) -> Result<ReadBatchEnvelope, String> {
+pub fn envelope_or_error(raw: &str) -> Result<ReadBatchEnvelope, String> {
     serde_json::from_str(raw).map_err(|_| {
         format!("the read did not complete, and a page's read cannot wait on a permission answer: {raw}")
     })

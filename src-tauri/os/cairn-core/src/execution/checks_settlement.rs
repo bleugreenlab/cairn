@@ -519,14 +519,14 @@ pub(crate) fn arm_wave_for_waiter(
 
 /// The node a checks wait or wake is aimed at.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ChecksTarget {
+pub struct ChecksTarget {
     /// The canonical `.../checks` URI, which is also the key both surfaces match
     /// on: the wait polls it and the wake routes to it.
-    pub(crate) uri: String,
-    pub(crate) job_id: String,
+    pub uri: String,
+    pub job_id: String,
     /// The node (or `node/task`) segment, for a message that has to name what it
     /// is talking about without re-parsing the URI.
-    pub(crate) label: String,
+    pub label: String,
 }
 
 /// A checks ref parsed down to the node it names, before any database is asked.
@@ -550,11 +550,11 @@ pub(crate) fn checks_coords(reference: &str, home: Option<&str>) -> Result<Check
     use cairn_uri::{parse_uri, CairnResource};
 
     let reference = reference.trim();
-    let expanded = if crate::resources::mutations::is_home_relative_target(reference) {
+    let expanded = if crate::resource_support::home::is_home_relative_target(reference) {
         let home = home.ok_or("a cairn:~ or cairn:@ checks ref needs a resolvable home node")?;
-        crate::resources::resolve_home_relative_against(home, reference).ok_or_else(|| {
-            format!("checks ref '{reference}' cannot be resolved against home '{home}'")
-        })?
+        crate::resource_support::home::resolve_home_relative_against(home, reference).ok_or_else(
+            || format!("checks ref '{reference}' cannot be resolved against home '{home}'"),
+        )?
     } else {
         reference.to_string()
     };
@@ -602,7 +602,7 @@ pub(crate) fn checks_coords(reference: &str, home: Option<&str>) -> Result<Check
 }
 
 /// Resolve an agent-supplied checks `ref` to the node and job it addresses.
-pub(crate) async fn resolve_checks_target(
+pub async fn resolve_checks_target(
     orch: &Orchestrator,
     reference: &str,
     home: Option<&str>,
@@ -617,7 +617,7 @@ pub(crate) async fn resolve_checks_target(
         task_name,
     } = coords;
     let db = orch.db.for_project(&project).await;
-    let job_id = crate::resources::resolve_node_or_task_job_id(
+    let job_id = crate::resource_support::node_owner::resolve_node_or_task_job_id(
         &db,
         &project,
         number,

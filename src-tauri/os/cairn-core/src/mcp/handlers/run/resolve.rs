@@ -69,7 +69,7 @@ pub(super) async fn resolve_run_item(
         }
         ["target"] => {
             let raw_target = item.target.as_deref().unwrap_or_default();
-            let target = match crate::resources::resolve_home_relative_resource_uri(
+            let target = match crate::resource_support::home::resolve_home_relative_resource_uri(
                 &orch.db,
                 request,
                 raw_target,

@@ -648,7 +648,7 @@ pub(crate) async fn sweep(orch: &Orchestrator) -> Result<(), String> {
 }
 
 /// Read-only projection: resource reads neither advance the clock nor deliver.
-pub(crate) async fn incident_lines(orch: &Orchestrator) -> Result<HashMap<String, String>, String> {
+pub async fn incident_lines(orch: &Orchestrator) -> Result<HashMap<String, String>, String> {
     let states = load(&orch.db.local).await?;
     let (now, current) = {
         let connections = orch.fleet.lock_connections();

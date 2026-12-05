@@ -1,11 +1,8 @@
+pub use super::testing::*;
 use super::*;
 use crate::storage::RowExt;
-
 const AGENT_BRANCH: &str = "agent/proj-7-builder-0";
-const NODE_URI: &str = "cairn://p/proj/7/1/builder";
 const FOREIGN_NODE_URI: &str = "cairn://p/other/8/1/builder";
-const SUBJECT_JOB: &str = "j";
-
 /// A project whose managed store holds `main` and one agent branch a commit
 /// ahead of it, a builder node recording that branch, and a run of it:
 /// everything `--branch` can name. A second project's node records the
@@ -19,7 +16,6 @@ struct BranchFixture {
     main: String,
     agent: String,
 }
-
 impl BranchFixture {
     /// Where each branch points in the managed store right now.
     async fn tips(&self) -> Vec<String> {
@@ -34,11 +30,9 @@ impl BranchFixture {
         tips
     }
 }
-
 async fn branch_fixture(bin: &str) -> BranchFixture {
     branch_fixture_with(bin, |_| {}, "").await
 }
-
 /// [`branch_fixture`], with `setup` run on the checkout (on `main`) before
 /// the managed store imports it, and `extra_sql` run after the base rows.
 async fn branch_fixture_with(
@@ -94,6 +88,7 @@ async fn branch_fixture_with(
         Arc::new(crate::db::DbState::new(Arc::new(db), search)),
         Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
         config_dir,
+        crate::resource_support::testing::port(),
     )
     .jj_binary_path(bin.to_string())
     .build();
@@ -109,24 +104,6 @@ async fn branch_fixture_with(
         agent,
     }
 }
-
-fn spec(suite: &str, revision: Option<&str>) -> CheckRequestSpec {
-    CheckRequestSpec {
-        consumer: super::super::CheckConsumer::Requested,
-        cadence: Some("requested"),
-        priority: cairn_common::wire_vocabulary::CellPriority::ReviewCheck,
-        project_id: "p".into(),
-        project_key: "proj".into(),
-        suite: suite.into(),
-        revision: revision.map(str::to_string),
-        subject_job_id: SUBJECT_JOB.into(),
-        placement: None,
-        retry: false,
-        requester_ref: NODE_URI.into(),
-        requester_job_id: Some(SUBJECT_JOB.into()),
-    }
-}
-
 /// Classify `requested` as filing does, then capture it as the driver does:
 /// an exact revision is already captured, a managed one is prepared.
 async fn captured(
@@ -151,7 +128,6 @@ async fn captured(
         other => panic!("--branch {requested:?} classified as {other:?}"),
     }
 }
-
 /// `--branch` takes every form `read ?branch=` and `run branch:` take, and
 /// each lands on the commit that form names.
 #[tokio::test]
@@ -173,7 +149,6 @@ async fn branch_takes_a_branch_name_a_commit_id_and_a_node_uri() {
         assert_eq!(&resolved.commit_id, expected, "{requested:?}");
     }
 }
-
 /// The form decides authority, never where a commit sits: the managed
 /// branch's name and its node prepare, while its head's commit id, the
 /// default branch, and a name no live job owns are exact snapshots. None
@@ -221,7 +196,6 @@ async fn only_a_managed_name_or_node_authorizes_preparation() {
         assert_eq!(prepared.head_after, fixture.agent);
     }
 }
-
 /// A revision that names nothing is refused before a request exists, so the
 /// requester never sees a queued check turn into a failure, and the refusal
 /// names the forms `--branch` takes.
@@ -246,7 +220,6 @@ async fn an_unresolvable_branch_is_refused_before_anything_is_filed() {
         .unwrap();
     assert_eq!(filed, 0, "a refused revision filed a request");
 }
-
 /// A node of another project is refused rather than resolved, even when
 /// its branch name happens to exist here.
 #[tokio::test]
@@ -263,7 +236,6 @@ async fn a_node_of_another_project_is_refused() {
     .await
     .unwrap_err();
 }
-
 /// An exact revision's commit is on the row from the moment it is accepted,
 /// so nothing that moves afterwards can change what the request judges.
 #[tokio::test]
@@ -290,83 +262,7 @@ async fn an_exact_revision_is_resolved_at_acceptance() {
     assert_eq!(filed.uri, "cairn://p/proj/check-requests/1");
     let _ = &fixture.repo;
 }
-
-// --- rows without a repository -----------------------------------------------
-
-pub(super) async fn row_fixture() -> (tempfile::TempDir, Orchestrator) {
-    let db = crate::storage::migrated_test_db("check-request-rows.db").await;
-    db.execute_script(
-        "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
-         INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
-           VALUES('p','w','P','proj','/unused',1,1),('q','w','Q','other','/unused',1,1);
-         INSERT INTO jobs(id,project_id,status,created_at,updated_at) VALUES('j','p','running',1,1),('x','p','running',1,1);
-         INSERT INTO check_result_observations(id,project_id,commit_sha,tree_hash,check_name,input_hash,environment_fingerprint,exit_code,verdict,complete,reusable,parser_version,result_schema_version,ran_at,duration_ms,cadence,output_tail,public_handle,verdict_result_json)
-           VALUES('source','p','source-commit','source-tree','rust-tests','input','env',0,'passed',1,1,1,1,1,1,'manual','source output','source-public',
-             '{\"parser\":\"nextest\",\"complete\":true,\"selection\":\"fast\",\"passed\":9,\"failed\":0,\"skipped\":0,\"deferred\":3,\"failures\":[]}');",
-    )
-    .await
-    .unwrap();
-    let root = tempfile::tempdir().unwrap();
-    let search =
-        Arc::new(crate::storage::SearchIndex::open_or_create(root.path().join("search")).unwrap());
-    let orch = Orchestrator::builder(
-        Arc::new(crate::db::DbState::new(Arc::new(db), search)),
-        Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
-        root.path().to_path_buf(),
-    )
-    .build();
-    (root, orch)
-}
-
 const RECOVERY_CONTEXT: &str = r#"{"project_key":"proj","placement":{"selector":null,"verdict_platforms":[],"executor_name":null,"note":null},"runtime_instruments":[]}"#;
-
-/// An open request row in `state`, then `set` applied to it.
-async fn insert_request(orch: &Orchestrator, state: &str, set: &str) -> String {
-    let id = uuid::Uuid::new_v4().to_string();
-    orch.db
-        .local
-        .execute(
-            "INSERT INTO check_requests(id,project_id,suite,subject_job_id,consumer,requester_ref,requester_job_id,
-                priority,state,accepted_at_ms,state_since_ms,updated_ms)
-             VALUES(?1,'p','rust-tests','j','requested','cairn://p/proj/7/1/builder','j','review_check',?2,1,1,1)",
-            cairn_db::turso::params![id.as_str(), state],
-        )
-        .await
-        .unwrap();
-    if !set.is_empty() {
-        orch.db
-            .local
-            .execute(
-                format!("UPDATE check_requests SET {set} WHERE id=?1"),
-                (id.clone(),),
-            )
-            .await
-            .unwrap();
-    }
-    // A raw insert is not a writer: give its requester the count it carries.
-    cairn_db::stored_status::jobs::seed_from_sources_for_test(&orch.db.local)
-        .await
-        .unwrap();
-    id
-}
-
-async fn row(orch: &Orchestrator, id: &str) -> CheckRequestRow {
-    load_request(&orch.db.local, "p", id)
-        .await
-        .unwrap()
-        .unwrap()
-}
-
-async fn answer(orch: &Orchestrator, id: &str) -> serde_json::Value {
-    let row = row(orch, id).await;
-    serde_json::to_value(
-        request_answer(orch, orch.db.local.clone(), &row)
-            .await
-            .unwrap(),
-    )
-    .unwrap()
-}
-
 /// The same requester asking for the same suite on the same revision and
 /// placement while one is open gets that request back, not a second one. A
 /// different requester gets its own row (both later join one physical lane).
@@ -388,7 +284,6 @@ async fn an_identical_open_request_is_joined_not_duplicated() {
     assert!(!fresh.joined);
     assert_ne!(fresh.id, open);
 }
-
 /// Identical filings racing each other get one request: one is accepted and
 /// every other joins it. Once it settles, its identity is free again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -433,7 +328,6 @@ async fn identical_filings_racing_each_other_get_one_request() {
     assert!(!again.joined, "a settled request is never joined");
     assert_ne!(again.id, id);
 }
-
 /// A request on its own head is about the head it was filed at, captured as
 /// that exact commit. With S open for an earlier head, filing S at the current
 /// head is a request of its own. Once the head moves on after filing, the
@@ -498,7 +392,6 @@ async fn an_own_head_request_judges_the_head_it_was_filed_at() {
         "a re-drive judges head A, not B"
     );
 }
-
 /// A lane left running on its machine because the runner is shutting down is
 /// not an answer: the request stays open and `running`, says so, and keeps
 /// the fleet request a restart adopts. It is never settled `recorded`.
@@ -552,7 +445,6 @@ async fn a_lane_left_running_at_shutdown_keeps_its_request_open() {
     assert!(after.outcome_json.is_none(), "no answer was written");
     assert_eq!(after.request_id.as_deref(), Some("fleet-left"));
 }
-
 /// A recorded answer is read from the row alone, and only in its own
 /// project: an opaque id is not authority to read another project's request.
 #[tokio::test]
@@ -570,7 +462,6 @@ async fn a_settled_answer_reads_from_its_row_and_is_project_fenced() {
         .unwrap()
         .is_none());
 }
-
 /// A row whose recorder attached its ledger source before the driver wrote
 /// the answer (the restart window) recovers that verdict from the ledger.
 #[tokio::test]
@@ -607,7 +498,6 @@ async fn an_attached_ledger_source_recovers_without_a_written_answer() {
         assert_eq!(result["tier"], "fast tier: 9 ran, 3 deferred");
     }
 }
-
 /// A queued request explains itself from its row: since when, the machine it
 /// is pinned to, and that machine's latest refusal verbatim, which names the
 /// running commands it waits behind (the 78a872da shape).
@@ -652,7 +542,6 @@ async fn a_pinned_queued_request_names_its_machine_and_its_latest_refusal() {
         .unwrap()
         .is_empty());
 }
-
 /// A cancel recorded before a restart is honoured after it: the request is
 /// settled cancelled, never re-driven, and never reads as a verdict.
 #[tokio::test]
@@ -666,7 +555,6 @@ async fn a_cancel_issued_before_a_restart_is_honoured_after_it() {
     assert_eq!(current.state, "cancelled");
     assert!(!driving(&id), "a cancelled request was re-driven");
 }
-
 /// Cancelling a queued request that was never submitted settles it at once
 /// as cancelled before placement; a running one names its machine and is
 /// incomplete. Neither is a verdict, and a second cancel says it settled.
@@ -705,7 +593,6 @@ async fn cancel_settles_queued_before_placement_and_running_as_incomplete() {
     let settled = row(&orch, &running).await;
     assert_eq!(settled.state, "cancelled");
 }
-
 /// A row whose lane recorded before the restart takes that observation at
 /// re-arm and runs nothing.
 #[tokio::test]
@@ -728,7 +615,6 @@ async fn a_request_recorded_before_a_restart_takes_its_observation_and_runs_noth
     assert!(current.request_id.is_none(), "nothing was submitted");
     assert!(!driving(&id));
 }
-
 /// The terminal guard writes an answer once: a second settlement of the same
 /// request changes nothing.
 #[tokio::test]
@@ -758,7 +644,6 @@ async fn a_request_settles_exactly_once() {
     assert_eq!(current.state, "failed");
     assert_eq!(current.evidence.as_deref(), Some("first"));
 }
-
 /// Filing from an agent places exactly one thing on the fleet, the lane, and
 /// no run batch. A runner restart before the lane is granted re-drives the
 /// same request, which then runs and records exactly once.
@@ -772,7 +657,6 @@ fn a_filed_request_places_one_lane_and_survives_a_restart_before_its_grant() {
         filed_request_restart_before_grant_for(consumer);
     }
 }
-
 fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer) {
     use crate::execution::checks::write_check_stack_headroom::{commit, passed_batch};
     use crate::jj::tests::{init_project, jj_bin};
@@ -818,6 +702,7 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer)
                 Arc::new(crate::db::DbState::new(local.clone(), search)),
                 Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
                 config_dir.clone(),
+                crate::resource_support::testing::port(),
             )
             .jj_binary_path(bin.clone())
             .build()
@@ -1014,196 +899,6 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer)
         assert_eq!(count("SELECT COUNT(*) FROM run_batch_detached").await, 0);
     });
 }
-
-// --- filed from a thread -------------------------------------------------------
-
-const THREAD: &str = "design-review";
-const THREAD_HOME: &str = "cairn://p/proj/design-review";
-const THREAD_RUN: &str = "run-thread";
-
-/// A thread with a live session run, the writer every `cairn:~/` write from
-/// that session (and `cairn check run` in its batches) is attributed to.
-fn thread_rows_sql() -> String {
-    format!(
-        "INSERT INTO threads(id,project_id,name,status,attention,created_at,updated_at)
-           VALUES('th','p','{THREAD}','active','none',1,1);
-         INSERT INTO jobs(id,project_id,thread_id,node_name,status,uri_segment,created_at,updated_at)
-           VALUES('job-thread','p','th','Thread','running','thread',1,1);
-         INSERT INTO runs(id,project_id,job_id,status,created_at,updated_at)
-           VALUES('{THREAD_RUN}','p','job-thread','live',1,1);"
-    )
-}
-
-/// A write as the thread's session run, through the write handler: the path
-/// an agent's `write` and the CLI's filing both take.
-async fn write_as_thread(orch: &Orchestrator, payload: serde_json::Value) -> String {
-    thread_write(orch, payload, false).await
-}
-
-async fn thread_write(orch: &Orchestrator, payload: serde_json::Value, preview: bool) -> String {
-    let request = crate::mcp::types::McpCallbackRequest {
-        answer_bound_ms: None,
-        thread_id: None,
-        cwd: String::new(),
-        run_id: Some(THREAD_RUN.into()),
-        tool: "write".into(),
-        payload: serde_json::json!({ "changes": [{
-            "target": "cairn:~/checks", "mode": "append", "payload": payload
-        }], "preview": preview }),
-        tool_use_id: None,
-        origin: None,
-    };
-    crate::mcp::handlers::write::handle_write(orch, &request).await
-}
-
-async fn read_uri(orch: &Orchestrator, uri: &str) -> String {
-    let request = crate::mcp::types::McpCallbackRequest {
-        answer_bound_ms: None,
-        thread_id: None,
-        cwd: String::new(),
-        run_id: None,
-        tool: "read_issue_resource".into(),
-        payload: serde_json::json!({ "uri": uri }),
-        tool_use_id: None,
-        origin: None,
-    };
-    crate::mcp::handlers::issue_resources::handle_read_issue_resource(orch, &request).await
-}
-
-/// A thread files a check request through its own `cairn:~/checks` exactly as
-/// a node does: the row names the thread's home as its requester and the
-/// revision it was given, the lane runs to a verdict, and the verdict is in
-/// the project ledger for that revision, where anyone can cite it. The
-/// thread's checks read shows the request and offers the revision as
-/// required.
-#[test]
-#[serial_test::serial(jj)]
-fn a_threads_request_records_a_verdict_in_the_ledger() {
-    use crate::execution::checks::write_check_stack_headroom::{commit, passed_batch};
-    use crate::jj::tests::{init_project, jj_bin};
-    use cairn_common::executor_protocol::ExecutorMessage;
-    let Some(bin) = jj_bin() else {
-        return;
-    };
-    let home = tempfile::tempdir().unwrap();
-    let project = tempfile::tempdir().unwrap();
-    let repo = project.path().to_path_buf();
-    init_project(&repo);
-    commit(
-        &repo,
-        &[(
-            ".cairn/config.yaml",
-            "checks:\n  unit:\n    command: echo ok\n    when: review\n",
-        )],
-        "declare unit",
-    );
-    crate::stack_headroom::within_budget("thread check request", move || async move {
-        let config_dir = home.path().to_path_buf();
-        let local = Arc::new(
-            crate::storage::LocalDb::open_migrated_for_test(config_dir.join("checks.db"))
-                .await
-                .unwrap(),
-        );
-        local
-            .execute_script(format!(
-                "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('ws','w',1,1);
-                 INSERT INTO projects(id,workspace_id,name,key,repo_path,default_branch,created_at,updated_at)
-                   VALUES('p','ws','P','proj','{}','main',1,1);
-                 {}",
-                repo.to_string_lossy(),
-                thread_rows_sql()
-            ))
-            .await
-            .unwrap();
-        let search = Arc::new(
-            crate::storage::SearchIndex::open_or_create(config_dir.join("search")).unwrap(),
-        );
-        let orch = Orchestrator::builder(
-            Arc::new(crate::db::DbState::new(local.clone(), search)),
-            Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
-            config_dir.clone(),
-        )
-        .jj_binary_path(bin.clone())
-        .build();
-        let (sender, mut machine) = tokio::sync::mpsc::unbounded_channel();
-        let generation = orch.fleet.attach_announced_executor(sender);
-        let fleet = orch.fleet.clone();
-        let executor = cairn_common::task::spawn(async move {
-            let entry_id = loop {
-                match machine.recv().await {
-                    Some(ExecutorMessage::Offer { entry_id, .. }) => break entry_id,
-                    Some(_) => continue,
-                    None => panic!("the thread's request is offered to a machine"),
-                }
-            };
-            fleet.handle_executor_message(
-                crate::fleet::COLOCATED_EXECUTOR_ID,
-                generation,
-                ExecutorMessage::Claim { entry_id },
-            );
-            let (request, batch) = loop {
-                match machine.recv().await {
-                    Some(ExecutorMessage::Granted {
-                        request,
-                        batch: Some(batch),
-                        ..
-                    }) => break (request, batch),
-                    Some(_) => continue,
-                    None => panic!("the claimed request is granted"),
-                }
-            };
-            let outcome = passed_batch(&request, &batch.items[0].header, generation);
-            fleet.handle_executor_message(
-                crate::fleet::COLOCATED_EXECUTOR_ID,
-                generation,
-                ExecutorMessage::Result {
-                    request_id: request.request_id.clone(),
-                    attempt_id: request.attempt_id.clone(),
-                    outcome,
-                },
-            );
-        });
-
-        let reply = write_as_thread(
-            &orch,
-            serde_json::json!({ "suite": "unit", "revision": "main" }),
-        )
-        .await;
-        let rows: Vec<CheckRequestRow> = local
-            .query_all(
-                format!("SELECT {ROW_COLUMNS} FROM check_requests"),
-                (),
-                CheckRequestRow::from_row,
-            )
-            .await
-            .unwrap();
-        assert_eq!(rows.len(), 1, "one suite, one request: {reply}");
-        let filed = &rows[0];
-        assert_eq!(filed.requester_ref, THREAD_HOME, "{reply}");
-        assert_eq!(filed.requester_job_id.as_deref(), Some("job-thread"));
-        assert_eq!(filed.revision_spec.as_deref(), Some("main"));
-
-        tokio::time::timeout(std::time::Duration::from_secs(120), async {
-            loop {
-                let mut settled = subscribe_settlements();
-                let row = load_request(&local, "p", &filed.id).await.unwrap().unwrap();
-                if !row.is_open() {
-                    return;
-                }
-                let _ =
-                    tokio::time::timeout(std::time::Duration::from_millis(500), settled.changed())
-                        .await;
-            }
-        })
-        .await
-        .expect("the thread's request settles");
-        executor.await.unwrap();
-        let recorded = load_request(&local, "p", &filed.id).await.unwrap().unwrap();
-        assert_eq!(recorded.state, "recorded", "{:?}", recorded.evidence);
-        assert!(recorded.observation_id.is_some(), "its ledger observation");
-    });
-}
-
 #[tokio::test]
 async fn resolution_cancels_completed_producers_queued_requests_idempotently() {
     use crate::issues::status::SettlementOutcome;
@@ -1243,7 +938,6 @@ async fn resolution_cancels_completed_producers_queued_requests_idempotently() {
     assert_eq!(row(&orch, &queued).await, cancelled);
     assert_eq!(row(&orch, &unrelated).await, other);
 }
-
 #[tokio::test]
 async fn resolution_reports_pending_until_the_request_driver_closes_its_lane() {
     use crate::issues::status::SettlementOutcome;
@@ -1271,7 +965,6 @@ async fn resolution_reports_pending_until_the_request_driver_closes_its_lane() {
     assert_eq!(report[0].outcome, SettlementOutcome::Cancelled);
     assert_eq!(row(&orch, &id).await.state, "cancelled");
 }
-
 #[tokio::test]
 async fn requested_checks_keep_the_running_machine_link_and_slot() {
     let (_root, orch) = row_fixture().await;
@@ -1294,7 +987,6 @@ async fn requested_checks_keep_the_running_machine_link_and_slot() {
     let current = row(&orch, &id).await;
     assert_eq!(standing(&current), diagnostic);
 }
-
 #[tokio::test]
 async fn issue_resolution_only_selects_handoff_and_carried_requests() {
     let db = crate::storage::migrated_test_db("cadence-cancellation.db").await;
@@ -1326,143 +1018,4 @@ async fn issue_resolution_only_selects_handoff_and_carried_requests() {
         .collect();
     cadences.sort();
     assert_eq!(cadences, ["carried", "handoff"]);
-}
-
-/// `<node>/checks/requests` reads and waits on one set: the read lists every
-/// request the node has open, with its link, and a settled wait at that
-/// address arms on exactly those ids, before and after one of them settles.
-/// Another job's open request is in neither.
-#[tokio::test]
-async fn the_open_requests_read_and_the_settled_wait_agree() {
-    use crate::mcp::handlers::durable_suspend::Condition;
-    let (_root, orch) = row_fixture().await;
-    orch.db
-        .local
-        .execute_script(
-            "INSERT INTO issues(id,project_id,number,title,status,progress,attention,created_at,updated_at)
-               VALUES('i','p',7,'I','active','active','none',1,1);
-             INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq)
-               VALUES('e','r','i','p','running',1,1);
-             UPDATE jobs SET issue_id='i',execution_id='e',node_name='builder',uri_segment='builder' WHERE id='j';",
-        )
-        .await
-        .unwrap();
-    let queued = insert_request(&orch, "queued", "").await;
-    let running = insert_request(&orch, "running", "suite='unit'").await;
-    let foreign = insert_request(&orch, "queued", "requester_job_id='x'").await;
-    let uri = format!("{NODE_URI}/checks/requests");
-
-    async fn waited(orch: &Orchestrator, uri: &str) -> Vec<String> {
-        match crate::mcp::handlers::owned_wait::check_requests_condition(orch, uri, None, None)
-            .await
-        {
-            Ok(Some(Condition::CheckRequests {
-                mut ids,
-                uri: armed,
-                ..
-            })) => {
-                assert_eq!(armed, uri);
-                ids.sort();
-                ids
-            }
-            Ok(_) => panic!("{uri} did not arm a requests wait"),
-            Err(error) => panic!("{uri} refused: {error}"),
-        }
-    }
-    let mut numbered = Vec::new();
-    for id in [&queued, &running, &foreign] {
-        numbered.push((id.clone(), row(&orch, id).await.number));
-    }
-    let listed = |body: &str| {
-        let mut ids: Vec<String> = numbered
-            .iter()
-            .filter(|(_, number)| {
-                body.contains(&format!("(cairn://p/proj/check-requests/{number})"))
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
-        ids.sort();
-        ids
-    };
-
-    let mut both = vec![queued.clone(), running.clone()];
-    both.sort();
-    let body = read_uri(&orch, &uri).await;
-    assert_eq!(listed(&body), both, "{body}");
-    assert!(body.contains("| unit |"), "{body}");
-    assert_eq!(waited(&orch, &uri).await, both);
-
-    settle(
-        &orch,
-        &orch.db.local,
-        &row(&orch, &queued).await,
-        CheckRequestAnswer::Failed {
-            error: "done".into(),
-        },
-    )
-    .await;
-    let body = read_uri(&orch, &uri).await;
-    assert_eq!(listed(&body), vec![running.clone()], "{body}");
-    assert_eq!(waited(&orch, &uri).await, vec![running]);
-}
-
-/// A request counts on its requester whatever the requester's status, from
-/// the accept that files it to the settle that ends it, each refreshing the
-/// requester in its own transaction.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn accept_and_settle_store_the_requesters_queue_activity() {
-    use crate::execution::queue::tests::{assert_activity, seed_execution, seed_job, seed_project};
-    let db = crate::storage::migrated_test_db("check-request-activity.db").await;
-    seed_project(&db).await;
-    let orch = crate::resources::references::test_orchestrator(db);
-    let db = orch.db.local.clone();
-    for (n, status) in [(1, "complete"), (2, "pending")] {
-        let (execution, job) = (format!("e{n}"), format!("j{n}"));
-        seed_execution(&db, n, &execution).await;
-        seed_job(&db, &execution, &job, status).await;
-        crate::execution::queue::tests::seed_stored_status(&db).await;
-        assert_activity(&db, &execution, "dormant", "seeding").await;
-
-        let mut filed = spec("rust-tests", None);
-        filed.subject_job_id = job.clone();
-        filed.requester_job_id = Some(job.clone());
-        let accepted = accept(
-            &db,
-            &filed,
-            "rust-tests",
-            &Coordinate::Commit(format!("c{n}")),
-        )
-        .await
-        .unwrap();
-        assert_activity(
-            &db,
-            &execution,
-            "active",
-            &format!("accept on a {status} job"),
-        )
-        .await;
-
-        let open = load_request(&db, "p", &accepted.id).await.unwrap().unwrap();
-        // A second settle of the same open row (a late answer, a racing
-        // cancel) finds it settled and moves nothing; the count's CHECK would
-        // refuse a decrement below zero.
-        for _ in 0..2 {
-            settle(
-                &orch,
-                &db,
-                &open,
-                CheckRequestAnswer::Failed {
-                    error: "done".into(),
-                },
-            )
-            .await;
-        }
-        assert_activity(
-            &db,
-            &execution,
-            "dormant",
-            &format!("settle on a {status} job"),
-        )
-        .await;
-    }
 }

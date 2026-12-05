@@ -182,7 +182,7 @@ pub struct RunItemPayload {
 
 /// A resolved, ready-to-execute run item.
 #[derive(Clone)]
-pub(crate) enum RunSpec {
+pub enum RunSpec {
     /// A shell command run through `bash -c` (or `cmd /c` on Windows).
     Shell {
         command: String,
@@ -237,7 +237,7 @@ pub(crate) enum RunSpec {
 
 /// Resolved payload for a proxied MCP `tools/call`.
 #[derive(Clone)]
-pub(crate) struct McpCallSpec {
+pub struct McpCallSpec {
     /// The server's configured name, as the agent addressed it
     /// (`cairn://mcp/<server>/<tool>`). Distinct from `credential_key`, which a
     /// project-scoped server prefixes with its project path: the name is what

@@ -19,13 +19,13 @@ use cairn_uri::{self as uri, CairnResource};
 /// (`job_id` NULL).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "scope", rename_all = "snake_case")]
-pub(crate) enum TerminalOwner {
+pub enum TerminalOwner {
     Job { job_id: String },
     Project { project_id: String },
 }
 
 /// The agent a ref is resolved for: what its caller-relative forms mean.
-pub(crate) struct TerminalCaller<'a> {
+pub struct TerminalCaller<'a> {
     pub job_id: &'a str,
     /// The caller's canonical home: a node, task, thread, or thread-task URI.
     pub home: &'a str,
@@ -50,7 +50,7 @@ impl TerminalCaller<'_> {
 
 /// One terminal, as a ref named it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ResolvedTerminal {
+pub struct ResolvedTerminal {
     pub owner: TerminalOwner,
     pub slug: String,
     /// The terminal's canonical URI. Exit and output wakes are routed by this
@@ -59,7 +59,7 @@ pub(crate) struct ResolvedTerminal {
 }
 
 /// The ref forms a terminal wait or wake accepts, for refusals to name.
-pub(crate) const TERMINAL_REF_FORMS: &str = "`cairn:~/terminal/<slug>` or a bare slug for this agent's own terminal, `cairn:@/terminal/<slug>` for a project terminal, or a canonical node, task, or project terminal URI";
+pub const TERMINAL_REF_FORMS: &str = "`cairn:~/terminal/<slug>` or a bare slug for this agent's own terminal, `cairn:@/terminal/<slug>` for a project terminal, or a canonical node, task, or project terminal URI";
 
 /// The project key of an agent home. Every home is `cairn://p/<key>/...`.
 pub(crate) fn project_key_of_home(home: &str) -> Result<String, String> {
@@ -72,7 +72,7 @@ pub(crate) fn project_key_of_home(home: &str) -> Result<String, String> {
 
 /// Resolve a terminal ref to the owner and slug it names, without checking that
 /// the terminal exists; [`terminal_not_found`] words that refusal.
-pub(crate) async fn resolve_terminal_ref(
+pub async fn resolve_terminal_ref(
     db: &LocalDb,
     caller: &TerminalCaller<'_>,
     reference: &str,
@@ -206,7 +206,7 @@ pub(crate) async fn owner_of(
                     ..
                 } => format!(
                     "No node owns the terminal {address}. {}",
-                    crate::resources::node_job_not_found_message(
+                    crate::resource_support::node_owner::node_job_not_found_message(
                         project, *number, *exec_seq, node_id
                     )
                 ),
@@ -278,7 +278,7 @@ pub(crate) async fn owner_slugs(db: &LocalDb, owner: &TerminalOwner) -> DbResult
 /// was searched, and any same-slug terminal in the other scope the caller could
 /// have meant by that slug, because "not found" is otherwise true of the query
 /// and false of the world.
-pub(crate) async fn terminal_not_found(
+pub async fn terminal_not_found(
     db: &LocalDb,
     caller: &TerminalCaller<'_>,
     target: &ResolvedTerminal,

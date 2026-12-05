@@ -382,7 +382,13 @@ mod tests {
             Arc::new(SearchIndex::open_or_create(tempfile::tempdir().unwrap().keep()).unwrap());
         let db = Arc::new(DbState::new(Arc::new(local), search));
         let services = Arc::new(TestServicesBuilder::new().build());
-        OrchestratorBuilder::new(db, services, config_dir).build()
+        OrchestratorBuilder::new(
+            db,
+            services,
+            config_dir,
+            crate::resource_support::testing::port(),
+        )
+        .build()
     }
 
     /// A config file the loader rejects must not vanish: it stays out of the

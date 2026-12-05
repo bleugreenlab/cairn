@@ -58,7 +58,7 @@ use cairn_db::turso::params;
 
 /// What a turn end did about a recipe node's missing terminal artifact.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum MissingHandoff {
+pub enum MissingHandoff {
     /// Nothing is owed, or nothing is owed yet: the node is not blocked on its
     /// output after a turn that ended its work, it is waiting on something of
     /// its own, or it was already surfaced.
@@ -75,7 +75,7 @@ pub(crate) enum MissingHandoff {
 
 /// A node just marked idle without handoff, as its parent hears of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct UnhandedNode {
+pub struct UnhandedNode {
     pub(crate) issue_id: String,
     pub(crate) issue_uri: String,
     pub(crate) node_uri: String,
@@ -88,7 +88,7 @@ pub(crate) struct UnhandedNode {
 /// unwritten. Call after the turn end's recompute, which is what derives the
 /// missing output Blocked, and before the idle flush, which delivers the steer
 /// this may queue.
-pub(crate) fn settle_missing_handoff(
+pub fn settle_missing_handoff(
     orch: &Orchestrator,
     job_id: &str,
     run_id: &str,

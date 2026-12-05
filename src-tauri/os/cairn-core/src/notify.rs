@@ -68,7 +68,7 @@ impl Notifier {
     /// Emit an unscoped `db-change` event for a table no sidebar projection
     /// reads. A projection input must go through its scoped builder instead
     /// (`projection_input_emits_go_through_scoped_builders` enforces it).
-    pub(crate) fn emit_change(&self, table: &str) {
+    pub fn emit_change(&self, table: &str) {
         let _ = self.emitter.emit("db-change", json!({"table": table}));
     }
 
@@ -289,7 +289,7 @@ mod tests {
     /// each can have moved any project, so invalidating every project's
     /// snapshot is the honest answer. `(path under src-tauri, table, why)`.
     const UNSCOPED_SWEEPS: &[(&str, &str, &str)] = &[(
-        "os/cairn-core/src/resources/mutations/labels.rs",
+        "os/cairn-resources/src/mutations/labels.rs",
         "issues",
         "deleting a workspace label changes issues in any project",
     )];

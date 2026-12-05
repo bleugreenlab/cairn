@@ -1,0 +1,308 @@
+//! Values that cross the resource surface: what a read produces, what a
+//! write reports, and the seed and question shapes the engine passes through it.
+
+use cairn_common::read::{Affordance, ImageBlock, NaturalUnit};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+use crate::config::pack::{self, PackItem};
+use crate::resource_support::paging::RecordPage;
+use crate::threads::compaction::{RecordSections, TocEntry};
+use cairn_tokenize::{count, Family};
+
+/// The structured result of resolving a `cairn://` resource: separated content
+/// and affordance, plus the natural-unit metadata the batch view layer needs to
+/// window and to render the enriched header.
+///
+/// - `Line` documents/collections carry the unwindowed body; the view applies
+///   `offset`/`limit` as a line window.
+/// - `Record` collections (`/issues`, `/messages`) are already item-windowed by
+///   the producer (SQL/cursor pushdown); the view must not re-window by lines.
+pub struct RenderedResource {
+    pub content: String,
+    pub natural_unit: NaturalUnit,
+    pub unit_noun: Option<&'static str>,
+    pub total_units: Option<usize>,
+    pub shown_units: Option<usize>,
+    /// `Line`: raw line offset (negative = tail). `Record`: item offset (>= 0).
+    pub offset: Option<i64>,
+    pub limit: Option<usize>,
+    /// `Match`: real matches in the COMPLETE grep result (not context lines,
+    /// and not reduced by a `head_limit` window). Drives the `[N matches]`
+    /// header suffix for a universal-grep result.
+    pub match_count: Option<usize>,
+    /// `Match`: results the body carries when a `head_limit` window elided some
+    /// of `total_units`. `None` when the body is the whole result.
+    pub grep_shown: Option<usize>,
+    pub record_prelude_lines: Option<usize>,
+    /// `Record` with no countable total: the producer saw another page.
+    pub more_records: bool,
+    /// `Match`/`Record`/`Turn`: where each unit the body carries ends, in body
+    /// lines (see `SegmentMeta::unit_ends`).
+    pub unit_ends: Option<Vec<usize>>,
+    pub affordance: Option<Affordance>,
+    /// Image blocks (e.g. a browser screenshot) lifted into the read envelope
+    /// alongside the text body. Empty for ordinary text resources.
+    pub images: Vec<ImageBlock>,
+    /// The read failed and `content` is its error: the read batch renders it
+    /// as an `[error]` segment rather than a body.
+    pub failed: bool,
+}
+
+impl RenderedResource {
+    /// A `Line`-unit result the view windows by `offset`/`limit`.
+    pub fn line(
+        content: String,
+        affordance: Option<Affordance>,
+        offset: Option<i64>,
+        limit: Option<usize>,
+    ) -> Self {
+        Self {
+            content,
+            natural_unit: NaturalUnit::Line,
+            unit_noun: None,
+            total_units: None,
+            shown_units: None,
+            offset,
+            limit,
+            match_count: None,
+            grep_shown: None,
+            record_prelude_lines: None,
+            more_records: false,
+            unit_ends: None,
+            affordance,
+            images: Vec::new(),
+            failed: false,
+        }
+    }
+
+    /// A read that failed, carrying its error.
+    pub fn failed(error: String) -> Self {
+        Self {
+            failed: true,
+            ..Self::line(error, None, None, None)
+        }
+    }
+
+    /// A `Match`-unit result: the universal grep already paginated the body by
+    /// `head_limit`, so the view never re-windows it. The counts describe the
+    /// COMPLETE result and `grep_shown` says how much of it the body carries,
+    /// so a capped grep is never mistaken for an exhaustive one.
+    pub fn grep(
+        window: crate::mcp::handlers::search::GrepWindow,
+        affordance: Option<Affordance>,
+    ) -> Self {
+        Self {
+            content: window.body,
+            natural_unit: NaturalUnit::Match,
+            unit_noun: Some(window.unit_noun),
+            total_units: Some(window.total_units),
+            shown_units: None,
+            offset: None,
+            limit: None,
+            match_count: window.match_count,
+            grep_shown: window.shown,
+            record_prelude_lines: None,
+            more_records: false,
+            unit_ends: Some(window.unit_ends),
+            affordance,
+            images: Vec::new(),
+            failed: false,
+        }
+    }
+
+    /// A page of records the renderer paged itself with its own
+    /// `offset`/`limit`. The view continues it in records, never in lines.
+    pub fn record(page: RecordPage, affordance: Option<Affordance>) -> Self {
+        Self {
+            content: page.body,
+            natural_unit: NaturalUnit::Record,
+            unit_noun: Some(page.noun),
+            total_units: page.total,
+            shown_units: Some(page.shown),
+            offset: Some(page.offset as i64),
+            limit: page.limit,
+            match_count: None,
+            grep_shown: None,
+            record_prelude_lines: page.prelude_lines,
+            more_records: page.total.is_none() && page.more,
+            unit_ends: page.unit_ends,
+            affordance,
+            images: Vec::new(),
+            failed: false,
+        }
+    }
+
+    /// A chat digest result: the producer already applied turn offset/limit.
+    pub fn turns(
+        content: String,
+        shown_units: usize,
+        offset: usize,
+        limit: Option<usize>,
+        total_units: usize,
+        affordance: Option<Affordance>,
+    ) -> Self {
+        Self {
+            natural_unit: NaturalUnit::Turn,
+            unit_noun: Some("turns"),
+            total_units: Some(total_units),
+            shown_units: Some(shown_units),
+            offset: Some(offset as i64),
+            limit,
+            match_count: None,
+            grep_shown: None,
+            record_prelude_lines: None,
+            more_records: false,
+            unit_ends: Some(rendered_chat_turn_ends(&content)),
+            content,
+            affordance,
+            images: Vec::new(),
+            failed: false,
+        }
+    }
+}
+
+/// Where each rendered turn ends: the line before the next `## Turn ` header,
+/// and the last turn at the end of the body.
+pub fn rendered_chat_turn_ends(content: &str) -> Vec<usize> {
+    let mut ends = Vec::new();
+    let mut lines = 0;
+    for line in content.lines() {
+        if line.starts_with("## Turn ") {
+            if let Some(open) = ends.last_mut() {
+                *open = lines;
+            }
+            ends.push(0);
+        }
+        lines += 1;
+    }
+    if let Some(last) = ends.last_mut() {
+        *last = lines;
+    }
+    ends
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceTargetHash {
+    pub target: String,
+    pub kind: String,
+    pub exists: bool,
+    pub hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResourceAppliedChange {
+    pub index: usize,
+    pub target: String,
+    pub mode: String,
+    pub kind: String,
+    pub summary: String,
+    pub data: Option<serde_json::Value>,
+    /// A create-pr artifact stored under the caller's held store lock, whose
+    /// pull-request sync the caller runs once it releases the lock.
+    pub deferred_pr_sync: Option<crate::pr_data::actions::DeferredPrSync>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceMutationFailure {
+    pub index: usize,
+    pub target: String,
+    pub mode: String,
+    pub kind: String,
+    pub error: String,
+}
+
+pub type ResourceMutationResult<T> = Result<T, ResourceMutationFailure>;
+
+/// How a caller names one question: its canonical URI, or its prompt id.
+pub enum QuestionRef<'a> {
+    Uri(&'a str),
+    Prompt(&'a str),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SeedPolicy {
+    pub budget_tokens: usize,
+    pub inline_eras: usize,
+}
+
+impl Default for SeedPolicy {
+    fn default() -> Self {
+        Self {
+            budget_tokens: 12_000,
+            inline_eras: 3,
+        }
+    }
+}
+
+pub fn seed_tokens(text: &str) -> usize {
+    // One deterministic family makes the configured bound stable even when the
+    // consuming model changes. Precision across model tokenizers is not the goal.
+    count(text, Family::V5) as usize
+}
+
+/// A composed thread seed, and the two measurements that price it.
+pub struct ThreadSeed {
+    /// The seed body: record, table of contents, verbatim window.
+    pub content: String,
+    /// `P` — what the turns this composition would drop weigh verbatim.
+    pub source_bytes: i64,
+    /// `p` — what those same turns weigh as table-of-contents lines.
+    pub candidate_bytes: i64,
+    /// The whole table of contents: entries carried forward plus new ones.
+    pub entries: Vec<TocEntry>,
+    /// How many entries this composition newly generated.
+    pub new_entries: usize,
+    pub compacted_through_block: Option<i64>,
+    pub recency_start_block: i64,
+    /// Marks this composition folded into chapters.
+    pub consumed_child_issue_ids: Vec<String>,
+    /// The session this seed was composed against. A generation recording it
+    /// stays pending until the job leaves that session, which is what makes a
+    /// failed rotation retryable.
+    pub source_session_id: String,
+    pub minted_eras: Vec<crate::threads::compaction::EraMint>,
+    pub record_bytes: i64,
+    /// What each of the record's sections weighed, summing to `record_bytes`.
+    pub record_sections: RecordSections,
+    pub eras_through_seq: Option<i64>,
+}
+
+/// What one pack mutation did, in the terms the catalog itself uses.
+///
+/// The human `summary` is what an agent's write reports; every other field is
+/// the same facts in a form a settings screen can act on, so the two surfaces
+/// cannot describe one action differently.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PackMutationResult {
+    /// `install`, `update`, `restore`, `uninstall`, `remove-item`, or `reset-item`.
+    pub action: String,
+    pub pack_id: String,
+    /// Workspace-relative paths a sync wrote or retired.
+    pub changed_paths: Vec<String>,
+    /// Paths an uninstall deleted.
+    pub removed_paths: Vec<String>,
+    /// Bare names this pack now shares with another installed pack. Resolving
+    /// one is refused until something local defines it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collisions: Vec<pack::PackCollision>,
+    /// Items a restore brought back.
+    pub restored_items: Vec<PackItem>,
+    /// The single item a removal took out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed_item: Option<PackItem>,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<String>,
+}
+
+/// A project write that reaches a path outside the worktree.
+pub struct ProjectCrossing {
+    pub path: PathBuf,
+    /// Whether a caller with no run (the operator's own shell, holding this
+    /// home's local secret) may proceed. An export only reads the database that
+    /// caller already owns and writes where it says, so it may; creating a
+    /// project or running git on one still needs an authenticated run.
+    pub ambient_allowed: bool,
+}

@@ -28,11 +28,11 @@ use super::{get_generation, lifecycle, GenerationRow};
 use crate::orchestrator::inference_verify::{
     load_verification, load_verifications, VerificationRow,
 };
+use crate::orchestrator::inference_wording::startup_phrase;
 use crate::orchestrator::wakes::{
     FACT_KIND_MESSAGE, NOTICE_DELIVERY_HORIZON_SECS, SOURCE_KIND_INFERENCE_VERIFICATION,
 };
 use crate::orchestrator::Orchestrator;
-use crate::resources::inference::startup_phrase;
 use crate::storage::LocalDb;
 
 /// What a pass of an open generation's draft tells its agent to do next.

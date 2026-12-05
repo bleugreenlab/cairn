@@ -2152,6 +2152,7 @@ pub(super) async fn test_orchestrator(config_dir: &Path) -> Orchestrator {
         Arc::new(DbState::new(Arc::new(local), search)),
         Arc::new(TestServicesBuilder::new().build()),
         config_dir.to_path_buf(),
+        crate::resource_support::testing::port(),
     )
     .build()
 }
@@ -6630,82 +6631,6 @@ impl Fleet {
         // A real executor announces its room as it attaches (cairn/7303).
         self.announce_room_for_test(&id, generation);
         receiver
-    }
-
-    /// Announce, for `id` on `generation`, a room that fits any test's work:
-    /// what a real executor sends as it attaches, and what the dispatcher
-    /// places by.
-    pub(crate) fn announce_room_for_test(&self, id: &str, generation: u64) {
-        self.announce_room_with_memory_for_test(id, generation, None);
-    }
-
-    /// [`Fleet::attach_executor`], announcing the room a real executor sends
-    /// as its link opens: a fake that answers offers itself only receives
-    /// one once the dispatcher has a room to place by.
-    pub(crate) fn attach_announced_executor(
-        &self,
-        sender: mpsc::UnboundedSender<ExecutorMessage>,
-    ) -> u64 {
-        let generation = self.attach_executor(sender);
-        self.announce_room_for_test(COLOCATED_EXECUTOR_ID, generation);
-        generation
-    }
-
-    /// [`Self::announce_room_for_test`], with the memory room `memory`
-    /// (available, total) where it is given, as a machine whose posted
-    /// reading is that would announce.
-    pub(crate) fn announce_room_with_memory_for_test(
-        &self,
-        id: &str,
-        generation: u64,
-        memory: Option<(u64, u64)>,
-    ) {
-        use cairn_common::executor_protocol::{
-            Allowance, AnnouncedRoom, CompileSlots, DiskRoom, MemoryRoom,
-        };
-        const GIB: u64 = 1 << 30;
-        let (available_bytes, total_bytes) = memory.unwrap_or((512 * GIB, 512 * GIB));
-        // Newer than whatever the link announced before, as a real
-        // executor's sequence is; an older or equal one changes nothing.
-        let seq = self
-            .lock_connections()
-            .get(id)
-            .and_then(|entry| entry.room.as_ref().map(|held| held.seq))
-            .unwrap_or(0)
-            + 1;
-        self.record_room(
-            id,
-            generation,
-            seq,
-            AnnouncedRoom {
-                slots: CompileSlots::of(64),
-                compiling: 0,
-                test_cores: 0,
-                standing: Default::default(),
-                cores: Allowance {
-                    limit: 64,
-                    committed: 0,
-                },
-                memory: Some(MemoryRoom {
-                    available_bytes,
-                    owed_bytes: 0,
-                    total_bytes,
-                }),
-                memory_budget: None,
-                disk: Some(DiskRoom {
-                    free_bytes: 10_000 * GIB,
-                    watermark_bytes: GIB,
-                    reserved_bytes: 0,
-                    inodes: None,
-                }),
-                disk_budget: None,
-                reclaimable_memory_bytes: 0,
-                alone: None,
-                provisioning: Vec::new(),
-                holds: Vec::new(),
-                closures: Vec::new(),
-            },
-        );
     }
 
     /// A placement template a test can persist a settlement with.
@@ -11369,13 +11294,13 @@ fn a_machine_recovering_its_telemetry_moves_the_check_capability_identity() {
 async fn stored_fleet_suppression_rearms_on_telemetry_recovery_and_declared_repair() {
     use crate::execution::cache::{
         get_suppressed_check_result,
-        tests::{die_against_fleet, fleet_scopes},
+        testing::{die_against_fleet, fleet_scopes},
     };
     const GIB: u64 = 1 << 30;
     let repository = forecast_repository();
     let scope = forecast_scope(&repository, None, PlacementMobility::SpillEligible);
     for repair in [false, true] {
-        let db = crate::execution::cache::tests::cache_db().await;
+        let db = crate::execution::cache::testing::cache_db().await;
         let pool = Fleet::default();
         let now = unix_time_ms();
         let (id, mut entry) = fleet_entry_at("fedora", "linux", 0, &[], now);

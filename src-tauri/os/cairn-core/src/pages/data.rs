@@ -46,7 +46,7 @@ pub fn validate_page_name(name: &str) -> Result<(), String> {
 /// so `badge: null` clears a badge. The generic artifact
 /// merge would replace `files` wholesale, which would make editing one file
 /// mean resending all of them.
-pub(crate) fn compose(
+pub fn compose(
     base: Option<&Value>,
     payload: &Value,
     is_patch: bool,
@@ -93,7 +93,7 @@ pub(crate) fn compose(
 
 /// Every rule a stored page satisfies: the `page` preset's shape, then what a
 /// JSON Schema cannot say.
-pub(crate) fn validate(page: &Value) -> Result<(), String> {
+pub fn validate(page: &Value) -> Result<(), String> {
     // Ahead of the schema, so a malformed entry is refused with the rule it
     // breaks rather than a pattern mismatch.
     if page.pointer("/manifest/network").is_some() {
@@ -355,7 +355,7 @@ fn validate_writes(page: &Value) -> Result<(), String> {
 
 /// How a page's tab badge is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BadgeTone {
+pub enum BadgeTone {
     Neutral,
     Attention,
 }
@@ -372,7 +372,7 @@ impl BadgeTone {
 /// A page's badge: the number of rows of one of its own thread's tables that
 /// match a row filter, which the app shows beside the page's title.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PageBadge {
+pub struct PageBadge {
     /// The table, bare: the `<table>` of `cairn:~/db/<table>`.
     pub table: String,
     /// The filter as the row grammar's `where=` values (`COL=VALUE`,
@@ -401,7 +401,7 @@ impl PageBadge {
 const BADGE_SHAPE: &str = "a badge is {table: \"cairn:~/db/<table>\", where?: {column: value | null | {not: value | null}}, tone?: \"neutral\" | \"attention\"}, counting rows of one of the page's own thread's tables";
 
 /// The page's badge, when it declares one, or why its declaration is refused.
-pub(crate) fn page_badge(page: &Value) -> Option<Result<PageBadge, String>> {
+pub fn page_badge(page: &Value) -> Option<Result<PageBadge, String>> {
     page.get("badge").map(parse_badge)
 }
 

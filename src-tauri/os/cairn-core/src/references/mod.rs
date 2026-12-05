@@ -14,11 +14,11 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReferenceStatus {
-    pub(crate) name: String,
-    pub(crate) description: String,
-    pub(crate) reference_type: ReferenceType,
-    pub(crate) resolved_path: Option<String>,
-    pub(crate) exists: bool,
+    pub name: String,
+    pub description: String,
+    pub reference_type: ReferenceType,
+    pub resolved_path: Option<String>,
+    pub exists: bool,
 }
 
 /// A globally cloned reference (discovered by scanning the references directory).

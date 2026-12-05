@@ -51,7 +51,7 @@ impl Answerer {
 /// A `generated` payload as the door passes it on: its `answers` replaced
 /// by the operator's own answers to the caller's open generation
 /// ([`operator_answers`]), whatever the agent submitted.
-pub(crate) async fn stamp_operator_answers(
+pub async fn stamp_operator_answers(
     orch: &Orchestrator,
     caller_job: &str,
     generated: &Value,

@@ -28,5 +28,7 @@ pub async fn handle_read_issue_resource(
     {
         return crate::mcp::handlers::read::batch::RUN_LESS_HOST_READ_REFUSAL.to_string();
     }
-    crate::resources::read_cairn_resource(orch, request, &payload.uri).await
+    orch.resources()
+        .read_resource(orch, request, &payload.uri)
+        .await
 }

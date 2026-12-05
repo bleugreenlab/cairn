@@ -1,0 +1,93 @@
+[package]
+name = "cairn-resources"
+version.workspace = true
+edition = "2021"
+description = "The cairn:// resource surface: readers, writers and renderers above the engine"
+license = "BUSL-1.1"
+repository = "https://github.com/bleugreenlab/cairn"
+homepage = "https://cairn.computer"
+
+[dependencies]
+# The engine, reached through its unstable host-facing facade.
+cairn-core = { path = "../cairn-core", features = ["internal-api"] }
+cairn-attention = { path = "../cairn-attention" }
+cairn-workflow = { path = "../cairn-workflow" }
+cairn-config = { path = "../cairn-config" }
+cairn-models = { path = "../cairn-models" }
+cairn-inference = { path = "../cairn-inference" }
+cairn-channels = { path = "../cairn-channels" }
+cairn-platform = { path = "../cairn-platform" }
+cairn-packs = { path = "../cairn-packs" }
+cairn-checkenv = { path = "../cairn-checkenv" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["raw_value"] }
+uuid = { version = "1.0", features = ["v4", "v7", "serde"] }
+unigram = "0.2"
+tokio = { version = "1", features = ["time", "rt", "macros", "sync", "net", "process", "io-util"] }
+log = "0.4"
+tracing = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+url = "2"
+serde_yaml = "0.9"
+toml = "0.8"
+base64 = "0.22"
+sha2 = "0.10"
+futures-util = "0.3"
+async-trait = "0.1"
+# The moved lifecycle and restart tests drive a scripted stdin over a channel.
+crossbeam-channel = "0.5"
+cairn-common = { path = "../cairn-common" }
+cairn-uri = { path = "../cairn-uri" }
+cairn-tls = { path = "../cairn-tls" }
+cairn-tokenize = { path = "../cairn-tokenize" }
+cairn-web = { path = "../cairn-web" }
+globset = "0.4"
+tempfile = "3"
+cairn-symbols = { path = "../cairn-symbols" }
+cairn-analytics = { path = "../cairn-analytics" }
+cairn-codec = { path = "../cairn-codec" }
+cairn-vcs = { path = "../cairn-vcs" }
+cairn-db = { path = "../cairn-db" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+# The shared integration fixtures serve the executor relay over HTTP.
+axum = { version = "0.8", features = ["ws"] }
+# The pages surface tests probe the nested-sandbox headless renderer.
+cairn-sandbox = { path = "../cairn-sandbox" }
+# The embedded executor relaunches a test binary as its launch-broker helper.
+# The examples read transcript windows straight from the session layer.
+cairn-session = { path = "../cairn-session" }
+cairn-core = { path = "../cairn-core", features = ["internal-api", "test-utils"] }
+# Examples install the real identity; test binaries install the fixed test one.
+cairn-build-id = { path = "../cairn-build-id" }
+cairn-checkenv = { path = "../cairn-checkenv", features = ["test-utils"] }
+cairn-procmem = { path = "../cairn-procmem", features = ["test-utils"] }
+cairn-common = { path = "../cairn-common", features = ["test-utils"] }
+cairn-config = { path = "../cairn-config", features = ["test-utils"] }
+cairn-vcs = { path = "../cairn-vcs", features = ["test-utils"] }
+cairn-platform = { path = "../cairn-platform", features = ["test-utils"] }
+async-trait = "0.1"
+# Runs `cairn_common::test_seal` before `main` in each test binary.
+ctor = { version = "1", default-features = false }
+filetime = "0.2"
+mockall = "0.13"
+regex = "1"
+serde_json = "1.0"
+serial_test = "3"
+tempfile = "3"
+# `test-util` gives tests the pausable clock. A schedule whose whole job is to
+# decide WHEN work may run has to be asserted on a clock, not on a sleep.
+# `rt-multi-thread` is what lets a test stand up a runtime shaped like the one
+# the transport serves invokes on, which is where keychain reads actually run
+# (tests/main/keychain_runtime.rs).
+tokio = { version = "1", features = ["test-util", "rt-multi-thread"] }
+cairn-codec = { path = "../cairn-codec", features = ["test-utils"] }
+cairn-db = { path = "../cairn-db", features = ["test-utils"] }
+# SCM_RIGHTS, so a run test can hold a command's stdout from outside its tree.
+nix = { version = "0.29", features = ["signal", "socket", "uio"] }
+
+[features]
+test-utils = ["cairn-core/test-utils"]

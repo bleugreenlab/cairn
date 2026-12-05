@@ -616,7 +616,7 @@ struct CompletionAttempt {
 /// had chosen one: a refusal before launch, an interruption, or a request still
 /// running when its caller was released.
 #[derive(Debug, PartialEq)]
-pub(crate) struct AttemptFailure {
+pub struct AttemptFailure {
     pub(crate) error: ResponseError,
     pub(crate) account_id: Option<String>,
 }
@@ -963,7 +963,7 @@ async fn complete_definition(
 /// ([`crate::backends::launch::complete`]) after the workspace's own
 /// eligibility checks. Tests may substitute their own.
 fn completion_executor(orch: &Orchestrator) -> CompletionExecutor {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     if let Some(executor) = test_completion::executor_for(&orch.config_dir) {
         return executor;
     }
@@ -1705,24 +1705,24 @@ fn render_value(value: &Value) -> String {
 /// module, keyed by the orchestrator's config directory so concurrent tests
 /// cannot answer for each other. Keyed rather than task-local because callers
 /// such as a suspended `run` batch invoke from a task of their own.
-#[cfg(test)]
-pub(crate) mod test_completion {
+#[cfg(any(test, feature = "test-utils"))]
+pub mod test_completion {
     use super::CompletionExecutor;
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::sync::{LazyLock, Mutex};
 
-    static EXECUTORS: LazyLock<Mutex<HashMap<PathBuf, CompletionExecutor>>> =
+    pub static EXECUTORS: LazyLock<Mutex<HashMap<PathBuf, CompletionExecutor>>> =
         LazyLock::new(Default::default);
 
-    pub(crate) fn install(config_dir: &Path, executor: CompletionExecutor) {
+    pub fn install(config_dir: &Path, executor: CompletionExecutor) {
         EXECUTORS
             .lock()
             .unwrap()
             .insert(config_dir.to_path_buf(), executor);
     }
 
-    pub(super) fn executor_for(config_dir: &Path) -> Option<CompletionExecutor> {
+    pub fn executor_for(config_dir: &Path) -> Option<CompletionExecutor> {
         EXECUTORS.lock().unwrap().get(config_dir).cloned()
     }
 }
@@ -1747,6 +1747,7 @@ mod tests {
             Arc::new(DbState::new(Arc::new(local), search)),
             Arc::new(TestServicesBuilder::new().build()),
             temp.join("config"),
+            crate::resource_support::testing::port(),
         )
         .build()
     }

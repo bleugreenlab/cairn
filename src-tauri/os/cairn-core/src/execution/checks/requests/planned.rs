@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum WriteLanePhase {
+pub enum WriteLanePhase {
     Fixer,
     Convergence,
     Verifier,

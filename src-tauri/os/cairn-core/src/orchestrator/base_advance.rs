@@ -34,22 +34,20 @@ use cairn_db::turso::params;
 
 #[cfg(test)]
 mod admission_tests;
-#[cfg(test)]
-mod dismissal_tests;
-pub(crate) mod preparation;
+pub mod preparation;
 #[cfg(test)]
 mod publication_tests;
 #[cfg(test)]
 mod recovery_tests;
-pub(crate) mod regenerate;
+pub mod regenerate;
 #[cfg(test)]
 mod regenerate_tests;
-pub(crate) mod replay_comparisons;
-pub(crate) mod replay_cost;
+pub mod replay_comparisons;
+pub mod replay_cost;
 mod replay_requests;
 pub(crate) mod retirement;
 
-pub(crate) use replay_requests::{
+pub use replay_requests::{
     on_branch_hold_released, on_branch_hold_released_for_run, request_branch_replay,
     serve_pending_replay_requests, HEAL_REFUSED, HEAL_REPEAT_REFUSED, REPEAT_REFUSED,
 };
@@ -1390,40 +1388,40 @@ async fn merge_request_jobs_for_branch(
 /// A `run` batch whose durable suspension row is still open: the thing that
 /// holds a branch at the base-advance mutation boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct InflightRunBatch {
+pub struct InflightRunBatch {
     /// The job whose turn the batch parked. Not necessarily the node reading
     /// about it: child tasks share their parent's branch, so a child's batch
     /// holds the parent's branch too.
-    pub(crate) job_id: String,
+    pub job_id: String,
     /// That job's home URI, when it resolves: the batch's own address
     /// (`<holder>/batches/<n>`) sits under it.
-    pub(crate) holder: Option<String>,
+    pub holder: Option<String>,
     /// The batch's placement request, the internal key every lookup uses.
-    pub(crate) request_id: String,
+    pub request_id: String,
     /// The number its ledger row took within its job: its `batches/{n}`
     /// handle, resolved with the holder.
-    pub(crate) number: Option<u64>,
-    pub(crate) label: Option<String>,
+    pub number: Option<u64>,
+    pub label: Option<String>,
     /// When the batch parked its turn (Unix milliseconds). The batch itself
     /// started up to one synchronous window before that.
-    pub(crate) parked_at_ms: i64,
+    pub parked_at_ms: i64,
     /// Why no call waits for the batch any more, when it runs detached (its
     /// wait was abandoned, its run stopped, its carrier could not park it).
     /// `parked_at_ms` is then when it detached. The agent that stopped waiting
     /// is exactly the one that no longer knows the batch holds its branch, so
     /// the hold says so.
-    pub(crate) detached_because: Option<String>,
+    pub detached_because: Option<String>,
     /// Where the batch stands now, when this runner holds its task: the item
     /// running and for how long, or what it queues for. `None` for a batch
     /// this runner does not hold, and wherever the reader has no fleet to ask
     /// ([`Self::with_live_progress`]).
-    pub(crate) progress: Option<crate::mcp::handlers::run::detached::BatchProgress>,
+    pub progress: Option<crate::mcp::handlers::run::detached::BatchProgress>,
 }
 
 impl InflightRunBatch {
     /// ``run batch `REQUEST` ("LABEL") on cairn://p/…, parked since 2026-10-18 04:28 PDT;
     /// now running item 3 of 5 (`cargo nextest run`) for 14m 2s``
-    pub(crate) fn describe(&self) -> String {
+    pub fn describe(&self) -> String {
         self.describe_at(chrono::Utc::now().timestamp_millis())
     }
 
@@ -1466,7 +1464,7 @@ impl InflightRunBatch {
     }
 
     /// The capability behind every branch refusal, with its direct release.
-    pub(crate) fn hold_clause(&self) -> String {
+    pub fn hold_clause(&self) -> String {
         format!(
             "{}, which carries a commit_msg and may commit to this branch; cancel it with {}",
             self.describe(),
@@ -1487,7 +1485,7 @@ impl InflightRunBatch {
     }
 
     /// Fill in where the batch stands now, when this runner holds its task.
-    pub(crate) fn with_live_progress(mut self, orch: &crate::orchestrator::Orchestrator) -> Self {
+    pub fn with_live_progress(mut self, orch: &crate::orchestrator::Orchestrator) -> Self {
         self.progress = crate::mcp::handlers::run::detached::live_progress(orch, &self.request_id);
         self
     }
@@ -1563,7 +1561,7 @@ fn run_batch_from_detached(
 
 /// [`inflight_run_batch_except`] as job `job_id` sees it: within that job's
 /// project, its own batch first, nothing exempt. Read by views of the hold.
-pub(crate) async fn inflight_run_batch_on_branch(
+pub async fn inflight_run_batch_on_branch(
     db: &LocalDb,
     job_id: &str,
     branch: &str,
@@ -1725,11 +1723,7 @@ pub(crate) async fn inflight_run_batch_for_landing(
 /// Whether `job_id` and `other` are both on one live branch of one project:
 /// a node and the tasks that share its branch, which hold it together at the
 /// mutation boundary ([`inflight_run_batch_on_branch`]).
-pub(crate) async fn shares_live_branch(
-    db: &LocalDb,
-    job_id: &str,
-    other: &str,
-) -> Result<bool, String> {
+pub async fn shares_live_branch(db: &LocalDb, job_id: &str, other: &str) -> Result<bool, String> {
     let sql = format!(
         "SELECT EXISTS(
            SELECT 1 FROM jobs j JOIN jobs o ON o.project_id = j.project_id AND o.branch = j.branch
@@ -1747,7 +1741,7 @@ pub(crate) async fn shares_live_branch(
 /// nothing does any more, or that this could not be read. Shared by the rebase
 /// page and the replay request's answer so the two never describe the same
 /// hold differently.
-pub(crate) fn mutation_boundary_hold(batch: &Result<Option<InflightRunBatch>, String>) -> String {
+pub fn mutation_boundary_hold(batch: &Result<Option<InflightRunBatch>, String>) -> String {
     match batch {
         Ok(Some(batch)) => format!(
             "It is held by {}. \
@@ -1775,7 +1769,7 @@ pub(crate) fn mutation_boundary_hold(batch: &Result<Option<InflightRunBatch>, St
 
 /// The copy-paste cancel for a holding batch, or where to find it when its
 /// owner's home did not resolve.
-pub(crate) fn cancel_action(batch: &InflightRunBatch) -> String {
+pub fn cancel_action(batch: &InflightRunBatch) -> String {
     match batch.cancel_uri() {
         Some(uri) => format!(
             "`write({{changes:[{{target:\"{uri}\",mode:\"patch\",payload:{{action:\"cancel\"}}}}]}})`"
@@ -3183,7 +3177,7 @@ async fn take_origin_copy(
 /// nothing to merge and this is the ordinary fast-forward; when the store's
 /// contains origin's, the branch's next publication sends it. A merge that
 /// conflicts writes nothing and is reported with its paths.
-pub(crate) async fn merge_origin_into_branch(
+pub async fn merge_origin_into_branch(
     orch: &Orchestrator,
     project_id: &str,
     branch: &str,
@@ -4391,7 +4385,7 @@ async fn branch_is_project_default(db: &LocalDb, project_id: &str, branch: &str)
     }
 }
 
-pub(crate) async fn load_project_default_branch(
+pub async fn load_project_default_branch(
     db: &LocalDb,
     project_id: &str,
 ) -> Result<Option<String>, String> {
@@ -4426,7 +4420,7 @@ pub(crate) async fn load_project_default_branch(
 
 /// The git-backed checkout path for a project (the source of the jj-managed
 /// signal and the anchor for the shared jj store).
-pub(crate) async fn load_project_repo_path(
+pub async fn load_project_repo_path(
     dbs: &crate::db::DbState,
     project_id: &str,
 ) -> Result<Option<String>, String> {
@@ -4629,6 +4623,7 @@ mod tests {
             )),
             Arc::new(TestServicesBuilder::new().build()),
             root,
+            crate::resource_support::testing::port(),
         )
         .build();
 
@@ -4712,6 +4707,7 @@ mod tests {
             )),
             Arc::new(TestServicesBuilder::new().build()),
             root,
+            crate::resource_support::testing::port(),
         )
         .build();
 
@@ -4878,6 +4874,7 @@ mod tests {
             )),
             Arc::new(TestServicesBuilder::new().build()),
             root.clone(),
+            crate::resource_support::testing::port(),
         )
         .jj_binary_path(bin.clone())
         .build();
@@ -5311,7 +5308,13 @@ mod tests {
             Arc::new(SearchIndex::open_or_create(index_path).unwrap()),
         ));
         let services = Arc::new(TestServicesBuilder::new().with_git(git).build());
-        Orchestrator::builder(db_state, services, config_dir).build()
+        Orchestrator::builder(
+            db_state,
+            services,
+            config_dir,
+            crate::resource_support::testing::port(),
+        )
+        .build()
     }
 
     async fn seed_base_advance_fixture(db: &LocalDb) {
@@ -6336,6 +6339,7 @@ mod tests {
             )),
             Arc::new(TestServicesBuilder::new().with_git(git_client).build()),
             root.clone(),
+            crate::resource_support::testing::port(),
         )
         .jj_binary_path(bin.clone())
         .build();

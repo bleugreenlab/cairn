@@ -230,7 +230,7 @@ mod tests {
     use crate::backends::CompletionError;
     use crate::backends::{CompletionMessage, CompletionRole};
     use crate::orchestrator::launch_coverage_tests::config;
-    use crate::orchestrator::models::tests::bare_orchestrator;
+    use crate::orchestrator::models::testing::bare_orchestrator;
 
     const IMAGE_MODEL: &str = cairn_models::image::codex::CODEX_IMAGE_MODEL;
 

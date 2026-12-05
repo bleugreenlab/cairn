@@ -2,7 +2,7 @@
 ///
 /// Bounds belong to callers because a durable wait and a recurring schedule
 /// have different safe operating ranges.
-pub(crate) fn parse_duration_ms(value: &str) -> Result<u64, String> {
+pub fn parse_duration_ms(value: &str) -> Result<u64, String> {
     let unit_start = value
         .find(|c: char| !c.is_ascii_digit())
         .ok_or("duration needs ms, s, m, h, or d")?;

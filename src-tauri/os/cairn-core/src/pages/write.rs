@@ -110,8 +110,8 @@ fn gate_write_targets(
             ));
             continue;
         }
-        let resolved = if crate::resources::mutations::is_home_relative_target(target) {
-            match crate::resources::resolve_home_relative_against(&home, target) {
+        let resolved = if crate::resource_support::home::is_home_relative_target(target) {
+            match crate::resource_support::home::resolve_home_relative_against(&home, target) {
                 Some(resolved) => resolved,
                 None => {
                     refusals.push(format!(

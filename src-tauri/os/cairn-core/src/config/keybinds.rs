@@ -75,7 +75,7 @@ impl Modifier {
             Self::Shift => 3,
         }
     }
-    pub(crate) fn normalized_name(self) -> &'static str {
+    pub fn normalized_name(self) -> &'static str {
         match self {
             Self::Meta => "meta",
             Self::Ctrl => "ctrl",
@@ -88,9 +88,9 @@ impl Modifier {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct KeyStroke {
-    pub(crate) key: String,
+    pub key: String,
     #[serde(default)]
-    pub(crate) modifiers: Vec<Modifier>,
+    pub modifiers: Vec<Modifier>,
 }
 
 pub type KeySequence = Vec<KeyStroke>;
@@ -98,10 +98,10 @@ pub type KeySequence = Vec<KeyStroke>;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct KeybindCustomization {
-    pub(crate) action: String,
+    pub action: String,
     /// An empty sequence disables the action.
     #[serde(default)]
-    pub(crate) sequence: KeySequence,
+    pub sequence: KeySequence,
     #[serde(skip_serializing_if = "Option::is_none")]
     description: Option<String>,
 }
@@ -111,7 +111,7 @@ pub struct KeybindCustomization {
 pub struct KeybindsFile {
     version: u32,
     #[serde(default)]
-    pub(crate) keybinds: Vec<KeybindCustomization>,
+    pub keybinds: Vec<KeybindCustomization>,
 }
 
 impl Default for KeybindsFile {
@@ -160,11 +160,7 @@ struct V1Customization {
 }
 
 impl KeybindsFile {
-    pub(crate) fn set_keybind(
-        &mut self,
-        action: &str,
-        sequence: KeySequence,
-    ) -> Result<(), String> {
+    pub fn set_keybind(&mut self, action: &str, sequence: KeySequence) -> Result<(), String> {
         let mut candidate = self.clone();
         candidate.keybinds.retain(|item| item.action != action);
         candidate.keybinds.push(KeybindCustomization {
@@ -177,7 +173,7 @@ impl KeybindsFile {
         Ok(())
     }
 
-    pub(crate) fn remove_keybind(&mut self, action: &str) -> Result<(), String> {
+    pub fn remove_keybind(&mut self, action: &str) -> Result<(), String> {
         ensure_known_action(action)?;
         let mut candidate = self.clone();
         candidate.keybinds.retain(|item| item.action != action);
@@ -186,7 +182,7 @@ impl KeybindsFile {
         Ok(())
     }
 
-    pub(crate) fn reset(&mut self) {
+    pub fn reset(&mut self) {
         self.keybinds.clear();
         self.version = CURRENT_VERSION;
     }

@@ -38,26 +38,26 @@ pub(crate) fn install_test_session_backend(backend: Box<dyn backends::AgentBacke
     TEST_SESSION_BACKEND.with(|slot| *slot.borrow_mut() = Some(backend));
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 type TestSessionBackendFactory =
     std::sync::Arc<dyn Fn() -> Box<dyn backends::AgentBackend> + Send + Sync>;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 static ORCHESTRATOR_TEST_SESSION_BACKENDS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<usize, TestSessionBackendFactory>>,
 > = std::sync::LazyLock::new(Default::default);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 fn orchestrator_test_key(orch: &Orchestrator) -> usize {
     std::sync::Arc::as_ptr(&orch.db) as *const () as usize
 }
 
 /// Removes an orchestrator-scoped test backend when the test that installed it
 /// ends, so a later orchestrator allocated at the same address cannot inherit it.
-#[cfg(test)]
-pub(crate) struct OrchestratorTestSessionBackend(usize);
+#[cfg(any(test, feature = "test-utils"))]
+pub struct OrchestratorTestSessionBackend(usize);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 impl Drop for OrchestratorTestSessionBackend {
     fn drop(&mut self) {
         ORCHESTRATOR_TEST_SESSION_BACKENDS
@@ -73,8 +73,8 @@ impl Drop for OrchestratorTestSessionBackend {
 /// pool, which the thread-local injection above cannot reach. The factory is
 /// not consumed, so a duplicate start is still observed by the test backend
 /// instead of silently falling through to a real provider.
-#[cfg(test)]
-pub(crate) fn install_orchestrator_test_session_backend(
+#[cfg(any(test, feature = "test-utils"))]
+pub fn install_orchestrator_test_session_backend(
     orch: &Orchestrator,
     factory: impl Fn() -> Box<dyn backends::AgentBackend> + Send + Sync + 'static,
 ) -> OrchestratorTestSessionBackend {
@@ -87,14 +87,15 @@ pub(crate) fn install_orchestrator_test_session_backend(
 }
 
 fn backend_for_session(
-    #[cfg_attr(not(test), allow(unused_variables))] orch: &Orchestrator,
+    #[cfg_attr(not(any(test, feature = "test-utils")), allow(unused_variables))]
+    orch: &Orchestrator,
     name: Option<&str>,
 ) -> Box<dyn backends::AgentBackend> {
     #[cfg(test)]
     if let Some(backend) = TEST_SESSION_BACKEND.with(|slot| slot.borrow_mut().take()) {
         return backend;
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     {
         let factory = ORCHESTRATOR_TEST_SESSION_BACKENDS
             .lock()
@@ -1729,7 +1730,10 @@ fn build_messaging_context(
             .map(|msg| cairn_common::references::without_references_block(&msg.content))
             .collect::<Vec<_>>()
             .join("\n\n");
-        let references = crate::resources::references::references_block(&resolver, &cited).await;
+        let references = resolver
+            .resources()
+            .references_block(&resolver, &cited)
+            .await;
         Ok::<_, String>((peers, recent, references))
     })
     .unwrap_or_default();
@@ -3705,7 +3709,13 @@ mod tests {
             Arc::new(SearchIndex::open_or_create(index_path).unwrap()),
         ));
         let services = Arc::new(TestServicesBuilder::new().build());
-        Orchestrator::builder(db_state, services, config_dir).build()
+        Orchestrator::builder(
+            db_state,
+            services,
+            config_dir,
+            crate::resource_support::testing::port(),
+        )
+        .build()
     }
 
     /// Exercise session configuration as well as segment assembly: a renderer-only
@@ -4490,9 +4500,14 @@ mod tests {
         let services = orch.services.clone();
         let config_dir = orch.config_dir.clone();
         drop(orch);
-        let restarted = Orchestrator::builder(db_state, services, config_dir)
-            .credential_store(Some(loaded))
-            .build();
+        let restarted = Orchestrator::builder(
+            db_state,
+            services,
+            config_dir,
+            crate::resource_support::testing::port(),
+        )
+        .credential_store(Some(loaded))
+        .build();
         let launched_identity = Arc::new(std::sync::Mutex::new(None));
         TEST_SESSION_BACKEND.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(CapturingClaudeBackend {

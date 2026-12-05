@@ -91,7 +91,7 @@ async fn dispatch_pending_operation(
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub(crate) enum PendingOperation {
+pub enum PendingOperation {
     ContinueTool {
         operation_id: String,
         input_responses: serde_json::Value,
@@ -105,7 +105,7 @@ pub(crate) enum PendingOperation {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub(crate) struct McpContinuationState {
+pub struct McpContinuationState {
     pub server: String,
     pub session_key: String,
     /// The server's **authored** configuration, `${VAR}` references intact.
@@ -154,7 +154,7 @@ impl McpContinuationState {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct McpTaskCoordinates {
+pub struct McpTaskCoordinates {
     pub id: String,
     #[serde(default)]
     pub poll_interval_ms: u64,

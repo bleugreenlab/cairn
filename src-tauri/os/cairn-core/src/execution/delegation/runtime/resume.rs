@@ -1168,7 +1168,9 @@ fn resume_parent_after_task_settled(
                 &tool_result.run_id,
                 &tool_result.session_id,
                 &tool_result.tool_use_id,
-                crate::resources::mutations::BlockingResult::from(tool_result.content.clone()),
+                crate::resource_support::blocking::BlockingResult::from(
+                    tool_result.content.clone(),
+                ),
                 tool_result.is_error,
                 now,
                 Some(&resume.parent_turn_id),
@@ -1472,26 +1474,20 @@ mod tests {
     }
 }
 
-#[cfg(test)]
-pub(super) mod background_completion_tests {
-    use super::{
-        prepare_parent_for_delegated_wait, prepare_parent_for_delegated_wait_db,
-        resume_suspended_parent_after_task_completion,
-    };
-    use crate::agent_process::process::{GoalPauseOwner, RunHandle};
+/// Fixtures these tests share with the resource-surface tests in cairn-resources.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod background_completion_testing {
+
     use crate::db::DbState;
-    use crate::orchestrator::attention_push::{list_pending, stamp_delivered, Push, Wake};
+
     use crate::orchestrator::{Orchestrator, OrchestratorBuilder};
     use crate::services::testing::TestServicesBuilder;
     use crate::storage::{LocalDb, SearchIndex};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
-    const ANCHOR: &str = "T1";
-    const TASKS_KEY: &str = "tasks:T1";
+    pub const ANCHOR: &str = "T1";
 
-    pub(in crate::execution::delegation::runtime) fn test_orchestrator(
-        db: LocalDb,
-    ) -> Orchestrator {
+    pub fn test_orchestrator(db: LocalDb) -> Orchestrator {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.keep();
         let config_dir = root.join("config");
@@ -1514,14 +1510,19 @@ pub(super) mod background_completion_tests {
         let search_index = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
         let db_state = Arc::new(DbState::new(Arc::new(db), search_index));
         let services = Arc::new(TestServicesBuilder::new().build());
-        OrchestratorBuilder::new(db_state, services, config_dir)
-            .credential_store(credential_store)
-            .build()
+        OrchestratorBuilder::new(
+            db_state,
+            services,
+            config_dir,
+            crate::resource_support::testing::port(),
+        )
+        .credential_store(credential_store)
+        .build()
     }
 
     /// Execution snapshot JSON with one delegated packet per child, all anchored
     /// on `T1`. Each tuple is `(packet_id, child_job_id, background)`.
-    fn snapshot_json(children: &[(&str, &str, bool)]) -> String {
+    pub fn snapshot_json(children: &[(&str, &str, bool)]) -> String {
         let packets: Vec<serde_json::Value> = children
             .iter()
             .map(|(pid, cjob, bg)| {
@@ -1566,10 +1567,7 @@ pub(super) mod background_completion_tests {
     /// Seed a project/issue/execution, the spawning parent node `j-parent`, and a
     /// child job per packet. Each tuple is `(packet_id, child_job_id, background,
     /// child_status)`.
-    pub(in crate::execution::delegation::runtime) async fn seed(
-        db: &LocalDb,
-        children: &[(&str, &str, bool, &str)],
-    ) {
+    pub async fn seed(db: &LocalDb, children: &[(&str, &str, bool, &str)]) {
         db.execute_script(
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
@@ -1627,7 +1625,23 @@ pub(super) mod background_completion_tests {
             .unwrap();
         }
     }
+}
 
+#[cfg(test)]
+pub(super) mod background_completion_tests {
+    pub use super::background_completion_testing::*;
+    use super::{
+        prepare_parent_for_delegated_wait, prepare_parent_for_delegated_wait_db,
+        resume_suspended_parent_after_task_completion,
+    };
+    use crate::agent_process::process::{GoalPauseOwner, RunHandle};
+
+    use crate::orchestrator::attention_push::{list_pending, stamp_delivered, Push, Wake};
+    use crate::orchestrator::Orchestrator;
+
+    use crate::storage::LocalDb;
+    use std::sync::{Arc, Mutex};
+    const TASKS_KEY: &str = "tasks:T1";
     async fn set_job_status(db: &LocalDb, job_id: &str, status: &str) {
         let job_id = job_id.to_string();
         let status = status.to_string();
@@ -1646,11 +1660,9 @@ pub(super) mod background_completion_tests {
         .await
         .unwrap();
     }
-
     async fn parent_pushes(orch: &Orchestrator) -> Vec<Push> {
         list_pending(&orch.db.local, "j-parent").await.unwrap()
     }
-
     async fn state_of_turn(db: &LocalDb, turn_id: &str) -> String {
         db.query_opt_text(
             "SELECT state FROM turns WHERE id = ?1",
@@ -1660,19 +1672,16 @@ pub(super) mod background_completion_tests {
         .unwrap()
         .expect("turn exists")
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn blocking_task_wait_parks_then_unblocks_through_real_completion_launcher() {
         exercise_blocking_task_completion(None).await;
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn resumed_task_report_shaped_artifact_stays_opaque_and_preserves_write_metadata() {
         exercise_blocking_task_completion(Some(
             r#"{"applied":[],"blocking":{"text":"Delegated task 'inner' suspended; the parent run will resume from the real child result(s)."}}"#,
         )).await;
     }
-
     async fn exercise_blocking_task_completion(child_artifact: Option<&str>) {
         let db = crate::storage::migrated_test_db("delegated-wait-launcher.db").await;
         // The production specimen that escaped the prior regression: parking
@@ -1952,7 +1961,6 @@ pub(super) mod background_completion_tests {
             Some("native-thread")
         );
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn operator_stop_with_running_child_never_publishes_dependency_unblock() {
         let db = crate::storage::migrated_test_db("delegated-wait-operator-stop.db").await;
@@ -2015,7 +2023,6 @@ pub(super) mod background_completion_tests {
         assert_eq!(pushes[0].key, "tasks:T1:wait");
         assert_eq!(pushes[0].wake, Wake::Passive);
     }
-
     /// One background task settling pushes a single `tasks:` wake to the spawner,
     /// linked to the task artifact.
     #[tokio::test]
@@ -2036,7 +2043,6 @@ pub(super) mod background_completion_tests {
             pushes[0].content_ref
         );
     }
-
     /// A multi-task batch rides passively while siblings are still in flight and
     /// upgrades to exactly one wake when the last sibling settles.
     #[tokio::test]
@@ -2078,7 +2084,6 @@ pub(super) mod background_completion_tests {
         assert_eq!(pushes[0].key, TASKS_KEY);
         assert_eq!(pushes[0].wake, Wake::Wake);
     }
-
     /// Re-finalizing an already-settled, already-delivered batch creates no fresh
     /// push: the unchanged fingerprint guards against a double wake on recovery.
     #[tokio::test]
@@ -2097,7 +2102,6 @@ pub(super) mod background_completion_tests {
         resume_suspended_parent_after_task_completion(&orch, "j-c1").unwrap();
         assert!(parent_pushes(&orch).await.is_empty());
     }
-
     /// A child that settles `failed` still counts terminal and fires the wake.
     #[tokio::test]
     async fn failed_child_still_fires_completion_wake() {
@@ -2110,7 +2114,6 @@ pub(super) mod background_completion_tests {
         assert_eq!(pushes.len(), 1);
         assert_eq!(pushes[0].wake, Wake::Wake);
     }
-
     /// A child that settles `cancelled` likewise counts terminal and fires the
     /// wake — `refresh_packet_state` must map the cancelled job row to
     /// `DelegatedStatus::Cancelled`, or the batch never reaches terminal.
@@ -2125,7 +2128,6 @@ pub(super) mod background_completion_tests {
         assert_eq!(pushes.len(), 1);
         assert_eq!(pushes[0].wake, Wake::Wake);
     }
-
     /// A workflow's `agent()` calls are background packets parented on the
     /// workflow job. The script awaits each one through the task artifact's own
     /// long-poll, so a settled child must not leave a `tasks:` push for it: the
@@ -2164,7 +2166,6 @@ pub(super) mod background_completion_tests {
             "nothing resumed the workflow job"
         );
     }
-
     /// A non-background batch takes the blocking successor path and never creates
     /// a `tasks:` push.
     #[tokio::test]
@@ -2176,7 +2177,6 @@ pub(super) mod background_completion_tests {
         resume_suspended_parent_after_task_completion(&orch, "j-c1").unwrap();
         assert!(parent_pushes(&orch).await.is_empty());
     }
-
     /// A background task and a blocking task spawned in the same parent turn
     /// share the anchor but form separate batches: finalizing the background one
     /// wakes immediately as a batch of one, not held behind the still-running
@@ -2203,7 +2203,6 @@ pub(super) mod background_completion_tests {
         assert_eq!(pushes[0].key, TASKS_KEY);
         assert_eq!(pushes[0].wake, Wake::Wake);
     }
-
     /// Snapshot carrying a CallTool packet (`j-call`) and a TaskTool packet
     /// (`j-task`), so `is_call_child` can be checked against both origins.
     fn mixed_origin_snapshot() -> String {
@@ -2237,7 +2236,6 @@ pub(super) mod background_completion_tests {
         })
         .to_string()
     }
-
     /// `is_call_child` is true only for a job materialized from a CallTool
     /// packet; a TaskTool child and an unknown job are false (so the warm-path
     /// reaper never kills a resumable task or a job it cannot classify).

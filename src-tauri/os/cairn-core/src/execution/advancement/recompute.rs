@@ -432,9 +432,14 @@ mod artifact_present_tests {
         let db_state = Arc::new(DbState::new(Arc::new(db), search_index));
         let services = Arc::new(TestServicesBuilder::new().build());
         let (effect_tx, _effect_rx) = tokio::sync::mpsc::unbounded_channel();
-        let orch = OrchestratorBuilder::new(db_state, services, temp.path().join("config"))
-            .effect_tx(Some(effect_tx))
-            .build();
+        let orch = OrchestratorBuilder::new(
+            db_state,
+            services,
+            temp.path().join("config"),
+            crate::resource_support::testing::port(),
+        )
+        .effect_tx(Some(effect_tx))
+        .build();
 
         recompute_job(&orch, "j-review").unwrap();
 
@@ -1336,9 +1341,14 @@ mod warm_provider_run_tests {
         let db_state = Arc::new(DbState::new(Arc::new(db), search_index));
         let services = Arc::new(TestServicesBuilder::new().build());
         let (effect_tx, effect_rx) = tokio::sync::mpsc::unbounded_channel();
-        let orch = OrchestratorBuilder::new(db_state, services, dir.join("config"))
-            .effect_tx(Some(effect_tx))
-            .build();
+        let orch = OrchestratorBuilder::new(
+            db_state,
+            services,
+            dir.join("config"),
+            crate::resource_support::testing::port(),
+        )
+        .effect_tx(Some(effect_tx))
+        .build();
         (orch, effect_rx)
     }
 
@@ -1623,9 +1633,14 @@ mod resolution_edge_tests {
         let db_state = Arc::new(DbState::new(db, search));
         let services = Arc::new(TestServicesBuilder::new().build());
         let (effect_tx, effect_rx) = tokio::sync::mpsc::unbounded_channel();
-        let orch = OrchestratorBuilder::new(db_state, services, dir.join(format!("config-{name}")))
-            .effect_tx(Some(effect_tx))
-            .build();
+        let orch = OrchestratorBuilder::new(
+            db_state,
+            services,
+            dir.join(format!("config-{name}")),
+            crate::resource_support::testing::port(),
+        )
+        .effect_tx(Some(effect_tx))
+        .build();
         (orch, effect_rx)
     }
 

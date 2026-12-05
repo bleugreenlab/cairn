@@ -54,9 +54,9 @@ pub struct SkillMeta {
 /// Update parameters for `.meta.json` provenance.
 #[derive(Debug, Clone, Default)]
 pub struct SkillMetaUpdate {
-    pub(crate) updated_by: Option<String>,
-    pub(crate) source_issue: Option<String>,
-    pub(crate) source_run_id: Option<String>,
+    pub updated_by: Option<String>,
+    pub source_issue: Option<String>,
+    pub source_run_id: Option<String>,
 }
 
 /// Skill loaded from a directory.

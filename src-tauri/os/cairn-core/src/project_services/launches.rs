@@ -194,7 +194,7 @@ pub async fn record_gateway_spawn(
 
 /// The latest launch of `service_key` on `machine` since this runner started,
 /// as one line.
-pub(crate) fn latest_sentence(service_key: &str, machine: &str) -> Option<String> {
+pub fn latest_sentence(service_key: &str, machine: &str) -> Option<String> {
     latest_launches()
         .lock()
         .unwrap()
@@ -230,7 +230,7 @@ mod tests {
     /// confinement and, for the gateway, its session; the latest is named.
     #[tokio::test]
     async fn each_launch_is_recorded_on_its_path() {
-        let orch = crate::orchestrator::models::tests::seeded_orchestrator().await;
+        let orch = crate::orchestrator::models::testing::seeded_orchestrator().await;
         let set_by = cairn_config::fleet::SetBy {
             kind: cairn_config::fleet::SetByKind::Agent,
             principal: "cairn://p/cairn/1/1/builder".to_string(),

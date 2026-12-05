@@ -10476,6 +10476,12 @@ pub struct LearnedResourceEstimate {
 /// older peer exchanges the same requests and outcomes, only at a different
 /// local scheduling priority.
 ///
+/// cairn/8119 does not move the number. The runner's resource surface moves
+/// out of cairn-core into its own crate behind a port, and the executors
+/// renderer's `hold_remaining` and `duration_ms` move with the shared resource
+/// helpers byte for byte. No frame, variant, field or serialized value
+/// changes, so a runner talking to an older executor gets nothing wrong.
+///
 /// cairn/8148 does not move the number. The executor now records a Rust
 /// compile class's completion on a cell only when the command's output shows
 /// cargo ran (a `Compiling`, `Checking`, `Doc-tests` or `Finished` line), so a

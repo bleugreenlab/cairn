@@ -107,7 +107,7 @@ pub fn coarse_ago(at: i64, now: i64) -> String {
 }
 
 /// A post's first line, title first, cut to [`EXCERPT_CHARS`].
-pub(crate) fn excerpt(post: &Post) -> String {
+pub fn excerpt(post: &Post) -> String {
     let text = post
         .title
         .as_deref()

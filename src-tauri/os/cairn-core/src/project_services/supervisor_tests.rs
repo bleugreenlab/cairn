@@ -4,468 +4,18 @@
 //! serves a few methods, drains, crashes, and hangs on request, and records
 //! every frame the runner sends. The database, bearers, gate, and log are real.
 
+pub use super::testing::*;
 use super::*;
 use crate::mcp::types::McpCallbackRequest;
 use crate::project_services::authority::DelegatedScope;
-use crate::project_services::declaration::{package_from_files, ServiceListing};
 use crate::project_services::protocol::{CallerKind, Instrument};
 use crate::project_services::schedule;
-use std::sync::atomic::AtomicU64;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Boot {
-    Ready,
-    /// Exit as soon as `hello` arrives.
-    Exit,
-}
-
-#[derive(Default)]
-pub(crate) struct FakeHost {
-    launches: AtomicU64,
-    envs: StdMutex<Vec<Vec<(String, String)>>>,
-    next_boot: StdMutex<Option<Boot>>,
-    frames: StdMutex<Vec<Value>>,
-    /// Bumped by [`FakeHost::release_slow`]. A watch rather than a `Notify`:
-    /// each host loop keeps its own last-seen version, so a release sent while
-    /// the loop is handling a frame, or in the same poll as one, is still seen
-    /// on its next turn instead of being dropped with an unpolled `notified()`.
-    releases: watch::Sender<u64>,
-    /// Refusals the next launches answer, in order, before any launch starts.
-    refuse: StdMutex<VecDeque<LaunchError>>,
-    /// Refusals the next placements answer, in order, before any bearer is
-    /// minted, as a lease host refuses an acquisition.
-    refuse_placement: StdMutex<VecDeque<LaunchError>>,
-    /// Every native resident started, in order.
-    native_launches: StdMutex<Vec<NativeLaunchRecord>>,
-    /// Ends the latest native resident on a machine.
-    native_exits: StdMutex<HashMap<String, NativeExit>>,
-    /// Native residents that have exited, by machine.
-    native_ended: StdMutex<Vec<String>>,
-    /// What the next probes answer: JSON text, or a failure. `None` answers ready.
-    probe_answer: StdMutex<Option<Result<String, String>>>,
-    probes: AtomicU64,
-    /// The machines the supervisor sees, in place of the fleet's.
-    machines: StdMutex<Option<Vec<machine::MachineView>>>,
-    /// What the next `scripted` calls answer, in order: a failure with the
-    /// error code, or `None` for success.
-    scripted: StdMutex<VecDeque<Option<&'static str>>>,
-}
-
-/// Ends a native resident: (exit code, whether the executor was lost).
-type NativeExit = mpsc::UnboundedSender<(Option<i32>, bool)>;
-
-#[derive(Debug, Clone)]
-pub(crate) struct NativeLaunchRecord {
-    pub machine: String,
-    pub program: String,
-    pub args: Vec<String>,
-    pub env: Vec<(String, String)>,
-}
-
-impl FakeHost {
-    /// A native resident: echoes its stdin to its stdout, as a stand-in for
-    /// an MCP server, until it is killed or told to exit.
-    fn launch_native(self: &Arc<Self>, spec: &LaunchSpec) -> Result<HostProcess, LaunchError> {
-        let ServiceOwner::Pack { machine, .. } = &spec.owner else {
-            panic!("a native launch is a machine service's");
-        };
-        let native = spec
-            .native
-            .clone()
-            .expect("a native launch names its program");
-        self.native_launches
-            .lock()
-            .unwrap()
-            .push(NativeLaunchRecord {
-                machine: machine.clone(),
-                program: native.program,
-                args: native.args,
-                env: spec.env.clone(),
-            });
-        let (lines, mut input) = mpsc::unbounded_channel::<Option<Vec<u8>>>();
-        let (exit, mut exits) = mpsc::unbounded_channel::<(Option<i32>, bool)>();
-        self.native_exits
-            .lock()
-            .unwrap()
-            .insert(machine.clone(), exit);
-        let (events, receiver) = mpsc::unbounded_channel();
-        let (host, ended) = (self.clone(), machine.clone());
-        cairn_common::task::spawn(async move {
-            let (code, detail, executor_lost) = loop {
-                tokio::select! {
-                    line = input.recv() => match line {
-                        Some(Some(bytes)) => { let _ = events.send(HostEvent::Stdout(bytes)); }
-                        _ => break (None, "killed".to_string(), false),
-                    },
-                    exit = exits.recv() => {
-                        let (code, lost) = exit.unwrap_or((None, false));
-                        break (code, "the process exited".to_string(), lost);
-                    }
-                }
-            };
-            host.native_ended.lock().unwrap().push(ended);
-            let _ = events.send(HostEvent::Exited {
-                code,
-                detail,
-                executor_lost,
-            });
-        });
-        Ok(HostProcess {
-            input: Arc::new(FakeInput { lines }),
-            events: receiver,
-            executor: machine.clone(),
-        })
-    }
-}
-
-impl FakeHost {
-    /// Answer every `slow` call each live generation has parked by now; one
-    /// that arrives later waits for the next release.
-    pub(crate) fn release_slow(&self) {
-        self.releases.send_modify(|release| *release += 1);
-    }
-
-    pub(crate) fn frames_of(&self, kind: &str) -> Vec<Value> {
-        self.frames
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|frame| frame["type"] == kind)
-            .cloned()
-            .collect()
-    }
-}
-
-struct FakeInput {
-    lines: mpsc::UnboundedSender<Option<Vec<u8>>>,
-}
-
-#[async_trait]
-impl HostInput for FakeInput {
-    async fn write(&self, bytes: &[u8]) -> Result<(), String> {
-        self.lines
-            .send(Some(bytes.to_vec()))
-            .map_err(|_| "the fake process is gone".to_string())
-    }
-
-    async fn kill(&self) {
-        let _ = self.lines.send(None);
-    }
-}
-
-fn out(events: &mpsc::UnboundedSender<HostEvent>, frame: Value) {
-    let mut line = serde_json::to_vec(&frame).unwrap();
-    line.push(b'\n');
-    let _ = events.send(HostEvent::Stdout(line));
-}
-
-#[async_trait]
-impl ServiceHost for Arc<FakeHost> {
-    async fn callback(
-        &self,
-        orch: &Orchestrator,
-        _spec: &LaunchSpec,
-    ) -> Result<crate::fleet::residency::ResidentCallback, LaunchError> {
-        if let Some(refusal) = self.refuse_placement.lock().unwrap().pop_front() {
-            return Err(refusal);
-        }
-        Ok(crate::fleet::residency::ResidentCallback::Direct {
-            url: crate::fleet::residency::runner_callback_url(orch),
-        })
-    }
-
-    async fn launch(
-        &self,
-        _orch: &Orchestrator,
-        spec: &LaunchSpec,
-    ) -> Result<HostProcess, LaunchError> {
-        if let Some(refusal) = self.refuse.lock().unwrap().pop_front() {
-            return Err(refusal);
-        }
-        if spec.native.is_some() {
-            return self.launch_native(spec);
-        }
-        self.launches.fetch_add(1, Ordering::AcqRel);
-        self.envs.lock().unwrap().push(spec.env.clone());
-        let boot = self.next_boot.lock().unwrap().take().unwrap_or(Boot::Ready);
-        let generation = spec.generation;
-        let (lines, mut input) = mpsc::unbounded_channel::<Option<Vec<u8>>>();
-        let (events, receiver) = mpsc::unbounded_channel();
-        let host = self.clone();
-        let mut releases = self.releases.subscribe();
-        cairn_common::task::spawn(async move {
-            let mut slow: Vec<String> = Vec::new();
-            // Calls that answer only once they are cancelled, as a service
-            // that ignores cancellation and finishes anyway.
-            let mut lingering: Vec<Value> = Vec::new();
-            let mut draining = false;
-            let finish = |events: &mpsc::UnboundedSender<HostEvent>, code| {
-                let _ = events.send(HostEvent::Exited {
-                    code,
-                    detail: "the process exited".into(),
-                    executor_lost: false,
-                });
-            };
-            loop {
-                tokio::select! {
-                    line = input.recv() => {
-                        let Some(Some(bytes)) = line else {
-                            finish(&events, None);
-                            return;
-                        };
-                        let frame: Value = serde_json::from_slice(&bytes).unwrap();
-                        host.frames.lock().unwrap().push(frame.clone());
-                        let id = frame["id"].clone();
-                        match frame["type"].as_str().unwrap() {
-                            "hello" if boot == Boot::Exit => {
-                                let _ = events.send(HostEvent::Stderr(b"boot failed: syntax error\n".to_vec()));
-                                finish(&events, Some(1));
-                                return;
-                            }
-                            "hello" => out(&events, json!({"type": "ready", "methods": ["echo", "slow", "crash", "hang"]})),
-                            // As the SDK does: a draining service refuses new calls.
-                            "call" if draining => out(&events, json!({"type": "result", "id": id, "ok": false, "error": {"message": "the service is draining", "code": "draining"}})),
-                            "call" => match frame["method"].as_str().unwrap() {
-                                "echo" => out(&events, json!({"type": "result", "id": id, "ok": true, "value": {"params": frame["params"], "generation": generation}})),
-                                "slow" => slow.push(id.as_str().unwrap().to_string()),
-                                "crash" => {
-                                    let _ = events.send(HostEvent::Stderr(b"panic: on purpose\n".to_vec()));
-                                    finish(&events, Some(3));
-                                    return;
-                                }
-                                "hang" => {}
-                                "scripted" => match host.scripted.lock().unwrap().pop_front().flatten() {
-                                    None => out(&events, json!({"type": "result", "id": id, "ok": true, "value": {}})),
-                                    Some(code) => out(&events, json!({"type": "result", "id": id, "ok": false, "error": {"message": format!("scripted {code}"), "code": code}})),
-                                },
-                                "linger" => lingering.push(id),
-                                // What a real lease delivers when the machine
-                                // is lost and the service is placed elsewhere.
-                                "lose" => {
-                                    let _ = events.send(HostEvent::MachineLost {
-                                        executor_id: "pi1".into(),
-                                    });
-                                    let _ = events.send(HostEvent::Exited {
-                                        code: None,
-                                        detail: "its event stream closed".into(),
-                                        executor_lost: false,
-                                    });
-                                    return;
-                                }
-                                other => out(&events, json!({"type": "result", "id": id, "ok": false, "error": {"message": format!("no {other}"), "code": "unknown_method"}})),
-                            },
-                            "drain" => {
-                                draining = true;
-                                if slow.is_empty() {
-                                    out(&events, json!({"type": "drained"}));
-                                    finish(&events, Some(0));
-                                    return;
-                                }
-                            }
-                            "cancel" => {
-                                if let Some(at) = lingering.iter().position(|call| frame["id"] == *call) {
-                                    lingering.remove(at);
-                                    out(&events, json!({"type": "result", "id": id, "ok": true, "value": {"late": true}}));
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    Ok(()) = releases.changed() => {
-                        for id in slow.drain(..) {
-                            out(&events, json!({"type": "result", "id": id, "ok": true, "value": {"slow": true, "generation": generation}}));
-                        }
-                        if draining {
-                            out(&events, json!({"type": "drained"}));
-                            finish(&events, Some(0));
-                            return;
-                        }
-                    }
-                }
-            }
-        });
-        Ok(HostProcess {
-            input: Arc::new(FakeInput { lines }),
-            events: receiver,
-            executor: "fake".into(),
-        })
-    }
-
-    async fn probe(
-        &self,
-        _orch: &Orchestrator,
-        _spec: &LaunchSpec,
-        _program: &str,
-        _args: Vec<String>,
-        _timeout: Duration,
-    ) -> Result<ProbeOutput, String> {
-        self.probes.fetch_add(1, Ordering::AcqRel);
-        match self.probe_answer.lock().unwrap().clone() {
-            None => Ok(ProbeOutput {
-                stdout: br#"{"ready": true}"#.to_vec(),
-                stderr: Vec::new(),
-                exit_code: Some(0),
-            }),
-            Some(Ok(json)) => Ok(ProbeOutput {
-                stdout: json.into_bytes(),
-                stderr: Vec::new(),
-                exit_code: Some(0),
-            }),
-            Some(Err(error)) => Err(error),
-        }
-    }
-
-    fn machines(&self, orch: &Orchestrator) -> Vec<machine::MachineView> {
-        self.machines
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap_or_else(|| machine::attached_machines(orch))
-    }
-
-    async fn release(
-        &self,
-        _orch: &Orchestrator,
-        _project_id: &str,
-        _owner: &ServiceOwner,
-        _service: &str,
-    ) {
-    }
-}
-
-/// One package's files, by path.
-type PackageFiles = Vec<(String, Vec<u8>)>;
-
-/// Packages held in memory, editable mid-test.
-#[derive(Default)]
-pub(crate) struct FakeSource {
-    packages: RwLock<HashMap<String, PackageFiles>>,
-    /// An `on_demand` idle stop shorter than a manifest may declare, so a
-    /// test can watch one happen.
-    idle: StdMutex<Option<Duration>>,
-    /// A thread whose source reads wait until the test adds a permit.
-    held: StdMutex<Option<(String, Arc<tokio::sync::Semaphore>)>>,
-    /// The installed packs, in place of the workspace's.
-    packs: StdMutex<Vec<(String, Arc<dyn ServiceSource>)>>,
-}
-
-impl FakeSource {
-    fn build(&self, id: &str, files: PackageFiles) -> Result<ServicePackage, String> {
-        let mut package = package_from_files(id, files)?;
-        if let Some(idle) = *self.idle.lock().unwrap() {
-            if package.declaration.idle_stop_after.is_some() {
-                package.declaration.idle_stop_after = Some(idle);
-            }
-        }
-        Ok(package)
-    }
-}
-
-impl FakeSource {
-    pub(crate) fn put(&self, id: &str, manifest: &str, main: &str) {
-        self.packages.write().unwrap().insert(
-            id.into(),
-            vec![
-                ("service.yaml".into(), manifest.as_bytes().to_vec()),
-                ("main.ts".into(), main.as_bytes().to_vec()),
-            ],
-        );
-    }
-}
-
-impl ServiceSource for FakeSource {
-    fn revision(&self) -> &str {
-        "fake"
-    }
-
-    fn list(&self) -> Result<Vec<ServiceListing>, String> {
-        let packages = self.packages.read().unwrap();
-        let mut ids: Vec<&String> = packages.keys().collect();
-        ids.sort();
-        Ok(ids
-            .into_iter()
-            .map(|id| ServiceListing {
-                id: id.clone(),
-                declaration: self.build(id, packages[id].clone()).map(|p| p.declaration),
-            })
-            .collect())
-    }
-
-    fn package(&self, id: &str) -> Result<Option<ServicePackage>, String> {
-        self.packages
-            .read()
-            .unwrap()
-            .get(id)
-            .map(|files| self.build(id, files.clone()))
-            .transpose()
-    }
-}
-
-pub(crate) struct FakeProvider(pub(crate) Arc<FakeSource>);
-
-#[async_trait]
-impl SourceProvider for FakeProvider {
-    async fn open(
-        &self,
-        orch: &Orchestrator,
-        project_id: &str,
-        owner: &ServiceOwner,
-    ) -> Result<Arc<dyn ServiceSource>, String> {
-        let held = self
-            .0
-            .held
-            .lock()
-            .unwrap()
-            .as_ref()
-            .filter(|(thread, _)| owner.thread_id() == Some(thread.as_str()))
-            .map(|(_, gate)| gate.clone());
-        if let Some(gate) = held {
-            let _ = gate.acquire().await;
-        }
-        match owner {
-            ServiceOwner::Project => Ok(self.0.clone()),
-            // A thread's services come from the real store, so a test writes
-            // them the way a thread does.
-            ServiceOwner::Thread { .. } => OwnerSources.open(orch, project_id, owner).await,
-            ServiceOwner::Pack { pack, machine, .. } => {
-                machine::open_source(orch, self.packs(orch), pack, machine)
-            }
-        }
-    }
-
-    fn packs(&self, _orch: &Orchestrator) -> Vec<(String, Arc<dyn ServiceSource>)> {
-        self.0.packs.lock().unwrap().clone()
-    }
-}
-
-pub(crate) const ECHO: &str = "name: Echo\nlimits:\n  callTimeoutSeconds: 5\n";
-
 /// Echo for a slow call held open across a whole generation replacement
 /// (launching the next generation, draining this one, routing another call).
 /// A loaded runner stretches that past `ECHO`'s 5 s, and the call then fails
 /// `deadline` though the draining generation answered it; these tests are about
 /// the replacement, not the deadline, so the call gets the longest one allowed.
 const ECHO_THROUGH_REPLACEMENT: &str = "name: Echo\nlimits:\n  callTimeoutSeconds: 300\n";
-
-/// Install a scripted host and an in-memory source declaring `echo`.
-pub(crate) fn install_fakes(orch: &Orchestrator) -> (Arc<FakeHost>, Arc<FakeSource>) {
-    let host = Arc::new(FakeHost::default());
-    let source = Arc::new(FakeSource::default());
-    source.put("echo", ECHO, "serve({})");
-    orch.project_services.supervisor.install_for_test(
-        Arc::new(host.clone()),
-        Arc::new(FakeProvider(source.clone())),
-    );
-    (host, source)
-}
-
-struct Harness {
-    orch: Orchestrator,
-    host: Arc<FakeHost>,
-    source: Arc<FakeSource>,
-    _config: tempfile::TempDir,
-}
-
 async fn harness() -> Harness {
     let (orch, config) = crate::fleet::service_placement::tests::attached_orchestrator().await;
     crate::project_services::testing::seed_project(&orch.db.local).await;
@@ -483,7 +33,6 @@ async fn harness() -> Harness {
         _config: config,
     }
 }
-
 fn agent() -> CallerFrame {
     CallerFrame {
         kind: CallerKind::Agent,
@@ -496,7 +45,6 @@ fn agent() -> CallerFrame {
         instrument: None,
     }
 }
-
 fn page() -> CallerFrame {
     CallerFrame {
         kind: CallerKind::Page,
@@ -509,7 +57,6 @@ fn page() -> CallerFrame {
         }),
     }
 }
-
 fn request(service: &str, method: &str, caller: CallerFrame) -> CallRequest {
     CallRequest {
         project_id: "p".into(),
@@ -522,7 +69,6 @@ fn request(service: &str, method: &str, caller: CallerFrame) -> CallRequest {
         timeout: None,
     }
 }
-
 async fn eventually(what: &str, check: impl Fn() -> bool) {
     for _ in 0..500 {
         if check() {
@@ -532,7 +78,6 @@ async fn eventually(what: &str, check: impl Fn() -> bool) {
     }
     panic!("timed out waiting for {what}");
 }
-
 fn status(h: &Harness, service: &str) -> ServiceStatus {
     h.orch
         .project_services
@@ -540,7 +85,6 @@ fn status(h: &Harness, service: &str) -> ServiceStatus {
         .status("p", &ServiceOwner::Project, service)
         .expect("the service has a cell")
 }
-
 async fn log_texts(h: &Harness, service: &str) -> Vec<String> {
     crate::project_services::log::list(&h.orch.db.local, "p", "", service, None, None, Some(200))
         .await
@@ -549,18 +93,15 @@ async fn log_texts(h: &Harness, service: &str) -> Vec<String> {
         .map(|row| row.text)
         .collect()
 }
-
 fn local() -> crate::security::lease::LeaseAudience {
     crate::mcp::run_bearer::audience_for_host("127.0.0.1")
 }
-
 fn authority_of(frame: &Value) -> (String, String) {
     (
         frame["authority"]["runId"].as_str().unwrap().to_string(),
         frame["authority"]["token"].as_str().unwrap().to_string(),
     )
 }
-
 #[tokio::test]
 async fn a_call_starts_the_service_answers_and_revokes_its_bearer() {
     let h = harness().await;
@@ -588,7 +129,6 @@ async fn a_call_starts_the_service_answers_and_revokes_its_bearer() {
     );
     assert!(h.orch.project_services.runs.get(&run_id).is_none());
 }
-
 /// A service's credential speaks for its own standing run and nothing else:
 /// never the machine MCP secret, which accepts any run id its holder claims.
 #[tokio::test]
@@ -637,7 +177,6 @@ async fn a_service_holds_a_bearer_for_its_own_run_never_the_machine_secret() {
     .await;
     assert!(h.orch.run_bearers.verify(&credential, &local()).is_err());
 }
-
 /// A caller that goes away mid-call (a client timeout, a stopped agent) must
 /// not strand the call's delegated credential: the call runs to its own end.
 #[tokio::test]
@@ -665,14 +204,12 @@ async fn a_dropped_caller_still_ends_its_call_and_revokes_its_bearer() {
     ));
     assert_eq!(status(&h, "echo").pending_calls, 0);
 }
-
 /// A call's deadline starts once the service is serving, so delegation and
 /// admission spend it too: a deadline can pass before the frame is sent
 /// (nothing reaches the service) or after (the service is told to cancel).
 /// Both answer `deadline`; only the message names the phase.
 const DEADLINE_BEFORE_SEND: &str = "the call's deadline passed before it was sent";
 const DEADLINE_AFTER_SEND: &str = "did not finish within";
-
 fn calls_of(h: &Harness, method: &str) -> Vec<Value> {
     h.host
         .frames_of("call")
@@ -680,7 +217,6 @@ fn calls_of(h: &Harness, method: &str) -> Vec<Value> {
         .filter(|frame| frame["method"] == method)
         .collect()
 }
-
 /// The `method` call frame as the service received it. A call that ends
 /// before any such frame arrives never reached the service, and the panic
 /// says which phase its deadline passed in rather than leaving an empty
@@ -719,7 +255,6 @@ async fn dispatched(
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
-
 /// Every frame sent to `service` before this returns has been recorded: the
 /// fake host reads its input in order, so an answered call comes after them.
 async fn flush(h: &Harness, service: &str) {
@@ -727,7 +262,6 @@ async fn flush(h: &Harness, service: &str) {
         .await
         .unwrap();
 }
-
 /// A deadline that passes after the call frame was sent cancels the call in
 /// the service and revokes the bearer the frame carried. A service that
 /// answers anyway, or calls back with that bearer, is not heard.
@@ -785,7 +319,6 @@ async fn a_deadline_after_dispatch_cancels_the_call_and_revokes_its_bearer() {
         1
     );
 }
-
 /// A starved orchestrator fires its timers late while the wall clock runs on.
 /// A call still live there keeps a bearer the store accepts, however far past
 /// its deadline the clock has gone; ending the call is what ends the bearer.
@@ -820,7 +353,6 @@ async fn a_live_call_s_bearer_holds_past_its_deadline_until_its_run_ends() {
         Err(crate::mcp::run_bearer::BearerRefusal::Revoked { .. })
     ));
 }
-
 /// A call whose end never came is still bounded: past the backstop its
 /// bearer is refused as expired, though its run was never ended.
 #[tokio::test]
@@ -850,7 +382,6 @@ async fn a_call_bearer_past_its_backstop_is_refused_though_its_run_never_ended()
     h.host.release_slow();
     let _ = caller.await;
 }
-
 /// A runtime that stalls past a call's deadline wakes to the service's answer
 /// before its own timer. The service's write during the stall lands, and the
 /// call is recorded as the deadline it overran, not as what the service said.
@@ -880,7 +411,6 @@ async fn an_answer_taken_after_the_deadline_is_recorded_as_the_deadline() {
     assert_eq!(last.outcome, "deadline");
     assert!(last.ran_ms >= 1_000, "{last:?}");
 }
-
 #[test]
 fn an_answer_is_the_outcome_only_when_taken_by_the_deadline() {
     let deadline = Instant::now();
@@ -906,7 +436,6 @@ fn an_answer_is_the_outcome_only_when_taken_by_the_deadline() {
         "{overran:?}"
     );
 }
-
 /// A call's row says how long it waited to be served apart from how long it
 /// ran, so a slow placement is never read as a deadline that did not fire.
 #[tokio::test]
@@ -932,7 +461,6 @@ async fn a_call_row_carries_its_wait_and_its_run_apart() {
         "{row:?} within {total} ms"
     );
 }
-
 #[tokio::test]
 async fn a_crash_fails_pending_calls_then_restarts_at_the_next_generation() {
     let h = harness().await;
@@ -969,7 +497,6 @@ async fn a_crash_fails_pending_calls_then_restarts_at_the_next_generation() {
         "{log:?}"
     );
 }
-
 #[tokio::test]
 async fn five_crashes_inside_the_window_fail_the_service() {
     let h = harness().await;
@@ -995,7 +522,6 @@ async fn five_crashes_inside_the_window_fail_the_service() {
         .await
         .unwrap();
 }
-
 /// Entering `failed` stops the service and its schedule, so its owning thread
 /// is told, once per entry.
 #[tokio::test]
@@ -1034,7 +560,6 @@ async fn entering_failed_wakes_the_owning_thread() {
         .unwrap();
     assert!(notice.contains("crashed on purpose"), "{notice}");
 }
-
 #[tokio::test]
 async fn a_source_change_replaces_without_dropping_an_in_flight_call() {
     let h = harness().await;
@@ -1076,7 +601,6 @@ async fn a_source_change_replaces_without_dropping_an_in_flight_call() {
     assert_eq!(status(&h, "echo").generation, Some(2));
     assert_eq!(h.host.launches.load(Ordering::Acquire), 2);
 }
-
 /// The window the rolling replace must not fail a call in: a call chose
 /// generation 1, a replacement landed, and only then was the frame sent.
 #[tokio::test]
@@ -1133,7 +657,6 @@ async fn a_call_that_reaches_a_draining_generation_is_answered_by_the_new_one() 
     h.host.release_slow();
     assert!(in_flight.await.unwrap().is_ok());
 }
-
 #[tokio::test]
 async fn a_replacement_that_never_becomes_ready_keeps_the_old_generation() {
     let h = harness().await;
@@ -1152,7 +675,6 @@ async fn a_replacement_that_never_becomes_ready_keeps_the_old_generation() {
         .unwrap();
     assert_eq!(value["generation"], 1, "generation 1 keeps serving");
 }
-
 #[tokio::test]
 async fn outside_a_call_a_service_reaches_only_its_home_and_the_refusal_is_logged() {
     let h = harness().await;
@@ -1173,7 +695,6 @@ async fn outside_a_call_a_service_reaches_only_its_home_and_the_refusal_is_logge
         .await
         .expect("a standing read outside the home is refused");
 }
-
 #[tokio::test]
 async fn a_page_call_reaches_only_its_threads_database_and_its_refusals_are_logged() {
     let h = harness().await;
@@ -1233,7 +754,6 @@ async fn a_page_call_reaches_only_its_threads_database_and_its_refusals_are_logg
     h.host.release_slow();
     assert!(in_flight.await.unwrap().is_ok());
 }
-
 #[tokio::test]
 async fn an_undeclared_service_and_oversized_params_are_refused() {
     let h = harness().await;
@@ -1252,7 +772,6 @@ async fn an_undeclared_service_and_oversized_params_are_refused() {
     );
     assert_eq!(h.host.launches.load(Ordering::Acquire), 0);
 }
-
 #[tokio::test]
 async fn a_launch_service_starts_with_its_declaration_and_stops_with_its_removal() {
     let h = harness().await;
@@ -1274,18 +793,13 @@ async fn a_launch_service_starts_with_its_declaration_and_stops_with_its_removal
     assert_eq!(status(&h, "watcher").state, ServiceState::Stopped);
     assert_eq!(h.host.frames_of("drain").len(), 1);
 }
-
-// ---- Thread-owned services (cairn/5524) ----
-
 const TUTOR: &str = "cairn://p/cairn/spanish/services/tutor";
-
 fn spanish() -> ServiceOwner {
     ServiceOwner::Thread {
         id: "t-1".into(),
         name: "spanish".into(),
     }
 }
-
 fn tutor() -> ServiceRef {
     ServiceRef {
         project_id: "p".into(),
@@ -1294,7 +808,6 @@ fn tutor() -> ServiceRef {
         service: "tutor".into(),
     }
 }
-
 /// The scripted host with thread `spanish` (id `t-1`) and its session job.
 async fn thread_harness() -> Harness {
     let h = harness().await;
@@ -1317,7 +830,6 @@ async fn thread_harness() -> Harness {
         .unwrap();
     h
 }
-
 /// Write a version of `tutor` as `writer_job` would, then deploy it as the
 /// resource write does.
 async fn write_tutor(
@@ -1342,11 +854,9 @@ async fn write_tutor(
     .await?;
     Ok(deploy(&h.orch, &tutor(), "cairn://p/cairn/spanish").await)
 }
-
 fn main_ts(body: &str) -> Value {
     json!({"title": "Spanish tutor", "files": {"main.ts": body}})
 }
-
 fn thread_agent(acting_for: &str) -> CallerFrame {
     CallerFrame {
         kind: CallerKind::Agent,
@@ -1359,7 +869,6 @@ fn thread_agent(acting_for: &str) -> CallerFrame {
         instrument: None,
     }
 }
-
 fn thread_page() -> CallerFrame {
     CallerFrame {
         kind: CallerKind::Page,
@@ -1372,14 +881,12 @@ fn thread_page() -> CallerFrame {
         }),
     }
 }
-
 fn tutor_request(method: &str, caller: CallerFrame) -> CallRequest {
     CallRequest {
         owner: spanish(),
         ..request("tutor", method, caller)
     }
 }
-
 async fn tutor_log(h: &Harness) -> Vec<String> {
     crate::project_services::log::list(&h.orch.db.local, "p", "t-1", "tutor", None, None, Some(200))
         .await
@@ -1388,7 +895,6 @@ async fn tutor_log(h: &Harness) -> Vec<String> {
         .map(|row| row.text)
         .collect()
 }
-
 /// The write is the deploy: no call, no start, and the service is running.
 /// Its standing run acts under its own home beneath the thread.
 #[tokio::test]
@@ -1430,7 +936,6 @@ async fn a_thread_writes_a_service_and_the_write_starts_it() {
     .unwrap();
     assert_eq!(value["generation"], 1);
 }
-
 /// A version that never becomes ready leaves the previous generation
 /// serving, with the failure in `/status` and the process's stderr in `/log`.
 #[tokio::test]
@@ -1473,7 +978,6 @@ async fn a_boot_error_keeps_the_previous_generation_serving() {
     assert_eq!(fixed.state, ServiceState::Running);
     assert_eq!(fixed.generation, Some(3));
 }
-
 /// Only the owning thread writes its service, and only callers acting for
 /// that thread call it; a call's delegation is bounded to the owner's
 /// database, and a page's call runs code only as a page-call batch.
@@ -1584,7 +1088,6 @@ async fn a_thread_service_serves_only_its_thread_and_each_call_acts_for_it() {
     h.host.release_slow();
     assert!(in_flight.await.unwrap().is_ok());
 }
-
 /// An explicit stop outlasts a write: the new version waits for a start.
 #[tokio::test]
 async fn a_write_does_not_undo_an_explicit_stop() {
@@ -1618,9 +1121,6 @@ async fn a_write_does_not_undo_an_explicit_stop() {
     .unwrap();
     assert_eq!(value["generation"], 2);
 }
-
-// ---- Schedules and the idle stop (cairn/5611) ----
-
 /// The smallest scheduled service a thread can write: one file and one
 /// schedule entry; title, entry, start, limits, and env all default.
 fn scheduled(method: &str) -> Value {
@@ -1629,7 +1129,6 @@ fn scheduled(method: &str) -> Value {
         "manifest": {"schedule": [{"every": "5m", "method": method}]}
     })
 }
-
 async fn count(h: &Harness, sql: &str) -> i64 {
     h.orch
         .db
@@ -1641,7 +1140,6 @@ async fn count(h: &Harness, sql: &str) -> i64 {
         .parse()
         .unwrap()
 }
-
 /// A scheduled method is a call from its thread, made by the runner: it runs
 /// once per occurrence, writes the thread's own database and no other, is
 /// logged like any call, and starts no turn and wakes no one.
@@ -1764,7 +1262,6 @@ async fn a_scheduled_method_runs_as_its_thread_with_no_turn() {
         0
     );
 }
-
 /// A failing schedule tells its thread once, when the streak begins; later
 /// failures only log, and the streak's count is on the row `/status` reads.
 #[tokio::test]
@@ -1804,7 +1301,6 @@ async fn the_first_failure_of_a_streak_wakes_the_thread_and_the_next_does_not() 
         .as_deref()
         .is_some_and(|error| error.contains("unknown_method")));
 }
-
 /// `tutor` scheduled to call `scripted`, each occurrence answering the next of
 /// `outcomes`, with a session run for its notices to wake. Answers the first
 /// due occurrence.
@@ -1825,14 +1321,12 @@ async fn scripted_tutor(h: &Harness, outcomes: &[Option<&'static str>]) -> i64 {
         .unwrap();
     tutor_row(h).await.anchor_at
 }
-
 /// Run the occurrences from `first`, one per five-minute interval.
 async fn run_occurrences(h: &Harness, first: i64, from: usize, to: usize) {
     for n in from..to {
         assert_eq!(run_due(&h.orch, &tutor(), first + 300 * n as i64).await, 1);
     }
 }
-
 async fn streak_notices(h: &Harness) -> Vec<String> {
     use crate::storage::RowExt as _;
     h.orch
@@ -1846,7 +1340,6 @@ async fn streak_notices(h: &Harness) -> Vec<String> {
         .await
         .unwrap()
 }
-
 /// A known failure alternating with slow successes, as under a substrate
 /// incident, wakes the thread once per kind of failure rather than once per
 /// streak; the second notice names both kinds; the row counts every streak
@@ -1892,7 +1385,6 @@ async fn streaks_of_a_reported_kind_are_quiet_and_a_new_kind_is_news() {
         "every occurrence is still logged"
     );
 }
-
 /// The owner acting on the service ends the quiet window: an explicit
 /// restart, and a manifest-only rewrite, each make the next streak of a
 /// reported kind news again.
@@ -1935,7 +1427,6 @@ async fn an_owner_restart_or_rewrite_makes_the_next_streak_news() {
     run_occurrences(&h, first, 5, 7).await;
     assert_eq!(streak_notices(&h).await.len(), 3);
 }
-
 /// An explicit stop pauses a schedule rather than failing it.
 #[tokio::test]
 async fn a_stopped_service_skips_its_schedule() {
@@ -1959,7 +1450,6 @@ async fn a_stopped_service_skips_its_schedule() {
     assert_eq!(row.consecutive_failures, 0);
     assert_eq!(count(&h, "SELECT COUNT(*) FROM messages").await, 0);
 }
-
 /// Removing the schedule from the declaration removes its rows.
 #[tokio::test]
 async fn a_rewrite_without_the_schedule_drops_it() {
@@ -1975,11 +1465,7 @@ async fn a_rewrite_without_the_schedule_drops_it() {
         .unwrap()
         .is_empty());
 }
-
-// ---- Placement refusals ----
-
 const STREAK_NOTICES: &str = "SELECT COUNT(*) FROM messages WHERE content LIKE '%started failing%'";
-
 /// The refusal of a start the runner could not route to its executor, as the
 /// lease host answers it.
 fn unroutable() -> LaunchError {
@@ -1989,7 +1475,6 @@ fn unroutable() -> LaunchError {
             .into(),
     )
 }
-
 /// `tutor` scheduled to call `echo` every five minutes, written but with no
 /// process, so its occurrence's call is what starts it; and a session run, so
 /// a streak notice has a run to wake. Answers the due occurrence.
@@ -2036,14 +1521,12 @@ async fn scheduled_tutor_with_no_process(h: &Harness) -> i64 {
     .unwrap();
     tutor_row(h).await.anchor_at
 }
-
 async fn tutor_row(h: &Harness) -> ScheduleRow {
     schedule::list(&h.orch.db.local, "p", &spanish(), "tutor")
         .await
         .unwrap()
         .remove(0)
 }
-
 /// A start the substrate could not route says nothing about the service: the
 /// occurrence stays due, the log says it is retrying, `/status` shows it
 /// retrying, and the next recheck runs it, with no failure recorded and
@@ -2081,7 +1564,6 @@ async fn a_placement_refusal_is_retried_and_wakes_no_one() {
     assert_eq!(count(&h, "SELECT COUNT(*) FROM messages").await, 0);
     assert_eq!(count(&h, "SELECT COUNT(*) FROM attention_pushes").await, 0);
 }
-
 /// A substrate that refuses the first try and every retry is one the owner
 /// should hear about: the occurrence fails once, and the streak's one notice
 /// names the occurrence the refusals began at.
@@ -2129,7 +1611,6 @@ async fn a_placement_refused_through_every_retry_fails_once_and_wakes_the_thread
         .is_empty());
     assert!(h.host.frames_of("call").is_empty());
 }
-
 /// A substrate still refusing when the next occurrence comes due has been away
 /// a whole interval: that occurrence fails at once rather than retrying anew.
 #[tokio::test]
@@ -2148,7 +1629,6 @@ async fn a_placement_still_refused_at_the_next_occurrence_fails_it() {
     assert_eq!(row.last_fired_occurrence_at, Some(next));
     assert_eq!(count(&h, STREAK_NOTICES).await, 1);
 }
-
 /// A start that failed for any reason but the substrate's is the service's
 /// failure, exactly as before: settled at once, and the streak begins.
 #[tokio::test]
@@ -2175,7 +1655,6 @@ async fn a_launch_failure_of_the_service_fails_its_occurrence_at_once() {
         .placement_retries
         .is_empty());
 }
-
 /// The fleet's refusal to grant a residency at all, as the lease host answers
 /// it when the occurrence fires before the runner's executor has attached.
 fn ungranted() -> LaunchError {
@@ -2186,7 +1665,6 @@ fn ungranted() -> LaunchError {
             .into(),
     )
 }
-
 /// A residency refused before any process exists, for the fleet's reasons, is
 /// retried exactly as a start the substrate could not route: no failure, no
 /// streak, one retrying row, and the recheck makes the call.
@@ -2223,7 +1701,6 @@ async fn an_ungranted_residency_is_retried_and_wakes_no_one() {
     assert_eq!(count(&h, "SELECT COUNT(*) FROM messages").await, 0);
     assert_eq!(count(&h, "SELECT COUNT(*) FROM attention_pushes").await, 0);
 }
-
 /// A placement that refuses the service's own declaration is the service's
 /// failure: settled at once as `start_failed`, with no retry.
 #[tokio::test]
@@ -2254,9 +1731,6 @@ async fn a_placement_refusing_the_declaration_fails_its_occurrence_at_once() {
         .placement_retries
         .is_empty());
 }
-
-// ---- Runner start (cairn/5723) ----
-
 /// The schedule row once its occurrence has settled.
 async fn settled(h: &Harness, owner: &ServiceOwner, service: &str) -> ScheduleRow {
     for _ in 0..500 {
@@ -2271,7 +1745,6 @@ async fn settled(h: &Harness, owner: &ServiceOwner, service: &str) -> ScheduleRo
     }
     panic!("timed out waiting for {service}'s occurrence to settle");
 }
-
 /// Record `entries` as a predecessor runner did ten minutes ago, so a
 /// five-minute cadence has an occurrence due now.
 async fn recorded_earlier(
@@ -2291,7 +1764,6 @@ async fn recorded_earlier(
     .await
     .unwrap();
 }
-
 /// A thread's schedule runs from boot: with no project repository reconciled
 /// and no catch-up, the occurrence that fell due while no runner was up
 /// fires. The project pass that follows the catch-up leaves it serving.
@@ -2359,7 +1831,6 @@ async fn a_thread_schedule_fires_at_boot_without_the_catch_up() {
         0
     );
 }
-
 /// One owner's boot pass cannot finish (its source read never answers), and
 /// another owner's due occurrence still fires: boot applies each owner on its
 /// own and resumes schedules without waiting for any source. Once the held
@@ -2461,10 +1932,8 @@ async fn a_held_owner_at_boot_holds_neither_another_owners_schedule_nor_its_serv
     );
     assert_eq!(h.host.launches.load(Ordering::Acquire), 2);
 }
-
 const SCHEDULED_WATCHER: &str =
     "name: Watcher\nstart: launch\nschedule:\n  - every: 5m\n    method: echo\n";
-
 /// A project's schedule runs from boot too, but its due occurrence defers,
 /// unclaimed and logged once, until the project pass after the catch-up. That
 /// pass starts the `launch` service, runs the occurrence, and runs once.
@@ -2538,7 +2007,6 @@ async fn a_project_schedule_defers_until_the_project_pass_which_runs_once() {
     start_project_launch_services(&h.orch).await;
     assert_eq!(h.host.launches.load(Ordering::Acquire), 1);
 }
-
 /// A project whose checkout is gone is skipped by the project pass, and the
 /// source that would read it says which path is missing.
 #[tokio::test]
@@ -2571,7 +2039,6 @@ async fn a_missing_repository_is_named_and_its_project_skipped() {
         .status("p", &ServiceOwner::Project, "watcher")
         .is_none());
 }
-
 /// A `launch` service never idle-stops.
 #[tokio::test]
 async fn a_launch_service_never_idle_stops() {
@@ -2586,7 +2053,6 @@ async fn a_launch_service_never_idle_stops() {
     assert_eq!(status(&h, "watcher").state, ServiceState::Running);
     assert!(h.host.frames_of("drain").is_empty());
 }
-
 /// The owner scope is the owning thread's alone: the same tool target from
 /// that thread's page is refused.
 #[tokio::test]
@@ -2615,7 +2081,6 @@ async fn a_page_of_the_thread_gets_no_tool_targets() {
     h.host.release_slow();
     assert!(in_flight.await.unwrap().is_ok());
 }
-
 /// A scheduled method whose work would raise a prompt is refused at once,
 /// fails its call even though the method answered, and wakes the thread once
 /// per streak.
@@ -2684,22 +2149,16 @@ async fn a_prompt_from_a_scheduled_call_fails_closed_and_wakes_the_thread_once()
         assert_eq!(count(&h, notices).await, expected_notices);
     }
 }
-
-// Machine services: a pack's native service as cells of this supervisor.
-
 const PROBE_SHA: &str = "eb5765e715747caccda94ba30266d6d8616861bc9893ca152700546db938df54";
-
 fn native_manifest(transport: &str) -> String {
     format!(
         "name: Probe\nruntime: native\nplacement: per-machine\ntransport: {transport}\nargs: [serve]\nartifacts:\n  version: 1.0.0\n  prove: [--version]\n  targets:\n    x86_64-unknown-linux-gnu:\n      url: https://example.invalid/probe\n      sha256: {PROBE_SHA}\n      size: 10\n      executable: probe\nprobe:\n  args: [status]\n  every: 5m\n  ready: /ready\n  reason: [/reason]\n  waitingForOperator: [permission-denied]\n"
     )
 }
-
 struct MachineHarness {
     h: Harness,
     _pack: tempfile::TempDir,
 }
-
 fn view(name: &str) -> machine::MachineView {
     machine::MachineView {
         floors_service_residents: true,
@@ -2708,7 +2167,6 @@ fn view(name: &str) -> machine::MachineView {
         installed: Vec::new(),
     }
 }
-
 /// A pack `kit` declaring the native service `probe` (with `transport`), and
 /// the fake host seeing `machines` attached.
 async fn machine_harness(transport: &str, machines: &[&str]) -> MachineHarness {
@@ -2729,19 +2187,12 @@ async fn machine_harness(transport: &str, machines: &[&str]) -> MachineHarness {
     *h.host.machines.lock().unwrap() = Some(machines.iter().map(|name| view(name)).collect());
     MachineHarness { h, _pack: pack }
 }
-
-fn probe_key() -> cairn_config::fleet::MachineServiceKey {
-    "kit/probe".parse().unwrap()
-}
-
 const LINUX: &str = "x86_64-unknown-linux-gnu";
-
 /// [`native_manifest`] placed on the whole fleet: no probe.
 fn fleet_manifest() -> String {
     let probed = native_manifest("mcp-stdio");
     probed[..probed.find("probe:\n").unwrap()].replace("placement: per-machine", "placement: fleet")
 }
-
 /// A pack `kit` declaring the fleet service `probe`, and the fake host seeing
 /// `machines` attached.
 async fn fleet_harness(machines: Vec<machine::MachineView>) -> MachineHarness {
@@ -2762,7 +2213,6 @@ async fn fleet_harness(machines: Vec<machine::MachineView>) -> MachineHarness {
     *h.host.machines.lock().unwrap() = Some(machines);
     MachineHarness { h, _pack: pack }
 }
-
 /// `name` on `target`, reporting `outcome` for kit/probe at the declared sha.
 fn reporting(
     name: &str,
@@ -2782,7 +2232,6 @@ fn reporting(
         }],
     }
 }
-
 /// Lay the declared artifact down under the runner's home as the colocated
 /// executor would, marker last, and return its executable.
 fn install_on_host(h: &Harness) -> std::path::PathBuf {
@@ -2806,14 +2255,12 @@ fn install_on_host(h: &Harness) -> std::path::PathBuf {
     .unwrap();
     dir.join("probe")
 }
-
 fn fleet_instance(h: &Harness, machine: &str) -> machine::MachineServiceInstance {
     machine::instances(&h.orch, &probe_key())
         .into_iter()
         .find(|instance| instance.machine == machine)
         .unwrap_or_else(|| panic!("{machine} has a fleet instance"))
 }
-
 /// A fleet service is never a resident: applying starts nothing, so it has no
 /// cell and no lease anywhere.
 #[tokio::test]
@@ -2830,7 +2277,6 @@ async fn a_fleet_service_starts_no_resident() {
     assert!(machine_cell(&m.h, "local").is_none());
     assert!(machine_cell(&m.h, "fedora").is_none());
 }
-
 /// Each machine's state is its install report, with no cell; only the host
 /// serves MCP, and only a ready host carries what it launches.
 #[tokio::test]
@@ -2899,7 +2345,6 @@ async fn a_fleet_services_state_on_each_machine_is_its_install_report() {
         Some(program.to_string_lossy().into_owned())
     );
 }
-
 /// The host is always in the set, and without an install it is not ready,
 /// whatever another machine holds: an absent executor, or a directory the
 /// marker does not vouch for.
@@ -2931,7 +2376,6 @@ async fn the_host_is_ready_only_with_a_marked_install_or_an_override() {
         "the host's override wins over the managed path"
     );
 }
-
 /// Every machine the declaration ships for is served the artifact, with no
 /// selection; a machine it does not ship for, or one with an override, is not.
 #[tokio::test]
@@ -2963,23 +2407,6 @@ async fn a_fleet_service_is_served_to_every_machine_it_ships_for() {
         1
     );
 }
-
-/// Select `kit/probe` on `machine`, running the operator's binary there.
-fn select(h: &Harness, machine: &str) {
-    crate::config::settings::mutate_fleet(
-        &h.orch.config_dir,
-        |config| {
-            config.machine_services.select(
-                probe_key(),
-                machine,
-                cairn_config::fleet::MachineSelection::overriding("/opt/probe/bin/probe"),
-            )
-        },
-        |_| {},
-    )
-    .unwrap();
-}
-
 fn unselect(h: &Harness, machine: &str) {
     crate::config::settings::mutate_fleet(
         &h.orch.config_dir,
@@ -2988,14 +2415,12 @@ fn unselect(h: &Harness, machine: &str) {
     )
     .unwrap();
 }
-
 fn machine_cell(h: &Harness, machine: &str) -> Option<Arc<Cell>> {
     h.orch
         .project_services
         .supervisor
         .existing("", &ServiceOwner::pack("kit", machine), "probe")
 }
-
 fn launched_on(h: &Harness) -> Vec<String> {
     let mut machines: Vec<String> = h
         .host
@@ -3008,7 +2433,6 @@ fn launched_on(h: &Harness) -> Vec<String> {
     machines.sort();
     machines
 }
-
 fn instance_state(h: &Harness, machine: &str) -> machine::InstanceState {
     machine::instances(&h.orch, &probe_key())
         .into_iter()
@@ -3016,7 +2440,6 @@ fn instance_state(h: &Harness, machine: &str) -> machine::InstanceState {
         .expect("the machine is selected")
         .state
 }
-
 /// One resident per selected machine, and none on a machine the row does
 /// not select; and nothing of Cairn's reaches it.
 #[tokio::test]
@@ -3043,7 +2466,6 @@ async fn a_selection_of_two_machines_starts_one_resident_on_each() {
     machine::apply_machine_services(&m.h.orch, "test").await;
     assert_eq!(launched_on(&m.h).len(), 2);
 }
-
 #[tokio::test]
 async fn removing_a_selection_drains_and_forgets_the_cell() {
     let m = machine_harness("none", &["alpha", "beta"]).await;
@@ -3068,7 +2490,6 @@ async fn removing_a_selection_drains_and_forgets_the_cell() {
         .collect();
     assert_eq!(left, ["alpha"]);
 }
-
 /// A rename moves a machine's selections, and the next apply drains the old
 /// name's cell and starts the new name's; nothing waits for a restart.
 #[tokio::test]
@@ -3104,7 +2525,6 @@ async fn a_renamed_machine_drains_its_old_cell_and_serves_under_its_new_name() {
     assert_eq!(launched_on(&m.h), ["alpha", "delta"]);
     assert_eq!(instance_state(&m.h, "delta"), machine::InstanceState::Ready);
 }
-
 #[tokio::test]
 async fn a_selected_machine_that_is_away_starts_when_it_attaches() {
     let m = machine_harness("none", &["alpha"]).await;
@@ -3143,7 +2563,6 @@ async fn a_selected_machine_that_is_away_starts_when_it_attaches() {
         machine::InstanceState::MachineAbsent
     );
 }
-
 #[tokio::test]
 async fn a_machine_service_backs_off_and_fails_like_any_service() {
     let m = machine_harness("none", &["alpha"]).await;
@@ -3240,7 +2659,6 @@ async fn a_probe_that_does_not_answer_degrades_without_a_crash() {
         "{waiting:?}"
     );
 }
-
 /// Open windows learn of a transition once, and of nothing when nothing moved.
 #[tokio::test]
 async fn a_state_change_is_announced_once_and_an_unchanged_probe_not_at_all() {
@@ -3278,7 +2696,6 @@ async fn a_state_change_is_announced_once_and_an_unchanged_probe_not_at_all() {
     assert!(settle(&m.h.orch, &cell), "ready to waiting is a change");
     assert!(!settle(&m.h.orch, &cell), "and it is announced once");
 }
-
 #[tokio::test]
 async fn a_declaration_without_a_size_fails_naming_it() {
     let m = machine_harness("none", &["alpha"]).await;
@@ -3293,7 +2710,6 @@ async fn a_declaration_without_a_size_fails_naming_it() {
         panic!("{:?}", instance_state(&m.h, "alpha"));
     };
 }
-
 #[tokio::test]
 async fn a_native_resident_whose_first_probe_fails_does_not_boot() {
     let m = machine_harness("none", &["alpha"]).await;
@@ -3308,7 +2724,6 @@ async fn a_native_resident_whose_first_probe_fails_does_not_boot() {
         "a resident that cannot start backs off rather than retrying hot"
     );
 }
-
 #[tokio::test]
 async fn a_machine_service_is_not_called_as_a_service() {
     let m = machine_harness("none", &["alpha"]).await;
@@ -3323,7 +2738,6 @@ async fn a_machine_service_is_not_called_as_a_service() {
     .unwrap_err();
     assert_eq!(error.code, "not_callable");
 }
-
 /// One facade per instance, owned by its cell: a second claimant on one
 /// instance's lease is the herd CAIRN-4205 found.
 #[tokio::test]
@@ -3361,10 +2775,6 @@ async fn an_instance_keeps_one_facade_and_each_connection_gets_a_fresh_process()
         "letting a resident go is not a crash"
     );
 }
-
-// Machine services as MCP servers: `cairn://mcp/<server>/<tool>` routed to one
-// machine's resident by the batch's executor selector.
-
 /// A gateway that answers every placed call at once and records which
 /// machine's facade each one went to, with the bound it was handed.
 #[derive(Default)]
@@ -3378,16 +2788,13 @@ struct PlacedCalls {
     /// cancels the request at a real resident.
     abandoned: std::sync::atomic::AtomicBool,
 }
-
 impl PlacedCalls {
     fn calls(&self) -> Vec<(String, String, Option<u32>)> {
         self.calls.lock().unwrap().clone()
     }
 }
-
 /// Marks its call abandoned when dropped before it is disarmed.
 struct Unanswered<'a>(&'a std::sync::atomic::AtomicBool, bool);
-
 impl Drop for Unanswered<'_> {
     fn drop(&mut self) {
         if !self.1 {
@@ -3395,7 +2802,6 @@ impl Drop for Unanswered<'_> {
         }
     }
 }
-
 #[async_trait::async_trait]
 impl crate::mcp::gateway::McpGateway for PlacedCalls {
     async fn call_placed_tool_once(
@@ -3462,7 +2868,6 @@ impl crate::mcp::gateway::McpGateway for PlacedCalls {
     }
     async fn close_session(&self, _: &str) {}
 }
-
 /// The pack `kit`, installed in the workspace from a bundle, shipping the
 /// MCP-speaking service `probe` and the machine-service entry `probe-mcp`
 /// that reaches it, selected and running on each of `serving`.
@@ -3508,7 +2913,6 @@ async fn served_harness(
     }
     (m, resources, gateway)
 }
-
 /// The text of a `run` call's envelope.
 async fn run_batch(h: &Harness, payload: Value) -> String {
     let envelope = crate::mcp::handlers::run::handle_run(
@@ -3525,7 +2929,6 @@ async fn run_batch(h: &Harness, payload: Value) -> String {
         .and_then(|value| value["text"].as_str().map(str::to_string))
         .unwrap_or(envelope)
 }
-
 #[tokio::test]
 async fn one_serving_machine_takes_a_call_with_no_selector() {
     let (m, _resources, gateway) = served_harness(&["alpha", "beta"], &["alpha"]).await;
@@ -3546,7 +2949,6 @@ async fn one_serving_machine_takes_a_call_with_no_selector() {
         )]
     );
 }
-
 /// Two serving machines and no selector: refused naming both, and nothing
 /// reaches either resident, not even the items the refusal would not need.
 #[tokio::test]
@@ -3576,7 +2978,6 @@ async fn several_serving_machines_and_no_selector_run_nothing() {
     let machines: Vec<String> = gateway.calls().into_iter().map(|call| call.0).collect();
     assert_eq!(machines, ["kit/probe@beta", "kit/probe@beta"]);
 }
-
 #[tokio::test]
 async fn a_selector_naming_a_machine_that_does_not_serve_is_refused_naming_those_that_do() {
     let (m, _resources, gateway) = served_harness(&["alpha", "beta"], &["alpha"]).await;
@@ -3604,7 +3005,6 @@ async fn a_selector_naming_a_machine_that_does_not_serve_is_refused_naming_those
     .await;
     assert!(gateway.calls().is_empty());
 }
-
 /// A call to a server no machine serves reaches no resident.
 #[tokio::test]
 async fn a_machine_service_with_no_serving_machine_reads_and_refuses_by_machine() {
@@ -3617,7 +3017,6 @@ async fn a_machine_service_with_no_serving_machine_reads_and_refuses_by_machine(
     .await;
     assert!(gateway.calls().is_empty());
 }
-
 /// Option A of cairn/5991: a machine-service call declared longer than the
 /// synchronous window parks its batch, keeps running on the resident while the
 /// turn is parked, and the parked call resumes with its result. It is never
@@ -3674,7 +3073,6 @@ async fn a_long_machine_service_call_parks_and_resumes_with_its_result() {
         )]
     );
 }
-
 /// A machine waiting for its operator has its resident up, so a call that
 /// names it reaches it (Axon's `permit`, which asks for the grant). It never
 /// serves a call that does not name it.
@@ -3715,7 +3113,6 @@ async fn a_machine_waiting_for_its_operator_takes_a_call_that_names_it() {
         "{named}"
     );
 }
-
 /// An `on_demand` service with no call for its idle stop is stopped, not
 /// stickily, and the next call starts it again; a call in flight holds it.
 #[tokio::test]
@@ -3758,7 +3155,6 @@ async fn an_idle_on_demand_service_stops_and_the_next_call_starts_it() {
     assert_eq!(value["generation"], 2, "the next call boots it again");
     assert_eq!(h.host.launches.load(Ordering::Acquire), 2);
 }
-
 /// A deadline that passes while the call waits for a place in the service's
 /// concurrency gate sends nothing (no call, so nothing to cancel) and still
 /// ends the delegated run minted for it, bearer and all.
@@ -3857,7 +3253,6 @@ async fn a_deadline_before_dispatch_sends_nothing_and_ends_its_delegation() {
         1
     );
 }
-
 #[tokio::test]
 async fn calls_past_concurrency_and_queue_are_busy() {
     let h = harness().await;
@@ -3891,7 +3286,6 @@ async fn calls_past_concurrency_and_queue_are_busy() {
         assert!(call.await.unwrap().is_ok());
     }
 }
-
 #[tokio::test]
 async fn a_stop_is_sticky_until_a_start() {
     let h = harness().await;
@@ -3931,7 +3325,6 @@ async fn a_stop_is_sticky_until_a_start() {
         .await
         .is_ok());
 }
-
 async fn eventually_frame(h: &Harness, method: &str) -> Value {
     eventually("the call frame", || !calls_of(h, method).is_empty()).await;
     calls_of(h, method).remove(0)

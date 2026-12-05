@@ -3135,6 +3135,7 @@ mod tests {
             Arc::new(DbState::new(db.clone(), search)),
             Arc::new(TestServicesBuilder::new().build()),
             root.join("config"),
+            crate::resource_support::testing::port(),
         )
         .boot_at(0)
         .warm_gc(warm_gc)
@@ -3187,10 +3188,15 @@ mod tests {
         let services = orch.services.clone();
         let credentials = orch.get_credential_store();
         drop(orch);
-        let orch = Orchestrator::builder(db, services, config.path().to_path_buf())
-            .credential_store(credentials)
-            .boot_at(0)
-            .build();
+        let orch = Orchestrator::builder(
+            db,
+            services,
+            config.path().to_path_buf(),
+            crate::resource_support::testing::port(),
+        )
+        .credential_store(credentials)
+        .boot_at(0)
+        .build();
         // Supply disappears after preparation and a runner restart. Promotion
         // must use the durable snapshot, not the enqueuer's in-memory context.
         orch.record_account_health(

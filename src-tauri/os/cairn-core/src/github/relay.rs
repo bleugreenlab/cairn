@@ -476,6 +476,7 @@ mod tests {
                     .build(),
             ),
             temp.join("config"),
+            crate::resource_support::testing::port(),
         )
         .build();
         (orch, db)
@@ -638,6 +639,7 @@ mod tests {
                     .build(),
             ),
             temp.join("config"),
+            crate::resource_support::testing::port(),
         )
         .build();
 

@@ -217,14 +217,14 @@ pub async fn blocked_on_output(
     .await
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+/// Fixtures this module's tests share with other modules' and crates' tests.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing {
     use super::*;
-    use crate::execution::approvals::tests::{query_plan, steps_reaching};
 
     /// A planner node whose `context-out` feeds a `plan` artifact under a
     /// `user` confirm policy: the shape of every Plan recipe.
-    pub(crate) fn planner_snapshot_json() -> String {
+    pub fn planner_snapshot_json() -> String {
         serde_json::json!({
             "recipe": {
                 "id": "r", "name": "R", "description": null, "trigger": "manual",
@@ -249,7 +249,7 @@ pub(crate) mod tests {
     /// `e-{issue_id}` holding the planner job `job_id`, stored `blocked`, whose
     /// one work turn completed at `ended_at` without writing its plan. The
     /// project row is created when it does not exist.
-    pub(crate) async fn seed_blocked_planner(
+    pub async fn seed_blocked_planner(
         db: &LocalDb,
         issue_id: &str,
         number: i64,
@@ -304,19 +304,23 @@ pub(crate) mod tests {
         .await
         .unwrap();
     }
+}
 
+#[cfg(test)]
+pub(crate) mod tests {
+    pub use super::testing::*;
+    use super::*;
+    use crate::execution::approvals::testing::{query_plan, steps_reaching};
     async fn fixture(name: &str) -> LocalDb {
         let db = crate::storage::migrated_test_db(name).await;
         seed_blocked_planner(&db, "i4", 4, "j-plan", 500).await;
         db
     }
-
     async fn listed(db: &LocalDb) -> Vec<BlockedOnOutput> {
         blocked_on_output(db, ApprovalScope::Issues(vec!["i4".into()]))
             .await
             .unwrap()
     }
-
     #[tokio::test]
     async fn a_planner_whose_turn_ended_without_its_plan_is_listed() {
         let db = fixture("missing-output-listed.db").await;
@@ -343,7 +347,6 @@ pub(crate) mod tests {
             assert_eq!(blocked_on_output(&db, scope).await.unwrap(), blocked);
         }
     }
-
     /// A truncated turn owes its output as a completed one does.
     #[tokio::test]
     async fn a_truncated_turn_without_its_plan_is_listed() {
@@ -357,7 +360,6 @@ pub(crate) mod tests {
         let blocked = listed(&db).await;
         assert_eq!(blocked.len(), 1, "{blocked:#?}");
     }
-
     #[tokio::test]
     async fn nothing_is_listed_once_the_job_is_not_blocked_on_its_output() {
         let cases: [(&str, &str); 8] = [
@@ -397,7 +399,6 @@ pub(crate) mod tests {
             assert!(listed(&db).await.is_empty(), "{case}");
         }
     }
-
     #[tokio::test]
     async fn a_malformed_snapshot_skips_only_its_own_job() {
         let db = fixture("missing-output-malformed.db").await;
@@ -419,7 +420,6 @@ pub(crate) mod tests {
             vec!["j-plan"]
         );
     }
-
     /// The candidate read runs on every census and notification rebuild, so it
     /// seeks blocked jobs and never walks `jobs`, and reads executions only
     /// through the covering hold-facts index, never a snapshot-carrying row.

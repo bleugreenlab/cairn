@@ -42,8 +42,8 @@ pub(crate) async fn gate_owner_for_child_conn(
 /// resolver finds, as its job (a thread as its current session, or
 /// `thread:<id>` when it has none). Tests restate the old watcher list as
 /// this set.
-#[cfg(test)]
-pub(crate) async fn issue_watchers(
+#[cfg(any(test, feature = "test-utils"))]
+pub async fn issue_watchers(
     db: &crate::storage::LocalDb,
     issue_uri: &str,
 ) -> Result<Vec<String>, String> {
@@ -72,8 +72,8 @@ pub(crate) async fn issue_watchers(
 
 /// Everyone an issue-sourced fact of `fact_kind` reaches, as the resolver
 /// derives them for an issue push: the set, the levels and the reasons.
-#[cfg(test)]
-pub(crate) async fn issue_recipients(
+#[cfg(any(test, feature = "test-utils"))]
+pub async fn issue_recipients(
     db: &crate::storage::LocalDb,
     issue_uri: &str,
     fact_kind: &str,

@@ -10,7 +10,7 @@
 //! queued-direct injection paths (Claude `additionalContext` hook +
 //! tool-result augmentation) — see CAIRN-1196.
 
-pub(crate) use cairn_attention::direct::{
+pub use cairn_attention::direct::{
     direct_wake_for_urgency, insert_system_direct_push_conn,
     insert_system_direct_push_with_key_conn,
 };
@@ -181,7 +181,7 @@ pub fn latest_run_for_job(db: &LocalDb, job_id: &str) -> Option<String> {
         .flatten()
 }
 
-pub(crate) async fn latest_run_for_job_async(
+pub async fn latest_run_for_job_async(
     db: &LocalDb,
     job_id: &str,
 ) -> Result<Option<String>, String> {
@@ -858,7 +858,7 @@ impl Hold {
 
 /// What holds this job from taking a turn, or `None` when nothing of its own
 /// does (it is idle, mid-turn, or its read failed).
-pub(crate) async fn describe_hold(db: &LocalDb, job_id: &str) -> Option<Hold> {
+pub async fn describe_hold(db: &LocalDb, job_id: &str) -> Option<Hold> {
     use crate::models::TurnYieldReason;
     // A refused launch owns no yielded head, so it is asked first.
     if let Some(hold) = crate::orchestrator::wakes::active_supply_hold(db, job_id)
@@ -1008,7 +1008,7 @@ async fn node_uri_for_job_conn(
 }
 
 /// The id of the one system direct a given idempotency key may ever insert.
-pub(crate) fn system_direct_once_message_id(idempotency_key: &str) -> String {
+pub fn system_direct_once_message_id(idempotency_key: &str) -> String {
     format!("reconcile:{idempotency_key}")
 }
 
@@ -1082,8 +1082,8 @@ pub(crate) async fn insert_system_direct_push_once_conn(
 /// at drain). The wake level follows the urgency: `Interrupt` for interrupt,
 /// `Passive` for a passive (ride-along) urgency, else `Wake`. Returns the
 /// effective wake so the caller decides whether to nudge.
-#[cfg(test)]
-pub(crate) fn enqueue_direct_push_with_operator_trigger(
+#[cfg(any(test, feature = "test-utils"))]
+pub fn enqueue_direct_push_with_operator_trigger(
     orch: &Orchestrator,
     recipient_job_id: &str,
     message_id: &str,
@@ -1662,7 +1662,7 @@ fn flush_on_idle(orch: &Orchestrator, run_id: &str) -> Result<FlushOutcome, Stri
 
 /// Which direct message is waking a job, so a wait it ends can say so.
 #[derive(Debug, Clone)]
-pub(crate) struct DirectMessageRef {
+pub struct DirectMessageRef {
     /// The sender's node URI, or its name when it has none.
     pub(crate) from: String,
     pub(crate) message_id: String,
@@ -1764,7 +1764,7 @@ pub fn nudge_job_for_urgency(
 /// still holds, and the operator's Stop does not come through here.
 ///
 /// [`steer_park_for_waiting_escalation`]: crate::messages::delivery::steer_park_for_waiting_escalation
-pub(crate) fn nudge_for_direct_message(
+pub fn nudge_for_direct_message(
     orch: &Orchestrator,
     job_id: &str,
     urgency: DeliveryUrgency,
@@ -2003,7 +2003,7 @@ fn nudge_unobserved(
 /// the message until the work ended. So once the park has landed, the turn is
 /// steered exactly as an escalation to an already-parked turn is. A park with
 /// no escalated message waiting for its job does nothing.
-pub(crate) fn steer_park_for_waiting_escalation(orch: &Orchestrator, run_id: &str) {
+pub fn steer_park_for_waiting_escalation(orch: &Orchestrator, run_id: &str) {
     let found = run_db_blocking({
         let dbs = orch.db.clone();
         let run_id = run_id.to_string();
@@ -2150,7 +2150,13 @@ mod tests {
                 .with_process(RecordingProcessSpawner::new().clone())
                 .build(),
         );
-        Orchestrator::builder(db_state, services, config_dir).build()
+        Orchestrator::builder(
+            db_state,
+            services,
+            config_dir,
+            crate::resource_support::testing::port(),
+        )
+        .build()
     }
 
     /// A thread with a live session job and a run, so both the prompt path and

@@ -510,7 +510,7 @@ impl Fleet {
             .contains(identity)
     }
 
-    pub(crate) fn check_claim(&self, identity: &RequestIdentity) -> Option<store::Claim> {
+    pub fn check_claim(&self, identity: &RequestIdentity) -> Option<store::Claim> {
         self.check_adoptions
             .lock()
             .unwrap()
@@ -3071,6 +3071,7 @@ mod tests {
             Arc::new(crate::db::DbState::new(db.clone(), search)),
             Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             home.path().to_path_buf(),
+            crate::resource_support::testing::port(),
         )
         .build();
         orch.fleet.await_restart_adoptions_loaded().await;

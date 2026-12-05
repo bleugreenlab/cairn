@@ -2,19 +2,11 @@
 //! orchestrator pointed at both, with a barrier between detached computation
 //! and installation so tests can move the owner, the base or the relationship.
 
+pub use super::testing::*;
 use super::*;
 use crate::storage::DbError;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-use tempfile::TempDir;
-
-type Barrier = Box<dyn FnMut(u32) + Send>;
-
-fn barriers() -> &'static Mutex<HashMap<PathBuf, Barrier>> {
-    static BARRIERS: OnceLock<Mutex<HashMap<PathBuf, Barrier>>> = OnceLock::new();
-    BARRIERS.get_or_init(Default::default)
-}
-
 /// Called after detached computation, before the install lock is taken.
 pub(in crate::orchestrator::base_advance) fn before_install(store: &Path, attempt: u32) {
     let mut barrier = barriers().lock().unwrap().remove(store);
@@ -28,12 +20,10 @@ pub(in crate::orchestrator::base_advance) fn before_install(store: &Path, attemp
             .insert(store.to_path_buf(), barrier);
     }
 }
-
 fn basis_barriers() -> &'static Mutex<HashMap<PathBuf, Barrier>> {
     static BARRIERS: OnceLock<Mutex<HashMap<PathBuf, Barrier>>> = OnceLock::new();
     BARRIERS.get_or_init(Default::default)
 }
-
 /// Called after an owner conflict's basis was assessed off-lock, before the
 /// lock under which it is recorded. The argument counts calls per store.
 pub(super) fn after_basis_assessment(store: &Path) {
@@ -48,242 +38,6 @@ pub(super) fn after_basis_assessment(store: &Path) {
             .insert(store.to_path_buf(), barrier);
     }
 }
-
-pub(in crate::orchestrator::base_advance) const JOB: &str = "job-prep";
-pub(in crate::orchestrator::base_advance) const RUN: &str = "run-prep";
-pub(in crate::orchestrator::base_advance) const BRANCH: &str = "agent/prep";
-pub(in crate::orchestrator::base_advance) const MAIN_LINE: &str = "agent/main-line";
-
-/// A real store, migrated database and orchestrator; shared with sibling
-/// real-store test modules under `base_advance`.
-pub(in crate::orchestrator::base_advance) struct Harness {
-    _home: TempDir,
-    _repo: TempDir,
-    pub(in crate::orchestrator::base_advance) workspaces: TempDir,
-    pub(in crate::orchestrator::base_advance) repo: PathBuf,
-    pub(in crate::orchestrator::base_advance) jj: crate::jj::JjEnv,
-    pub(in crate::orchestrator::base_advance) store: PathBuf,
-    pub(in crate::orchestrator::base_advance) db: Arc<LocalDb>,
-    pub(in crate::orchestrator::base_advance) orch: Orchestrator,
-    pub(in crate::orchestrator::base_advance) main_ws: PathBuf,
-    pub(in crate::orchestrator::base_advance) branch_ws: PathBuf,
-}
-
-impl Drop for Harness {
-    fn drop(&mut self) {
-        barriers().lock().unwrap().remove(&self.store);
-        compute_hooks().lock().unwrap().remove(&self.store);
-        unbounded_computes().lock().unwrap().remove(&self.store);
-        replay_observations().lock().unwrap().remove(&self.store);
-    }
-}
-
-pub(in crate::orchestrator::base_advance) fn git(repo: &Path, args: &[&str]) -> String {
-    let out = crate::env::git()
-        .args(args)
-        .current_dir(repo)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).unwrap().trim().to_string()
-}
-
-pub(in crate::orchestrator::base_advance) async fn harness(bin: &str, name: &str) -> Harness {
-    use crate::db::DbState;
-    use crate::services::testing::TestServicesBuilder;
-    use crate::storage::SearchIndex;
-
-    let home = tempfile::tempdir().unwrap();
-    let repo = tempfile::tempdir().unwrap();
-    let workspaces = tempfile::tempdir().unwrap();
-    std::fs::write(repo.path().join("shared.txt"), "original\n").unwrap();
-    git(repo.path(), &["init", "-q", "-b", "main"]);
-    git(repo.path(), &["config", "user.email", "tests@cairn.local"]);
-    git(repo.path(), &["config", "user.name", "Cairn tests"]);
-    git(repo.path(), &["add", "-A"]);
-    git(repo.path(), &["commit", "-q", "-m", "base"]);
-
-    let jj = crate::jj::environment(bin, home.path());
-    let store = crate::jj::project_store_dir(home.path(), repo.path());
-    crate::jj::ensure_project_store(&jj, &store, repo.path()).unwrap();
-    let main_ws = workspaces.path().join("main-line");
-    crate::jj::add_workspace(&jj, &store, &main_ws, MAIN_LINE, "main", None).unwrap();
-    let branch_ws = workspaces.path().join("branch");
-    crate::jj::add_workspace(&jj, &store, &branch_ws, BRANCH, "main", None).unwrap();
-
-    let db = Arc::new(crate::storage::migrated_test_db(name).await);
-    let repo_sql = repo.path().to_string_lossy().replace('\'', "''");
-    db.execute_script(format!(
-        "INSERT INTO projects (id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at)
-           VALUES ('proj-1', 'default', 'Project', 'proj', '{repo_sql}', 'main', 1, 1);
-         INSERT INTO issues (id, project_id, number, title, status, created_at, updated_at)
-           VALUES ('issue-1', 'proj-1', 1, 'Issue', 'active', 1, 1);
-         INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq)
-           VALUES ('exec-1', 'recipe-default', 'issue-1', 'proj-1', 'running', 1, 1);
-         INSERT INTO jobs (id, execution_id, recipe_node_id, issue_id, project_id, status, branch, base_branch, created_at, updated_at)
-           VALUES ('{JOB}', 'exec-1', 'node', 'issue-1', 'proj-1', 'running', '{BRANCH}', NULL, 1, 1);
-         INSERT INTO runs (id, issue_id, project_id, job_id, status, created_at, updated_at)
-           VALUES ('{RUN}', 'issue-1', 'proj-1', '{JOB}', 'live', 1, 1);"
-    ))
-    .await
-    .unwrap();
-    let orch = Orchestrator::builder(
-        Arc::new(DbState::new(
-            db.clone(),
-            Arc::new(SearchIndex::open_or_create(home.path().join("search")).unwrap()),
-        )),
-        Arc::new(TestServicesBuilder::new().build()),
-        home.path().to_path_buf(),
-    )
-    .jj_binary_path(bin)
-    .build();
-    Harness {
-        repo: repo.path().to_path_buf(),
-        _home: home,
-        _repo: repo,
-        workspaces,
-        jj,
-        store,
-        db,
-        orch,
-        main_ws,
-        branch_ws,
-    }
-}
-
-impl Harness {
-    pub(in crate::orchestrator::base_advance) fn commit(
-        &self,
-        workspace: &Path,
-        bookmark: &str,
-        file: &str,
-        content: &str,
-    ) -> String {
-        let _ = crate::jj::update_stale(&self.jj, workspace);
-        std::fs::write(workspace.join(file), content).unwrap();
-        let message = format!("edit {file}");
-        if let Err(error) = crate::jj::seal(&self.jj, workspace, &message, None) {
-            // An installed advance moved the bookmark past this workspace and
-            // seal refuses from behind its tip: commit on the tip instead.
-            let error = error.to_string();
-            assert!(error.contains("behind its branch tip"), "seal: {error}");
-            self.jj
-                .run(workspace, &["new", bookmark], "start on the bookmark tip")
-                .unwrap();
-            std::fs::write(workspace.join(file), content).unwrap();
-            crate::jj::seal(&self.jj, workspace, &message, None).unwrap();
-        }
-        self.tip(bookmark)
-    }
-
-    pub(in crate::orchestrator::base_advance) fn tip(&self, bookmark: &str) -> String {
-        crate::jj::bookmark_commit(&self.jj, &self.store, bookmark).unwrap()
-    }
-
-    pub(in crate::orchestrator::base_advance) fn set_bookmark(
-        &self,
-        bookmark: &str,
-        revision: &str,
-    ) {
-        self.jj
-            .run(
-                &self.store,
-                &[
-                    "bookmark",
-                    "set",
-                    bookmark,
-                    "-r",
-                    revision,
-                    "--allow-backwards",
-                    "--ignore-working-copy",
-                ],
-                "move bookmark",
-            )
-            .unwrap();
-    }
-
-    /// Land `content` in `file` on main through the main line.
-    pub(in crate::orchestrator::base_advance) fn advance_main(
-        &self,
-        file: &str,
-        content: &str,
-    ) -> String {
-        let tip = self.commit(&self.main_ws, MAIN_LINE, file, content);
-        self.set_bookmark("main", &tip);
-        tip
-    }
-
-    pub(in crate::orchestrator::base_advance) fn is_ancestor(
-        &self,
-        ancestor: &str,
-        descendant: &str,
-    ) -> bool {
-        crate::env::git()
-            .args(["merge-base", "--is-ancestor", ancestor, descendant])
-            .current_dir(&self.repo)
-            .status()
-            .unwrap()
-            .success()
-    }
-
-    pub(in crate::orchestrator::base_advance) async fn prepare(
-        &self,
-        purpose: PreparationPurpose,
-    ) -> Result<PreparedBranch, PreparationRefusal> {
-        prepare_branch(
-            &self.orch,
-            PreparationRequest::new("proj-1", BRANCH, Some(JOB.to_string()), purpose),
-        )
-        .await
-    }
-
-    pub(in crate::orchestrator::base_advance) async fn messages(&self) -> Vec<(String, String)> {
-        self.db
-            .read(|conn| {
-                Box::pin(async move {
-                    let mut rows = conn
-                        .query(
-                            "SELECT m.content, COALESCE(
-                                (SELECT wake FROM attention_pushes a WHERE a.recipient = ?1
-                                  ORDER BY a.rowid DESC LIMIT 1), '')
-                               FROM messages m ORDER BY m.created_at",
-                            (JOB,),
-                        )
-                        .await?;
-                    let mut all = Vec::new();
-                    while let Some(row) = rows.next().await? {
-                        all.push((row.text(0)?, row.text(1)?));
-                    }
-                    Ok::<_, DbError>(all)
-                })
-            })
-            .await
-            .unwrap()
-    }
-
-    pub(in crate::orchestrator::base_advance) async fn wakes(&self) -> Vec<String> {
-        self.db
-            .read(|conn| {
-                Box::pin(async move {
-                    let mut rows = conn
-                        .query("SELECT wake FROM attention_pushes ORDER BY rowid", ())
-                        .await?;
-                    let mut all = Vec::new();
-                    while let Some(row) = rows.next().await? {
-                        all.push(row.text(0)?);
-                    }
-                    Ok::<_, DbError>(all)
-                })
-            })
-            .await
-            .unwrap()
-    }
-}
-
 macro_rules! harness_or_skip {
     ($name:literal) => {{
         let Some(bin) = crate::jj::tests::jj_bin() else {
@@ -294,7 +48,6 @@ macro_rules! harness_or_skip {
 }
 #[allow(unused_imports)]
 pub(crate) use harness_or_skip;
-
 #[tokio::test]
 async fn the_claims_read_seeks_the_branchs_accepted_rows() {
     let db = crate::storage::migrated_test_db("prep-claims-plan.db").await;
@@ -322,39 +75,27 @@ async fn the_claims_read_seeks_the_branchs_accepted_rows() {
         "the claims read seeks the branch's accepted rows:\n{plan}"
     );
 }
-
 static FENCE_WRITES_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 pub(super) fn fence_writes_fail() -> bool {
     FENCE_WRITES_FAIL.load(std::sync::atomic::Ordering::SeqCst)
 }
-
 fn failing_acceptances() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
     static FAILING: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
     FAILING.get_or_init(Default::default)
 }
-
 /// Fault injection: every acceptance journal transition of `store` fails.
 pub(super) fn acceptance_write_fails(store: &Path) -> bool {
     failing_acceptances().lock().unwrap().contains(store)
 }
-
 fn failing_exports() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
     static FAILING: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
     FAILING.get_or_init(Default::default)
 }
-
 /// Fault injection: every Git export a preparation of `store` attempts fails
 /// without touching Git.
 pub(super) fn export_fails(store: &Path) -> bool {
     failing_exports().lock().unwrap().contains(store)
 }
-
-fn compute_hooks() -> &'static Mutex<HashMap<PathBuf, Barrier>> {
-    static HOOKS: OnceLock<Mutex<HashMap<PathBuf, Barrier>>> = OnceLock::new();
-    HOOKS.get_or_init(Default::default)
-}
-
 /// Called on the blocking worker as detached computation starts, with no
 /// store lock held. A hook is taken out while it runs, so a preparation it
 /// starts does not run it again.
@@ -368,44 +109,33 @@ pub(in crate::orchestrator::base_advance) fn during_compute(store: &Path) {
             .insert(store.to_path_buf(), hook);
     }
 }
-
 pub(in crate::orchestrator::base_advance) fn on_compute(store: &Path, hook: Barrier) {
     compute_hooks()
         .lock()
         .unwrap()
         .insert(store.to_path_buf(), hook);
 }
-
-fn unbounded_computes() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
-    static STORES: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
-    STORES.get_or_init(Default::default)
-}
-
 /// Store-scoped so spawned owner preparations inherit the fixture's allowance.
 /// The harness removes it on drop; other stores keep their production budgets.
 pub(super) fn compute_unbounded(store: &Path) -> bool {
     unbounded_computes().lock().unwrap().contains(store)
 }
-
 pub(in crate::orchestrator::base_advance) fn unbound_compute(store: &Path) {
     unbounded_computes()
         .lock()
         .unwrap()
         .insert(store.to_path_buf());
 }
-
 fn starved_computes() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
     static STARVED: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
     STARVED.get_or_init(Default::default)
 }
-
 /// Fault injection: every detached computation of `store` runs with no time
 /// at all and reports its budget exhausted, while the allowance its cost
 /// evidence records stays the real one.
 pub(super) fn compute_starved(store: &Path) -> bool {
     starved_computes().lock().unwrap().contains(store)
 }
-
 pub(in crate::orchestrator::base_advance) fn starve_compute(store: &Path, starved: bool) {
     let mut stores = starved_computes().lock().unwrap();
     if starved {
@@ -414,18 +144,15 @@ pub(in crate::orchestrator::base_advance) fn starve_compute(store: &Path, starve
         stores.remove(store);
     }
 }
-
 fn expired_installs() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
     static EXPIRED: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
     EXPIRED.get_or_init(Default::default)
 }
-
 /// Fault injection: every computed candidate of `store` expires before its
 /// install, as one held behind lock or reservation waits does.
 pub(super) fn install_expired(store: &Path) -> bool {
     expired_installs().lock().unwrap().contains(store)
 }
-
 pub(in crate::orchestrator::base_advance) fn expire_install(store: &Path, expired: bool) {
     let mut stores = expired_installs().lock().unwrap();
     if expired {
@@ -434,12 +161,10 @@ pub(in crate::orchestrator::base_advance) fn expire_install(store: &Path, expire
         stores.remove(store);
     }
 }
-
 fn refused_heals() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
     static REFUSED: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
     REFUSED.get_or_init(Default::default)
 }
-
 /// Fault injection: every detached computation of `store` that would install
 /// a new head answers instead as the ancestry heal guard refusing it, with the
 /// candidate as the pre-heal tip and a fixed healed tip and tree.
@@ -451,12 +176,10 @@ pub(in crate::orchestrator::base_advance) fn refuse_heal(store: &Path, refused: 
         stores.remove(store);
     }
 }
-
 pub(in crate::orchestrator::base_advance) const REFUSED_HEALED_TIP: &str =
     "920cd1ed19ae0000000000000000000000000000";
 pub(in crate::orchestrator::base_advance) const REFUSED_HEALED_TREE: &str =
     "b93db1c10000000000000000000000000000000f";
-
 pub(super) fn substituted_heal_refusal(
     store: &Path,
     coordinate: &crate::jj::AdvanceCoordinate,
@@ -497,7 +220,6 @@ pub(super) fn substituted_heal_refusal(
         diagnostic,
     )))
 }
-
 /// Two suites of one `cairn check run` prepare the same branch at once. The
 /// one that reaches the install while its sibling's preparation still holds
 /// the branch's reservation waits for it and then installs, rather than
@@ -546,7 +268,6 @@ async fn a_check_waits_for_a_sibling_preparation_holding_the_branch() {
     assert!(h.is_ancestor(&base, &prepared.head_after));
     assert_eq!(h.tip(BRANCH), prepared.head_after);
 }
-
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn an_unmanaged_or_ambiguous_branch_is_refused_before_touching_the_store() {
@@ -588,7 +309,6 @@ async fn an_unmanaged_or_ambiguous_branch_is_refused_before_touching_the_store()
     );
     assert_eq!(crate::jj::operation_id(&h.jj, &h.store).unwrap(), op);
 }
-
 /// cairn/6114 item 6, by shape: no resolution-basis read runs inside an
 /// `under_guard` closure, and an owner's conflict assesses its inherited basis
 /// before it takes the store lock, through the bounded offload.
@@ -611,14 +331,12 @@ fn the_preparer_reads_resolution_bases_only_through_the_bounded_offload() {
         }
     }
 }
-
 /// Two sub-agent tasks of the harness's owner, delegated onto the owner's own
 /// branch, newer than the owner, each with a live run of its own: one that
 /// commits and one that never does.
 const TASK: &str = "job-prep-task";
 const TASK_RUN: &str = "run-prep-task";
 const IDLE_TASK_RUN: &str = "run-prep-idle";
-
 async fn add_tasks(h: &Harness) {
     h.db.execute_script(format!(
         "UPDATE jobs SET uri_segment = 'builder' WHERE id = '{JOB}';
@@ -632,7 +350,6 @@ async fn add_tasks(h: &Harness) {
     .await
     .unwrap();
 }
-
 /// Every queued direct message, as `(recipient run, urgency, content)`.
 async fn directs(h: &Harness) -> Vec<(String, String, String)> {
     h.db.read(|conn| {
@@ -655,7 +372,6 @@ async fn directs(h: &Harness) -> Vec<(String, String, String)> {
     .await
     .unwrap()
 }
-
 fn to(directs: &[(String, String, String)], run: &str) -> Vec<(String, String)> {
     directs
         .iter()
@@ -663,7 +379,6 @@ fn to(directs: &[(String, String, String)], run: &str) -> Vec<(String, String)> 
         .map(|(_, urgency, content)| (urgency.clone(), content.clone()))
         .collect()
 }
-
 /// A conflict is the owner's to resolve. A task sharing the branch hears
 /// nothing unless its own commit tripped it, and then only that its commit
 /// did not land and who resolves it: never a blocking "yours to merge".
@@ -715,7 +430,6 @@ async fn a_conflict_steers_only_the_branch_owner_not_a_task_sharing_its_branch()
         "its tool result already refused: {note}"
     );
 }
-
 /// A clean carry is noted to the owner; the task that shares its branch is
 /// not told its branch was carried.
 #[tokio::test(flavor = "multi_thread")]
@@ -738,16 +452,13 @@ async fn a_clean_carry_notes_only_the_branch_owner() {
     assert!(to(&all, TASK_RUN).is_empty(), "{all:?}");
     assert!(to(&all, IDLE_TASK_RUN).is_empty(), "{all:?}");
 }
-
 fn patch_compare_budgets() -> &'static Mutex<HashMap<PathBuf, Duration>> {
     static BUDGETS: OnceLock<Mutex<HashMap<PathBuf, Duration>>> = OnceLock::new();
     BUDGETS.get_or_init(Default::default)
 }
-
 pub(super) fn patch_compare_budget(store: &Path) -> Option<Duration> {
     patch_compare_budgets().lock().unwrap().remove(store)
 }
-
 /// Fault the comparison, not the replay: a real accepted branch advance keeps
 /// the in-flight wave and records the failed measurement on its durable row.
 #[tokio::test(flavor = "multi_thread")]
@@ -791,58 +502,6 @@ async fn unreadable_replay_comparison_keeps_a_real_wave_and_records_the_row() {
         .unwrap()
         .unwrap();
 }
-
-#[derive(Clone)]
-pub(in crate::orchestrator::base_advance) enum ReplayAdmissionObservation {
-    Lookup {
-        key: super::super::replay_cost::TimeoutKey,
-        allowance: Duration,
-        candidates: Vec<(
-            super::super::replay_cost::TimeoutBlocker,
-            super::super::replay_cost::Eligibility,
-        )>,
-        unreadable_rows: usize,
-    },
-    Dependents,
-    Compute {
-        allowance: crate::jj::ComputeBudget,
-    },
-    Timeout {
-        phase: String,
-    },
-}
-
-impl std::fmt::Debug for ReplayAdmissionObservation {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Lookup {
-                key,
-                allowance,
-                candidates,
-                unreadable_rows,
-            } => f
-                .debug_struct("Lookup")
-                .field("key", key)
-                .field("allowance", allowance)
-                .field("candidates", candidates)
-                .field("unreadable_rows", unreadable_rows)
-                .finish(),
-            Self::Dependents => f.write_str("Dependents"),
-            Self::Compute { allowance } => f
-                .debug_struct("Compute")
-                .field("allowance", allowance)
-                .finish(),
-            Self::Timeout { phase } => f.debug_struct("Timeout").field("phase", phase).finish(),
-        }
-    }
-}
-
-fn replay_observations() -> &'static Mutex<HashMap<PathBuf, Vec<ReplayAdmissionObservation>>> {
-    static OBSERVATIONS: OnceLock<Mutex<HashMap<PathBuf, Vec<ReplayAdmissionObservation>>>> =
-        OnceLock::new();
-    OBSERVATIONS.get_or_init(Default::default)
-}
-
 pub(in crate::orchestrator::base_advance) fn observe_replay(
     store: &Path,
     observation: ReplayAdmissionObservation,
@@ -851,14 +510,12 @@ pub(in crate::orchestrator::base_advance) fn observe_replay(
         observations.push(observation);
     }
 }
-
 pub(in crate::orchestrator::base_advance) fn trace_replay(store: &Path) {
     replay_observations()
         .lock()
         .unwrap()
         .insert(store.to_path_buf(), Vec::new());
 }
-
 pub(in crate::orchestrator::base_advance) fn replay_trace(
     store: &Path,
 ) -> Vec<ReplayAdmissionObservation> {
@@ -869,16 +526,13 @@ pub(in crate::orchestrator::base_advance) fn replay_trace(
         .cloned()
         .unwrap_or_default()
 }
-
 fn replay_allowances() -> &'static Mutex<HashMap<PathBuf, (Duration, Duration)>> {
     static ALLOWANCES: OnceLock<Mutex<HashMap<PathBuf, (Duration, Duration)>>> = OnceLock::new();
     ALLOWANCES.get_or_init(Default::default)
 }
-
 /// Pins the two measured allowances without sleeping or starving the host.
 /// The worker's starvation hook remains independent of recorded allowance.
 pub(in crate::orchestrator::base_advance) struct ReplayAllowances(PathBuf);
-
 impl ReplayAllowances {
     pub(in crate::orchestrator::base_advance) fn new(
         store: &Path,
@@ -893,13 +547,11 @@ impl ReplayAllowances {
         Self(store.to_path_buf())
     }
 }
-
 impl Drop for ReplayAllowances {
     fn drop(&mut self) {
         replay_allowances().lock().unwrap().remove(&self.0);
     }
 }
-
 pub(super) fn replay_allowance(store: &Path, actual: Duration, compute: bool) -> Duration {
     replay_allowances()
         .lock()
@@ -908,7 +560,6 @@ pub(super) fn replay_allowance(store: &Path, actual: Duration, compute: bool) ->
         .map(|&(guard, capture)| if compute { capture } else { guard })
         .unwrap_or(actual)
 }
-
 async fn episode_state(h: &Harness) -> String {
     h.db.query_opt_text(
         "SELECT delivery FROM branch_conflict_episodes WHERE closed_at IS NULL",
@@ -918,14 +569,12 @@ async fn episode_state(h: &Harness) -> String {
     .unwrap()
     .unwrap()
 }
-
 async fn episode_count(h: &Harness) -> i64 {
     h.db.query_opt_i64("SELECT COUNT(*) FROM branch_conflict_episodes", ())
         .await
         .unwrap()
         .unwrap()
 }
-
 macro_rules! conflict_episode_preparation {
     ($name:ident, $purpose:expr, $explicit:expr) => {
         #[tokio::test(flavor = "multi_thread")]
@@ -1009,7 +658,6 @@ conflict_episode_preparation!(
 );
 conflict_episode_preparation!(conflict_episode_check, PreparationPurpose::Check, false);
 conflict_episode_preparation!(conflict_episode_run, PreparationPurpose::Run, false);
-
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn conflict_episode_failed_enqueue_retries_on_cached_session_return() {
@@ -1041,7 +689,6 @@ async fn conflict_episode_failed_enqueue_retries_on_cached_session_return() {
     assert_eq!(episode_state(&h).await, "queued");
     assert_eq!(to(&directs(&h).await, RUN).len(), 1);
 }
-
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn conflict_episode_changes_coordinates_once_and_rearms_after_proof() {
@@ -1203,7 +850,6 @@ async fn conflict_episode_changes_coordinates_once_and_rearms_after_proof() {
         "terminal PR proof supersedes an in-flight observation"
     );
 }
-
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn conflict_episode_order_rejects_stale_clean_and_stale_conflict() {
@@ -1276,7 +922,6 @@ async fn conflict_episode_order_rejects_stale_clean_and_stale_conflict() {
         .is_none());
     assert_eq!(episode_count(&h).await, 1);
 }
-
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn conflict_episode_finished_producer_and_closed_session_refusal() {
@@ -1378,7 +1023,6 @@ async fn conflict_episode_finished_producer_and_closed_session_refusal() {
         "a closed session never creates a replacement agent"
     );
 }
-
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn conflict_episode_without_a_pr_keeps_the_branch_stand_in() {
@@ -1414,7 +1058,6 @@ async fn conflict_episode_without_a_pr_keeps_the_branch_stand_in() {
     assert_eq!(episode_state(&h).await, "queued");
     assert_eq!(directs(&h).await.len(), 1);
 }
-
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn conflict_episode_notifies_status_transitions_not_repeated_polls() {
@@ -1430,6 +1073,7 @@ async fn conflict_episode_notifies_status_transitions_not_repeated_polls() {
                 .build(),
         ),
         h.orch.config_dir.clone(),
+        crate::resource_support::testing::port(),
     )
     .jj_binary_path(&h.orch.jj_binary_path)
     .build();
@@ -1514,7 +1158,6 @@ async fn conflict_episode_notifies_status_transitions_not_repeated_polls() {
         .iter()
         .all(|event| event["projectId"] == "proj-1" && event["branch"] == BRANCH));
 }
-
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn conflict_episode_close_retires_queued_notice_and_rejects_late_enqueue() {
@@ -1596,7 +1239,6 @@ async fn conflict_episode_close_retires_queued_notice_and_rejects_late_enqueue()
         "terminal PR closure retires queued notices too"
     );
 }
-
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn conflict_episode_cached_child_session_does_not_wake_through_parent_hold() {

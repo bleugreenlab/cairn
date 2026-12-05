@@ -82,15 +82,15 @@ const REPLAY_ATTEMPTS: u32 = 3;
 
 /// The close kind of a request refused as an identical repeat of an explicit
 /// compute timeout; the rebase page reads it back.
-pub(crate) const REPEAT_REFUSED: &str = "repeat_refused";
+pub const REPEAT_REFUSED: &str = "repeat_refused";
 
 /// The failure kind of a request whose replay the ancestry heal's guard
 /// refused; the rebase page reads it back from the served verdict.
-pub(crate) const HEAL_REFUSED: &str = "ancestry_heal_refused";
+pub const HEAL_REFUSED: &str = "ancestry_heal_refused";
 
 /// The close kind of a request refused as an identical repeat of one the
 /// ancestry heal's guard already refused.
-pub(crate) const HEAL_REPEAT_REFUSED: &str = "heal_repeat_refused";
+pub const HEAL_REPEAT_REFUSED: &str = "heal_repeat_refused";
 
 /// The sanctioned store-side replay of one branch onto its current base.
 ///
@@ -105,7 +105,7 @@ pub(crate) const HEAL_REPEAT_REFUSED: &str = "heal_repeat_refused";
 ///
 /// `Err` is a refusal before anything was attempted. `Ok` is the outcome of an
 /// attempted replay, landed or not, written for the requester.
-pub(crate) async fn request_branch_replay(
+pub async fn request_branch_replay(
     orch: &Orchestrator,
     db: &LocalDb,
     job_id: &str,
@@ -1086,10 +1086,7 @@ async fn settle_marker(
 /// is closed with the reason and nothing is replayed. Requests run one after
 /// another, each under its own explicit budget and the preparer's normal
 /// reservation and lock waits.
-pub(crate) async fn serve_pending_replay_requests(
-    orch: &Orchestrator,
-    only: Option<(&Path, &str)>,
-) {
+pub async fn serve_pending_replay_requests(orch: &Orchestrator, only: Option<(&Path, &str)>) {
     let (mut served, mut closed, mut held) = (0usize, 0usize, 0usize);
     for db in orch.db.all_dbs().await {
         let (s, c, h) = serve_in(orch, &db, only, EXPLICIT_REPLAY_BUDGET).await;
@@ -1375,7 +1372,7 @@ impl Drop for ServingClaim {
 /// or permit; it takes its own through normal preparation. It finds the job's
 /// own database and exact branch, does nothing while any batch still holds
 /// that branch, and otherwise serves that branch's newest unserved request.
-pub(crate) fn on_branch_hold_released(orch: &Orchestrator, job_id: &str) {
+pub fn on_branch_hold_released(orch: &Orchestrator, job_id: &str) {
     let (orch, job_id) = (orch.clone(), job_id.to_string());
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         log::warn!("branch hold of job {job_id} released outside a runtime; served at next start");
@@ -1385,7 +1382,7 @@ pub(crate) fn on_branch_hold_released(orch: &Orchestrator, job_id: &str) {
 }
 
 /// [`on_branch_hold_released`] for the run whose waits were cancelled.
-pub(crate) fn on_branch_hold_released_for_run(orch: &Orchestrator, run_id: &str) {
+pub fn on_branch_hold_released_for_run(orch: &Orchestrator, run_id: &str) {
     let (orch, run_id) = (orch.clone(), run_id.to_string());
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         log::warn!("branch hold of run {run_id} released outside a runtime; served at next start");

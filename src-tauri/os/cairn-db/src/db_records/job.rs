@@ -350,7 +350,7 @@ mod jobs_base_commit_sql_reach {
     ///   record onto a delegated child alongside its branch; core retains the
     ///   host integration fixture for that copy.
     /// - `storage/migrations.rs` — schema lineage and its fixtures.
-    /// - `resources/mutations/dispatch/rebase/acceptance.rs` — compares the
+    /// - cairn-resources `mutations/dispatch/rebase/acceptance.rs` — compares the
     ///   captured archival anchor before recording the accepted native rebuild's
     ///   base; the store, not this column, proves the accepted head and base.
     ///   Its test module seeds and checks those archival records and observers.
@@ -370,14 +370,15 @@ mod jobs_base_commit_sql_reach {
         "os/cairn-core/src/execution/jobs/persistence.rs",
         "os/cairn-core/src/execution/jobs/lifecycle.rs",
         "os/cairn-core/src/execution/jobs/stale_plan.rs",
-        "os/cairn-core/src/resources/mutations/dispatch/rebase/acceptance.rs",
-        "os/cairn-core/src/resources/mutations/dispatch/rebase/acceptance/tests.rs",
+        "os/cairn-resources/src/mutations/dispatch/rebase/acceptance.rs",
+        "os/cairn-resources/src/mutations/dispatch/rebase/acceptance/tests.rs",
         "os/cairn-core/src/orchestrator/base_advance.rs",
         "os/cairn-db/src/storage/migrations.rs",
     ];
 
     const SCANNED_ROOTS: &[&str] = &[
         "os/cairn-core/src",
+        "os/cairn-resources/src",
         "os/cairn-db/src",
         "os/cairn-workflow/src",
         "cairn-transport/src",

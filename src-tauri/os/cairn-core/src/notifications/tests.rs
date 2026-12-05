@@ -190,7 +190,7 @@ fn a_hold_without_an_override_serializes_none_and_refuses_one() {
 #[tokio::test]
 async fn a_job_blocked_on_its_missing_output_is_not_an_entry() {
     let db = crate::storage::migrated_test_db("notif-missing-output").await;
-    crate::execution::missing_output::tests::seed_blocked_planner(&db, "i4", 4, "j-plan", 500)
+    crate::execution::missing_output::testing::seed_blocked_planner(&db, "i4", 4, "j-plan", 500)
         .await;
     let derive = || async {
         oracle::derive_snapshot(

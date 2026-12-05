@@ -87,7 +87,12 @@ impl AttentionHost for CoreAttentionHost {
                 return ConditionOutcome::Error(crate::threads::db_store::sanitize_error(error));
             }
         };
-        match crate::resources::run_condition_sql(&db, &condition.sql).await {
+        match self
+            .0
+            .resources()
+            .run_condition_sql(&db, &condition.sql)
+            .await
+        {
             Ok((_rows, 0, _)) => ConditionOutcome::Empty,
             Ok((rows, shown, total)) => ConditionOutcome::Matched { rows, shown, total },
             Err(error) => ConditionOutcome::Error(crate::threads::db_store::sanitize_error(error)),
@@ -159,10 +164,10 @@ impl AttentionHost for CoreAttentionHost {
         }
     }
     async fn reference(&self, uri: &str) -> Option<cairn_common::references::ReferenceEntry> {
-        crate::resources::references::resolve_reference(&self.0, uri).await
+        self.0.resources().resolve_reference(&self.0, uri).await
     }
     async fn references_block(&self, text: &str) -> Option<String> {
-        crate::resources::references::references_block(&self.0, text).await
+        self.0.resources().references_block(&self.0, text).await
     }
     /// Record that a terminal child makes a watching thread's turns compactable.
     ///

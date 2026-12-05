@@ -20,12 +20,12 @@ use serde_json::Value;
 use crate::storage::{LocalDb, RowExt};
 
 /// Rows kept per service; older ones are pruned as each new one lands.
-pub(crate) const RETAINED_PER_SERVICE: usize = 5_000;
+pub const RETAINED_PER_SERVICE: usize = 5_000;
 /// The longest `text` stored, in bytes.
 pub(crate) const TEXT_MAX_BYTES: usize = 4 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LogKind {
+pub enum LogKind {
     Lifecycle,
     Stderr,
     Call,
@@ -40,7 +40,7 @@ impl LogKind {
         }
     }
 
-    pub(crate) fn parse(value: &str) -> Option<Self> {
+    pub fn parse(value: &str) -> Option<Self> {
         match value {
             "lifecycle" => Some(LogKind::Lifecycle),
             "stderr" => Some(LogKind::Stderr),
@@ -67,7 +67,7 @@ pub(crate) struct LogEntry<'a> {
 
 /// One stored row.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct LogRow {
+pub struct LogRow {
     pub generation: i64,
     pub kind: String,
     pub text: String,
@@ -189,7 +189,7 @@ pub(crate) async fn record_retaining(
 
 /// A service's log rows, oldest first: the newest `limit` that match, or
 /// every match when `limit` is `None`.
-pub(crate) async fn list(
+pub async fn list(
     db: &LocalDb,
     project_id: &str,
     owner_thread: &str,
@@ -213,19 +213,19 @@ pub(crate) async fn list(
 }
 
 /// One page of a service's matching log rows, oldest first.
-pub(crate) struct LogPage {
-    pub(crate) rows: Vec<LogRow>,
+pub struct LogPage {
+    pub rows: Vec<LogRow>,
     /// Matching rows before this page.
-    pub(crate) offset: usize,
+    pub offset: usize,
     /// Every matching row.
-    pub(crate) total: usize,
+    pub total: usize,
 }
 
 /// The page of a service's matching log rows that starts `offset` rows after
 /// the oldest, or, with no `offset`, the newest `limit` of them. No `limit` is
 /// every match from `offset` (from the oldest when `offset` is absent too).
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn page(
+pub async fn page(
     db: &LocalDb,
     project_id: &str,
     owner_thread: &str,

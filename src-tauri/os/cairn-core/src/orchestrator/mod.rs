@@ -12,31 +12,31 @@ pub mod attention_delivery;
 pub mod attention_push;
 pub mod attention_retirement;
 pub mod base_advance;
-pub(crate) mod branch_recovery;
+pub mod branch_recovery;
 pub mod build_change;
 pub mod build_services;
-pub(crate) mod catch_up;
+pub mod catch_up;
 mod claude_credentials;
 pub mod config_resource;
 pub mod conflict_session;
 pub(crate) mod conflict_wake;
 pub mod custom_providers;
-mod decide;
+pub mod decide;
 mod subscription_periods;
-#[cfg(test)]
-pub(crate) use decide::tests as decide_fixtures;
+#[cfg(any(test, feature = "test-utils"))]
+pub use decide::testing as decide_fixtures;
 pub(crate) use decide::{DecideRequest, DecisionFailure, NamedDecision};
-pub(crate) mod base_branch_sync;
-pub(crate) mod complete;
-pub(crate) mod embed;
+pub mod base_branch_sync;
+pub mod complete;
+pub mod embed;
 pub(crate) mod unlanded_default;
 pub use decide::DecisionDiagnostic;
 pub mod docs;
 pub(crate) mod generation_cache;
 pub mod identity;
-pub(crate) mod image;
+pub mod image;
 pub mod inference;
-pub(crate) mod inference_catalog;
+pub mod inference_catalog;
 pub mod inference_control;
 pub mod inference_generate;
 pub mod inference_import;
@@ -50,8 +50,9 @@ pub mod inference_reverify;
 pub mod inference_route;
 pub mod inference_run;
 pub mod inference_verify;
+pub mod inference_wording;
 mod integrity_sweep;
-pub(crate) mod landing;
+pub mod landing;
 pub mod lifecycle;
 mod maintenance;
 pub mod model_defaults;
@@ -68,13 +69,14 @@ pub mod served_api;
 pub mod session;
 mod settings;
 mod sign_in_notices;
-pub(crate) use sign_in_notices::time_left as sign_in_time_left;
+pub use sign_in_notices::time_left as sign_in_time_left;
 pub mod skills;
-pub(crate) mod speak;
+pub mod speak;
 pub mod startup_readiness;
 pub use startup_readiness::StartupReadiness;
 mod store_lock;
 pub(crate) mod stored_status_announcements;
+pub use store_lock::describe_preparation_wait;
 use store_lock::summarize_bounded;
 pub(crate) use store_lock::BatchAdmission;
 #[cfg(test)]
@@ -82,9 +84,7 @@ pub(crate) use store_lock::BranchAdmissionRefusal;
 pub(crate) use store_lock::BranchWritePermit;
 #[cfg(test)]
 use store_lock::JJ_STORE_LOCK_SAMPLE_CAPACITY;
-pub(crate) use store_lock::{
-    branch_preparation_operation, describe_preparation_wait, StoreLockStatus,
-};
+pub(crate) use store_lock::{branch_preparation_operation, StoreLockStatus};
 pub(crate) use store_lock::{BranchReservation, BranchReservations, ReservedElsewhere};
 pub use store_lock::{
     EdgeHold, JjStoreGuard, JjStoreLockMetrics, JjStoreOperationTrace, JjStorePhaseTimer,
@@ -151,6 +151,7 @@ pub(crate) type ProviderUsageCaptures = Arc<Mutex<HashSet<(String, String)>>>;
 pub struct OrchestratorBuilder {
     db: Arc<DbState>,
     services: Arc<Services>,
+    resources: Arc<dyn crate::resource_support::port::ResourcePort>,
     process_state: Arc<AgentProcessState>,
     mcp_auth: Arc<McpAuthState>,
     warm_gc: Option<Arc<crate::agent_process::gc::WarmProcessGC>>,
@@ -265,7 +266,12 @@ fn default_jj_binary_path() -> String {
 }
 
 impl OrchestratorBuilder {
-    pub(crate) fn new(db: Arc<DbState>, services: Arc<Services>, config_dir: PathBuf) -> Self {
+    pub fn new(
+        db: Arc<DbState>,
+        services: Arc<Services>,
+        config_dir: PathBuf,
+        resources: Arc<dyn crate::resource_support::port::ResourcePort>,
+    ) -> Self {
         let process_state = Arc::new(AgentProcessState::default());
         let mcp_auth = Arc::new(McpAuthState::new(config_dir.clone()));
         let pty_state = Arc::new(PtyState::default());
@@ -377,6 +383,7 @@ impl OrchestratorBuilder {
         Self {
             db,
             services,
+            resources,
             process_state,
             mcp_auth,
             warm_gc: None,
@@ -761,6 +768,7 @@ impl OrchestratorBuilder {
         let orchestrator = Orchestrator {
             db: self.db,
             services: self.services,
+            resources: self.resources,
             process_state: self.process_state,
             mcp_auth: self.mcp_auth,
             run_bearers: Arc::new(crate::mcp::run_bearer::RunBearerBook::default()),
@@ -1458,6 +1466,9 @@ pub struct Orchestrator {
     pub db: Arc<DbState>,
     /// Service abstractions (event emitter, process spawner, clock, filesystem)
     pub services: Arc<Services>,
+    /// The resource surface, which sits above the engine; see
+    /// [`crate::resource_support::port`].
+    resources: Arc<dyn crate::resource_support::port::ResourcePort>,
     /// Active Claude CLI process tracking
     pub process_state: Arc<AgentProcessState>,
     /// MCP authentication (shared secret for TOTP passcodes)
@@ -1466,7 +1477,7 @@ pub struct Orchestrator {
     /// a restart drops them all (see `mcp::run_bearer`).
     pub run_bearers: Arc<crate::mcp::run_bearer::RunBearerBook>,
     /// Project services: the supervisor's registry and its live runs.
-    pub(crate) project_services: Arc<crate::project_services::ProjectServices>,
+    pub project_services: Arc<crate::project_services::ProjectServices>,
     /// Warm process GC (optional — hosts may not enable warm processes)
     pub warm_gc: Option<Arc<crate::agent_process::gc::WarmProcessGC>>,
     /// Active PTY sessions (terminals)
@@ -1474,7 +1485,7 @@ pub struct Orchestrator {
     pub repl_state: Arc<crate::mcp::handlers::repl::ReplState>,
     /// Runner-owned immutable base tables and SHA-keyed corrections for
     /// store-native branch tree projections.
-    pub(crate) project_overlays: Arc<crate::mcp::handlers::read::overlay::ProjectOverlayRegistry>,
+    pub project_overlays: Arc<crate::mcp::handlers::read::overlay::ProjectOverlayRegistry>,
 
     /// Per-run debounce for the deferred durable-wait park, so a turn suspending
     /// several of its calls at once is interrupted once, after the last of them
@@ -1494,7 +1505,7 @@ pub struct Orchestrator {
     pub(crate) page_renders: Arc<crate::pages::RenderSlots>,
     /// The runner's scratch root: one maintenance pass at a time, and what the
     /// last one found and removed.
-    pub(crate) host_scratch: Arc<crate::scratch::residences::ResidenceState>,
+    pub host_scratch: Arc<crate::scratch::residences::ResidenceState>,
     /// This install's relay coordination: the operation lock and the signals
     /// its sync loop and doorbell wait on.
     pub relay: Arc<crate::ingress::channel::RelaySignals>,
@@ -1526,7 +1537,7 @@ pub struct Orchestrator {
     pub(crate) permission_responses: broadcast::Sender<(String, String)>,
     /// Run completion broadcast: run_id
     /// Emitted when a run finishes (used by sub-agent handlers to unblock).
-    pub(crate) run_completions: broadcast::Sender<String>,
+    pub run_completions: broadcast::Sender<String>,
     /// Prompt response broadcast: (prompt_id, the recorded answers and their
     /// rendering). Sent when a user answers an ask_user prompt; an inline
     /// waiter returns both to the asking call.
@@ -1555,7 +1566,7 @@ pub struct Orchestrator {
 
     /// The durable fact log's lane signals and trigger index. Producers mint
     /// rows and poke it; the fact log worker consumes them.
-    pub(crate) fact_log: crate::routes::FactLogHandle,
+    pub fact_log: crate::routes::FactLogHandle,
 
     /// Trigger event channel for event-driven recipe dispatch.
     /// Emission sites send lean `TriggerEvent` values; each host subscribes
@@ -1697,7 +1708,7 @@ pub struct Orchestrator {
     /// call.
     pub(crate) codex_pool: Arc<crate::backends::codex::pool::CodexAppServerPool>,
     /// Directory containing bundled preset schemas (None if not available)
-    pub(crate) schema_dir: Option<PathBuf>,
+    pub schema_dir: Option<PathBuf>,
     /// Port for the MCP callback server
     pub mcp_callback_port: u16,
     /// Unix seconds at which this host process began owning runs.
@@ -1764,7 +1775,7 @@ pub struct Orchestrator {
 
     // === Unified notification ===
     /// Emits frontend `db-change` events for write operations. Shares `emitter`.
-    pub(crate) notifier: Notifier,
+    pub notifier: Notifier,
 
     // === Cloud API ===
     /// Cloud API endpoint configuration (account, sync, bug reports)
@@ -1795,7 +1806,7 @@ pub struct Orchestrator {
     /// page loaded but the content-script bridge failed", so a slow first compile
     /// reads as still-loading rather than a misleading hard timeout. Volatile by
     /// nature: in-memory, never persisted, reset cleanly on restart.
-    pub(crate) browser_loading: Arc<Mutex<HashMap<String, bool>>>,
+    pub browser_loading: Arc<Mutex<HashMap<String, bool>>>,
 
     /// Host-specific effect executor for `StartAgentJobs` and `ExecuteAction`.
     ///
@@ -1822,7 +1833,7 @@ pub struct Orchestrator {
     /// The pools and ladder each project checkout selects within (`None`: the
     /// workspace's), until a file they derive from changes. See
     /// [`Self::effective_models`].
-    pub(crate) models_memo: Arc<
+    pub models_memo: Arc<
         cairn_config::file_memo::FileMemo<Option<PathBuf>, cairn_config::allotment::ModelsConfig>,
     >,
     /// Whether [`Self::refresh_model_catalog`] rediscovers anything. Always on
@@ -1859,7 +1870,7 @@ pub struct Orchestrator {
     sidebar_active_issues_rebuild_count: Arc<std::sync::atomic::AtomicU64>,
     /// Dispatched launches admission refused, while they are re-driven; see
     /// `orchestrator::wakes::launch_admission`.
-    pub(crate) launch_admission_waits: Arc<crate::orchestrator::wakes::LaunchAdmissionWaits>,
+    pub launch_admission_waits: Arc<crate::orchestrator::wakes::LaunchAdmissionWaits>,
     /// The gate sweep loop's liveness and each held execution's last
     /// evaluation; see `execution::gates::pulse`.
     pub sweep_pulse: Arc<crate::execution::gates::pulse::SweepPulse>,
@@ -2414,8 +2425,14 @@ impl Orchestrator {
         db: Arc<DbState>,
         services: Arc<Services>,
         config_dir: PathBuf,
+        resources: Arc<dyn crate::resource_support::port::ResourcePort>,
     ) -> OrchestratorBuilder {
-        OrchestratorBuilder::new(db, services, config_dir)
+        OrchestratorBuilder::new(db, services, config_dir, resources)
+    }
+
+    /// The resource surface this orchestrator reaches through its port.
+    pub fn resources(&self) -> &Arc<dyn crate::resource_support::port::ResourcePort> {
+        &self.resources
     }
 
     pub fn set_executor(
@@ -2536,7 +2553,7 @@ impl Orchestrator {
 
     /// Whether a browser's page is currently loading (defaults to `false` for an
     /// id never seen — a webview that has never navigated is treated as idle).
-    pub(crate) fn is_browser_loading(&self, browser_id: &str) -> bool {
+    pub fn is_browser_loading(&self, browser_id: &str) -> bool {
         self.browser_loading
             .lock()
             .ok()
@@ -4217,8 +4234,8 @@ impl Orchestrator {
             .insert(catalog.backend.clone(), catalog);
     }
 
-    #[cfg(test)]
-    pub(crate) fn cached_model_catalog_for_test(&self, backend: &str) -> ProviderModelCatalog {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn cached_model_catalog_for_test(&self, backend: &str) -> ProviderModelCatalog {
         self.model_catalog.read().unwrap()[backend].clone()
     }
 
@@ -4301,7 +4318,7 @@ impl Orchestrator {
     ///
     /// Snapshots are keyed by durable session id and represent the latest turn's
     /// full prompt plus that turn's output, not cumulative usage across turns.
-    pub(crate) fn store_context_token_snapshot(&self, state: ContextTokenState) {
+    pub fn store_context_token_snapshot(&self, state: ContextTokenState) {
         let Some(session_id) = state.session_id.clone() else {
             return;
         };
@@ -4638,6 +4655,127 @@ mod launch_env_tests;
 #[cfg(test)]
 mod typesafe_tests;
 
+/// Fixtures these tests share with the resource-surface tests in cairn-resources.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod typesafe_testing {
+    use super::decide::DecideRequest;
+    use super::models::ModelRuntime;
+    use super::Orchestrator;
+    use crate::backends::typesafe::{assemble, TYPESAFE_BACKEND_KEY};
+
+    use crate::credentials::{ApiProvider, ProviderAuth};
+
+    use crate::models::UpdateSettings;
+    use cairn_models::interface::complete::{
+        Complete, CompletionCall, CompletionError, CompletionReply, CompletionWire,
+    };
+
+    use cairn_models::types::catalog::ProviderModelCatalog;
+    use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex};
+
+    pub const KEY: &str = "ts-test-key";
+
+    /// TypeSafe's documented `GET /v1/models` reply.
+    pub const LISTING: &str = crate::backends::typesafe::testing::LISTING;
+
+    /// Records where each System One request went, then answers it from the
+    /// script: TypeSafe's documented reply, or a refusal of an over-long request.
+    pub struct TypeSafeServer {
+        pub sent: Mutex<Vec<SentRequest>>,
+        pub too_long: bool,
+    }
+
+    impl Complete for TypeSafeServer {
+        fn complete(&self, call: CompletionCall<'_>) -> Result<CompletionReply, CompletionError> {
+            let CompletionWire::SystemOne(endpoint) = call.wire else {
+                panic!("expected System One, got {}", call.wire.family());
+            };
+            self.sent.lock().unwrap().push((
+                endpoint.url.clone(),
+                endpoint.headers.clone(),
+                endpoint.context_limits.clone(),
+                call.body,
+            ));
+            if self.too_long {
+                // What the System One wire makes of TypeSafe's 400.
+                return Err(CompletionError::ContextExceeded(format!(
+                    "TypeSafe refused the decision as longer than the model's context (max_tokens_exceeded). {}",
+                    endpoint.context_limits.as_deref().unwrap_or_default()
+                )));
+            }
+            Ok(CompletionReply::SystemOne(
+                serde_json::from_value(json!({
+                    "model": "jev-1.14.0",
+                    "answers": {
+                        "is_bug": {"type": "noul", "noul": 0.93},
+                        "team": {"type": "choice", "choice": "payments", "confidence": 0.71,
+                                 "probabilities": {"account": 0.02, "frontend": 0.17, "payments": 0.81}}
+                    },
+                    "usage": {"input_tokens": 212, "output_tokens": 9}
+                }))
+                .unwrap(),
+            ))
+        }
+    }
+
+    /// A workspace with TypeSafe installed, its key when `keyed`, and the catalog
+    /// a refresh would have kept.
+    pub async fn workspace(keyed: bool, too_long: bool) -> (Orchestrator, Arc<TypeSafeServer>) {
+        let mut orch = super::models::testing::bare_orchestrator().await;
+        let server = Arc::new(TypeSafeServer {
+            sent: Mutex::new(Vec::new()),
+            too_long,
+        });
+        orch.models_runtime = ModelRuntime {
+            complete: server.clone(),
+            ..orch.models_runtime.clone()
+        };
+        let mut enabled = orch.enabled_providers();
+        enabled.push(TYPESAFE_BACKEND_KEY.to_string());
+        orch.update_settings(UpdateSettings {
+            enabled_providers: Some(enabled),
+            ..Default::default()
+        })
+        .unwrap();
+        if keyed {
+            orch.add_account(
+                ApiProvider::TypeSafe,
+                "TypeSafe API key".into(),
+                ProviderAuth::ApiKey { value: KEY.into() },
+                None,
+            )
+            .unwrap();
+        }
+        let (models, error) = assemble(keyed.then(|| Ok(LISTING.to_string())));
+        orch.seed_model_catalog_for_test(ProviderModelCatalog {
+            backend: TYPESAFE_BACKEND_KEY.into(),
+            models,
+            options: Vec::new(),
+            refreshed_at: Some(1_790_000_000),
+            error,
+        });
+        (orch, server)
+    }
+
+    pub fn request(model: &str) -> DecideRequest {
+        serde_json::from_value(json!({
+            "model": model,
+            "input": "My checkout page shows a blank screen after I click Pay.",
+            "questions": [
+                {"name": "is_bug", "type": "predicate", "instructions": "Is this a defect?"},
+                {"name": "team", "type": "choice", "instructions": "Which team?",
+                 "options": [{"value": "account"}, {"value": "frontend"}, {"value": "payments"}]}
+            ]
+        }))
+        .unwrap()
+    }
+
+    /// One System One request as it left: its URL, headers, the endpoint's
+    /// stated context limits, and body.
+    pub type SentRequest = (String, Vec<(String, String)>, Option<String>, Value);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4709,9 +4847,13 @@ mod tests {
     async fn an_admission_commit_signal_invalidates_the_orchestrator_cache() {
         let db = test_db().await;
         let services = Arc::new(TestServicesBuilder::new().build());
-        let orch =
-            OrchestratorBuilder::new(db.clone(), services, tempfile::tempdir().unwrap().keep())
-                .build();
+        let orch = OrchestratorBuilder::new(
+            db.clone(),
+            services,
+            tempfile::tempdir().unwrap().keep(),
+            crate::resource_support::testing::port(),
+        )
+        .build();
         let key = crate::runtime_admission::PROVIDER_ADMISSION_KEY;
 
         orch.provider_admission_cache.get(key).await.unwrap();
@@ -4743,6 +4885,7 @@ mod tests {
             test_db().await,
             services,
             tempfile::tempdir().unwrap().keep(),
+            crate::resource_support::testing::port(),
         )
         .build();
         match cairn_vcs::jj::testing::provisioned_jj() {
@@ -5042,6 +5185,7 @@ mod tests {
             db,
             Arc::new(TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
+            crate::resource_support::testing::port(),
         )
         .browser_command_tx(Some(tx))
         .build();
@@ -5061,6 +5205,7 @@ mod tests {
             db,
             Arc::new(TestServicesBuilder::new().build()),
             config_dir.clone(),
+            crate::resource_support::testing::port(),
         )
         .build();
         let store = config_dir.join("jj-stores").join("phase-test");
@@ -5111,6 +5256,7 @@ mod tests {
             db,
             Arc::new(TestServicesBuilder::new().build()),
             config_dir.clone(),
+            crate::resource_support::testing::port(),
         )
         .build();
         let store = config_dir.join("jj-stores").join("abort-test");
@@ -5173,6 +5319,7 @@ mod tests {
             db,
             Arc::new(TestServicesBuilder::new().build()),
             config_dir.clone(),
+            crate::resource_support::testing::port(),
         )
         .build();
         let store = config_dir.join("jj-stores").join("preparation-wait");
@@ -5231,6 +5378,7 @@ mod tests {
             db,
             Arc::new(TestServicesBuilder::new().build()),
             config_dir.clone(),
+            crate::resource_support::testing::port(),
         )
         .build();
         let store = config_dir.join("jj-stores").join("timeout-test");
@@ -5282,6 +5430,7 @@ mod tests {
             test_db().await,
             Arc::new(TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
+            crate::resource_support::testing::port(),
         )
         .build();
 
@@ -5401,8 +5550,13 @@ mod tests {
         let emitter = RecordingEmitter::default();
         let captured_events = emitter.events.clone();
         let services = Arc::new(TestServicesBuilder::new().with_emitter(emitter).build());
-        let orch =
-            OrchestratorBuilder::new(db, services, tempfile::tempdir().unwrap().keep()).build();
+        let orch = OrchestratorBuilder::new(
+            db,
+            services,
+            tempfile::tempdir().unwrap().keep(),
+            crate::resource_support::testing::port(),
+        )
+        .build();
         let state = ContextTokenState {
             run_id: "run-1".to_string(),
             session_id: Some("session-1".to_string()),
@@ -5468,6 +5622,7 @@ mod tests {
             db,
             Arc::new(TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
+            crate::resource_support::testing::port(),
         )
         .build();
         orch.model_catalog.write().unwrap().insert(
@@ -5542,6 +5697,7 @@ mod tests {
             db,
             Arc::new(TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
+            crate::resource_support::testing::port(),
         )
         .build();
 
@@ -5614,6 +5770,7 @@ mod tests {
             db,
             Arc::new(TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
+            crate::resource_support::testing::port(),
         )
         .build();
 
@@ -5681,6 +5838,7 @@ mod tests {
             db,
             Arc::new(TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
+            crate::resource_support::testing::port(),
         )
         .build();
         orch.get_context_token_state(session_id).await.unwrap()
@@ -5753,6 +5911,7 @@ mod tests {
             db,
             Arc::new(TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
+            crate::resource_support::testing::port(),
         )
         .build();
 
@@ -5797,6 +5956,7 @@ mod tests {
             db,
             Arc::new(TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
+            crate::resource_support::testing::port(),
         )
         .build();
         orch.model_catalog.write().unwrap().insert(

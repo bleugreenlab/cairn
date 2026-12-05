@@ -296,6 +296,7 @@ async fn test_orchestrator(config_dir: &Path) -> Orchestrator {
         Arc::new(DbState::new(Arc::new(local), search)),
         Arc::new(TestServicesBuilder::new().build()),
         config_dir.to_path_buf(),
+        crate::resource_support::testing::port(),
     )
     .build()
 }

@@ -34,6 +34,18 @@
 #[cfg(test)]
 pub(crate) mod tests;
 
+/// Fixtures these tests share with the resource-surface tests in cairn-resources.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing {
+
+    /// TypeSafe's documented `GET /v1/models` reply, with a second alias this
+    /// build does not declare.
+    pub const LISTING: &str = r#"{"models": [
+        {"description": "General-purpose system one model.", "name": "jev-latest", "release_date": "2026-09-15"},
+        {"description": "Next.", "name": "jev-next", "release_date": "2026-11-01"}
+    ]}"#;
+}
+
 use std::time::Duration;
 
 use reqwest::header::{HeaderValue, AUTHORIZATION};
@@ -51,7 +63,7 @@ use cairn_models::types::decision::MeasuredBy;
 use cairn_models::types::usage::{Charge, Meter};
 use cairn_models::wire::decisions::http::DecisionsEndpoint;
 
-pub(crate) use cairn_models::types::catalog::TYPESAFE_BACKEND_KEY;
+pub use cairn_models::types::catalog::TYPESAFE_BACKEND_KEY;
 pub(crate) const TYPESAFE_BACKEND_NAME: &str = "TypeSafe";
 
 /// The root every TypeSafe API path hangs off.
@@ -69,7 +81,7 @@ const INPUT_USD_PER_TOKEN: &str = "0.000000042";
 
 /// What a request longer than Jev's context is told, beside TypeSafe's own
 /// sentence.
-pub(crate) const CONTEXT_LIMITS: &str = "TypeSafe's Jev reads at most 64k tokens per request (the input and every question together) and 32k per question (the input and any one question). Shorten the input or split the questions across decisions. The TypeSafe-Danger-Zone-Long-Context: true header raises both limits to 262k, more slowly and less accurately; Cairn does not send it.";
+pub const CONTEXT_LIMITS: &str = "TypeSafe's Jev reads at most 64k tokens per request (the input and every question together) and 32k per question (the input and any one question). Shorten the input or split the questions across decisions. The TypeSafe-Danger-Zone-Long-Context: true header raises both limits to 262k, more slowly and less accurately; Cairn does not send it.";
 
 /// Why TypeSafe cannot run an agent or a response.
 const DECIDES_ONLY: &str = "TypeSafe answers decisions only (System One); it cannot run an agent or a response. Choose a chat provider for this.";
@@ -199,9 +211,7 @@ fn decode_listing(body: &str) -> Result<Vec<ListedModel>, String> {
 /// The catalog from the listing a key got back, or `None` when there is no
 /// key: nothing, so nothing is offered. A failed listing keeps the declared
 /// models and says why it failed (a rejected key reads here first).
-pub(crate) fn assemble(
-    listing: Option<Result<String, String>>,
-) -> (Vec<DiscoveredModel>, Option<String>) {
+pub fn assemble(listing: Option<Result<String, String>>) -> (Vec<DiscoveredModel>, Option<String>) {
     let Some(listing) = listing else {
         return (Vec::new(), None);
     };

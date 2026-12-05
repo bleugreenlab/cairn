@@ -112,7 +112,7 @@ pub(super) async fn project_repo_path(db: &LocalDb, project_id: &str) -> Option<
 /// Exposed at crate visibility so
 /// the blocking-append router can compare the caller against each task append's
 /// addressed node when deciding self vs cross-node routing.
-pub(crate) async fn lookup_caller_job_id(db: &LocalDb, run_id: &str) -> Result<String, String> {
+pub async fn lookup_caller_job_id(db: &LocalDb, run_id: &str) -> Result<String, String> {
     lookup_run_context(db, run_id).await.map(|ctx| ctx.job_id)
 }
 

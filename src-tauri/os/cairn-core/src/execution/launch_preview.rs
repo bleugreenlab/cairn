@@ -51,7 +51,7 @@ pub(crate) enum StepPick {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct StepPreview {
+pub struct StepPreview {
     pub(crate) node_id: String,
     pub(crate) agent_id: Option<String>,
     /// The step as the recipe shows it.
@@ -65,7 +65,7 @@ pub(crate) struct StepPreview {
 }
 
 impl StepPreview {
-    pub(crate) fn record(&self) -> Option<&SelectionRecord> {
+    pub fn record(&self) -> Option<&SelectionRecord> {
         match &self.pick {
             Ok(StepPick::Chosen(record) | StepPick::Predicted(record)) => Some(record),
             _ => None,
@@ -349,7 +349,7 @@ pub(crate) async fn execution_recipe(
 /// each step's own launch will read its snapshot: its node's allotment, else
 /// its agent's, else the workspace default; its job's pin; and the choices
 /// steps that have launched already stored.
-pub(crate) async fn preview_execution(
+pub async fn preview_execution(
     orch: &Orchestrator,
     db: &LocalDb,
     execution_id: &str,

@@ -440,6 +440,7 @@ async fn live_read_batch_round_trips_through_archival() {
         db_state,
         Arc::new(TestServicesBuilder::new().build()),
         tempfile::tempdir().unwrap().keep(),
+        crate::resource_support::testing::port(),
     )
     .build();
     let cursors = Mutex::new(Map::new());

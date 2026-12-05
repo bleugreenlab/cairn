@@ -972,6 +972,7 @@ mod tests {
             Arc::new(crate::db::DbState::new(Arc::new(db), search)),
             Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             root,
+            crate::resource_support::testing::port(),
         )
         .build()
     }

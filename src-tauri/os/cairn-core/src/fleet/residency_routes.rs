@@ -2649,7 +2649,7 @@ impl Fleet {
     /// What to call an executor in text a person or an agent reads, whether or
     /// not it is still connected. A lost environment has to name the machine it
     /// was on, and that machine is by definition not connected.
-    pub(crate) fn executor_name_for_text(&self, executor_id: &str) -> String {
+    pub fn executor_name_for_text(&self, executor_id: &str) -> String {
         if let Some(name) = self.executor_public_name(executor_id) {
             return name;
         }
@@ -2691,7 +2691,7 @@ impl Fleet {
     /// The platform one machine advertises: its live connection's, or, while
     /// it is away, what its enrollment last recorded. `None` for an executor
     /// this runner does not know.
-    pub(crate) fn executor_platform(&self, executor_id: &str) -> Option<ExecutorPlatform> {
+    pub fn executor_platform(&self, executor_id: &str) -> Option<ExecutorPlatform> {
         if let Some(entry) = self.lock_connections().get(executor_id) {
             return Some(ExecutorPlatform::advertised(
                 &entry.advertisement.capabilities,

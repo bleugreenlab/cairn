@@ -512,7 +512,7 @@ impl Fleet {
         }
     }
 
-    pub(crate) fn resident_relays(&self) -> MutexGuard<'_, resident_relay::ResidentRelays> {
+    pub fn resident_relays(&self) -> MutexGuard<'_, resident_relay::ResidentRelays> {
         lock_through_poison(&self.resident_relays)
     }
 

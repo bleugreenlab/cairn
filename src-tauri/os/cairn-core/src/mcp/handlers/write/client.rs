@@ -64,9 +64,11 @@ fn item_refusal(
         return Some(refusal);
     }
     let mut probe = item.clone();
-    if let Err(error) =
-        crate::resources::mutations::normalize_payload_keys(index, &mut probe, resource.kind())
-    {
+    if let Err(error) = crate::resource_support::payload_keys::normalize_payload_keys(
+        index,
+        &mut probe,
+        resource.kind(),
+    ) {
         return Some(error);
     }
     // A key the correction folds into one of them (`URGENCY`, `Cc`) is the

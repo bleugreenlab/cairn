@@ -478,14 +478,14 @@ fn late_report_of(result: &UnboundResult) -> detached::LateReport {
 }
 
 /// One `run_batch_adopted_outcomes` row a driver works.
-struct AdoptedRow {
-    request_id: String,
-    attempt_id: String,
-    executor_id: String,
-    machine: String,
-    outcome_json: String,
-    state: String,
-    report: Option<String>,
+pub struct AdoptedRow {
+    pub request_id: String,
+    pub attempt_id: String,
+    pub executor_id: String,
+    pub machine: String,
+    pub outcome_json: String,
+    pub state: String,
+    pub report: Option<String>,
 }
 
 const OPEN_ROWS: &str = "SELECT request_id,attempt_id,executor_id,machine,outcome_json,state,report FROM run_batch_adopted_outcomes WHERE state <> 'delivered'";
@@ -638,7 +638,7 @@ async fn drive_row(orch: &Orchestrator, db: &Arc<LocalDb>, row: AdoptedRow) {
 /// Seal the report and its first late cancel in one write. Publication may
 /// have awaited a delta or store after reading its claim; that snapshot cannot
 /// supply the note. Once sealed, later cancels do not rewrite the report.
-async fn record_settlement(
+pub async fn record_settlement(
     db: &LocalDb,
     row: &AdoptedRow,
     incarnation: &str,
@@ -1205,13 +1205,13 @@ pub(crate) async fn judge_unheard(orch: &Orchestrator) {
     orch.fleet.set_adopting(claimed);
 }
 
-#[cfg(test)]
-mod parked_cancel_tests {
-    use super::super::cancel::{cancel_batch, CancelReport};
-    use super::super::{BatchControl, DurableCancel};
+/// Fixtures this module's tests share with the resource-surface tests in cairn-resources.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod parked_cancel_testing {
+
     use super::*;
 
-    async fn fixture(root: &std::path::Path) -> (Orchestrator, Arc<LocalDb>) {
+    pub async fn fixture(root: &std::path::Path) -> (Orchestrator, Arc<LocalDb>) {
         let db = Arc::new(
             LocalDb::open_migrated_for_test(root.join("test.db"))
                 .await
@@ -1223,32 +1223,15 @@ mod parked_cancel_tests {
             Arc::new(crate::db::DbState::new(db.clone(), search)),
             Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             root.join("config"),
+            crate::resource_support::testing::port(),
         )
         .build();
-        super::super::host_batch_tests::seed_parkable_run(&orch).await;
+        super::super::host_batch_testing::seed_parkable_run(&orch).await;
         (orch, db)
     }
 
-    /// A parked call's pending wait on `request_id`, carrying `settlement`.
-    async fn park(db: &LocalDb, wait_id: &str, request_id: &str, settlement: PersistedSettlement) {
-        park_condition(db, wait_id, run_batch(request_id, settlement)).await;
-    }
-
-    fn run_batch(request_id: &str, settlement: PersistedSettlement) -> Condition {
-        Condition::RunBatch {
-            request_id: request_id.into(),
-            commits: settlement.commits(),
-            label: None,
-            host: false,
-            identity: None,
-            verdict_only: false,
-            settlement: Some(Box::new(settlement)),
-            bound: None,
-        }
-    }
-
     /// `condition` parked by the one establishing write, as `run-1`'s call.
-    async fn park_condition(db: &LocalDb, wait_id: &str, condition: Condition) {
+    pub async fn park_condition(db: &LocalDb, wait_id: &str, condition: Condition) {
         let record = Record {
             id: wait_id.into(),
             job_id: "job-1".into(),
@@ -1262,7 +1245,30 @@ mod parked_cancel_tests {
         };
         durable_suspend::park_for_test(db, &record).await.unwrap();
     }
+}
 
+#[cfg(test)]
+mod parked_cancel_tests {
+    use super::super::cancel::{cancel_batch, CancelReport};
+    use super::super::{BatchControl, DurableCancel};
+    pub use super::parked_cancel_testing::*;
+    use super::*;
+    /// A parked call's pending wait on `request_id`, carrying `settlement`.
+    async fn park(db: &LocalDb, wait_id: &str, request_id: &str, settlement: PersistedSettlement) {
+        park_condition(db, wait_id, run_batch(request_id, settlement)).await;
+    }
+    fn run_batch(request_id: &str, settlement: PersistedSettlement) -> Condition {
+        Condition::RunBatch {
+            request_id: request_id.into(),
+            commits: settlement.commits(),
+            label: None,
+            host: false,
+            identity: None,
+            verdict_only: false,
+            settlement: Some(Box::new(settlement)),
+            bound: None,
+        }
+    }
     /// The machine's answer as a later runner adopts it, claimed for sealing.
     async fn adopted(db: &LocalDb, request_id: &str, outcome: &CellOutcome) -> AdoptedRow {
         let outcome_json = serde_json::to_string(outcome).unwrap();
@@ -1283,14 +1289,12 @@ mod parked_cancel_tests {
             report: None,
         }
     }
-
     fn cancelled_outcome(request_id: &str) -> CellOutcome {
         CellOutcome::Cancelled {
             request_id: request_id.into(),
             attempt_id: "attempt-1".into(),
         }
     }
-
     /// A cancel against a parked batch whose task is live in this runner is
     /// recorded on its wait too, so a restart before the result settles still
     /// seals it into the adopted report.
@@ -1376,7 +1380,6 @@ mod parked_cancel_tests {
             .unwrap();
         assert_eq!(sealed, format!("completed\n\nNote: {note}."));
     }
-
     /// A cancel against a detached batch no task here holds is written into
     /// the row's settlement as well as its reason, first cause kept, and sealed
     /// with the adopted report; once sealed, a later cancel writes nothing.
@@ -1450,7 +1453,6 @@ mod parked_cancel_tests {
             .unwrap();
         assert_eq!(unchanged, None);
     }
-
     /// A cancel sent to the machine of a batch no task here holds is recorded
     /// on its durable settlement, first principal kept, and the machine's
     /// adopted `Cancelled` answer settles naming who, when, and the discard.
@@ -1492,7 +1494,6 @@ mod parked_cancel_tests {
             panic!("an adopted cancelled answer settles");
         };
     }
-
     /// A live batch cancelled mid-command records the same evidence, so a
     /// restart before its machine answers still names the cancel.
     #[tokio::test]
@@ -1525,93 +1526,6 @@ mod parked_cancel_tests {
         assert_eq!(settlement.cancelled, control.cancelled());
         assert_eq!(settlement.cancelled.unwrap().by, "operator");
         assert_eq!(settlement.late_cancel, None);
-    }
-
-    #[tokio::test]
-    async fn a_parked_publication_cancel_is_sealed_with_its_adopted_report() {
-        let root = tempfile::tempdir().unwrap();
-        let (orch, db) = fixture(root.path()).await;
-        let condition = Condition::RunBatch {
-            request_id: "parked-note".into(),
-            commits: false,
-            label: Some("parked publication".into()),
-            host: false,
-            identity: None,
-            verdict_only: false,
-            settlement: Some(Box::new(PersistedSettlement::for_test(None, None, None))),
-            bound: None,
-        };
-        park_condition(&db, "wait-note", condition).await;
-        assert!(detached::live_control("parked-note").is_none());
-        orch.fleet
-            .observe_result_upload("parked-note", "attempt-1", Some(12_000_000));
-        let report =
-            super::super::cancel::cancel_batch(&orch, &db, "parked-note", "first", Duration::ZERO)
-                .await;
-        assert_eq!(report, super::super::cancel::CancelReport::AlreadySettling);
-        // Another principal must not replace the original cause.
-        detached::record_publication_cancel(&db, "parked-note", "second")
-            .await
-            .unwrap();
-        let record = durable_suspend::pending_run_batch_wait(&db, "parked-note")
-            .await
-            .unwrap()
-            .unwrap();
-        let Condition::RunBatch {
-            settlement: Some(settlement),
-            ..
-        } = record.condition
-        else {
-            panic!("the existing settlement must remain intact");
-        };
-        let note = settlement.late_cancel.unwrap();
-        assert!(note.contains("by first,"), "{note}");
-        assert!(!note.contains("second"), "{note}");
-        assert!(detached::load(&db, "parked-note").await.unwrap().is_none());
-        assert!(!orch.fleet.was_retired_for_test("parked-note"));
-        let page = crate::resources::read_cairn_resource(
-            &orch,
-            &Default::default(),
-            "cairn://p/prj/1/1/builder/batches/parked-note",
-        )
-        .await;
-        assert!(page.contains(&format!("Cancel: {note}.")), "{page}");
-
-        // The claim predates the cancel; sealing reads the durable note at the
-        // write boundary, not a snapshot captured before publication awaited.
-        db.execute(
-            "INSERT INTO run_batch_adopted_outcomes(request_id,attempt_id,job_id,executor_id,machine,outcome_json,state,received_ms,claimed_by_incarnation)
-             VALUES('parked-note','attempt-1','job-1','executor','machine','{}','publishing',1,'incarnation')",
-            (),
-        ).await.unwrap();
-        let row = AdoptedRow {
-            request_id: "parked-note".into(),
-            attempt_id: "attempt-1".into(),
-            executor_id: "executor".into(),
-            machine: "machine".into(),
-            outcome_json: "{}".into(),
-            state: "publishing".into(),
-            report: None,
-        };
-        let sealed = record_settlement(&db, &row, "incarnation", "completed")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(sealed, format!("completed\n\nNote: {note}."));
-        assert!(record_settlement(&db, &row, "incarnation", "different")
-            .await
-            .unwrap()
-            .is_none());
-        // A cancel crossing the report's sealing boundary cannot create a
-        // note the immutable report could no longer carry.
-        db.execute("UPDATE agent_waits SET condition_json=json_remove(condition_json,'$.settlement.late_cancel') WHERE id='wait-note'", ()).await.unwrap();
-        detached::record_publication_cancel(&db, "parked-note", "after-seal")
-            .await
-            .unwrap();
-        let unchanged = db.query_opt_text(
-            "SELECT json_extract(condition_json,'$.settlement.late_cancel') FROM agent_waits WHERE id='wait-note'", (),
-        ).await.unwrap();
-        assert_eq!(unchanged, None);
     }
 }
 

@@ -1,7 +1,7 @@
 //! Database query helpers for jobs and execution snapshots.
 
 pub use cairn_db::lineage::home_uri_for_job;
-pub(crate) use cairn_db::lineage::home_uri_for_job_conn;
+pub use cairn_db::lineage::home_uri_for_job_conn;
 
 use std::collections::HashMap;
 
@@ -109,7 +109,7 @@ pub async fn get_node_name_from_execution(
 /// spawns unconfined, so the identity is read from the job instead of from the
 /// caller. Owner-agnostic: it keys on the job alone, so a thread session resolves
 /// exactly as an issue node does.
-pub(crate) async fn latest_run_id_for_job(db: &LocalDb, job_id: &str) -> Option<String> {
+pub async fn latest_run_id_for_job(db: &LocalDb, job_id: &str) -> Option<String> {
     let job_id = job_id.to_string();
     db.read(move |conn| {
         let job_id = job_id.clone();
@@ -132,7 +132,7 @@ pub(crate) async fn latest_run_id_for_job(db: &LocalDb, job_id: &str) -> Option<
 }
 
 /// What a job that has not started yet is waiting on.
-pub(crate) enum PendingDispatch<'a> {
+pub enum PendingDispatch<'a> {
     /// A task its parent spawned (`jobs.parent_tool_use_id` is set). It
     /// launches on its own once prepared; nothing has to settle first.
     Delegated,
@@ -142,7 +142,7 @@ pub(crate) enum PendingDispatch<'a> {
     AfterRecipe,
 }
 
-pub(crate) fn pending_dispatch_description(pending: PendingDispatch<'_>) -> String {
+pub fn pending_dispatch_description(pending: PendingDispatch<'_>) -> String {
     match pending {
         PendingDispatch::Delegated => "starting: spawned by its parent and preparing to launch; it starts on its own, nothing to wait for".to_string(),
         PendingDispatch::AfterParent(parent) => {
@@ -156,7 +156,7 @@ pub(crate) fn pending_dispatch_description(pending: PendingDispatch<'_>) -> Stri
 
 /// A job claimed `running` before its first run exists is setting itself up;
 /// without this line its read shows a bare running icon and looks hung.
-pub(crate) const PREPARING_DESCRIPTION: &str =
+pub const PREPARING_DESCRIPTION: &str =
     "preparing: claimed and setting up its branch and worktree; no run yet.";
 
 /// Whether a job with no run is a launch claim a predecessor host made: it
@@ -164,7 +164,7 @@ pub(crate) const PREPARING_DESCRIPTION: &str =
 /// boot is a launch this host may still be preparing. A predecessor's can
 /// never produce a run, because the process that would have launched it is
 /// gone, so it is not active work, whatever its status says.
-pub(crate) fn claim_predates_boot(status: &str, started_at: Option<i64>, boot_at: i64) -> bool {
+pub fn claim_predates_boot(status: &str, started_at: Option<i64>, boot_at: i64) -> bool {
     status == "running" && started_at.is_some_and(|claimed| claimed < boot_at)
 }
 
@@ -172,7 +172,7 @@ pub(crate) fn claim_predates_boot(status: &str, started_at: Option<i64>, boot_at
 /// the way out. Boot reconciliation returns such a claim to pending and
 /// advances its execution before agents can act, so a reader only meets one
 /// that recovery could not repair.
-pub(crate) const NEVER_LAUNCHED_DESCRIPTION: &str = "not launched: claimed to start before Cairn last restarted, and the restart cut its launch before any run existed. Startup recovery returns such a claim to pending and starts it; if it still reads this way, file a new execution on the issue to supersede it.";
+pub const NEVER_LAUNCHED_DESCRIPTION: &str = "not launched: claimed to start before Cairn last restarted, and the restart cut its launch before any run existed. Startup recovery returns such a claim to pending and starts it; if it still reads this way, file a new execution on the issue to supersede it.";
 
 fn address_root_predicate(alias: &str) -> String {
     format!("({alias}.parent_job_id IS NULL OR {alias}.agent_config_id = 'workflow')")
@@ -195,7 +195,7 @@ fn address_root_predicate(alias: &str) -> String {
 ///
 /// Read-only by construction. Resolving a thread that has never run returns
 /// `Ok(None)` rather than minting a session; only a write may do that.
-pub(crate) async fn job_id_for_node_coordinate_conn(
+pub async fn job_id_for_node_coordinate_conn(
     conn: &cairn_db::storage::TrackedConnection,
     project_key: &str,
     number: i32,
@@ -293,7 +293,7 @@ async fn descend_task_path(
 }
 
 /// [`job_id_for_node_coordinate_conn`] against a routed database.
-pub(crate) async fn job_id_for_node_coordinate(
+pub async fn job_id_for_node_coordinate(
     db: &LocalDb,
     project_key: &str,
     number: i32,

@@ -134,9 +134,14 @@ pub fn orchestrator_booted_at(temp: &TempDir, db: Arc<LocalDb>, boot_at: i64) ->
     let search_index = Arc::new(SearchIndex::open_or_create(temp.path().join("search")).unwrap());
     let db_state = Arc::new(DbState::new(db, search_index));
     let services = Arc::new(TestServicesBuilder::new().build());
-    Orchestrator::builder(db_state, services, temp.path().join("config"))
-        .boot_at(boot_at)
-        .build()
+    Orchestrator::builder(
+        db_state,
+        services,
+        temp.path().join("config"),
+        crate::resource_port(),
+    )
+    .boot_at(boot_at)
+    .build()
 }
 
 /// Open fleet admission the way host startup does after building the
@@ -166,9 +171,14 @@ pub fn orchestrator_with_permission_responses(
     let db_state = Arc::new(DbState::new(db, search_index));
     let services = Arc::new(TestServicesBuilder::new().build());
     let responses = tokio::sync::broadcast::channel(16).0;
-    let orch = Orchestrator::builder(db_state, services, temp.path().join("config"))
-        .permission_responses(responses.clone())
-        .build();
+    let orch = Orchestrator::builder(
+        db_state,
+        services,
+        temp.path().join("config"),
+        crate::resource_port(),
+    )
+    .permission_responses(responses.clone())
+    .build();
     (orch, responses)
 }
 

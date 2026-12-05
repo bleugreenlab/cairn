@@ -26,7 +26,13 @@ async fn test_context() -> TestContext {
     let search_index = Arc::new(SearchIndex::open_or_create(temp.path().join("search")).unwrap());
     let db_state = Arc::new(DbState::new(db.clone(), search_index));
     let services = Arc::new(TestServicesBuilder::new().build());
-    let orch = Orchestrator::builder(db_state, services, temp.path().join("config")).build();
+    let orch = Orchestrator::builder(
+        db_state,
+        services,
+        temp.path().join("config"),
+        crate::resource_port(),
+    )
+    .build();
 
     TestContext {
         orch,

@@ -103,9 +103,10 @@ async fn upgrade(orch: &Orchestrator, job: &EraSummaryJob) -> Result<(), String>
     if era.summary_status != "fallback" {
         return Ok(());
     }
-    let source =
-        crate::resources::era_source_digest(&db, &job.job_id, era.start_block, era.end_block)
-            .await?;
+    let source = orch
+        .resources()
+        .era_source_digest(&db, &job.job_id, era.start_block, era.end_block)
+        .await?;
     let children = crate::threads::eras::era_children(&db, &job.job_id, job.seq)
         .await
         .map_err(|error| error.to_string())?;

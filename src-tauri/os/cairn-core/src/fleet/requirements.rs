@@ -284,7 +284,7 @@ impl Fleet {
     /// that a restart would undo has not happened. Does not lift a MISSING
     /// build-prerequisite verdict, which the executor's own re-check refreshes
     /// (at each attach and every 30 minutes).
-    pub(crate) async fn clear_preparation_refusals(&self, executor_id: &str) -> Result<(), String> {
+    pub async fn clear_preparation_refusals(&self, executor_id: &str) -> Result<(), String> {
         let barrier = {
             let mut connections = self.lock_connections();
             let mut refusals = self.preparation_refusals.lock().unwrap();

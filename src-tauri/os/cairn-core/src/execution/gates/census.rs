@@ -686,8 +686,8 @@ pub(crate) mod oracle {
 
 /// Seed gate rows directly, through the same store helpers the sweep uses, so
 /// census tests exercise exactly the rows a real sweep would leave behind.
-#[cfg(test)]
-pub(crate) mod test_support {
+#[cfg(any(test, feature = "test-utils"))]
+pub mod test_support {
     use cairn_workflow::gates::store::{insert_gates_conn, record_outcome_conn};
 
     use crate::storage::LocalDb;

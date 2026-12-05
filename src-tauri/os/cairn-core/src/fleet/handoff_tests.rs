@@ -1,6 +1,6 @@
 use super::*;
 use crate::agent_process::process::{RunHandle, RunOccupancy};
-use crate::mcp::handlers::permission::tests::{
+use crate::mcp::handlers::permission::testing::{
     desktop_approval, seed_allow_all_permission, test_orchestrator,
 };
 use crate::mcp::handlers::permission::{

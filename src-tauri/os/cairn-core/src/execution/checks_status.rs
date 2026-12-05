@@ -4596,6 +4596,7 @@ pub(crate) mod complete_input_projection_tests {
                 state,
                 Arc::new(TestServicesBuilder::new().build()),
                 root.path().to_path_buf(),
+                crate::resource_support::testing::port(),
             )
             .build();
             let check = serde_yaml::from_str(

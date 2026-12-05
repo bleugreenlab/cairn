@@ -436,33 +436,23 @@ pub async fn refresh(
     Ok(())
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+/// Fixtures this module's tests share with other modules' and crates' tests.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing {
     use super::*;
-    use crate::routes::fixture::orchestrator;
+
     use std::sync::{Arc, Mutex};
 
-    type Seen = Arc<Mutex<Vec<(String, String, String, serde_json::Value)>>>;
-
-    #[test]
-    fn endpoint_names_are_short_lowercase_slugs() {
-        for good in ["bugs", "a", "ci-2", &"x".repeat(63)] {
-            assert!(valid_endpoint_name(good), "{good}");
-        }
-        for bad in ["", "-bugs", "Bugs", "bugs!", "a b", &"x".repeat(64)] {
-            assert!(!valid_endpoint_name(bad), "{bad}");
-        }
-    }
-
     /// The secret the stand-in api generates for an external mint.
-    pub(crate) const MINTED_SECRET: &str = "Generated-by-the-api-7Qw2Lp9Xz4Rk";
+    pub const MINTED_SECRET: &str = "Generated-by-the-api-7Qw2Lp9Xz4Rk";
+
     /// The secret it generates for a rotation.
-    pub(crate) const ROTATED_SECRET: &str = "Rotated-by-the-api-3Vn8Hd5Jc1Ty";
+    pub const ROTATED_SECRET: &str = "Rotated-by-the-api-3Vn8Hd5Jc1Ty";
 
     /// A stand-in relay recording each request's method, path, Authorization,
     /// and body, answering like the api does: an external mint or rotation
     /// reveals a generated secret once.
-    pub(crate) async fn relay() -> (String, Seen) {
+    pub async fn relay() -> (String, Seen) {
         use axum::{body::Bytes, http::HeaderMap, http::Method, http::Uri, Router};
         let seen: Seen = Arc::default();
         let record = seen.clone();
@@ -527,7 +517,7 @@ pub(crate) mod tests {
         (url, seen)
     }
 
-    pub(crate) async fn connect_channel(orch: &Orchestrator) {
+    pub async fn connect_channel(orch: &Orchestrator) {
         let (public_key, private_key) = crate::github::crypto::generate_keypair();
         let private_key_encrypted = crate::github::crypto::encrypt_private_key(
             &private_key,
@@ -544,6 +534,24 @@ pub(crate) mod tests {
         .unwrap();
     }
 
+    pub type Seen = Arc<Mutex<Vec<(String, String, String, serde_json::Value)>>>;
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    pub use super::testing::*;
+    use super::*;
+    use crate::routes::fixture::orchestrator;
+
+    #[test]
+    fn endpoint_names_are_short_lowercase_slugs() {
+        for good in ["bugs", "a", "ci-2", &"x".repeat(63)] {
+            assert!(valid_endpoint_name(good), "{good}");
+        }
+        for bad in ["", "-bugs", "Bugs", "bugs!", "a b", &"x".repeat(64)] {
+            assert!(!valid_endpoint_name(bad), "{bad}");
+        }
+    }
     fn bugs(name: &str) -> MintSpec<'_> {
         MintSpec {
             project: Some(("p", "cairn")),
@@ -553,7 +561,6 @@ pub(crate) mod tests {
             ..MintSpec::default()
         }
     }
-
     #[tokio::test]
     async fn minting_without_a_channel_registers_one() {
         let temp = tempfile::tempdir().unwrap();
@@ -583,7 +590,6 @@ pub(crate) mod tests {
             ]
         );
     }
-
     #[tokio::test]
     async fn refreshing_without_a_channel_registers_nothing() {
         let temp = tempfile::tempdir().unwrap();
@@ -598,7 +604,6 @@ pub(crate) mod tests {
             crate::ingress::channel::RelayChannel::default()
         );
     }
-
     #[tokio::test]
     async fn mint_refresh_and_revoke_go_through_the_channel_and_keep_the_mirror() {
         let temp = tempfile::tempdir().unwrap();
@@ -661,7 +666,6 @@ pub(crate) mod tests {
             json!({"name": "bugs", "provider": "first-party", "topic": "cairn.bugs", "project_ref": "p", "project_key": "cairn"})
         );
     }
-
     /// An external mint passes its limits through, keeps the generated
     /// secret in the keychain (never on the record), and rotate and revoke
     /// replace and delete it.
@@ -715,7 +719,6 @@ pub(crate) mod tests {
         revoke(&orch, &url, &mirrored).await.unwrap();
         assert!(!super::super::custody::held(&minted.id));
     }
-
     #[tokio::test]
     async fn minting_refuses_what_the_api_would() {
         let temp = tempfile::tempdir().unwrap();

@@ -843,7 +843,7 @@ pub(crate) mod tests {
         dims: u32,
         replies: Vec<Value>,
     ) -> (Orchestrator, Arc<Scripted>, String) {
-        let mut orch = crate::orchestrator::models::tests::bare_orchestrator().await;
+        let mut orch = crate::orchestrator::models::testing::bare_orchestrator().await;
         let scripted = Arc::new(Scripted::answering(replies));
         orch.models_runtime = ModelRuntime {
             complete: scripted.clone(),
@@ -1141,7 +1141,7 @@ pub(crate) mod tests {
         assert!(refusal.contains("there are no texts to embed"), "{refusal}");
         assert!(server.batch_sizes().is_empty(), "nothing was asked");
 
-        let bare = crate::orchestrator::models::tests::bare_orchestrator().await;
+        let bare = crate::orchestrator::models::testing::bare_orchestrator().await;
         let refusal = bare
             .embed_named(None, door(None, 1, None))
             .await
@@ -1154,7 +1154,7 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn each_provider_resolves_its_own_route() {
-        let orch = crate::orchestrator::models::tests::bare_orchestrator().await;
+        let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
         let scope = ModelScope::default();
 
         // No device token in a bare workspace: no gateway offer, and a
@@ -1223,7 +1223,7 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn without_a_device_token_embedding_is_off_not_failing() {
         use crate::embeddings::{Corpus, EmbedFailure};
-        let orch = crate::orchestrator::models::tests::bare_orchestrator().await;
+        let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
         let embedder = orch.embedder();
         assert!(!embedder.ready());
         assert_eq!(
@@ -1241,7 +1241,7 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_selection_is_the_setting_and_choosing_one_is_consent() {
         use crate::models::UpdateSettings;
-        let orch = crate::orchestrator::models::tests::bare_orchestrator().await;
+        let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
         assert_eq!(
             orch.embedding_selection(),
             super::EmbedSelection {
@@ -1337,9 +1337,14 @@ pub(crate) mod tests {
         let search = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
         let db_state = Arc::new(crate::db::DbState::new(Arc::new(db), search));
         let services = Arc::new(crate::services::testing::TestServicesBuilder::new().build());
-        let orch = crate::orchestrator::OrchestratorBuilder::new(db_state, services, config_dir)
-            .subscriptions(Arc::new(cairn_models::subscription::Unsubscribed))
-            .build();
+        let orch = crate::orchestrator::OrchestratorBuilder::new(
+            db_state,
+            services,
+            config_dir,
+            crate::resource_support::testing::port(),
+        )
+        .subscriptions(Arc::new(cairn_models::subscription::Unsubscribed))
+        .build();
         orch.anon_device_manager
             .store_token_for_test("header.payload.sig")
             .await;

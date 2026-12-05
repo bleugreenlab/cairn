@@ -174,14 +174,16 @@ pub(crate) async fn evaluate(
             return Some(fail(orch, subject, actor, state, Some(&table_uri), error).await)
         }
     };
-    match crate::resources::db_rows::count_matching_rows(&db, &badge.table, &badge.terms).await {
+    match crate::resource_support::sql_rows::count_matching_rows(&db, &badge.table, &badge.terms)
+        .await
+    {
         Ok(Some(count)) => {
             forget_failure(subject);
             state.count = Some(count as u64);
             Some(state)
         }
         Ok(None) => {
-            let why = crate::resources::db_rows::no_table(&db_root, &badge.table);
+            let why = crate::resource_support::sql_rows::no_table(&db_root, &badge.table);
             Some(fail(orch, subject, actor, state, Some(&table_uri), why).await)
         }
         Err(why) => Some(fail(orch, subject, actor, state, Some(&table_uri), why).await),

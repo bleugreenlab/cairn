@@ -14,7 +14,7 @@ use crate::mcp::wildcard;
 
 /// What a [`FieldSearch`]'s candidates are called in its reply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FieldNoun {
+pub enum FieldNoun {
     /// A thread-database row's text columns.
     Column,
     /// An issue's or an artifact's text fields.
@@ -38,40 +38,40 @@ impl FieldNoun {
 }
 
 /// The texts an edit that names no `field` may land in.
-pub(crate) struct FieldSearch<'a> {
-    pub(crate) noun: FieldNoun,
+pub struct FieldSearch<'a> {
+    pub noun: FieldNoun,
     /// Whose fields these are, as a refusal names them: "`briefs`", "this issue".
-    pub(crate) owner: &'a str,
+    pub owner: &'a str,
     /// The field the edit means whenever old_string occurs in it. `None` when
     /// the target has no default and every candidate is searched alike.
-    pub(crate) default: Option<&'a str>,
+    pub default: Option<&'a str>,
     /// Every candidate's name and current text (`None` where it holds none).
-    pub(crate) texts: &'a [(&'a str, Option<&'a str>)],
+    pub texts: &'a [(&'a str, Option<&'a str>)],
 }
 
 /// Where [`TextReplacement::apply_to_one_of`] put an edit.
 #[derive(Debug)]
-pub(crate) struct ChosenField {
-    pub(crate) name: String,
+pub struct ChosenField {
+    pub name: String,
     /// The chosen field's whole new text.
-    pub(crate) replaced: String,
+    pub replaced: String,
     /// Present when the field was found by searching rather than being the
     /// default, so the reply can say where the edit went.
-    pub(crate) adjustment: Option<Adjustment>,
+    pub adjustment: Option<Adjustment>,
 }
 
 /// One requested replacement, borrowed from the payload that carried it.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct TextReplacement<'a> {
-    pub(crate) old: &'a str,
-    pub(crate) new: &'a str,
-    pub(crate) replace_all: bool,
+pub struct TextReplacement<'a> {
+    pub old: &'a str,
+    pub new: &'a str,
+    pub replace_all: bool,
 }
 
 impl<'a> TextReplacement<'a> {
     /// Whether a payload asks for a text replacement at all: it carries
     /// `old_string` or `new_string`.
-    pub(crate) fn requested(payload: &serde_json::Value) -> bool {
+    pub fn requested(payload: &serde_json::Value) -> bool {
         payload
             .as_object()
             .is_some_and(|obj| obj.contains_key("old_string") || obj.contains_key("new_string"))
@@ -80,7 +80,7 @@ impl<'a> TextReplacement<'a> {
     /// Read the replacement a payload carries. `None` when it asks for none;
     /// an error when it asks for one without a string `old_string` and
     /// `new_string`.
-    pub(crate) fn from_payload(payload: &'a serde_json::Value) -> Result<Option<Self>, String> {
+    pub fn from_payload(payload: &'a serde_json::Value) -> Result<Option<Self>, String> {
         if !Self::requested(payload) {
             return Ok(None);
         }
@@ -109,7 +109,7 @@ impl<'a> TextReplacement<'a> {
     /// Whether `old_string` occurs in `current` at all, however many times:
     /// the question a caller asks when choosing which of several texts an
     /// edit was aimed at, before [`Self::apply`] judges the match count.
-    pub(crate) fn occurs_in(&self, current: &str) -> bool {
+    pub fn occurs_in(&self, current: &str) -> bool {
         match wildcard::parse_wildcard(self.old) {
             Some(anchors) => wildcard::apply_wildcard_edit(current, &anchors, self.new).is_ok(),
             None => current.contains(wildcard::unescape_literal(self.old).as_str()),
@@ -119,7 +119,7 @@ impl<'a> TextReplacement<'a> {
     /// Apply the replacement to `current`. A literal `old_string` must match
     /// exactly once unless `replace_all`; a `~~*~~` marker in it spans the gap
     /// between two anchors (see [`crate::mcp::wildcard`]).
-    pub(crate) fn apply(&self, current: &str) -> Result<String, String> {
+    pub fn apply(&self, current: &str) -> Result<String, String> {
         if let Some(anchors) = wildcard::parse_wildcard(self.old) {
             return wildcard::apply_wildcard_edit(current, &anchors, self.new)
                 .map(|(result, _)| result)
@@ -157,7 +157,7 @@ impl<'a> TextReplacement<'a> {
     /// other fields are searched: the one that contains old_string takes the
     /// edit (reported as an adjustment), several are refused by name, and none
     /// is refused naming every field searched.
-    pub(crate) fn apply_to_one_of(&self, search: &FieldSearch<'_>) -> Result<ChosenField, String> {
+    pub fn apply_to_one_of(&self, search: &FieldSearch<'_>) -> Result<ChosenField, String> {
         if let Some(default) = search.default {
             let text = search
                 .texts

@@ -349,7 +349,7 @@ pub(crate) async fn insert_question_answer_conn(
 /// pending boundary delivery would only repeat it. A reader in any other job
 /// leaves the row alone: the asker has still not been told. The usual read finds
 /// nothing pending and opens no write transaction.
-pub(crate) async fn take_question_answer_for_reader(
+pub async fn take_question_answer_for_reader(
     db: &LocalDb,
     reader_run_id: &str,
     prompt_id: &str,

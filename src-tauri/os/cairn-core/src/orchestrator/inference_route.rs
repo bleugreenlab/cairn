@@ -93,7 +93,7 @@ pub(crate) enum Asked {
 
 /// The inventory as served: the stored records, with the operator's
 /// declarations (`inference.profiles` in settings) laid over each profile.
-pub(crate) async fn served_inventory(orch: &Orchestrator) -> Result<Inventory, String> {
+pub async fn served_inventory(orch: &Orchestrator) -> Result<Inventory, String> {
     let mut inventory = load_inventory(&orch.db.local).await?;
     declare(
         &mut inventory,
@@ -184,7 +184,7 @@ pub(crate) async fn served_now(orch: &Orchestrator) -> Result<Vec<ServedModel>, 
 /// The real name of the model a caller's name means: the model's own name,
 /// or a served name, alias, profile or deployment id that resolves to exactly
 /// one model. Placement takes only the real name.
-pub(crate) fn resolve_model(inventory: &Inventory, name: &str) -> Result<String, String> {
+pub fn resolve_model(inventory: &Inventory, name: &str) -> Result<String, String> {
     let name = name.trim();
     if name.is_empty() {
         return Err("name the model to load".to_string());

@@ -1,12 +1,4 @@
-//! The boot path for jobs a host restart interrupted: the stale-run sweep
-//! settles and reprojects them, and the post-readiness step resumes each once.
-//!
-//! Every fixture is seeded in the production row shape (an execution with a
-//! recipe snapshot, a job carrying `execution_id` AND `recipe_node_id`, a
-//! confirmed session, a `live` run predating boot and a `running` turn on it).
-//! A fix whose fixture had `execution_id` NULL once passed here and missed every
-//! real row.
-
+#![cfg_attr(not(test), allow(unused_imports, dead_code))]
 use crate::agent_process::orphan::RecordingProcessTable;
 use crate::agent_process::process::RunHandle;
 use crate::db::DbState;
@@ -15,37 +7,37 @@ use crate::services::testing::TestServicesBuilder;
 use crate::storage::{migrated_test_db, LocalDb, SearchIndex};
 use cairn_db::turso::params;
 use std::sync::{Arc, Mutex};
-
 /// This host's boot. Every seeded run starts long before it, so the sweep reads
 /// each one as a predecessor's leftover. Rows a launch writes carry the wall
 /// clock, far past it.
-const BOOT_AT: i64 = 1_000_000;
-
+pub const BOOT_AT: i64 = 1_000_000;
 /// The opening of the restart notice, as the agent reads it.
 const RESTART_NOTE: &str = "Cairn restarted while your previous turn was in progress";
-
-fn test_orchestrator(db: LocalDb, recovery_pending: bool) -> Orchestrator {
+pub fn test_orchestrator(db: LocalDb, recovery_pending: bool) -> Orchestrator {
     let root = tempfile::tempdir().unwrap().keep();
     let state = Arc::new(DbState::new(
         Arc::new(db),
         Arc::new(SearchIndex::open_or_create(root.join("search.db")).unwrap()),
     ));
-    let builder = Orchestrator::builder(state, Arc::new(TestServicesBuilder::new().build()), root);
+    let builder = Orchestrator::builder(
+        state,
+        Arc::new(TestServicesBuilder::new().build()),
+        root,
+        crate::resource_support::testing::port(),
+    );
     if recovery_pending {
         builder.startup_recovery_pending().build()
     } else {
         builder.build()
     }
 }
-
 /// A provider that records the prompt and session start each launch carried and
 /// registers a process for it, so a cold continuation completes without
 /// spawning anything.
-struct RecordingBackend {
+pub struct RecordingBackend {
     prompts: Arc<Mutex<Vec<String>>>,
     starts: Arc<Mutex<Vec<crate::backends::SessionStart>>>,
 }
-
 impl crate::backends::AgentBackend for RecordingBackend {
     fn name(&self) -> &str {
         "Claude"
@@ -92,10 +84,9 @@ impl crate::backends::AgentBackend for RecordingBackend {
         Ok(())
     }
 }
-
 /// An orchestrator over a fresh database holding one project, with the
 /// recording provider installed. Keep the returned guard alive for the test.
-async fn host(
+pub async fn host(
     name: &str,
 ) -> (
     Orchestrator,
@@ -105,9 +96,8 @@ async fn host(
 ) {
     host_with(name, false).await
 }
-
 /// [`host`], optionally still inside startup recovery.
-async fn host_with(
+pub async fn host_with(
     name: &str,
     recovery_pending: bool,
 ) -> (
@@ -119,9 +109,8 @@ async fn host_with(
     let (orch, db, prompts, _starts, backend) = host_recording(name, recovery_pending).await;
     (orch, db, prompts, backend)
 }
-
 /// [`host_with`], also handing back the session start each launch carried.
-async fn host_recording(
+pub async fn host_recording(
     name: &str,
     recovery_pending: bool,
 ) -> (
@@ -153,11 +142,10 @@ async fn host_recording(
         });
     (orch, db, prompts, starts, backend)
 }
-
 /// Builder job `job` on issue number `number` (in `issue_status`), its own
 /// execution of a builder recipe, a confirmed Claude session `s-{job}`, and a
 /// `live` run `r-{job}` that started before boot. Turns are seeded separately.
-async fn seed_node_job(db: &LocalDb, job: &str, number: i64, issue_status: &str) {
+pub async fn seed_node_job(db: &LocalDb, job: &str, number: i64, issue_status: &str) {
     let snapshot = serde_json::json!({
         "recipe": {
             "id": "recipe", "name": "Recipe", "description": null,
@@ -196,7 +184,6 @@ async fn seed_node_job(db: &LocalDb, job: &str, number: i64, issue_status: &str)
     .unwrap();
     seed_session_and_run(db, job).await;
 }
-
 /// The session job `job` of thread `thread` (`active` or `closed`), on the
 /// thread's host execution, with the same confirmed session and live run.
 async fn seed_thread_session(db: &LocalDb, job: &str, thread: &str, thread_status: &str) {
@@ -233,8 +220,7 @@ async fn seed_thread_session(db: &LocalDb, job: &str, thread: &str, thread_statu
     .unwrap();
     seed_session_and_run(db, job).await;
 }
-
-async fn seed_session_and_run(db: &LocalDb, job: &str) {
+pub async fn seed_session_and_run(db: &LocalDb, job: &str) {
     db.execute(
         "INSERT INTO sessions(id,job_id,backend,backend_id,status,sequence,created_at,updated_at)
          VALUES('s-' || ?1,?1,'claude','handle-' || ?1,'open',1,1,1)",
@@ -250,11 +236,10 @@ async fn seed_session_and_run(db: &LocalDb, job: &str) {
     .await
     .unwrap();
 }
-
 /// A turn of `job` at position `seq` (also its creation second), made the job's
 /// current turn. `run` NULL is a turn no run ever claimed.
 #[allow(clippy::too_many_arguments)]
-async fn seed_turn(
+pub async fn seed_turn(
     db: &LocalDb,
     id: &str,
     job: &str,
@@ -288,7 +273,6 @@ async fn seed_turn(
     .await
     .unwrap();
 }
-
 /// Run the boot sweep the way startup recovery does, off the async runtime.
 async fn reconcile(orch: &Orchestrator) {
     let boot = orch.clone();
@@ -303,26 +287,22 @@ async fn reconcile(orch: &Orchestrator) {
     .await
     .unwrap();
 }
-
 /// Run the post-readiness resume step.
-async fn resume(orch: &Orchestrator) -> super::RestartResumeSummary {
+pub async fn resume(orch: &Orchestrator) -> super::RestartResumeSummary {
     let orch = orch.clone();
     tokio::task::spawn_blocking(move || super::resume_jobs_interrupted_by_restart(&orch, BOOT_AT))
         .await
         .unwrap()
 }
-
-async fn text(db: &LocalDb, sql: &str, id: &str) -> Option<String> {
+pub async fn text(db: &LocalDb, sql: &str, id: &str) -> Option<String> {
     db.query_opt_text(sql, (id.to_string(),)).await.unwrap()
 }
-
-async fn status(db: &LocalDb, job: &str) -> String {
+pub async fn status(db: &LocalDb, job: &str) -> String {
     text(db, "SELECT status FROM jobs WHERE id = ?1", job)
         .await
         .expect("job exists")
 }
-
-async fn settlement(db: &LocalDb, turn: &str) -> String {
+pub async fn settlement(db: &LocalDb, turn: &str) -> String {
     text(
         db,
         "SELECT state || '/' || COALESCE(end_reason, '-') FROM turns WHERE id = ?1",
@@ -331,9 +311,8 @@ async fn settlement(db: &LocalDb, turn: &str) -> String {
     .await
     .expect("turn exists")
 }
-
 /// Turns a launch on this host minted for `job` (seeded turns predate boot).
-async fn launched_turns(db: &LocalDb, job: &str) -> Vec<(String, String)> {
+pub async fn launched_turns(db: &LocalDb, job: &str) -> Vec<(String, String)> {
     let job = job.to_string();
     db.read(move |conn| {
         let job = job.clone();
@@ -354,7 +333,6 @@ async fn launched_turns(db: &LocalDb, job: &str) -> Vec<(String, String)> {
     .await
     .unwrap()
 }
-
 async fn launched_runs(db: &LocalDb, job: &str) -> i64 {
     db.query_opt_i64(
         "SELECT COUNT(*) FROM runs WHERE job_id = ?1 AND created_at >= ?2",
@@ -364,7 +342,6 @@ async fn launched_runs(db: &LocalDb, job: &str) -> i64 {
     .unwrap()
     .unwrap_or(0)
 }
-
 /// Every prompt a launch of `job` carried: what the provider received, and what
 /// durable admission holds for a launch still queued.
 async fn launch_prompts(db: &LocalDb, recorded: &Mutex<Vec<String>>, job: &str) -> String {
@@ -392,7 +369,6 @@ async fn launch_prompts(db: &LocalDb, recorded: &Mutex<Vec<String>>, job: &str) 
     prompts.extend(prepared);
     prompts.join("\n---\n")
 }
-
 /// cairn/5143: boot settled the run and interrupted the turn, then left the job
 /// reading `running` with nothing serving it, forever. Now the sweep reprojects
 /// it to Pending and the resume step admits exactly one continuation, which the
@@ -468,7 +444,6 @@ async fn restart_interrupted_job_is_reprojected_and_resumed_once() {
     );
     assert_eq!(launched_runs(&db, "j").await, 1);
 }
-
 /// Wait for the provider to have received `count` prompts. Promotion after
 /// readiness runs in the background.
 async fn await_prompts(prompts: &Mutex<Vec<String>>, count: usize) {
@@ -483,7 +458,6 @@ async fn await_prompts(prompts: &Mutex<Vec<String>>, count: usize) {
         prompts.lock().unwrap().len()
     );
 }
-
 /// cairn/4758 (a, b): before startup recovery is ready the boot resume starts
 /// nothing and spends nothing, because the agent's callbacks would be refused.
 /// Once readiness opens it resumes the job exactly once, and a further pass
@@ -520,7 +494,6 @@ async fn restart_resume_waits_for_readiness_then_resumes_once() {
     assert_eq!(launched_runs(&db, "j").await, 1);
     assert_eq!(prompts.lock().unwrap().len(), 1);
 }
-
 /// cairn/4758 (c), the 10-30 specimen: a check-results nudge reached a
 /// restart-interrupted job inside the recovery window. Its launch is held in
 /// admission rather than handed to a process the gateway would refuse, starts
@@ -588,7 +561,6 @@ async fn a_wake_inside_the_recovery_window_is_held_and_becomes_the_one_resume() 
     assert_eq!(launched_turns(&db, "j").await.len(), 1);
     assert_eq!(prompts.lock().unwrap().len(), 1);
 }
-
 /// A cell held by job `job`'s residency over the checkout at `repository`,
 /// with no process in it yet.
 fn terminal_cell(
@@ -647,7 +619,6 @@ fn terminal_cell(
         seeded_from: None,
     }
 }
-
 /// Attach a colocated executor reporting `cell`, and answer every residency
 /// operation that reaches its link the way an executor does: a start puts a
 /// terminal process named `slug` in the cell, and a stop reports the cell and
@@ -763,7 +734,6 @@ fn attach_answering_executor(
     });
     operations
 }
-
 /// cairn/6440: retiring an idle warm process under pipe pressure is a release,
 /// not a stop. The job's dev-server terminal, bound to a live process on an
 /// executor, receives no stop and keeps running; the next message is delivered
@@ -953,7 +923,6 @@ async fn a_pipe_pressure_release_keeps_the_bound_terminal_and_the_next_message_r
         "the operator's Stop ends the terminal"
     );
 }
-
 /// A `run` call held open on its socket past grace (cairn/4887), as a host
 /// leaves it when it dies: the turn still `running`, and a pending
 /// `hold='inline'` run-batch row bound to the call.
@@ -978,7 +947,6 @@ async fn seed_held_run_call(db: &LocalDb, job: &str, turn: &str) {
         .await
         .unwrap();
 }
-
 async fn held_tool_results(db: &LocalDb) -> Vec<String> {
     db.read(|conn| {
         Box::pin(async move {
@@ -998,7 +966,6 @@ async fn held_tool_results(db: &LocalDb) -> Vec<String> {
     .await
     .unwrap()
 }
-
 /// The host died while a `run` call was held open on its socket, and the
 /// batch's machine may still be running it. Boot answers nothing: the held
 /// row becomes the park it would have been, and the stale-run sweep settles
@@ -1108,12 +1075,10 @@ async fn a_held_call_resumes_once_after_restart(name: &str, stale_sweep_first: b
         .unwrap_or(0);
     assert_eq!(successors, 1, "exactly one successor");
 }
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_held_call_resumes_once_after_restart_in_boot_order() {
     a_held_call_resumes_once_after_restart("restart-held-boot-order", true).await;
 }
-
 /// An assistant event of `turn` on `job`'s run at `sequence`, making `tools`.
 async fn seed_calls(db: &LocalDb, job: &str, turn: &str, sequence: i64, tools: serde_json::Value) {
     db.execute(
@@ -1135,7 +1100,6 @@ async fn seed_calls(db: &LocalDb, job: &str, turn: &str, sequence: i64, tools: s
     .await
     .unwrap();
 }
-
 async fn seed_ledger_row(db: &LocalDb, job: &str, tool_use_id: &str, report: &str) {
     db.execute(
         "INSERT INTO write_replay_ledger(run_id,tool_use_id,report,created_at)
@@ -1145,7 +1109,6 @@ async fn seed_ledger_row(db: &LocalDb, job: &str, tool_use_id: &str, report: &st
     .await
     .unwrap();
 }
-
 /// Every recorded result for one call, as the parsed transcript events.
 async fn results_for(db: &LocalDb, tool_use_id: &str) -> Vec<serde_json::Value> {
     let tool_use_id = tool_use_id.to_string();
@@ -1170,7 +1133,6 @@ async fn results_for(db: &LocalDb, tool_use_id: &str) -> Vec<serde_json::Value> 
     .await
     .unwrap()
 }
-
 /// The restart cut a `run` call off between its `tool_use` and its result. The
 /// sweep answers it on the interrupted turn, and the continuation, a fresh turn
 /// on a fresh run, still opens owing nothing, with the answer in its prompt. How
@@ -1247,7 +1209,6 @@ async fn a_restart_answers_the_cut_off_call_and_the_resume_owes_none() {
     assert_eq!(results[0]["raw"]["reason"], "host_restart");
     launch_prompts(&db, &prompts, "jc").await;
 }
-
 /// cairn/5000's specimen: a `cairn:~/rebase` replay was in flight when the host
 /// was rebuilt, and nothing ever answered it. It resolves once to a failure that
 /// says what to re-read, the ledger agrees, the job is not left running, and the
@@ -1322,7 +1283,6 @@ async fn a_rebase_replay_write_cut_off_by_a_restart_resolves_once_and_the_sessio
     assert_eq!(results_for(&db, "toolu_replay").await.len(), 1);
     assert_eq!(launched_turns(&db, "jw").await.len(), 1);
 }
-
 /// What a restart says about each kind of call, from the only evidence it has.
 #[test]
 fn each_kind_of_call_is_answered_with_what_the_restart_can_know() {
@@ -1412,7 +1372,6 @@ fn each_kind_of_call_is_answered_with_what_the_restart_can_know() {
         assert_eq!(other.effect, CallEffect::Unknown, "{name}");
     }
 }
-
 /// What a process end says about each kind of call. A drained write's ledger
 /// row is complete, so its absence now proves a file write committed nothing;
 /// a write still running when the answer is written is the one left unknown.
@@ -1475,7 +1434,6 @@ fn each_kind_of_call_is_answered_with_what_a_process_end_can_know() {
         assert_eq!(answer.effect, effect, "{case}: {}", answer.text);
     }
 }
-
 /// A write whose report was recorded took effect, so its answer carries that
 /// report and does not read as a failure.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1527,7 +1485,6 @@ async fn a_write_that_landed_before_the_restart_is_answered_with_its_report() {
         "a finished row is final"
     );
 }
-
 /// One owner per call: an active wait row keeps its call, and the settlement
 /// answers the turn's other open call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1571,7 +1528,6 @@ async fn a_call_an_active_wait_owns_is_left_to_that_wait() {
     assert_eq!(free.len(), 1, "{free:?}");
     assert_eq!(free[0]["raw"]["effect"], "none");
 }
-
 /// A turn holding a `run` call open settles as a park, not as interrupted, but a
 /// sibling call it had in flight has no wait to answer it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1608,7 +1564,6 @@ async fn a_sibling_of_a_held_call_is_answered_and_the_held_call_stays_its_waits(
     assert!(results_for(&db, "toolu-held").await.is_empty());
     assert_eq!(results_for(&db, "toolu_sibling").await.len(), 1);
 }
-
 /// Not every recorded result carries its turn. A real answer must not be buried
 /// under a false one because it did.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1658,7 +1613,6 @@ async fn a_call_answered_by_a_result_with_no_turn_is_not_answered_again() {
     assert_eq!(resume(&orch).await.admitted, 1);
     launch_prompts(&db, &prompts, "jn").await;
 }
-
 /// A standing thread's session job derives Idle rather than Pending, and nothing
 /// else wakes a thread whose turn the restart killed, so it is resumed too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1691,7 +1645,6 @@ async fn restart_interrupted_thread_session_is_resumed_once() {
     assert_eq!(resume(&orch).await, super::RestartResumeSummary::default());
     assert_eq!(launched_turns(&db, "jt").await.len(), 1);
 }
-
 /// Tenet 822: a pending turn that runner death orphaned before any run claimed
 /// it is resumed once at boot, by the same step, and its notice says nothing
 /// ran rather than warning about an in-flight call. The two settlements are
@@ -1756,7 +1709,6 @@ async fn orphaned_pending_turn_is_resumed_once_after_readiness() {
 
     assert_eq!(resume(&orch).await, super::RestartResumeSummary::default());
 }
-
 /// The jobs that must not auto-resume: a user's interrupt, an operator's Stop
 /// (sticky hold), a job on a merged issue, and a closed thread. The restart reaches each of them and none is relaunched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1844,7 +1796,6 @@ async fn jobs_that_must_not_auto_resume_get_no_continuation() {
         assert_ne!(status(&db, job).await, "running", "{job}");
     }
 }
-
 /// A head the provider cut off (`provider_interrupt`) or a watchdog kill whose
 /// continuation budget ran out (`watchdog_recovery`) is truncated work, not a
 /// restart casualty: boot never selects it for a resume. Each head is seeded in
@@ -1904,7 +1855,6 @@ async fn truncated_heads_are_not_selected_for_a_boot_resume() {
         "only the restart casualty is resumed at boot"
     );
 }
-
 /// A resume that fails (here: the job's agent cannot be resolved, so the launch
 /// is refused after its turn was minted) settles the job wants-to-run, and the
 /// step never tries it again. Covers both restart settlements.
@@ -1960,7 +1910,6 @@ async fn a_failing_resume_settles_wants_to_run_and_is_not_retried() {
         );
     }
 }
-
 /// A coordinator node on its own parent issue, with an open session and no turns,
 /// so the boot resume has nothing to say about it.
 async fn seed_parent_coordinator(db: &LocalDb, number: i64) {
@@ -1984,7 +1933,6 @@ async fn seed_parent_coordinator(db: &LocalDb, number: i64) {
     .await
     .unwrap();
 }
-
 /// `(recipient, key, content_ref, fingerprint)` of every `child-unresumed:` push,
 /// delivered or not.
 async fn unresumed_pushes(db: &LocalDb) -> Vec<(String, String, String, String)> {
@@ -2005,7 +1953,6 @@ async fn unresumed_pushes(db: &LocalDb) -> Vec<(String, String, String, String)>
     .await
     .unwrap()
 }
-
 /// Every row the child node owns that the sweep could have written to, so a test
 /// can assert it wrote to none of them.
 async fn child_footprint(db: &LocalDb, job: &str) -> String {
@@ -2028,7 +1975,6 @@ async fn child_footprint(db: &LocalDb, job: &str) -> String {
     }
     footprint
 }
-
 /// Child node `jc` on issue 2 with a parent coordinator on issue 1, plus the
 /// `review` task the standard recipe creates up front: `pending`, no turns, and
 /// waiting on the node.
@@ -2047,7 +1993,6 @@ async fn seed_child_with_parent(db: &LocalDb) {
     .await
     .unwrap();
 }
-
 /// A turn an earlier boot settled and no resume ever took, on a run long over: the
 /// shape a pass that never ran, or a refusal before minting, leaves behind.
 async fn seed_settled_episode(db: &LocalDb) {
@@ -2070,7 +2015,6 @@ async fn seed_settled_episode(db: &LocalDb) {
     .await
     .unwrap();
 }
-
 /// Until this process's pass has finished the sweep can say nothing honestly, so
 /// it neither tells nor withdraws, and a host that never runs a pass stays here.
 /// After it, an episode an earlier boot left behind is told like any other.
@@ -2113,7 +2057,6 @@ async fn the_sweep_does_nothing_until_this_processs_resume_pass_has_finished() {
     );
     assert_eq!(after.withdrawn, 1, "the node that is not standing goes");
 }
-
 /// cairn/4835. A child with a pending runless turn, an open provider session and
 /// a parent coordinator goes through the real boot path: the sweep settles the
 /// turn `orphaned_pending`, the one resume is refused, and the parent is told once.
@@ -2216,7 +2159,6 @@ async fn a_child_whose_orphaned_turn_was_never_resumed_wakes_its_parent_once() {
         "the sweep observes and never writes to the child"
     );
 }
-
 /// A pending turn bound to a stale run never began. It used to settle `failed`,
 /// which reprojection would read as a failed job; it now settles resumable, and
 /// its resume is told nothing ran. Its stamped delivery returns to the queue
@@ -2315,7 +2257,6 @@ async fn a_pending_turn_on_a_stale_run_settles_resumable_and_keeps_a_delivery_it
         launch_prompts(&db, &prompts, job).await;
     }
 }
-
 /// The in-session reaper answers a different question and keeps the ordinary
 /// crash settlement: no restart marker, and a pending turn still fails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2359,7 +2300,6 @@ async fn the_reaper_settlement_is_unchanged() {
     assert_eq!(settlement(&db, "t-run").await, "interrupted/-");
     assert_eq!(settlement(&db, "t-pend").await, "failed/-");
 }
-
 /// The reaper settles a turn that held a `run` call open with the ordinary
 /// crash shape, not as a park: the host is alive, so nothing restarts the
 /// call. Its held row is cancelled, so the next boot cannot resume the
@@ -2402,19 +2342,16 @@ async fn the_reaper_cancels_a_held_call_and_keeps_the_crash_shape() {
         Some("cancelled")
     );
 }
-
 /// The provider can drain its abort frames only after teardown removed its
 /// handle. Exercise the real reader, not pre-inserted transcript rows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_abort_frames_belong_to_restart_turn_and_resume_once() {
     shutdown_abort_frames(false).await;
 }
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn operator_stop_before_shutdown_stays_user_interrupted_and_never_resumes() {
     shutdown_abort_frames(true).await;
 }
-
 async fn shutdown_abort_frames(operator_stop: bool) {
     let (orch, db, prompts, _backend) = host("shutdown-abort-frames").await;
     seed_node_job(&db, "j", 1, "active").await;
@@ -2562,119 +2499,9 @@ async fn shutdown_abort_frames(operator_stop: bool) {
     assert_eq!(launched_turns(&db, "j").await.len(), 1);
     assert_eq!(resume(&orch).await.selected, 0);
 }
-
-/// Codex's app-server reports a different terminal frame. Neither an aborted
-/// turn nor a success racing teardown can overwrite the host's restart cause.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shutdown_codex_terminal_frames_preserve_restart_and_resume_once() {
-    for terminal in [
-        serde_json::json!({"method":"turn/aborted","params":{"turnId":"p1","reason":"interrupted"}}),
-        serde_json::json!({"method":"turn/completed","params":{"turn":{"id":"p1","status":"completed"}}}),
-    ] {
-        let (orch, db, prompts, _backend) = host("shutdown-codex-frames").await;
-        seed_node_job(&db, "j", 1, "active").await;
-        seed_turn(
-            &db,
-            "turn-j",
-            "j",
-            Some("r-j"),
-            1,
-            "running",
-            "initial",
-            None,
-        )
-        .await;
-        db.execute_script(
-            "UPDATE sessions SET backend='codex', backend_id='native-thread' WHERE id='s-j'",
-        )
-        .await
-        .unwrap();
-        let mut handle = RunHandle::test_handle(Some("s-j"), Some("j"));
-        handle.begin_turn("turn-j");
-        orch.process_state
-            .register_process("r-j".into(), handle)
-            .unwrap();
-        // As in production, the reader binds the turn while its process is
-        // registered; shutdown then removes the handle before frames drain.
-        let (tx, rx) = crossbeam_channel::unbounded();
-        let reader_orch = orch.clone();
-        let reader_db = db.clone();
-        let reader = tokio::task::spawn_blocking(move || {
-            crate::backends::codex::CodexBackend::reader_thread_app_server(
-                &reader_orch,
-                &reader_orch.services.emitter,
-                "r-j",
-                Some("s-j".into()),
-                rx,
-                Arc::new(
-                    cairn_models::codex::app_server::AppServerClient::for_test_scripted(
-                        vec![],
-                        Arc::new(Mutex::new(Vec::new())),
-                    ),
-                ),
-                Arc::new(Mutex::new(Some("p1".into()))),
-                None,
-                "codex".into(),
-                reader_db,
-                None,
-            );
-        });
-        let reader_started = std::time::Instant::now();
-        while db
-            .query_opt_i64(
-                "SELECT COUNT(*) FROM events WHERE run_id='r-j' AND event_type='system:init'",
-                (),
-            )
-            .await
-            .unwrap()
-            != Some(1)
-        {
-            assert!(
-                reader_started.elapsed() < std::time::Duration::from_secs(30),
-                "reader never bound its turn"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        let stopped = crate::orchestrator::lifecycle::stop_agents_for_host_shutdown(
-            &orch,
-            std::time::Duration::from_secs(30),
-        )
-        .await;
-        assert_eq!(stopped.stopped, 1);
-        // Aborts with no usage intentionally omit their result event. Supply
-        // usage so both terminal shapes exercise late result attribution.
-        let counts = serde_json::json!({"totalTokens":12,"inputTokens":10,"cachedInputTokens":0,"outputTokens":2,"reasoningOutputTokens":0});
-        tx.send(serde_json::json!({"method":"thread/tokenUsage/updated","params":{"threadId":"native-thread","tokenUsage":{"total":counts,"last":counts}}})).unwrap();
-        tx.send(terminal).unwrap();
-        drop(tx);
-        reader.await.unwrap();
-        assert_eq!(settlement(&db, "turn-j").await, "interrupted/host_restart");
-        assert_eq!(db.query_opt_i64(
-            "SELECT COUNT(*) FROM events WHERE run_id='r-j' AND event_type LIKE 'result:%' AND turn_id='turn-j'", (),
-        ).await.unwrap(), Some(1));
-        let boot = chrono::Utc::now().timestamp() + 10;
-        let (orch, _restarted_backend) = reboot(&orch, prompts);
-        let restarted = orch.clone();
-        let summary = tokio::task::spawn_blocking(move || {
-            super::reconcile_stale_runs(
-                &restarted,
-                restarted.services.emitter.as_ref(),
-                boot,
-                &RecordingProcessTable::default(),
-            );
-            super::resume_jobs_interrupted_by_restart(&restarted, boot)
-        })
-        .await
-        .unwrap();
-        assert_eq!((summary.selected, summary.admitted), (1, 1), "{summary:?}");
-        assert_eq!(launched_turns(&db, "j").await.len(), 1);
-        assert_eq!(resume(&orch).await.selected, 0);
-    }
-}
-
 /// A successor host shares only durable storage, not the old process registry,
 /// launch claims or resume-pass latch.
-fn reboot(
+pub fn reboot(
     predecessor: &Orchestrator,
     prompts: Arc<Mutex<Vec<String>>>,
 ) -> (
@@ -2685,6 +2512,7 @@ fn reboot(
         predecessor.db.clone(),
         Arc::new(TestServicesBuilder::new().build()),
         tempfile::tempdir().unwrap().keep(),
+        crate::resource_support::testing::port(),
     )
     .build();
     let backend =
@@ -2696,13 +2524,11 @@ fn reboot(
         });
     (orch, backend)
 }
-
 struct ShutdownDrain {
     frames: std::io::Cursor<Vec<u8>>,
     gate: Option<std::sync::mpsc::Receiver<()>>,
     ready: Option<std::sync::mpsc::Sender<()>>,
 }
-
 impl std::io::Read for ShutdownDrain {
     fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
         if let Some(gate) = self.gate.take() {
@@ -2713,7 +2539,6 @@ impl std::io::Read for ShutdownDrain {
         std::io::Read::read(&mut self.frames, bytes)
     }
 }
-
 /// A pre-mint refusal consumes an orderly shutdown's one attempt, even on
 /// another boot with no process registry or in-memory pass latch left.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2771,7 +2596,6 @@ async fn shutdown_resume_refused_before_mint_is_not_retried_on_later_boots() {
     .unwrap();
     assert_eq!(summary.selected, 0, "{summary:?}");
 }
-
 /// Kill run `r-{job}`'s process for `exit_reason`, off the async runtime.
 async fn kill(orch: &Orchestrator, job: &str, exit_reason: &'static str) {
     let orch = orch.clone();
@@ -2788,7 +2612,6 @@ async fn kill(orch: &Orchestrator, job: &str, exit_reason: &'static str) {
     .unwrap()
     .unwrap();
 }
-
 /// cairn/6123: provider-silence recovery killed a turn with a write, a read,
 /// and a held `run` call in flight, and nothing answered the first two. The
 /// kill now answers each once with what is known, leaves the held call to its
@@ -2883,7 +2706,6 @@ async fn a_process_end_answers_each_cut_off_call_once_and_the_next_launch_hears_
     let prompt = launch_prompts(&db, &prompts, "jp").await;
     assert!(prompt.contains(&answer), "{prompt}");
 }
-
 /// A Stop answers the write whose row it can read, and the kill that follows
 /// answers the read the Stop leaves open: one result per call, never two.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2940,7 +2762,6 @@ async fn a_stop_and_the_kill_after_it_answer_each_call_once() {
     assert_eq!(read.len(), 1, "{read:?}");
     assert_eq!(read[0]["raw"]["reason"], "process_lost");
 }
-
 /// A host shutting down leaves its turns' calls to the boot sweep, which
 /// answers them as a restart; the shutdown kill writes no process-end answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

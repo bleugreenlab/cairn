@@ -21,7 +21,7 @@ use crate::web_providers::{self, Resolved, LIBRARY_LOCATION};
 
 /// Run a web search for `query` through the selected provider and return a
 /// rendered ranked list.
-pub(crate) async fn search_web(orch: &Orchestrator, query: &str) -> Result<String, String> {
+pub async fn search_web(orch: &Orchestrator, query: &str) -> Result<String, String> {
     let mut active = match web_providers::resolve(&orch.config_dir, Slot::WebSearch) {
         Resolved::Unconfigured => {
             return Ok(no_provider_message(&web_providers::offered_labels(

@@ -929,7 +929,7 @@ pub async fn active_supply_hold(
     .map_err(|error| error.to_string())
 }
 
-pub(crate) async fn active_supply_hold_conn(
+pub async fn active_supply_hold_conn(
     conn: &crate::storage::TrackedConnection,
     job_id: &str,
 ) -> DbResult<Option<ProviderLimitHold>> {
@@ -2903,6 +2903,7 @@ mod tests {
                 state,
                 Arc::new(TestServicesBuilder::new().build()),
                 root.path().to_path_buf(),
+                crate::resource_support::testing::port(),
             )
             .build();
             let held = arm_supply_resume_hold(

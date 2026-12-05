@@ -45,7 +45,13 @@ async fn transition_context() -> TransitionContext {
             .with_emitter(SharedEmitter(emitter.clone()))
             .build(),
     );
-    let orch = Orchestrator::builder(db_state, services, temp.path().join("config")).build();
+    let orch = Orchestrator::builder(
+        db_state,
+        services,
+        temp.path().join("config"),
+        crate::resource_port(),
+    )
+    .build();
 
     TransitionContext {
         orch,

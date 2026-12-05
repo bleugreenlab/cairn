@@ -82,7 +82,7 @@ async fn with_recipients(
 /// Load a single message by id, or `None` when no such row exists. The attention
 /// push delivery layer uses this to resolve a `direct:` push's frozen content
 /// from the durable `messages` row (the push key carries the message id).
-pub(crate) async fn get_message_by_id_async(db: &LocalDb, id: &str) -> DbResult<Option<Message>> {
+pub async fn get_message_by_id_async(db: &LocalDb, id: &str) -> DbResult<Option<Message>> {
     let id = id.to_string();
     db.read(|conn| {
         let id = id.clone();
@@ -317,7 +317,7 @@ pub async fn insert_client_reply(
 
 /// Which of a client's inbox messages a read wants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum InboxSide {
+pub enum InboxSide {
     /// Replies to the client and the messages it sent.
     Both,
     /// Only replies to the client: what a watch waits for.
@@ -331,7 +331,7 @@ pub(crate) enum InboxSide {
 /// The cursor is the message's rowid, the order rows were written in, as the
 /// channel cursor's tie-breaker is: timestamps are whole seconds, so a cursor
 /// on `created_at` would skip a second reply landing in the same second.
-pub(crate) async fn query_client_inbox(
+pub async fn query_client_inbox(
     db: &LocalDb,
     client_id: &str,
     side: InboxSide,
@@ -419,7 +419,7 @@ pub async fn insert_external_reply(
 /// the same second keep the order they were written in. The count is of every
 /// message the cursors and `since` admit, before `offset` and `limit`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn query_channel(
+pub fn query_channel(
     db: &LocalDb,
     channel_type: &ChannelType,
     channel_id: &str,
@@ -616,7 +616,7 @@ async fn query_for_issue_async(
 /// The stream is read one side at a time ([`directs_for_job_sql`]) and merged
 /// here; a direct between two of the job's own runs comes back from both sides
 /// and appears once.
-pub(crate) fn query_directs_for_job(
+pub fn query_directs_for_job(
     db: &LocalDb,
     job_id: &str,
     since: Option<i64>,
@@ -632,7 +632,7 @@ pub(crate) fn query_directs_for_job(
 
 /// One window of a job's direct stream, oldest first: `offset` messages of
 /// the stream (from `since` when given) precede it, out of `total`.
-pub(crate) struct DirectsPage {
+pub struct DirectsPage {
     pub messages: Vec<Message>,
     pub offset: usize,
     pub total: usize,

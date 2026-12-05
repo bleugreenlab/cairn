@@ -22,7 +22,7 @@ use super::{candidate_limit, merge_adjacent_turns, SemanticLane, SPAN_ACCRUAL};
 use crate::mcp::types::McpCallbackRequest;
 use crate::models::{SearchContentType, SearchFilters, SearchResult};
 use crate::orchestrator::Orchestrator;
-use crate::resources::paging::{record_end, ReadLimits, RecordPage};
+use crate::resource_support::paging::{record_end, ReadLimits, RecordPage};
 use crate::storage::{LocalDb, RowExt};
 
 /// Hits a ranked read returns by default, and at most.
@@ -151,7 +151,7 @@ impl Names {
 /// Read one page of a search resource: hits for `q=`, rows for `sql=`, which
 /// the read view continues in those records. `Err` carries a refusal or
 /// failure, which the read batch renders as a failed segment.
-pub(crate) async fn page(
+pub async fn page(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     resource: &CairnResource,

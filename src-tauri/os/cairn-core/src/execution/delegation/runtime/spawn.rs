@@ -141,7 +141,7 @@ struct MaterializedTask {
 /// How far a created child that has no run yet has got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum StartStage {
+pub enum StartStage {
     /// The job exists and is still `pending`: advancement has not claimed it
     /// and handed it to a runner.
     Queued,
@@ -168,7 +168,7 @@ impl StartStage {
 /// way.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
-pub(crate) enum TaskLaunch {
+pub enum TaskLaunch {
     /// The child has a run.
     #[serde(rename_all = "camelCase")]
     Started {
@@ -193,7 +193,7 @@ pub(crate) enum TaskLaunch {
 
 impl TaskLaunch {
     /// One-line rendering of a waiting child (`None` once it has started).
-    pub(crate) fn waiting_note(&self) -> Option<String> {
+    pub fn waiting_note(&self) -> Option<String> {
         let Self::WaitingToStart {
             since_unix,
             stage,
@@ -216,13 +216,13 @@ impl TaskLaunch {
 
 /// A task the spawn created, in payload order.
 #[derive(Debug, Clone)]
-pub(crate) struct SpawnedTask {
+pub struct SpawnedTask {
     /// The payload this task was spawned from.
-    pub(crate) index: usize,
-    pub(crate) job_id: String,
-    pub(crate) task_uri: Option<String>,
-    pub(crate) description: String,
-    pub(crate) launch: TaskLaunch,
+    pub index: usize,
+    pub job_id: String,
+    pub task_uri: Option<String>,
+    pub description: String,
+    pub launch: TaskLaunch,
 }
 
 /// What a task spawn did, per payload.
@@ -231,13 +231,13 @@ pub(crate) struct SpawnedTask {
 /// child will run for it), so a caller never has to read a created task out of
 /// prose or mistake one for a failure.
 #[derive(Debug, Default)]
-pub(crate) struct TaskSpawnOutcome {
+pub struct TaskSpawnOutcome {
     /// The blocking text: inline results, the suspension hand-off, or the
     /// background list. `None` when nothing was spawned.
-    pub(crate) response: Option<CallbackResponse>,
-    pub(crate) spawned: Vec<SpawnedTask>,
+    pub response: Option<CallbackResponse>,
+    pub spawned: Vec<SpawnedTask>,
     /// Payload index and what failed for it.
-    pub(crate) refused: Vec<(usize, String)>,
+    pub refused: Vec<(usize, String)>,
 }
 
 impl TaskSpawnOutcome {
@@ -312,7 +312,7 @@ enum PacketLaunch {
 /// delegated execution once, then either returns spawned task URIs immediately
 /// (`background`) or waits inline for completion — durably suspending the parent
 /// turn once if the inline budget expires, to resume from the real results.
-pub(crate) async fn spawn_task_packets(
+pub async fn spawn_task_packets(
     orch: &Orchestrator,
     input: SpawnTaskPacketsInput<'_>,
 ) -> TaskSpawnOutcome {
@@ -323,7 +323,7 @@ pub(crate) async fn spawn_task_packets(
 /// spawn waits for its children before parking the parent. It is the only wait
 /// in the pipeline; a child that has not started is reported as created and
 /// waiting, never timed out into a failure.
-pub(crate) async fn spawn_task_packets_within(
+pub async fn spawn_task_packets_within(
     orch: &Orchestrator,
     input: SpawnTaskPacketsInput<'_>,
     inline_budget: Duration,
@@ -1010,7 +1010,7 @@ pub async fn spawn_call_packets(
 /// `resources::node::CALL_WAIT_FAILED` and the harness client's constant. A
 /// memo hit whose stored result is a failure carries this body so `agent()`
 /// resolves to `null`.
-const CALL_FAILED_SENTINEL: &str = "__CAIRN_CALL_FAILED__";
+pub const CALL_FAILED_SENTINEL: &str = "__CAIRN_CALL_FAILED__";
 
 /// One-line prefix marking a journal-replayed result in the calls-append
 /// response. The harness detects this before parsing a call URI and reads the
@@ -1018,7 +1018,7 @@ const CALL_FAILED_SENTINEL: &str = "__CAIRN_CALL_FAILED__";
 /// after the prefix is a JSON-encoded string (the raw artifact JSON or the
 /// failure sentinel), single-lined so a multi-line artifact never breaks
 /// parsing. Kept in lockstep with `packages/harness/src/client.ts`.
-const CALL_MEMO_RESULT_PREFIX: &str = "__CAIRN_MEMO_RESULT__";
+pub const CALL_MEMO_RESULT_PREFIX: &str = "__CAIRN_MEMO_RESULT__";
 
 /// Background calls-append response for a workflow caller with journal hits:
 /// each memo hit emits a `__CAIRN_MEMO_RESULT__` line carrying the memoized
@@ -1496,26 +1496,25 @@ async fn build_tasks_response(
 /// A task whose child job exists but has not started, and a task whose child
 /// fails before it ever had a run: both are reported for what they are, and a
 /// parent waiting on them is answered.
-#[cfg(test)]
-pub(super) mod unstarted_child_tests {
+/// Fixtures this module's tests share with the resource-surface tests in cairn-resources.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod unstarted_child_testing {
     use super::*;
-    use crate::agent_process::process::RunHandle;
+
     use crate::effects::executor::EffectExecutor;
-    use crate::effects::types::{EffectResult, WorkflowEffect};
-    use crate::execution::delegation::runtime::resume::background_completion_tests::{
+    use crate::effects::types::EffectResult;
+    use crate::execution::delegation::runtime::resume::background_completion_testing::{
         seed, test_orchestrator,
     };
     use crate::execution::delegation::DelegatedTaskSessionMode;
     use cairn_workflow::runtime::Workload;
     use std::sync::{Arc, Mutex};
 
-    const ANCHOR: &str = "T1";
-
     /// Records each start request and starts nothing, so a created child job
     /// stays queued exactly as it does behind a busy runner.
     #[derive(Default)]
-    pub(in crate::execution::delegation::runtime) struct HoldingExecutor {
-        started: Mutex<Vec<String>>,
+    pub struct HoldingExecutor {
+        pub started: Mutex<Vec<String>>,
     }
 
     #[async_trait::async_trait]
@@ -1537,17 +1536,103 @@ pub(super) mod unstarted_child_tests {
 
     /// An issue-node parent (`j-parent`, run `run-parent`) mid-turn on `T1`,
     /// an `Explore` agent, and an executor that never starts a child.
-    pub(in crate::execution::delegation::runtime) async fn parent_fixture(
-        db_name: &str,
-    ) -> (Orchestrator, Arc<HoldingExecutor>) {
+    pub async fn parent_fixture(db_name: &str) -> (Orchestrator, Arc<HoldingExecutor>) {
         let executor = Arc::new(HoldingExecutor::default());
         let orch = parent_fixture_with(db_name, executor.clone()).await;
         (orch, executor)
     }
 
-    /// Refuses every start, as a runner that cannot take work would.
-    struct RefusingExecutor;
+    pub async fn parent_fixture_with(
+        db_name: &str,
+        executor: Arc<dyn EffectExecutor>,
+    ) -> Orchestrator {
+        let db = crate::storage::migrated_test_db(db_name).await;
+        seed(&db, &[]).await;
+        db.execute_script(
+            "INSERT INTO sessions(id,job_id,backend,backend_id,status,sequence,created_at,updated_at)
+               VALUES('session-parent','j-parent','codex','native-thread','open',1,1,1);
+             INSERT INTO runs(id,job_id,issue_id,project_id,session_id,status,start_mode,created_at,updated_at)
+               VALUES('run-parent','j-parent','i','p','session-parent','live','resume',1,1);
+             INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,started_at,updated_at)
+               VALUES('T1','session-parent','run-parent','j-parent',1,'running','initial',1,1,1);
+             UPDATE jobs
+                SET current_session_id='session-parent', current_turn_id='T1',
+                    agent_config_id='Builder', model='gpt-5.6-sol'
+              WHERE id='j-parent';",
+        )
+        .await
+        .unwrap();
+        let orch = test_orchestrator(db);
+        std::fs::write(
+            orch.config_dir.join("agents").join("explore.md"),
+            "---\nname: Explore\ndescription: Reads code\n---\n\nExplore the code.\n",
+        )
+        .unwrap();
+        assert!(orch.set_executor(executor).is_ok());
+        orch
+    }
 
+    pub fn explore_payload(description: &str) -> DelegatedTaskPayload {
+        DelegatedTaskPayload {
+            description: description.to_string(),
+            prompt: "Trace how executors are placed.".to_string(),
+            subagent_type: "Explore".to_string(),
+            models: None,
+            session: DelegatedTaskSessionMode::New,
+            task_index: None,
+            output_schema: None,
+        }
+    }
+
+    pub async fn text(orch: &Orchestrator, sql: &str) -> Option<String> {
+        orch.db
+            .local
+            .query_opt_text(sql.to_string(), ())
+            .await
+            .unwrap()
+    }
+
+    pub async fn count(orch: &Orchestrator, sql: &str) -> i64 {
+        orch.db
+            .local
+            .query_opt_i64(sql.to_string(), ())
+            .await
+            .unwrap()
+            .unwrap_or(0)
+    }
+
+    pub async fn spawn(
+        orch: &Orchestrator,
+        payloads: &[DelegatedTaskPayload],
+        budget: Duration,
+    ) -> TaskSpawnOutcome {
+        spawn_task_packets_within(
+            orch,
+            SpawnTaskPacketsInput {
+                run_id: Some("run-parent"),
+                cwd: "/tmp",
+                payloads,
+                parent_tool_use_id: Some("tool-write"),
+                background: false,
+            },
+            budget,
+        )
+        .await
+    }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+pub mod unstarted_child_tests {
+    pub use super::unstarted_child_testing::*;
+    use super::*;
+    use crate::agent_process::process::RunHandle;
+    use crate::effects::executor::EffectExecutor;
+    use crate::effects::types::{EffectResult, WorkflowEffect};
+    use cairn_workflow::runtime::Workload;
+    use std::sync::{Arc, Mutex};
+    pub const ANCHOR: &str = "T1";
+    /// Refuses every start, as a runner that cannot take work would.
+    pub struct RefusingExecutor;
     #[async_trait::async_trait]
     impl EffectExecutor for RefusingExecutor {
         async fn execute(
@@ -1558,14 +1643,12 @@ pub(super) mod unstarted_child_tests {
             Err("the runner refused the start".to_string())
         }
     }
-
     /// Starts nothing, and answers every executed action as complete — which
     /// feeds a cascading `AdvanceDag` back into the effect loop.
     #[derive(Default)]
-    struct NestingExecutor {
-        actions: Mutex<usize>,
+    pub struct NestingExecutor {
+        pub actions: Mutex<usize>,
     }
-
     #[async_trait::async_trait]
     impl EffectExecutor for NestingExecutor {
         async fn execute(
@@ -1582,9 +1665,8 @@ pub(super) mod unstarted_child_tests {
             }
         }
     }
-
     /// Add a ready action node, fed by a trigger, with the given config.
-    async fn add_ready_action_node(orch: &Orchestrator, config: Option<serde_json::Value>) {
+    pub async fn add_ready_action_node(orch: &Orchestrator, config: Option<serde_json::Value>) {
         let db = orch.db.local.clone();
         let mut snapshot: serde_json::Value = serde_json::from_str(
             &db.query_opt_text("SELECT snapshot FROM executions WHERE id = 'e'", ())
@@ -1628,51 +1710,19 @@ pub(super) mod unstarted_child_tests {
         .await
         .unwrap();
     }
-
     /// Add a ready action node whose missing config makes advancement fail
     /// after it has already claimed the ready delegated jobs.
-    async fn break_advancement_after_its_claim(orch: &Orchestrator) {
+    pub async fn break_advancement_after_its_claim(orch: &Orchestrator) {
         add_ready_action_node(orch, None).await;
     }
-
-    async fn parent_fixture_with(db_name: &str, executor: Arc<dyn EffectExecutor>) -> Orchestrator {
-        let db = crate::storage::migrated_test_db(db_name).await;
-        seed(&db, &[]).await;
-        db.execute_script(
-            "INSERT INTO sessions(id,job_id,backend,backend_id,status,sequence,created_at,updated_at)
-               VALUES('session-parent','j-parent','codex','native-thread','open',1,1,1);
-             INSERT INTO runs(id,job_id,issue_id,project_id,session_id,status,start_mode,created_at,updated_at)
-               VALUES('run-parent','j-parent','i','p','session-parent','live','resume',1,1);
-             INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,started_at,updated_at)
-               VALUES('T1','session-parent','run-parent','j-parent',1,'running','initial',1,1,1);
-             UPDATE jobs
-                SET current_session_id='session-parent', current_turn_id='T1',
-                    agent_config_id='Builder', model='gpt-5.6-sol'
-              WHERE id='j-parent';",
-        )
-        .await
-        .unwrap();
-        let orch = test_orchestrator(db);
-        std::fs::write(
-            orch.config_dir.join("agents").join("explore.md"),
-            "---\nname: Explore\ndescription: Reads code\n---\n\nExplore the code.\n",
-        )
-        .unwrap();
-        assert!(orch.set_executor(executor).is_ok());
-        orch
-    }
-
     /// Register the parent's live codex process so it can be parked and
     /// resumed through the real durable-wait path.
     /// The parent's scripted provider requests, and its provider turn id.
-    pub(in crate::execution::delegation::runtime) type ParentProcess = (
+    pub type ParentProcess = (
         Arc<Mutex<Vec<serde_json::Value>>>,
         Arc<Mutex<Option<String>>>,
     );
-
-    pub(in crate::execution::delegation::runtime) fn register_parent_process(
-        orch: &Orchestrator,
-    ) -> ParentProcess {
+    pub fn register_parent_process(orch: &Orchestrator) -> ParentProcess {
         let (stdin, requests, provider_turn) =
             crate::backends::codex::scripted_delegated_wait_stdin_for_test(
                 "native-thread",
@@ -1696,78 +1746,16 @@ pub(super) mod unstarted_child_tests {
             .set_current_turn_id("run-parent", Some(ANCHOR));
         (requests, provider_turn)
     }
-
-    pub(in crate::execution::delegation::runtime) fn explore_payload(
-        description: &str,
-    ) -> DelegatedTaskPayload {
-        DelegatedTaskPayload {
-            description: description.to_string(),
-            prompt: "Trace how executors are placed.".to_string(),
-            subagent_type: "Explore".to_string(),
-            models: None,
-            session: DelegatedTaskSessionMode::New,
-            task_index: None,
-            output_schema: None,
-        }
-    }
-
-    pub(in crate::execution::delegation::runtime) async fn spawn(
-        orch: &Orchestrator,
-        payloads: &[DelegatedTaskPayload],
-        budget: Duration,
-    ) -> TaskSpawnOutcome {
-        spawn_task_packets_within(
-            orch,
-            SpawnTaskPacketsInput {
-                run_id: Some("run-parent"),
-                cwd: "/tmp",
-                payloads,
-                parent_tool_use_id: Some("tool-write"),
-                background: false,
-            },
-            budget,
-        )
-        .await
-    }
-
-    pub(in crate::execution::delegation::runtime) async fn text(
-        orch: &Orchestrator,
-        sql: &str,
-    ) -> Option<String> {
-        orch.db
-            .local
-            .query_opt_text(sql.to_string(), ())
-            .await
-            .unwrap()
-    }
-
-    pub(in crate::execution::delegation::runtime) async fn count(
-        orch: &Orchestrator,
-        sql: &str,
-    ) -> i64 {
-        orch.db
-            .local
-            .query_opt_i64(sql.to_string(), ())
-            .await
-            .unwrap()
-            .unwrap_or(0)
-    }
-
-    pub(in crate::execution::delegation::runtime) async fn successor_count(
-        orch: &Orchestrator,
-    ) -> i64 {
+    pub async fn successor_count(orch: &Orchestrator) -> i64 {
         count(
             orch,
             "SELECT COUNT(*) FROM turns WHERE predecessor_id = 'T1' AND start_reason = 'dependency_unblock'",
         )
         .await
     }
-
     /// The tool result the wake delivered to the spawning call. Delivery is
     /// stored after the successor turn is claimed, so wait for it.
-    pub(in crate::execution::delegation::runtime) async fn delivered_tool_result(
-        orch: &Orchestrator,
-    ) -> Option<String> {
+    pub async fn delivered_tool_result(orch: &Orchestrator) -> Option<String> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         loop {
             if let Some(result) = stored_tool_result(orch).await {
@@ -1779,8 +1767,7 @@ pub(super) mod unstarted_child_tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
-
-    async fn stored_tool_result(orch: &Orchestrator) -> Option<String> {
+    pub async fn stored_tool_result(orch: &Orchestrator) -> Option<String> {
         let data = text(
             orch,
             "SELECT data FROM events WHERE run_id='run-parent' AND event_type='tool_result' \
@@ -1790,10 +1777,9 @@ pub(super) mod unstarted_child_tests {
         let event: serde_json::Value = serde_json::from_str(&data).unwrap();
         event["toolResult"].as_str().map(str::to_string)
     }
-
     /// Wait until the deferred park has interrupted the parent's provider turn
     /// and its post-park resume check has run.
-    async fn await_park(requests: &Arc<Mutex<Vec<serde_json::Value>>>) {
+    pub async fn await_park(requests: &Arc<Mutex<Vec<serde_json::Value>>>) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while !requests
             .lock()
@@ -1810,8 +1796,7 @@ pub(super) mod unstarted_child_tests {
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
-
-    pub(in crate::execution::delegation::runtime) async fn await_successor(orch: &Orchestrator) {
+    pub async fn await_successor(orch: &Orchestrator) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while successor_count(orch).await == 0 {
             assert!(
@@ -1823,10 +1808,9 @@ pub(super) mod unstarted_child_tests {
         // Let a duplicate wake, if there were one, land before counting.
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-
     /// Spawn one blocking task whose child stays queued, then return the
     /// parent parked on it and the child's job id.
-    pub(in crate::execution::delegation::runtime) async fn spawn_and_park(
+    pub async fn spawn_and_park(
         db_name: &str,
     ) -> (Orchestrator, String, Arc<Mutex<Vec<serde_json::Value>>>) {
         let (orch, executor) = parent_fixture(db_name).await;
@@ -1889,7 +1873,6 @@ pub(super) mod unstarted_child_tests {
         assert_eq!(successor_count(&orch).await, 0, "nothing has settled yet");
         (orch, task.job_id.clone(), requests)
     }
-
     /// A child that fails before it ever had a run reaches the parent that
     /// spawned it, with the failure: through the resume of the turn parked on
     /// it, or, when the provider ended the spawning turn and a later turn
@@ -1897,7 +1880,7 @@ pub(super) mod unstarted_child_tests {
     /// that wakes the parent onto its real head. The notice comes whether the
     /// inline budget then ran out or the child settled inside it (cairn/7764).
     #[tokio::test(flavor = "multi_thread")]
-    async fn start_failure_of_a_never_started_child_reaches_its_parent() {
+    pub async fn start_failure_of_a_never_started_child_reaches_its_parent() {
         for settles_inside_budget in [false, true] {
             outlived_spawning_turn_delivers_by_notice(settles_inside_budget).await;
         }
@@ -1930,10 +1913,9 @@ pub(super) mod unstarted_child_tests {
             .expect("the wake delivers the failure to the spawning call");
         assert!(delivered.contains("failed"), "{delivered}");
     }
-
     /// The provider ends the later turn too, and the parent's child fails
     /// before it ever started.
-    async fn end_later_turn_and_fail_child(
+    pub async fn end_later_turn_and_fail_child(
         orch: &Orchestrator,
         provider_turn: &Arc<Mutex<Option<String>>>,
     ) {
@@ -1959,11 +1941,10 @@ pub(super) mod unstarted_child_tests {
         )
         .await;
     }
-
     /// One task spawned by a turn the provider ends while the call is still
     /// waiting: T2 becomes the head, and the child fails either after the
     /// budget ran out or inside it.
-    async fn outlived_spawning_turn_delivers_by_notice(settles_inside_budget: bool) {
+    pub async fn outlived_spawning_turn_delivers_by_notice(settles_inside_budget: bool) {
         let db_name = format!("unstarted-child-superseded-{settles_inside_budget}.db");
         let (orch, _executor) = parent_fixture(&db_name).await;
         let (requests, provider_turn) = register_parent_process(&orch);
@@ -2060,11 +2041,10 @@ pub(super) mod unstarted_child_tests {
         assert_eq!(successor_count(&orch).await, 0, "T1 was never claimed");
         assert_ne!(text(&orch, head).await.as_deref(), Some("T1"));
     }
-
     /// An unknown agent creates nothing: every task in the batch is refused,
     /// no packet is written, and no job exists.
     #[tokio::test]
-    async fn an_unknown_agent_refuses_the_batch_and_creates_nothing() {
+    pub async fn an_unknown_agent_refuses_the_batch_and_creates_nothing() {
         let (orch, executor) = parent_fixture("unstarted-child-unknown.db").await;
         let mut ghost = explore_payload("ghost");
         ghost.subagent_type = "Nonexistent".to_string();
@@ -2097,13 +2077,12 @@ pub(super) mod unstarted_child_tests {
         );
         assert!(executor.started.lock().unwrap().is_empty());
     }
-
     /// Classification after a partial advancement: a packet whose job exists
     /// but was never dispatched is failed through the start-failure path, a
     /// packet whose job exists but was never linked is linked, and a packet with
     /// no job is refused as such and retired so no later advancement creates it.
     #[tokio::test]
-    async fn a_partial_advancement_classifies_each_packet_by_whether_its_job_exists() {
+    pub async fn a_partial_advancement_classifies_each_packet_by_whether_its_job_exists() {
         // A real child created by advancement and held unstarted: the packet
         // whose job exists but was never dispatched.
         let (orch, _executor) = parent_fixture("partial-advancement.db").await;
@@ -2242,11 +2221,10 @@ pub(super) mod unstarted_child_tests {
             Some("j-c")
         );
     }
-
     /// A dispatch failure fails only the children this call's own dispatch
     /// failed to hand over; a sibling handed off another way keeps waiting.
     #[tokio::test]
-    async fn a_dispatch_failure_fails_only_the_children_it_failed_to_hand_over() {
+    pub async fn a_dispatch_failure_fails_only_the_children_it_failed_to_hand_over() {
         let (orch, _executor) = parent_fixture("dispatch-failure.db").await;
         let created = spawn_task_packets_within(
             &orch,
@@ -2336,8 +2314,7 @@ pub(super) mod unstarted_child_tests {
             "a sibling this dispatch did not own is not failed"
         );
     }
-
-    async fn spawn_background(orch: &Orchestrator, description: &str) -> TaskSpawnOutcome {
+    pub async fn spawn_background(orch: &Orchestrator, description: &str) -> TaskSpawnOutcome {
         spawn_task_packets_within(
             orch,
             SpawnTaskPacketsInput {
@@ -2351,12 +2328,11 @@ pub(super) mod unstarted_child_tests {
         )
         .await
     }
-
     /// Advancement claims the child, then fails before returning it. The claim
     /// is not stranded: it is handed to the runner, and the spawn reports the
     /// child as created and waiting, with the advancement error.
     #[tokio::test]
-    async fn a_claim_stranded_by_a_failed_advancement_is_handed_to_its_runner() {
+    pub async fn a_claim_stranded_by_a_failed_advancement_is_handed_to_its_runner() {
         let (orch, executor) = parent_fixture("stranded-claim-handed.db").await;
         break_advancement_after_its_claim(&orch).await;
 
@@ -2383,12 +2359,11 @@ pub(super) mod unstarted_child_tests {
             "the claimed child was handed to the runner despite the advancement error"
         );
     }
-
     /// The same stranded claim, when handing it to the runner fails too: the
     /// child is failed rather than left `running` with no run, and the spawn
     /// reports why.
     #[tokio::test]
-    async fn a_stranded_claim_whose_handover_fails_is_failed_and_reported() {
+    pub async fn a_stranded_claim_whose_handover_fails_is_failed_and_reported() {
         let orch =
             parent_fixture_with("stranded-claim-refused.db", Arc::new(RefusingExecutor)).await;
         break_advancement_after_its_claim(&orch).await;
@@ -2414,9 +2389,8 @@ pub(super) mod unstarted_child_tests {
             Some("failed")
         );
     }
-
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_launch_refused_through_every_attempt_fails_and_answers_the_parent() {
+    pub async fn a_launch_refused_through_every_attempt_fails_and_answers_the_parent() {
         let (orch, child, _requests) = spawn_and_park("refused-admission-exhausted.db").await;
         orch.launch_admission_waits.set_backoff(Vec::new());
 
@@ -2462,11 +2436,10 @@ pub(super) mod unstarted_child_tests {
         );
         assert!(orch.launch_admission_waits.get(&child).is_none());
     }
-
     /// A background task's parent is pushed only its task's address, so that
     /// address must say why the task failed.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_failed_background_tasks_pushed_address_reads_its_failure_reason() {
+    pub async fn a_failed_background_tasks_pushed_address_reads_its_failure_reason() {
         let (orch, _executor) = parent_fixture("background-failure-address.db").await;
         let outcome = spawn_background(&orch, "map the fleet").await;
         let task = &outcome.spawned[0];
@@ -2498,12 +2471,11 @@ pub(super) mod unstarted_child_tests {
         };
         assert_eq!(push.content_ref, task_uri);
     }
-
     /// Advancement's DAG reduction waits for the execution snapshot lock that
     /// packet persistence and settlement hold, so a packet can never be seen
     /// materialized while its job is still being created.
     #[tokio::test(flavor = "multi_thread")]
-    async fn advancement_reduction_waits_for_the_execution_snapshot_lock() {
+    pub async fn advancement_reduction_waits_for_the_execution_snapshot_lock() {
         let (orch, _executor) = parent_fixture("reduction-lock.db").await;
         let parent = ParentRunContext {
             run_id: "run-parent".into(),
@@ -2549,9 +2521,8 @@ pub(super) mod unstarted_child_tests {
         advancing.await.unwrap().unwrap();
         assert_eq!(count(&orch, jobs).await, 1);
     }
-
     /// Persist one background `Explore` packet for `j-parent` without advancing.
-    async fn persist_pending_packet(orch: &Orchestrator) {
+    pub async fn persist_pending_packet(orch: &Orchestrator) {
         let parent = ParentRunContext {
             run_id: "run-parent".into(),
             job_id: "j-parent".into(),
@@ -2567,139 +2538,17 @@ pub(super) mod unstarted_child_tests {
             .await
             .unwrap();
     }
-
-    fn cascading_advance() -> Vec<WorkflowEffect> {
+    pub fn cascading_advance() -> Vec<WorkflowEffect> {
         vec![WorkflowEffect::AdvanceDag {
             execution_id: "e".to_string(),
             outbox_entry_id: None,
         }]
     }
-
-    /// A sub-agent task delegates through the same pipeline its node does. The
-    /// grandchild is the TASK's child, starts on the branch the task works on,
-    /// and is addressed beneath the task by task path — the address the task is
-    /// handed, the grandchild's own `cairn:~`, and what resolves back to it.
-    #[tokio::test]
-    async fn a_task_delegates_a_grandchild_under_itself_on_its_branch() {
-        let (orch, executor) = parent_fixture("nested-delegation.db").await;
-        orch.db
-            .local
-            .execute_script(
-                "UPDATE jobs SET branch='agent/prj-7-builder' WHERE id='j-parent';
-                 INSERT INTO jobs(id,execution_id,project_id,issue_id,parent_job_id,status,uri_segment,
-                                  node_name,agent_config_id,branch,created_at,updated_at)
-                   VALUES('j-task','e','p','i','j-parent','running','bound-final','bound-final',
-                          'Explore','agent/prj-7-builder',2,2);
-                 INSERT INTO sessions(id,job_id,backend,backend_id,status,sequence,created_at,updated_at)
-                   VALUES('session-task','j-task','codex','task-thread','open',1,2,2);
-                 INSERT INTO runs(id,job_id,issue_id,project_id,session_id,status,start_mode,created_at,updated_at)
-                   VALUES('run-task','j-task','i','p','session-task','live','resume',2,2);
-                 INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,started_at,updated_at)
-                   VALUES('TT1','session-task','run-task','j-task',1,'running','initial',2,2,2);
-                 UPDATE jobs SET current_session_id='session-task', current_turn_id='TT1'
-                  WHERE id='j-task';",
-            )
-            .await
-            .unwrap();
-
-        let outcome = spawn_task_packets_within(
-            &orch,
-            SpawnTaskPacketsInput {
-                run_id: Some("run-task"),
-                cwd: "/tmp",
-                payloads: &[explore_payload("budgeted reminder")],
-                parent_tool_use_id: Some("tool-write"),
-                background: true,
-            },
-            Duration::from_millis(50),
-        )
-        .await;
-
-        assert!(outcome.refused.is_empty(), "{:?}", outcome.refused);
-        let [task] = outcome.spawned.as_slice() else {
-            panic!("one grandchild: {:?}", outcome.spawned);
-        };
-        let nested = "cairn://p/prj/7/1/builder/task/bound-final/task/budgeted-reminder";
-        assert_eq!(task.task_uri.as_deref(), Some(nested));
-        assert_eq!(
-            text(
-                &orch,
-                &format!(
-                    "SELECT parent_job_id || ' ' || branch FROM jobs WHERE id = '{}'",
-                    task.job_id
-                )
-            )
-            .await
-            .as_deref(),
-            Some("j-task agent/prj-7-builder"),
-            "the grandchild is the task's child, on the task's branch"
-        );
-        assert_eq!(
-            count(
-                &orch,
-                "SELECT COUNT(*) FROM jobs WHERE parent_job_id = 'j-parent'"
-            )
-            .await,
-            1,
-            "the node gained no child of its own"
-        );
-        assert_eq!(*executor.started.lock().unwrap(), vec![task.job_id.clone()]);
-        assert_eq!(
-            crate::jobs::queries::home_uri_for_job(&orch.db.local, &task.job_id)
-                .await
-                .unwrap()
-                .as_deref(),
-            Some(nested)
-        );
-        assert_eq!(
-            crate::jobs::queries::job_id_for_node_coordinate(
-                &orch.db.local,
-                "prj",
-                7,
-                1,
-                "builder",
-                Some("bound-final/task/budgeted-reminder"),
-            )
-            .await
-            .unwrap(),
-            Some(task.job_id.clone())
-        );
-
-        // From the task's own run, `cairn:~/tasks` is the task's collection (the
-        // address once refused as malformed), and reading it lists the child.
-        let request = crate::mcp::types::McpCallbackRequest {
-            answer_bound_ms: None,
-            cwd: String::new(),
-            run_id: Some("run-task".to_string()),
-            tool: "read".to_string(),
-            payload: serde_json::json!({}),
-            tool_use_id: None,
-            thread_id: None,
-            origin: None,
-        };
-        let collection = crate::resources::resolve_home_relative_resource_uri(
-            &orch.db,
-            &request,
-            "cairn:~/tasks",
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            collection,
-            "cairn://p/prj/7/1/builder/task/bound-final/tasks"
-        );
-        let listing = crate::resources::read_cairn_resource(&orch, &request, &collection).await;
-        assert!(
-            listing.contains(&format!("{nested}/chat")),
-            "the task's collection lists its child at the nested address: {listing}"
-        );
-    }
-
     /// A cascading `AdvanceDag` in the effect loop that claims a child and then
     /// fails does not strand it: the loop's error carries the claim and the host
     /// hands it to the runner.
     #[tokio::test]
-    async fn a_cascading_reduction_that_fails_after_its_claim_hands_the_child_over() {
+    pub async fn a_cascading_reduction_that_fails_after_its_claim_hands_the_child_over() {
         let (orch, executor) = parent_fixture("cascading-claim.db").await;
         persist_pending_packet(&orch).await;
         break_advancement_after_its_claim(&orch).await;
@@ -2730,11 +2579,10 @@ pub(super) mod unstarted_child_tests {
             Some("running")
         );
     }
-
     /// A cascading `AdvanceDag` takes the same execution snapshot lock as
     /// top-level advancement and packet writers.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_cascading_reduction_waits_for_the_execution_snapshot_lock() {
+    pub async fn a_cascading_reduction_waits_for_the_execution_snapshot_lock() {
         let (orch, _executor) = parent_fixture("cascading-lock.db").await;
         persist_pending_packet(&orch).await;
 
@@ -2767,14 +2615,13 @@ pub(super) mod unstarted_child_tests {
         running.await.unwrap().unwrap();
         assert_eq!(count(&orch, jobs).await, 1);
     }
-
     /// The lock now wraps every reduction for every caller, so drive the nested
     /// path: an advancement whose effect loop executes an action, whose
     /// completion cascades into a second reduction, while several spawns persist
     /// packets into the same snapshot. It must finish within a bound — a
     /// self-deadlock fails here instead of hanging — and lose no packet.
     #[tokio::test(flavor = "multi_thread")]
-    async fn nested_reductions_and_concurrent_spawns_neither_deadlock_nor_lose_packets() {
+    pub async fn nested_reductions_and_concurrent_spawns_neither_deadlock_nor_lose_packets() {
         let executor = Arc::new(NestingExecutor::default());
         let orch = parent_fixture_with("nested-reductions.db", executor.clone()).await;
         add_ready_action_node(
@@ -2853,123 +2700,8 @@ pub(super) mod unstarted_child_tests {
             8
         );
     }
-
-    async fn write_tasks(
-        orch: &Orchestrator,
-        tool_use_id: &str,
-        task: serde_json::Value,
-    ) -> serde_json::Value {
-        let request = crate::mcp::types::McpCallbackRequest {
-            answer_bound_ms: None,
-            thread_id: None,
-            cwd: "/tmp".to_string(),
-            run_id: Some("run-parent".to_string()),
-            tool: "write".to_string(),
-            tool_use_id: Some(tool_use_id.to_string()),
-            payload: serde_json::json!({
-                "changes": [{
-                    "target": "cairn://p/prj/7/1/builder/tasks",
-                    "mode": "append",
-                    "payload": task
-                }]
-            }),
-            origin: None,
-        };
-        let result = crate::mcp::handlers::write::handle_write(orch, &request).await;
-        serde_json::Deserializer::from_str(&result)
-            .into_iter::<serde_json::Value>()
-            .next()
-            .unwrap_or_else(|| panic!("no report: {result}"))
-            .unwrap_or_else(|error| panic!("{error}: {result}"))
-    }
-
-    /// A background task whose child is created but not started is an applied
-    /// change carrying its URI and launch state; a redelivery of the same write
-    /// call replays that report and creates nothing.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn background_spawn_report_lists_waiting_task_and_redelivery_replays_it() {
-        let (orch, _executor) = parent_fixture("background-waiting-report.db").await;
-        let task = serde_json::json!({
-            "subagentType": "Explore",
-            "description": "map the fleet",
-            "prompt": "Trace how executors are placed.",
-            "runInBackground": true
-        });
-
-        let report = write_tasks(&orch, "tool-bg", task.clone()).await;
-        assert!(report.get("failures").is_none(), "{report}");
-        let applied = &report["applied"][0];
-        assert_eq!(applied["index"], 0, "{report}");
-        assert_eq!(applied["kind"], "resource");
-        assert_eq!(
-            applied["data"]["launch"]["state"], "waiting_to_start",
-            "{report}"
-        );
-        assert_eq!(applied["data"]["launch"]["stage"], "preparing", "{report}");
-        let task_uri = applied["data"]["taskUri"]
-            .as_str()
-            .expect("task URI")
-            .to_string();
-        assert!(
-            task_uri.starts_with("cairn://p/prj/7/1/builder/task/"),
-            "{task_uri}"
-        );
-        let jobs = "SELECT COUNT(*) FROM jobs WHERE parent_job_id = 'j-parent'";
-        assert_eq!(count(&orch, jobs).await, 1);
-        // The ledger row a parked parent's resumed tool result is completed
-        // from, and a redelivery replays, names the task this call created.
-        let ledger = text(
-            &orch,
-            "SELECT report FROM write_replay_ledger WHERE run_id = 'run-parent' AND tool_use_id = 'tool-bg'",
-        )
-        .await
-        .expect("the write is recorded for replay");
-        assert!(ledger.contains(&task_uri), "{ledger}");
-
-        let replay = write_tasks(&orch, "tool-bg", task).await;
-        assert!(replay.get("replayed").is_some(), "{replay}");
-        assert_eq!(replay["applied"], report["applied"]);
-        assert_eq!(count(&orch, jobs).await, 1, "a redelivery creates nothing");
-    }
-
-    /// A task append that creates no child is a failure of that append, not
-    /// blocking text, and leaves no packet or job behind.
-    #[tokio::test]
-    async fn a_task_append_that_creates_no_child_is_a_failure() {
-        let (orch, _executor) = parent_fixture("append-no-child.db").await;
-        let report = write_tasks(
-            &orch,
-            "tool-ghost",
-            serde_json::json!({
-                "subagentType": "Nonexistent",
-                "description": "ghost",
-                "prompt": "Do not spawn"
-            }),
-        )
-        .await;
-        assert_eq!(report["applied"], serde_json::json!([]), "{report}");
-        assert!(report.get("blocking").is_none(), "{report}");
-        assert_eq!(report["failures"][0]["index"], 0);
-        assert_eq!(
-            count(
-                &orch,
-                "SELECT COUNT(*) FROM jobs WHERE parent_job_id = 'j-parent'"
-            )
-            .await,
-            0
-        );
-        assert_eq!(
-            count(
-                &orch,
-                "SELECT COUNT(*) FROM delegated_packets WHERE execution_id = 'e'"
-            )
-            .await,
-            0
-        );
-    }
-
     #[test]
-    fn launch_states_serialize_with_a_state_tag() {
+    pub fn launch_states_serialize_with_a_state_tag() {
         let waiting = TaskLaunch::WaitingToStart {
             since_unix: 1_792_263_908,
             stage: StartStage::Preparing,
@@ -2990,18 +2722,19 @@ pub(super) mod unstarted_child_tests {
     }
 }
 
-#[cfg(test)]
-mod journal_replay_tests {
+/// Fixtures this module's tests share with the resource-surface tests in cairn-resources.
+#[cfg(any(test, feature = "test-utils"))]
+#[cfg_attr(not(test), allow(unused_imports, dead_code))]
+pub mod journal_replay_testing {
     use super::*;
     use crate::db::DbState;
-    use crate::execution::delegation::DelegatedCallPayload;
-    use crate::execution::jobs::CallBranchPolicy;
+
     use crate::orchestrator::OrchestratorBuilder;
     use crate::services::testing::TestServicesBuilder;
     use crate::storage::{LocalDb, RowExt, SearchIndex};
     use std::sync::Arc;
 
-    async fn orch_with_db() -> (Orchestrator, Arc<LocalDb>) {
+    pub async fn orch_with_db() -> (Orchestrator, Arc<LocalDb>) {
         let local = Arc::new(
             LocalDb::open_migrated_for_test(tempfile::tempdir().unwrap().keep().join("replay.db"))
                 .await
@@ -3014,6 +2747,7 @@ mod journal_replay_tests {
             db,
             Arc::new(TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
+            crate::resource_support::testing::port(),
         )
         .build();
         (orch, local)
@@ -3021,7 +2755,7 @@ mod journal_replay_tests {
 
     /// Seed a live workflow node run (`j-wf` / `wf-run`, agent_config_id
     /// `workflow`) that a harness `agent()` call resolves against.
-    async fn seed_workflow_run(db: &LocalDb) {
+    pub async fn seed_workflow_run(db: &LocalDb) {
         for sql in [
             "INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w','W',1,1)",
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at) VALUES ('p','w','P','prj','/tmp/p',1,1)",
@@ -3035,7 +2769,7 @@ mod journal_replay_tests {
         }
     }
 
-    async fn job_count(db: &LocalDb) -> i64 {
+    pub async fn job_count(db: &LocalDb) -> i64 {
         db.read(|conn| {
             Box::pin(async move {
                 let mut rows = conn.query("SELECT COUNT(*) FROM jobs", ()).await?;
@@ -3050,6 +2784,15 @@ mod journal_replay_tests {
         .await
         .unwrap()
     }
+}
+
+#[cfg(test)]
+mod journal_replay_tests {
+    pub use super::journal_replay_testing::*;
+    use super::*;
+
+    use crate::execution::delegation::DelegatedCallPayload;
+    use crate::execution::jobs::CallBranchPolicy;
 
     fn call_payload(prompt: &str, ordinal: i64) -> DelegatedCallPayload {
         DelegatedCallPayload {
@@ -3065,7 +2808,6 @@ mod journal_replay_tests {
             ordinal: Some(ordinal),
         }
     }
-
     /// A workflow `agent()` call whose (run_id, ordinal) hits the journal with a
     /// matching prompt replays the memoized body inline and spawns NO new call
     /// job — the core restart-durability guarantee.
@@ -3112,71 +2854,6 @@ mod journal_replay_tests {
             response.result
         );
     }
-
-    #[tokio::test]
-    async fn blocking_write_envelope_preserves_journal_replay_without_spawning() {
-        let (orch, db) = orch_with_db().await;
-        seed_workflow_run(&db).await;
-        let prompt = "replay through the write handler";
-        let before = job_count(&db).await;
-        for (ordinal, status, stored, expected) in [
-            (
-                0,
-                crate::workflow_journal::JournalStatus::Success,
-                Some(r#"{"failures":[{"error":"artifact data, not a host failure"}]}"#),
-                r#"{"failures":[{"error":"artifact data, not a host failure"}]}"#,
-            ),
-            (
-                1,
-                crate::workflow_journal::JournalStatus::Failure,
-                None,
-                CALL_FAILED_SENTINEL,
-            ),
-        ] {
-            crate::workflow_journal::store_entry(
-                &db,
-                "wf-run",
-                ordinal,
-                &crate::workflow_journal::hash_prompt(prompt),
-                stored,
-                status,
-            )
-            .await
-            .unwrap();
-            let request = crate::mcp::types::McpCallbackRequest {
-                answer_bound_ms: None,
-                thread_id: None,
-                cwd: "/tmp/p".to_string(),
-                run_id: Some("wf-run".to_string()),
-                tool: "write".to_string(),
-                tool_use_id: None,
-                payload: serde_json::json!({
-                    "changes": [{
-                        "target": "cairn://p/prj/7/1/flow/calls",
-                        "mode": "append",
-                        "payload": { "prompt": prompt, "background": true, "ordinal": ordinal }
-                    }]
-                }),
-                origin: None,
-            };
-            let result = crate::mcp::handlers::write::handle_write(&orch, &request).await;
-            let report: serde_json::Value = serde_json::from_str(&result).unwrap();
-            assert!(report.get("failures").is_none(), "{result}");
-            let text = report["blocking"]["text"]
-                .as_str()
-                .expect("host blocking marker");
-            let encoded = text
-                .lines()
-                .find_map(|line| line.strip_prefix(CALL_MEMO_RESULT_PREFIX))
-                .expect("journal replay marker");
-            assert_eq!(
-                serde_json::from_str::<String>(encoded.trim()).unwrap(),
-                expected
-            );
-            assert_eq!(job_count(&db).await, before, "a replay must not spawn");
-        }
-    }
-
     /// A prompt that differs from the journaled prompt at the same ordinal is a
     /// cache miss: the memo is NOT replayed, so the response is not a memo hit
     /// (the call runs live — it materializes a real job here).

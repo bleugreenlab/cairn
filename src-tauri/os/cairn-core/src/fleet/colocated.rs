@@ -33,7 +33,7 @@ use tokio::sync::oneshot;
 /// colocated executor and nothing to wait for. The main cadence's stall-window
 /// grouper reads this text out of failing tests' excerpts (`BOUND_ENDINGS` in
 /// `execution/checks_main.rs`), and a test there fails when the two part.
-pub(crate) const NO_COLOCATED_EXECUTOR: &str =
+pub const NO_COLOCATED_EXECUTOR: &str =
     "no colocated executor is configured, enrolled, or being supervised";
 
 /// The sentence a refused local placement carries while the executor
@@ -70,7 +70,7 @@ pub(super) fn generation_hold_diagnostic(
 /// The sentence the colocated substrate carries while the supervisor waits on
 /// the kernel: which process, at which stage, for how long, and what its
 /// threads are waiting in.
-pub(crate) fn kernel_wait_diagnostic(
+pub fn kernel_wait_diagnostic(
     wait: &cairn_common::executor_protocol::ColocatedKernelWait,
     now_unix_ms: u64,
 ) -> String {

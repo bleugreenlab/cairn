@@ -119,7 +119,7 @@ impl TranscriptHost for SessionTranscriptHost {
 #[cfg(test)]
 mod alias_tests {
     use super::*;
-    use crate::orchestrator::models::tests::{bare_orchestrator, seed_alias_session};
+    use crate::orchestrator::models::testing::{bare_orchestrator, seed_alias_session};
 
     #[tokio::test(flavor = "multi_thread")]
     async fn committed_init_resolves_and_refreshes_a_cached_alias() {

@@ -19,7 +19,7 @@ use super::unix_time_ms;
 const MINUTE: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
-pub(crate) struct FleetCounters {
+pub struct FleetCounters {
     placement_passes: AtomicU64,
     fit_evaluations: AtomicU64,
     offers: AtomicU64,
@@ -32,23 +32,23 @@ pub(crate) struct FleetCounters {
 
 /// The counts at one instant, or their growth over a window.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct PlacementCounts {
+pub struct PlacementCounts {
     /// Matches the dispatcher ran: a walk of one machine's announced room,
     /// or one entry matched against the rooms.
-    pub(crate) placement_passes: u64,
+    pub placement_passes: u64,
     /// Fits evaluated, summed over those matches.
-    pub(crate) fit_evaluations: u64,
+    pub fit_evaluations: u64,
     /// Offers that reached a machine.
-    pub(crate) offers: u64,
+    pub offers: u64,
     /// Offers a machine refused.
-    pub(crate) refusals: u64,
+    pub refusals: u64,
     /// Offers that carried a headroom authorization for aged work.
-    pub(crate) reservations: u64,
+    pub reservations: u64,
     /// Times a queued request's needs on one machine were read from the
     /// profile store, rather than reused.
-    pub(crate) needs_worked_out: u64,
+    pub needs_worked_out: u64,
     /// Room frames received from the fleet (cairn/7303).
-    pub(crate) announcements: u64,
+    pub announcements: u64,
 }
 
 impl PlacementCounts {
@@ -71,8 +71,8 @@ impl PlacementCounts {
 
 /// What the counters grew by over one window ending at a known instant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CountedWindow {
-    pub(crate) ended_at_unix_ms: u64,
+pub struct CountedWindow {
+    pub ended_at_unix_ms: u64,
     pub(crate) window_ms: u64,
     pub(crate) counts: PlacementCounts,
 }
@@ -86,7 +86,7 @@ impl CountedWindow {
         count as f64 * 1_000.0 / self.window_ms as f64
     }
 
-    pub(crate) fn sentence(&self) -> String {
+    pub fn sentence(&self) -> String {
         let counts = self.counts;
         format!(
             "{} placement passes ({:.1}/s), {} fit evaluations ({:.1}/s), {} offers, {} refusals, {} reservations, {} needs worked out, {} room announcements ({:.1}/s)",
@@ -142,7 +142,7 @@ impl FleetCounters {
         }
     }
 
-    pub(crate) fn totals(&self) -> PlacementCounts {
+    pub fn totals(&self) -> PlacementCounts {
         PlacementCounts {
             needs_worked_out: self.needs_worked_out.load(Ordering::Relaxed),
             announcements: self.announcements.load(Ordering::Relaxed),
@@ -155,7 +155,7 @@ impl FleetCounters {
     }
 
     /// The latest whole minute the log closed, if one has.
-    pub(crate) fn last_minute(&self) -> Option<CountedWindow> {
+    pub fn last_minute(&self) -> Option<CountedWindow> {
         *self.last_minute.lock().unwrap()
     }
 

@@ -72,7 +72,7 @@ pub mod workflow_progress;
 
 // ── Stable public operations ───────────────────────────
 pub use backends::SessionStart;
-pub use resources::paging::ReadLimits;
+pub use resource_support::paging::ReadLimits;
 
 pub mod condition;
 pub mod dispatch;
@@ -132,7 +132,7 @@ pub use cairn_db::db_records;
 mod effects;
 mod embeddings;
 mod env;
-mod execution;
+pub mod execution;
 mod git;
 mod jj;
 mod library;
@@ -144,7 +144,7 @@ mod notify;
 mod orchestrator;
 mod project_services;
 pub(crate) mod resource_notices;
-mod resources;
+mod resource_support;
 mod resume_timing;
 mod services;
 mod storage;

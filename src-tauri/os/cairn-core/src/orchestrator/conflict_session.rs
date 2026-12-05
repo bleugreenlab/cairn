@@ -48,10 +48,10 @@ const SLOW_ASSESSMENT: std::time::Duration = std::time::Duration::from_secs(1);
 pub(crate) const SLOW_ASSESSMENT_LOG_TARGET: &str = "cairn::slow_store_assessment";
 
 /// What a bounded assessment is, for its timeout and slow-assessment lines.
-pub(crate) struct AssessmentScope<'a> {
-    pub(crate) phase: &'static str,
-    pub(crate) branch: &'a str,
-    pub(crate) candidate_paths: usize,
+pub struct AssessmentScope<'a> {
+    pub phase: &'static str,
+    pub branch: &'a str,
+    pub candidate_paths: usize,
 }
 
 /// Run a read-only store assessment off the async runtime, under `budget`.
@@ -66,7 +66,7 @@ pub(crate) struct AssessmentScope<'a> {
 /// Expiry is an error carrying the canonical timeout phrase, which
 /// `reconcile_failure_kind` classifies as `reconcile_timeout`. It is never a
 /// fallback answer.
-pub(crate) async fn bounded_store_assessment<T, F>(
+pub async fn bounded_store_assessment<T, F>(
     jj: &JjEnv,
     budget: impl Into<crate::jj::ComputeBudget>,
     scope: AssessmentScope<'_>,
@@ -159,7 +159,7 @@ where
 /// Schema version of the persisted diagnostic. Bumped when the meaning of a
 /// stored column changes, so a session written by an older build is recognizable
 /// rather than silently misread.
-pub(crate) const CONFLICT_DIAGNOSTIC_VERSION: i64 = 1;
+pub const CONFLICT_DIAGNOSTIC_VERSION: i64 = 1;
 
 /// Whether conflict markers are present in the agent's checkout.
 ///
@@ -168,7 +168,7 @@ pub(crate) const CONFLICT_DIAGNOSTIC_VERSION: i64 = 1;
 /// [`MarkerState::Materialized`] — instructing someone to act on state the
 /// machinery has not made true is the defect this distinction exists to prevent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum MarkerState {
+pub enum MarkerState {
     /// No materialization has been attempted.
     #[default]
     NotMaterialized,
@@ -225,23 +225,23 @@ impl ResolutionState {
 /// What advanced the base. Carried into the session so the resource can name the
 /// incoming change rather than describing an anonymous "the base moved".
 #[derive(Debug, Clone, Default)]
-pub(crate) struct IncomingIdentity {
-    pub(crate) base_branch: String,
-    pub(crate) pr_number: Option<i64>,
+pub struct IncomingIdentity {
+    pub base_branch: String,
+    pub pr_number: Option<i64>,
     /// Rendered issue reference, e.g. `CAIRN-3352`.
-    pub(crate) issue: Option<String>,
+    pub issue: Option<String>,
 }
 
 /// One file the incoming change touches, as stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SessionFile {
-    pub(crate) path: String,
+pub struct SessionFile {
+    pub path: String,
     /// jj's own name-status word (`M`, `A`, `D`, `R`, …), or `C` for a path jj
     /// named as conflicting but the inventory did not.
-    pub(crate) status: String,
+    pub status: String,
     pub(crate) classification: String,
     /// How materialization treated this path, once confirmed.
-    pub(crate) marker_disposition: Option<String>,
+    pub marker_disposition: Option<String>,
 }
 
 impl SessionFile {
@@ -252,43 +252,43 @@ impl SessionFile {
 
 /// A loaded resolution session: the durable form of one rolled-back conflict.
 #[derive(Debug, Clone)]
-pub(crate) struct ConflictSession {
-    pub(crate) intent_id: String,
-    pub(crate) bookmark: String,
-    pub(crate) project_id: String,
-    pub(crate) store_path: String,
-    pub(crate) target_branch: String,
-    pub(crate) destination_commit: String,
-    pub(crate) diagnostic_version: i64,
-    pub(crate) condition: String,
-    pub(crate) base: Option<String>,
-    pub(crate) ours: Option<String>,
-    pub(crate) theirs: Option<String>,
-    pub(crate) conflicted_tip: Option<String>,
-    pub(crate) incoming: IncomingIdentity,
-    pub(crate) marker_state: MarkerState,
-    pub(crate) marker_diagnostic: Option<String>,
+pub struct ConflictSession {
+    pub intent_id: String,
+    pub bookmark: String,
+    pub project_id: String,
+    pub store_path: String,
+    pub target_branch: String,
+    pub destination_commit: String,
+    pub diagnostic_version: i64,
+    pub condition: String,
+    pub base: Option<String>,
+    pub ours: Option<String>,
+    pub theirs: Option<String>,
+    pub conflicted_tip: Option<String>,
+    pub incoming: IncomingIdentity,
+    pub marker_state: MarkerState,
+    pub marker_diagnostic: Option<String>,
     /// `open` | `resolved` | `superseded`.
-    pub(crate) resolution_state: Option<String>,
-    pub(crate) updated_at: i64,
+    pub resolution_state: Option<String>,
+    pub updated_at: i64,
     /// When an agent last asked for a replay, if one is outstanding. Cleared
     /// whenever a fresh conflict is recorded for the branch.
-    pub(crate) replay_requested_at: Option<i64>,
-    pub(crate) files: Vec<SessionFile>,
+    pub replay_requested_at: Option<i64>,
+    pub files: Vec<SessionFile>,
     /// What each path of the branch's `ours` was resolved against, carried over
     /// from the session open before this one. See
     /// [`ConflictSession::resolution_basis_at`].
-    pub(crate) resolution_basis: ResolutionBasis,
+    pub resolution_basis: ResolutionBasis,
     /// The tip a take-committed-tip request was assessed at.
-    pub(crate) replay_requested_tip: Option<String>,
+    pub replay_requested_tip: Option<String>,
     /// The destination that request was queued onto. A take-committed-tip
     /// request is queued onto this session's own `destination_commit`, the
     /// base its resolution was made against, and is never retargeted; the
     /// live base's newer commits are the following round it opens.
-    pub(crate) replay_requested_destination: Option<String>,
+    pub replay_requested_destination: Option<String>,
     /// Set when the condition is `heal_refused`: the refusal and the attempt
     /// that met it.
-    pub(crate) heal_refusal: Option<RecordedHealRefusal>,
+    pub heal_refusal: Option<RecordedHealRefusal>,
 }
 
 /// An ancestry heal refusal as a session records it: the guard's finding and
@@ -298,27 +298,27 @@ pub(crate) struct ConflictSession {
 /// identical in all of them would meet the same refusal and is refused before
 /// it computes (see [`Self::refuses`]).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct RecordedHealRefusal {
-    pub(crate) refusal: crate::jj::HealRefusal,
+pub struct RecordedHealRefusal {
+    pub refusal: crate::jj::HealRefusal,
     /// The branch head the replay started from.
-    pub(crate) head: String,
+    pub head: String,
     /// The base commit it was replayed onto.
-    pub(crate) destination: String,
+    pub destination: String,
     /// [`super::base_advance::replay_cost::resolution_fingerprint`] of what it
     /// carried.
-    pub(crate) resolution: String,
-    pub(crate) engine_version: u32,
+    pub resolution: String,
+    pub engine_version: u32,
 }
 
 /// What the ancestry heal guard found, as one sentence. The rebase page, the
 /// replay answer, the owner's wake and the orchestrator log all say it in
 /// these words.
-pub(crate) fn heal_refused_finding(refusal: &crate::jj::HealRefusal) -> String {
+pub fn heal_refused_finding(refusal: &crate::jj::HealRefusal) -> String {
     format!("The ancestry heal guard found that {}.", refusal.sentence())
 }
 
 /// What an identical repeat meets, as the page and the replay answer say it.
-pub(crate) const HEAL_REPEAT_RULE: &str = "The heal is deterministic, so an identical replay is \
+pub const HEAL_REPEAT_RULE: &str = "The heal is deterministic, so an identical replay is \
      refused before it computes until the branch has a new commit, it carries a different \
      resolution, or the replay engine changes. Waiting for the base to move does not change it: a \
      take-committed-tip replay lands on the base this session recorded, which a base advance \
@@ -345,19 +345,19 @@ impl RecordedHealRefusal {
 
 /// What the reconcile row that processes a replay request last recorded.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct ReplayPass {
-    pub(crate) item_status: Option<String>,
-    pub(crate) intent_status: Option<String>,
-    pub(crate) outcome_kind: Option<String>,
-    pub(crate) failure_kind: Option<String>,
-    pub(crate) diagnostic: Option<String>,
-    pub(crate) updated_at: i64,
+pub struct ReplayPass {
+    pub item_status: Option<String>,
+    pub intent_status: Option<String>,
+    pub outcome_kind: Option<String>,
+    pub failure_kind: Option<String>,
+    pub diagnostic: Option<String>,
+    pub updated_at: i64,
 }
 
 /// Which paths a take-committed-tip replay places from the committed tip, and
 /// so which paths its guard has to judge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ReplayScope {
+pub enum ReplayScope {
     /// A replay that rebases the branch: the carry places the session's
     /// conflicting paths and every path an earlier resolution covered. A path
     /// carried by an earlier replay and then rolled back with it is no longer
@@ -373,16 +373,16 @@ pub(crate) enum ReplayScope {
 
 /// The merge base and incoming side one path was resolved against.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct ResolvedSide {
+pub struct ResolvedSide {
     pub(crate) base: String,
-    pub(crate) theirs: String,
+    pub theirs: String,
     /// What earned this side. `None` is content evidence: the path changed
     /// while a session was open, or its content holds both sides. `Some` is the
     /// requester's `drop_incoming_reason` for a path content cannot speak for:
     /// one the tip DELETES, or one both sides ADDED after the fork whose tip
     /// version edits the incoming file in place. The statement is the only
     /// evidence there is. A later content change to the path replaces it.
-    pub(crate) attested: Option<String>,
+    pub attested: Option<String>,
 }
 
 impl ResolvedSide {
@@ -463,7 +463,7 @@ fn decode_basis(json: Option<&str>) -> ResolutionBasis {
 impl ConflictSession {
     /// The same three-way fingerprint the wake deduplicates on. A request naming
     /// a fingerprint that no longer matches is acting on a stale view.
-    pub(crate) fn fingerprint(&self) -> String {
+    pub fn fingerprint(&self) -> String {
         let field = |value: &Option<String>| value.clone().unwrap_or_else(|| "?".to_string());
         format!(
             "{}:{}:{}",
@@ -473,33 +473,33 @@ impl ConflictSession {
         )
     }
 
-    pub(crate) fn conflicting(&self) -> impl Iterator<Item = &SessionFile> {
+    pub fn conflicting(&self) -> impl Iterator<Item = &SessionFile> {
         self.files.iter().filter(|file| file.is_conflicting())
     }
 
-    pub(crate) fn clean_on_retry(&self) -> impl Iterator<Item = &SessionFile> {
+    pub fn clean_on_retry(&self) -> impl Iterator<Item = &SessionFile> {
         self.files.iter().filter(|file| !file.is_conflicting())
     }
 
-    pub(crate) fn is_base_drift(&self) -> bool {
+    pub fn is_base_drift(&self) -> bool {
         self.condition == ConflictCondition::BaseDrift.as_str()
     }
 
-    pub(crate) fn is_unparseable(&self) -> bool {
+    pub fn is_unparseable(&self) -> bool {
         self.condition == ConflictCondition::Unparseable.as_str()
     }
 
     /// A catch-up merge that would repeat content the branch already holds.
-    pub(crate) fn is_duplicated(&self) -> bool {
+    pub fn is_duplicated(&self) -> bool {
         self.condition == ConflictCondition::Duplicated.as_str()
     }
 
     /// The content is resolved; the ancestry heal's guard refused the replay.
-    pub(crate) fn is_heal_refused(&self) -> bool {
+    pub fn is_heal_refused(&self) -> bool {
         self.condition == ConflictCondition::HealRefused.as_str()
     }
 
-    pub(crate) fn is_open(&self) -> bool {
+    pub fn is_open(&self) -> bool {
         self.resolution_state.as_deref() == Some(ResolutionState::Open.as_str())
     }
 
@@ -653,7 +653,7 @@ impl ConflictSession {
     /// This is the one answer the replay guard, the replay's carry, and the
     /// rebase page all read, so none of them can count a resolution another
     /// refuses.
-    pub(crate) fn resolution_basis_at(
+    pub fn resolution_basis_at(
         &self,
         jj: &JjEnv,
         store: &Path,
@@ -769,7 +769,7 @@ impl ConflictSession {
     /// rendered with its identity and inventory but without interpretation —
     /// silently reading it as current is how a stale schema tells a confident
     /// lie.
-    pub(crate) fn version_is_current(&self) -> bool {
+    pub fn version_is_current(&self) -> bool {
         self.diagnostic_version == CONFLICT_DIAGNOSTIC_VERSION
     }
 }
@@ -782,19 +782,19 @@ impl ConflictSession {
 /// has never heard of. This probes the bookmark and re-runs the merge against
 /// what is actually there now.
 #[derive(Debug, Clone)]
-pub(crate) struct TipAssessment {
+pub struct TipAssessment {
     /// The branch's current tip.
-    pub(crate) tip: String,
-    pub(crate) paths: Vec<PathAssessment>,
+    pub tip: String,
+    pub paths: Vec<PathAssessment>,
     /// Conflicting paths beyond the cap, not looked at. Always zero for an
     /// exhaustive assessment, which is the only kind the mutation boundary may
     /// decide on.
-    pub(crate) truncated: usize,
+    pub truncated: usize,
     /// This session's conflicting paths the tip has not resolved against any
     /// side: unchanged since the session was recorded, holding only the
     /// branch's side, and covered by no earlier resolution. Never capped — it
     /// comes from the resolution basis, which covers every conflicting path.
-    pub(crate) unresolved: Vec<String>,
+    pub unresolved: Vec<String>,
     /// How many conflicting paths this session has.
     pub(crate) conflicting: usize,
     /// What a resolution is measured from, so both the page and the refusal
@@ -861,14 +861,14 @@ pub(crate) fn both_added_remedy(theirs: &str) -> String {
 /// The one shape the guard, the carry, and the rebase page all describe, so
 /// [`describe_outpaced_deletion`] can word it once for all three.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct OutpacedDeletion {
+pub struct OutpacedDeletion {
     /// What the deletion is measured from: the side a statement covered, or
     /// the fork when nothing did.
     pub(crate) from: String,
     /// The statement, when `from` is the side it covered.
     pub(crate) attested: Option<String>,
     /// The version of the file the deletion would land over.
-    pub(crate) to: String,
+    pub to: String,
     /// The commits in `from..to` that changed the file, newest first.
     pub(crate) commits: Result<Vec<IncomingCommit>, String>,
 }
@@ -878,7 +878,7 @@ const DELETION_COMMITS_LISTED: usize = 10;
 
 /// What the base did to a file the branch deletes, written for the agent.
 /// Never implies a stale resolution: a deletion with no statement has none.
-pub(crate) fn describe_outpaced_deletion(deletion: &OutpacedDeletion) -> String {
+pub fn describe_outpaced_deletion(deletion: &OutpacedDeletion) -> String {
     let OutpacedDeletion {
         from,
         attested,
@@ -920,7 +920,7 @@ pub(crate) fn describe_outpaced_deletion(deletion: &OutpacedDeletion) -> String 
 }
 
 /// What clears an outpaced deletion, given the version it would land over.
-pub(crate) fn deletion_remedy(to: &str) -> String {
+pub fn deletion_remedy(to: &str) -> String {
     format!(
         "Carry those changes into whatever replaced each file, or confirm they are moot, then \
          request again with `drop_incoming_reason:\"…\"` saying where they went. The reason is \
@@ -943,7 +943,7 @@ pub(crate) struct RecordedConflict {
 
 /// Why a path's whole-file restore could not be PROVEN lossless.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Unproven {
+pub enum Unproven {
     /// Positive evidence that incoming work would be discarded.
     Drops(DroppedWork),
     /// The merge could not judge this path at all.
@@ -966,7 +966,7 @@ impl TipAssessment {
     ///
     /// A deletion is judged by its [`DeletionStanding`] rather than its
     /// verdict, which can only ever say a deletion was not assessed.
-    pub(crate) fn unproven(&self) -> Vec<(&str, Unproven)> {
+    pub fn unproven(&self) -> Vec<(&str, Unproven)> {
         self.paths
             .iter()
             .filter_map(|assessment| {
@@ -1003,7 +1003,7 @@ impl TipAssessment {
     /// Whether every path assessed came back lossless, or is a deletion a
     /// statement covers. Deliberately false when the detail was truncated: an
     /// answer about 25 of 200 paths is not an answer about the session.
-    pub(crate) fn every_path_is_resolved(&self) -> bool {
+    pub fn every_path_is_resolved(&self) -> bool {
         self.truncated == 0
             && self.unresolved.is_empty()
             && !self.paths.is_empty()
@@ -1018,7 +1018,7 @@ impl TipAssessment {
     /// not unresolved either: a statement is what covers it. So a tip whose
     /// only uncovered paths are deletions is judged by [`Self::unproven`],
     /// which names what the base did to each file.
-    pub(crate) fn resolves_nothing(&self) -> bool {
+    pub fn resolves_nothing(&self) -> bool {
         !self.unresolved.is_empty()
             && self.unresolved.len() + self.uncovered_deletions == self.conflicting
     }
@@ -1027,7 +1027,7 @@ impl TipAssessment {
     /// the content. The ONE wording behind both the rebase page and the
     /// replay's refusal, so they cannot describe different requirements.
     /// `rebase` is the rebase resource's URI as the reader would address it.
-    pub(crate) fn what_resolves(&self, rebase: &str) -> String {
+    pub fn what_resolves(&self, rebase: &str) -> String {
         let recorded = crate::clock::stamp(self.recorded.at)
             .map(|at| format!(" (recorded {at})"))
             .unwrap_or_default();
@@ -1071,7 +1071,7 @@ impl TipAssessment {
 /// This form must NOT decide a mutation. A capped assessment is silent about
 /// every path past the cap, and a guard that reads silence as safety is not a
 /// guard — see [`assess_session_tip_exhaustively`].
-pub(crate) fn assess_session_tip(
+pub fn assess_session_tip(
     jj: &JjEnv,
     store: &Path,
     session: &ConflictSession,
@@ -2105,7 +2105,7 @@ struct ServedReplay {
 
 /// Where one explicit replay request stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ReplayRequestState {
+pub enum ReplayRequestState {
     /// No completed pass has served it.
     Pending,
     /// A pass attempted it; `pass` is what that pass recorded on the item it
@@ -2287,22 +2287,22 @@ pub(crate) async fn note_replay_request(
 /// The newest explicit replay request recorded for `bookmark` in the project
 /// of `job_id`, served or not: the rebase page's one source of request status.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct LatestReplayRequest {
-    pub(crate) id: String,
+pub struct LatestReplayRequest {
+    pub id: String,
     /// Unix seconds.
-    pub(crate) requested_at: i64,
+    pub requested_at: i64,
     /// The tip the request was accepted at.
-    pub(crate) requested_tip: Option<String>,
+    pub requested_tip: Option<String>,
     /// The base it was accepted onto, by name and commit.
-    pub(crate) target_branch: String,
-    pub(crate) destination_commit: String,
-    pub(crate) state: ReplayRequestState,
+    pub target_branch: String,
+    pub destination_commit: String,
+    pub state: ReplayRequestState,
     /// For a following round: the request whose landing opened it, and the
     /// session base that request landed on.
-    pub(crate) opened_by: Option<(String, String)>,
+    pub opened_by: Option<(String, String)>,
 }
 
-pub(crate) async fn latest_replay_request(
+pub async fn latest_replay_request(
     db: &LocalDb,
     job_id: &str,
     bookmark: &str,
@@ -2468,7 +2468,7 @@ const SESSION_COLUMNS: &str = "i.intent_id, i.bookmark, n.project_id, n.store_pa
      i.replay_requested_tip, i.replay_requested_destination, i.heal_refusal_json";
 
 /// The active resolution session for a branch, if one is open.
-pub(crate) async fn load_active_session(
+pub async fn load_active_session(
     db: &LocalDb,
     bookmark: &str,
 ) -> Result<Option<ConflictSession>, String> {
@@ -2482,7 +2482,7 @@ pub(crate) async fn load_active_session(
 /// bare "no open session" as a branch that never conflicted at all, so the arc
 /// from queued through replaying to published simply vanishes at the moment it
 /// completes.
-pub(crate) async fn load_latest_session(
+pub async fn load_latest_session(
     db: &LocalDb,
     bookmark: &str,
 ) -> Result<Option<ConflictSession>, String> {
@@ -2611,7 +2611,7 @@ async fn load_session_where(
 /// branch with no session it is what the automatic advance did, if anything.
 /// Keyed by store and destination commit rather than base name, because the
 /// base may have been re-resolved to a new name.
-pub(crate) async fn load_reconcile_pass(
+pub async fn load_reconcile_pass(
     db: &LocalDb,
     bookmark: &str,
     store_path: &str,

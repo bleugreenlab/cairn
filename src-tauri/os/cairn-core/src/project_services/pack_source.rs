@@ -190,7 +190,7 @@ impl ServiceSource for PackServiceSource {
 }
 
 /// One machine service an installed pack declares, by `<pack>/<service>`.
-pub(crate) struct DeclaredMachineService {
+pub struct DeclaredMachineService {
     pub key: MachineServiceKey,
     /// The declaration, or why it does not parse: an invalid declaration is
     /// listed rather than hidden, so status can say why nothing runs.
@@ -241,7 +241,7 @@ fn machine_services_in(source: &PackServiceSource) -> Vec<DeclaredMachineService
 }
 
 /// The declaration of `key`, if an installed pack ships it.
-pub(crate) fn declared_machine_service(
+pub fn declared_machine_service(
     config_dir: &Path,
     key: &MachineServiceKey,
 ) -> Option<DeclaredMachineService> {

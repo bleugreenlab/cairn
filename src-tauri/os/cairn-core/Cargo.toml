@@ -191,7 +191,7 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_
 
 [features]
 internal-api = []
-test-utils = ["cairn-packs/test-support", "cairn-models/test-utils", "cairn-attention/test-utils", "cairn-workflow/test-utils", "cairn-session/test-utils", "cairn-platform/test-utils", "cairn-vcs/test-utils", "dep:mockall", "internal-api", "cairn-db/test-utils"]
+test-utils = ["cairn-packs/test-support", "cairn-models/test-utils", "cairn-attention/test-utils", "cairn-workflow/test-utils", "cairn-session/test-utils", "cairn-platform/test-utils", "cairn-vcs/test-utils", "dep:mockall", "internal-api", "cairn-db/test-utils", "cairn-common/test-utils"]
 
 [[example]]
 name = "compute_vibe_axes"
@@ -211,14 +211,6 @@ required-features = ["internal-api"]
 
 [[example]]
 name = "export_project"
-required-features = ["internal-api"]
-
-[[example]]
-name = "archive_offload_clone"
-required-features = ["internal-api"]
-
-[[example]]
-name = "history_pack_clone"
 required-features = ["internal-api"]
 
 [[example]]

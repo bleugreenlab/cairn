@@ -1202,6 +1202,7 @@ mod tests {
                     .build(),
             ),
             root,
+            crate::resource_support::testing::port(),
         )
         .subscriptions(Arc::new(subscriptions))
         .build();

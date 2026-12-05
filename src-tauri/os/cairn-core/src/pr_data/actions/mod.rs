@@ -14,24 +14,24 @@ mod config_preflight;
 mod conflict;
 pub(crate) mod conflict_probe;
 mod context;
-mod create_pr;
+pub mod create_pr;
 mod default_landing;
 mod human_approval;
 mod landing_record;
 mod merge;
 pub(crate) mod merge_metrics;
 mod pin_bump;
-pub(crate) mod refresh;
-mod resolution;
+pub mod refresh;
+pub mod resolution;
 mod store_merge;
 
-#[cfg(test)]
-mod seal_tests;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod seal_tests;
 #[cfg(test)]
 mod test_support;
 
 pub use close::{assess_close, close_preview, close_reply, CloseRetirement};
-pub(crate) use conflict::{
+pub use conflict::{
     conflict_recovery_hint, format_conflicted_commits, immutable_store_read,
     source_conflict_report, unknown_conflict_note, SourceConflicts, StoreView,
 };
@@ -41,7 +41,7 @@ pub use context::{
 };
 #[cfg(feature = "test-utils")]
 pub use create_pr::prose_edit_seam;
-pub(crate) use create_pr::{
+pub use create_pr::{
     complete_deferred_pr_sync, ensure_pr_artifact_writable, publish_pr_branch_for_job,
     sync_create_pr_artifact_for_job, DeferredPrSync, DeferredPrSyncOutcome, GatedAct,
     DEFERRED_PR_SYNC_PENDING,

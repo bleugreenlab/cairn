@@ -1460,7 +1460,7 @@ const SOURCE_STUCK_AGE_S: i64 = 3600;
 pub(crate) const SOURCE_GRACE_S: i64 = 30;
 
 #[derive(Debug)]
-pub(crate) struct SourceHealth {
+pub struct SourceHealth {
     /// Overdue for preparation: due (not held, or held past the end of its
     /// wait) and either already attempted or due for longer than
     /// [`SOURCE_GRACE_S`]. A source still in flight is not backlog.
@@ -1527,7 +1527,7 @@ impl std::fmt::Display for SourceHealth {
 /// Incident-source health for `project` (every project when `None`). `own` is
 /// the source of the report this health is printed beneath: that report
 /// already says what became of it, so it is never counted as backlog.
-pub(crate) async fn source_health(
+pub async fn source_health(
     db: &LocalDb,
     project: Option<&str>,
     own: Option<&str>,

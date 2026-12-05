@@ -6,7 +6,7 @@ use cairn_db::turso::params;
 
 /// Stable authenticated identity. Runs are deliberately not authorization keys.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Actor {
+pub struct Actor {
     pub kind: String,
     pub id: Option<String>,
 }
@@ -278,7 +278,7 @@ async fn withdraw_conn(
 
 /// Filing accepts run-less automation without granting it operator standing.
 /// A request claiming an agent run must resolve or the filing fails closed.
-pub(crate) async fn filing_actor(
+pub async fn filing_actor(
     orch: &Orchestrator,
     request: &CallbackRequest,
 ) -> Result<Option<Actor>, String> {
@@ -292,7 +292,7 @@ pub(crate) async fn filing_actor(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::execution::gates::sweep::tests::{count, env, execution, file};
+    use crate::execution::gates::sweep::testing::{count, env, execution, file};
     use serde_json::json;
 
     fn actor(kind: &str, id: &str) -> Actor {
@@ -463,85 +463,9 @@ mod tests {
 }
 
 #[cfg(test)]
-mod cancellation_api_tests {
-    use crate::execution::gates::sweep::tests::{count, env, execution};
-    use crate::mcp::types::{ChangeItem, ChangeMode};
-    use cairn_common::protocol::{CallbackRequest, DispatchOrigin};
-    use serde_json::json;
-
-    #[tokio::test]
-    async fn held_filing_preview_cancel_and_history_through_resource_api() {
-        let env = env("cancel-resource-api.db").await;
-        let caller = CallbackRequest {
-            run_id: Some("run-coord".into()),
-            ..Default::default()
-        };
-        let target = "cairn://p/prj/1/executions/1";
-        let item = ChangeItem {
-            target: "cairn://p/prj/1/executions".into(),
-            mode: ChangeMode::Append,
-            payload: Some(
-                json!({"recipe":"build","after":[{"fact":"clock","notBefore":"2099-01-01T00:00:00Z"}]}),
-            ),
-        };
-        crate::resources::mutations::dispatch_resource_change(&env.orch, &caller, 0, &item, false)
-            .await
-            .unwrap();
-        assert_eq!(count(&env, "SELECT COUNT(*) FROM executions WHERE filing_principal_kind = 'node' AND filing_principal_id = 'coord'").await, 1);
-        let item = ChangeItem {
-            target: target.into(),
-            mode: ChangeMode::Patch,
-            payload: Some(json!({"cancel":true})),
-        };
-        crate::resources::mutations::dispatch_resource_change(&env.orch, &caller, 0, &item, true)
-            .await
-            .unwrap();
-        assert_eq!(execution(&env, 1).await.1, "held");
-        let forged = CallbackRequest {
-            run_id: Some("absent".into()),
-            ..Default::default()
-        };
-        assert!(crate::resources::mutations::dispatch_resource_change(
-            &env.orch, &forged, 0, &item, false
-        )
-        .await
-        .is_err());
-        let mixed = ChangeItem {
-            payload: Some(json!({"cancel":true, "after":[]})),
-            ..item.clone()
-        };
-        assert!(crate::resources::mutations::dispatch_resource_change(
-            &env.orch, &caller, 0, &mixed, false
-        )
-        .await
-        .is_err());
-        crate::resources::mutations::dispatch_resource_change(&env.orch, &caller, 0, &item, false)
-            .await
-            .unwrap();
-        let operator = CallbackRequest {
-            origin: Some(DispatchOrigin::DesktopOperator),
-            ..Default::default()
-        };
-        crate::resources::mutations::dispatch_resource_change(
-            &env.orch, &operator, 0, &item, false,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(
-            count(
-                &env,
-                "SELECT COUNT(*) FROM execution_supersessions WHERE reason = 'withdrawn'"
-            )
-            .await,
-            1
-        );
-    }
-}
-
-#[cfg(test)]
 mod authority_boundary_tests {
     use super::*;
-    use crate::execution::gates::sweep::tests::{env, execution, file};
+    use crate::execution::gates::sweep::testing::{env, execution, file};
     use serde_json::json;
 
     #[tokio::test]
@@ -596,7 +520,7 @@ mod authority_boundary_tests {
 #[cfg(test)]
 mod transition_order_tests {
     use super::*;
-    use crate::execution::gates::sweep::tests::{count, env, execution, file};
+    use crate::execution::gates::sweep::testing::{count, env, execution, file};
     use crate::execution::gates::sweep::{self, ConnRelease, ReleaseCause};
     use serde_json::json;
 

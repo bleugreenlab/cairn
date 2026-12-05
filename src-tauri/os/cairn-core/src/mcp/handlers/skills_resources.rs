@@ -13,7 +13,7 @@
 use cairn_config::library::{LibraryKind, LibraryRoots, Listed};
 use std::path::{Path, PathBuf};
 
-use crate::resources::library_listing::{links, render_collection};
+use crate::resource_support::library_listing::{links, render_collection};
 
 use crate::config::skills::FileSkill;
 use crate::config::{skills as config_skills, ConfigResult};
@@ -23,7 +23,7 @@ use cairn_uri::{build_project_skill_uri, build_skill_uri, CairnResource};
 
 /// Whether a skill subtree is addressed contextually or under an explicit project.
 #[derive(Debug, Clone)]
-pub(crate) enum SkillScopeUri {
+pub enum SkillScopeUri {
     Contextual,
     Project(String),
 }
@@ -38,7 +38,7 @@ impl SkillScopeUri {
 }
 
 /// The project key + repo path of the current run, when one can be resolved.
-pub(crate) async fn current_run_project(
+pub async fn current_run_project(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
 ) -> Option<(String, Option<PathBuf>)> {
@@ -54,7 +54,7 @@ pub(crate) async fn current_run_project(
 }
 
 /// Resolve a project's repo path by key (for explicit `cairn://p/PROJECT/skills`).
-pub(crate) async fn project_path_by_key(
+pub async fn project_path_by_key(
     orch: &Orchestrator,
     project_key: &str,
 ) -> Result<PathBuf, String> {
@@ -83,7 +83,7 @@ pub(crate) async fn project_path_by_key(
 /// fall back to a workspace skill, because the caller asserted *where* the skill
 /// lives — silently editing/deleting the shared workspace skill instead would have
 /// a blast radius across every project.
-pub(crate) fn resolve_skill_for_scope(
+pub fn resolve_skill_for_scope(
     config_dir: &Path,
     skill_id: &str,
     explicit_project: bool,
@@ -215,7 +215,7 @@ fn render_rows(
 }
 
 /// Render the skills collection (workspace + project, project shadows workspace by id).
-pub(crate) async fn read_skills_collection(
+pub async fn read_skills_collection(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     explicit_project: Option<&str>,
@@ -273,7 +273,7 @@ pub(crate) async fn read_skills_collection(
 }
 
 /// Resolve and render a skill package given a scope URI context.
-pub(crate) async fn read_skill(
+pub async fn read_skill(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     skill_id: &str,
@@ -368,7 +368,7 @@ pub(crate) async fn read_skill(
 /// `scope` is `None` for a pack's own version that a nearer definition
 /// shadows: its root is the pack item address, its package files have no
 /// address of their own, and it is never edited.
-pub(crate) fn render_skill(skill: &FileSkill, scope: Option<&SkillScopeUri>) -> String {
+pub fn render_skill(skill: &FileSkill, scope: Option<&SkillScopeUri>) -> String {
     let mut out = format!("# Skill: {} (`{}`)\n\n", skill.name, skill.id);
     out.push_str(&format!("[{}]\n\n", scope_label(skill)));
     out.push_str(&format!("{}\n\n", skill.description));

@@ -52,7 +52,7 @@ async fn resolve_project_and_issue(
 }
 
 /// Facts for continuing work without reopening its original issue.
-pub(crate) struct ResolvedFiling {
+pub struct ResolvedFiling {
     pub title: String,
     pub parent: Option<String>,
     pub resolution: &'static str,
@@ -61,7 +61,7 @@ pub(crate) struct ResolvedFiling {
 }
 
 /// Uses the same timestamp predicate that excludes release on resolved issues.
-pub(crate) async fn resolved_filing(
+pub async fn resolved_filing(
     orch: &Orchestrator,
     project_key: &str,
     number: i32,
@@ -138,17 +138,17 @@ pub(crate) async fn resolved_filing(
 /// What an execution create files besides its launch options: the recipe it
 /// resolved and why, and who filed it with what, for the reply and the
 /// resolution record.
-pub(crate) struct ExecutionFiling {
-    pub(crate) principal: Option<crate::execution::gates::cancellation::Actor>,
-    pub(crate) resolution: crate::execution::recipe_resolution::RecipeResolution,
-    pub(crate) creator: crate::execution::recipe_resolution::ResolutionCreator,
+pub struct ExecutionFiling {
+    pub principal: Option<crate::execution::gates::cancellation::Actor>,
+    pub resolution: crate::execution::recipe_resolution::RecipeResolution,
+    pub creator: crate::execution::recipe_resolution::ResolutionCreator,
     /// The `overrides` exactly as the creator wrote them.
-    pub(crate) overrides_filed: Option<serde_json::Value>,
+    pub overrides_filed: Option<serde_json::Value>,
 }
 
 /// Resolve the recipe an execution create on issue `number` starts: `named`
 /// exactly, or Cairn's choice when it is `None`.
-pub(crate) async fn resolve_filing(
+pub async fn resolve_filing(
     orch: &Orchestrator,
     project_key: &str,
     number: i32,
@@ -179,7 +179,7 @@ pub(crate) async fn resolve_filing(
 /// Whether filing `filing` on issue `number` would get past the launch's
 /// configuration checks (the recipe loads and is enabled, the overrides
 /// compile, the branch target is one it declares), without filing anything.
-pub(crate) async fn check_filing(
+pub async fn check_filing(
     orch: &Orchestrator,
     project_key: &str,
     number: i32,
@@ -244,7 +244,7 @@ fn standing_sentence(item: &crate::execution::queue::QueueItem) -> String {
 /// step that has launched never selects again, and a pin wins over `models`,
 /// so either one moves only by a `selection` patch, which reaches it from its
 /// next turn.
-pub(crate) fn resolution_lines(
+pub fn resolution_lines(
     filing: &ExecutionFiling,
     ends: Option<String>,
     steps: &Result<Vec<crate::execution::launch_preview::StepPreview>, String>,
@@ -317,7 +317,7 @@ pub(crate) fn resolution_lines(
 /// any of that is computed, so a preview that fails says so on one line
 /// rather than refusing the write.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn start_execution_from_collection(
+pub async fn start_execution_from_collection(
     orch: &Orchestrator,
     project_key: &str,
     number: i32,
@@ -543,7 +543,7 @@ fn held_filing_summary(
 /// A change to a held execution's gates, from a patch on
 /// `cairn://p/PROJECT/NUMBER/executions/{seq}`.
 #[derive(Debug, Clone)]
-pub(crate) enum GatePatch {
+pub enum GatePatch {
     /// `{release: true}`: start now, recording who decided not to wait.
     Release,
     /// `{after: [...]}`: the full replacement gate list.
@@ -557,7 +557,7 @@ pub(crate) enum GatePatch {
 /// authority as `cancel` ([`crate::execution::gates::authoring::GateEdit`]).
 /// Once a node has launched, adding a gate would be a second, weaker hold with
 /// no defined meaning, and removing one would rewrite why it started.
-pub(crate) async fn patch_execution_gates(
+pub async fn patch_execution_gates(
     orch: &Orchestrator,
     request: &CallbackRequest,
     project_key: &str,
@@ -664,7 +664,7 @@ pub(crate) async fn patch_execution_gates(
 }
 
 /// Withdraw the addressed held execution, using only routed request authority.
-pub(crate) async fn cancel_execution(
+pub async fn cancel_execution(
     orch: &Orchestrator,
     request: &CallbackRequest,
     project: &str,
@@ -746,7 +746,7 @@ async fn canonical_execution(
 /// exact pipeline the UI command uses, so a URI edit and a UI edit are
 /// byte-for-byte the same operation.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn edit_execution_agent(
+pub async fn edit_execution_agent(
     orch: &Orchestrator,
     request: &CallbackRequest,
     project_key: &str,
@@ -797,7 +797,7 @@ pub(crate) async fn edit_execution_agent(
 
 /// Re-evaluate a blocked condition node of one execution. A condition that
 /// blocks again is still a successful write: the new reason is the result.
-pub(crate) async fn reevaluate_execution_condition(
+pub async fn reevaluate_execution_condition(
     orch: &Orchestrator,
     project_key: &str,
     number: i32,
@@ -1049,6 +1049,7 @@ mod snapshot_edit_guard_tests {
             db,
             Arc::new(TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
+            crate::resource_support::testing::port(),
         )
         .build()
     }

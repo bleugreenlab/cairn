@@ -1,3 +1,4 @@
+#![cfg_attr(not(test), allow(unused_imports, dead_code))]
 use super::{
     finalize_run, finalize_run_for_recovery, stop_job, stop_session, stop_session_internal,
     suspend_run_for_durable_wait, transition_to_warm_state, StopReason,
@@ -12,15 +13,12 @@ use crate::storage::{DbError, LocalDb, RowExt, SearchIndex};
 use cairn_session::agent_process::completion::TurnFailureDisposition;
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
-
 type DbChangeHook = Box<dyn FnMut() -> bool + Send>;
-
 #[derive(Clone, Default)]
-struct SharedCaptureEmitter {
+pub struct SharedCaptureEmitter {
     events: Arc<Mutex<Vec<(String, Value)>>>,
-    on_db_change: Arc<Mutex<Option<DbChangeHook>>>,
+    pub on_db_change: Arc<Mutex<Option<DbChangeHook>>>,
 }
-
 #[tokio::test]
 async fn durable_wait_and_pending_park_share_codex_pause_before_interrupt_boundary() {
     for turn_state in ["running", "pending"] {
@@ -97,7 +95,6 @@ async fn durable_wait_and_pending_park_share_codex_pause_before_interrupt_bounda
         );
     }
 }
-
 /// The permission/prompt suspension stakes and parks only the exact turn it
 /// yielded. A missing owner, a successor attached before the budget expired, or
 /// a replacement registration must receive no goal control and no park.
@@ -199,7 +196,6 @@ async fn user_input_suspension_stakes_and_parks_only_its_exact_yielded_turn() {
         }
     }
 }
-
 #[tokio::test]
 async fn user_stop_pauses_codex_goal_before_worst_order_idle_and_resumes_same_backend() {
     let db = test_db().await;
@@ -301,7 +297,6 @@ async fn user_stop_pauses_codex_goal_before_worst_order_idle_and_resumes_same_ba
         Some("native-thread")
     );
 }
-
 #[tokio::test]
 async fn user_stop_cancels_a_yielded_durable_wait_and_settles_its_turn() {
     let db = test_db().await;
@@ -342,7 +337,6 @@ async fn user_stop_cancels_a_yielded_durable_wait_and_settles_its_turn() {
         "the wait must not fire after Stop"
     );
 }
-
 impl SharedCaptureEmitter {
     fn events_named(&self, name: &str) -> Vec<Value> {
         self.events
@@ -354,7 +348,6 @@ impl SharedCaptureEmitter {
             .collect()
     }
 }
-
 impl EventEmitter for SharedCaptureEmitter {
     fn emit(&self, event: &str, payload: Value) -> Result<(), String> {
         if event == "db-change" {
@@ -376,20 +369,17 @@ impl EventEmitter for SharedCaptureEmitter {
         self.emit(event, Value::Null)
     }
 }
-
-async fn test_db() -> LocalDb {
+pub async fn test_db() -> LocalDb {
     let temp = tempfile::tempdir().unwrap();
     let db = LocalDb::open_migrated_for_test(temp.keep().join("warm-completion.db"))
         .await
         .unwrap();
     db
 }
-
-pub(super) fn test_orchestrator(db: LocalDb) -> Orchestrator {
+pub fn test_orchestrator(db: LocalDb) -> Orchestrator {
     test_orchestrator_with_emitter(db, None).0
 }
-
-fn test_orchestrator_with_emitter(
+pub fn test_orchestrator_with_emitter(
     db: LocalDb,
     emitter: Option<SharedCaptureEmitter>,
 ) -> (Orchestrator, SharedCaptureEmitter) {
@@ -407,11 +397,16 @@ fn test_orchestrator_with_emitter(
             .build(),
     );
     (
-        OrchestratorBuilder::new(db_state, services, config_dir).build(),
+        OrchestratorBuilder::new(
+            db_state,
+            services,
+            config_dir,
+            crate::resource_support::testing::port(),
+        )
+        .build(),
         emitter,
     )
 }
-
 /// Register a warm-able process so `transition_to_warm` succeeds. The stdin
 /// is an in-memory writer; the child slot is empty (no real process).
 pub(super) fn register_warm_process(orch: &Orchestrator, run_id: &str, job_id: Option<&str>) {
@@ -428,7 +423,6 @@ pub(super) fn register_warm_process(orch: &Orchestrator, run_id: &str, job_id: O
     );
     processes.register(run_id.to_string(), handle);
 }
-
 fn register_process_without_stdin(orch: &Orchestrator, run_id: &str, job_id: Option<&str>) {
     let mut processes = orch.process_state.processes.lock().unwrap();
     let mut handle = RunHandle::new(
@@ -440,8 +434,7 @@ fn register_process_without_stdin(orch: &Orchestrator, run_id: &str, job_id: Opt
     handle.begin_turn("turn-without-stdin");
     processes.register(run_id.to_string(), handle);
 }
-
-async fn turn_state(orch: &Orchestrator, id: &str) -> String {
+pub async fn turn_state(orch: &Orchestrator, id: &str) -> String {
     let id = id.to_string();
     orch.db
         .local
@@ -457,7 +450,6 @@ async fn turn_state(orch: &Orchestrator, id: &str) -> String {
         .await
         .unwrap()
 }
-
 async fn seed_top_level_run(
     db: &LocalDb,
     run_id: &str,
@@ -486,7 +478,6 @@ async fn seed_top_level_run(
             })
         }).await.unwrap();
 }
-
 /// The operator's entries for the seeded project, as the notification center
 /// reads them from what the production writers stored.
 async fn operator_entries(orch: &Orchestrator) -> Vec<crate::notifications::OperatorNotification> {
@@ -502,7 +493,6 @@ async fn operator_entries(orch: &Orchestrator) -> Vec<crate::notifications::Oper
     .await
     .unwrap()
 }
-
 #[tokio::test]
 async fn stop_hard_terminates_instead_of_warming_when_interrupt_delivery_fails() {
     let db = test_db().await;
@@ -522,7 +512,6 @@ async fn stop_hard_terminates_instead_of_warming_when_interrupt_delivery_fails()
         "failed interrupt delivery must not leave the process parked warm"
     );
 }
-
 #[tokio::test]
 async fn durable_wait_preserves_warm_process_when_interrupt_delivery_fails() {
     let db = test_db().await;
@@ -548,7 +537,6 @@ async fn durable_wait_preserves_warm_process_when_interrupt_delivery_fails() {
         "durable wait must park the process warm instead of hard-killing it"
     );
 }
-
 #[tokio::test]
 async fn warm_transition_persists_artifact_handoff_reason() {
     let db = test_db().await;
@@ -582,7 +570,6 @@ async fn warm_transition_persists_artifact_handoff_reason() {
         .unwrap();
     assert_eq!(reason.as_deref(), Some("artifact_handoff"));
 }
-
 #[tokio::test]
 async fn later_finalize_does_not_duplicate_run_completion() {
     let db = test_db().await;
@@ -604,7 +591,6 @@ async fn later_finalize_does_not_duplicate_run_completion() {
 
     assert_eq!(emitter.events_named("run-completed").len(), 1);
 }
-
 #[tokio::test]
 async fn recovery_finalization_preserves_an_already_complete_turn() {
     let db = test_db().await;
@@ -642,7 +628,6 @@ async fn recovery_finalization_preserves_an_already_complete_turn() {
         Some("crashed")
     );
 }
-
 #[tokio::test]
 async fn crashed_run_and_fresh_context_reload_preserve_todo_statuses() {
     let db = test_db().await;
@@ -708,7 +693,6 @@ async fn crashed_run_and_fresh_context_reload_preserve_todo_statuses() {
         vec![("1", "in_progress"), ("2", "pending")]
     );
 }
-
 #[tokio::test]
 async fn terminal_job_completion_completes_only_in_progress_todos() {
     let db = test_db().await;
@@ -750,7 +734,6 @@ async fn terminal_job_completion_completes_only_in_progress_todos() {
         vec![("1", "completed"), ("2", "pending")]
     );
 }
-
 /// A crash that terminalizes an in-flight turn leaves exactly one open
 /// "agent failed" entry, however often finalization runs, and no legacy event.
 #[tokio::test]
@@ -772,7 +755,6 @@ async fn crash_finalize_leaves_one_open_agent_failed_entry() {
     assert!(failed[0].is_open());
     assert!(emitter.events_named("agent-attention").is_empty());
 }
-
 /// A pooled call has no child of its own. Tearing its run down interrupts its
 /// live turn and unsubscribes its thread on the shared server, which keeps
 /// running for its neighbours.
@@ -848,7 +830,6 @@ async fn killing_a_pooled_run_releases_its_thread_and_spares_the_server() {
         Some("run-neighbour".to_string())
     );
 }
-
 /// `stop_and_remove` (admission replacement, call finalization) releases a
 /// pooled thread too, even while its reader still holds the thread: removing
 /// the handle alone would leave a hung turn running and subscribed.
@@ -895,7 +876,6 @@ async fn stop_and_remove_releases_a_pooled_thread_its_reader_still_holds() {
         "the reader's drop sends nothing more"
     );
 }
-
 /// A pooled Codex server's bearer outlives every run it serves, so finalizing a
 /// run is what stops that bearer speaking for it: its threads stop resolving,
 /// the moment it finalizes, while its neighbour on the same server keeps going.
@@ -930,7 +910,6 @@ async fn finalize_ends_the_run_s_pooled_thread_bindings() {
     );
     assert_eq!(bind("thread-other").unwrap().as_deref(), Some("run-other"));
 }
-
 #[tokio::test]
 async fn warm_transition_broadcasts_run_completion() {
     let db = test_db().await;
@@ -952,7 +931,6 @@ async fn warm_transition_broadcasts_run_completion() {
     assert!(!transition_to_warm_state(&orch, "run-bcast", None));
     assert!(rx.try_recv().is_err());
 }
-
 /// Seed a parent suspended on a delegated wait (anchor turn + pending
 /// `dependency_unblock` successor it points at) and a completed delegated
 /// child whose execution snapshot carries the matching packet. The parent
@@ -985,7 +963,6 @@ async fn seed_suspended_parent_with_completed_child(db: &LocalDb, snapshot: Stri
             })
         }).await.unwrap();
 }
-
 #[tokio::test]
 async fn warm_completion_resumes_suspended_delegated_parent() {
     let snapshot = serde_json::json!({
@@ -1034,7 +1011,6 @@ async fn warm_completion_resumes_suspended_delegated_parent() {
     // batch hung.
     assert_eq!(turn_state(&orch, "succ").await, "complete");
 }
-
 /// Seed a parent suspended on a delegated wait (anchor turn + pending
 /// `dependency_unblock` successor) and a delegated child that is still
 /// *running* — a live run, a `running` job, and a `running` current turn.
@@ -1070,7 +1046,6 @@ async fn seed_suspended_parent_with_running_child(db: &LocalDb, snapshot: String
             })
         }).await.unwrap();
 }
-
 fn running_child_snapshot() -> String {
     // The delegated child materializes as a synthetic Agent node in the
     // execution snapshot, which is what makes the execution sweep recompute
@@ -1115,7 +1090,6 @@ fn running_child_snapshot() -> String {
         })
         .to_string()
 }
-
 /// The durable-suspend hang, fixed: a genuine turn failure of a *running*
 /// delegated child finalizes it terminally `Failed` (not a resumable
 /// interrupt), so its packet resolves `Failed` and the suspended parent's
@@ -1147,7 +1121,6 @@ async fn fail_run_on_delegated_task_resumes_suspended_parent() {
     // The resume gate fired: the parent's pending successor was claimed.
     assert_eq!(turn_state(&orch, "succ").await, "complete");
 }
-
 /// A genuine turn failure of a *top-level* job (no `parent_job_id`) stays a
 /// resumable interruption — `fail_run` falls back to the unchanged
 /// `finalize_run(Crashed)` path: the running turn is interrupted, not
@@ -1174,7 +1147,6 @@ async fn fail_run_on_top_level_job_stays_resumable() {
         Some("failed"),
     );
 }
-
 /// Seed a parent durably suspended on a delegated wait (anchor turn + pending
 /// `dependency_unblock` successor) and a NODE-LESS delegated child — a workflow
 /// (or ephemeral call) whose pre-materialized packet gives it no recipe node, so
@@ -1209,7 +1181,6 @@ async fn seed_suspended_parent_with_completed_nodeless_child(db: &LocalDb, snaps
             })
         }).await.unwrap();
 }
-
 fn completed_nodeless_child_snapshot(packet_status: &str) -> String {
     serde_json::json!({
             "recipe": {"id": "r", "name": "R", "description": null, "trigger": "manual", "nodes": [], "edges": []},
@@ -1236,7 +1207,6 @@ fn completed_nodeless_child_snapshot(packet_status: &str) -> String {
         })
         .to_string()
 }
-
 /// The CAIRN-2559 clean path: a node-less workflow child that exits 0 with its
 /// output artifact written must be terminalized `complete` on `finalize_run`
 /// (the execution sweep can't reach a node-less job), so its delegated packet
@@ -1273,7 +1243,6 @@ async fn finalize_exit_terminalizes_nodeless_workflow_child_and_resumes_parent()
     // The resume gate fired: the parent's pending successor was claimed.
     assert_eq!(turn_state(&orch, "succ").await, "complete");
 }
-
 /// The failure branch of the same shape: a node-less workflow child whose turn
 /// genuinely fails (exit-without-artifact / non-zero exit routes through
 /// `fail_run`) must terminalize `failed`, so its packet resolves `Failed` and
@@ -1316,7 +1285,6 @@ async fn fail_run_terminalizes_nodeless_workflow_child_and_resumes_parent() {
     );
     assert_eq!(turn_state(&orch, "succ").await, "complete");
 }
-
 /// Startup safety net: an *already-stuck* node-less child — run terminal
 /// (`exited`), turn already `complete`, artifact written, but job still
 /// `running` and caller `blocked` — is the shape a host crash under the old code
@@ -1359,7 +1327,6 @@ async fn startup_heal_recovers_stuck_nodeless_child_and_resumes_parent() {
     );
     assert_eq!(turn_state(&orch, "succ").await, "complete");
 }
-
 /// A packet-less child — a `create_child_task` sub-agent, with `parent_job_id`
 /// set and `recipe_node_id` NULL like a call/workflow but no output contract and
 /// no delegated packet — is owed the fixed `result` artifact. A completed turn
@@ -1408,7 +1375,6 @@ async fn reduce_leaves_packetless_child_task_untouched() {
         "a child task that never wrote its result must not be marked complete",
     );
 }
-
 /// A sub-agent task that wrote its `result`, ended that turn, and was woken
 /// again (a sibling's message, a resolved wait): its head is a later
 /// `follow_up` turn still running on a live warm run. `recipe_node_id` chooses
@@ -1437,7 +1403,6 @@ async fn seed_child_task_woken_after_its_result(
             })
         }).await.unwrap();
 }
-
 fn packetless_snapshot() -> String {
     serde_json::json!({
         "recipe": {"id": "r", "name": "R", "description": null, "trigger": "manual", "nodes": [], "edges": []},
@@ -1449,7 +1414,6 @@ fn packetless_snapshot() -> String {
     })
     .to_string()
 }
-
 /// cairn/6467: a cross-node task (packet-less, node-less) that wrote `result`,
 /// was woken again, and ended that turn on the warm path settles `complete` at
 /// that turn end, once. Before the fix the node-less reducer required a
@@ -1479,7 +1443,6 @@ async fn packetless_task_woken_after_its_result_settles_at_turn_end() {
         "a settled task is not settled again"
     );
 }
-
 /// Control for the test above: the same woken-after-result shape on a
 /// self-route task, whose `delegated-*-agent` recipe node the execution sweep
 /// derives, settles at the same turn end.
@@ -1502,7 +1465,6 @@ async fn node_backed_task_woken_after_its_result_settles_at_turn_end() {
         Some("complete"),
     );
 }
-
 /// Startup settles both a completed packet-less task and a packet-backed call
 /// whose run ended without a result, even though their parent is not parked.
 #[tokio::test]
@@ -1553,7 +1515,6 @@ async fn startup_heal_settles_packetless_tasks_and_turnless_calls() {
     .unwrap();
     assert_eq!(packet.status, crate::models::DelegatedStatus::Failed);
 }
-
 /// Only a packet-backed ephemeral call completes without a turn. A packet-less
 /// node-less child that has run no turn has no outcome to read: its terminal
 /// run must not fail it for the `result` it was never asked for yet.
@@ -1586,7 +1547,6 @@ async fn reduce_leaves_a_turnless_packetless_child_untouched() {
         Some("running"),
     );
 }
-
 async fn scalar_text(orch: &Orchestrator, sql: &'static str, id: &str) -> Option<String> {
     let id = id.to_string();
     orch.db
@@ -1604,7 +1564,6 @@ async fn scalar_text(orch: &Orchestrator, sql: &'static str, id: &str) -> Option
         .await
         .unwrap()
 }
-
 /// Seed a runless suspended parent: a `running` job with no live run of its
 /// own, a yielded work turn plus a pending `dependency_unblock` successor, an
 /// open `ask_user` prompt, and a delegated child with a live run. This is the
@@ -1633,7 +1592,6 @@ async fn seed_runless_suspended_job(db: &LocalDb) {
             })
         }).await.unwrap();
 }
-
 #[tokio::test]
 async fn stop_job_idles_runless_suspended_job_and_stops_children() {
     let db = test_db().await;
@@ -1720,7 +1678,6 @@ async fn stop_job_idles_runless_suspended_job_and_stops_children() {
         "child run should no longer be live"
     );
 }
-
 // Exercise the completion consumer against persisted turns and the real resume
 // gate. Checking a policy enum alone would miss a lost finalizer or wrong order.
 mod backend_turn {
@@ -2786,7 +2743,6 @@ mod backend_turn {
         }
     }
 }
-
 mod claude_and_owned_completion {
     use super::*;
     use crate::agent_process::completion::{ClaudeTurnOutcome, OwnedTurnOutcome};
@@ -3007,7 +2963,6 @@ mod claude_and_owned_completion {
         }
     }
 }
-
 mod honest_pause_regressions {
     use super::*;
     use crate::agent_process::process::{GoalControl, GoalPause, JobPauseState, PauseIntent};
@@ -3390,226 +3345,6 @@ mod honest_pause_regressions {
         assert_eq!(set_statuses(&requests), ["paused", "active"]);
     }
 }
-
-/// Drive the publication boundary, not a fabricated unowned database head.
-/// The emitter runs after the predecessor settles but before its occupancy is
-/// released. A launch admitted there must not be erased by that release.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn completion_publication_cannot_erase_an_attention_successors_occupancy() {
-    let db = test_db().await;
-    db.execute_script(
-        "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
-         INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','w','P','p','/tmp/p',1,1);
-         INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at) VALUES('i','p',1,'I','active',1,1);
-         INSERT INTO jobs(id,project_id,issue_id,status,node_name,uri_segment,current_session_id,model,created_at,updated_at)
-           VALUES('j','p','i','running','builder','builder','s','opus',1,1);
-         INSERT INTO sessions(id,job_id,backend,backend_id,status,sequence,created_at,updated_at)
-           VALUES('s','j','claude','native-thread','open',1,1,1);
-         INSERT INTO runs(id,job_id,project_id,session_id,status,started_at,start_mode,created_at,updated_at)
-           VALUES('r','j','p','s','live',2,'fresh',1,3);
-         INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,started_at,updated_at)
-           VALUES('t','s','r','j',1,'running','initial',1,2,3);
-         UPDATE jobs SET current_turn_id='t' WHERE id='j';
-         INSERT INTO messages(id,channel_type,sender_run_id,sender_name,content,created_at)
-           VALUES('m','direct','peer','peer','please inspect the successor',2);
-         INSERT INTO message_recipients(message_id,position,recipient_job_id,recipient_run_id,created_at)
-           VALUES('m',0,'j','r',2);",
-    ).await.unwrap();
-    let (orch, emitter) = test_orchestrator_with_emitter(db, None);
-    let queued = orch.clone();
-    tokio::task::spawn_blocking(move || {
-        crate::messages::delivery::enqueue_direct_push_with_operator_trigger(
-            &queued,
-            "j",
-            "m",
-            crate::messages::queued::Delivery::Queue,
-            None,
-        )
-    })
-    .await
-    .unwrap()
-    .unwrap();
-    struct Capture(Arc<Mutex<Vec<u8>>>);
-    impl std::io::Write for Capture {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let sent = Arc::new(Mutex::new(Vec::new()));
-    let mut handle = RunHandle::new(
-        Arc::new(Mutex::new(None)),
-        Arc::new(Mutex::new(Some(
-            cairn_models::session::claude::ClaudeControl::boxed(Box::new(Capture(sent.clone()))),
-        ))),
-        Some("s".into()),
-        Some("j".into()),
-    );
-    handle.model = Some("opus".into());
-    handle.begin_turn("t");
-    orch.process_state
-        .processes
-        .lock()
-        .unwrap()
-        .register("r".into(), handle);
-    orch.process_state.set_current_turn_id("r", Some("t"));
-
-    let launched = Arc::new(Mutex::new(None));
-    let callback_launch = launched.clone();
-    let callback_orch = orch.clone();
-    *emitter.on_db_change.lock().unwrap() = Some(Box::new(move || {
-        if super::common::turn_state(&callback_orch, "t").as_deref() != Some("complete") {
-            return false;
-        }
-        let lock = callback_orch.job_launch_lock("j");
-        assert!(
-            lock.try_lock().is_ok(),
-            "publication callbacks must run after releasing launch authority"
-        );
-        // Synchronously force the previously legal ordering:
-        // settlement -> successor attach -> predecessor clear. No timing or
-        // scheduler luck is involved, and a lock regression fails, not hangs.
-        *callback_launch.lock().unwrap() = Some(crate::execution::jobs::continue_job_impl(
-            crate::execution::jobs::WakeCause::Addressed,
-            &callback_orch,
-            "j",
-            None,
-            None,
-            None,
-        ));
-        true
-    }));
-    let finishing = orch.clone();
-    tokio::task::spawn_blocking(move || {
-        let (tx, rx) = crossbeam_channel::unbounded();
-        tx.send(serde_json::json!({
-            "method": "turn/completed",
-            "params": {"turn": {"id": "provider-predecessor", "status": "completed"}}
-        }))
-        .unwrap();
-        tx.send(serde_json::json!({
-            "method": "turn/started",
-            "params": {"turn": {"id": "provider-successor"}}
-        }))
-        .unwrap();
-        drop(tx);
-        crate::backends::codex::CodexBackend::reader_thread_app_server(
-            &finishing,
-            &finishing.services.emitter,
-            "r",
-            Some("s".into()),
-            rx,
-            Arc::new(
-                cairn_models::codex::app_server::AppServerClient::for_test_scripted(
-                    vec![],
-                    Arc::new(Mutex::new(Vec::new())),
-                ),
-            ),
-            Arc::new(Mutex::new(Some("provider-predecessor".into()))),
-            None,
-            "codex".into(),
-            finishing.db.local.clone(),
-            None,
-        );
-    })
-    .await
-    .unwrap();
-    let run = launched
-        .lock()
-        .unwrap()
-        .take()
-        .expect("settlement published")
-        .expect("attention continuation launches");
-    assert_eq!(run.id, "r", "reuse the retained process");
-    let head = orch
-        .db
-        .local
-        .query_opt_text("SELECT current_turn_id FROM jobs WHERE id='j'", ())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_ne!(head, "t");
-    let error = orch
-        .db
-        .local
-        .query_opt_text(
-            "SELECT data FROM events WHERE event_type='system:error' ORDER BY sequence LIMIT 1",
-            (),
-        )
-        .await
-        .unwrap();
-    assert!(
-        error.is_none(),
-        "the scripted reader must admit the attention successor without watchdog failure: {error:?}"
-    );
-    assert_eq!(turn_state(&orch, "t").await, "complete");
-    assert_eq!(turn_state(&orch, &head).await, "running");
-    let current = orch.process_state.get_current_turn_id("r");
-    assert_eq!(
-        current.as_deref(),
-        Some(head.as_str()),
-        "the reader must retain the real attention successor's owner"
-    );
-    let sent = String::from_utf8(sent.lock().unwrap().clone()).unwrap();
-    assert_eq!(
-        sent.matches("please inspect the successor").count(),
-        1,
-        "the attention prompt is delivered exactly once: {sent}"
-    );
-    assert_eq!(
-        orch.db
-            .local
-            .query_opt_i64("SELECT COUNT(*) FROM runs WHERE job_id='j'", (),)
-            .await
-            .unwrap(),
-        Some(1),
-        "no replacement run"
-    );
-    assert_eq!(
-        orch.db
-            .local
-            .query_opt_i64("SELECT COUNT(*) FROM sessions WHERE job_id='j'", (),)
-            .await
-            .unwrap(),
-        Some(1),
-        "no replacement session"
-    );
-    assert_eq!(
-        orch.db
-            .local
-            .query_opt_text(
-                "SELECT turn_id FROM events WHERE id='codex-goal-turn:provider-successor'",
-                (),
-            )
-            .await
-            .unwrap()
-            .as_deref(),
-        Some(head.as_str())
-    );
-    assert_eq!(
-        orch.db
-            .local
-            .query_opt_i64("SELECT COUNT(*) FROM turns WHERE job_id='j'", (),)
-            .await
-            .unwrap(),
-        Some(2)
-    );
-    assert_eq!(
-        orch.db
-            .local
-            .query_opt_i64(
-                "SELECT COUNT(*) FROM events WHERE turn_id=?1 AND event_type='attention:briefing'",
-                (head,),
-            )
-            .await
-            .unwrap(),
-        Some(1)
-    );
-}
-
 /// Record an open `read` call `tool_use_id` on `turn`, as run `run`'s process
 /// made it, in that turn's own session.
 async fn seed_open_read(db: &LocalDb, run: &str, turn: &str, tool_use_id: &str) {
@@ -3629,7 +3364,6 @@ async fn seed_open_read(db: &LocalDb, run: &str, turn: &str, tool_use_id: &str) 
     .await
     .unwrap();
 }
-
 async fn results_for(orch: &Orchestrator, tool_use_id: &str) -> Vec<Value> {
     let tool_use_id = tool_use_id.to_string();
     orch.db
@@ -3654,7 +3388,6 @@ async fn results_for(orch: &Orchestrator, tool_use_id: &str) -> Vec<Value> {
         .await
         .unwrap()
 }
-
 /// cairn/6123: provider depletion interrupts the turn and stops its process
 /// before finalizing, so the cut-off gate never sees a running turn. The
 /// calls that process left open are still answered once, with its cause.
@@ -3676,7 +3409,6 @@ async fn provider_depletion_answers_the_calls_its_stopped_process_left_open() {
     assert_eq!(results[0]["raw"]["reason"], "process_lost");
     assert_eq!(results[0]["raw"]["exit_reason"], "provider_depleted");
 }
-
 /// cairn/6123: a delegated task's `fail_run` marks its turn `failed` before
 /// finalizing, so the cut-off gate never sees it. The calls its process left
 /// open are still answered once, with the failure's reason.
@@ -3698,7 +3430,6 @@ async fn a_delegated_fail_run_answers_the_calls_its_process_left_open() {
     assert_eq!(results[0]["raw"]["reason"], "process_lost");
     assert_eq!(results[0]["raw"]["exit_reason"], "turn_failed");
 }
-
 #[tokio::test]
 async fn owned_failure_answers_all_calls_before_publication() {
     for delegated in [false, true] {
@@ -3841,7 +3572,6 @@ async fn owned_failure_answers_all_calls_before_publication() {
         assert!(note.contains("file:a.rs"));
     }
 }
-
 #[tokio::test]
 async fn owned_failure_drains_write_without_launch_lock_and_blocks_retry() {
     let db = test_db().await;
@@ -3996,7 +3726,6 @@ async fn owned_failure_drains_write_without_launch_lock_and_blocks_retry() {
         Some("provider_failure"),
     );
 }
-
 #[tokio::test]
 async fn owned_failure_guard_keeps_no_process_operator_stop_cancellation() {
     let db = test_db().await;
@@ -4036,7 +3765,6 @@ async fn owned_failure_guard_keeps_no_process_operator_stop_cancellation() {
         Some("cancelled"),
     );
 }
-
 /// A foreground answer rotates the host turn inside a still-running provider
 /// turn. Its terminal must follow that authorized rotation, but not a later
 /// provider's ordinary turn attachment.

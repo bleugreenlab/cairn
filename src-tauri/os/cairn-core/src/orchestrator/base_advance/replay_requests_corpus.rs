@@ -157,6 +157,7 @@ async fn replay_harness(bin: &str, name: &str, base_files: &[(&str, &str)]) -> R
         )),
         Arc::new(TestServicesBuilder::new().build()),
         fx.home.clone(),
+        crate::resource_support::testing::port(),
     )
     .jj_binary_path(bin)
     .build();

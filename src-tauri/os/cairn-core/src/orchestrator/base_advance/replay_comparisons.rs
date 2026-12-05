@@ -36,7 +36,7 @@ pub(crate) async fn record(
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct Health {
+pub struct Health {
     comparisons: i64,
     unreadable: i64,
     unreadable_day: i64,
@@ -55,7 +55,7 @@ struct Unreadable {
 /// A branch scope follows its durable bookmark across stores/executors. The
 /// project scope includes every store, even when this reader has no local repo.
 /// One statement pins counts and recent reasons to the same database snapshot.
-pub(crate) async fn health(
+pub async fn health(
     db: &LocalDb,
     project_id: &str,
     branch: Option<&str>,
@@ -115,7 +115,7 @@ fn one_line(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-pub(crate) fn render(result: &Result<Health, String>) -> String {
+pub fn render(result: &Result<Health, String>) -> String {
     let health = match result {
         Ok(health) => health,
         Err(error) => {

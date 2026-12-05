@@ -520,7 +520,7 @@ pub async fn leg_log_tail(
 }
 
 /// Where a leg's log lives on this install.
-pub(crate) fn leg_log_path(
+pub fn leg_log_path(
     config_dir: &std::path::Path,
     publication: &str,
     target: &str,

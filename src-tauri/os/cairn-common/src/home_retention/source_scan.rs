@@ -107,15 +107,20 @@ fn rust_files(root: &Path, directory: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// A source file's lines with each `#[cfg(test)] mod { ... }` body blanked, so
-/// line numbers still match the file. Braces are counted naively, which a
+/// A source file's lines with each test module's body blanked, so line numbers
+/// still match the file. A test module is an inline `mod` gated `#[cfg(test)]`,
+/// or gated `#[cfg(any(test, feature = "test-utils"))]`: a crate's fixtures
+/// shared with its dependents' tests. Braces are counted naively, which a
 /// brace inside a string literal can mislead; the cost is a missed line, never
 /// a false refusal of production code outside a test module.
 fn production_lines(source: &str) -> Vec<&str> {
     let mut lines = source.lines().collect::<Vec<_>>();
     let mut index = 0;
     while index < lines.len() {
-        if lines[index].trim() != "#[cfg(test)]" {
+        if !matches!(
+            lines[index].trim(),
+            "#[cfg(test)]" | "#[cfg(any(test, feature = \"test-utils\"))]"
+        ) {
             index += 1;
             continue;
         }
@@ -126,7 +131,9 @@ fn production_lines(source: &str) -> Vec<&str> {
             break;
         };
         let text = lines[module].trim_start();
-        let is_inline_module = (text.starts_with("mod ") || text.starts_with("pub(crate) mod "))
+        let is_inline_module = ["mod ", "pub(crate) mod ", "pub mod "]
+            .iter()
+            .any(|visibility| text.starts_with(visibility))
             && !text.trim_end().ends_with(';');
         if !is_inline_module {
             index = module;

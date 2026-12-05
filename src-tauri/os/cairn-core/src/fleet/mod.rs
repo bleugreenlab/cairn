@@ -4,19 +4,19 @@
 //! the cached UI snapshot. Scheduling, workspaces, processes, cancellation, and
 //! mutation sealing exist only in the executor process.
 
-pub(crate) mod absence;
+pub mod absence;
 mod assignments;
-pub(crate) use assignments::ParkedRequest;
+pub use assignments::ParkedRequest;
 mod check_adoptions;
 pub(crate) use check_adoptions::{CheckConsumerGuard, RETAINED_RESULT_RETRY};
 mod coalescing;
-pub(crate) mod counters;
+pub mod counters;
 mod dispatcher;
 mod drain_projection;
 pub use drain_projection::AdmissionFenceToken;
 pub(crate) mod inference;
 pub mod initialization;
-pub(crate) mod learned_requirements;
+pub mod learned_requirements;
 pub(crate) mod lift_drain;
 pub mod link_clock;
 pub mod load;
@@ -26,25 +26,25 @@ pub mod models;
 pub(crate) mod occupancy;
 pub(crate) mod operator_act;
 pub(crate) mod output_guard;
-pub(crate) mod placement;
-pub(crate) mod placement_default;
+pub mod placement;
+pub mod placement_default;
 pub mod pools;
 pub(crate) mod preparation;
 mod profile_reads;
 pub mod publishers;
-pub(crate) mod purpose;
-pub(crate) mod queue;
+pub mod purpose;
+pub mod queue;
 mod reliability;
-pub(crate) mod repair;
-pub(crate) mod residency;
+pub mod repair;
+pub mod residency;
 pub mod resident_relay;
 mod resource_profiles;
-pub(crate) use cairn_common::executor_protocol::memory_reservation_cap;
-pub(crate) mod rollout;
+pub use cairn_common::executor_protocol::memory_reservation_cap;
+pub mod rollout;
 pub use rollout::ArtifactUnavailable;
 pub mod runner_events;
 pub mod self_update;
-pub(crate) mod service_placement;
+pub mod service_placement;
 pub mod telemetry;
 pub mod unreturned;
 mod warm_roots;
@@ -136,7 +136,7 @@ mod selection;
 use colocated::require_colocated_population;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 use colocated::PendingTreeAdoptionResult;
-pub(crate) use colocated::{kernel_wait_diagnostic, NO_COLOCATED_EXECUTOR};
+pub use colocated::{kernel_wait_diagnostic, NO_COLOCATED_EXECUTOR};
 pub use dispatch::CancelOutcome;
 #[cfg(test)]
 use dispatch::{
@@ -152,7 +152,7 @@ use dispatch::{
 pub(crate) use dispatch::{
     BatchPace, ExecutedRequest, GrantWithoutResult, PlacementStop, RequestReport,
 };
-pub(crate) use health::{evidence_context, SnapshotReceipt};
+pub use health::{evidence_context, SnapshotReceipt};
 #[cfg(test)]
 use health::{executor_link_status, held_request_key, EXECUTOR_LINK_STALE_AFTER_MS};
 use health::{join_runner_work, snapshot_work, EXECUTOR_TELEMETRY_STALE_AFTER_MS};
@@ -162,7 +162,7 @@ pub use listener::{
     ListenerRotationControl, ListenerRotationPendingMachine, ListenerRotationStatus,
     StalledLinkAbandonment,
 };
-pub(crate) use purpose::default_wait_horizon_unix_ms;
+pub use purpose::default_wait_horizon_unix_ms;
 pub use purpose::BlockedQuestion;
 use purpose::{PurposeDebtsLoaded, PurposeJoiners};
 #[cfg(test)]
@@ -192,6 +192,7 @@ pub use residency_routes::{DrainResidents, HeldEnvironment};
 use residency_routes::{HomePrices, WithdrawnHome, ENVIRONMENT_LEASE_GRACE_MS};
 #[cfg(test)]
 use residency_routes::{MaterializationReadCandidate, HOME_WITHDRAWAL_MS};
+pub use selection::publisher_ineligibility;
 #[cfg(test)]
 use selection::{
     account_from_journal, aggregate_batch_learned_estimates, clamp_declared_concurrency,
@@ -206,8 +207,7 @@ use selection::{
     SelectedExecutor,
 };
 pub(crate) use selection::{
-    project_config_refusal, publication_role_rejection, publisher_ineligibility, PlacementScope,
-    PROJECT_CONFIG_REFUSAL,
+    project_config_refusal, publication_role_rejection, PlacementScope, PROJECT_CONFIG_REFUSAL,
 };
 
 #[cfg(test)]
@@ -395,7 +395,7 @@ pub(crate) struct CheckDispatch {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum CheckDispatchPhase {
+pub enum CheckDispatchPhase {
     /// The leader's inputs (objects, the sealed ref) are still being prepared,
     /// and nothing has entered the queue yet.
     Preparing { since_unix_ms: u64 },
@@ -425,13 +425,13 @@ pub(crate) enum CheckDispatchPhase {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CheckDispatchDecline {
-    pub(crate) executor_name: String,
-    pub(crate) reason: DeclineReason,
-    pub(crate) detail: Option<String>,
-    pub(crate) at_unix_ms: u64,
+pub struct CheckDispatchDecline {
+    pub executor_name: String,
+    pub reason: DeclineReason,
+    pub detail: Option<String>,
+    pub at_unix_ms: u64,
     /// The room the machine had last announced when it declined.
-    pub(crate) room_seq: Option<u64>,
+    pub room_seq: Option<u64>,
 }
 
 impl CheckDispatchDecline {
@@ -457,7 +457,7 @@ impl CheckDispatchDecline {
 /// one of those changes and the check row that renders it is rewritten only
 /// then.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CheckPlacementAccount {
+pub struct CheckPlacementAccount {
     pub(crate) request_id: String,
     pub(crate) attempt_id: String,
     /// Every machine the request may run on, then every machine it is kept
@@ -569,7 +569,7 @@ impl CheckCandidateStatus {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct PublicationCoordination {
+pub struct PublicationCoordination {
     state: Arc<PublicationState>,
     consumer: Option<Arc<CheckConsumerGuard>>,
     /// The result came back from a durable write request, whose own driver
@@ -671,7 +671,7 @@ impl From<CellOutcome> for LeaderSettlement {
 /// Distinct from [`WithdrawalCause`], which is the runner abandoning one queue
 /// entry for reasons of its own.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) enum CancelCause {
+pub enum CancelCause {
     /// An operator stopped the job.
     JobStopped,
     IssueMerged,
@@ -737,7 +737,7 @@ pub(crate) struct CellAccount {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct LeftRunningAttempt {
+pub struct LeftRunningAttempt {
     pub(crate) machine: String,
     pub(crate) request_id: String,
     pub(crate) attempt_id: String,
@@ -806,7 +806,7 @@ pub(crate) struct KnownMachinePlatform {
 /// The operating system and architecture a machine advertises, in the
 /// lowercase vocabulary verdict platforms are recorded in.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct ExecutorPlatform {
+pub struct ExecutorPlatform {
     pub os: String,
     pub arch: String,
 }
@@ -1311,7 +1311,7 @@ pub struct Fleet {
     publisher_hosts: Arc<Mutex<HashMap<String, String>>>,
     /// Placement's local models: the residents on each machine, the room
     /// refusals that may evict them, and the pass that decides them.
-    models: Arc<models::ModelPlacement>,
+    pub models: Arc<models::ModelPlacement>,
     /// Where deployment reports go; see [`Fleet::subscribe_deployment_reports`].
     deployment_reports:
         Arc<Mutex<Option<mpsc::UnboundedSender<inference::DeploymentReportReceived>>>>,
@@ -1701,7 +1701,7 @@ impl Fleet {
     }
 
     /// The observed upload of the request's current attempt.
-    pub(crate) fn observed_publication(&self, request_id: &str) -> Option<ObservedPublication> {
+    pub fn observed_publication(&self, request_id: &str) -> Option<ObservedPublication> {
         let observed = self
             .request_publication
             .lock()
@@ -1748,7 +1748,7 @@ impl Fleet {
     }
 
     /// What placing queued work has cost this runner so far.
-    pub(crate) fn placement_counters(&self) -> &counters::FleetCounters {
+    pub fn placement_counters(&self) -> &counters::FleetCounters {
         &self.counters
     }
 
@@ -2517,7 +2517,7 @@ fn executor_public_name(entry: &ExecutorConnectionState) -> String {
         .unwrap_or_else(|| entry.identity.executor_id.clone())
 }
 
-pub(crate) fn unix_time_ms() -> u64 {
+pub fn unix_time_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -2585,6 +2585,88 @@ mod publication_gate_tests {
         fleet.observe_result_upload("colocated", "attempt", None);
         fleet.send_result_ack(super::COLOCATED_EXECUTOR_ID, "colocated", "attempt");
         assert!(fleet.request_publication.lock().unwrap().is_empty());
+    }
+}
+
+/// Room announcements a test executor makes, shared with cairn-resources' tests.
+#[cfg(any(test, feature = "test-utils"))]
+impl Fleet {
+    /// Announce, for `id` on `generation`, a room that fits any test's work:
+    /// what a real executor sends as it attaches, and what the dispatcher
+    /// places by.
+    pub fn announce_room_for_test(&self, id: &str, generation: u64) {
+        self.announce_room_with_memory_for_test(id, generation, None);
+    }
+
+    /// [`Fleet::attach_executor`], announcing the room a real executor sends
+    /// as its link opens: a fake that answers offers itself only receives
+    /// one once the dispatcher has a room to place by.
+    pub fn attach_announced_executor(
+        &self,
+        sender: tokio::sync::mpsc::UnboundedSender<
+            cairn_common::executor_protocol::ExecutorMessage,
+        >,
+    ) -> u64 {
+        let generation = self.attach_executor(sender);
+        self.announce_room_for_test(COLOCATED_EXECUTOR_ID, generation);
+        generation
+    }
+
+    /// [`Self::announce_room_for_test`], with the memory room `memory`
+    /// (available, total) where it is given, as a machine whose posted
+    /// reading is that would announce.
+    pub fn announce_room_with_memory_for_test(
+        &self,
+        id: &str,
+        generation: u64,
+        memory: Option<(u64, u64)>,
+    ) {
+        use cairn_common::executor_protocol::{
+            Allowance, AnnouncedRoom, CompileSlots, DiskRoom, MemoryRoom,
+        };
+        const GIB: u64 = 1 << 30;
+        let (available_bytes, total_bytes) = memory.unwrap_or((512 * GIB, 512 * GIB));
+        // Newer than whatever the link announced before, as a real
+        // executor's sequence is; an older or equal one changes nothing.
+        let seq = self
+            .lock_connections()
+            .get(id)
+            .and_then(|entry| entry.room.as_ref().map(|held| held.seq))
+            .unwrap_or(0)
+            + 1;
+        self.record_room(
+            id,
+            generation,
+            seq,
+            AnnouncedRoom {
+                slots: CompileSlots::of(64),
+                compiling: 0,
+                test_cores: 0,
+                standing: Default::default(),
+                cores: Allowance {
+                    limit: 64,
+                    committed: 0,
+                },
+                memory: Some(MemoryRoom {
+                    available_bytes,
+                    owed_bytes: 0,
+                    total_bytes,
+                }),
+                memory_budget: None,
+                disk: Some(DiskRoom {
+                    free_bytes: 10_000 * GIB,
+                    watermark_bytes: GIB,
+                    reserved_bytes: 0,
+                    inodes: None,
+                }),
+                disk_budget: None,
+                reclaimable_memory_bytes: 0,
+                alone: None,
+                provisioning: Vec::new(),
+                holds: Vec::new(),
+                closures: Vec::new(),
+            },
+        );
     }
 }
 

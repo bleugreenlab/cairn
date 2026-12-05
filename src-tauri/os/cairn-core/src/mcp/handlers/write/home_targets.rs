@@ -23,7 +23,8 @@
 use super::types::AppliedChange;
 use crate::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use crate::orchestrator::Orchestrator;
-use crate::resources::mutations::{is_home_relative_target, resolve_change_target_against_home};
+use crate::resource_support::home::is_home_relative_target;
+use crate::resource_support::home::resolve_change_target_against_home;
 use cairn_uri::{canonicalize_uri_identity, parse_uri, CairnResource};
 
 /// A rename of the run's own thread, sitting earlier in the same batch.

@@ -41,7 +41,7 @@ pub struct FactLogHandle {
     pub(crate) notify: Arc<Notify>,
     /// Poked whenever the index lane queues a row for routes.
     pub(crate) route_notify: Arc<Notify>,
-    pub(crate) index: Arc<TriggerIndex>,
+    pub index: Arc<TriggerIndex>,
 }
 
 /// Drop every cached consumer list so the next row reloads it. Route writers
@@ -86,7 +86,7 @@ impl RouteSet {
     }
 
     /// Routes with at least one trigger on `source`, in load order.
-    pub(crate) fn routes_for(&self, source: &str) -> impl Iterator<Item = &FileRoute> {
+    pub fn routes_for(&self, source: &str) -> impl Iterator<Item = &FileRoute> {
         self.by_source
             .get(source)
             .into_iter()
@@ -184,7 +184,7 @@ impl TriggerIndex {
     /// project routes shadow workspace routes, exactly as
     /// `config::routes::list_routes` decides. `now` is unix seconds on the
     /// orchestrator's clock and decides whether a cached set has expired.
-    pub(crate) fn routes(
+    pub fn routes(
         &self,
         config_dir: &Path,
         project_path: Option<&Path>,

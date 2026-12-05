@@ -1,3 +1,7 @@
+//! Write-check stack headroom. The colocated machine's passed-batch answer
+//! these tests grant is shared from `checks/requests.rs`' `testing` fixtures.
+
+pub(super) use super::requests::testing::passed_batch;
 use super::*;
 use crate::db::DbState;
 use crate::jj::tests::{git, git_stdout, init_project, jj_bin};
@@ -5,9 +9,7 @@ use crate::mcp::handlers::branch::BranchResolution;
 use crate::services::testing::TestServicesBuilder;
 use crate::stack_headroom::within_budget;
 use crate::storage::SearchIndex;
-use cairn_common::executor_protocol::{
-    CellExecutionMeta, ExecutorMessage, ProcessBatchItemOutcome,
-};
+use cairn_common::executor_protocol::ExecutorMessage;
 use tokio::sync::mpsc;
 
 pub(super) fn commit(repo: &Path, files: &[(&str, &str)], message: &str) -> String {
@@ -19,83 +21,6 @@ pub(super) fn commit(repo: &Path, files: &[(&str, &str)], message: &str) -> Stri
     git(repo, &["add", "-A"]);
     git(repo, &["commit", "-q", "-m", message]);
     git_stdout(repo, &["rev-parse", "HEAD"])
-}
-
-/// The colocated machine's answer to the one-item batch it was granted:
-/// the item ran and exited zero.
-pub(super) fn passed_batch(request: &CellRequest, header: &str, generation: u64) -> CellOutcome {
-    let item = ProcessBatchItemOutcome {
-        header: header.into(),
-        body: String::new(),
-        succeeded: true,
-        suspended: false,
-        images: Vec::new(),
-        exit_code: Some(0),
-        timed_out: false,
-        started_at_unix_ms: 1,
-        finished_at_unix_ms: 2,
-        duration_ms: 1,
-        peak_rss_bytes: None,
-        peak_process: None,
-        cpu: None,
-        granted_units: None,
-        disk_delta_bytes: None,
-        sandbox_denials: Vec::new(),
-        tracked_modifications: None,
-        environment_fingerprint: String::new(),
-        verdict_platform: None,
-        verdict_arch: None,
-        toolchain_fingerprint: None,
-        verdict_environment_hash: None,
-        stop: None,
-        build_jobs: None,
-        unrecorded_cache_checkpoint: None,
-        build_job_processes: None,
-        operator_environment: None,
-    };
-    CellOutcome::Completed {
-        request_id: request.request_id.clone(),
-        attempt_id: request.attempt_id.clone(),
-        exit_code: Some(0),
-        output: serde_json::to_string(&[item]).unwrap(),
-        timed_out: false,
-        metadata: CellExecutionMeta {
-            executor_protocol_version: None,
-            commands_exited_at_unix_ms: None,
-            warmth: None,
-            load_context: None,
-            executor_id: crate::fleet::COLOCATED_EXECUTOR_ID.into(),
-            executor_device_id: "local-device".into(),
-            executor_connection_generation: generation,
-            cell_id: "cell".into(),
-            cell_epoch: 1,
-            started_at_unix_ms: 1,
-            finished_at_unix_ms: 2,
-            duration_ms: Some(1),
-            peak_rss_bytes: None,
-            peak_physical_footprint_bytes: None,
-            peak_process: None,
-            cpu: None,
-            allocation: None,
-            disk_delta_bytes: None,
-            measurement_quality: None,
-            environment_fingerprint: String::new(),
-            verdict_platform: None,
-            verdict_arch: None,
-            verdict_environment_hash: None,
-            sandbox: None,
-            toolchain_fingerprint: None,
-            containment: None,
-            stop: None,
-            cell_origin: None,
-            test_phase: None,
-            build_job_processes: None,
-        },
-        mutation_delta: None,
-        sandbox_denials: Vec::new(),
-        tracked_modifications: None,
-        node_scratch: None,
-    }
 }
 
 /// One `when: write` gate check on a sealed write, placed on an attached
@@ -162,6 +87,7 @@ fn a_write_check_submission_fits_in_half_a_default_stack() {
             Arc::new(DbState::new(Arc::new(local), search)),
             Arc::new(TestServicesBuilder::new().build()),
             config_dir.clone(),
+            crate::resource_support::testing::port(),
         )
         .jj_binary_path(bin.clone())
         .build();

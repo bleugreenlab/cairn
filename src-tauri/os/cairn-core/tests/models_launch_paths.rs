@@ -24,6 +24,7 @@ fn scanned_roots() -> Vec<PathBuf> {
     let beside_os = os.parent().map(Path::to_path_buf).unwrap_or_default();
     [
         os.join("cairn-core/src"),
+        os.join("cairn-resources/src"),
         os.join("cairn-session/src"),
         os.join("cairn-models/src"),
         beside_os.join("cairn-transport/src"),

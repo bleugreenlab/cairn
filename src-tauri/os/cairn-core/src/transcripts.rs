@@ -3,7 +3,7 @@ pub mod stream_store;
 
 use serde_json::Value;
 
-pub(crate) type TranscriptRow = (String, i32, String, String);
+pub type TranscriptRow = (String, i32, String, String);
 
 /// Transcript event type for a resume prompt Cairn synthesized for itself.
 ///
@@ -13,12 +13,12 @@ pub(crate) type TranscriptRow = (String, i32, String, String);
 /// no projection that renders `user` as the operator can reach this row, and
 /// each projection opts in deliberately with [`CONTINUATION_MARKER_LINE`]
 /// (CAIRN-3175).
-pub(crate) const CONTINUATION_EVENT_TYPE: &str = "user:continuation";
+pub const CONTINUATION_EVENT_TYPE: &str = "user:continuation";
 
 /// The one line every text projection renders for a [`CONTINUATION_EVENT_TYPE`]
 /// event. The prompt body is deliberately not shown: it is Cairn's own wake
 /// text, not conversation, and it stays addressable in the raw stream.
-pub(crate) const CONTINUATION_MARKER_LINE: &str = "· [automatic resume — no operator message]";
+pub const CONTINUATION_MARKER_LINE: &str = "· [automatic resume — no operator message]";
 
 /// Transcript event type for the prompt a job was launched with.
 ///
@@ -37,7 +37,7 @@ pub(crate) const CONTINUATION_MARKER_LINE: &str = "· [automatic resume — no o
 /// digest). Namespacing fixes the attribution by construction at every
 /// projection at once, rather than teaching each renderer to guess authorship
 /// from content.
-pub(crate) const LAUNCH_EVENT_TYPE: &str = "user:launch";
+pub const LAUNCH_EVENT_TYPE: &str = "user:launch";
 
 /// The speaker label full-fidelity projections give a [`LAUNCH_EVENT_TYPE`]
 /// event.
@@ -47,7 +47,7 @@ pub(crate) const LAUNCH_EVENT_TYPE: &str = "user:launch";
 /// what it was asked to do. So the faithful projections keep the content and
 /// correct only the attribution; it is the skim projections that collapse it to
 /// [`LAUNCH_MARKER_LINE`].
-pub(crate) const LAUNCH_LABEL: &str = "**Launch prompt:** ";
+pub const LAUNCH_LABEL: &str = "**Launch prompt:** ";
 
 /// The one line skim projections render for a [`LAUNCH_EVENT_TYPE`] event.
 ///
@@ -55,7 +55,7 @@ pub(crate) const LAUNCH_LABEL: &str = "**Launch prompt:** ";
 /// not something that happened, and for the parent that authored it the body is
 /// pure echo. It stays addressable at the issue, at `{node}/chat/turn/1`, and in
 /// the raw stream.
-pub(crate) const LAUNCH_MARKER_LINE: &str = "· [launch prompt — the task this node was given]";
+pub const LAUNCH_MARKER_LINE: &str = "· [launch prompt — the task this node was given]";
 
 /// The speaker label full-fidelity projections give a `system:error` event: the
 /// host's record of why a turn failed, not something any participant said.
@@ -66,7 +66,7 @@ pub(crate) const ERROR_LABEL: &str = "**System error:** ";
 /// Intended for reuse in places where we need a faithful text rendering of the
 /// visible conversation, such as `cairn://.../chat` reads and resume fallback
 /// prompt construction.
-pub(crate) fn format_transcript_full(events: &[TranscriptRow]) -> String {
+pub fn format_transcript_full(events: &[TranscriptRow]) -> String {
     let mut transcript = String::new();
 
     for (_run_id, _seq, event_type, data) in events {
@@ -176,7 +176,7 @@ pub(crate) fn format_transcript_full(events: &[TranscriptRow]) -> String {
 
 /// The `**System:** …` line a session or compaction boundary reads as in the
 /// full-fidelity projections, or `None` for any other event type.
-pub(crate) fn system_boundary_line(event_type: &str, event_data: &Value) -> Option<String> {
+pub fn system_boundary_line(event_type: &str, event_data: &Value) -> Option<String> {
     let raw = event_data.get("raw");
     let field = |name: &str| {
         raw.and_then(|raw| raw.get(name))

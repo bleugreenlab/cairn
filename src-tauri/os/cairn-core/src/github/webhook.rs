@@ -464,7 +464,7 @@ mod tests {
         async fn new(temp: &std::path::Path) -> Self {
             let world = Self::bare(temp).await;
             connect_app(&world.db, 1, Some(SECRET)).await;
-            crate::ingress::endpoints::tests::connect_channel(&world.orch).await;
+            crate::ingress::endpoints::testing::connect_channel(&world.orch).await;
             world
         }
 
@@ -713,7 +713,7 @@ mod tests {
         assert_eq!(world.ensure(&github).await.unwrap(), Ensured::NoApp);
 
         connect_app(&world.db, 1, Some(SECRET)).await;
-        crate::ingress::endpoints::tests::connect_channel(&world.orch).await;
+        crate::ingress::endpoints::testing::connect_channel(&world.orch).await;
         channel::mark_rejected(&world.db).await.unwrap();
         assert_eq!(
             world.ensure(&github).await.unwrap(),
@@ -957,7 +957,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let world = World::bare(temp.path()).await;
         world.relay.lock().unwrap().plain_http = true;
-        crate::ingress::endpoints::tests::connect_channel(&world.orch).await;
+        crate::ingress::endpoints::testing::connect_channel(&world.orch).await;
         let maintainer =
             cairn_common::task::spawn(maintain(world.orch.clone(), world.relay_url.clone()));
 

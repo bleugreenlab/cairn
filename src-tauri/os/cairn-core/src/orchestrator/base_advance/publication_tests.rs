@@ -84,6 +84,7 @@ impl Fixture {
             )),
             Arc::new(TestServicesBuilder::new().build()),
             root.to_path_buf(),
+            crate::resource_support::testing::port(),
         )
         .jj_binary_path(bin)
         .build()

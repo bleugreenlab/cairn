@@ -67,7 +67,7 @@ const ERROR_EXCERPT_CHARS: usize = 120;
 
 /// Who told us where origin's copy of a branch points.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Source {
+pub enum Source {
     Startup,
     Push,
     Poll,
@@ -80,13 +80,13 @@ pub(crate) enum Source {
 /// know where origin is; a failed sync means we know and the store has not
 /// caught up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Phase {
+pub enum Phase {
     Check,
     Sync,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SyncError {
+pub struct SyncError {
     pub at: DateTime<Utc>,
     pub phase: Phase,
     pub message: String,
@@ -127,7 +127,7 @@ fn claim(slot: &mut Option<u64>, observation: Observation) -> bool {
 
 /// What this process knows about one branch of one project on origin.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct BranchSync {
+pub struct BranchSync {
     /// When the newest successful look at origin (an `ls-remote`, a fetch, or
     /// a verified publication) was taken.
     pub checked_at: Option<DateTime<Utc>>,
@@ -710,7 +710,7 @@ async fn store_lacks_origin(
 
 /// The store's copy of a branch, known not to contain origin's.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct OriginDrift {
+pub struct OriginDrift {
     pub branch: String,
     /// The store's bookmark, when it resolves.
     pub local: Option<String>,
@@ -720,7 +720,7 @@ pub(crate) struct OriginDrift {
 
 impl OriginDrift {
     /// One sentence naming both commits and why the store has not caught up.
-    pub(crate) fn describe(&self, now: DateTime<Utc>) -> String {
+    pub fn describe(&self, now: DateTime<Utc>) -> String {
         let local = self
             .local
             .as_deref()
@@ -740,7 +740,7 @@ impl OriginDrift {
 /// from) origin's copy, judged on the bookmark as it stands now. `None` when
 /// it is current, when origin holds only the store's own replaced publication
 /// of it, or when nothing is known about origin's copy.
-pub(crate) async fn known_drift(
+pub async fn known_drift(
     orch: &Orchestrator,
     project_id: &str,
     store: &Path,
@@ -925,7 +925,7 @@ fn sync_boxed(
 /// than at the next poll, with the outcome in a sentence. It is the same
 /// [`sync`] the poll and the webhook start, so it takes origin's copy only as a
 /// pure fast-forward and replays the work cut from the branch afterwards.
-pub(crate) async fn fast_forward_now(
+pub async fn fast_forward_now(
     orch: &Orchestrator,
     project_id: &str,
     branch: &str,
@@ -1397,7 +1397,7 @@ async fn project_default_branch(orch: &Orchestrator, project_id: &str) -> Option
 /// (the default branch, or a base branch with live work on it), how current the
 /// store's copy of origin is. Computed at read time so the rendered header is a
 /// pure function of the segment's metadata.
-pub(crate) async fn revision_label(
+pub async fn revision_label(
     orch: &Orchestrator,
     project_id: &str,
     rev: &str,

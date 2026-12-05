@@ -2,7 +2,7 @@
 
 pub mod decision;
 mod definition;
-mod dispatcher;
+pub mod dispatcher;
 pub mod feedback;
 mod graph;
 mod index;
@@ -11,7 +11,7 @@ pub mod log;
 mod mentions;
 mod predicate;
 mod references;
-mod worker;
+pub mod worker;
 
 pub use definition::{
     parse_definition, ArgumentBinding, Bindable, ChannelDestination, DedupeWindow, NodePosition,
@@ -36,15 +36,15 @@ pub use predicate::{
     COMPARISON_OPERATORS, EVENT_FIELD,
 };
 pub use references::validate_references;
-pub(crate) use worker::{
+pub use worker::{
     addressed_via, explain_thread_triggers, fact_row_uri, project_key, rearm_held_wakes,
     HELD_HORIZON_MS,
 };
-#[cfg(test)]
-pub(crate) use worker::{
-    drain_fact_log, drain_fact_log_within, fixture, flush_due_wakes, index_pass, EventLogPolicy,
-};
+#[cfg(any(test, feature = "test-utils"))]
+pub use worker::{drain_fact_log, drain_fact_log_within, fixture};
 pub use worker::{event_uri, spawn_fact_log_worker};
+#[cfg(test)]
+pub(crate) use worker::{flush_due_wakes, index_pass, EventLogPolicy};
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

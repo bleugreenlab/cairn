@@ -84,7 +84,7 @@ pub(crate) struct BranchFailure {
 /// `failing_differently`, `green_at_base`, `intermittent_on_main`,
 /// `base_unobserved` and `uncovered`. The rest qualifies those buckets.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct BaseAttribution {
+pub struct BaseAttribution {
     /// The branch's fork point on main.
     pub(crate) base: String,
     /// The lane's verdict platform, which every same-platform bucket is about.

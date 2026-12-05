@@ -41,9 +41,11 @@ use serde_json::Value;
 
 use crate::models::{Post, PostComment};
 use crate::orchestrator::Orchestrator;
-use crate::resources::posts::{
-    find_post_comment, render_comment, render_post, PostContext, PostForm,
-};
+use crate::resource_support::posts::find_post_comment;
+use crate::resource_support::posts::render_comment;
+use crate::resource_support::posts::render_post;
+use crate::resource_support::posts::PostContext;
+use crate::resource_support::posts::PostForm;
 use crate::routes::{Mint, RouteFact};
 use crate::storage::{LocalDb, RowExt};
 

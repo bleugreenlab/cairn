@@ -129,9 +129,14 @@ mod tests {
         let search = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
         let db_state = Arc::new(DbState::new(Arc::new(db), search));
         let services = Arc::new(TestServicesBuilder::new().build());
-        let orch = OrchestratorBuilder::new(db_state, services, config_dir)
-            .subscriptions(Arc::new(RotatingClaude::default()))
-            .build();
+        let orch = OrchestratorBuilder::new(
+            db_state,
+            services,
+            config_dir,
+            crate::resource_support::testing::port(),
+        )
+        .subscriptions(Arc::new(RotatingClaude::default()))
+        .build();
         let first = ClaudeOAuth::parse(
             &serde_json::json!({
                 "accessToken": "at-1",

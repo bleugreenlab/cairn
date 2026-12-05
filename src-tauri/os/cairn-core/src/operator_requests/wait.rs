@@ -72,19 +72,19 @@ pub(crate) fn wait_requested(payload: &Value) -> Result<bool, String> {
 
 /// One filing as its append payload asked for it.
 #[derive(Debug)]
-pub(crate) struct ParsedFiling {
-    pub(crate) input: FileOperatorRequest,
+pub struct ParsedFiling {
+    pub input: FileOperatorRequest,
     /// Whether the call holds for the outcome.
-    pub(crate) wait: bool,
+    pub wait: bool,
     /// What was read differently from how it was written.
-    pub(crate) adjustments: Vec<Adjustment>,
+    pub adjustments: Vec<Adjustment>,
 }
 
 /// The one parse of a `cairn://requests` append payload, waiting or not: the
 /// `wait` flag is split off, a `fenced_command` filing's flat keys are lifted
 /// into its target ([`super::fenced_command::lift_filing`]), and the record's
 /// own `deny_unknown_fields` still refuses every other stray key.
-pub(crate) fn split_filing(payload: &Value) -> Result<ParsedFiling, String> {
+pub fn split_filing(payload: &Value) -> Result<ParsedFiling, String> {
     let wait = wait_requested(payload)?;
     let mut filing = payload.clone();
     if let Some(object) = filing.as_object_mut() {
@@ -103,7 +103,7 @@ pub(crate) fn split_filing(payload: &Value) -> Result<ParsedFiling, String> {
 
 /// The applied-change summary for a filing, waiting or not, with each
 /// adjustment its payload was read with on the lines after it.
-pub(crate) fn filed_summary(filed: &FiledOperatorRequest, adjustments: &[Adjustment]) -> String {
+pub fn filed_summary(filed: &FiledOperatorRequest, adjustments: &[Adjustment]) -> String {
     cairn_common::adjustment::with_summary(
         format!(
             "{} operator request {}",
@@ -118,7 +118,7 @@ pub(crate) fn filed_summary(filed: &FiledOperatorRequest, adjustments: &[Adjustm
 /// applied summary, and the rendered outcome when it arrives inside the
 /// inline budget, otherwise the hand-off marker with the call parked. Fails
 /// only when nothing was filed.
-pub(crate) async fn file_and_wait(
+pub async fn file_and_wait(
     orch: &Orchestrator,
     request: &CallbackRequest,
     payload: &Value,
@@ -455,7 +455,7 @@ const OUTPUT_WINDOW_BYTES: usize = cairn_common::delivery::SMALLEST_DECLARED_DEL
 
 /// A run request's report as text: the one renderer the resumed write and
 /// the request's read both use.
-pub(crate) fn render_fenced_command(
+pub fn render_fenced_command(
     uri: &str,
     report: &FencedCommandReport,
     outcome: &RequestAttemptOutcome,
@@ -542,27 +542,15 @@ fn fence_for(text: &str) -> String {
     "`".repeat(longest.max(2) + 1)
 }
 
-/// A done run request whose one attempt reported `report`, for the request
-/// read's tests.
-#[cfg(test)]
-pub(crate) fn test_request_with_report(target: String, report: Value) -> OperatorRequest {
-    let mut request = tests::with_attempt(
-        tests::request(RequestKind::FencedCommand, RequestState::Done),
-        "a1",
-        RequestAttemptOutcome::Done,
-        report,
-    );
-    request.target = Some(target);
-    request
-}
-
-#[cfg(test)]
-mod tests {
+/// Run-request fixtures that core's tests and cairn-resources' request read share.
+#[cfg(any(test, feature = "test-utils"))]
+#[cfg_attr(not(test), allow(dead_code))]
+pub mod testing {
     use super::*;
-    use cairn_common::requests::{FencedCommandExecutorReport, RequestAttempt};
+    use cairn_common::requests::RequestAttempt;
     use serde_json::json;
 
-    pub(super) fn request(kind: RequestKind, state: RequestState) -> OperatorRequest {
+    pub fn request(kind: RequestKind, state: RequestState) -> OperatorRequest {
         serde_json::from_value(json!({
             "id": "r1", "uri": "cairn://requests/r1", "workspace_id": "default",
             "cohort_id": "c1", "member_request_ids": ["r1"], "kind": kind,
@@ -577,7 +565,7 @@ mod tests {
 
     /// An attempt with an outcome and report. The renderer never reads its
     /// acceptance, which is only well-formed enough to construct.
-    pub(super) fn with_attempt(
+    pub fn with_attempt(
         mut request: OperatorRequest,
         id: &str,
         outcome: RequestAttemptOutcome,
@@ -655,6 +643,27 @@ mod tests {
             accepted_at: 1,
         }
     }
+
+    /// A done run request whose one attempt reported `report`, for the request
+    /// read's tests.
+    pub fn test_request_with_report(target: String, report: Value) -> OperatorRequest {
+        let mut request = with_attempt(
+            request(RequestKind::FencedCommand, RequestState::Done),
+            "a1",
+            RequestAttemptOutcome::Done,
+            report,
+        );
+        request.target = Some(target);
+        request
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    pub use super::testing::*;
+    use super::*;
+    use cairn_common::requests::FencedCommandExecutorReport;
+    use serde_json::json;
 
     fn fenced(ran: bool, exit_code: Option<i32>, output: &str) -> Value {
         json!({"evidence": FencedCommandReport {
@@ -915,6 +924,7 @@ mod tests {
             std::sync::Arc::new(crate::db::DbState::new(std::sync::Arc::new(local), search)),
             std::sync::Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             root,
+            crate::resource_support::testing::port(),
         )
         .build()
     }

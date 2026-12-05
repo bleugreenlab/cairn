@@ -24,7 +24,7 @@ mod child_attention;
 mod child_stall;
 mod child_unhanded;
 mod child_unresumed;
-mod common;
+pub mod common;
 mod finalize;
 mod process_lifetime;
 #[cfg(test)]
@@ -39,14 +39,14 @@ mod unowned_running;
 mod unowned_running_tests;
 mod watchdog_recovery;
 
-pub(crate) use backend_turn::{
+pub use backend_turn::{
     apply_claude_artifact_handoff, apply_claude_turn_completion, apply_codex_turn_completion,
     apply_owned_turn_outcome, was_host_interrupted, ClaudeTurnContext, CodexTurnContext,
 };
 
 pub use crate::workflow_host::rearm_failed_resolutions_on_startup;
 pub(crate) use child_stall::{render_stall_push_body, sweep_stalled_children};
-pub(crate) use child_unhanded::render_unhanded_push_body;
+pub use child_unhanded::render_unhanded_push_body;
 pub(crate) use child_unresumed::{render_unresumed_push_body, sweep_unresumed_children};
 #[cfg(test)]
 pub(crate) use common::interrupt_turn;
@@ -54,7 +54,7 @@ pub(crate) use common::live_turn_id_for_run;
 pub(crate) use common::set_exit_reason;
 pub(crate) use common::FailureOwner;
 pub use finalize::{fail_run, finalize_run, transition_to_warm_state, warm_provider_held_run};
-pub(crate) use finalize::{
+pub use finalize::{
     finalize_owned_completion, finalize_run_for_operator_compact, finalize_run_for_recovery,
     interrupt_run_for_provider_depletion, record_run_cause_if_active, record_run_failure_if_active,
     release_and_stop_process, release_owned_completion, transition_owned_completion_to_warm,
@@ -62,7 +62,7 @@ pub(crate) use finalize::{
 };
 #[cfg(test)]
 pub(crate) use process_lifetime::RetireCause;
-pub(crate) use process_lifetime::{
+pub use process_lifetime::{
     launch_still_wanted, retire_unowned_idle, run_sessions, sweep_process_lifetimes, NotRetired,
     RetireGrounds,
 };
@@ -115,12 +115,12 @@ pub(crate) use watchdog_recovery::{
     recover_provider_watchdog, ProviderWatchdogRecovery, ALREADY_TERMINAL_RECONCILED_REASON,
 };
 
-#[cfg(test)]
-pub(crate) use finalize::{handle_session_crash, run_digest_reseed_fallback};
+#[cfg(any(test, feature = "test-utils"))]
+pub use finalize::{handle_session_crash, run_digest_reseed_fallback};
 #[cfg(test)]
 pub(crate) use review_push::record_bounded_rearm_lookup_failure;
-#[cfg(test)]
-pub(crate) use stop::{stop_session_internal, StopReason};
+#[cfg(any(test, feature = "test-utils"))]
+pub use stop::{stop_session_internal, StopReason};
 
 /// CAIRN-4609: the parent-facing stalled-child fact — which shapes produce it,
 /// which quiet-but-healthy shapes must not, and that repeated deaths update one
@@ -135,8 +135,8 @@ mod child_unresumed_tests;
 /// cairn/8038: a recipe node whose turn ends without its terminal artifact is
 /// steered once, then marked idle without handoff with its parent told, and
 /// self-suspended or finished nodes are left alone.
-#[cfg(test)]
-mod handoff_followup_tests;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod handoff_followup_tests;
 #[cfg(test)]
 mod watchdog_recovery_tests;
 
@@ -145,8 +145,8 @@ mod watchdog_recovery_tests;
 /// predicate cannot — that the widened `runs` query reads the right columns,
 /// that the notice lands in the transcript, and that the per-session claim holds
 /// across a duplicate finalize.
-#[cfg(test)]
-mod reseed_fallback_tests;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod reseed_fallback_tests;
 
 /// CAIRN-1582: a run that completes via the terminal-tool warm transition
 /// (instead of `finalize_run`) must still carry the full completion contract —
@@ -156,8 +156,8 @@ mod reseed_fallback_tests;
 /// parents hung forever.
 #[cfg(test)]
 mod thread_task_completion_tests;
-#[cfg(test)]
-mod warm_completion_tests;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod warm_completion_tests;
 
 /// CAIRN-1882: the work-turn idle edge is the single creator of a review push.
 /// These cover the canonical scenarios from `docs/attention-redesign.md`: a

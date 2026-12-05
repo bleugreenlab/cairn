@@ -245,7 +245,7 @@ impl Orchestrator {
     /// `setting`'s stored value and whether it resolves now: what the verb's
     /// page shows, so a default stranded by a removed provider or key is seen
     /// where an operator looks, not only in the logs of what it refused.
-    pub(crate) fn model_setting_standing(&self, setting: ModelSetting) -> SettingStanding {
+    pub fn model_setting_standing(&self, setting: ModelSetting) -> SettingStanding {
         let value = setting.stored(&self.get_settings()).map(str::to_string);
         let refusal = value
             .as_deref()
@@ -304,19 +304,90 @@ impl Orchestrator {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 impl Orchestrator {
     /// Store `input` as the settings file takes it, with no write-time check:
     /// a default saved before its provider went away, or one a test reads
     /// back without installing what serves it.
-    pub(crate) fn store_settings_unchecked_for_test(&self, input: UpdateSettings) {
+    pub fn store_settings_unchecked_for_test(&self, input: UpdateSettings) {
         crate::config::settings::update_settings(&self.config_dir, input, &self.provider_names())
             .unwrap();
     }
 }
 
+/// Fixtures this module's tests share with the resource-surface tests in cairn-resources.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing {
+    use super::*;
+
+    use crate::models::UpdateSettings;
+
+    /// The workspace the incident ran in: TypeSafe's own backend is not
+    /// installed, and OpenRouter, keyed, lists TypeSafe's decision models
+    /// (`typesafe/jev-1.14` among them).
+    pub async fn decision_workspace() -> Orchestrator {
+        use crate::backends::typesafe::TYPESAFE_BACKEND_KEY;
+        use crate::credentials::{ApiProvider, ProviderAuth};
+        let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
+        let enabled: Vec<String> = orch
+            .enabled_providers()
+            .into_iter()
+            .filter(|key| key != TYPESAFE_BACKEND_KEY)
+            .collect();
+        assert!(enabled.iter().any(|key| key == "openrouter"));
+        orch.update_settings(UpdateSettings {
+            enabled_providers: Some(enabled),
+            ..Default::default()
+        })
+        .unwrap();
+        orch.add_account(
+            ApiProvider::OpenRouter,
+            "OpenRouter".into(),
+            ProviderAuth::ApiKey {
+                value: "sk-or-test".into(),
+            },
+            None,
+        )
+        .unwrap();
+        orch.seed_model_catalog_for_test(cairn_models::types::catalog::ProviderModelCatalog {
+            backend: "openrouter".into(),
+            models: crate::backends::openrouter::decode_decision_models(include_str!(
+                "../backends/openrouter/testdata/decisions_models.json"
+            ))
+            .unwrap(),
+            options: Vec::new(),
+            refreshed_at: Some(1_790_000_000),
+            error: None,
+        });
+        orch
+    }
+
+    pub fn decision_model(value: Option<&str>) -> UpdateSettings {
+        UpdateSettings {
+            decision_model: Some(value.map(str::to_string)),
+            ..Default::default()
+        }
+    }
+
+    /// Removing `key` from the installed providers, as a removed key or
+    /// provider does.
+    pub fn uninstall(orch: &Orchestrator, key: &str) {
+        let enabled = orch
+            .enabled_providers()
+            .into_iter()
+            .filter(|entry| entry != key)
+            .collect();
+        orch.update_settings(UpdateSettings {
+            enabled_providers: Some(enabled),
+            ..Default::default()
+        })
+        .unwrap();
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    pub use super::testing::*;
     use super::*;
     use crate::db::DbState;
     use crate::models::UpdateSettings;
@@ -325,7 +396,6 @@ mod tests {
     use crate::storage::{LocalDb, SearchIndex};
     use cairn_models::subscription::testing::TempHomes;
     use std::sync::Arc;
-
     #[test]
     fn a_named_model_wins_over_the_default() {
         for verb in [DefaultedVerb::Image, DefaultedVerb::Speak] {
@@ -339,7 +409,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn an_omitted_or_blank_model_takes_the_default() {
         for requested in [None, Some(""), Some("   ")] {
@@ -349,7 +418,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn nothing_named_and_no_default_is_refused_naming_the_setting() {
         for default in [None, Some(""), Some("  ")] {
@@ -363,7 +431,6 @@ mod tests {
             assert!(speech.contains("`speechModel`"), "{speech}");
         }
     }
-
     async fn test_orchestrator() -> Orchestrator {
         let root = tempfile::tempdir().unwrap().keep();
         let config_dir = root.join("config");
@@ -372,11 +439,15 @@ mod tests {
         let search = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
         let db_state = Arc::new(DbState::new(Arc::new(db), search));
         let services = Arc::new(TestServicesBuilder::new().build());
-        OrchestratorBuilder::new(db_state, services, config_dir.clone())
-            .subscriptions(Arc::new(TempHomes::new(config_dir.join("claude-profiles"))))
-            .build()
+        OrchestratorBuilder::new(
+            db_state,
+            services,
+            config_dir.clone(),
+            crate::resource_support::testing::port(),
+        )
+        .subscriptions(Arc::new(TempHomes::new(config_dir.join("claude-profiles"))))
+        .build()
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn the_saved_workspace_default_is_what_resolves() {
         let orch = test_orchestrator().await;
@@ -415,83 +486,6 @@ mod tests {
             "clearing one default leaves the other"
         );
     }
-
-    async fn read(orch: &Orchestrator, uri: &str) -> String {
-        let request = crate::mcp::types::McpCallbackRequest {
-            answer_bound_ms: None,
-            thread_id: None,
-            cwd: "/tmp".to_string(),
-            run_id: None,
-            tool: "read".to_string(),
-            payload: serde_json::json!({}),
-            tool_use_id: None,
-            origin: None,
-        };
-        crate::resources::read_cairn_resource(orch, &request, uri).await
-    }
-
-    /// The workspace the incident ran in: TypeSafe's own backend is not
-    /// installed, and OpenRouter, keyed, lists TypeSafe's decision models
-    /// (`typesafe/jev-1.14` among them).
-    async fn decision_workspace() -> Orchestrator {
-        use crate::backends::typesafe::TYPESAFE_BACKEND_KEY;
-        use crate::credentials::{ApiProvider, ProviderAuth};
-        let orch = crate::orchestrator::models::tests::bare_orchestrator().await;
-        let enabled: Vec<String> = orch
-            .enabled_providers()
-            .into_iter()
-            .filter(|key| key != TYPESAFE_BACKEND_KEY)
-            .collect();
-        assert!(enabled.iter().any(|key| key == "openrouter"));
-        orch.update_settings(UpdateSettings {
-            enabled_providers: Some(enabled),
-            ..Default::default()
-        })
-        .unwrap();
-        orch.add_account(
-            ApiProvider::OpenRouter,
-            "OpenRouter".into(),
-            ProviderAuth::ApiKey {
-                value: "sk-or-test".into(),
-            },
-            None,
-        )
-        .unwrap();
-        orch.seed_model_catalog_for_test(cairn_models::types::catalog::ProviderModelCatalog {
-            backend: "openrouter".into(),
-            models: crate::backends::openrouter::decode_decision_models(include_str!(
-                "../backends/openrouter/testdata/decisions_models.json"
-            ))
-            .unwrap(),
-            options: Vec::new(),
-            refreshed_at: Some(1_790_000_000),
-            error: None,
-        });
-        orch
-    }
-
-    fn decision_model(value: Option<&str>) -> UpdateSettings {
-        UpdateSettings {
-            decision_model: Some(value.map(str::to_string)),
-            ..Default::default()
-        }
-    }
-
-    /// Removing `key` from the installed providers, as a removed key or
-    /// provider does.
-    fn uninstall(orch: &Orchestrator, key: &str) {
-        let enabled = orch
-            .enabled_providers()
-            .into_iter()
-            .filter(|entry| entry != key)
-            .collect();
-        orch.update_settings(UpdateSettings {
-            enabled_providers: Some(enabled),
-            ..Default::default()
-        })
-        .unwrap();
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn a_decision_model_nothing_installed_serves_is_refused_naming_what_does() {
         let orch = decision_workspace().await;
@@ -517,141 +511,6 @@ mod tests {
             Some("openrouter/typesafe/jev-1.14")
         );
     }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn the_decide_preview_and_page_show_the_configured_decision_model() {
-        let orch = decision_workspace().await;
-        let unset = read(&orch, "cairn://models/selection?verb=decide").await;
-        assert!(
-            unset.contains("No `decisionModel` is set, so the catalog's best decision offer"),
-            "{unset}"
-        );
-        assert!(unset.contains("Chosen: `openrouter/"), "{unset}");
-        let page = read(&orch, "cairn://models/decide").await;
-        assert!(page.contains("Workspace default: none"), "{page}");
-
-        orch.update_settings(decision_model(Some("openrouter/typesafe/jev-1.14")))
-            .unwrap();
-        let set = read(&orch, "cairn://models/selection?verb=decide").await;
-        assert!(
-            set.contains(
-                "The workspace's `decisionModel`, [openrouter/typesafe/jev-1.14], for decide"
-            ),
-            "{set}"
-        );
-        assert!(
-            set.contains("Chosen: `openrouter/typesafe/jev-1.14`"),
-            "{set}"
-        );
-        let page = read(&orch, "cairn://models/decide").await;
-        assert!(
-            page.contains(
-                "Workspace default: `openrouter/typesafe/jev-1.14` (`decisionModel`), which"
-            ),
-            "{page}"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_stored_decision_model_whose_provider_goes_away_still_loads_and_says_so() {
-        let orch = decision_workspace().await;
-        orch.update_settings(decision_model(Some("openrouter/typesafe/jev-1.14")))
-            .unwrap();
-        uninstall(&orch, "openrouter");
-
-        assert_eq!(
-            crate::config::settings::load_settings(&orch.config_dir)
-                .decision_model
-                .as_deref(),
-            Some("openrouter/typesafe/jev-1.14"),
-            "loading never checks or rewrites it"
-        );
-        let page = read(&orch, "cairn://models/decide").await;
-        assert!(page.contains("does not resolve now"), "{page}");
-        assert!(page.contains("openrouter is not installed"), "{page}");
-        let preview = read(&orch, "cairn://models/selection?verb=decide").await;
-        assert!(preview.contains("Refused: "), "{preview}");
-        assert!(preview.contains("openrouter is not installed"), "{preview}");
-
-        // Saving it unchanged, or anything else, is never blocked by it.
-        orch.update_settings(decision_model(Some("openrouter/typesafe/jev-1.14")))
-            .unwrap();
-        orch.update_settings(UpdateSettings {
-            max_thinking_tokens: Some(Some(2048)),
-            ..Default::default()
-        })
-        .unwrap();
-        orch.update_settings(decision_model(None)).unwrap();
-        assert_eq!(orch.get_settings().decision_model, None);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn an_image_model_nothing_serves_is_refused_and_a_stored_one_survives_its_provider() {
-        let (orch, _, key) = crate::orchestrator::image::tests::workspace().await;
-        let refused = orch
-            .update_settings(UpdateSettings {
-                image_model: Some(Some("no-such-image-model".into())),
-                ..Default::default()
-            })
-            .unwrap_err();
-        assert!(refused.contains("`imageModel`"), "{refused}");
-        assert!(refused.contains("no-such-image-model"), "{refused}");
-        assert!(
-            refused.contains("Offers that serve image now: "),
-            "{refused}"
-        );
-        assert!(refused.contains(&format!("{key}/gpt-image-1")), "{refused}");
-        assert_eq!(orch.get_settings().image_model, None);
-
-        orch.update_settings(UpdateSettings {
-            image_model: Some(Some("gpt-image-1".into())),
-            ..Default::default()
-        })
-        .unwrap();
-        uninstall(&orch, &key);
-        assert_eq!(
-            orch.get_settings().image_model.as_deref(),
-            Some("gpt-image-1")
-        );
-        let page = read(&orch, "cairn://models/image").await;
-        assert!(
-            page.contains("Default: `gpt-image-1` (`imageModel`) does not resolve now"),
-            "{page}"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_speech_model_nothing_serves_is_refused_and_a_stored_one_survives_its_provider() {
-        use crate::orchestrator::speak::tests::{workspace, Voicebox};
-        let (orch, _, key) = workspace(Voicebox::new(&[b"x"], std::time::Duration::ZERO)).await;
-        let refused = orch
-            .update_settings(UpdateSettings {
-                speech_model: Some(Some("no-such-voice-model".into())),
-                ..Default::default()
-            })
-            .unwrap_err();
-        assert!(refused.contains("`speechModel`"), "{refused}");
-        assert!(refused.contains("no-such-voice-model"), "{refused}");
-        assert!(
-            refused.contains(&format!("Offers that serve speak now: {key}/tts-1")),
-            "{refused}"
-        );
-        assert_eq!(orch.get_settings().speech_model, None);
-
-        orch.update_settings(UpdateSettings {
-            speech_model: Some(Some("tts-1".into())),
-            ..Default::default()
-        })
-        .unwrap();
-        uninstall(&orch, &key);
-        assert_eq!(orch.get_settings().speech_model.as_deref(), Some("tts-1"));
-        let page = read(&orch, "cairn://models/speak").await;
-        assert!(
-            page.contains("Default: `tts-1` (`speechModel`) does not resolve now"),
-            "{page}"
-        );
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn an_embedding_model_nothing_serves_is_refused_and_a_stored_one_survives_its_provider() {
         let (orch, _, key) =

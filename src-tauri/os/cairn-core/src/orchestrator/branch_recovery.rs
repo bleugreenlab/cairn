@@ -161,7 +161,7 @@ fn repair_backoff_seconds(attempts: i64) -> i64 {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct RecoveryRecord {
+pub struct RecoveryRecord {
     pub(crate) id: String,
     pub(crate) project_id: String,
     pub(crate) store_path: String,
@@ -500,7 +500,7 @@ pub(crate) async fn fences(db: &LocalDb, store: &Path) -> Result<Vec<RecoveryRec
 ///
 /// Call it at the locked mutation boundary, after the store lock is held, so
 /// a fence recorded by the transaction that held the lock just before is seen.
-pub(crate) async fn refuse_if_fenced(
+pub async fn refuse_if_fenced(
     db: &LocalDb,
     store: &Path,
     bookmarks: &[&str],
@@ -706,7 +706,7 @@ async fn record_recoveries_once(
 /// Bring the named branch's recoveries forward to now, for the managed
 /// `{action:"repair"}` route. The attempt itself runs bounded, under the
 /// store lock, through [`run_due_recoveries`].
-pub(crate) async fn repair_now(
+pub async fn repair_now(
     orch: &Orchestrator,
     db: &LocalDb,
     store: &Path,
@@ -1382,7 +1382,7 @@ async fn announce(
 }
 
 /// The fences a rebase page shows for `branch`.
-pub(crate) async fn fences_for_branch(
+pub async fn fences_for_branch(
     db: &LocalDb,
     store: &Path,
     branch: &str,
@@ -1395,7 +1395,7 @@ pub(crate) async fn fences_for_branch(
 }
 
 /// One fence rendered for the rebase page.
-pub(crate) fn render_for_page(record: &RecoveryRecord) -> String {
+pub fn render_for_page(record: &RecoveryRecord) -> String {
     format!(
         "- Recovery `{}`: {} scope, phase `{}`, {} budget, affected {}; saved operation `{}`; \
          repair attempts {}{}. Next automatic attempt at {}. Retry now with \
@@ -1450,7 +1450,13 @@ mod tests {
                 .with_process(RecordingProcessSpawner::new())
                 .build(),
         );
-        let orch = Orchestrator::builder(state, services, config_dir.path().to_path_buf()).build();
+        let orch = Orchestrator::builder(
+            state,
+            services,
+            config_dir.path().to_path_buf(),
+            crate::resource_support::testing::port(),
+        )
+        .build();
         db.execute_script(
             "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
                VALUES ('p','default','P','prj','/tmp/p',1,1);

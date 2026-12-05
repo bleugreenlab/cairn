@@ -457,7 +457,13 @@ mod tests {
             Arc::new(SearchIndex::open_or_create(tempfile::tempdir().unwrap().keep()).unwrap());
         let dbs = Arc::new(DbState::new(local, index));
         let services = Arc::new(TestServicesBuilder::new().build());
-        OrchestratorBuilder::new(dbs, services, config_dir.to_path_buf()).build()
+        OrchestratorBuilder::new(
+            dbs,
+            services,
+            config_dir.to_path_buf(),
+            crate::resource_support::testing::port(),
+        )
+        .build()
     }
 
     #[tokio::test(flavor = "current_thread")]

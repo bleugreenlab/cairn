@@ -1,35 +1,9 @@
-//! CAIRN-3822: the typed secret crossings, exercised end to end.
-//!
-//! Each test registers its own unique credential with the process registry and
-//! releases it when the guard drops, so tests sharing this binary cannot see
-//! each other's values.
-
-use crate::common;
-use cairn_session::agent_process::stream::TranscriptJson;
-
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-
-use cairn_core::internal::agent_process::process::RunHandle;
+use crate::secret_crossings_fixtures::*;
 use cairn_core::internal::agent_process::stream::TranscriptEvent;
 use cairn_core::internal::dispatch::dispatch_tool;
 use cairn_core::internal::mcp::types::McpCallbackRequest;
-use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::security::{
-    registry, Crossing, ObservedSafe, SecretCategory, SecretGuard, SecretId, SecretMaterial,
-};
-
-fn register(id: &str, value: &str) -> SecretGuard<'static> {
-    registry()
-        .register(
-            SecretId::new(id),
-            SecretCategory::CallbackCredential,
-            "crossing test",
-            SecretMaterial::from_string(value.to_string()),
-        )
-        .expect("test credential is registerable")
-}
-
+use cairn_core::internal::security::{Crossing, ObservedSafe};
+use cairn_session::agent_process::stream::TranscriptJson;
 #[test]
 fn go_html_safe_json_secret_cannot_cross_the_final_response_guard() {
     const SECRET: &str = "SYNTH-é-<>&\u{2028}\u{2029}-Q7m2Zx9-RedTeam";
@@ -49,7 +23,6 @@ fn go_html_safe_json_secret_cannot_cross_the_final_response_guard() {
 
     assert_eq!(output.content, r#"{"credential":"[REDACTED]"}"#);
 }
-
 #[test]
 fn json_stringified_secret_cannot_cross_the_final_response_guard() {
     const SECRET: &str = "SYNTH-é-😀/Q7\"m2Zx9-RedTeam";
@@ -69,46 +42,6 @@ fn json_stringified_secret_cannot_cross_the_final_response_guard() {
 
     assert_eq!(output.content, r#"{"credential":"[REDACTED]"}"#);
 }
-
-fn register_run(orch: &Orchestrator, run_id: &str) {
-    let mut processes = orch.process_state.processes.lock().unwrap();
-    let child = Arc::new(Mutex::new(None));
-    let stdin = Arc::new(Mutex::new(None));
-    let handle = RunHandle::new(child, stdin, Some(format!("sess-{run_id}")), None);
-    processes.register(run_id.to_string(), handle);
-}
-
-async fn fixture() -> (
-    tempfile::TempDir,
-    Orchestrator,
-    Mutex<HashMap<String, usize>>,
-) {
-    let (temp, orch) = common::test_orchestrator().await;
-    common::seed_bare_run(&orch, "run-1").await;
-    register_run(&orch, "run-1");
-    orch.process_state.begin_turn("run-1", "turn-1");
-    (temp, orch, Mutex::new(HashMap::new()))
-}
-
-fn write_request(target: &str, content: &str) -> McpCallbackRequest {
-    McpCallbackRequest {
-        answer_bound_ms: None,
-        thread_id: None,
-        cwd: "/tmp".to_string(),
-        run_id: Some("run-1".to_string()),
-        tool: "write".to_string(),
-        payload: serde_json::json!({
-            "changes": [{
-                "target": target,
-                "mode": "create",
-                "payload": { "content": content },
-            }],
-        }),
-        tool_use_id: None,
-        origin: None,
-    }
-}
-
 fn read_request(path: &str) -> McpCallbackRequest {
     McpCallbackRequest {
         answer_bound_ms: None,
@@ -121,9 +54,6 @@ fn read_request(path: &str) -> McpCallbackRequest {
         origin: None,
     }
 }
-
-// ── Inbound invocation crossing ───────────────────────────────────────────────
-
 #[tokio::test(flavor = "current_thread")]
 async fn a_model_write_carrying_a_registered_secret_is_refused_before_any_side_effect() {
     const SECRET: &str = "inbound-JqR7t2Vm9Xa4Zc";
@@ -162,49 +92,6 @@ async fn a_model_write_carrying_a_registered_secret_is_refused_before_any_side_e
         "the refusal must not name which secret matched"
     );
 }
-
-/// The control for the rejection tests above.
-///
-/// Without this, `!target.exists()` would pass for the boring reason that this
-/// fixture's writes never reach the filesystem at all, and the rejection tests
-/// would prove nothing. Here the *same* payload shape, differing only in that it
-/// carries no registered value, reaches the write handler and gets its change
-/// report back — so the gate, not the fixture, is what stopped the other calls.
-#[tokio::test(flavor = "current_thread")]
-async fn credential_shaped_content_that_is_not_registered_reaches_the_handler() {
-    const SECRET: &str = "unrelated-Bn9Fj3Xq7Mc5Ht";
-    let _guard = register("crossing-control", SECRET);
-    let (_temp, orch, cursors) = fixture().await;
-
-    let dir = tempfile::tempdir().unwrap();
-    let target = dir.path().join("config.yaml");
-    // Every structural heuristic fires on this, and none of them may block a
-    // legitimate authored write.
-    let content = "api_key: ${LINEAR_KEY}\nAuthorization: Bearer abcdefghijklmnop\n";
-    let request = write_request(&format!("file:{}", target.display()), content);
-
-    let output = dispatch_tool(&orch, &request, &cursors).await.into_inner();
-    assert!(
-        !output.content.contains("was refused"),
-        "structural shapes must never reject an authored write: {}",
-        output.content
-    );
-    // The handler derives the commit message the write omitted, then stops at
-    // its commit-posture check because this fixture's run has no job behind
-    // it. Reaching that check is the point: it runs after the secret gate, so
-    // the gate let the content through. Whether authored content survives the
-    // final-response guard unredacted is covered directly by
-    // `security::sanitize::tests::exact_mode_leaves_ordinary_content_alone`.
-    assert!(
-        output.content.contains("Refusing to commit"),
-        "the write handler must have run as far as its commit posture: {}",
-        output.content
-    );
-    assert!(output.content.contains(&target.display().to_string()));
-}
-
-// ── Final response crossing ───────────────────────────────────────────────────
-
 #[tokio::test(flavor = "current_thread")]
 async fn reading_a_file_that_contains_a_registered_secret_returns_it_redacted() {
     const SECRET: &str = "onread-Cv4Gm8Pk2Zx6Ly";
@@ -249,7 +136,6 @@ async fn reading_a_file_that_contains_a_registered_secret_returns_it_redacted() 
         "reading must never rewrite the file on disk"
     );
 }
-
 #[tokio::test(flavor = "current_thread")]
 async fn reminders_cross_the_final_response_guard_too() {
     const SECRET: &str = "reminder-Dq5Ns9Tj3Wb7Rf";
@@ -268,9 +154,6 @@ async fn reminders_cross_the_final_response_guard_too() {
     assert!(output.reminders[0].contains("[REDACTED]"));
     drop(guard);
 }
-
-// ── Transcript crossing ───────────────────────────────────────────────────────
-
 #[test]
 fn every_transcript_field_that_can_carry_backend_text_is_sanitized() {
     const SECRET: &str = "transcript-Ek7Uy1Io4Pa8Sd";

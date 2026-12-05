@@ -94,7 +94,7 @@ pub(crate) fn defer_codex_goal_turn(
     })
 }
 
-pub(crate) fn set_goal_objective(
+pub fn set_goal_objective(
     process_state: &AgentProcessState,
     run_id: &str,
     objective: &str,

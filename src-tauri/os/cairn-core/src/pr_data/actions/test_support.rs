@@ -51,7 +51,13 @@ pub(super) fn test_orchestrator_with_emitter(
             .build(),
     );
     (
-        Orchestrator::builder(db_state, services, config_dir).build(),
+        Orchestrator::builder(
+            db_state,
+            services,
+            config_dir,
+            crate::resource_support::testing::port(),
+        )
+        .build(),
         emitter,
     )
 }

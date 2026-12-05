@@ -24,10 +24,10 @@ use cairn_vcs::PublicationIdentity;
 /// shared constant rather than a mirror of one: the wait here and the socket
 /// ceiling `cairn-cmd` sizes above it are the same fact, and a mirror is a place
 /// for them to drift.
-pub(crate) const STORE_LOCK_TIMEOUT: Duration =
+pub const STORE_LOCK_TIMEOUT: Duration =
     Duration::from_millis(cairn_common::write_contract::WRITE_STORE_LOCK_WAIT_MS);
 
-pub(crate) async fn acquire_store_lock(
+pub async fn acquire_store_lock(
     orch: &crate::orchestrator::Orchestrator,
     store: Option<&Path>,
     class: crate::orchestrator::StoreLockClass,
@@ -759,9 +759,13 @@ mod tests {
         let search = Arc::new(SearchIndex::open_or_create(config_dir.join("search")).unwrap());
         let db_state = Arc::new(DbState::new(Arc::new(db), search));
         let services = Arc::new(TestServicesBuilder::new().build());
-        let orch =
-            crate::orchestrator::Orchestrator::builder(db_state, services, config_dir.clone())
-                .build();
+        let orch = crate::orchestrator::Orchestrator::builder(
+            db_state,
+            services,
+            config_dir.clone(),
+            crate::resource_support::testing::port(),
+        )
+        .build();
 
         // Non-`.jj` cwd: empty, so the live-checkout path is untouched.
         let plain = temp.path().join("plain");
@@ -805,7 +809,13 @@ mod tests {
         let search = Arc::new(SearchIndex::open_or_create(config_dir.join("search")).unwrap());
         let db_state = Arc::new(DbState::new(Arc::new(db), search));
         let services = Arc::new(TestServicesBuilder::new().build());
-        crate::orchestrator::Orchestrator::builder(db_state, services, config_dir).build()
+        crate::orchestrator::Orchestrator::builder(
+            db_state,
+            services,
+            config_dir,
+            crate::resource_support::testing::port(),
+        )
+        .build()
     }
 
     #[tokio::test]

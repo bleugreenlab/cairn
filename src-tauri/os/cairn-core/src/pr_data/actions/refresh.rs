@@ -377,9 +377,9 @@ pub(crate) struct UnboundFacts {
 /// and the `/pr` artifact each fetched GitHub state and ran their own `jj`
 /// probes to answer the same questions, so two readers of one pull request paid
 /// for it twice and could disagree about the answer.
-pub(crate) struct PrSnapshot {
+pub struct PrSnapshot {
     conflict_observation: Option<ConflictObservation>,
-    pub(crate) cache: PrCache,
+    pub cache: PrCache,
     /// Present only for a change with no pull request bound to it.
     pub(crate) unbound: Option<UnboundFacts>,
     pub(crate) branches: Option<(String, String)>,
@@ -853,7 +853,7 @@ impl PrSnapshot {
 /// refresh presses advances the generation once and every press joins or
 /// consumes the single flight that advance created, so the burst still costs
 /// one refresh however its requests are scheduled.
-pub(crate) async fn pr_snapshot_for_job(
+pub async fn pr_snapshot_for_job(
     orch: &Orchestrator,
     job_id: &str,
     refresh_demanded_at: Option<Instant>,
@@ -2167,9 +2167,14 @@ mod tests {
                 .with_http(http)
                 .build(),
         );
-        let orch = Orchestrator::builder(state, services, config)
-            .jj_binary_path(jj_binary)
-            .build();
+        let orch = Orchestrator::builder(
+            state,
+            services,
+            config,
+            crate::resource_support::testing::port(),
+        )
+        .jj_binary_path(jj_binary)
+        .build();
         assert_eq!(
             git_stdout(repo.path(), &["rev-parse", "main"]),
             checkout_base

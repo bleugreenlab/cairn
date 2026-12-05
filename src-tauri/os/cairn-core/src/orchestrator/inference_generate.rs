@@ -36,7 +36,7 @@ use crate::storage::{LocalDb, RowExt};
 
 /// The operator's own answers a generated draft's origin records.
 mod answers;
-pub(crate) use answers::stamp_operator_answers;
+pub use answers::stamp_operator_answers;
 pub use answers::Answerer;
 pub(crate) use lifecycle::LAST_ATTEMPT;
 
@@ -58,7 +58,7 @@ pub mod summary;
 pub const RUNNING: &str = "running";
 
 /// The latest health of every attached executor, by public name.
-pub(crate) fn executor_snapshots(orch: &Orchestrator) -> BTreeMap<String, ExecutorHealthSnapshot> {
+pub fn executor_snapshots(orch: &Orchestrator) -> BTreeMap<String, ExecutorHealthSnapshot> {
     orch.fleet
         .executor_health(crate::fleet::unix_time_ms())
         .into_iter()
@@ -67,7 +67,7 @@ pub(crate) fn executor_snapshots(orch: &Orchestrator) -> BTreeMap<String, Execut
 }
 
 /// The pool placement detects now under `key`.
-pub(crate) fn detected_pool(orch: &Orchestrator, key: &str) -> Result<Pool, String> {
+pub fn detected_pool(orch: &Orchestrator, key: &str) -> Result<Pool, String> {
     orch.fleet
         .detected_pools()
         .into_iter()
@@ -360,7 +360,7 @@ pub fn pool_facts(
 }
 
 /// The pool `pool` names, with its hardware, stated where `stated` says.
-pub(crate) fn hardware_of(
+pub fn hardware_of(
     orch: &Orchestrator,
     pool: &str,
     stated: &BTreeMap<String, StatedHardware>,
@@ -851,7 +851,7 @@ mod lifecycle;
 pub use launch::{
     issue_uri, launch, reconcile_starting, LaunchedGeneration, LAUNCH_FAILED, RECIPE, STARTING,
 };
-pub(crate) use lifecycle::{
+pub use lifecycle::{
     after_job_ended, after_operator_stop, finalize_generation, issue_resolved,
     verification_settled, withdraw_questions, RETIRED_WORKFLOW,
 };

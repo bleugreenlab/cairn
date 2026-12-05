@@ -2498,15 +2498,15 @@ impl BuildServiceDiagnosticSnapshot {
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BuildServiceStatus {
-    pub(crate) name: String,
+    pub name: String,
     /// Whether the service is enabled in settings.
-    pub(crate) enabled: bool,
+    pub enabled: bool,
     /// Whether the launch program resolves on PATH (or is an absolute path).
-    pub(crate) installed: bool,
+    pub installed: bool,
     /// Whether the full health probe currently reports the daemon healthy (live
     /// and answering a round-trip) — what the supervisor's recovery path sees, so
     /// a wedged-but-listening daemon reads as not reachable.
-    pub(crate) reachable: bool,
+    pub reachable: bool,
     /// The launch argv, templates expanded (for display).
     start: Vec<String>,
     /// The cross-worktree writable globs, templates expanded (the grant).
@@ -2520,7 +2520,7 @@ pub struct BuildServiceStatus {
     config: BuildServiceConfig,
     /// One sentence per managed root the daemon may not serve, from the
     /// supervisor's record ([`BuildServiceRuntimeDiagnostic::fitness`]).
-    pub(crate) fitness: Vec<String>,
+    pub fitness: Vec<String>,
 }
 
 /// An advisory, machine-wide reconciliation lock for one service.
@@ -3808,7 +3808,7 @@ impl Orchestrator {
     }
 
     /// Probe a captured declaration without holding the settings persistence lock.
-    pub(crate) fn build_service_statuses_from_config(
+    pub fn build_service_statuses_from_config(
         &self,
         configs: HashMap<String, BuildServiceConfig>,
     ) -> Vec<BuildServiceStatus> {
@@ -4056,7 +4056,7 @@ impl Orchestrator {
     /// One sentence per managed root this machine's compile cache may not
     /// serve. A hot read: assembled from the supervisor's record, with no
     /// settings parse, probe, or filesystem access.
-    pub(crate) fn compile_cache_fitness(&self) -> Vec<String> {
+    pub fn compile_cache_fitness(&self) -> Vec<String> {
         let Some(observed) = self.observed_compile_cache_service() else {
             return Vec::new();
         };
@@ -6094,6 +6094,7 @@ Max cache size                       50 GiB
             Arc::new(DbState::new(Arc::new(local), search)),
             Arc::new(TestServicesBuilder::new().build()),
             config_dir.to_path_buf(),
+            crate::resource_support::testing::port(),
         )
         .build()
     }
@@ -6555,6 +6556,7 @@ Max cache size                       50 GiB
             Arc::new(DbState::new(Arc::new(local), search)),
             Arc::new(TestServicesBuilder::new().with_process(spawner).build()),
             config_dir.to_path_buf(),
+            crate::resource_support::testing::port(),
         )
         .build()
     }

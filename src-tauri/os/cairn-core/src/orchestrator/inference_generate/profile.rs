@@ -28,8 +28,8 @@ use crate::execution::checkpoints::ConfirmError;
 use crate::orchestrator::inference::load_inventory;
 use crate::orchestrator::inference_control::{load_history, LoadRow};
 use crate::orchestrator::inference_verify::{load_verification, VerificationRow};
+use crate::orchestrator::inference_wording::{bytes, duration};
 use crate::orchestrator::Orchestrator;
-use crate::resources::inference::{bytes, duration};
 use crate::storage::{LocalDb, RowExt};
 
 /// The artifact a generation's agent writes once its trial passes.
@@ -803,9 +803,13 @@ requirements:
                 Arc::new(migrated_test_db(name).await),
                 Arc::new(SearchIndex::open_or_create(root.join("search.db")).unwrap()),
             ));
-            let orch =
-                Orchestrator::builder(state, Arc::new(TestServicesBuilder::new().build()), root)
-                    .build();
+            let orch = Orchestrator::builder(
+                state,
+                Arc::new(TestServicesBuilder::new().build()),
+                root,
+                crate::resource_support::testing::port(),
+            )
+            .build();
             let db = &orch.db.local;
             db.execute_script(
                 "INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w','W',1,1);

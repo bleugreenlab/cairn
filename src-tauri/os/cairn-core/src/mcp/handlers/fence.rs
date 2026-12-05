@@ -66,13 +66,13 @@ pub(crate) fn descriptor_grant(descriptor: &str) -> Option<(PathBuf, CrossingAcc
 /// Typed result of resolving the fence attached to a request. Ambient means no
 /// authenticated identity was supplied; unavailable means one was supplied but
 /// its context or policy could not be recovered.
-pub(crate) enum RunFenceResolution {
+pub enum RunFenceResolution {
     Ambient,
     Resolved(String, Fence),
     Unavailable(String),
 }
 
-pub(crate) async fn resolve_run_fence(
+pub async fn resolve_run_fence(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
 ) -> RunFenceResolution {
@@ -720,7 +720,7 @@ mod tests {
         assert_eq!(c.descriptor, normalize_command_for_descriptor("uv run -"));
         assert!(c.host_path().is_none());
 
-        let orch = super::super::permission::tests::test_orchestrator().await;
+        let orch = super::super::permission::testing::test_orchestrator().await;
         for fence in [Fence::Ask, Fence::Deny] {
             match raise_fence(&orch, "run-1", fence, &run_request(), crossing()).await {
                 FenceDecision::Deny(_) => {}
@@ -745,7 +745,7 @@ mod tests {
     /// it gets the no-path refusal, and nobody is asked.
     #[tokio::test]
     async fn an_unattributed_denial_elsewhere_is_refused_for_having_no_path_to_approve() {
-        let orch = super::super::permission::tests::test_orchestrator().await;
+        let orch = super::super::permission::testing::test_orchestrator().await;
         for reported in [
             "error: cannot open '/Users/x/.ssh/known_hosts': Permission denied",
             "fatal: Unable to create '/home/dev/project/build/index.lock': Permission denied",
@@ -804,7 +804,7 @@ mod tests {
     /// reason, under `ask` and ahead of a session grant, and nobody is asked.
     #[tokio::test]
     async fn a_denied_item_with_no_bounded_rerun_is_refused_and_asks_nobody() {
-        let orch = super::super::permission::tests::test_orchestrator().await;
+        let orch = super::super::permission::testing::test_orchestrator().await;
         run_1_in_session_a(&orch).await;
         orch.containment_grants
             .grant_crossing("session-a", "/outside/a");
@@ -857,7 +857,7 @@ mod tests {
         );
         assert_eq!(descriptor_grant("git status --short"), None);
 
-        let orch = super::super::permission::tests::test_orchestrator().await;
+        let orch = super::super::permission::testing::test_orchestrator().await;
         let grantee = Grantee::session(Some("session-a".to_string()));
         let answered = |crossing: Crossing| {
             matches!(
@@ -894,8 +894,8 @@ mod tests {
     /// `run-1` in `session-a` with no prompt filed, so a grant given to that
     /// session reaches the fence for `run-1`.
     async fn run_1_in_session_a(orch: &Orchestrator) {
-        super::super::permission::tests::seed_permission_lineage(orch).await;
-        super::super::permission::tests::seed_two_sessions(orch).await;
+        super::super::permission::testing::seed_permission_lineage(orch).await;
+        super::super::permission::testing::seed_two_sessions(orch).await;
     }
 
     fn run_request() -> McpCallbackRequest {
@@ -917,7 +917,7 @@ mod tests {
     /// git-writer refusal instead, stated as the sandbox's own record.
     #[tokio::test]
     async fn a_recovered_git_internal_path_from_a_non_git_command_is_refused_with_its_route() {
-        let orch = super::super::permission::tests::test_orchestrator().await;
+        let orch = super::super::permission::testing::test_orchestrator().await;
         let path =
             "/Users/dev/.cairn-exec/managed-objects/m/repository.git/worktrees/slot-6/index.lock";
         for command in ["uv run -", "./scripts/rename.sh"] {
@@ -955,7 +955,7 @@ mod tests {
     /// path-scoped prompt, and the stored card states the rerun's effect.
     #[tokio::test]
     async fn a_path_denial_for_an_unrecognized_command_still_prompts() {
-        let orch = super::super::permission::tests::test_orchestrator().await;
+        let orch = super::super::permission::testing::test_orchestrator().await;
         // The stored prompt references its run.
         orch.db
             .local
@@ -1056,7 +1056,7 @@ mod tests {
             ),
         ];
 
-        let orch = super::super::permission::tests::test_orchestrator().await;
+        let orch = super::super::permission::testing::test_orchestrator().await;
         // A grant cannot open the root either: the refusal precedes the check.
         run_1_in_session_a(&orch).await;
         orch.containment_grants
@@ -1084,7 +1084,7 @@ mod tests {
     #[tokio::test]
     async fn a_remote_executors_scratch_root_is_refused_by_name_too() {
         let remote = Path::new("/home/dev/.cairn-executor/scratch/lab");
-        let orch = super::super::permission::tests::test_orchestrator().await;
+        let orch = super::super::permission::testing::test_orchestrator().await;
         for fence in [Fence::Ask, Fence::Deny] {
             match raise_fence(
                 &orch,

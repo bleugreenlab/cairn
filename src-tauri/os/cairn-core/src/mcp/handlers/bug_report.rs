@@ -43,7 +43,7 @@ struct BugReportRequest {
 ///
 /// `payload_value` must contain `category` (String), `title` (String), `description` (String),
 /// and optionally `toolName` (String).
-pub(crate) async fn submit_bug_report(
+pub async fn submit_bug_report(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     payload_value: &serde_json::Value,

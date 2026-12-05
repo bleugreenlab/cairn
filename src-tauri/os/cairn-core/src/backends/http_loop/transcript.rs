@@ -126,6 +126,7 @@ mod tests {
             db_state,
             Arc::new(TestServicesBuilder::new().build()),
             config_dir,
+            crate::resource_support::testing::port(),
         )
         .build()
     }

@@ -238,7 +238,7 @@ pub(crate) struct AdoptedLane {
 /// A lane pass the runner's own restart cancelled: recorded as the runner
 /// stops, read back at boot, and cited by the pass that re-arms the lane.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Interruption {
+pub struct Interruption {
     pub(crate) check: String,
     pub(crate) platform: String,
     /// The tip the cancelled pass was attesting.
@@ -254,7 +254,7 @@ pub(crate) struct Interruption {
 
 impl Interruption {
     /// The lane and what happened to it, as a clause.
-    pub(crate) fn describe(&self) -> String {
+    pub fn describe(&self) -> String {
         format!(
             "{} on {}, whose pass on `{}` the runner restart at {} cancelled",
             self.check,
@@ -267,26 +267,26 @@ impl Interruption {
 
 /// The cadence work armed for a project right now.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct InFlight {
+pub struct InFlight {
     /// The arm still resolving the tip, if one is: its branch and when it was
     /// armed.
-    pub(crate) resolving: Option<(String, i64)>,
+    pub resolving: Option<(String, i64)>,
     /// Each lane's run, in lane order.
-    pub(crate) lanes: Vec<LaneInFlight>,
+    pub lanes: Vec<LaneInFlight>,
     /// The lanes whose passes the last restart cancelled and which the armed
     /// work re-arms, until each lane reports.
-    pub(crate) rearming: Vec<Interruption>,
+    pub rearming: Vec<Interruption>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct LaneInFlight {
-    pub(crate) check: String,
-    pub(crate) platform: String,
+pub struct LaneInFlight {
+    pub check: String,
+    pub platform: String,
     /// The tip the running attempt attests.
-    pub(crate) commit: String,
-    pub(crate) armed_at_unix_ms: i64,
+    pub commit: String,
+    pub armed_at_unix_ms: i64,
     /// Whether a successor on a newer tip is owed when it ends.
-    pub(crate) queued: bool,
+    pub queued: bool,
     pub(crate) adopted: Option<AdoptedLane>,
 }
 
@@ -295,7 +295,7 @@ pub(crate) struct LaneInFlight {
 /// flight for a minute or two after each merge and is otherwise only this.
 /// Held in memory: the boot pass reports every lane again within minutes.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct LaneOutcome {
+pub struct LaneOutcome {
     pub(crate) check: String,
     pub(crate) platform: String,
     /// The tip the attempt attested, when the pass resolved one.
@@ -371,7 +371,7 @@ enum Wake {
 }
 
 /// One line of the project overview's Main cadence section.
-pub(crate) fn render_outcome_line(outcome: &LaneOutcome, now_ms: i64) -> String {
+pub fn render_outcome_line(outcome: &LaneOutcome, now_ms: i64) -> String {
     let tip = outcome.tip.as_deref().map_or_else(
         || "an unresolved tip".to_string(),
         |tip| format!("`{}`", short_commit(tip)),
@@ -789,7 +789,7 @@ impl CadenceSlots {
 /// the tip, each lane's run, and the restart-cancelled passes they re-arm.
 /// While a lane runs the store holds no row of its for the new tip, so this is
 /// what tells "pending" from "never ran" (CAIRN-3823).
-pub(crate) fn in_flight(orch: &Orchestrator, project_id: &str) -> Option<InFlight> {
+pub fn in_flight(orch: &Orchestrator, project_id: &str) -> Option<InFlight> {
     let mut flight = orch.main_cadence.lock().unwrap().in_flight(project_id)?;
     for lane in &mut flight.lanes {
         if let Some(adopted) = &mut lane.adopted {
@@ -806,7 +806,7 @@ pub(crate) fn in_flight(orch: &Orchestrator, project_id: &str) -> Option<InFligh
 }
 
 /// The same debt clause appears on the project overview and the machine page.
-pub(crate) fn render_adopted_lane(lane: &LaneInFlight) -> Option<String> {
+pub fn render_adopted_lane(lane: &LaneInFlight) -> Option<String> {
     let adopted = lane.adopted.as_ref()?;
     let status = if adopted.awaiting_report {
         format!(
@@ -829,7 +829,7 @@ pub(crate) fn render_adopted_lane(lane: &LaneInFlight) -> Option<String> {
 
 /// Each restart streak `project_id` holds, as its incident line, in lane
 /// order: what the project overview's Main cadence section lists.
-pub(crate) fn restart_streak_lines(orch: &Orchestrator, project_id: &str) -> Vec<String> {
+pub fn restart_streak_lines(orch: &Orchestrator, project_id: &str) -> Vec<String> {
     let streaks = orch
         .main_cadence
         .lock()
@@ -845,7 +845,7 @@ pub(crate) fn restart_streak_lines(orch: &Orchestrator, project_id: &str) -> Vec
 
 /// The restart streaks whose cancelled passes ran on `executor_id`, for that
 /// machine's page: the same lines the project overview lists.
-pub(crate) fn render_machine_restart_streaks(orch: &Orchestrator, executor_id: &str) -> String {
+pub fn render_machine_restart_streaks(orch: &Orchestrator, executor_id: &str) -> String {
     let mut streaks: Vec<_> = orch
         .main_cadence
         .lock()
@@ -874,7 +874,7 @@ pub(crate) fn render_machine_restart_streaks(orch: &Orchestrator, executor_id: &
     out
 }
 
-pub(crate) fn render_machine_adoptions(orch: &Orchestrator, machine: &str) -> String {
+pub fn render_machine_adoptions(orch: &Orchestrator, machine: &str) -> String {
     let projects: BTreeSet<_> = orch
         .main_cadence
         .lock()
@@ -908,7 +908,7 @@ pub(crate) fn render_machine_adoptions(orch: &Orchestrator, machine: &str) -> St
 
 /// Each lane's last report for `project_id` since this runner started, in lane
 /// order.
-pub(crate) fn last_outcomes(orch: &Orchestrator, project_id: &str) -> Vec<LaneOutcome> {
+pub fn last_outcomes(orch: &Orchestrator, project_id: &str) -> Vec<LaneOutcome> {
     orch.main_cadence.lock().unwrap().outcomes(project_id)
 }
 
@@ -7499,6 +7499,7 @@ mod tests {
             Arc::new(crate::db::DbState::new(db.clone(), search)),
             Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             root.path().to_path_buf(),
+            crate::resource_support::testing::port(),
         )
         .build();
         let lane = linux_lane();
@@ -7801,6 +7802,7 @@ mod tests {
             Arc::new(crate::db::DbState::new(db.clone(), search)),
             Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             root.path().to_path_buf(),
+            crate::resource_support::testing::port(),
         )
         .build();
         orch.fleet.await_restart_adoptions_loaded().await;
@@ -8048,6 +8050,7 @@ mod tests {
             Arc::new(crate::db::DbState::new(db.clone(), search)),
             Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             root.path().to_path_buf(),
+            crate::resource_support::testing::port(),
         )
         .build();
         orch.fleet.await_restart_adoptions_loaded().await;
@@ -8234,6 +8237,7 @@ mod tests {
             Arc::new(crate::db::DbState::new(db.clone(), search)),
             Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             root.path().to_path_buf(),
+            crate::resource_support::testing::port(),
         )
         .build();
         let claim = adoption_claim("running");
@@ -10426,6 +10430,7 @@ mod tests {
                     .build(),
             ),
             root.path().to_path_buf(),
+            crate::resource_support::testing::port(),
         )
         .build();
         (orch, db)

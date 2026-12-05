@@ -33,7 +33,7 @@ use crate::storage::{LocalDb, RowExt};
 
 /// Whether the provider behind a job's session is alive, as this host can tell.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Liveness {
+pub enum Liveness {
     /// This host holds the session's process, parked warm between turns.
     Alive { run_id: String },
     /// This host holds the session's process and it is serving something.
@@ -149,7 +149,7 @@ pub(crate) const ADVANCING_EXECUTIONS_SQL: &str = "SELECT DISTINCT dedupe_key FR
 /// job's start while holding that lock, and would read the job as its own
 /// launch.
 #[derive(Clone)]
-pub(crate) struct WorkObserver {
+pub struct WorkObserver {
     processes: Option<Arc<ProcessState>>,
     claimed_jobs: Arc<HashSet<String>>,
     admitted_runs: Arc<HashSet<String>>,
@@ -229,13 +229,13 @@ impl WorkObserver {
     /// Read this host's launch evidence in acquisition order, then its owed
     /// advances. Admission rows and the outbox are runner-local, so they come
     /// from this host's own database whichever database the jobs live in.
-    pub(crate) async fn read(orch: &Orchestrator) -> Result<Self, String> {
+    pub async fn read(orch: &Orchestrator) -> Result<Self, String> {
         orch.work_observer_source().read().await
     }
 
     /// An observation that sees no process, no launch and no owed advance.
-    #[cfg(test)]
-    pub(crate) fn nothing() -> Self {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn nothing() -> Self {
         Self {
             processes: None,
             claimed_jobs: Arc::default(),
@@ -254,7 +254,7 @@ impl WorkObserver {
     /// Read a job's process, launch and run evidence in the caller's snapshot.
     /// A launch claim is busy work even before its run exists. Missing jobs
     /// cannot prove a caller dead.
-    pub(crate) async fn job_conn(
+    pub async fn job_conn(
         &self,
         conn: &crate::storage::TrackedConnection,
         job_id: &str,

@@ -120,6 +120,7 @@ mod tests {
             Arc::new(DbState::new(local.clone(), search)),
             Arc::new(TestServicesBuilder::new().build()),
             config_dir.clone(),
+            crate::resource_support::testing::port(),
         )
         .build();
         let created_at = chrono::Utc::now().timestamp() - 86_400;

@@ -452,7 +452,7 @@ async fn bound_conversation(
         )
     })?;
     let rendered = address.to_string();
-    let configured = crate::resources::channels::configured_conversations(orch).await;
+    let configured = orch.resources().configured_conversations(orch).await;
     match configured.iter().find(|row| row.address == rendered) {
         None => Err(SinkDrop::new(
             "undeliverable",
@@ -1257,7 +1257,7 @@ pub struct ChannelSubmission {
 /// rather than delivered, as each route produces them, so whatever the routes
 /// before a failure prepared is still the caller's to hand over -- whether the
 /// failure is an error or the caller cancelling this future at its timeout.
-pub(crate) async fn dispatch_row(
+pub async fn dispatch_row(
     orch: &Orchestrator,
     fact: &RouteFact,
     presence: Presence,
@@ -1672,26 +1672,16 @@ fn issue_payload(fields: &BTreeMap<String, Value>) -> Option<String> {
         .and_then(crate::storage::firing_snapshot)
 }
 
-#[cfg(test)]
-mod tests {
+/// Fixtures the dispatcher's tests share with the resource-surface tests in
+/// cairn-resources.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing {
     use super::*;
-    use crate::db::DbState;
-    use crate::routes::{parse_definition, FactRegistry, RouteDefinition};
-    use crate::services::testing::TestServicesBuilder;
-    use crate::storage::{migrated_test_db, SearchIndex};
-    use cairn_common::identity::{
-        Address, AppearanceEvidence, AppearanceSnapshot, AppearanceTransport, PrincipalRef,
-        VerificationMethod, VerificationRecord, VerificationStatus, VerificationStrength,
-    };
-    use std::sync::Arc;
-
-    fn definition(yaml: &str) -> RouteDefinition {
-        parse_definition(yaml, &FactRegistry::default()).expect("valid route")
-    }
+    pub use crate::routes::definition::FIXTURE_B;
 
     /// Run the route lane's body directly on a fact, through the same cached
     /// route set the worker uses.
-    async fn dispatch(
+    pub async fn dispatch(
         orch: &Orchestrator,
         fact: RouteFact,
         presence: Presence,
@@ -1706,6 +1696,150 @@ mod tests {
         dispatch_row(orch, &fact, presence, context, &routes, &mut submissions)
             .await
             .map(|()| submissions)
+    }
+
+    pub fn channel_fact(text: &str) -> RouteFact {
+        RouteFact {
+            source: "channel_message".into(),
+            identity: "inbound:1".into(),
+            fields: BTreeMap::from([
+                ("project".into(), Value::String("cairn".into())),
+                ("provider".into(), Value::String("discord".into())),
+                ("conversation".into(), Value::String("discord:1/2".into())),
+                ("bindingKind".into(), Value::String("ambient".into())),
+                ("addressed".into(), Value::Bool(false)),
+                ("target".into(), Value::String("cairn://p/cairn".into())),
+                ("text".into(), Value::String(text.into())),
+            ]),
+            origin: None,
+            summary: Some(text.into()),
+            route_provenance: None,
+        }
+    }
+
+    /// Log `fact` as the worker would find it, in `project_id`, and return the
+    /// row's id and the URI dispatch binds as `event`.
+    pub async fn logged(
+        orch: &Orchestrator,
+        fact: &RouteFact,
+        project_id: Option<&str>,
+    ) -> (i64, String) {
+        let id = crate::storage::insert_fact(
+            &orch.db.local,
+            crate::storage::NewFact {
+                project_id: project_id.map(str::to_owned),
+                source: fact.source.clone(),
+                identity: fact.identity.clone(),
+                record_ref: "cairn://p/cairn/42".into(),
+                record_id: None,
+                fields_json: serde_json::to_string(&fact.fields).unwrap(),
+                summary: fact.summary.clone(),
+                presence: "away".into(),
+                actor_job_id: None,
+                origin_principal_json: None,
+                origin_appearance_json: None,
+                route_provenance: None,
+                minted_at: 1,
+            },
+            crate::storage::LogDedupe::Unique,
+        )
+        .await
+        .unwrap()
+        .expect("a fresh row");
+        let row = crate::storage::get_fact(&orch.db.local, id)
+            .await
+            .unwrap()
+            .unwrap();
+        (id, crate::routes::event_uri(orch, &row).await)
+    }
+
+    pub fn at_event<'a>(project_id: Option<&'a str>, id: i64, uri: &'a str) -> RouteContext<'a> {
+        RouteContext {
+            project_id,
+            project_path: None,
+            event: Some(LoggedEvent { id, uri }),
+        }
+    }
+
+    pub const PROJECT_FIXTURE: &str =
+        "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w', 'W', 1, 1);
+             INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+               VALUES('p', 'w', 'Cairn', 'cairn', '/tmp/cairn', 1, 1);
+             INSERT INTO issues(id, project_id, number, title, status, created_at, updated_at)
+               VALUES('i', 'p', 42, 'Target', 'active', 1, 1);";
+
+    /// A workspace whose one decision offer is a native Decisions server
+    /// answering from `replies`, with the project, issues 12, 34 and 42, and
+    /// `routes` installed. Selection, the call, and admission all run for real.
+    pub async fn deciding_workspace(
+        replies: Vec<Value>,
+        routes: &[(&str, &str)],
+    ) -> (
+        Orchestrator,
+        std::sync::Arc<crate::orchestrator::decide_fixtures::Scripted>,
+    ) {
+        let (orch, scripted, _) = crate::orchestrator::decide_fixtures::workspace_with_server(
+            crate::credentials::CustomProtocol::Decisions,
+            Some("gateway-key"),
+            "typesafe-ai/jev",
+            replies,
+        )
+        .await;
+        std::fs::create_dir_all(orch.config_dir.join("routes")).unwrap();
+        for (name, body) in routes {
+            std::fs::write(orch.config_dir.join(format!("routes/{name}.yaml")), body).unwrap();
+        }
+        orch.db.local.execute_batch(PROJECT_FIXTURE).await.unwrap();
+        orch.db
+            .local
+            .execute_batch(
+                "INSERT INTO issues(id, project_id, number, title, status, created_at, updated_at)
+                   VALUES('i12', 'p', 12, 'Twelve', 'active', 1, 1), ('i34', 'p', 34, 'Thirty-four', 'active', 1, 1);",
+            )
+            .await
+            .unwrap();
+        (orch, scripted)
+    }
+
+    pub fn choice_reply(name: &str, choice: &str, probabilities: &[(&str, f64)]) -> Value {
+        serde_json::json!({
+            "model": "typesafe-ai/jev",
+            "answers": [{
+                "type": "choice", "name": name, "choice": choice,
+                "probabilities": probabilities.iter().map(|(value, probability)| serde_json::json!({"value": value, "probability": probability})).collect::<Vec<_>>()
+            }],
+            "usage": {"input_tokens": 30, "output_tokens": 0}
+        })
+    }
+
+    pub fn in_project() -> RouteContext<'static> {
+        RouteContext {
+            project_id: Some("p"),
+            project_path: None,
+            event: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::{
+        at_event, channel_fact, choice_reply, deciding_workspace, dispatch, in_project, logged,
+        PROJECT_FIXTURE,
+    };
+    use super::*;
+    use crate::db::DbState;
+    use crate::routes::{parse_definition, FactRegistry, RouteDefinition};
+    use crate::services::testing::TestServicesBuilder;
+    use crate::storage::{migrated_test_db, SearchIndex};
+    use cairn_common::identity::{
+        Address, AppearanceEvidence, AppearanceSnapshot, AppearanceTransport, PrincipalRef,
+        VerificationMethod, VerificationRecord, VerificationStatus, VerificationStrength,
+    };
+    use std::sync::Arc;
+
+    fn definition(yaml: &str) -> RouteDefinition {
+        parse_definition(yaml, &FactRegistry::default()).expect("valid route")
     }
 
     fn attention_fact(text: &str) -> RouteFact {
@@ -1838,25 +1972,6 @@ mod tests {
             pick: pick.into(),
             confidence: Some(confidence),
             probabilities: vec![],
-        }
-    }
-
-    fn channel_fact(text: &str) -> RouteFact {
-        RouteFact {
-            source: "channel_message".into(),
-            identity: "inbound:1".into(),
-            fields: BTreeMap::from([
-                ("project".into(), Value::String("cairn".into())),
-                ("provider".into(), Value::String("discord".into())),
-                ("conversation".into(), Value::String("discord:1/2".into())),
-                ("bindingKind".into(), Value::String("ambient".into())),
-                ("addressed".into(), Value::Bool(false)),
-                ("target".into(), Value::String("cairn://p/cairn".into())),
-                ("text".into(), Value::String(text.into())),
-            ]),
-            origin: None,
-            summary: Some(text.into()),
-            route_provenance: None,
         }
     }
 
@@ -2187,17 +2302,11 @@ mod tests {
             Arc::new(DbState::new(db.clone(), search)),
             Arc::new(TestServicesBuilder::new().build()),
             config,
+            crate::resource_support::testing::port(),
         )
         .build();
         (orch, db)
     }
-
-    const PROJECT_FIXTURE: &str =
-        "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w', 'W', 1, 1);
-             INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
-               VALUES('p', 'w', 'Cairn', 'cairn', '/tmp/cairn', 1, 1);
-             INSERT INTO issues(id, project_id, number, title, status, created_at, updated_at)
-               VALUES('i', 'p', 42, 'Target', 'active', 1, 1);";
 
     fn message_route(name: &str, extra: &str) -> String {
         format!("name: {name}\ndescription: Routes a thread update into an issue stream\nnodes:\n  - id: thread\n    type: trigger\n    when: {{ fact: attention }}\n  - id: stream\n    type: sink\n    sink: {{ kind: message, target: 'cairn://p/cairn/42' }}\nedges:\n  - {{ from: thread, to: stream }}\n{extra}")
@@ -2550,50 +2659,6 @@ mod tests {
                 assert_eq!(firings[0].error.as_deref(), Some("text"));
                 assert_eq!(firings[0].payload_text, None);
             }
-        }
-    }
-
-    /// Log `fact` as the worker would find it, in `project_id`, and return the
-    /// row's id and the URI dispatch binds as `event`.
-    async fn logged(
-        orch: &Orchestrator,
-        fact: &RouteFact,
-        project_id: Option<&str>,
-    ) -> (i64, String) {
-        let id = crate::storage::insert_fact(
-            &orch.db.local,
-            crate::storage::NewFact {
-                project_id: project_id.map(str::to_owned),
-                source: fact.source.clone(),
-                identity: fact.identity.clone(),
-                record_ref: "cairn://p/cairn/42".into(),
-                record_id: None,
-                fields_json: serde_json::to_string(&fact.fields).unwrap(),
-                summary: fact.summary.clone(),
-                presence: "away".into(),
-                actor_job_id: None,
-                origin_principal_json: None,
-                origin_appearance_json: None,
-                route_provenance: None,
-                minted_at: 1,
-            },
-            crate::storage::LogDedupe::Unique,
-        )
-        .await
-        .unwrap()
-        .expect("a fresh row");
-        let row = crate::storage::get_fact(&orch.db.local, id)
-            .await
-            .unwrap()
-            .unwrap();
-        (id, crate::routes::event_uri(orch, &row).await)
-    }
-
-    fn at_event<'a>(project_id: Option<&'a str>, id: i64, uri: &'a str) -> RouteContext<'a> {
-        RouteContext {
-            project_id,
-            project_path: None,
-            event: Some(LoggedEvent { id, uri }),
         }
     }
 
@@ -3167,58 +3232,6 @@ mod tests {
 
     /* ------------------------------------------- decisions, end to end */
 
-    /// A workspace whose one decision offer is a native Decisions server
-    /// answering from `replies`, with the project, issues 12, 34 and 42, and
-    /// `routes` installed. Selection, the call, and admission all run for real.
-    async fn deciding_workspace(
-        replies: Vec<Value>,
-        routes: &[(&str, &str)],
-    ) -> (
-        Orchestrator,
-        Arc<crate::orchestrator::decide_fixtures::Scripted>,
-    ) {
-        let (orch, scripted, _) = crate::orchestrator::decide_fixtures::workspace_with_server(
-            crate::credentials::CustomProtocol::Decisions,
-            Some("gateway-key"),
-            "typesafe-ai/jev",
-            replies,
-        )
-        .await;
-        std::fs::create_dir_all(orch.config_dir.join("routes")).unwrap();
-        for (name, body) in routes {
-            std::fs::write(orch.config_dir.join(format!("routes/{name}.yaml")), body).unwrap();
-        }
-        orch.db.local.execute_batch(PROJECT_FIXTURE).await.unwrap();
-        orch.db
-            .local
-            .execute_batch(
-                "INSERT INTO issues(id, project_id, number, title, status, created_at, updated_at)
-                   VALUES('i12', 'p', 12, 'Twelve', 'active', 1, 1), ('i34', 'p', 34, 'Thirty-four', 'active', 1, 1);",
-            )
-            .await
-            .unwrap();
-        (orch, scripted)
-    }
-
-    fn choice_reply(name: &str, choice: &str, probabilities: &[(&str, f64)]) -> Value {
-        serde_json::json!({
-            "model": "typesafe-ai/jev",
-            "answers": [{
-                "type": "choice", "name": name, "choice": choice,
-                "probabilities": probabilities.iter().map(|(value, probability)| serde_json::json!({"value": value, "probability": probability})).collect::<Vec<_>>()
-            }],
-            "usage": {"input_tokens": 30, "output_tokens": 0}
-        })
-    }
-
-    fn in_project() -> RouteContext<'static> {
-        RouteContext {
-            project_id: Some("p"),
-            project_path: None,
-            event: None,
-        }
-    }
-
     async fn issue_messages(orch: &Orchestrator, number: i32) -> Option<String> {
         orch.db
             .local
@@ -3309,220 +3322,6 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("\"outcome\":\"refused\""));
-    }
-
-    /// Fixture B (4896's shape): two chartered threads admitted by top-k, so
-    /// the deliver sink fans out to both thread URIs while the bound
-    /// acknowledgement goes to its conversation exactly once.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn fixture_b_fans_out_to_each_admitted_thread_and_acknowledges_once() {
-        let (orch, server) = deciding_workspace(
-            vec![choice_reply(
-                "thread",
-                "devops",
-                &[("devops", 0.5), ("docs", 0.4), ("ui", 0.1)],
-            )],
-            &[("ambient", crate::routes::definition::FIXTURE_B)],
-        )
-        .await;
-        orch.db
-            .local
-            .execute_batch(
-                "INSERT INTO threads(id, project_id, name, jurisdiction, status, attention, created_at, updated_at) VALUES
-                   ('t-devops', 'p', 'devops', 'How the project builds and ships.', 'active', 'none', 1, 1),
-                   ('t-docs', 'p', 'docs', 'The documentation.', 'active', 'none', 1, 1),
-                   ('t-ui', 'p', 'ui', 'The interface.', 'active', 'none', 1, 1),
-                   ('t-closed', 'p', 'old', 'Retired.', 'closed', 'none', 1, 1);",
-            )
-            .await
-            .unwrap();
-        // Merged into the settings the provider was saved in, not written
-        // over them, so the decision offer survives.
-        let mut settings = crate::config::settings::load_settings(&orch.config_dir);
-        settings.channels.discord.enabled = true;
-        crate::config::settings::save_settings(&orch.config_dir, &settings).unwrap();
-        assert!(crate::channels::ledger::bind_target(
-            &orch.db.local,
-            "discord",
-            "discord:1/2",
-            "cairn://p/cairn",
-            crate::channels::bindings::BindingKind::Ambient,
-            crate::channels::bindings::MESSAGE_CLASS_AGENT_TEXT,
-            1,
-        )
-        .await
-        .unwrap());
-
-        let submissions = dispatch(
-            &orch,
-            channel_fact("who owns the release?"),
-            Presence::Away,
-            in_project(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(server.calls(), 1);
-        let destinations: Vec<String> = submissions
-            .iter()
-            .map(|submission| {
-                submission
-                    .destination
-                    .as_ref()
-                    .map(ToString::to_string)
-                    .unwrap_or_default()
-            })
-            .collect();
-        assert_eq!(
-            destinations,
-            ["discord:1/2"],
-            "exactly one acknowledgement, to the bound conversation"
-        );
-        let firings =
-            crate::storage::list_route_firings(&orch.db.local, "workspace", "ambient", 20)
-                .await
-                .unwrap();
-        let mut delivered: Vec<(&str, &str)> = firings
-            .iter()
-            .filter(|firing| firing.sink_kind == "message")
-            .map(|firing| {
-                (
-                    firing.status.as_str(),
-                    firing.sink_ref.as_deref().unwrap_or_default(),
-                )
-            })
-            .collect();
-        delivered.sort();
-        assert_eq!(
-            delivered,
-            [
-                ("fired", "cairn://p/cairn/devops"),
-                ("fired", "cairn://p/cairn/docs")
-            ],
-            "{firings:?}"
-        );
-        for firing in firings
-            .iter()
-            .filter(|firing| firing.sink_kind == "message")
-        {
-            let record = firing.transforms_json.as_deref().unwrap();
-            assert!(
-                record.contains(&format!(
-                    "\"revision\":\"{}\"",
-                    crate::routes::decision::revision("How the project builds and ships.")
-                )),
-                "each delivery journals the options' revisions: {record}"
-            );
-        }
-        let thread_messages = orch
-            .db
-            .local
-            .query_opt_i64(
-                "SELECT COUNT(*) FROM messages WHERE channel_type = 'thread' AND sender_name = 'route:ambient'",
-                (),
-            )
-            .await
-            .unwrap();
-        assert_eq!(thread_messages, Some(2));
-    }
-
-    /// A top-k fan-out delivers one body to each admitted thread, and every
-    /// copy names the same row: the event is the correlation key, not the
-    /// per-address firing.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_fan_out_carries_one_event_to_every_address() {
-        let route = crate::routes::definition::FIXTURE_B.replace(
-            "target: { field: answers.thread.addresses } }",
-            "target: { field: answers.thread.addresses }, body: 'Re {{event}}' }",
-        );
-        assert_ne!(route, crate::routes::definition::FIXTURE_B);
-        let (orch, _) = deciding_workspace(
-            vec![choice_reply(
-                "thread",
-                "devops",
-                &[("devops", 0.5), ("docs", 0.4), ("ui", 0.1)],
-            )],
-            &[("ambient", &route)],
-        )
-        .await;
-        orch.db
-            .local
-            .execute_batch(
-                "INSERT INTO threads(id, project_id, name, jurisdiction, status, attention, created_at, updated_at) VALUES
-                   ('t-devops', 'p', 'devops', 'How the project builds and ships.', 'active', 'none', 1, 1),
-                   ('t-docs', 'p', 'docs', 'The documentation.', 'active', 'none', 1, 1),
-                   ('t-ui', 'p', 'ui', 'The interface.', 'active', 'none', 1, 1);",
-            )
-            .await
-            .unwrap();
-        let fact = channel_fact("who owns the release?");
-        let (id, uri) = logged(&orch, &fact, Some("p")).await;
-
-        dispatch(&orch, fact, Presence::Away, at_event(Some("p"), id, &uri))
-            .await
-            .unwrap();
-
-        let delivered = orch
-            .db
-            .local
-            .query_all(
-                "SELECT content FROM messages WHERE channel_type = 'thread' AND sender_name = 'route:ambient'",
-                (),
-                |row| crate::storage::RowExt::text(row, 0),
-            )
-            .await
-            .unwrap();
-        assert_eq!(delivered, vec![format!("Re {uri}"); 2]);
-        let firings: Vec<_> = crate::storage::list_firings_for_fact(&orch.db.local, id)
-            .await
-            .unwrap()
-            .into_iter()
-            .filter(|firing| firing.sink_kind == "message")
-            .collect();
-        let mut addresses: Vec<_> = firings
-            .iter()
-            .map(|firing| {
-                assert_eq!(firing.status, "fired");
-                assert_eq!(
-                    firing.payload_text.as_deref(),
-                    Some(format!("Re {uri}").as_str())
-                );
-                firing.sink_ref.clone().unwrap_or_default()
-            })
-            .collect();
-        addresses.sort();
-        assert_eq!(
-            addresses,
-            ["cairn://p/cairn/devops", "cairn://p/cairn/docs"]
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_bound_conversation_that_is_not_configured_is_dropped_as_undeliverable() {
-        let route = "name: ack\ndescription: acknowledge in the conversation\nnodes:\n  - { id: inbound, type: trigger, when: { fact: channel_message } }\n  - { id: ack, type: sink, sink: { kind: channel, destination: { field: conversation } } }\nedges:\n  - { from: inbound, to: ack }\n";
-        let (orch, _) = deciding_workspace(vec![], &[("ack", route)]).await;
-        let submissions = dispatch(&orch, channel_fact("hi"), Presence::Away, in_project())
-            .await
-            .unwrap();
-        assert!(submissions.is_empty());
-        let firings = crate::storage::list_route_firings(&orch.db.local, "workspace", "ack", 5)
-            .await
-            .unwrap();
-        let [row] = firings.as_slice() else {
-            panic!("one row: {firings:?}");
-        };
-        assert_eq!(
-            (
-                row.status.as_str(),
-                row.drop_reason.as_deref(),
-                row.sink_ref.as_deref()
-            ),
-            ("dropped", Some("undeliverable"), Some("discord:1/2"))
-        );
-        assert!(row
-            .error
-            .as_deref()
-            .unwrap()
-            .contains("not a configured conversation"));
     }
 
     #[tokio::test(flavor = "multi_thread")]

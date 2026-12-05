@@ -1898,7 +1898,7 @@ mod tests {
     use cairn_config::library::{LibraryRoots, Origin};
 
     async fn pending_filing(
-        env: &crate::execution::gates::sweep::tests::Env,
+        env: &crate::execution::gates::sweep::testing::Env,
         id: &str,
         intent: LaunchIntent,
         held: bool,
@@ -1940,7 +1940,7 @@ mod tests {
         .await
     }
 
-    async fn pending_state(env: &crate::execution::gates::sweep::tests::Env, id: &str) -> String {
+    async fn pending_state(env: &crate::execution::gates::sweep::testing::Env, id: &str) -> String {
         env.db
             .query_opt_text(
                 "SELECT lifecycle FROM executions WHERE id = ?1",
@@ -1953,7 +1953,7 @@ mod tests {
 
     #[tokio::test]
     async fn pending_succession_immediate_filing_replaces_a_held_attempt() {
-        use crate::execution::gates::sweep::tests::{count, env};
+        use crate::execution::gates::sweep::testing::{count, env};
         let env = env("pending-immediate.db").await;
         pending_filing(&env, "held-a", LaunchIntent::NewAttempt, true)
             .await
@@ -1987,7 +1987,7 @@ mod tests {
 
     #[tokio::test]
     async fn pending_succession_concurrent_authored_holds_have_one_winner() {
-        use crate::execution::gates::sweep::tests::{count, env};
+        use crate::execution::gates::sweep::testing::{count, env};
         let env = env("pending-concurrent.db").await;
         let (a, b) = tokio::join!(
             pending_filing(&env, "held-a", LaunchIntent::NewAttempt, true),
@@ -2024,7 +2024,7 @@ mod tests {
 
     #[tokio::test]
     async fn pending_succession_failed_insert_rolls_back_the_fence_and_audit() {
-        use crate::execution::gates::sweep::tests::{count, env};
+        use crate::execution::gates::sweep::testing::{count, env};
         let env = env("pending-rollback.db").await;
         pending_filing(&env, "held-a", LaunchIntent::NewAttempt, true)
             .await
@@ -2069,16 +2069,16 @@ mod tests {
 
     #[tokio::test]
     async fn pending_succession_parallel_and_automatic_do_not_replace_pending() {
-        use crate::execution::gates::sweep::tests::{count, env};
+        use crate::execution::gates::sweep::testing::{count, env};
         let env = env("pending-independent.db").await;
-        crate::execution::gates::sweep::tests::file(
+        crate::execution::gates::sweep::testing::file(
             &env,
             2,
             serde_json::json!([{"fact":"issue_resolution","issue":"cairn://p/prj/1","resolution":"merged"}]),
         )
         .await
         .unwrap();
-        let held = crate::execution::gates::sweep::tests::execution(&env, 2)
+        let held = crate::execution::gates::sweep::testing::execution(&env, 2)
             .await
             .0;
         let parallel = pending_filing(&env, "parallel", LaunchIntent::ParallelAlternative, true)
@@ -2460,8 +2460,13 @@ mod tests {
         );
         let dbs = Arc::new(crate::db::DbState::new(local, index));
         let services = Arc::new(crate::services::testing::TestServicesBuilder::new().build());
-        let orch = crate::orchestrator::OrchestratorBuilder::new(dbs, services, config_dir.clone())
-            .build();
+        let orch = crate::orchestrator::OrchestratorBuilder::new(
+            dbs,
+            services,
+            config_dir.clone(),
+            crate::resource_support::testing::port(),
+        )
+        .build();
 
         let snapshot_of = |reference: &str| {
             let recipe = get_selected_recipe(&config_dir, &project_dir, "p", reference)?;

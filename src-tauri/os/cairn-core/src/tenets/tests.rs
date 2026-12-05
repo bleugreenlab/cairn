@@ -1,117 +1,33 @@
-use cairn_common::identity::PrincipalRef;
+//! Tenet storage and policy, tested without the resource surface. Tests that
+//! read a tenet back through `cairn://` (errata, dismissals) live in
+//! cairn-resources' `tests/main/from_core/tenets.rs`.
 
+pub use super::testing::*;
 use super::*;
 use crate::mcp::handlers::run_context::AuthenticatedAgent;
 use crate::services::testing::CapturingEmitter;
-use crate::storage::LocalDb;
-
-const PROJECT: &str = "p";
-const DESIGN: &str = "t-design";
+use cairn_common::identity::PrincipalRef;
 const CHANNELS: &str = "t-channels";
-
-async fn fixture(name: &str) -> LocalDb {
-    let db = crate::storage::migrated_test_db(name).await;
-    db.execute_script(
-        "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
-           VALUES ('p', 'default', 'P', 'prj', '/tmp/p', 1, 1);
-         INSERT INTO threads (id, project_id, name, status, attention, created_at, updated_at)
-           VALUES ('t-design', 'p', 'design', 'active', 'none', 1, 1);
-         INSERT INTO threads (id, project_id, name, status, attention, created_at, updated_at)
-           VALUES ('t-channels', 'p', 'channels', 'active', 'none', 1, 1);
-         INSERT INTO jobs (id, thread_id, project_id, node_name, agent_config_id, status, created_at, updated_at, uri_segment)
-           VALUES ('j-design', 't-design', 'p', 'thread', 'thread', 'running', 1, 1, 'thread');
-         INSERT INTO jobs (id, thread_id, parent_job_id, project_id, node_name, status, created_at, updated_at, uri_segment)
-           VALUES ('j-design-task', 't-design', 'j-design', 'p', 'Explore', 'running', 1, 1, 'explore');
-         INSERT INTO issues (id, project_id, number, title, status, created_at, updated_at)
-           VALUES ('i', 'p', 7, 'T', 'active', 1, 1);
-         INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq)
-           VALUES ('e', 'planbuild', 'i', 'p', 'running', 1, 1);
-         INSERT INTO jobs (id, execution_id, issue_id, project_id, node_name, status, created_at, updated_at, uri_segment)
-           VALUES ('j-builder', 'e', 'i', 'p', 'Builder', 'running', 1, 1, 'builder');",
-    )
-    .await
-    .unwrap();
-    db
-}
-
-fn proposer(thread_id: &str, name: &str) -> Proposer {
-    Proposer {
-        project_id: PROJECT.into(),
-        thread_id: thread_id.into(),
-        principal: PrincipalRef::Agent {
-            node: format!("cairn://p/prj/{name}"),
-            run_id: Some("run-1".into()),
-        },
-    }
-}
-
-fn design() -> Proposer {
-    proposer(DESIGN, "design")
-}
-
-fn proposal(statement: &str) -> Proposal {
-    Proposal {
-        statement: statement.into(),
-        rationale: None,
-        supersedes: Vec::new(),
-        origin: TenetOrigin::Standing,
-    }
-}
-
 fn with_rationale(statement: &str, rationale: &str) -> Proposal {
     Proposal {
         rationale: Some(rationale.into()),
         ..proposal(statement)
     }
 }
-
 fn successor(statement: &str, supersedes: i64) -> Proposal {
     successors(statement, &[supersedes])
 }
-
 fn successors(statement: &str, supersedes: &[i64]) -> Proposal {
     Proposal {
         supersedes: supersedes.to_vec(),
         ..proposal(statement)
     }
 }
-
-fn human() -> PrincipalRef {
-    PrincipalRef::Human {
-        issuer: "https://auth.example".into(),
-        subject: "alice".into(),
-        organization: None,
-    }
-}
-
 fn machine() -> PrincipalRef {
     PrincipalRef::Machine {
         device_id: "dev42".into(),
     }
 }
-
-fn by(verdict: Verdict, principal: PrincipalRef) -> Answer {
-    Answer {
-        verdict,
-        comment: None,
-        principal,
-    }
-}
-
-async fn propose_ok(db: &LocalDb, who: &Proposer, proposal: Proposal) -> TenetRow {
-    propose(db, &CapturingEmitter::new(), 10, who, proposal)
-        .await
-        .unwrap()
-}
-
-async fn answer_with(db: &LocalDb, number: i64, answer: Answer) -> Result<Answered, String> {
-    super::answer(db, &CapturingEmitter::new(), 20, PROJECT, number, answer).await
-}
-
-async fn view(db: &LocalDb, number: i64) -> TenetView {
-    get(db, PROJECT, number).await.unwrap().unwrap()
-}
-
 /// Numbers are allocated inside the insert's own transaction, so proposals
 /// racing each other still take distinct, gapless numbers. Looped, from OS
 /// threads.
@@ -159,7 +75,6 @@ fn concurrent_proposals_take_distinct_gapless_numbers() {
             .all(|event| event["table"] == "tenets"));
     }
 }
-
 #[tokio::test]
 async fn a_proposal_is_refused_when_its_statement_is_blank_or_too_long() {
     let db = fixture("tenets-validation.db").await;
@@ -186,7 +101,6 @@ async fn a_proposal_is_refused_when_its_statement_is_blank_or_too_long() {
     );
     assert_eq!(pending_count(&db, PROJECT).await.unwrap(), 0);
 }
-
 /// A statement at the cap with a rationale at its bound is accepted, and both
 /// read back; a blank rationale is no rationale.
 #[tokio::test]
@@ -211,7 +125,6 @@ async fn a_statement_and_rationale_at_their_caps_are_proposed_and_read_back() {
     let bare = propose_ok(&db, &design(), with_rationale("Bare.", "   ")).await;
     assert_eq!(bare.rationale, None);
 }
-
 #[tokio::test]
 async fn yes_approves_the_statement_and_records_the_signed_in_person() {
     let db = fixture("tenets-yes.db").await;
@@ -244,7 +157,6 @@ async fn yes_approves_the_statement_and_records_the_signed_in_person() {
     assert_eq!(json["statement"], "X is done via Y, not Z.");
     assert_eq!(json["verdict"], "yes");
 }
-
 #[tokio::test]
 async fn your_call_approves_and_a_desktop_answer_records_its_device() {
     let db = fixture("tenets-your-call.db").await;
@@ -259,7 +171,6 @@ async fn your_call_approves_and_a_desktop_answer_records_its_device() {
     let view = view(&db, tenet.number).await;
     assert_eq!(view.thread_your_calls, 1);
 }
-
 #[tokio::test]
 async fn agents_cannot_answer_and_a_verdict_is_given_once() {
     let db = fixture("tenets-answer-refusals.db").await;
@@ -285,7 +196,6 @@ async fn agents_cannot_answer_and_a_verdict_is_given_once() {
         .await
         .unwrap_err();
 }
-
 #[tokio::test]
 async fn only_the_proposing_thread_withdraws_and_only_before_a_verdict() {
     let db = fixture("tenets-withdraw.db").await;
@@ -315,168 +225,7 @@ async fn only_the_proposing_thread_withdraws_and_only_before_a_verdict() {
         .await
         .unwrap_err();
 }
-
-/// An erratum corrects the rationale beneath an approved tenet without
-/// touching what the operator ruled on, and only the proposing thread writes
-/// one.
-#[tokio::test]
-async fn an_erratum_reads_beneath_the_rationale_and_leaves_the_verdict_alone() {
-    let db = fixture("tenets-erratum.db").await;
-    let emitter = CapturingEmitter::new();
-    let tenet = propose_ok(
-        &db,
-        &design(),
-        with_rationale("Measurements run on a schedule.", "Tracked in cairn/8247."),
-    )
-    .await;
-    answer_with(&db, tenet.number, by(Verdict::Yes, human()))
-        .await
-        .unwrap();
-    let before = view(&db, tenet.number).await;
-
-    let channels = proposer(CHANNELS, "channels");
-    let refused = append_erratum(
-        &db,
-        &emitter,
-        40,
-        PROJECT,
-        tenet.number,
-        CHANNELS,
-        &channels.principal,
-        "It is cairn/8248.",
-    )
-    .await
-    .unwrap_err();
-    assert!(refused.contains("prj/design"), "names who can: {refused}");
-    assert_eq!(
-        append_erratum(
-            &db,
-            &emitter,
-            40,
-            PROJECT,
-            tenet.number,
-            DESIGN,
-            &design().principal,
-            "  "
-        )
-        .await
-        .unwrap_err(),
-        EMPTY_ERRATUM_REFUSAL
-    );
-
-    append_erratum(
-        &db,
-        &emitter,
-        50,
-        PROJECT,
-        tenet.number,
-        DESIGN,
-        &design().principal,
-        "The scheduled-measurement issue is cairn/8248, not cairn/8247.",
-    )
-    .await
-    .unwrap();
-
-    let after = view(&db, tenet.number).await;
-    assert_eq!(
-        after.row, before.row,
-        "statement, rationale, verdict and row untouched"
-    );
-    assert_eq!(
-        after.errata,
-        vec![TenetErratum {
-            at: 50,
-            by_thread_id: DESIGN.into(),
-            by: "prj/design".into(),
-            text: "The scheduled-measurement issue is cairn/8248, not cairn/8247.".into(),
-        }]
-    );
-
-    let read = crate::resources::tenets::read_entity(&db, "prj", "1", &[]).await;
-    let at = |needle: &str| {
-        read.find(needle)
-            .unwrap_or_else(|| panic!("{needle} in {read}"))
-    };
-    assert!(at("## Rationale") < at("## Errata") && at("## Errata") < at("## Verdict"));
-    assert!(read
-        .contains("- The scheduled-measurement issue is cairn/8248, not cairn/8247. (prj/design,"));
-    assert!(read.contains("Approved: yes"));
-}
-
-/// 2026-11-03 12:00 UTC.
-const NOV_3: i64 = 1_793_707_200;
 const STILL_PRIVATE: &str = "conditional tenet; the repo is still private";
-
-/// Record `sign` evidence on tenet `number` from `source`, as the judge does.
-async fn judged(db: &LocalDb, number: i64, source: &str, sign: &str, confidence: f64) {
-    let tenet_id = view(db, number).await.row.id;
-    let event = format!("event-{source}");
-    db.execute(
-        "INSERT INTO tenet_evidence_events (id, project_id, source_uri, source_kind, dedupe_key,
-             owner_device_id, text, state, created_at)
-         VALUES (?1, 'p', ?2, 'issue_resolution', ?1, 'device', 'work', 'done', 1)",
-        cairn_db::turso::params![event.as_str(), source],
-    )
-    .await
-    .unwrap();
-    db.execute(
-        "INSERT INTO tenet_evidence (id, project_id, tenet_id, event_id, source_uri, sign,
-             confidence, measured_by, model, owner_device_id, evaluated_at)
-         VALUES (?1, 'p', ?2, ?3, ?4, ?5, ?6, 'native', 'm', 'device', ?7)",
-        cairn_db::turso::params![
-            format!("evidence-{source}"),
-            tenet_id.as_str(),
-            event.as_str(),
-            source,
-            sign,
-            confidence,
-            NOV_3
-        ],
-    )
-    .await
-    .unwrap();
-}
-
-/// An approved #1 with two contradictions and one support.
-async fn judged_tenet(name: &str) -> LocalDb {
-    let db = fixture(name).await;
-    let tenet = propose_ok(
-        &db,
-        &design(),
-        proposal("If the repo opens, the mirror guard retires."),
-    )
-    .await;
-    answer_with(&db, tenet.number, by(Verdict::Yes, human()))
-        .await
-        .unwrap();
-    judged(&db, 1, "cairn://p/prj/5314", "contradicts", 0.71).await;
-    judged(&db, 1, "cairn://p/prj/5984", "contradicts", 0.70).await;
-    judged(&db, 1, "cairn://p/prj/4801", "supports", 0.9).await;
-    db
-}
-
-async fn dismiss_as(
-    db: &LocalDb,
-    number: i64,
-    thread: &str,
-    source: &str,
-    reason: &str,
-) -> Result<evidence::Dismissed, String> {
-    evidence::dismiss(
-        db,
-        &CapturingEmitter::new(),
-        NOV_3,
-        PROJECT,
-        number,
-        thread,
-        evidence::Dismissal {
-            source_uri: source.into(),
-            reason: reason.into(),
-        },
-    )
-    .await
-}
-
 #[tokio::test]
 async fn only_the_proposing_thread_dismisses_evidence_once_and_with_a_reason() {
     let db = judged_tenet("tenets-dismiss.db").await;
@@ -551,52 +300,6 @@ async fn only_the_proposing_thread_dismisses_evidence_once_and_with_a_reason() {
         .unwrap();
     assert_eq!(support.sign, "supports");
 }
-
-#[tokio::test]
-async fn a_dismissed_row_reads_with_who_dismissed_it_when_and_why() {
-    let db = judged_tenet("tenets-dismiss-read.db").await;
-    dismiss_as(
-        &db,
-        1,
-        DESIGN,
-        "cairn://p/prj/5984",
-        "conditional tenet;\nthe repo is still private",
-    )
-    .await
-    .unwrap();
-
-    let json = crate::resources::tenets::read_entity(
-        &db,
-        "prj",
-        "1",
-        &[cairn_common::query::QueryParam {
-            key: "format".into(),
-            value: "json".into(),
-        }],
-    )
-    .await;
-    let json: serde_json::Value = serde_json::from_str(&json).unwrap();
-    let row = |source: &str| {
-        json["evidence"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["sourceUri"] == source)
-            .cloned()
-            .unwrap()
-    };
-    assert_eq!(
-        row("cairn://p/prj/5984")["dismissal"],
-        serde_json::json!({
-            "at": NOV_3,
-            "byThreadId": DESIGN,
-            "by": "prj/design",
-            "reason": "conditional tenet;\nthe repo is still private",
-        })
-    );
-    assert!(row("cairn://p/prj/5314")["dismissal"].is_null());
-}
-
 /// A successor replaces its predecessor only when the successor is approved.
 #[tokio::test]
 async fn supersession_applies_only_on_approval() {
@@ -659,7 +362,6 @@ async fn supersession_applies_only_on_approval() {
         vec![original.number]
     );
 }
-
 #[tokio::test]
 async fn supersedes_must_name_an_approved_tenet_and_a_tenet_is_superseded_once() {
     let db = fixture("tenets-double-supersede.db").await;
@@ -788,7 +490,6 @@ async fn supersedes_must_name_an_approved_tenet_and_a_tenet_is_superseded_once()
         .as_deref()
         .is_some_and(|label| label.starts_with("signed in as")));
 }
-
 #[tokio::test]
 async fn a_proposer_needs_thread_lineage_which_a_delegated_task_inherits() {
     let db = fixture("tenets-lineage.db").await;
@@ -828,7 +529,6 @@ async fn a_proposer_needs_thread_lineage_which_a_delegated_task_inherits() {
     .await
     .unwrap_err();
 }
-
 #[tokio::test]
 async fn a_migrated_slug_resolves_to_its_canonical_number() {
     let db = fixture("tenets-slug.db").await;
@@ -886,7 +586,6 @@ async fn a_migrated_slug_resolves_to_its_canonical_number() {
     .unwrap();
     assert_eq!(by_slug.len(), 1);
 }
-
 #[tokio::test]
 async fn views_name_the_executions_a_tenet_gates_and_filter_by_thread() {
     let db = fixture("tenets-gates.db").await;
@@ -958,7 +657,6 @@ async fn views_name_the_executions_a_tenet_gates_and_filter_by_thread() {
     .unwrap();
     assert_eq!(searched.len(), 1);
 }
-
 /// The tenet log is project history: a thread whose tenets carry verdicts is
 /// closed, never deleted, while unanswered proposals go with a deleted thread.
 #[tokio::test]
@@ -1006,7 +704,6 @@ async fn deleting_a_thread_keeps_decided_tenets_and_drops_unanswered_ones() {
         "removing a thread's proposals announces the tenets change once"
     );
 }
-
 #[test]
 fn a_verdict_is_yes_no_or_your_call() {
     use serde_json::json;
@@ -1024,7 +721,6 @@ fn a_verdict_is_yes_no_or_your_call() {
         json!("your_call")
     );
 }
-
 #[tokio::test]
 async fn the_release_policy_refuses_ratified_and_is_operator_only() {
     let db = fixture("tenets-policy.db").await;
@@ -1054,7 +750,6 @@ async fn the_release_policy_refuses_ratified_and_is_operator_only() {
         None
     );
 }
-
 /// Nothing proposes a `filing-gate` tenet any more, but tenets proposed that
 /// way before the filing keys were removed still read as what they were.
 #[test]

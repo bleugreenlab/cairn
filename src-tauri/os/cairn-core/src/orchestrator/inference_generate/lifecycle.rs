@@ -73,7 +73,7 @@ const TERMINAL: &[&str] = &[
 
 /// The workflow that ran generations before they became ordinary issues. It
 /// is never respawned, whatever startup managed to retire.
-pub(crate) const RETIRED_WORKFLOW: &str = "inference-generate";
+pub const RETIRED_WORKFLOW: &str = "inference-generate";
 
 /// Why the upgrade ended a generation its retired workflow was running.
 pub(crate) const UPGRADE_REASON: &str =
@@ -154,7 +154,7 @@ async fn proven(db: &LocalDb, generation: &GenerationRow) -> Result<Option<Strin
 ///
 /// It takes the inventory lock, as [`promotion::settle`] does, so it is never
 /// called with that lock held.
-pub(crate) async fn finalize_generation(
+pub async fn finalize_generation(
     db: &LocalDb,
     id: &str,
     requested: &str,
@@ -426,7 +426,7 @@ pub(crate) async fn retry_cleanup(db: &LocalDb) -> Result<usize, String> {
 /// loaded.
 /// Logs rather than raises: the verification's outcome stands either way, and
 /// startup settles again.
-pub(crate) async fn verification_settled(db: &LocalDb, verification: &str) {
+pub async fn verification_settled(db: &LocalDb, verification: &str) {
     if let Err(error) = settle_verification(db, verification).await {
         log::warn!("inference: verification {verification} could not be settled: {error}");
     }
@@ -730,7 +730,7 @@ pub(crate) async fn operator_stopped(orch: &Orchestrator, job_id: &str) -> Resul
 
 /// Issue `issue_id` was merged or closed: every generation still open on it
 /// is cancelled.
-pub(crate) async fn issue_resolved(orch: &Orchestrator, issue_id: &str) -> Result<(), String> {
+pub async fn issue_resolved(orch: &Orchestrator, issue_id: &str) -> Result<(), String> {
     let open = select_generations(
         &orch.db.local,
         "WHERE issue_id = ?1 AND state IN ('running', 'starting')",
@@ -765,14 +765,14 @@ where
 }
 
 /// [`job_ended`], from the job-ended trigger.
-pub(crate) fn after_job_ended(orch: &Orchestrator, job_id: &str) {
+pub fn after_job_ended(orch: &Orchestrator, job_id: &str) {
     spawn_hook(orch, job_id, "its job ended", |orch, job_id| async move {
         job_ended(&orch, &job_id).await
     });
 }
 
 /// [`operator_stopped`], from the operator's Stop.
-pub(crate) fn after_operator_stop(orch: &Orchestrator, job_id: &str) {
+pub fn after_operator_stop(orch: &Orchestrator, job_id: &str) {
     spawn_hook(
         orch,
         job_id,
@@ -783,7 +783,7 @@ pub(crate) fn after_operator_stop(orch: &Orchestrator, job_id: &str) {
 
 /// Withdraw every question job `job_id` still waits on. A generation's
 /// prompts can outlive its turn, so ending it withdraws them explicitly.
-pub(crate) async fn withdraw_questions(orch: &Orchestrator, job_id: &str) {
+pub async fn withdraw_questions(orch: &Orchestrator, job_id: &str) {
     let Ok(db) = crate::execution::routing::owning_db_for_job(&orch.db, job_id).await else {
         return;
     };
@@ -1211,7 +1211,13 @@ mod tests {
             Arc::new(db),
             Arc::new(SearchIndex::open_or_create(root.join("search.db")).unwrap()),
         ));
-        Orchestrator::builder(state, Arc::new(TestServicesBuilder::new().build()), root).build()
+        Orchestrator::builder(
+            state,
+            Arc::new(TestServicesBuilder::new().build()),
+            root,
+            crate::resource_support::testing::port(),
+        )
+        .build()
     }
 
     async fn registered(db: &LocalDb) {

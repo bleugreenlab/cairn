@@ -1382,6 +1382,62 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-resources"
+version = "0.13.8"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "cairn-analytics",
+ "cairn-attention",
+ "cairn-build-id",
+ "cairn-channels",
+ "cairn-checkenv",
+ "cairn-codec",
+ "cairn-common",
+ "cairn-config",
+ "cairn-core",
+ "cairn-db",
+ "cairn-inference",
+ "cairn-models",
+ "cairn-packs",
+ "cairn-platform",
+ "cairn-procmem",
+ "cairn-sandbox",
+ "cairn-session",
+ "cairn-symbols",
+ "cairn-tls",
+ "cairn-tokenize",
+ "cairn-uri",
+ "cairn-vcs",
+ "cairn-web",
+ "cairn-workflow",
+ "chrono",
+ "crossbeam-channel",
+ "ctor",
+ "filetime",
+ "futures-util",
+ "globset",
+ "libc",
+ "log",
+ "mockall",
+ "nix 0.29.0",
+ "regex",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "serial_test",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tracing",
+ "unigram",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "cairn-sandbox"
 version = "0.13.8"
 dependencies = [

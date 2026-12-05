@@ -143,7 +143,7 @@ impl Revoker {
                 run_id: actor.principal.run_id,
                 node_uri: actor.principal.node_uri,
                 actor: actor.principal.actor,
-                acting_thread: crate::resources::mutations::asking_thread_id(orch, request).await,
+                acting_thread: orch.resources().asking_thread_id(orch, request).await,
             },
             None => Revoker::default(),
         }
@@ -241,7 +241,7 @@ pub async fn revoke_as_operator(
     grant_id: &str,
     operator: &str,
 ) -> Result<AuthorityGrant, OperatorRevokeRefusal> {
-    let stored = crate::resources::grants::stored_grant_id(grant_id);
+    let stored = crate::resource_support::grants::stored_grant_id(grant_id);
     let grant = super::get_grant(db, &stored)
         .await
         .map_err(OperatorRevokeRefusal::Storage)?

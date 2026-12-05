@@ -794,7 +794,7 @@ impl Fleet {
 
     /// Cached diagnostic from exactly the local connection the caller inspected.
     /// This does not ask the executor for a sample, nor retire an expired watch.
-    pub(crate) fn memory_diagnostic(
+    pub fn memory_diagnostic(
         &self,
         expected_generation: u64,
         now_unix_ms: u64,
@@ -1198,7 +1198,7 @@ impl Fleet {
 
     /// `executor_id`'s room line on its current link: the main-cadence lanes
     /// that take its next freed room, and how many requests wait behind them.
-    pub(crate) fn room_line(&self, executor_id: &str, now_unix_ms: u64) -> queue::RoomLine {
+    pub fn room_line(&self, executor_id: &str, now_unix_ms: u64) -> queue::RoomLine {
         let Some(generation) = self
             .lock_connections()
             .get(executor_id)
@@ -1513,7 +1513,7 @@ pub(crate) fn publication_role_rejection(
 /// than [`PUBLISH_ISOLATION_STALE_AFTER_MS`] ago. Unmeasured is a refusal,
 /// never a pass (tenet 1441), and that includes a publisher whose first probe
 /// has not returned.
-pub(crate) fn publisher_ineligibility(
+pub fn publisher_ineligibility(
     role: MachineRole,
     evidence: Option<&PublishIsolationEvidence>,
     now_unix_ms: u64,

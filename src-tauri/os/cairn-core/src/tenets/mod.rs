@@ -35,9 +35,177 @@ mod verdict;
 mod write;
 
 #[cfg(test)]
-mod gate_tests;
-#[cfg(test)]
 mod tests;
+
+/// Fixtures these tests share with the resource-surface tests in cairn-resources.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing {
+    use super::*;
+
+    use crate::services::testing::CapturingEmitter;
+    use crate::storage::LocalDb;
+    use cairn_common::identity::PrincipalRef;
+
+    pub const PROJECT: &str = "p";
+
+    pub const DESIGN: &str = "t-design";
+
+    pub async fn fixture(name: &str) -> LocalDb {
+        let db = crate::storage::migrated_test_db(name).await;
+        db.execute_script(
+            "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
+               VALUES ('p', 'default', 'P', 'prj', '/tmp/p', 1, 1);
+             INSERT INTO threads (id, project_id, name, status, attention, created_at, updated_at)
+               VALUES ('t-design', 'p', 'design', 'active', 'none', 1, 1);
+             INSERT INTO threads (id, project_id, name, status, attention, created_at, updated_at)
+               VALUES ('t-channels', 'p', 'channels', 'active', 'none', 1, 1);
+             INSERT INTO jobs (id, thread_id, project_id, node_name, agent_config_id, status, created_at, updated_at, uri_segment)
+               VALUES ('j-design', 't-design', 'p', 'thread', 'thread', 'running', 1, 1, 'thread');
+             INSERT INTO jobs (id, thread_id, parent_job_id, project_id, node_name, status, created_at, updated_at, uri_segment)
+               VALUES ('j-design-task', 't-design', 'j-design', 'p', 'Explore', 'running', 1, 1, 'explore');
+             INSERT INTO issues (id, project_id, number, title, status, created_at, updated_at)
+               VALUES ('i', 'p', 7, 'T', 'active', 1, 1);
+             INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq)
+               VALUES ('e', 'planbuild', 'i', 'p', 'running', 1, 1);
+             INSERT INTO jobs (id, execution_id, issue_id, project_id, node_name, status, created_at, updated_at, uri_segment)
+               VALUES ('j-builder', 'e', 'i', 'p', 'Builder', 'running', 1, 1, 'builder');",
+        )
+        .await
+        .unwrap();
+        db
+    }
+
+    pub fn proposer(thread_id: &str, name: &str) -> Proposer {
+        Proposer {
+            project_id: PROJECT.into(),
+            thread_id: thread_id.into(),
+            principal: PrincipalRef::Agent {
+                node: format!("cairn://p/prj/{name}"),
+                run_id: Some("run-1".into()),
+            },
+        }
+    }
+
+    pub fn design() -> Proposer {
+        proposer(DESIGN, "design")
+    }
+
+    pub fn proposal(statement: &str) -> Proposal {
+        Proposal {
+            statement: statement.into(),
+            rationale: None,
+            supersedes: Vec::new(),
+            origin: TenetOrigin::Standing,
+        }
+    }
+
+    pub fn human() -> PrincipalRef {
+        PrincipalRef::Human {
+            issuer: "https://auth.example".into(),
+            subject: "alice".into(),
+            organization: None,
+        }
+    }
+
+    pub fn by(verdict: Verdict, principal: PrincipalRef) -> Answer {
+        Answer {
+            verdict,
+            comment: None,
+            principal,
+        }
+    }
+
+    pub async fn propose_ok(db: &LocalDb, who: &Proposer, proposal: Proposal) -> TenetRow {
+        propose(db, &CapturingEmitter::new(), 10, who, proposal)
+            .await
+            .unwrap()
+    }
+
+    pub async fn answer_with(
+        db: &LocalDb,
+        number: i64,
+        answer: Answer,
+    ) -> Result<Answered, String> {
+        super::answer(db, &CapturingEmitter::new(), 20, PROJECT, number, answer).await
+    }
+
+    pub async fn view(db: &LocalDb, number: i64) -> TenetView {
+        get(db, PROJECT, number).await.unwrap().unwrap()
+    }
+
+    /// 2026-11-03 12:00 UTC.
+    pub const NOV_3: i64 = 1_793_707_200;
+
+    /// Record `sign` evidence on tenet `number` from `source`, as the judge does.
+    pub async fn judged(db: &LocalDb, number: i64, source: &str, sign: &str, confidence: f64) {
+        let tenet_id = view(db, number).await.row.id;
+        let event = format!("event-{source}");
+        db.execute(
+            "INSERT INTO tenet_evidence_events (id, project_id, source_uri, source_kind, dedupe_key,
+                 owner_device_id, text, state, created_at)
+             VALUES (?1, 'p', ?2, 'issue_resolution', ?1, 'device', 'work', 'done', 1)",
+            cairn_db::turso::params![event.as_str(), source],
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "INSERT INTO tenet_evidence (id, project_id, tenet_id, event_id, source_uri, sign,
+                 confidence, measured_by, model, owner_device_id, evaluated_at)
+             VALUES (?1, 'p', ?2, ?3, ?4, ?5, ?6, 'native', 'm', 'device', ?7)",
+            cairn_db::turso::params![
+                format!("evidence-{source}"),
+                tenet_id.as_str(),
+                event.as_str(),
+                source,
+                sign,
+                confidence,
+                NOV_3
+            ],
+        )
+        .await
+        .unwrap();
+    }
+
+    /// An approved #1 with two contradictions and one support.
+    pub async fn judged_tenet(name: &str) -> LocalDb {
+        let db = fixture(name).await;
+        let tenet = propose_ok(
+            &db,
+            &design(),
+            proposal("If the repo opens, the mirror guard retires."),
+        )
+        .await;
+        answer_with(&db, tenet.number, by(Verdict::Yes, human()))
+            .await
+            .unwrap();
+        judged(&db, 1, "cairn://p/prj/5314", "contradicts", 0.71).await;
+        judged(&db, 1, "cairn://p/prj/5984", "contradicts", 0.70).await;
+        judged(&db, 1, "cairn://p/prj/4801", "supports", 0.9).await;
+        db
+    }
+
+    pub async fn dismiss_as(
+        db: &LocalDb,
+        number: i64,
+        thread: &str,
+        source: &str,
+        reason: &str,
+    ) -> Result<evidence::Dismissed, String> {
+        evidence::dismiss(
+            db,
+            &CapturingEmitter::new(),
+            NOV_3,
+            PROJECT,
+            number,
+            thread,
+            evidence::Dismissal {
+                source_uri: source.into(),
+                reason: reason.into(),
+            },
+        )
+        .await
+    }
+}
 
 use cairn_common::identity::PrincipalRef;
 use serde::{Deserialize, Serialize};

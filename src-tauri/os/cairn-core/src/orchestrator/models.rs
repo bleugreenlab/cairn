@@ -753,8 +753,9 @@ impl Models for Orchestrator {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+/// Fixtures this module's tests share with other modules' and crates' tests.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing {
     use super::*;
     use crate::credentials::{
         ApiProvider, CustomModelPolicy, CustomProtocol, CustomSampling, ProviderAuth,
@@ -768,17 +769,15 @@ pub(crate) mod tests {
     use cairn_models::types::usage::{ProviderUsageScope, ProviderUsageWindow};
     use std::sync::Arc;
 
-    pub(crate) const API_KEY_SECRET: &str = "sk-ant-secret-api-key-value";
-    pub(crate) const OAUTH_SECRET: &str = "oauth-secret-token-value";
-    pub(crate) const HEADER_SECRET: &str = "tenant-secret-header-value";
-    pub(crate) const CUSTOM_KEY_SECRET: &str = "sk-custom-secret-value";
+    pub const API_KEY_SECRET: &str = "sk-ant-secret-api-key-value";
 
-    pub(crate) async fn seed_alias_session(
-        orch: &Orchestrator,
-        name: &str,
-        model: &str,
-        backend: &str,
-    ) {
+    pub const OAUTH_SECRET: &str = "oauth-secret-token-value";
+
+    pub const HEADER_SECRET: &str = "tenant-secret-header-value";
+
+    pub const CUSTOM_KEY_SECRET: &str = "sk-custom-secret-value";
+
+    pub async fn seed_alias_session(orch: &Orchestrator, name: &str, model: &str, backend: &str) {
         orch.db.local.execute_script(format!(
             "INSERT OR IGNORE INTO workspaces(id, name, created_at, updated_at)
                VALUES ('alias-ws', 'Aliases', 1, 1);
@@ -793,7 +792,7 @@ pub(crate) mod tests {
         )).await.unwrap();
     }
 
-    pub(crate) async fn bare_orchestrator() -> Orchestrator {
+    pub async fn bare_orchestrator() -> Orchestrator {
         bare_orchestrator_with(Arc::new(cairn_models::subscription::Unsubscribed)).await
     }
 
@@ -802,8 +801,16 @@ pub(crate) mod tests {
     /// Pins the process's scratch root first: a response or a Codex server this
     /// orchestrator starts provisions its working directory there, which must
     /// not be the machine's real Cairn scratch on any entry point.
-    pub(crate) async fn bare_orchestrator_with(
+    pub async fn bare_orchestrator_with(
         subscriptions: Arc<dyn cairn_models::subscription::Subscriptions>,
+    ) -> Orchestrator {
+        bare_orchestrator_on(subscriptions, crate::resource_support::testing::port()).await
+    }
+
+    /// [`bare_orchestrator_with`] answering resources through `resources`.
+    pub async fn bare_orchestrator_on(
+        subscriptions: Arc<dyn cairn_models::subscription::Subscriptions>,
+        resources: Arc<dyn crate::resource_support::port::ResourcePort>,
     ) -> Orchestrator {
         cairn_common::scratch::testing::pin_private_root();
         let root = tempfile::tempdir().unwrap().keep();
@@ -815,106 +822,31 @@ pub(crate) mod tests {
         let search = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
         let db_state = Arc::new(DbState::new(Arc::new(db), search));
         let services = Arc::new(TestServicesBuilder::new().build());
-        OrchestratorBuilder::new(db_state, services, config_dir)
+        OrchestratorBuilder::new(db_state, services, config_dir, resources)
             .subscriptions(subscriptions)
             .build()
-    }
-
-    /// Every `ModelRuntime` struct expression in this crate, outside the
-    /// constructors that build it with `Self`, ends in `..` and fills the
-    /// fields it does not name from a real runtime, so adding a field breaks
-    /// no test.
-    #[test]
-    fn model_runtime_literals_fill_the_rest_by_struct_update() {
-        // Split so this test's own source holds no match.
-        let needle = concat!("ModelRuntime", " {");
-        let mut full = Vec::new();
-        let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
-        while let Some(dir) = dirs.pop() {
-            for entry in std::fs::read_dir(&dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    dirs.push(path);
-                    continue;
-                }
-                if path.extension() != Some(std::ffi::OsStr::new("rs")) {
-                    continue;
-                }
-                let text = std::fs::read_to_string(&path).unwrap();
-                for (at, _) in text.match_indices(needle) {
-                    let lead = &text[text[..at].rfind('\n').map_or(0, |i| i + 1)..at];
-                    // The definition, its impl, a signature returning it, a comment.
-                    if lead.contains("struct ")
-                        || lead.contains("impl ")
-                        || lead.contains("->")
-                        || lead.trim_start().starts_with("//")
-                    {
-                        continue;
-                    }
-                    if !fills_the_rest(&text[at + needle.len()..]) {
-                        let line = text[..at].matches('\n').count() + 1;
-                        full.push(format!("{}:{line}", path.display()));
-                    }
-                }
-            }
-        }
-        assert!(
-            full.is_empty(),
-            "full ModelRuntime literals; name only the fields the test replaces and fill \
-             the rest with `..orch.models_runtime().clone()`: {full:?}"
-        );
-    }
-
-    /// Whether the struct body `rest` opens (just past its `{`) has a `..`
-    /// line at its own depth before it closes.
-    fn fills_the_rest(rest: &str) -> bool {
-        let mut depth = 0i32;
-        for line in rest.lines() {
-            if depth == 0 && line.trim_start().starts_with("..") {
-                return true;
-            }
-            for c in line.chars() {
-                match c {
-                    '{' | '(' | '[' => depth += 1,
-                    '}' | ')' | ']' => {
-                        depth -= 1;
-                        if depth < 0 {
-                            return false;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        false
-    }
-
-    fn window(id: &str, scope: ProviderUsageScope, remaining: f64) -> ProviderUsageWindow {
-        ProviderUsageWindow {
-            id: id.to_string(),
-            label: id.to_string(),
-            scope,
-            scope_target: None,
-            used_percent: 100.0 - remaining,
-            remaining_percent: remaining,
-            resets_at: Some(i64::MAX),
-            reset_at_text: None,
-            window_duration_mins: None,
-        }
     }
 
     /// Shipped and custom providers, a discovered catalog, and managed,
     /// API-key, OAuth and custom-endpoint accounts, one with measured windows.
     /// Every secret value it stores is one of the constants above.
-    pub(crate) async fn seeded_orchestrator() -> Orchestrator {
+    pub async fn seeded_orchestrator() -> Orchestrator {
         seeded_orchestrator_with(Arc::new(cairn_models::subscription::Unsubscribed)).await
     }
 
     /// [`seeded_orchestrator`] with `subscriptions` installed.
-    pub(crate) async fn seeded_orchestrator_with(
+    pub async fn seeded_orchestrator_with(
         subscriptions: Arc<dyn cairn_models::subscription::Subscriptions>,
     ) -> Orchestrator {
-        let orch = bare_orchestrator_with(subscriptions).await;
+        seeded_orchestrator_on(subscriptions, crate::resource_support::testing::port()).await
+    }
+
+    /// [`seeded_orchestrator_with`] answering resources through `resources`.
+    pub async fn seeded_orchestrator_on(
+        subscriptions: Arc<dyn cairn_models::subscription::Subscriptions>,
+        resources: Arc<dyn crate::resource_support::port::ResourcePort>,
+    ) -> Orchestrator {
+        let orch = bare_orchestrator_on(subscriptions, resources).await;
         orch.update_settings(UpdateSettings {
             enabled_providers: Some(vec![
                 "claude".to_string(),
@@ -1009,10 +941,100 @@ pub(crate) mod tests {
         orch
     }
 
+    pub fn window(id: &str, scope: ProviderUsageScope, remaining: f64) -> ProviderUsageWindow {
+        ProviderUsageWindow {
+            id: id.to_string(),
+            label: id.to_string(),
+            scope,
+            scope_target: None,
+            used_percent: 100.0 - remaining,
+            remaining_percent: remaining,
+            resets_at: Some(i64::MAX),
+            reset_at_text: None,
+            window_duration_mins: None,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    pub use super::testing::*;
+    use super::*;
+
+    use crate::models::UpdateSettings;
+
+    use cairn_models::types::catalog::{claude_models, ProviderModelCatalog};
+
+    /// Every `ModelRuntime` struct expression in this crate, outside the
+    /// constructors that build it with `Self`, ends in `..` and fills the
+    /// fields it does not name from a real runtime, so adding a field breaks
+    /// no test.
+    #[test]
+    fn model_runtime_literals_fill_the_rest_by_struct_update() {
+        // Split so this test's own source holds no match.
+        let needle = concat!("ModelRuntime", " {");
+        let mut full = Vec::new();
+        let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                if path.extension() != Some(std::ffi::OsStr::new("rs")) {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                for (at, _) in text.match_indices(needle) {
+                    let lead = &text[text[..at].rfind('\n').map_or(0, |i| i + 1)..at];
+                    // The definition, its impl, a signature returning it, a comment.
+                    if lead.contains("struct ")
+                        || lead.contains("impl ")
+                        || lead.contains("->")
+                        || lead.trim_start().starts_with("//")
+                    {
+                        continue;
+                    }
+                    if !fills_the_rest(&text[at + needle.len()..]) {
+                        let line = text[..at].matches('\n').count() + 1;
+                        full.push(format!("{}:{line}", path.display()));
+                    }
+                }
+            }
+        }
+        assert!(
+            full.is_empty(),
+            "full ModelRuntime literals; name only the fields the test replaces and fill \
+             the rest with `..orch.models_runtime().clone()`: {full:?}"
+        );
+    }
+    /// Whether the struct body `rest` opens (just past its `{`) has a `..`
+    /// line at its own depth before it closes.
+    fn fills_the_rest(rest: &str) -> bool {
+        let mut depth = 0i32;
+        for line in rest.lines() {
+            if depth == 0 && line.trim_start().starts_with("..") {
+                return true;
+            }
+            for c in line.chars() {
+                match c {
+                    '{' | '(' | '[' => depth += 1,
+                    '}' | ')' | ']' => {
+                        depth -= 1;
+                        if depth < 0 {
+                            return false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        false
+    }
     fn json<T: serde::Serialize>(value: &T) -> serde_json::Value {
         serde_json::to_value(value).unwrap()
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn the_facet_reads_exactly_what_the_providers_page_reads() {
         let orch = seeded_orchestrator().await;
@@ -1085,7 +1107,6 @@ pub(crate) mod tests {
         assert_eq!(claude_pool[0].families[0].remaining_percent, 64.0);
         assert!(orch.usage(&scope, Some("openrouter")).is_err());
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn an_installed_key_this_build_cannot_place_keeps_its_place() {
         let orch = seeded_orchestrator().await;
@@ -1107,13 +1128,11 @@ pub(crate) mod tests {
         assert!(gone.descriptor.setup_requirement.contains("remove it"));
         assert!(gone.models.is_none());
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn no_live_process_means_no_sessions() {
         let orch = bare_orchestrator().await;
         assert!(orch.sessions().is_empty());
     }
-
     /// The frontend reads what each model serves from the catalog listing, and
     /// `packages/ui/src/models.test.ts` holds its pickers against the same
     /// golden, so the two languages cannot disagree about a model.

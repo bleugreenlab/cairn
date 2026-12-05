@@ -330,6 +330,7 @@ mod pass {
             Arc::new(DbState::new(Arc::new(local), search)),
             Arc::new(TestServicesBuilder::new().build()),
             config_dir.clone(),
+            crate::resource_support::testing::port(),
         )
         .jj_binary_path(bin.clone())
         .build();

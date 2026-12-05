@@ -87,7 +87,7 @@ async fn resolve_or_create_label_ref(
     Ok((label, true))
 }
 
-pub(crate) async fn list_labels_for_issue(
+pub async fn list_labels_for_issue(
     conn: &cairn_db::storage::TrackedConnection,
     issue_id: &str,
 ) -> DbResult<Vec<Label>> {
@@ -178,7 +178,7 @@ async fn labels_by_issue(
 ///
 /// Returns the labels minted along the way so callers that notify the UI can
 /// refresh the vocabulary, not just the issue's chips.
-pub(crate) async fn replace_issue_labels(
+pub async fn replace_issue_labels(
     conn: &cairn_db::storage::TrackedConnection,
     issue_id: &str,
     refs: &[String],

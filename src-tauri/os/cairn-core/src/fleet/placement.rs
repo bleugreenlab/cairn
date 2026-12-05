@@ -62,7 +62,7 @@ pub(crate) enum LinkRestoration {
 /// A placement failure with the verdict already taken, so the caller decides
 /// what to do without re-reading a diagnostic sentence.
 #[derive(Debug, Clone)]
-pub(crate) struct PlacementRefusal {
+pub struct PlacementRefusal {
     pub(crate) verdict: PlacementVerdict,
     /// The executor's typed kind, for a caller that answers kinds rather than
     /// verdicts; `None` for a refusal the runner made without an executor's
@@ -70,7 +70,7 @@ pub(crate) struct PlacementRefusal {
     pub(crate) kind: Option<ResidencyFailureKind>,
     /// The agent-facing sentence. Typed machinery an agent cannot act on stays
     /// in the log; this is what reaches the surface that asked.
-    pub(crate) diagnostic: String,
+    pub diagnostic: String,
 }
 
 impl std::fmt::Display for PlacementRefusal {

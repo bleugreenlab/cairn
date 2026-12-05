@@ -328,7 +328,7 @@ pub async fn bootstrap_base_camps(dbs: &DbState) -> BaseCampBootstrap {
 /// `project`. A thread's camp acts are its own: a run that acts for no thread
 /// (an issue node, an unauthenticated shell) is refused, and so is a thread of
 /// another project.
-pub(crate) struct ActingThread {
+pub struct ActingThread {
     pub db: std::sync::Arc<LocalDb>,
     pub project_id: String,
     pub thread_id: String,
@@ -338,7 +338,7 @@ pub(crate) struct ActingThread {
 
 const NON_THREAD_REFUSAL: &str = "only a thread acts on camps: this run acts for no thread. Ask the thread that owns this work to create or join the camp.";
 
-pub(crate) async fn acting_thread(
+pub async fn acting_thread(
     orch: &crate::orchestrator::Orchestrator,
     request: &crate::mcp::types::McpCallbackRequest,
     project: &str,

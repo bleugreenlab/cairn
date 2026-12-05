@@ -99,7 +99,7 @@ pub(crate) async fn refit_drain(
 
 impl Orchestrator {
     /// The served window-drain fit, fitted here once when none is held yet.
-    pub(crate) async fn drain_fit(&self) -> Result<Arc<DrainFit>, String> {
+    pub async fn drain_fit(&self) -> Result<Arc<DrainFit>, String> {
         if let Some(fit) = self.drain_book.fit() {
             return Ok(fit);
         }
@@ -173,7 +173,13 @@ mod tests {
         let search = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
         let db_state = Arc::new(DbState::new(Arc::new(db), search));
         let services = Arc::new(TestServicesBuilder::new().build());
-        OrchestratorBuilder::new(db_state, services, config_dir).build()
+        OrchestratorBuilder::new(
+            db_state,
+            services,
+            config_dir,
+            crate::resource_support::testing::port(),
+        )
+        .build()
     }
 
     fn opus_window(remaining_percent: f64) -> ProviderUsageWindow {

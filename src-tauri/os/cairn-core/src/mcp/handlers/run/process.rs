@@ -2278,6 +2278,7 @@ mod tests {
             Arc::new(DbState::new(Arc::new(db), search)),
             Arc::new(services),
             root.join("config"),
+            crate::resource_support::testing::port(),
         )
         .build()
     }

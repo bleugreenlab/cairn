@@ -38,7 +38,7 @@ use crate::storage::{DbResult, LocalDb, RowExt};
 
 /// Where a detached batch stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DetachedState {
+pub enum DetachedState {
     /// No machine has been handed it yet; `waiting_on` says why.
     Parked,
     /// It has not reported, and nothing shows it cannot.
@@ -50,7 +50,7 @@ pub(crate) enum DetachedState {
 }
 
 impl DetachedState {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Parked => "parked",
             Self::Running => "running",
@@ -71,37 +71,37 @@ impl DetachedState {
 
 /// One `run_batch_detached` row.
 #[derive(Clone, Debug)]
-pub(crate) struct DetachedBatch {
-    pub(crate) request_id: String,
-    pub(crate) job_id: String,
-    pub(crate) run_id: String,
-    pub(crate) label: Option<String>,
+pub struct DetachedBatch {
+    pub request_id: String,
+    pub job_id: String,
+    pub run_id: String,
+    pub label: Option<String>,
     /// The batch's normalized payload, compared by the reissue refusal.
-    pub(crate) identity: Option<String>,
-    pub(crate) commits: bool,
+    pub identity: Option<String>,
+    pub commits: bool,
     /// Branch commit authority, derived by the canonical predicate when read.
     /// The stored cache is not authority for legacy rows.
-    pub(crate) holds_branch: bool,
-    pub(crate) state: DetachedState,
-    pub(crate) verdict: Option<String>,
-    pub(crate) output: Option<String>,
-    pub(crate) commit_id: Option<String>,
+    pub holds_branch: bool,
+    pub state: DetachedState,
+    pub verdict: Option<String>,
+    pub output: Option<String>,
+    pub commit_id: Option<String>,
     /// Why its call could not suspend.
-    pub(crate) reason: String,
-    pub(crate) lost_evidence: Option<String>,
-    pub(crate) created_ms: i64,
-    pub(crate) settled_ms: Option<i64>,
-    pub(crate) notified_ms: Option<i64>,
+    pub reason: String,
+    pub lost_evidence: Option<String>,
+    pub created_ms: i64,
+    pub settled_ms: Option<i64>,
+    pub notified_ms: Option<i64>,
     /// What a later runner process needs to settle and publish the batch from
     /// a result it adopts (see [`super::adopted`]).
-    pub(crate) settlement: Option<super::PersistedSettlement>,
+    pub settlement: Option<super::PersistedSettlement>,
     /// What a parked batch waits for, in a sentence.
-    pub(crate) waiting_on: Option<String>,
+    pub waiting_on: Option<String>,
     /// What a lost batch's machine reported after it was settled lost.
-    pub(crate) late_report: Option<LateReport>,
+    pub late_report: Option<LateReport>,
     /// The number its ledger row took within its job: its `batches/{n}`
     /// handle. `None` for a batch received before the ledger existed.
-    pub(crate) number: Option<u64>,
+    pub number: Option<u64>,
 }
 
 impl DetachedBatch {
@@ -115,7 +115,7 @@ impl DetachedBatch {
 /// reported, never published.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct LateReport {
+pub struct LateReport {
     pub(crate) verdict: String,
     pub(crate) machine: String,
     pub(crate) received_ms: i64,
@@ -204,10 +204,10 @@ static LIVE_BATCHES: std::sync::LazyLock<
 > = std::sync::LazyLock::new(Default::default);
 
 /// Marks one batch's task as running for as long as it lives.
-pub(crate) struct LiveBatch(String);
+pub struct LiveBatch(String);
 
 impl LiveBatch {
-    pub(super) fn claim(control: &std::sync::Arc<super::BatchControl>) -> Self {
+    pub fn claim(control: &std::sync::Arc<super::BatchControl>) -> Self {
         let request_id = control.request_id.clone();
         LIVE_BATCHES
             .lock()
@@ -222,19 +222,19 @@ impl LiveBatch {
 
     /// A live batch under `request_id` with nothing behind it, for a test
     /// outside this module that needs only the registry to say it is alive.
-    #[cfg(test)]
-    pub(crate) fn claim_for_test(request_id: &str) -> Self {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn claim_for_test(request_id: &str) -> Self {
         Self::claim(&super::BatchControl::with_request_id(request_id, false))
     }
 
-    #[cfg(test)]
-    pub(crate) fn begin_settling_for_test(&self) {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn begin_settling_for_test(&self) {
         assert!(live_control(&self.0).unwrap().begin_settling());
     }
 }
 
 /// The control of a batch whose task is running in this process.
-pub(super) fn live_control(request_id: &str) -> Option<std::sync::Arc<super::BatchControl>> {
+pub fn live_control(request_id: &str) -> Option<std::sync::Arc<super::BatchControl>> {
     LIVE_BATCHES
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -268,27 +268,27 @@ pub(crate) fn live_environment_owners() -> Vec<(String, BatchOwner)> {
 /// Who a live batch belongs to: its job, and that job's home URI (the
 /// node or task whose `batches/<request_id>` addresses it).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct BatchOwner {
-    pub(crate) job_id: String,
-    pub(crate) home: Option<String>,
+pub struct BatchOwner {
+    pub job_id: String,
+    pub home: Option<String>,
 }
 
 /// The handle segment of a batch whose task is running in this process: its
 /// number, or its request id before its ledger row exists.
-pub(crate) fn live_segment(request_id: &str) -> Option<String> {
+pub fn live_segment(request_id: &str) -> Option<String> {
     live_control(request_id)
         .map(|control| batch_segment(control.ledger.number(), &control.request_id))
 }
 
 /// The owner of a batch whose task is running in this process, once its run
 /// context has resolved.
-pub(crate) fn live_owner(request_id: &str) -> Option<BatchOwner> {
+pub fn live_owner(request_id: &str) -> Option<BatchOwner> {
     live_control(request_id)?.owner()
 }
 
 /// Where a batch whose task runs in this process stands now, in the terms a
 /// reader deciding whether to wait for it needs.
-pub(crate) fn live_progress(orch: &Orchestrator, request_id: &str) -> Option<BatchProgress> {
+pub fn live_progress(orch: &Orchestrator, request_id: &str) -> Option<BatchProgress> {
     orch.fleet
         .observed_home_checkout(request_id)
         .map(|(on, finishing)| BatchProgress::JobEnvironmentCheckout { on, finishing })
@@ -308,7 +308,7 @@ pub(crate) fn live_progress(orch: &Orchestrator, request_id: &str) -> Option<Bat
 /// The publication phase shared by batch and executor status surfaces, for a
 /// batch whose task runs here. [`live_state`] also reads the fleet's own
 /// observation, which covers a batch an earlier runner placed.
-pub(crate) fn live_publication(request_id: &str) -> Option<BatchProgress> {
+pub fn live_publication(request_id: &str) -> Option<BatchProgress> {
     live_control(request_id)?
         .publication
         .lock()
@@ -318,7 +318,7 @@ pub(crate) fn live_publication(request_id: &str) -> Option<BatchProgress> {
 
 /// Name the observed upload on a live batch. A record only: whether the
 /// result publishes is decided by the machine's terminal outcome.
-pub(crate) fn note_publishing(request_id: &str, observed: &crate::fleet::ObservedPublication) {
+pub fn note_publishing(request_id: &str, observed: &crate::fleet::ObservedPublication) {
     if let Some(control) = live_control(request_id) {
         control.note_publishing(observed);
     }
@@ -332,7 +332,7 @@ pub(crate) fn note_publishing(request_id: &str, observed: &crate::fleet::Observe
 /// A detached row's reason names it too, for its batch page. No record is
 /// created for it: a parked call's own resolver delivers that result, and a
 /// row would deliver it a second time.
-pub(crate) async fn record_publication_cancel(
+pub async fn record_publication_cancel(
     db: &LocalDb,
     request_id: &str,
     by: &str,
@@ -527,7 +527,7 @@ const PROGRESS_HEADER_CHARS: usize = 80;
 
 /// Where a live batch stands, for the rebase hold and the batch's own page.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum BatchProgress {
+pub enum BatchProgress {
     /// No machine has it: `waiting` is what it waits for.
     Queued { waiting: String },
     /// One item is running: item `index` (0-based) of `total`, since
@@ -608,7 +608,7 @@ impl From<crate::fleet::ObservedPublication> for BatchProgress {
 impl BatchProgress {
     /// One clause, as `now_ms` sees it: ``now running item 3 of 5 (`cargo
     /// nextest run`) for 14m 2s``.
-    pub(crate) fn describe(&self, now_ms: i64) -> String {
+    pub fn describe(&self, now_ms: i64) -> String {
         let elapsed = |since: i64| {
             crate::execution::checks_status::human_duration(
                 now_ms.saturating_sub(since).max(0) as u64
@@ -787,7 +787,7 @@ pub(crate) fn has_live_resolver(request_id: &str) -> bool {
 /// (`waiting_on`); for a running one the row says only that nothing has
 /// settled it, so this asks the fleet's queue whether a machine has it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum LiveState {
+pub enum LiveState {
     Publishing {
         phase: String,
     },
@@ -852,7 +852,7 @@ impl LiveState {
     }
 
     /// One sentence for a reader deciding whether to wait.
-    pub(crate) fn sentence(&self) -> String {
+    pub fn sentence(&self) -> String {
         match self {
             Self::Parked { waiting } => format!("it has not started: it is {waiting}, and it holds no branch until a machine has it"),
             Self::Publishing { phase } => format!("it is {phase}; its branch releases when the result settles"),
@@ -872,7 +872,7 @@ impl LiveState {
 /// Where an unsettled detached batch stands now: its own row for a parked
 /// one, and the fleet's queue and this runner's task registry for a running
 /// one.
-pub(crate) fn live_state(orch: &Orchestrator, batch: &DetachedBatch) -> LiveState {
+pub fn live_state(orch: &Orchestrator, batch: &DetachedBatch) -> LiveState {
     let request_id = batch.request_id.as_str();
     if let Some(progress) = live_publication(request_id).or_else(|| {
         orch.fleet
@@ -1123,7 +1123,7 @@ pub(crate) fn handle_uri(segment: &str) -> String {
 
 /// A batch's handle segment: its number, or for a batch received before the
 /// ledger numbered batches, the request id it was addressed by then.
-pub(crate) fn batch_segment(number: Option<u64>, request_id: &str) -> String {
+pub fn batch_segment(number: Option<u64>, request_id: &str) -> String {
     number.map_or_else(|| request_id.to_string(), |number| number.to_string())
 }
 
@@ -1211,7 +1211,7 @@ pub(crate) fn background_answer_text(handle: &str, reason: &str) -> String {
 const RAN_INSIDE_CAIRN: &str = "it was running inside Cairn itself rather than on a machine, and Cairn restarted before it answered, which ended it";
 
 /// What a call that detached a batch no machine has yet answers with.
-pub(crate) fn detach_answer_parked_text(handle: &str, reason: &str, waiting: &str) -> String {
+pub fn detach_answer_parked_text(handle: &str, reason: &str, waiting: &str) -> String {
     format!(
         "This batch has not started yet: it is {waiting}. Cairn could not suspend this call ({reason}), so the call answers now instead. Nothing was cancelled, and it holds no branch until it starts. When it settles, Cairn delivers its result to this job as a notice, and `{handle}` shows where it stands and its whole lifecycle. Do not re-run it."
     )
@@ -1244,7 +1244,7 @@ pub(crate) async fn record_snapshot(
     .map_err(|error| error.to_string())
 }
 
-pub(crate) fn snapshot_phrase(batch: &DetachedBatch) -> Option<String> {
+pub fn snapshot_phrase(batch: &DetachedBatch) -> Option<String> {
     batch
         .settlement
         .as_ref()?
@@ -1259,7 +1259,7 @@ fn label_of(batch: &DetachedBatch) -> &str {
 
 /// How the notice and the handle state what the batch committed. A batch with
 /// no `commit_msg` cannot have committed, and says so plainly.
-pub(crate) fn commit_phrase(batch: &DetachedBatch) -> String {
+pub fn commit_phrase(batch: &DetachedBatch) -> String {
     match (batch.commits, batch.commit_id.as_deref()) {
         (true, Some(commit)) => format!("commit {}", &commit[..commit.len().min(12)]),
         _ => "committed nothing".to_string(),
@@ -1288,7 +1288,7 @@ pub(crate) fn notice_sentence(batch: &DetachedBatch) -> String {
 
 /// A committing batch is recorded before preparation while its call still
 /// owns delivery. This is not a detached-call reason.
-pub(crate) const INLINE_CAPTURE: &str = "its committing call is still waiting inline";
+pub const INLINE_CAPTURE: &str = "its committing call is still waiting inline";
 
 pub(super) async fn detach_inline(
     db: &LocalDb,
@@ -1321,7 +1321,7 @@ fn late_publication_sentence(batch: &DetachedBatch, late: &LateReport) -> String
 }
 
 /// Cairn's second notice for a lost batch whose machine reported afterwards.
-pub(crate) fn late_notice_sentence(batch: &DetachedBatch, late: &LateReport) -> String {
+pub fn late_notice_sentence(batch: &DetachedBatch, late: &LateReport) -> String {
     format!(
         "Your run batch '{}' ({}), settled lost at {} ({}), reported afterwards from {}: {}. {}",
         label_of(batch),
@@ -1341,7 +1341,7 @@ pub(crate) fn late_notice_sentence(batch: &DetachedBatch, late: &LateReport) -> 
 }
 
 /// One line for the node's batch list.
-pub(crate) fn summary_line(batch: &DetachedBatch, home: &str, live: &LiveState) -> String {
+pub fn summary_line(batch: &DetachedBatch, home: &str, live: &LiveState) -> String {
     let state = match batch.state {
         DetachedState::Parked => format!(
             "parked, {}",
@@ -1509,7 +1509,7 @@ pub(crate) fn completion_result(
 /// for, and holds its branch until its owner cancels it. Each pass also wakes
 /// jobs whose result notice is still waiting, so a wake lost to a crash after
 /// settlement is made good.
-pub(crate) async fn sweep_unreported(orch: &Orchestrator) -> usize {
+pub async fn sweep_unreported(orch: &Orchestrator) -> usize {
     use crate::fleet::RequestReport;
     let mut settled = 0;
     for db in orch.db.all_dbs().await {
@@ -1668,7 +1668,7 @@ async fn jobs_with_waiting_notices(db: &LocalDb) -> Vec<String> {
     .unwrap_or_default()
 }
 
-pub(crate) async fn insert(db: &LocalDb, batch: &DetachedBatch) -> Result<(), String> {
+pub async fn insert(db: &LocalDb, batch: &DetachedBatch) -> Result<(), String> {
     let batch = batch.clone();
     db.write(|c| {
         let b = batch.clone();
@@ -1711,7 +1711,7 @@ pub(crate) async fn insert(db: &LocalDb, batch: &DetachedBatch) -> Result<(), St
     Ok(())
 }
 
-pub(crate) async fn load(db: &LocalDb, request_id: &str) -> Result<Option<DetachedBatch>, String> {
+pub async fn load(db: &LocalDb, request_id: &str) -> Result<Option<DetachedBatch>, String> {
     db.query_opt(
         format!("SELECT {SELECT_COLUMNS} FROM run_batch_detached WHERE request_id=?1"),
         params![request_id.to_string()],
@@ -1722,7 +1722,7 @@ pub(crate) async fn load(db: &LocalDb, request_id: &str) -> Result<Option<Detach
 }
 
 /// Every detached batch of one job, newest first.
-pub(crate) async fn for_job(db: &LocalDb, job_id: &str) -> Result<Vec<DetachedBatch>, String> {
+pub async fn for_job(db: &LocalDb, job_id: &str) -> Result<Vec<DetachedBatch>, String> {
     db.query_all(
         format!(
             "SELECT {SELECT_COLUMNS} FROM run_batch_detached WHERE job_id=?1 ORDER BY created_ms DESC"
@@ -1826,7 +1826,7 @@ enum Finish<'a> {
 /// Queue Cairn's notice for a finished batch on the connection settling it.
 /// Keyed by the request, so a batch is queued once however often it is
 /// reported.
-pub(crate) async fn queue_notice(
+pub async fn queue_notice(
     c: &cairn_db::storage::TrackedConnection,
     job_id: &str,
     request_id: &str,
@@ -2179,7 +2179,7 @@ pub(super) async fn settle_after_park(
 /// write, and wake its job. This is the one path a batch's result takes to a
 /// job whose call can no longer receive it. Reports whether this call settled
 /// it.
-pub(crate) async fn settle_and_deliver(
+pub async fn settle_and_deliver(
     orch: &Orchestrator,
     db: &LocalDb,
     request_id: &str,
@@ -2208,7 +2208,7 @@ pub(crate) async fn settle_and_deliver(
 /// Settle a running batch whose call received the answer inline, so no notice
 /// is owed. Used when the row was written ahead of need, or when a wait
 /// converted at abandonment was answered on its socket after all.
-pub(crate) async fn settle_answered_inline(
+pub async fn settle_answered_inline(
     orch: &Orchestrator,
     db: &LocalDb,
     request_id: &str,
@@ -2283,13 +2283,82 @@ async fn recorded_cancel(
         }))
 }
 
-#[cfg(test)]
-async fn page(orch: &Orchestrator, request_id: &str) -> String {
-    crate::resources::request_lifecycle::read_request(orch, "p", request_id, false).await
+/// Fixtures this module's tests share with the resource-surface tests in cairn-resources.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing {
+    use super::*;
+
+    pub fn batch(state: DetachedState, commits: bool, commit_id: Option<&str>) -> DetachedBatch {
+        DetachedBatch {
+            request_id: "req-1".into(),
+            job_id: "job".into(),
+            run_id: "run".into(),
+            label: Some("cargo test".into()),
+            identity: None,
+            commits,
+            holds_branch: true,
+            state,
+            verdict: Some("succeeded".into()),
+            output: Some("ok".into()),
+            commit_id: commit_id.map(str::to_string),
+            reason: "the project store was busy past its answer deadline".into(),
+            lost_evidence: Some("its machine's enrolment is gone".into()),
+            created_ms: 1,
+            settled_ms: None,
+            notified_ms: None,
+            settlement: None,
+            waiting_on: None,
+            late_report: None,
+            number: None,
+        }
+    }
+
+    /// An orchestrator over [`db_with_job`], for the ending paths that release
+    /// a branch hold.
+    pub async fn orch_with_job() -> Orchestrator {
+        orch_with_db(std::sync::Arc::new(db_with_job().await))
+    }
+
+    pub fn orch_with_db(db: std::sync::Arc<LocalDb>) -> Orchestrator {
+        let search = std::sync::Arc::new(
+            crate::storage::SearchIndex::open_or_create(tempfile::tempdir().unwrap().keep())
+                .unwrap(),
+        );
+        crate::orchestrator::OrchestratorBuilder::new(
+            std::sync::Arc::new(crate::db::DbState::new(db, search)),
+            std::sync::Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
+            tempfile::tempdir().unwrap().keep(),
+            crate::resource_support::testing::port(),
+        )
+        .build()
+    }
+
+    pub async fn db_with_job() -> LocalDb {
+        let db = crate::storage::migrated_test_db("detached.db").await;
+        for sql in [
+            "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w','W',1,1)",
+            "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at) VALUES('p','w','P','p','/tmp',1,1)",
+            "INSERT INTO issues(id, project_id, number, title, status, progress, attention, created_at, updated_at) VALUES('i','p',1,'I','active','active','none',1,1)",
+            "INSERT INTO jobs(id, project_id, issue_id, status, created_at, updated_at) VALUES('job','p','i','running',1,1)",
+        ] {
+            db.execute(sql, ()).await.unwrap();
+        }
+        db
+    }
+
+    pub fn running(request_id: &str) -> DetachedBatch {
+        DetachedBatch {
+            request_id: request_id.into(),
+            verdict: None,
+            output: None,
+            ..batch(DetachedState::Running, false, None)
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    pub use super::testing::*;
     use super::*;
 
     /// The specimen of cairn/8162: placed at 05:43:39, then nearly five
@@ -2347,72 +2416,6 @@ mod tests {
             LiveState::Preparing { on: "local".into() }.sentence(),
             "`local` is preparing it; none of its commands has started yet"
         );
-    }
-
-    fn batch(state: DetachedState, commits: bool, commit_id: Option<&str>) -> DetachedBatch {
-        DetachedBatch {
-            request_id: "req-1".into(),
-            job_id: "job".into(),
-            run_id: "run".into(),
-            label: Some("cargo test".into()),
-            identity: None,
-            commits,
-            holds_branch: true,
-            state,
-            verdict: Some("succeeded".into()),
-            output: Some("ok".into()),
-            commit_id: commit_id.map(str::to_string),
-            reason: "the project store was busy past its answer deadline".into(),
-            lost_evidence: Some("its machine's enrolment is gone".into()),
-            created_ms: 1,
-            settled_ms: None,
-            notified_ms: None,
-            settlement: None,
-            waiting_on: None,
-            late_report: None,
-            number: None,
-        }
-    }
-
-    /// An orchestrator over [`db_with_job`], for the ending paths that release
-    /// a branch hold.
-    async fn orch_with_job() -> Orchestrator {
-        orch_with_db(std::sync::Arc::new(db_with_job().await))
-    }
-
-    fn orch_with_db(db: std::sync::Arc<LocalDb>) -> Orchestrator {
-        let search = std::sync::Arc::new(
-            crate::storage::SearchIndex::open_or_create(tempfile::tempdir().unwrap().keep())
-                .unwrap(),
-        );
-        crate::orchestrator::OrchestratorBuilder::new(
-            std::sync::Arc::new(crate::db::DbState::new(db, search)),
-            std::sync::Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
-            tempfile::tempdir().unwrap().keep(),
-        )
-        .build()
-    }
-
-    async fn db_with_job() -> LocalDb {
-        let db = crate::storage::migrated_test_db("detached.db").await;
-        for sql in [
-            "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w','W',1,1)",
-            "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at) VALUES('p','w','P','p','/tmp',1,1)",
-            "INSERT INTO issues(id, project_id, number, title, status, progress, attention, created_at, updated_at) VALUES('i','p',1,'I','active','active','none',1,1)",
-            "INSERT INTO jobs(id, project_id, issue_id, status, created_at, updated_at) VALUES('job','p','i','running',1,1)",
-        ] {
-            db.execute(sql, ()).await.unwrap();
-        }
-        db
-    }
-
-    fn running(request_id: &str) -> DetachedBatch {
-        DetachedBatch {
-            request_id: request_id.into(),
-            verdict: None,
-            output: None,
-            ..batch(DetachedState::Running, false, None)
-        }
     }
 
     /// A recorded cancel names a cancellation result composed without its
@@ -2482,7 +2485,6 @@ mod tests {
         );
         assert!(notices(db).await.is_empty());
     }
-
     async fn notices(db: &LocalDb) -> Vec<String> {
         crate::messages::side_channel::peek_pending_side_channel_for_job_async(db, "job")
             .await
@@ -2491,7 +2493,6 @@ mod tests {
             .map(|notice| notice.render())
             .collect()
     }
-
     /// The crash boundary: the notice a finished batch owes its job is written
     /// by the same transaction that finishes it, so no crash or failed wake
     /// after that write can leave a settled row with no notice. A second report
@@ -2591,7 +2592,6 @@ mod tests {
             .unwrap();
         assert!(notices(db).await.contains(&notice_sentence(&lost)));
     }
-
     /// cairn/6440: a session whose detached batch is running is releasable
     /// under pipe pressure, and the batch's completion still reaches the job
     /// as a notice, with the session open and the job's terminal running.
@@ -2644,7 +2644,6 @@ mod tests {
             );
         }
     }
-
     /// A detached batch's ending, settled with its answer or written lost,
     /// serves the replay deferred behind its branch hold, and only once no
     /// other batch still holds the branch: the first of two endings leaves the
@@ -2739,7 +2738,6 @@ mod tests {
             }
         }
     }
-
     /// cairn/6991: a loss and an adoption arbitrate in the store. A batch
     /// whose result was adopted (its driver may be publishing it) is never
     /// written lost, by the sweep or by a cancel, however the reads that
@@ -2768,7 +2766,6 @@ mod tests {
             "the adopted result itself still settles it"
         );
     }
-
     /// A journal row of one request under one runner incarnation.
     async fn journal(
         db: &LocalDb,
@@ -2794,7 +2791,6 @@ mod tests {
         .await
         .unwrap();
     }
-
     /// cairn/6991: a batch an earlier runner placed is settled from the report
     /// of the machine that claimed it, named by its own record or by the queue
     /// journal, however long another enrolled machine stays away; one no
@@ -2893,7 +2889,6 @@ mod tests {
             }
         );
     }
-
     /// A batch a machine finished while Cairn was down settles from the
     /// completion it lists, and says what was lost with the old process.
     #[test]
@@ -2917,7 +2912,6 @@ mod tests {
         assert_eq!(verdict, "failed");
         assert!(output.ends_with("test x ... FAILED"), "{output}");
     }
-
     #[test]
     fn the_notice_names_the_handle_the_verdict_and_what_it_committed() {
         assert_eq!(
@@ -2937,29 +2931,6 @@ mod tests {
             "Your run batch 'cargo test' (cairn:~/batches/req-1) can no longer report (its machine's enrolment is gone); its outcome is unknown, and the handle shows what was recorded."
         );
     }
-
-    #[tokio::test]
-    async fn a_commitless_batch_says_it_cannot_have_committed() {
-        let orch = orch_with_job().await;
-        insert(&orch.db.local, &batch(DetachedState::Running, false, None))
-            .await
-            .unwrap();
-        let running = page(&orch, "req-1").await;
-        assert!(
-            running.contains("it has no commit_msg, so it cannot commit"),
-            "{running}"
-        );
-        let mut row = batch(DetachedState::Settled, true, Some("abcdef1234567"));
-        row.request_id = "settled".into();
-        insert(&orch.db.local, &row).await.unwrap();
-        let settled = page(&orch, "settled").await;
-        assert!(
-            settled.contains("Commits: commit abcdef123456"),
-            "{settled}"
-        );
-        assert!(settled.contains("## Output\n\nok"), "{settled}");
-    }
-
     /// A running row no machine has taken reads queued with what it waits on,
     /// never `running`; a parked one reads its own wait; and the reissue
     /// refusal names the request, that wait, and the handle to wait on.
@@ -3000,7 +2971,6 @@ mod tests {
         assert!(refusal.contains("running `batch-1`"), "{refusal}");
         assert!(refusal.contains("holds no branch"), "{refusal}");
     }
-
     #[test]
     fn the_detach_answer_says_nothing_was_cancelled_and_names_the_handle() {
         assert_eq!(
@@ -3014,7 +2984,6 @@ mod tests {
             &detach_answer_text(&handle_uri("1"), "x")
         ));
     }
-
     /// The ending functions, enumerated from the source: a detached row leaves
     /// `parked` or `running` in exactly one production statement, inside
     /// [`finish`]; the only other state write is [`mark_admitted`] moving a

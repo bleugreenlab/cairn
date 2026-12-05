@@ -164,6 +164,7 @@ async fn fixture() -> Orchestrator {
         Arc::new(DbState::new(Arc::new(local), search)),
         Arc::new(TestServicesBuilder::new().build()),
         root,
+        crate::resource_support::testing::port(),
     )
     .build();
     for statement in [
@@ -1960,6 +1961,7 @@ mod production_lift_drain {
                 db,
                 Arc::new(TestServicesBuilder::new().build()),
                 config_dir,
+                crate::resource_support::testing::port(),
             )
             .boot_at(claim_second)
             .build();

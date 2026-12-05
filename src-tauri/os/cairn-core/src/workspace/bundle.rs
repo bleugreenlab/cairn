@@ -35,8 +35,22 @@ pub(crate) fn migrate_desktop_automation(
 }
 #[cfg(test)]
 const DEFAULT_BRANCH: &str = "main";
+/// Fixtures this module's tests share with the resource-surface tests in cairn-resources.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing {
+    use super::*;
+
+    pub fn shipped_resources() -> &'static Path {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("cairn-core manifest is nested under src-tauri")
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    pub use super::testing::*;
     use super::*;
     use crate::services::{FileSystem, GitClient, RealFileSystem, RealGitClient};
     use cairn_config::library::{LibraryKind, LibraryRoots, Origin};
@@ -44,28 +58,23 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
     use tempfile::TempDir;
-
     fn write(path: &Path, content: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, content).unwrap();
     }
-
     /// A shipped pack's source root inside a fake resource dir.
     fn source_pack(resources: &Path, id: &str) -> PathBuf {
         resources.join("packs").join(id)
     }
-
     fn write_manifest(resources: &Path, id: &str, default: bool) {
         write(
             &source_pack(resources, id).join("cairn-pack.yaml"),
             &format!("id: {id}\nname: {id}\nversion: 1.0.0\ndefault: {default}\n"),
         );
     }
-
     fn agent_body(body: &str) -> String {
         format!("---\nname: Explore\ndescription: d\ntools: Read\n---\n\n{body}\n")
     }
-
     /// A complete default `core` pack: one of every library kind.
     fn write_complete_resources(resources: &Path) {
         write_manifest(resources, "core", true);
@@ -83,7 +92,6 @@ mod tests {
             "name: Example\n",
         );
     }
-
     /// A non-default pack carrying one skill and one MCP server, the `matlab`
     /// archetype in miniature.
     fn write_optional_pack(resources: &Path, id: &str) {
@@ -98,7 +106,6 @@ mod tests {
             &format!("mcpServers:\n  {id}:\n    type: stdio\n    command: ${{{id}_BIN}}\n"),
         );
     }
-
     /// Every file in the workspace except git internals, so a sync can be
     /// asserted to have written nothing.
     fn snapshot_tree(root: &Path) -> BTreeMap<String, String> {
@@ -128,7 +135,6 @@ mod tests {
         walk(root, root, &mut map);
         map
     }
-
     /// A workspace exactly as the pre-pack bundle sync left one: every shipped
     /// file materialized flat, committed under a legacy bundle subject, and a
     /// global `.bundle-sync` marker. No `packs/` directory anywhere.
@@ -152,19 +158,10 @@ mod tests {
         git.commit(repo, "Initialize Cairn workspace config")
             .unwrap();
     }
-
-    fn shipped_resources() -> &'static Path {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(2)
-            .expect("cairn-core manifest is nested under src-tauri")
-    }
-
     fn ships_service(repo: &Path, pack_id: &str, service: &str) -> bool {
         pack_lock::read_lock(repo, pack_id)
             .is_some_and(|lock| lock.item(PackItemKind::Service, service).is_some())
     }
-
     #[test]
     fn desktop_automation_upgrade_installs_axon_only_for_selected_machines() {
         use cairn_config::fleet::MachineServiceKey;
@@ -212,7 +209,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn an_already_migrated_axon_selection_installs_the_offered_pack() {
         let temp = TempDir::new().unwrap();
@@ -235,7 +231,6 @@ mod tests {
         assert!(ships_service(&repo, "axon", "axon"));
         assert_eq!(std::fs::read(repo.join("settings.yaml")).unwrap(), settings);
     }
-
     #[test]
     fn an_installed_axon_pack_is_untouched_by_the_opt_in_migration() {
         let temp = TempDir::new().unwrap();
@@ -256,117 +251,6 @@ mod tests {
         migrate_desktop_automation(&RealGitClient, &RealFileSystem, &repo).unwrap();
         assert_eq!(snapshot_tree(&repo), before);
     }
-
-    /// The acceptance path, exercised against the packs this repository actually
-    /// ships rather than a fixture: a fresh workspace installs `core` only, read
-    /// in place under `packs/core/`, while `axon`, `matlab`, and `linear` wait
-    /// in the catalog. Fixtures can drift from the shipped tree; this cannot.
-    #[test]
-    fn the_shipped_packs_install_the_default_set_and_offer_the_rest() {
-        crate::config::secrets::mock_keychain::install();
-        let src_tauri = shipped_resources();
-        let temp = TempDir::new().unwrap();
-        let repo = temp.path().join("home");
-        let git = RealGitClient;
-        let fs = RealFileSystem;
-
-        sync_workspace_packs(&git, &fs, src_tauri, &repo, "1.0.0").unwrap();
-
-        for path in [
-            "agents/build.md",
-            "recipes/build.yaml",
-            "responses/conveyor.md",
-            "routes/ambient-channel.yaml",
-            "routes/github-mention.yaml",
-            "routes/post-relevance.yaml",
-            "skills/browser/SKILL.md",
-            "workflows/fan-out/workflow.yaml",
-        ] {
-            assert!(
-                repo.join("packs/core").join(path).exists(),
-                "core must ship {path}"
-            );
-            assert!(!repo.join(path).exists(), "{path} is not copied out");
-        }
-        let core = pack_lock::read_lock(&repo, "core").expect("core lock");
-        for id in ["ambient-channel", "github-mention", "post-relevance"] {
-            assert!(
-                core.item(PackItemKind::Route, id).is_some(),
-                "core must record shipped route `{id}` as a pack item"
-            );
-        }
-        assert!(
-            !repo
-                .join("packs/core/routes/followed-thread-stream.yaml")
-                .exists(),
-            "the retired route is not installed"
-        );
-        let roots = LibraryRoots::workspace(&repo);
-        assert_eq!(
-            crate::config::agents::resolve_agent(&roots, "build")
-                .unwrap()
-                .origin,
-            Origin::Pack { id: "core".into() }
-        );
-
-        // The optional packs are offered, not installed.
-        assert!(pack_lock::read_lock(&repo, "matlab").is_none());
-        assert!(pack_lock::read_lock(&repo, "linear").is_none());
-        assert!(pack_lock::read_lock(&repo, "axon").is_none());
-        let library = crate::library::LibraryContext::configured();
-        let catalog = crate::resources::packs::read_packs(
-            &repo,
-            &library,
-            &crate::config::machine_services::MachineServiceSnapshot::empty(),
-            None,
-        );
-        assert!(catalog.contains("`matlab`"), "{catalog}");
-        assert!(catalog.contains("`linear`"), "{catalog}");
-        let installed: std::collections::BTreeSet<_> = pack_lock::installed_packs(&repo)
-            .into_iter()
-            .map(|pack| pack.id)
-            .collect();
-        assert_eq!(
-            installed,
-            std::collections::BTreeSet::from(["core".to_string()]),
-            "only core is installed on a fresh workspace"
-        );
-
-        // Installing matlab lands its skill AND its MCP definition.
-        sync_one_pack(&git, &fs, src_tauri, &repo, "matlab").unwrap();
-        assert!(repo.join("packs/matlab/skills/matlab/SKILL.md").exists());
-        assert!(repo
-            .join("packs/matlab/skills/matlab/scripts/inspect-mat.py")
-            .exists());
-        assert!(repo.join("packs/matlab/mcp.yaml").exists());
-
-        // Installing linear lands nothing but a connector and its OAuth config.
-        sync_one_pack(&git, &fs, src_tauri, &repo, "linear").unwrap();
-        let layer = pack::mcp::load_pack_mcp_servers(&repo);
-        let linear = &layer["linear"];
-        assert_eq!(linear.pack_id, "linear");
-        assert_eq!(linear.config.transport, "http");
-        assert!(linear.config.oauth.is_some());
-
-        let entries = crate::config::mcp_servers::workspace_mcp_entries(
-            &repo,
-            &crate::config::machine_services::MachineServiceSnapshot::empty(),
-        );
-        assert_eq!(entries["linear"].origin, "pack:linear");
-        assert_eq!(entries["matlab"].origin, "pack:matlab");
-        assert!(entries["linear"].not_ready.is_some());
-
-        // Uninstalling gives the workspace back exactly what it had.
-        uninstall_pack(&git, &fs, &repo, "matlab").unwrap();
-        assert!(!repo.join("packs/matlab/skills").exists());
-        assert!(pack_lock::read_lock(&repo, "matlab").is_none());
-        assert!(!crate::config::mcp_servers::workspace_mcp_entries(
-            &repo,
-            &crate::config::machine_services::MachineServiceSnapshot::empty()
-        )
-        .contains_key("matlab"));
-    }
-
     /// Every connector this repository ships must actually reach the catalog,
     /// and one that asks for nothing must be ready the moment it installs.
     #[test]
@@ -452,7 +336,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn fresh_install_installs_only_default_packs() {
         let temp = TempDir::new().unwrap();
@@ -477,7 +360,6 @@ mod tests {
         assert!(pack_lock::read_lock(&repo, "matlab").is_none());
         assert!(!repo.join("packs/matlab").exists());
     }
-
     /// A shipped route takes the pack's next version in place; a route the
     /// user defines under the same name is a different file in front of it,
     /// untouched by the update and in force until they delete it.
@@ -506,7 +388,6 @@ mod tests {
             "name: followed v2\n"
         );
     }
-
     /// A workspace from before packs holds flat copies committed by the old
     /// bundle sync. The first in-place sync adopts the packs, deletes the
     /// copies it can prove are theirs, keeps one the user edited, and commits
@@ -549,7 +430,6 @@ mod tests {
         assert!(!again.updated, "{again:?}");
         assert_eq!(snapshot_tree(&repo), after);
     }
-
     /// An uninstall must survive the next startup, and a user's own definition
     /// of a name the pack shipped is a separate file the uninstall never touches.
     #[test]
@@ -584,7 +464,6 @@ mod tests {
         sync_workspace_packs(&git, &fs, &resources, &repo, "1.0.0").unwrap();
         assert!(pack_lock::read_lock(&repo, "matlab").is_some());
     }
-
     /// Removing one item keeps the pack installed and updating around it: a
     /// removed library item stays staged but resolves for nothing, a removed
     /// MCP server leaves the layer, and restoring is one explicit action.
@@ -638,7 +517,6 @@ mod tests {
             .is_some());
         assert!(pack::mcp::load_pack_mcp_servers(&repo).contains_key("matlab"));
     }
-
     /// The same guarantee for a `default: true` pack, which the planner would
     /// otherwise reinstall wholesale on every launch.
     #[test]
@@ -655,7 +533,6 @@ mod tests {
         assert!(pack_lock::read_lock(&repo, "core").is_none());
         assert!(!repo.join("packs/core/agents/explore.md").exists());
     }
-
     #[test]
     fn migration_leaves_a_pack_whose_content_was_deleted_available() {
         let temp = TempDir::new().unwrap();
@@ -668,7 +545,6 @@ mod tests {
         assert!(pack_lock::read_lock(&repo, "core").is_some());
         assert!(pack_lock::read_lock(&repo, "matlab").is_none());
     }
-
     /// A route deleted from its pack's source leaves a workspace that had it
     /// installed at the next sync: the staged tree is replaced whole, so the
     /// installed copy goes and the pack no longer records it.
@@ -700,7 +576,6 @@ mod tests {
                 .is_none()
         );
     }
-
     #[test]
     fn a_retired_resource_is_no_longer_shipped() {
         // Retiring a pack resource means deleting it from the pack's source
@@ -722,7 +597,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn provision_runtime_syncs_then_short_circuits_then_resyncs_on_change() {
         let temp = TempDir::new().unwrap();
@@ -748,7 +622,6 @@ mod tests {
             "export const v = 2;\n"
         );
     }
-
     #[test]
     fn provision_runtime_is_noop_without_a_bundled_runtime() {
         let temp = TempDir::new().unwrap();
@@ -758,7 +631,6 @@ mod tests {
         assert!(!provision_workflow_runtime(&RealFileSystem, &resource_dir, &cairn_home).unwrap());
         assert!(!cairn_home.join("runtime").exists());
     }
-
     /// A pack's machine service is inventoried by its lock and never copied
     /// into the workspace: it runs from the app bundle's declaration.
     #[test]
@@ -783,7 +655,6 @@ mod tests {
         let entry = &pack::mcp::load_pack_mcp_servers(&repo)["probe"];
         assert_eq!(entry.config.service.as_deref(), Some("probe"));
     }
-
     /// Shipped workflows load on a fresh workspace and take pack updates in
     /// place; a workflow the user defines under the same name is theirs and
     /// survives every later sync.

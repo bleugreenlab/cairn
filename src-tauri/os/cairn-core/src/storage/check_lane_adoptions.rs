@@ -8,7 +8,7 @@ const COLUMNS: &str = "request_id,attempt_id,project_id,check_names,platform,com
 const RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Claim {
+pub struct Claim {
     pub request_id: String,
     pub attempt_id: String,
     pub project_id: String,
@@ -73,7 +73,7 @@ pub(crate) async fn insert(db: &LocalDb, claim: &Claim) -> DbResult<()> {
 }
 
 /// The grant and all initial consumers become durable in one commit.
-pub(crate) async fn insert_grant(db: &LocalDb, claim: &Claim, waiters: &[Waiter]) -> DbResult<()> {
+pub async fn insert_grant(db: &LocalDb, claim: &Claim, waiters: &[Waiter]) -> DbResult<()> {
     let claim = claim.clone();
     let waiters = waiters.to_vec();
     db.write(move |conn| {
@@ -124,11 +124,7 @@ pub(crate) async fn open(db: &LocalDb) -> DbResult<Vec<Claim>> {
 
 /// Terminal claims remain discoverable so a resent result is not misclassified
 /// as an unowned request.
-pub(crate) async fn lookup(
-    db: &LocalDb,
-    request_id: &str,
-    attempt_id: &str,
-) -> DbResult<Option<Claim>> {
+pub async fn lookup(db: &LocalDb, request_id: &str, attempt_id: &str) -> DbResult<Option<Claim>> {
     db.query_opt(
         format!("SELECT {COLUMNS} FROM check_lane_adoptions WHERE request_id=?1 AND attempt_id=?2"),
         (request_id.to_owned(), attempt_id.to_owned()),
@@ -193,7 +189,7 @@ async fn prune_before(db: &LocalDb, cutoff_ms: i64) -> DbResult<()> {
 const WAITER_COLUMNS: &str = "request_id,attempt_id,check_name,item_index,consumer,consumer_ref,state,observation_id,evidence,updated_ms";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Waiter {
+pub struct Waiter {
     pub request_id: String,
     pub attempt_id: String,
     pub check_name: String,
@@ -292,11 +288,7 @@ async fn insert_waiter_on(conn: &super::TrackedConnection, waiter: &Waiter) -> D
     Ok(())
 }
 
-pub(crate) async fn waiters(
-    db: &LocalDb,
-    request_id: &str,
-    attempt_id: &str,
-) -> DbResult<Vec<Waiter>> {
+pub async fn waiters(db: &LocalDb, request_id: &str, attempt_id: &str) -> DbResult<Vec<Waiter>> {
     db.query_all(
         format!("SELECT {WAITER_COLUMNS} FROM check_lane_adoption_waiters WHERE request_id=?1 AND attempt_id=?2 ORDER BY item_index,consumer,consumer_ref"),
         (request_id.to_owned(),attempt_id.to_owned()),waiter_from_row,
@@ -312,7 +304,7 @@ pub(crate) async fn open_waiters(db: &LocalDb) -> DbResult<Vec<Waiter>> {
     ).await
 }
 
-pub(crate) async fn transition_waiter(
+pub async fn transition_waiter(
     db: &LocalDb,
     waiter: &Waiter,
     state: &str,

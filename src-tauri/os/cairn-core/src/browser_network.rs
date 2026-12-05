@@ -33,22 +33,22 @@ pub use cairn_common::desktop_protocol::MAX_CAPTURES_PER_BATCH;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowserNetworkEntry {
-    pub(crate) id: String,
-    pub(crate) ts: i64,
-    pub(crate) method: String,
-    pub(crate) url: String,
+    pub id: String,
+    pub ts: i64,
+    pub method: String,
+    pub url: String,
     #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
-    pub(crate) kind: Option<String>,
+    pub kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) status: Option<u16>,
+    pub status: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) duration_ms: Option<f64>,
+    pub duration_ms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) size: Option<u64>,
+    pub size: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) error: Option<String>,
-    pub(crate) has_details: bool,
-    pub(crate) truncated: bool,
+    pub error: Option<String>,
+    pub has_details: bool,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -121,38 +121,38 @@ pub struct FileMetadata {
 #[serde(rename_all = "camelCase")]
 pub struct NetworkTiming {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) redirect_ms: Option<f64>,
+    pub redirect_ms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) worker_ms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) dns_ms: Option<f64>,
+    pub dns_ms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) connect_ms: Option<f64>,
+    pub connect_ms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) tls_ms: Option<f64>,
+    pub tls_ms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) request_ms: Option<f64>,
+    pub request_ms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) response_ms: Option<f64>,
+    pub response_ms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) total_ms: Option<f64>,
+    pub total_ms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) protocol: Option<String>,
+    pub protocol: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) transfer_size: Option<u64>,
+    pub transfer_size: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) encoded_body_size: Option<u64>,
+    pub encoded_body_size: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) decoded_body_size: Option<u64>,
+    pub decoded_body_size: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RedirectMetadata {
     #[serde(default)]
-    pub(crate) redirected: bool,
+    pub redirected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) final_url: Option<String>,
+    pub final_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     aggregate_ms: Option<f64>,
     #[serde(default)]
@@ -163,40 +163,40 @@ pub struct RedirectMetadata {
 #[serde(rename_all = "camelCase")]
 pub struct InitiatorMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) initiator_type: Option<String>,
+    pub initiator_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) document_url: Option<String>,
+    pub document_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) stack: Option<String>,
+    pub stack: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowserNetworkRecord {
-    pub(crate) id: String,
-    pub(crate) ts: i64,
-    pub(crate) method: String,
-    pub(crate) url: String,
+    pub id: String,
+    pub ts: i64,
+    pub method: String,
+    pub url: String,
     #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
-    pub(crate) kind: Option<String>,
+    pub kind: Option<String>,
     #[serde(default)]
-    pub(crate) request_headers: Vec<(String, String)>,
+    pub request_headers: Vec<(String, String)>,
     #[serde(default)]
-    pub(crate) request_body: CapturedBody,
+    pub request_body: CapturedBody,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) status: Option<u16>,
+    pub status: Option<u16>,
     #[serde(default)]
-    pub(crate) response_headers: Vec<(String, String)>,
+    pub response_headers: Vec<(String, String)>,
     #[serde(default)]
-    pub(crate) response_body: CapturedBody,
+    pub response_body: CapturedBody,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) error: Option<String>,
+    pub error: Option<String>,
     #[serde(default)]
-    pub(crate) timing: NetworkTiming,
+    pub timing: NetworkTiming,
     #[serde(default)]
-    pub(crate) redirect: RedirectMetadata,
+    pub redirect: RedirectMetadata,
     #[serde(default)]
-    pub(crate) initiator: InitiatorMetadata,
+    pub initiator: InitiatorMetadata,
 }
 
 impl BrowserNetworkRecord {
@@ -369,7 +369,7 @@ impl BrowserNetworkArchive {
         Ok(summary)
     }
 
-    pub(crate) fn list(&self, browser_id: &str, limit: Option<usize>) -> Vec<BrowserNetworkEntry> {
+    pub fn list(&self, browser_id: &str, limit: Option<usize>) -> Vec<BrowserNetworkEntry> {
         let all = self
             .browsers
             .lock()

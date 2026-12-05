@@ -13,7 +13,7 @@ use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 /// A page's coordinates: its owner's node coordinate (the reserved `(0, 0,
 /// thread)` one for a thread) and its name.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PageAddress {
+pub struct PageAddress {
     pub project: String,
     pub number: i32,
     pub exec_seq: i32,
@@ -23,7 +23,7 @@ pub(crate) struct PageAddress {
 
 impl PageAddress {
     /// The page a `NodePage` or `NodePageLog` resource names.
-    pub(crate) fn from_resource(resource: &CairnResource) -> Option<Self> {
+    pub fn from_resource(resource: &CairnResource) -> Option<Self> {
         match resource {
             CairnResource::NodePage {
                 project,
@@ -51,7 +51,7 @@ impl PageAddress {
 
     /// Parse a canonical page URI, through the same thread resolver the read
     /// and write dispatchers use.
-    pub(crate) fn parse(uri: &str) -> Result<Self, String> {
+    pub fn parse(uri: &str) -> Result<Self, String> {
         let refusal =
             || format!("`{uri}` is not a canonical page URI (cairn://p/PROJECT/THREAD/pages/NAME)");
         let resource = cairn_uri::parse_uri(uri.trim()).ok_or_else(refusal)?;
@@ -87,7 +87,7 @@ impl PageAddress {
 
 /// Who owns a page's version chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum PageOwner {
+pub enum PageOwner {
     /// Every session job the thread has had: a page outlives its sessions.
     Thread { thread_id: String },
     /// One issue node's job: a draft.
@@ -111,7 +111,7 @@ impl PageOwner {
 
 /// One stored version of a page.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct PageRow {
+pub struct PageRow {
     pub id: String,
     pub job_id: String,
     pub version: i32,
@@ -195,7 +195,7 @@ async fn page_row_conn(
 
 /// The page at `address` (its newest version, or `version`), with its owner.
 /// `Ok(None)` when the owner exists and holds no such page.
-pub(crate) async fn load_page(
+pub async fn load_page(
     db: &LocalDb,
     address: &PageAddress,
     version: Option<i32>,
@@ -317,7 +317,7 @@ pub(crate) async fn list_owner_pages(
 /// agent-authored by definition; an operator path, if one is ever wanted, has
 /// to come from a verified credential instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PageWriter {
+pub struct PageWriter {
     pub job_id: String,
 }
 
@@ -466,7 +466,7 @@ async fn store_conn(
 /// Write (`create`) or revise (`patch`) the page at `address`, appending a
 /// version. A dry run composes and validates against the stored page and
 /// writes nothing.
-pub(crate) async fn write_page(
+pub async fn write_page(
     orch: &Orchestrator,
     address: &PageAddress,
     writer: &PageWriter,

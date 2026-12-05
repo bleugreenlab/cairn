@@ -93,6 +93,7 @@ async fn world(config: Option<&str>) -> World {
         Arc::new(DbState::new(Arc::new(local), search)),
         Arc::new(TestServicesBuilder::new().build()),
         config_dir,
+        crate::resource_support::testing::port(),
     )
     .build();
     let scratch = owner::open_for_owner(

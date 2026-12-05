@@ -1153,7 +1153,7 @@ mod tests {
     /// blocks with the facet's no-offer text.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_route_decision_nothing_can_answer_is_refused_and_diagnosed() {
-        let orch = crate::orchestrator::models::tests::bare_orchestrator().await;
+        let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
         let registry = crate::routes::FactRegistry::default();
         let route =
             crate::routes::parse_definition(crate::routes::definition::FIXTURE_A, &registry)

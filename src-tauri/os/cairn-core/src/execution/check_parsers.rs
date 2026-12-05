@@ -143,7 +143,7 @@ pub struct ParsedCheckResult {
     pub(crate) undeclared_skips: usize,
     /// Which runner produced this: a [`TEST_RUNNER_PARSERS`] entry, `"tsc"`,
     /// or [`RUST_LINT_PARSER`].
-    pub(crate) parser: String,
+    pub parser: String,
     /// Passing test count. `0` for tsc, which has no test concept.
     pub(crate) passed: usize,
     /// Failing test / error count (the runner's own tally when available).
@@ -198,7 +198,7 @@ pub struct ParsedCheckResult {
     /// tally to the rows it handed off ([`EvidenceAccounting`]). `None` for a
     /// producer that writes none and for an unreadable block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) accounting: Option<EvidenceAccounting>,
+    pub accounting: Option<EvidenceAccounting>,
     /// What this core received from a per-test result and kept. Set for every
     /// parsed test artifact, whatever its producer wrote.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -399,32 +399,32 @@ impl ParsedCheckResult {
 /// assembly between and after passes).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct CheckPhases {
+pub struct CheckPhases {
     /// `executor` when the timeline starts at the executor's spawn stamp,
     /// `process` when it starts at the runner script, missing the prelude.
-    pub(crate) origin: String,
-    pub(crate) setup_ms: u64,
-    pub(crate) compile_ms: u64,
-    pub(crate) test_ms: u64,
+    pub origin: String,
+    pub setup_ms: u64,
+    pub compile_ms: u64,
+    pub test_ms: u64,
     #[serde(default)]
-    pub(crate) doctest_ms: u64,
-    pub(crate) publish_ms: u64,
+    pub doctest_ms: u64,
+    pub publish_ms: u64,
     /// Crates cargo compiled across every pass. Zero means nothing was stale.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) compiled_units: Option<u64>,
+    pub compiled_units: Option<u64>,
     #[serde(default)]
-    pub(crate) passes: Vec<CheckPhasePass>,
+    pub passes: Vec<CheckPhasePass>,
 }
 
 /// One cargo invocation of a lane: `full`, `related`, `targeted`, the fast
 /// tier's `local`, `warmup`, and `global`, or `doctest`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct CheckPhasePass {
-    pub(crate) name: String,
+pub struct CheckPhasePass {
+    pub name: String,
     pub(crate) wall_ms: u64,
-    pub(crate) compile_ms: u64,
-    pub(crate) test_ms: u64,
+    pub compile_ms: u64,
+    pub test_ms: u64,
     #[serde(default)]
     pub(crate) compiled_units: u64,
     /// How many of `compiled_units` were workspace (local-path) crates' lines;
@@ -438,7 +438,7 @@ pub(crate) struct CheckPhasePass {
     pub(crate) compiled_crates: Vec<String>,
     /// nextest's own `Summary [ Xs ]` for the pass, when it printed one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) summary_ms: Option<u64>,
+    pub summary_ms: Option<u64>,
 }
 
 /// More passes than any lane runs; a result claiming more is not a lane's.
@@ -580,7 +580,7 @@ pub(crate) fn stored_result_json(json: Option<String>) -> Option<String> {
 
 impl ParsedCheckResult {
     /// Transfer loss is diagnostic, not lost enumeration or a changed verdict.
-    pub(crate) fn transfer_notice(&self) -> Option<&str> {
+    pub fn transfer_notice(&self) -> Option<&str> {
         self.report
             .as_deref()?
             .lines()
@@ -721,7 +721,7 @@ impl VerdictFacts<'static> {
 }
 
 /// The `selection` a fast-tier lane result declares.
-pub(crate) const FAST_TIER_SELECTION: &str = "fast";
+pub const FAST_TIER_SELECTION: &str = "fast";
 
 /// `fast tier: N ran, D deferred[, S skipped]` — the label every surface uses.
 pub(crate) fn fast_tier_label(ran: usize, deferred: usize, skipped: usize) -> String {
@@ -1792,12 +1792,12 @@ static COUNT_SKIPPED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\d+)\s+sk
 
 /// Independent human-reporter counts, before declared self-skips reclassify passes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct NextestSummaryCounts {
-    pub(crate) run: usize,
-    pub(crate) passed: usize,
-    pub(crate) failed: usize,
-    pub(crate) skipped: usize,
-    pub(crate) timed_out: usize,
+pub struct NextestSummaryCounts {
+    pub run: usize,
+    pub passed: usize,
+    pub failed: usize,
+    pub skipped: usize,
+    pub timed_out: usize,
 }
 
 static NEXTEST_SUMMARY_ROW: LazyLock<Regex> =
@@ -1808,7 +1808,7 @@ static NEXTEST_SUMMARY_QUALIFIER: LazyLock<Regex> =
 /// One unambiguous Summary witness. The retained report may repeat the same
 /// line in the tail; different summaries belong to different passes and cannot
 /// silently stand in for the whole lane.
-pub(crate) fn nextest_summary_counts(output: &str) -> Option<NextestSummaryCounts> {
+pub fn nextest_summary_counts(output: &str) -> Option<NextestSummaryCounts> {
     let clean = strip_ansi(output);
     let summaries: std::collections::HashSet<_> = clean
         .lines()

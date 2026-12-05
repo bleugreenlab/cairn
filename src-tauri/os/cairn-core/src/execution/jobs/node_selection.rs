@@ -406,7 +406,7 @@ fn store_node_model(
 pub(super) mod tests {
     use super::*;
     use crate::models::UpdateSettings;
-    use crate::orchestrator::models::tests::bare_orchestrator;
+    use crate::orchestrator::models::testing::bare_orchestrator;
     use cairn_config::allotment::{model_ref, parse_model_ref, ModelsConfig, Pool, PoolKind, Rung};
     use cairn_models::types::catalog::{claude_models, DiscoveredModel, ProviderModelCatalog};
 

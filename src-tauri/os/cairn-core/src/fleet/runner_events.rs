@@ -1048,41 +1048,41 @@ GROUP BY e.id";
 
 /// One stored row, as the page reads it.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct StoredRunnerEvent {
-    pub(crate) id: String,
-    pub(crate) kind: String,
-    pub(crate) occurred_at_ms: u64,
-    pub(crate) executor_id: Option<String>,
-    pub(crate) generation: Option<u64>,
-    pub(crate) cause: Option<String>,
-    pub(crate) detail: Value,
+pub struct StoredRunnerEvent {
+    pub id: String,
+    pub kind: String,
+    pub occurred_at_ms: u64,
+    pub executor_id: Option<String>,
+    pub generation: Option<u64>,
+    pub cause: Option<String>,
+    pub detail: Value,
 }
 
 /// Machines refused on one protocol mismatch within the window.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ProtocolRefusals {
-    pub(crate) expected: i64,
-    pub(crate) received: i64,
-    pub(crate) machines: u64,
+pub struct ProtocolRefusals {
+    pub expected: i64,
+    pub received: i64,
+    pub machines: u64,
 }
 
 /// What the executors page shows of the journal: one window of rows and the
 /// facts that say what the table no longer holds.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub(crate) struct RunnerEventsWindow {
-    pub(crate) since_ms: u64,
+pub struct RunnerEventsWindow {
+    pub since_ms: u64,
     /// Newest first, at most [`RECENT_EVENTS_SHOWN`].
-    pub(crate) recent: Vec<StoredRunnerEvent>,
+    pub recent: Vec<StoredRunnerEvent>,
     /// Every row in the window, counted by kind, most frequent first.
-    pub(crate) counts: Vec<(String, u64)>,
-    pub(crate) protocol_refusals: Vec<ProtocolRefusals>,
+    pub counts: Vec<(String, u64)>,
+    pub protocol_refusals: Vec<ProtocolRefusals>,
     /// By event id: check lanes that ended on the generation that event ended.
-    pub(crate) lanes_lost: HashMap<String, u64>,
-    pub(crate) oldest_retained_ms: Option<u64>,
-    pub(crate) last_gap: Option<StoredRunnerEvent>,
+    pub lanes_lost: HashMap<String, u64>,
+    pub oldest_retained_ms: Option<u64>,
+    pub last_gap: Option<StoredRunnerEvent>,
 }
 
-pub(crate) const RECENT_EVENTS_SHOWN: usize = 40;
+pub const RECENT_EVENTS_SHOWN: usize = 40;
 
 const STORED_COLUMNS: &str =
     "id, kind, occurred_at_ms, executor_id, generation, cause, detail_json";
@@ -1099,7 +1099,7 @@ fn stored_event(row: &cairn_db::turso::Row) -> DbResult<StoredRunnerEvent> {
     })
 }
 
-pub(crate) async fn load_window(db: &LocalDb, since_ms: u64) -> DbResult<RunnerEventsWindow> {
+pub async fn load_window(db: &LocalDb, since_ms: u64) -> DbResult<RunnerEventsWindow> {
     let since = since_ms as i64;
     let recent = db
         .query_all(

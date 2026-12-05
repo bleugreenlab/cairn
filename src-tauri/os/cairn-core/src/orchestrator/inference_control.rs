@@ -148,7 +148,7 @@ impl MachineReading {
 /// What the act side and placement's model pass need of the fleet: sending to
 /// a head, reading the attached machines and the batches on them, and stopping
 /// one to make room.
-pub(crate) trait Heads: Send + Sync {
+pub trait Heads: Send + Sync {
     fn send(
         &self,
         executor: &str,
@@ -1710,21 +1710,22 @@ pub fn spawn_deployment_control(orch: Orchestrator) {
 }
 
 /// The act side's test fixtures, shared with placement's model tests.
-#[cfg(test)]
-pub(crate) mod tests {
+/// Fixtures these tests share with the resource-surface tests in cairn-resources.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing {
     use super::*;
     use cairn_inference::{
         Engine, InferenceProfile, MachineRecord, ModelRef, RecordSource, Requirements,
     };
 
     #[derive(Default)]
-    pub(crate) struct FakeHeads {
-        pub(crate) sent: Mutex<Vec<(String, String, String, DeploymentOperation)>>,
-        readings: Mutex<BTreeMap<String, MachineReading>>,
-        pub(crate) refuse: Mutex<Option<String>>,
-        pub(crate) running: Mutex<BTreeMap<String, Vec<RunningBatch>>>,
-        pub(crate) preempted: Mutex<Vec<(String, Preemption)>>,
-        pub(crate) network: Mutex<Network>,
+    pub struct FakeHeads {
+        pub sent: Mutex<Vec<(String, String, String, DeploymentOperation)>>,
+        pub readings: Mutex<BTreeMap<String, MachineReading>>,
+        pub refuse: Mutex<Option<String>>,
+        pub running: Mutex<BTreeMap<String, Vec<RunningBatch>>>,
+        pub preempted: Mutex<Vec<(String, Preemption)>>,
+        pub network: Mutex<Network>,
     }
 
     impl Heads for FakeHeads {
@@ -1776,7 +1777,7 @@ pub(crate) mod tests {
     }
 
     impl FakeHeads {
-        pub(crate) fn attach(&self, name: &str, free_gib: u64, allocated_gib: u64) {
+        pub fn attach(&self, name: &str, free_gib: u64, allocated_gib: u64) {
             self.readings.lock().unwrap().insert(
                 name.into(),
                 MachineReading {
@@ -1788,24 +1789,18 @@ pub(crate) mod tests {
                 },
             );
         }
-        pub(crate) fn detach(&self, name: &str) {
+        pub fn detach(&self, name: &str) {
             self.readings.lock().unwrap().remove(name);
         }
         /// Make an attached machine read as Apple silicon does: no GPU
         /// figure a model is measured by, and these engines' own readings.
-        pub(crate) fn apple(&self, name: &str, engines: Vec<EngineMemoryReading>) {
+        pub fn apple(&self, name: &str, engines: Vec<EngineMemoryReading>) {
             let mut readings = self.readings.lock().unwrap();
             let reading = readings.get_mut(name).expect("attached first");
             reading.gpu_allocated_bytes = None;
             reading.engines = Measurement::measured(1, engines);
         }
-        pub(crate) fn run(
-            &self,
-            name: &str,
-            request_id: &str,
-            restartable: bool,
-            resident_gib: u64,
-        ) {
+        pub fn run(&self, name: &str, request_id: &str, restartable: bool, resident_gib: u64) {
             self.running
                 .lock()
                 .unwrap()
@@ -1819,7 +1814,7 @@ pub(crate) mod tests {
                     preempted: false,
                 });
         }
-        pub(crate) fn last_sent(&self) -> (String, String, String, DeploymentOperation) {
+        pub fn last_sent(&self) -> (String, String, String, DeploymentOperation) {
             self.sent
                 .lock()
                 .unwrap()
@@ -1827,7 +1822,7 @@ pub(crate) mod tests {
                 .cloned()
                 .expect("something was sent")
         }
-        pub(crate) fn starts(&self) -> Vec<String> {
+        pub fn starts(&self) -> Vec<String> {
             self.sent
                 .lock()
                 .unwrap()
@@ -1838,14 +1833,18 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) const SP1: &str = "bginf-sp1";
-    pub(crate) const SP2: &str = "bginf-sp2";
-    pub(crate) const DSV4F: &str = "dsv4f-tp2";
-    pub(crate) const QWEN: &str = "qwen36-fast";
-    /// What a GB10 Spark reports as its memory.
-    pub(crate) const SPARK_TOTAL_GIB: u64 = 122;
+    pub const SP1: &str = "bginf-sp1";
 
-    pub(crate) fn profile(id: &str, machines: u32) -> InferenceProfile {
+    pub const SP2: &str = "bginf-sp2";
+
+    pub const DSV4F: &str = "dsv4f-tp2";
+
+    pub const QWEN: &str = "qwen36-fast";
+
+    /// What a GB10 Spark reports as its memory.
+    pub const SPARK_TOTAL_GIB: u64 = 122;
+
+    pub fn profile(id: &str, machines: u32) -> InferenceProfile {
         InferenceProfile {
             decide_wire: None,
             decide_measured_by: None,
@@ -1881,7 +1880,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn deployment(id: &str, machines: &[&str]) -> Deployment {
+    pub fn deployment(id: &str, machines: &[&str]) -> Deployment {
         Deployment {
             id: id.into(),
             source: RecordSource::Cairn,
@@ -1896,7 +1895,7 @@ pub(crate) mod tests {
 
     /// sp1 and sp2 with their addresses: `dsv4f-tp2` spans both and
     /// `qwen36-fast` is on sp1. Each profile's model is named by its id.
-    pub(crate) async fn sparks_db(name: &str) -> LocalDb {
+    pub async fn sparks_db(name: &str) -> LocalDb {
         let db = crate::storage::migrated_test_db(name).await;
         let mut inventory = Inventory::default();
         inventory.insert_model(cairn_inference::Model::named(DSV4F));
@@ -1959,11 +1958,67 @@ pub(crate) mod tests {
         db
     }
 
-    pub(crate) async fn phase(db: &LocalDb, id: &str) -> Phase {
+    pub async fn phase(db: &LocalDb, id: &str) -> Phase {
         load_states(db).await.unwrap()[&DeploymentId::from(id)]
             .phase
             .clone()
     }
+
+    /// An Apple profile stating its need as the live Inkling one does: 34 GB
+    /// of unified memory on one Mac.
+    pub fn apple(id: &str) -> InferenceProfile {
+        InferenceProfile {
+            decide_wire: None,
+            decide_measured_by: None,
+            requirements: Requirements {
+                machines: 1,
+                accelerator: Some(cairn_inference::Accelerator {
+                    family: AcceleratorFamily::Apple,
+                    runtime: cairn_inference::AcceleratorRuntime::Metal,
+                }),
+                interconnect: None,
+                memory: Some(cairn_inference::MemoryPerMachine::Unified {
+                    system: cairn_inference::SystemRamBytes(34_000_000_000),
+                }),
+            },
+            ..profile(id, 1)
+        }
+    }
+
+    pub fn engine(
+        deployment: &str,
+        state: cairn_common::executor_protocol::EngineMemoryState,
+        bytes: Option<u64>,
+    ) -> EngineMemoryReading {
+        EngineMemoryReading {
+            name: cairn_inference::render::container_name(deployment, 0),
+            root_pid: Some(28_993),
+            root_start: Some("Tue Dec 1 10:44:27 2026".into()),
+            members: 1,
+            bytes,
+            peak_bytes: None,
+            source: cairn_common::executor_protocol::EngineMemorySource::DarwinPhysFootprintTree,
+            state,
+            live_usage: None,
+        }
+    }
+
+    /// The 8m44s first load of a model whose weights were not on the machine.
+    pub fn split_timing() -> StartTiming {
+        StartTiming {
+            total_ms: 524_000,
+            download_ms: 511_000,
+            prepare_ms: 8_000,
+            engine_load_ms: Some(5_000),
+            ..StartTiming::default()
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    pub use super::testing::*;
+    use super::*;
 
     pub(crate) fn report(
         command_id: &str,
@@ -1976,7 +2031,6 @@ pub(crate) mod tests {
             phase,
         }
     }
-
     #[tokio::test]
     async fn a_load_and_stop_runs_through_the_head() {
         let db = sparks_db("inference-control-cycle").await;
@@ -2119,7 +2173,6 @@ pub(crate) mod tests {
             Phase::Stopped { since_ms: 430_000 }
         );
     }
-
     #[tokio::test]
     async fn a_failed_start_reports_why_and_records_the_load() {
         let db = sparks_db("inference-control-failed").await;
@@ -2157,7 +2210,6 @@ pub(crate) mod tests {
             (false, Some("the start command exited 127: not found"))
         );
     }
-
     /// Start dsv4f-tp2 on two attached Sparks and return the start's id.
     async fn started(db: &LocalDb, heads: &FakeHeads) -> String {
         request(db, heads, DSV4F, Request::Start, 1_000)
@@ -2178,52 +2230,11 @@ pub(crate) mod tests {
         .unwrap();
         start_id
     }
-
     const STUDIO: &str = "bginf-studio";
     /// What the driver counter read when the live Inkling load settled.
     const LEGACY: u64 = 291_127_296;
     /// What that engine's own process tree held.
     const ENGINE: u64 = 17_003_132_344;
-
-    /// An Apple profile stating its need as the live Inkling one does: 34 GB
-    /// of unified memory on one Mac.
-    fn apple(id: &str) -> InferenceProfile {
-        InferenceProfile {
-            decide_wire: None,
-            decide_measured_by: None,
-            requirements: Requirements {
-                machines: 1,
-                accelerator: Some(cairn_inference::Accelerator {
-                    family: AcceleratorFamily::Apple,
-                    runtime: cairn_inference::AcceleratorRuntime::Metal,
-                }),
-                interconnect: None,
-                memory: Some(cairn_inference::MemoryPerMachine::Unified {
-                    system: cairn_inference::SystemRamBytes(34_000_000_000),
-                }),
-            },
-            ..profile(id, 1)
-        }
-    }
-
-    fn engine(
-        deployment: &str,
-        state: cairn_common::executor_protocol::EngineMemoryState,
-        bytes: Option<u64>,
-    ) -> EngineMemoryReading {
-        EngineMemoryReading {
-            name: cairn_inference::render::container_name(deployment, 0),
-            root_pid: Some(28_993),
-            root_start: Some("Tue Dec 1 10:44:27 2026".into()),
-            members: 1,
-            bytes,
-            peak_bytes: None,
-            source: cairn_common::executor_protocol::EngineMemorySource::DarwinPhysFootprintTree,
-            state,
-            live_usage: None,
-        }
-    }
-
     fn settled(bytes: u64, source: Option<FootprintSource>) -> LoadRow {
         LoadRow {
             profile: QWEN.into(),
@@ -2239,7 +2250,6 @@ pub(crate) mod tests {
             timing: None,
         }
     }
-
     #[test]
     fn an_apple_driver_counter_footprint_never_becomes_a_reservation() {
         let mut inventory = Inventory::default();
@@ -2269,7 +2279,6 @@ pub(crate) mod tests {
         let gpu = need(&elsewhere, vec![settled(LEGACY, None)]);
         assert_eq!(gpu.basis, NeedBasis::Measured);
     }
-
     #[test]
     fn load_peak_is_reserved_until_healthy() {
         use crate::fleet::models::room::{resident_misfit, resident_room};
@@ -2358,7 +2367,6 @@ pub(crate) mod tests {
             settled_bytes
         );
     }
-
     #[test]
     fn an_apple_engine_is_lost_only_by_its_own_reading() {
         use cairn_common::executor_protocol::EngineMemoryState;
@@ -2419,7 +2427,6 @@ pub(crate) mod tests {
             "{lost}"
         );
     }
-
     /// The live Inkling case: healthy, its load row holding the driver
     /// counter's 0.3 GiB. Nothing rewrites that row until the engine is read;
     /// then the same row is measured again, under the same deployment.
@@ -2513,7 +2520,6 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(footprint().await.0, ENGINE);
     }
-
     async fn insert_footprint(db: &LocalDb, gib: u64) {
         db.execute(
             "INSERT INTO inference_deployment_loads
@@ -2524,7 +2530,6 @@ pub(crate) mod tests {
         .await
         .unwrap();
     }
-
     /// The dspark script warms the model up before it exits: the model is
     /// healthy when its probe answers, the load is timed to that, and the
     /// script's own late failure is noted without unloading a working model.
@@ -2616,18 +2621,6 @@ pub(crate) mod tests {
             (true, Some(401_000), Some(late))
         );
     }
-
-    /// The 8m44s first load of a model whose weights were not on the machine.
-    pub(crate) fn split_timing() -> StartTiming {
-        StartTiming {
-            total_ms: 524_000,
-            download_ms: 511_000,
-            prepare_ms: 8_000,
-            engine_load_ms: Some(5_000),
-            ..StartTiming::default()
-        }
-    }
-
     /// A start's timing lands on its load whether its own report or a probe
     /// saw health first, and another command's lands nowhere.
     #[tokio::test]
@@ -2692,7 +2685,6 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(engine(&db).await, [(Some(211_000), Some(5_000))]);
     }
-
     /// A starting deployment keeps its own start's latest progress, drops a
     /// superseded start's, and lets it go once it is no longer starting.
     #[tokio::test]
@@ -2757,7 +2749,6 @@ pub(crate) mod tests {
             "a healthy deployment carries no start progress"
         );
     }
-
     #[tokio::test]
     async fn a_start_script_that_never_exits_is_healthy_and_stays_so() {
         let db = sparks_db("inference-control-foreground").await;
@@ -2791,7 +2782,6 @@ pub(crate) mod tests {
             }
         );
     }
-
     #[tokio::test]
     async fn an_engine_that_stops_answering_fails_and_frees_its_machines() {
         let db = sparks_db("inference-control-health-lost").await;
@@ -2833,7 +2823,6 @@ pub(crate) mod tests {
         );
         assert!(!failed.reserves(), "both Sparks are released");
     }
-
     /// bginf's agent killed the engine on 10-31 while Cairn read `starting`
     /// and held both Sparks: GPU memory that falls from the footprint to
     /// nothing now fails the start, and a healthy model, on its own.
@@ -2901,7 +2890,6 @@ pub(crate) mod tests {
             "{reason}"
         );
     }
-
     #[tokio::test]
     async fn a_reserving_start_records_what_it_waits_on_and_gives_up_at_its_bound() {
         let db = sparks_db("inference-control-wait").await;
@@ -2944,7 +2932,6 @@ pub(crate) mod tests {
             "{reason}"
         );
     }
-
     #[tokio::test]
     async fn a_reserving_start_whose_model_already_answers_is_adopted() {
         let db = sparks_db("inference-control-adopt").await;
@@ -2974,7 +2961,6 @@ pub(crate) mod tests {
             }
         );
     }
-
     #[tokio::test]
     async fn a_second_start_and_an_unsendable_stop_are_refused_by_name() {
         let db = sparks_db("inference-control-refusals").await;
@@ -3009,7 +2995,6 @@ pub(crate) mod tests {
         );
         assert_eq!(phase(&db, DSV4F).await.label(), "failed");
     }
-
     #[tokio::test]
     async fn a_stopped_model_back_after_a_power_cycle_is_healthy_again() {
         let db = sparks_db("inference-control-power-cycle").await;
@@ -3041,7 +3026,6 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(phase(&db, DSV4F).await.label(), "healthy");
     }
-
     /// A model left running before Cairn acted on it is found by one probe and
     /// given a healthy row, which placement adopts; one that does not answer
     /// is left alone until its head attaches again, and neither is ever sent a

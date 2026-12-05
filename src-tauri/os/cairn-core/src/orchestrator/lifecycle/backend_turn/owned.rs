@@ -7,7 +7,7 @@ use crate::orchestrator::session::insert_error_event;
 use crate::orchestrator::Orchestrator;
 use cairn_models::turn::SuspendKind;
 
-pub(crate) fn apply_owned_turn_outcome(
+pub fn apply_owned_turn_outcome(
     orch: &Orchestrator,
     run_id: &str,
     session_id: &str,

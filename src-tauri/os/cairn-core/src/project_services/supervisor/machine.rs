@@ -47,7 +47,7 @@ const DUPLEX_CAPACITY: usize = 64 * 1024;
 
 /// A machine as machine services see it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct MachineView {
+pub struct MachineView {
     /// Its public name, the row's key.
     pub name: String,
     /// The artifact plane's target triple, when the machine runs one.
@@ -947,7 +947,7 @@ impl InstanceState {
     }
 
     /// This state on `machine`, as the wire carries it.
-    pub(crate) fn verdict(&self, machine: &str) -> MachineVerdict {
+    pub fn verdict(&self, machine: &str) -> MachineVerdict {
         let (state, reason) = match self {
             Self::NotInstalled { reason } => (MachineStateTag::NotInstalled, Some(reason.clone())),
             Self::Installing => (MachineStateTag::Installing, None),
@@ -983,7 +983,7 @@ fn operator_reason(reason: &str) -> String {
 
 /// One machine service on one machine.
 #[derive(Clone)]
-pub(crate) struct MachineServiceInstance {
+pub struct MachineServiceInstance {
     pub key: MachineServiceKey,
     pub machine: String,
     pub state: InstanceState,
@@ -1014,7 +1014,7 @@ impl MachineServiceInstance {
     /// The state as a short phrase. A fleet instance that is ready describes
     /// the artifact, not the capability: it is installed, and whether what it
     /// needs is present is the program's to say when it is called.
-    pub(crate) fn sentence(&self) -> String {
+    pub fn sentence(&self) -> String {
         match (&self.state, self.fleet) {
             (InstanceState::Ready, true) => "installed".to_string(),
             (state, _) => state.sentence(),
@@ -1036,10 +1036,7 @@ impl std::fmt::Debug for MachineServiceInstance {
 
 /// Every machine `key` has an instance on, with its state: the machines the row
 /// selects it on, or for a fleet service every machine it is delivered to.
-pub(crate) fn instances(
-    orch: &Orchestrator,
-    key: &MachineServiceKey,
-) -> Vec<MachineServiceInstance> {
+pub fn instances(orch: &Orchestrator, key: &MachineServiceKey) -> Vec<MachineServiceInstance> {
     let fleet = crate::config::settings::load_fleet(&orch.config_dir);
     let row = &fleet.machine_services;
     let declared = declared(orch, key);
@@ -1062,7 +1059,7 @@ pub(crate) fn instances(
 
 /// Every machine service on `machine`, with its state: the per-machine ones the
 /// row selects there, and every fleet service.
-pub(crate) fn instances_on(orch: &Orchestrator, machine: &str) -> Vec<MachineServiceInstance> {
+pub fn instances_on(orch: &Orchestrator, machine: &str) -> Vec<MachineServiceInstance> {
     let row = crate::config::settings::load_fleet(&orch.config_dir).machine_services;
     let views = supervisor(orch).host().machines(orch);
     let name = cairn_uri::normalize_executor_name(machine).unwrap_or_else(|| machine.to_string());
@@ -1093,7 +1090,7 @@ pub(crate) fn instances_on(orch: &Orchestrator, machine: &str) -> Vec<MachineSer
 
 /// The keys of every machine service with an instance anywhere: each one the
 /// row names, and every fleet service.
-pub(crate) fn selected_keys(orch: &Orchestrator) -> Vec<MachineServiceKey> {
+pub fn selected_keys(orch: &Orchestrator) -> Vec<MachineServiceKey> {
     let mut keys: Vec<MachineServiceKey> = crate::config::settings::load_fleet(&orch.config_dir)
         .machine_services
         .0
@@ -1107,7 +1104,7 @@ pub(crate) fn selected_keys(orch: &Orchestrator) -> Vec<MachineServiceKey> {
 
 /// The public name of the machine this runner runs on: its colocated executor,
 /// which shares the runner's home. Only it can launch a fleet service today.
-pub(crate) const HOST_MACHINE: &str = LOCAL_EXECUTOR_NAME;
+pub const HOST_MACHINE: &str = LOCAL_EXECUTOR_NAME;
 
 /// One fleet service an installed pack declares.
 pub(crate) struct FleetService {

@@ -64,7 +64,7 @@ const MAX_LISTED_DIAGNOSTICS: usize = 5;
 
 /// The limits one render runs under.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct RenderLimits {
+pub struct RenderLimits {
     pub settle: Duration,
 }
 
@@ -84,7 +84,7 @@ impl RenderLimits {
 
 /// Answers a rendered page's reads. Production is [`page_read`]; a test wraps
 /// it to withhold a target or count calls.
-pub(crate) trait PageCallAnswerer: Send + Sync {
+pub trait PageCallAnswerer: Send + Sync {
     fn answer<'a>(
         &'a self,
         orch: &'a Orchestrator,
@@ -107,7 +107,7 @@ impl PageCallAnswerer for PageReadAnswerer {
 }
 
 /// One page version to render, and for whom.
-pub(crate) struct RenderRequest<'a> {
+pub struct RenderRequest<'a> {
     pub address: &'a PageAddress,
     pub project_id: &'a str,
     pub row: &'a PageRow,
@@ -116,7 +116,7 @@ pub(crate) struct RenderRequest<'a> {
 
 /// How a render ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum RenderOutcome {
+pub enum RenderOutcome {
     /// The page settled and was serialized.
     Settled,
     /// The deadline arrived first; unsettled parts read as still reading.
@@ -130,7 +130,7 @@ pub(crate) enum RenderOutcome {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct RenderedPage {
+pub struct RenderedPage {
     pub outcome: RenderOutcome,
     pub markdown: String,
     pub elapsed: Duration,
@@ -221,7 +221,7 @@ impl Drop for ReaderSlot<'_> {
 }
 
 /// Render one page version as Markdown.
-pub(crate) async fn render(
+pub async fn render(
     orch: &Orchestrator,
     request: RenderRequest<'_>,
     limits: RenderLimits,

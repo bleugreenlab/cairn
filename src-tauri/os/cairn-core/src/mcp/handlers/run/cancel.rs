@@ -44,11 +44,11 @@ use crate::storage::LocalDb;
 
 /// How long a cancel waits for its batch to leave this runner and the fleet
 /// before answering that it is still stopping.
-pub(crate) const CANCEL_SETTLE_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+pub const CANCEL_SETTLE_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// What a cancel did.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum CancelReport {
+pub enum CancelReport {
     /// It was told to stop before it was known to be publishing. Whether the
     /// stop ended its commands is its machine's to decide, so its result says
     /// what happened. `settled` when its task and its fleet request both ended
@@ -77,7 +77,7 @@ pub(crate) enum CancelReport {
 impl CancelReport {
     /// The cancel's answer, for the principal that asked. `request_id` is the
     /// batch as the reply names it: its number within its job.
-    pub(crate) fn sentence(&self, request_id: &str) -> String {
+    pub fn sentence(&self, request_id: &str) -> String {
         let lifecycle = detached::handle_uri(request_id);
         let sentence = match self {
             Self::Stopped { settled: true } => format!(
@@ -110,7 +110,7 @@ impl CancelReport {
 
     /// A pending cancellation is still waiting on machine work, so name the
     /// same observed phase the batch's handle shows rather than implying silence.
-    pub(crate) fn sentence_with_progress(
+    pub fn sentence_with_progress(
         &self,
         request_id: &str,
         progress: Option<&detached::BatchProgress>,
@@ -137,7 +137,7 @@ impl CancelReport {
     }
 
     /// Whether the cancel reached a batch at all.
-    pub(crate) fn reached(&self) -> bool {
+    pub fn reached(&self) -> bool {
         !matches!(self, Self::NotLive | Self::Unread { .. })
     }
 }
@@ -146,7 +146,7 @@ impl CancelReport {
 /// node or task home URI, or `operator`), waiting up to `settle_wait` for it
 /// to leave this runner and the fleet. `db` is the database holding the
 /// batch's durable records.
-pub(crate) async fn cancel_batch(
+pub async fn cancel_batch(
     orch: &Orchestrator,
     db: &LocalDb,
     request_id: &str,

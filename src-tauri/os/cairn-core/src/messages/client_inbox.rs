@@ -56,12 +56,12 @@ fn sender(message: &Message) -> String {
 
 /// The inbox as markdown: each message oldest first, who sent it, and the
 /// cursor to read past it.
-pub(crate) async fn render(
+pub async fn render(
     orch: &Orchestrator,
     client_id: &str,
     since: Option<i64>,
     limit: Option<i64>,
-    limits: crate::resources::paging::ReadLimits,
+    limits: crate::resource_support::paging::ReadLimits,
 ) -> String {
     let client = match clients::find(&orch.db.local, client_id).await {
         Ok(Some(client)) => client,

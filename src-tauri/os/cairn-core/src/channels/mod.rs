@@ -378,7 +378,7 @@ fn route_submission_provider(submission: &crate::routes::ChannelSubmission) -> O
 pub async fn configured_conversations_json(
     orch: &crate::orchestrator::Orchestrator,
 ) -> serde_json::Value {
-    serde_json::to_value(crate::resources::channels::configured_conversations(orch).await)
+    serde_json::to_value(orch.resources().configured_conversations(orch).await)
         .expect("conversation rows serialize")
 }
 
@@ -389,7 +389,7 @@ pub async fn read_as_operator(
     orch: &crate::orchestrator::Orchestrator,
     target: &str,
 ) -> Result<String, String> {
-    crate::resources::channels::operator_read(orch, target).await
+    orch.resources().operator_read(orch, target).await
 }
 
 /// The verified desktop operator writing under `cairn://channels` (the purpose
@@ -403,7 +403,9 @@ pub async fn write_as_operator(
     let mode: crate::mcp::types::ChangeMode =
         serde_json::from_value(serde_json::Value::String(mode.to_string()))
             .map_err(|_| format!("'{mode}' is not a write mode"))?;
-    crate::resources::channels::operator_write(orch, target, mode, payload).await
+    orch.resources()
+        .operator_write(orch, target, mode, payload)
+        .await
 }
 
 /// The operator's `agent_text` toggle on one binding. Callers must already have
@@ -414,7 +416,8 @@ pub async fn set_conversation_agent_text(
     target: &str,
     granted: bool,
 ) -> Result<(), String> {
-    crate::resources::channels::set_agent_text(&orch.db.local, conversation, target, granted).await
+    crate::resource_support::channels::set_agent_text(&orch.db.local, conversation, target, granted)
+        .await
 }
 
 async fn supervise_discord(orch: crate::orchestrator::Orchestrator) {
@@ -690,14 +693,14 @@ pub fn submit_route(
 /// reaching a transport. Captures of one provider are serialized process-wide,
 /// because its submission slot is a global and a second capture would
 /// silently take the first one's submissions.
-#[cfg(test)]
-pub(crate) struct RouteSubmissionCapture {
+#[cfg(any(test, feature = "test-utils"))]
+pub struct RouteSubmissionCapture {
     provider: &'static str,
     receiver: mpsc::UnboundedReceiver<router::RouterSubmission>,
     _serial: tokio::sync::OwnedMutexGuard<()>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 impl RouteSubmissionCapture {
     pub(crate) async fn new(provider: &'static str) -> Self {
         type ProviderCaptureLocks = Mutex<HashMap<&'static str, Arc<tokio::sync::Mutex<()>>>>;
@@ -734,7 +737,7 @@ impl RouteSubmissionCapture {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 impl Drop for RouteSubmissionCapture {
     fn drop(&mut self) {
         route_submission_slot()
@@ -1034,8 +1037,8 @@ pub fn native_reply(provider_id: &str) -> bool {
 }
 
 /// Registers `runtime` as `provider`'s running channel until the guard drops.
-#[cfg(test)]
-pub(crate) fn register_test_runtime(
+#[cfg(any(test, feature = "test-utils"))]
+pub fn register_test_runtime(
     provider: &'static str,
     runtime: Arc<dyn ChannelProvider>,
 ) -> impl Drop {
@@ -1343,7 +1346,7 @@ fn classify_runtime_health(
 /// A provider's outbound side of its status: its current send error and its
 /// undelivered counts, both bounded by its latest successful send so a failure
 /// it has since sent past reads as history rather than as status.
-pub(crate) async fn outbound_status(
+pub async fn outbound_status(
     db: &crate::storage::LocalDb,
     provider_id: &str,
 ) -> (Option<String>, ledger::UndeliveredCounts) {

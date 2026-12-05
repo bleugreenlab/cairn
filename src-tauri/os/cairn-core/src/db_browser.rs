@@ -291,6 +291,3 @@ pub async fn write_db_rows(
     row_writes::journal(orch, &origin, &report, &gated).await;
     Ok(json!({ "result": raw, "reminders": [] }))
 }
-
-#[cfg(test)]
-mod tests;

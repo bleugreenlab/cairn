@@ -1176,8 +1176,8 @@ edges:
 /// cairn/4896's ambient-routing shape: chartered-thread options with top-k,
 /// a delivery bound to the admitted addresses, and acknowledgements bound to
 /// the conversation, one per outcome.
-#[cfg(test)]
-pub(crate) const FIXTURE_B: &str = r#"name: Ambient routing
+#[cfg(any(test, feature = "test-utils"))]
+pub const FIXTURE_B: &str = r#"name: Ambient routing
 description: Route unaddressed ambient channel messages to the threads that own them.
 nodes:
   - { id: inbound, type: trigger, when: { fact: channel_message, bindingKind: ambient, addressed: false } }

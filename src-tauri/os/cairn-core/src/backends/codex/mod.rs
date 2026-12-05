@@ -10,7 +10,7 @@ mod events;
 mod permissions;
 pub mod pool;
 pub(crate) mod retention;
-mod runtime;
+pub mod runtime;
 mod thread_params;
 
 pub(crate) use events::{
@@ -24,7 +24,7 @@ pub(super) const CODEX_BACKEND_NAME: &str = "Codex";
 /// Refusal shown only when no Codex credential is configured.
 pub(crate) const NO_CODEX_CREDENTIAL: &str = "No ChatGPT account is configured. Sign in to a ChatGPT account, or add an OpenAI API key, in Settings → Providers.";
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 type ScriptedStdinFixture = (
     Box<dyn crate::agent_process::process::SessionControl>,
     std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
@@ -195,7 +195,7 @@ pub(crate) fn reactivate_app_server_goal(
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 pub(crate) fn scripted_owned_goal_stdin_for_test(
     thread_id: &str,
     provider_turn_id: &str,
@@ -318,7 +318,7 @@ pub(crate) fn scripted_durable_wait_rollback_stdin_for_test(
     (Box::new(stdin), requests, current_turn_id)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 pub(crate) fn scripted_delegated_wait_stdin_for_test(
     thread_id: &str,
     provider_turn_id: &str,

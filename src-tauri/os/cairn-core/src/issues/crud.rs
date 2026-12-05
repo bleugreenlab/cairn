@@ -334,7 +334,7 @@ pub struct IssueCreationContext {
 
 /// The parent an issue hangs from: exactly one of another issue or a thread.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum ParentEdge {
+pub enum ParentEdge {
     Issue(String),
     Thread(String),
 }
@@ -387,7 +387,7 @@ pub(crate) async fn resolve_parent_edge(
 /// What a conditional thread adoption found: the issue hung from nothing and
 /// now hangs from the thread, or it already had a parent, which stands.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum ThreadAdoption {
+pub enum ThreadAdoption {
     Adopted(String),
     AlreadyParented(ParentEdge),
 }

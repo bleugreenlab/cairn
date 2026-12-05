@@ -19,11 +19,11 @@ use std::sync::Arc;
 pub(crate) use cairn_session::agent_process::completion::TurnFailureDisposition;
 
 /// Decisions already made by host recovery. These are not provider outcomes.
-pub(crate) use cairn_session::agent_process::completion::CodexTurnContext;
+pub use cairn_session::agent_process::completion::CodexTurnContext;
 
 /// Apply a report after the backend has flushed its final transcript chunks.
 /// Usage is attributed to the reader's accepted turn, never a moving current pointer.
-pub(crate) fn apply_codex_turn_completion(
+pub fn apply_codex_turn_completion(
     orch: &Orchestrator,
     run_db: &Arc<LocalDb>,
     emitter: &Arc<dyn EventEmitter>,
@@ -536,8 +536,8 @@ mod tests {
 mod claude;
 mod owned;
 
-pub(crate) use claude::{
+pub use claude::{
     apply_claude_artifact_handoff, apply_claude_turn_completion, was_host_interrupted,
     ClaudeTurnContext,
 };
-pub(crate) use owned::apply_owned_turn_outcome;
+pub use owned::apply_owned_turn_outcome;

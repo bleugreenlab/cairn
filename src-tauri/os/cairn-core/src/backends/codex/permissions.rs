@@ -385,7 +385,7 @@ fn request_codex_permission(
 mod tests {
     use super::*;
     use crate::mcp::handlers::permission::containment_grants::session_for_run;
-    use crate::mcp::handlers::permission::tests::{
+    use crate::mcp::handlers::permission::testing::{
         desktop_approval, seed_allow_all_permission, seed_two_sessions, test_orchestrator,
     };
     use crate::mcp::handlers::permission::{

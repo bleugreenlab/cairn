@@ -1234,6 +1234,7 @@ mod redispatch_tests {
                     .build(),
             ),
             tempfile::tempdir().unwrap().keep(),
+            crate::resource_support::testing::port(),
         )
         .build();
         (orch, local)

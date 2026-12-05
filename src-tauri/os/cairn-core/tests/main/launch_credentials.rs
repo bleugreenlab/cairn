@@ -16,7 +16,7 @@
 //! each records a declared skip there (skip-manifest.toml).
 
 use crate::common;
-use crate::node_scratch_acceptance::{eventually, node, Node, MACHINE_A, MACHINE_B};
+use crate::node_scratch_acceptance_fixtures::{eventually, node, Node, MACHINE_A, MACHINE_B};
 
 use cairn_common::auth::launch_canary;
 use std::path::{Path, PathBuf};

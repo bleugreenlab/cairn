@@ -58,17 +58,17 @@ impl CatchUpEventKind {
 
 /// One branch's catch-up mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CatchUpMode {
+pub struct CatchUpMode {
     pub(crate) project_id: String,
     pub(crate) store_path: String,
     pub(crate) bookmark: String,
     pub(crate) job_id: String,
-    pub(crate) set_by: String,
-    pub(crate) set_at: i64,
-    pub(crate) review_paths: Vec<String>,
-    pub(crate) reviewed_through: String,
-    pub(crate) reviewed_by: String,
-    pub(crate) reviewed_at: i64,
+    pub set_by: String,
+    pub set_at: i64,
+    pub review_paths: Vec<String>,
+    pub reviewed_through: String,
+    pub reviewed_by: String,
+    pub reviewed_at: i64,
 }
 
 impl CatchUpMode {
@@ -80,27 +80,27 @@ impl CatchUpMode {
 
 /// One recorded event, for the rebase page.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CatchUpEvent {
-    pub(crate) kind: String,
-    pub(crate) actor: String,
-    pub(crate) detail: String,
-    pub(crate) at: i64,
+pub struct CatchUpEvent {
+    pub kind: String,
+    pub actor: String,
+    pub detail: String,
+    pub at: i64,
 }
 
 /// What setting the mode records.
 #[derive(Debug, Clone)]
-pub(crate) struct SetCatchUpMode<'a> {
-    pub(crate) project_id: &'a str,
-    pub(crate) store: &'a Path,
-    pub(crate) bookmark: &'a str,
-    pub(crate) job_id: &'a str,
-    pub(crate) actor: &'a str,
-    pub(crate) review_paths: &'a [String],
-    pub(crate) reviewed_through: &'a str,
+pub struct SetCatchUpMode<'a> {
+    pub project_id: &'a str,
+    pub store: &'a Path,
+    pub bookmark: &'a str,
+    pub job_id: &'a str,
+    pub actor: &'a str,
+    pub review_paths: &'a [String],
+    pub reviewed_through: &'a str,
 }
 
 /// The same declared base used by demand catch-up preparation.
-pub(crate) async fn base_branch(
+pub async fn base_branch(
     db: &LocalDb,
     project_id: &str,
     branch: &str,
@@ -124,7 +124,7 @@ fn glob_matcher(pattern: &str) -> Result<globset::GlobMatcher, String> {
 /// glob matches whole repository-relative paths, `*` within one directory
 /// level and `**` across levels; a glob ending in `/` covers everything below
 /// that directory.
-pub(crate) fn validate_review_paths(paths: &[String]) -> Result<(), String> {
+pub fn validate_review_paths(paths: &[String]) -> Result<(), String> {
     for pattern in paths {
         if pattern.trim().is_empty() {
             return Err("a review path cannot be empty".to_string());
@@ -261,7 +261,7 @@ async fn expiry_reason(db: &LocalDb, mode: &CatchUpMode) -> Result<Option<String
 /// The branch's catch-up mode, if it has one that is still in force. A mode
 /// whose owner has finished is expired here, lazily, with an `expired` event,
 /// so no reader ever acts on a mode that should have ended.
-pub(crate) async fn mode_for(
+pub async fn mode_for(
     db: &LocalDb,
     project_id: &str,
     store: &Path,
@@ -315,7 +315,7 @@ pub(crate) async fn record_event(
 }
 
 /// The branch's most recent events, newest first.
-pub(crate) async fn recent_events(
+pub async fn recent_events(
     db: &LocalDb,
     project_id: &str,
     store: &Path,
@@ -357,7 +357,7 @@ pub(crate) async fn recent_events(
 /// Set (or re-set) a branch's merge mode. The caller has established the
 /// operator's authority, resolved `reviewed_through` to a commit in the
 /// branch base's history, and refused the default branch itself.
-pub(crate) async fn set(db: &LocalDb, request: SetCatchUpMode<'_>) -> Result<CatchUpMode, String> {
+pub async fn set(db: &LocalDb, request: SetCatchUpMode<'_>) -> Result<CatchUpMode, String> {
     validate_review_paths(request.review_paths)?;
     let at = now();
     let review_paths = serde_json::to_string(request.review_paths)
@@ -497,7 +497,7 @@ async fn remove(
 }
 
 /// Clear a branch's mode. Returns whether there was one.
-pub(crate) async fn clear(
+pub async fn clear(
     db: &LocalDb,
     project_id: &str,
     store: &Path,
@@ -585,7 +585,7 @@ pub(crate) async fn end_on_landing(
 /// Record that the owner reviewed the incoming base changes through `through`.
 /// The caller has proven `through` lies in the branch base's history, at or
 /// after the current mark. The branch need not contain it yet.
-pub(crate) async fn mark_reviewed(
+pub async fn mark_reviewed(
     db: &LocalDb,
     mode: &CatchUpMode,
     through: &str,
@@ -624,7 +624,7 @@ pub(crate) async fn mark_reviewed(
 ///
 /// `Err` is a refusal reason: the mark is not in the target's history, so
 /// nothing can be measured from it, and the gate fails closed.
-pub(crate) fn unreviewed_base_paths(
+pub fn unreviewed_base_paths(
     jj: &crate::jj::JjEnv,
     store: &Path,
     mode: &CatchUpMode,
@@ -668,7 +668,7 @@ pub(crate) async fn mode_for_project(
 /// setting the mode turns it on, the operator declares its paths, it asks for
 /// no evidence or check verdict (only the owner's own mark), every refusal
 /// names the act that clears it, and it ends with the mode.
-pub(crate) async fn landing_review_gate(
+pub async fn landing_review_gate(
     orch: &crate::orchestrator::Orchestrator,
     mode: &CatchUpMode,
     jj: &crate::jj::JjEnv,
@@ -794,7 +794,7 @@ fn list_paths(paths: &[String]) -> String {
 
 /// The note a clean catch-up merge sends its owner: the merge, the base range
 /// it brought in, and the base-side paths, review-required ones first.
-pub(crate) fn merge_note(
+pub fn merge_note(
     branch: &str,
     target: &str,
     merged: &crate::jj::MergedCatchUp,
@@ -1016,7 +1016,7 @@ mod tests {
             "src-tauri/os/cairn-core/src/authorization/policy.rs",
             "src-tauri/os/cairn-core/src/authorization/nested/deep.rs",
             "src-tauri/os/cairn-sandbox/src/lib.rs",
-            "src-tauri/os/cairn-core/src/resources/rebase.rs",
+            "src-tauri/os/cairn-resources/src/rebase.rs",
             "Cargo.toml",
             "src-tauri/Cargo.toml",
         ]

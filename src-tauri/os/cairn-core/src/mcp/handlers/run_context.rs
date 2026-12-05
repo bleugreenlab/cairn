@@ -35,10 +35,7 @@ pub(crate) async fn deictic_home_uri(
     lookup_home_uri_routed(dbs, request).await
 }
 
-pub(crate) async fn lookup_run(
-    db: &LocalDb,
-    request: &CallbackRequest,
-) -> Result<RunContext, String> {
+pub async fn lookup_run(db: &LocalDb, request: &CallbackRequest) -> Result<RunContext, String> {
     lookup_run_by_id(db, required_run_id(request)?).await
 }
 
@@ -60,7 +57,7 @@ pub(crate) async fn lookup_home_uri(
 /// local-only installs. Returns the owning `Arc<LocalDb>` so every downstream
 /// write for the request targets the right replica instead of defaulting to the
 /// private database (which would silently misroute a shared-project run).
-pub(crate) async fn lookup_run_routed(
+pub async fn lookup_run_routed(
     dbs: &crate::db::DbState,
     request: &CallbackRequest,
 ) -> Result<(RunContext, Arc<LocalDb>), String> {
@@ -75,7 +72,7 @@ pub(crate) async fn lookup_run_routed(
 /// The home base URI for the request's run, searching every open database the
 /// same way [`lookup_run_routed`] does (CAIRN-2132). Resolves `cairn:~/...`
 /// targets for a run whose rows live in a team replica.
-pub(crate) async fn lookup_home_uri_routed(
+pub async fn lookup_home_uri_routed(
     dbs: &crate::db::DbState,
     request: &CallbackRequest,
 ) -> Result<String, String> {
@@ -88,7 +85,7 @@ pub(crate) async fn lookup_home_uri_routed(
 
 /// The live agent run behind an authenticated request.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct AuthenticatedAgent {
+pub struct AuthenticatedAgent {
     /// The run's canonical agent home: a node, task, thread, or thread task URI.
     pub home: String,
     pub run_id: String,
@@ -100,7 +97,7 @@ impl AuthenticatedAgent {
     /// its own verified node session. The one constructor for an agent's
     /// appearance, so every record an agent's write leaves names it the same
     /// way.
-    pub(crate) fn appearance(
+    pub fn appearance(
         &self,
         at: i64,
     ) -> Result<
@@ -148,7 +145,7 @@ impl AuthenticatedAgent {
 /// Resolve the request to its live run and that run's home, and require the
 /// home to be a canonical agent home. This is what makes a write attributable to
 /// an agent node from the authenticated session alone, never from the payload.
-pub(crate) async fn authenticated_agent(
+pub async fn authenticated_agent(
     dbs: &crate::db::DbState,
     request: &CallbackRequest,
 ) -> Result<AuthenticatedAgent, String> {
@@ -187,10 +184,7 @@ pub(crate) async fn authenticated_agent_for_run(
     })
 }
 
-pub(crate) async fn lookup_home_uri_by_run_id(
-    db: &LocalDb,
-    run_id: &str,
-) -> Result<String, String> {
+pub async fn lookup_home_uri_by_run_id(db: &LocalDb, run_id: &str) -> Result<String, String> {
     let run_id = run_id.to_string();
     db.read(|conn| {
         let run_id = run_id.clone();
@@ -352,7 +346,7 @@ pub(crate) async fn commit_posture_refusal(
 }
 
 /// Resolve a project's database ID by canonical lowercase key.
-pub(crate) async fn project_id_by_key(db: &LocalDb, key: &str) -> Result<String, String> {
+pub async fn project_id_by_key(db: &LocalDb, key: &str) -> Result<String, String> {
     let key = cairn_uri::canonical_project(key);
     db.query_text(
         "SELECT id FROM projects WHERE key = ?1 LIMIT 1",
@@ -433,17 +427,22 @@ mod tests {
             thread_id: None,
             origin: None,
         };
-        let target =
-            crate::resources::resolve_home_relative_resource_uri(&dbs, &request, "cairn:~/tasks")
-                .await
-                .unwrap();
+        let target = crate::resource_support::home::resolve_home_relative_resource_uri(
+            &dbs,
+            &request,
+            "cairn:~/tasks",
+        )
+        .await
+        .unwrap();
         assert_eq!(target, "cairn://p/prj/channels/tasks");
         assert!(
-            crate::resources::mutations::blocking_append_kind(&crate::mcp::types::ChangeItem {
-                target,
-                mode: crate::mcp::types::ChangeMode::Append,
-                payload: Some(serde_json::json!({})),
-            })
+            crate::resource_support::blocking::blocking_append_kind(
+                &crate::mcp::types::ChangeItem {
+                    target,
+                    mode: crate::mcp::types::ChangeMode::Append,
+                    payload: Some(serde_json::json!({})),
+                }
+            )
             .is_some(),
             "the live-resolved tasks URI must enter blocking task routing"
         );

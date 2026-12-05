@@ -6,8 +6,8 @@
 
 pub mod runtime;
 
-pub(crate) use runtime::lookup_caller_job_id;
-pub(crate) use runtime::{
+pub use runtime::lookup_caller_job_id;
+pub use runtime::{
     is_call_child, resume_parked_parent_after_repair,
     resume_suspended_parent_after_task_completion, settle_missing_return, spawn_call_packets,
     spawn_task_packets, spawn_workflow_packets, MissingReturn, TaskSpawnOutcome,
@@ -41,16 +41,16 @@ impl From<DelegatedTaskSessionMode> for DelegatedSessionStrategy {
 
 #[derive(Debug, Clone)]
 pub struct DelegatedTaskPayload {
-    pub(crate) description: String,
-    pub(crate) prompt: String,
-    pub(crate) subagent_type: String,
+    pub description: String,
+    pub prompt: String,
+    pub subagent_type: String,
     /// The task's allotment, replacing its agent's.
-    pub(crate) models: Option<Vec<AllotmentEntry>>,
-    pub(crate) session: DelegatedTaskSessionMode,
-    pub(crate) task_index: Option<i32>,
+    pub models: Option<Vec<AllotmentEntry>>,
+    pub session: DelegatedTaskSessionMode,
+    pub task_index: Option<i32>,
     /// Optional per-task output schema: a preset name or an inline custom JSON
     /// Schema. `None` preserves the default `return` contract.
-    pub(crate) output_schema: Option<OutputSchema>,
+    pub output_schema: Option<OutputSchema>,
 }
 
 /// Build a delegated task's output contract from an optional caller-supplied
@@ -60,7 +60,7 @@ pub struct DelegatedTaskPayload {
 /// `None` preserves today's default `return` preset. A preset name is checked
 /// against the known presets; an inline custom JSON Schema is compiled to confirm
 /// it is a valid schema. Either failure returns a caller-facing error.
-pub(crate) fn resolve_delegated_output_contract(
+pub fn resolve_delegated_output_contract(
     output_schema: Option<&OutputSchema>,
 ) -> Result<DelegatedOutputContract, String> {
     let schema_type = match output_schema {
@@ -93,36 +93,36 @@ pub(crate) fn resolve_delegated_output_contract(
 /// run as a node-less job.
 #[derive(Debug, Clone)]
 pub struct DelegatedCallPayload {
-    pub(crate) description: String,
-    pub(crate) prompt: String,
-    pub(crate) subagent_type: String,
+    pub description: String,
+    pub prompt: String,
+    pub subagent_type: String,
     /// The call's allotment, replacing its agent's.
-    pub(crate) models: Option<Vec<AllotmentEntry>>,
+    pub models: Option<Vec<AllotmentEntry>>,
     /// Optional per-call output schema: a preset name or an inline custom JSON
     /// Schema. `None` preserves the default `return` contract.
-    pub(crate) output_schema: Option<OutputSchema>,
-    pub(crate) branch_policy: crate::execution::jobs::CallBranchPolicy,
-    pub(crate) label: Option<String>,
-    pub(crate) phase: Option<String>,
-    pub(crate) task_index: Option<i32>,
+    pub output_schema: Option<OutputSchema>,
+    pub branch_policy: crate::execution::jobs::CallBranchPolicy,
+    pub label: Option<String>,
+    pub phase: Option<String>,
+    pub task_index: Option<i32>,
     /// The harness dispatch ordinal (CAIRN-2498), threaded from `agent()` so a
     /// workflow-parented call can be journaled and replayed. `None` for an
     /// ordinary call.
-    pub(crate) ordinal: Option<i64>,
+    pub ordinal: Option<i64>,
 }
 
-pub(crate) struct SpawnCallPacketsInput<'a> {
-    pub(crate) run_id: Option<&'a str>,
-    pub(crate) payloads: &'a [DelegatedCallPayload],
-    pub(crate) parent_tool_use_id: Option<&'a str>,
-    pub(crate) background: bool,
+pub struct SpawnCallPacketsInput<'a> {
+    pub run_id: Option<&'a str>,
+    pub payloads: &'a [DelegatedCallPayload],
+    pub parent_tool_use_id: Option<&'a str>,
+    pub background: bool,
 }
 
 /// A resolved workflow invocation (CAIRN-2487): a `run` item whose target is a
 /// workflow URI. Unlike a call it has no agent/prompt — its process is a
 /// supervised `bun <script>` — but it reuses the call-packet suspend/resume tail
 /// to wake the caller with the workflow's output artifact.
-pub(crate) struct SpawnWorkflowPacketsInput<'a> {
+pub struct SpawnWorkflowPacketsInput<'a> {
     pub(crate) run_id: Option<&'a str>,
     pub(crate) workflow_id: &'a str,
     /// Absolute path to the workflow's resolved script entry.
@@ -137,18 +137,18 @@ pub(crate) struct SpawnWorkflowPacketsInput<'a> {
     pub(crate) background: bool,
 }
 
-pub(crate) struct SpawnTaskPacketsInput<'a> {
-    pub(crate) run_id: Option<&'a str>,
-    pub(crate) cwd: &'a str,
-    pub(crate) payloads: &'a [DelegatedTaskPayload],
+pub struct SpawnTaskPacketsInput<'a> {
+    pub run_id: Option<&'a str>,
+    pub cwd: &'a str,
+    pub payloads: &'a [DelegatedTaskPayload],
     /// The originating tool call's provider id, persisted as each packet's (and
     /// child job's) `parent_tool_use_id`. It is what the transcript locates the
     /// spawned children by and what the completion resume binds the synthetic
     /// `tool_result` to, so only a real provider id belongs here: `None` means
     /// there is no call to bind to, and the result resumes as a visible
     /// continuation event instead (CAIRN-3230).
-    pub(crate) parent_tool_use_id: Option<&'a str>,
-    pub(crate) background: bool,
+    pub parent_tool_use_id: Option<&'a str>,
+    pub background: bool,
 }
 
 pub(crate) struct CreateDelegatedPacketInput<'a> {

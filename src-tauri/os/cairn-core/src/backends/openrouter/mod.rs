@@ -9,14 +9,14 @@
 
 mod adapter;
 mod http;
-mod models;
+pub mod models;
 mod usage;
 
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
-pub(crate) use models::decode_decision_models;
+#[cfg(any(test, feature = "test-utils"))]
+pub use models::decode_decision_models;
 pub(crate) use models::discover_catalog_blocking;
 pub use usage::collect_openrouter_usage_snapshot;
 
@@ -133,7 +133,7 @@ pub(crate) fn openrouter_api_key(orch: &Orchestrator) -> Option<String> {
 }
 
 /// The workspace's OpenRouter key and the account it belongs to.
-pub(crate) fn openrouter_api_account(orch: &Orchestrator) -> Option<(String, String)> {
+pub fn openrouter_api_account(orch: &Orchestrator) -> Option<(String, String)> {
     orch.get_credential_store().and_then(|store| {
         store
             .accounts_for_provider(ApiProvider::OpenRouter, None)

@@ -24,7 +24,7 @@ pub(crate) const DECLARED_CHECK_RUNS_AS_CHECK: &str =
 /// that says why not. `declared_check` is whether the canonical project
 /// configuration declares the command as a check, which already runs unfenced
 /// through the check cadences.
-pub(crate) fn offer_for(
+pub fn offer_for(
     command: &str,
     executor: Option<&str>,
     on_desktop: bool,

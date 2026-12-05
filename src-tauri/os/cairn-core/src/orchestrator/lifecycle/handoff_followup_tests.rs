@@ -1,30 +1,14 @@
-//! A recipe node that ends its turn without its terminal artifact (cairn/8038).
-//!
-//! The builder below owes `create-pr` through its recipe's context edge, holds
-//! a warm Claude process, and has the `review` task the standard recipe mints
-//! `pending` at launch. Its issue is a child of an issue driven by a live
-//! coordinator, so the parent's wake goes through the real audience resolver.
-//! Turns end through the real warm turn-end path, and the steer is delivered by
-//! the real idle flush, which resumes the builder's warm process into its next
-//! turn.
-
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-
-use cairn_db::turso::params;
-
+#![cfg_attr(not(test), allow(unused_imports, dead_code))]
+use super::transition_to_warm_state;
 use super::warm_completion_tests::test_orchestrator;
-use super::{finalize_run, transition_to_warm_state};
 use crate::agent_process::process::RunHandle;
 use crate::execution::handoff_followup::{settle_missing_handoff, MissingHandoff};
-use crate::models::RunStatus;
 use crate::orchestrator::Orchestrator;
-
-const STEER_PREFIX: &str = "This turn ended without writing";
-const BUILDER: &str = "j-builder";
-const NODE_URI: &str = "cairn://p/prj/2/1/builder";
-
-fn snapshot_json() -> String {
+use cairn_db::turso::params;
+use std::sync::{Arc, Mutex};
+pub const STEER_PREFIX: &str = "This turn ended without writing";
+pub const BUILDER: &str = "j-builder";
+pub fn snapshot_json() -> String {
     serde_json::json!({
         "recipe": {
             "id": "r", "name": "R", "description": null, "trigger": "manual",
@@ -56,9 +40,8 @@ fn snapshot_json() -> String {
     })
     .to_string()
 }
-
 /// The builder mid-way through its first work turn, `turn-1` on `run-b`.
-async fn fixture(db_name: &str) -> Orchestrator {
+pub async fn fixture(db_name: &str) -> Orchestrator {
     let db = crate::storage::migrated_test_db(db_name).await;
     db.execute_script(
         "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
@@ -132,16 +115,14 @@ async fn fixture(db_name: &str) -> Orchestrator {
         .set_current_turn_id("run-b", Some("turn-1"));
     orch
 }
-
-async fn text(orch: &Orchestrator, sql: &str) -> Option<String> {
+pub async fn text(orch: &Orchestrator, sql: &str) -> Option<String> {
     orch.db
         .local
         .query_opt_text(sql.to_string(), ())
         .await
         .unwrap()
 }
-
-async fn on_blocking<T: Send + 'static>(
+pub async fn on_blocking<T: Send + 'static>(
     orch: &Orchestrator,
     work: impl FnOnce(&Orchestrator) -> T + Send + 'static,
 ) -> T {
@@ -150,24 +131,21 @@ async fn on_blocking<T: Send + 'static>(
         .await
         .unwrap()
 }
-
 /// End the builder's turn cleanly, with no artifact, through the warm turn end.
-async fn end_turn(orch: &Orchestrator) {
+pub async fn end_turn(orch: &Orchestrator) {
     on_blocking(orch, |orch| {
         assert!(transition_to_warm_state(orch, "run-b", None));
     })
     .await;
 }
-
-async fn settle_directly(orch: &Orchestrator) -> MissingHandoff {
+pub async fn settle_directly(orch: &Orchestrator) -> MissingHandoff {
     on_blocking(orch, |orch| {
         settle_missing_handoff(orch, BUILDER, "run-b").unwrap()
     })
     .await
 }
-
 /// Every system steer addressed to the builder, by content.
-async fn steers(orch: &Orchestrator) -> Vec<String> {
+pub async fn steers(orch: &Orchestrator) -> Vec<String> {
     orch.db
         .local
         .query_all(
@@ -186,14 +164,12 @@ async fn steers(orch: &Orchestrator) -> Vec<String> {
         .await
         .unwrap()
 }
-
-async fn job_status(orch: &Orchestrator) -> String {
+pub async fn job_status(orch: &Orchestrator) -> String {
     text(orch, "SELECT status FROM jobs WHERE id = 'j-builder'")
         .await
         .unwrap()
 }
-
-async fn parent_pushes(orch: &Orchestrator) -> Vec<String> {
+pub async fn parent_pushes(orch: &Orchestrator) -> Vec<String> {
     orch.db
         .local
         .query_all(
@@ -208,147 +184,6 @@ async fn parent_pushes(orch: &Orchestrator) -> Vec<String> {
         .await
         .unwrap()
 }
-
-/// The builder's head turn once the idle flush has moved it past `after`,
-/// started the way a provider starts it.
-async fn continued_turn(orch: &Orchestrator, after: &str) -> String {
-    let started = std::time::Instant::now();
-    let turn_id = loop {
-        if let Some(head) = text(
-            orch,
-            &format!(
-                "SELECT t.id FROM jobs j JOIN turns t ON t.id = j.current_turn_id
-                  WHERE j.id = '{BUILDER}' AND t.id != '{after}'"
-            ),
-        )
-        .await
-        {
-            break head;
-        }
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "the builder was never resumed past {after}"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
-    orch.db
-        .local
-        .execute(
-            "UPDATE turns SET state = 'running', started_at = 20 WHERE id = ?1 AND state = 'pending'",
-            params![turn_id.clone()],
-        )
-        .await
-        .unwrap();
-    orch.process_state.begin_turn("run-b", &turn_id);
-    orch.process_state
-        .set_current_turn_id("run-b", Some(&turn_id));
-    turn_id
-}
-
-async fn steer_delivered_into(orch: &Orchestrator) -> Option<String> {
-    text(
-        orch,
-        &format!(
-            "SELECT e.turn_id FROM attention_pushes ap
-               JOIN messages m ON ap.key = 'direct:' || m.id
-               JOIN events e ON e.id = ap.delivered_event_id
-              WHERE ap.recipient = '{BUILDER}' AND m.content LIKE '{STEER_PREFIX}%'"
-        ),
-    )
-    .await
-}
-
-/// The 8028 shape. The first turn ends with no `create-pr` and nothing
-/// pending: exactly one steer goes out, stating the fact and the call. The
-/// steered turn also ends without it: no second steer, the node rests
-/// Blocked (not Failed) and is marked idle without handoff, and the parent's
-/// coordinator gets one wake that says so. Nothing resumes the node after
-/// that, through a replayed turn end or the hook itself.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_node_ending_without_its_handoff_is_steered_once_then_surfaced_to_its_parent() {
-    let orch = fixture("handoff-followup-surfaced.db").await;
-    end_turn(&orch).await;
-
-    let sent = steers(&orch).await;
-    assert_eq!(sent.len(), 1, "exactly one steer: {sent:?}");
-    assert!(sent[0].contains("`create-pr`"), "{}", sent[0]);
-    assert!(sent[0].contains("`cairn:~/create-pr`"), "{}", sent[0]);
-    assert!(
-        sent[0].contains("nothing has been handed off"),
-        "{}",
-        sent[0]
-    );
-    assert_eq!(
-        text(
-            &orch,
-            "SELECT handoff_followup_turn_id FROM jobs WHERE id = 'j-builder'"
-        )
-        .await
-        .as_deref(),
-        Some("turn-1"),
-        "the steer is recorded against the turn whose end sent it"
-    );
-    assert!(
-        parent_pushes(&orch).await.is_empty(),
-        "the parent hears nothing yet"
-    );
-
-    let turn_2 = continued_turn(&orch, "turn-1").await;
-    assert_eq!(
-        steer_delivered_into(&orch).await.as_deref(),
-        Some(turn_2.as_str()),
-        "the steer is what the next turn carried"
-    );
-    end_turn(&orch).await;
-
-    assert_eq!(steers(&orch).await.len(), 1, "never a second steer");
-    assert_eq!(job_status(&orch).await, "blocked", "resumable, not failed");
-    assert!(text(
-        &orch,
-        "SELECT CAST(handoff_unwritten_at AS TEXT) FROM jobs WHERE id = 'j-builder'"
-    )
-    .await
-    .is_some());
-    assert_eq!(
-        parent_pushes(&orch).await,
-        vec![format!("parent-job child-unhanded:{NODE_URI}")],
-        "the coordinator driving the parent is told once"
-    );
-    let marked = crate::execution::missing_output::blocked_on_output(
-        &orch.db.local,
-        crate::execution::approvals::ApprovalScope::Jobs(vec![BUILDER.to_string()]),
-    )
-    .await
-    .unwrap();
-    assert!(marked[0].unhanded_since.is_some(), "{marked:?}");
-    let body = super::render_unhanded_push_body(&orch, "parent-job", NODE_URI)
-        .await
-        .unwrap();
-    assert!(body.contains("is idle without handoff"), "{body}");
-    assert!(body.contains("`create-pr`"), "{body}");
-
-    // Replays settle nothing more and resume nothing.
-    assert_eq!(settle_directly(&orch).await, MissingHandoff::NotOwed);
-    on_blocking(&orch, |orch| {
-        finalize_run(orch, "run-b", RunStatus::Exited);
-        finalize_run(orch, "run-b", RunStatus::Exited);
-    })
-    .await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(steers(&orch).await.len(), 1);
-    assert_eq!(parent_pushes(&orch).await.len(), 1);
-    assert_eq!(
-        text(
-            &orch,
-            "SELECT current_turn_id FROM jobs WHERE id = 'j-builder'"
-        )
-        .await
-        .as_deref(),
-        Some(turn_2.as_str()),
-        "no automatic resume after the node was surfaced"
-    );
-}
-
 /// Replaying the turn end that sent the steer, before the node has taken
 /// another turn, neither steers again nor surfaces the node.
 #[tokio::test(flavor = "multi_thread")]
@@ -362,7 +197,6 @@ async fn replaying_the_steered_turn_end_sends_nothing_more() {
     assert_eq!(steers(&orch).await.len(), 1);
     assert!(parent_pushes(&orch).await.is_empty());
 }
-
 /// Record turn 1 as completed and recompute the job, without the turn-end
 /// hook, so a test can call the hook itself.
 async fn complete_turn_without_ending(orch: &Orchestrator) {
@@ -379,7 +213,6 @@ async fn complete_turn_without_ending(orch: &Orchestrator) {
     })
     .await;
 }
-
 /// A node that wrote its artifact handed off; nothing is owed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_that_wrote_its_handoff_is_untouched() {
@@ -405,7 +238,6 @@ async fn a_node_that_wrote_its_handoff_is_untouched() {
     );
     assert_ne!(job_status(&orch).await, "blocked");
 }
-
 /// A node waiting on something of its own is suspended, not stalled: each of
 /// these wakes it by itself, so it is never steered. The never-started review
 /// task present in every case does not count, which the first test proves by

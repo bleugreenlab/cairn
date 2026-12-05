@@ -38,7 +38,7 @@ use crate::storage::{DbResult, LocalDb, RowExt};
 
 /// Where a resolved base came from, so a caller can say why it is landing there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BaseSource {
+pub enum BaseSource {
     /// The branch the job (or its open conflict session) recorded.
     Recorded,
     /// The base ref this branch's open pull request targets.
@@ -49,7 +49,7 @@ pub(crate) enum BaseSource {
 
 impl BaseSource {
     /// How the branch is described where it is named to an agent.
-    pub(crate) fn describe(self) -> &'static str {
+    pub fn describe(self) -> &'static str {
         match self {
             BaseSource::Recorded => "the base this branch recorded",
             BaseSource::PullRequestTarget => "the branch its pull request targets",
@@ -60,20 +60,20 @@ impl BaseSource {
 
 /// The branch a replay lands on, and the commit it resolved to.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ResolvedBase {
-    pub(crate) branch: String,
-    pub(crate) commit: String,
-    pub(crate) source: BaseSource,
+pub struct ResolvedBase {
+    pub branch: String,
+    pub commit: String,
+    pub source: BaseSource,
     /// The recorded base this resolution had to move past, present exactly when
     /// that recorded name no longer names anything in the store.
-    pub(crate) superseded: Option<String>,
+    pub superseded: Option<String>,
 }
 
 /// Why no base could be named. Each variant is a distinct situation with a
 /// distinct remedy, which is the point: the single collapsed "did not resolve"
 /// these replaced was unactionable precisely because it covered all three.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum BaseResolutionError {
+pub enum BaseResolutionError {
     /// The job never recorded a base branch, and no candidate stood in for one.
     NothingRecorded { branch: String },
     /// A candidate is there and the store cannot say where — a conflicted
@@ -172,14 +172,14 @@ impl fmt::Display for BaseResolutionError {
 
 /// Every branch that could be this job's base, newest statement first.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct BaseCandidates {
+pub struct BaseCandidates {
     /// What the job recorded — or, when a conflict session is open, the base
     /// that session was opened against.
-    pub(crate) recorded: Option<String>,
+    pub recorded: Option<String>,
     /// The base ref this branch's open pull request targets.
     pub(crate) pull_request_target: Option<String>,
     /// The project's default branch.
-    pub(crate) project_default: Option<String>,
+    pub project_default: Option<String>,
 }
 
 impl BaseCandidates {
@@ -203,7 +203,7 @@ fn non_empty(value: Option<String>) -> Option<String> {
 ///
 /// The pull request is filtered to an OPEN one: a merged or closed pull request
 /// states where work already went, not where this branch is going.
-pub(crate) async fn load_base_candidates(
+pub async fn load_base_candidates(
     conn: &crate::storage::TrackedConnection,
     job_id: &str,
 ) -> DbResult<BaseCandidates> {
@@ -280,7 +280,7 @@ fn resolve_one(jj: &JjEnv, store: &Path, name: &str) -> Result<Option<String>, S
 ///
 /// Performs jj reads; callers holding the store lock should keep holding it, and
 /// callers on a read path may run without one.
-pub(crate) fn resolve_base(
+pub fn resolve_base(
     jj: &JjEnv,
     store: &Path,
     branch: &str,
@@ -544,6 +544,7 @@ mod tests {
             state,
             std::sync::Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             home.path().to_path_buf(),
+            crate::resource_support::testing::port(),
         )
         .build();
         let guard = orch

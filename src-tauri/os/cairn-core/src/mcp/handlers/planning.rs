@@ -103,7 +103,7 @@ pub async fn ask_questions_with(
 /// than by each restating which job shapes nest. `None` when the home has no
 /// questions resource the parser resolves: a URI nothing resolves is worse
 /// than none.
-pub(crate) fn question_uri_under_home(home_uri: &str, segment: &str) -> Option<String> {
+pub fn question_uri_under_home(home_uri: &str, segment: &str) -> Option<String> {
     let uri = format!("{home_uri}/questions/{segment}");
     let resource = cairn_uri::parse_uri(&uri)?;
     let resolves = cairn_uri::delegate_thread_descendant(resource)
@@ -941,7 +941,7 @@ pub(crate) async fn withdraw_prompt_conn(
 /// turns. A question owned by an MCP wait has no turn and is left to that
 /// wait; a non-blocking question belongs to the job rather than the turn, so
 /// stopping the work leaves it open for whoever continues the job.
-pub(crate) async fn withdraw_job_prompts_conn(
+pub async fn withdraw_job_prompts_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
     cause: WithdrawalCause,
@@ -1137,7 +1137,7 @@ pub(crate) fn normalize_prompt_resolution_payload(
 
 /// Resolve alternate answer spellings before validation, retaining every byte
 /// of rationale text. A prompt-level note is unambiguous only for one answer.
-pub(crate) fn canonical_prompt_answer_payload(
+pub fn canonical_prompt_answer_payload(
     payload: &Value,
 ) -> Result<(Value, Vec<cairn_common::adjustment::Adjustment>), String> {
     use cairn_common::adjustment::Adjustment;
@@ -2080,7 +2080,7 @@ async fn resume_answered_question(
                 &resume.run_id,
                 session_id,
                 tool_use_id,
-                crate::resources::mutations::BlockingResult::from(QuestionsOutcome::from(
+                crate::resource_support::blocking::BlockingResult::from(QuestionsOutcome::from(
                     answered.clone(),
                 )),
                 false,
@@ -2156,13 +2156,13 @@ pub async fn get_question(
     uri: Option<&str>,
     prompt_id: Option<&str>,
 ) -> Result<Value, String> {
-    use crate::resources::node::QuestionRef;
+    use crate::resource_support::values::QuestionRef;
     let reference = match (uri, prompt_id) {
         (Some(uri), None) => QuestionRef::Uri(uri),
         (None, Some(prompt_id)) => QuestionRef::Prompt(prompt_id),
         _ => return Err("get_question takes exactly one of uri or promptId".to_string()),
     };
-    crate::resources::node::question_view(orch, reference).await
+    orch.resources().question_view(orch, reference).await
 }
 
 /// The asker takes its own question back (`{withdraw:true}`). Only a run of

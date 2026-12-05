@@ -775,3 +775,181 @@ fn same_band(
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+/// Fixtures these tests share with the resource-surface tests in cairn-resources.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing {
+    use super::*;
+    use cairn_config::allotment::{
+        parse_allotment, parse_model_ref, ModelsConfig, Pool, PoolKind, Rung,
+    };
+    use cairn_models::interface::{Catalog, CatalogProvider};
+    use cairn_models::supply::SupplyInputs;
+    use cairn_models::types::catalog::{
+        claude_models, descriptor, DiscoveredModel, DiscoveredReasoningEffort,
+        ProviderModelCatalog, ServedVerb, VerbKind, Wire, OPENCODE_BACKEND_KEY,
+    };
+    use cairn_models::types::usage::{ProviderUsageScope, ProviderUsageWindow};
+    use std::collections::BTreeMap;
+
+    pub const NOW: i64 = 10_000_000;
+
+    pub fn discovered(id: &str, efforts: &[&str], maker: Option<&str>) -> DiscoveredModel {
+        let mut model = claude_models().remove(0);
+        model.id = id.into();
+        model.model = id.into();
+        model.maker = maker.map(str::to_string);
+        model.supported_reasoning_efforts = efforts
+            .iter()
+            .map(|e| DiscoveredReasoningEffort {
+                reasoning_effort: e.to_string(),
+                description: None,
+            })
+            .collect();
+        model
+    }
+
+    pub fn provider(key: &str, models: Vec<DiscoveredModel>) -> CatalogProvider {
+        CatalogProvider {
+            descriptor: descriptor(key).cloned().expect("shipped"),
+            installed: true,
+            models: Some(ProviderModelCatalog {
+                backend: key.into(),
+                models,
+                options: Vec::new(),
+                refreshed_at: Some(1),
+                error: None,
+            }),
+            serves: ServedVerb::conversation(Wire::OpenAiChatCompletions),
+            unable: Vec::new(),
+            alias_resolutions: Vec::new(),
+        }
+    }
+
+    pub fn catalog() -> Catalog {
+        Catalog {
+            providers: vec![
+                provider("claude", claude_models()),
+                provider(
+                    "codex",
+                    vec![
+                        discovered(
+                            "gpt-5.6-sol",
+                            &["low", "medium", "high", "xhigh", "ultra"],
+                            None,
+                        ),
+                        discovered("gpt-5.6-terra", &["low", "medium", "high"], None),
+                    ],
+                ),
+                provider(
+                    OPENCODE_BACKEND_KEY,
+                    vec![discovered("glm-5.3", &["low", "high"], Some("z-ai"))],
+                ),
+            ],
+        }
+    }
+
+    pub fn rung(model: &str, band: &str) -> Rung {
+        Rung {
+            model: parse_model_ref(model).unwrap(),
+            band: Some(band.into()),
+            options: BTreeMap::new(),
+        }
+    }
+
+    pub fn band(id: &str) -> Pool {
+        Pool {
+            id: id.into(),
+            name: None,
+            description: format!("{id} work"),
+            kind: PoolKind::Band,
+        }
+    }
+
+    pub fn models() -> ModelsConfig {
+        ModelsConfig {
+            pools: vec![
+                band("lg"),
+                band("md"),
+                band("sm"),
+                Pool {
+                    id: "myth".into(),
+                    name: None,
+                    description: "hand-picked".into(),
+                    kind: PoolKind::Set {
+                        members: vec![parse_model_ref("claude/fable").unwrap()],
+                    },
+                },
+            ],
+            ladder: vec![
+                rung("claude/haiku", "sm"),
+                rung("claude/sonnet", "md"),
+                rung("opencode-go/glm-5.3", "md"),
+                rung("claude/opus", "lg"),
+                rung("codex/gpt-5.6-sol", "lg"),
+            ],
+            ..ModelsConfig::default()
+        }
+    }
+
+    /// A Codex week with expiring allotment, as OpenCode-style windows: no
+    /// credential store, so each provider's windows come from the usage book.
+    pub fn windows(key: &str) -> Option<(Vec<ProviderUsageWindow>, i64)> {
+        let week = |used: f64, hours: i64| ProviderUsageWindow {
+            id: "week".into(),
+            label: "Weekly".into(),
+            scope: ProviderUsageScope::Weekly,
+            scope_target: None,
+            used_percent: used,
+            remaining_percent: 100.0 - used,
+            resets_at: Some(NOW + hours * 3600),
+            reset_at_text: None,
+            window_duration_mins: Some(7 * 24 * 60),
+        };
+        match key {
+            "codex" => Some((vec![week(36.0, 14)], NOW)),
+            "claude" => Some((vec![week(78.0, 120)], NOW)),
+            _ => None,
+        }
+    }
+
+    pub fn run(
+        allotment: &[&str],
+        constraints: &ResolvedConstraints,
+        provider_windows: cairn_models::supply::ProviderWindows<'_>,
+    ) -> Result<SelectionRecord, SelectionRefusal> {
+        run_entries(
+            &parse_allotment(allotment).unwrap(),
+            constraints,
+            provider_windows,
+        )
+    }
+
+    /// [`run`] over parsed entries, for callers that hold an allotment already.
+    pub fn run_entries(
+        allotment: &[AllotmentEntry],
+        constraints: &ResolvedConstraints,
+        provider_windows: cairn_models::supply::ProviderWindows<'_>,
+    ) -> Result<SelectionRecord, SelectionRefusal> {
+        let models = models();
+        let catalog = catalog();
+        let ctx = SelectionContext {
+            models: &models,
+            catalog: &catalog,
+            supply: SupplyInputs {
+                store: None,
+                project_id: None,
+                assignments: &[],
+                provider_windows,
+                now: NOW,
+            },
+        };
+        select(
+            &ctx,
+            allotment,
+            VerbKind::Session,
+            constraints,
+            &TopOfAllotment,
+        )
+    }
+}

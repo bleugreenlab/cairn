@@ -28,7 +28,7 @@ use crate::responses::{
 
 /// The response id every door completion is journaled under, beside the
 /// workspace's named responses.
-pub(crate) const COMPLETE_RESPONSE_ID: &str = "builtin:models-complete";
+pub const COMPLETE_RESPONSE_ID: &str = "builtin:models-complete";
 
 /// Bounds each provider request: long enough for a reasoning model's answer,
 /// short enough that a hung provider does not hold a run item for hours.
@@ -82,7 +82,7 @@ pub(crate) struct CompleteDoorRequest {
 /// Tokens the completion consumed, where the provider reported them.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct CompleteUsage {
+pub struct CompleteUsage {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub cached_input_tokens: Option<u64>,
@@ -92,7 +92,7 @@ pub(crate) struct CompleteUsage {
 /// What the complete door returns.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct CompleteOutcome {
+pub struct CompleteOutcome {
     pub text: String,
     pub reasoning: Option<String>,
     /// The answer parsed and checked against `output`, when one was given.
@@ -414,23 +414,22 @@ impl Orchestrator {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use std::collections::VecDeque;
-    use std::sync::{Arc, Mutex};
-
-    use cairn_models::types::usage::{Charge, Measure, Meter, MeteredUsage};
-    use serde_json::{json, Value};
-
-    use super::{CompleteOutcome, COMPLETE_RESPONSE_ID};
-    use crate::backends::{CompletionOutcome, CompletionRequest, CompletionRole};
+/// Fixtures this module's tests share with the resource-surface tests in cairn-resources.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing {
+    use super::CompleteOutcome;
+    use crate::backends::{CompletionOutcome, CompletionRequest};
     use crate::credentials::CustomProtocol;
     use crate::orchestrator::Orchestrator;
     use crate::responses::{InvocationBound, ResponseCaller};
+    use cairn_models::types::usage::{Charge, Measure, Meter, MeteredUsage};
+    use serde_json::Value;
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
 
     /// A workspace whose one provider serves the chat model `qwen3`, with its
     /// completions answered from `answers` in order and every request kept.
-    async fn workspace(
+    pub async fn workspace(
         answers: Vec<&str>,
     ) -> (Orchestrator, Arc<Mutex<Vec<CompletionRequest>>>, String) {
         workspace_with_replies(
@@ -442,7 +441,7 @@ mod tests {
         .await
     }
 
-    fn usage(detail: Option<u64>) -> MeteredUsage {
+    pub fn usage(detail: Option<u64>) -> MeteredUsage {
         let mut measures = vec![
             Measure {
                 meter: Meter::tokens(Charge::Input),
@@ -471,7 +470,7 @@ mod tests {
         }
     }
 
-    async fn workspace_with_replies(
+    pub async fn workspace_with_replies(
         replies: Vec<(&str, MeteredUsage, Option<&str>)>,
     ) -> (Orchestrator, Arc<Mutex<Vec<CompletionRequest>>>, String) {
         let (orch, _, key) = crate::orchestrator::decide_fixtures::workspace_with_server(
@@ -515,6 +514,31 @@ mod tests {
         (orch, sent, key)
     }
 
+    pub fn bound() -> InvocationBound {
+        crate::mcp::handlers::run::response_item_bound(Some(30_000))
+    }
+
+    pub fn caller() -> ResponseCaller {
+        ResponseCaller::Internal {
+            label: "test".into(),
+        }
+    }
+
+    pub async fn complete(orch: &Orchestrator, args: Value) -> Result<CompleteOutcome, String> {
+        orch.complete_named(None, caller(), args, &bound(), None)
+            .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    pub use super::testing::*;
+
+    use crate::backends::CompletionRole;
+
+    use cairn_models::types::usage::MeteredUsage;
+    use serde_json::json;
+
     #[tokio::test(flavor = "multi_thread")]
     async fn completion_reply_preserves_unknown_zero_and_reported_usage_and_reasoning() {
         let mut zero_usage = usage(Some(0));
@@ -553,79 +577,6 @@ mod tests {
             );
         }
     }
-
-    fn bound() -> InvocationBound {
-        crate::mcp::handlers::run::response_item_bound(Some(30_000))
-    }
-
-    fn caller() -> ResponseCaller {
-        ResponseCaller::Internal {
-            label: "test".into(),
-        }
-    }
-
-    async fn complete(orch: &Orchestrator, args: Value) -> Result<CompleteOutcome, String> {
-        orch.complete_named(None, caller(), args, &bound(), None)
-            .await
-    }
-
-    /// The door sends exactly what it was given to the named offer, answers
-    /// with the tokens and cost, and journals the call where response history
-    /// is read.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_prompt_goes_to_the_named_model_and_is_journaled() {
-        let (orch, sent, key) = workspace(vec!["four"]).await;
-        let outcome = complete(
-            &orch,
-            json!({"model": "qwen3", "system": "Answer in one word.", "prompt": "2+2?",
-                   "options": {"reasoningEffort": "low"}}),
-        )
-        .await
-        .unwrap();
-        assert_eq!(outcome.text, "four");
-        assert_eq!(
-            (outcome.provider.as_str(), outcome.model.as_str()),
-            (key.as_str(), "qwen3")
-        );
-        assert_eq!(
-            (
-                outcome.usage.input_tokens,
-                outcome.usage.output_tokens,
-                outcome.cost
-            ),
-            (Some(12), Some(3), Some(0.0002))
-        );
-        assert_eq!(outcome.structured, None);
-        assert_eq!(
-            outcome.history,
-            format!("cairn://responses/{COMPLETE_RESPONSE_ID}/history/1")
-        );
-        let request = sent.lock().unwrap()[0].clone();
-        assert_eq!(request.system.as_deref(), Some("Answer in one word."));
-        assert_eq!(request.messages.len(), 1);
-        assert_eq!(request.options.reasoning_effort.as_deref(), Some("low"));
-
-        let entry = crate::resources::read_cairn_resource(
-            &orch,
-            &crate::mcp::types::McpCallbackRequest {
-                answer_bound_ms: None,
-                thread_id: None,
-                cwd: "/tmp".into(),
-                run_id: None,
-                tool: "read".into(),
-                payload: json!({}),
-                tool_use_id: None,
-                origin: None,
-            },
-            &outcome.history,
-        )
-        .await;
-        assert!(
-            entry.contains("four"),
-            "the journal holds the answer: {entry}"
-        );
-    }
-
     /// A conversation keeps its turns, and an answer that violates the schema
     /// is retried once naming the violation, then returned parsed.
     #[tokio::test(flavor = "multi_thread")]
@@ -662,7 +613,6 @@ mod tests {
             .content
             .contains("violated"));
     }
-
     /// Every refusal comes before anything is sent and says what to change.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_door_refuses_naming_the_fix_and_sends_nothing() {

@@ -18,7 +18,7 @@ pub use cairn_session::sessions::*;
 /// conversation stop", and every rotation trigger already knows its own answer
 /// at the call site (CAIRN-4613).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RotationReason {
+pub enum RotationReason {
     /// An explicit model edit moved the job to another provider.
     ProviderChange,
     /// The job's model moved to a provider the session's backend cannot serve.

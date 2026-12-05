@@ -455,26 +455,26 @@ pub mod mock_keychain {
     use std::time::Duration;
 
     #[derive(Debug, Default)]
-    struct ReadControls {
-        gates: HashMap<String, Arc<Gate>>,
-        counts: HashMap<String, usize>,
+    pub struct ReadControls {
+        pub gates: HashMap<String, Arc<Gate>>,
+        pub counts: HashMap<String, usize>,
     }
 
     #[derive(Debug, Default)]
-    struct Gate {
-        state: Mutex<(bool, usize)>,
-        changed: Condvar,
+    pub struct Gate {
+        pub state: Mutex<(bool, usize)>,
+        pub changed: Condvar,
     }
 
-    fn controls() -> &'static Mutex<ReadControls> {
+    pub fn controls() -> &'static Mutex<ReadControls> {
         static CONTROLS: OnceLock<Mutex<ReadControls>> = OnceLock::new();
         CONTROLS.get_or_init(|| Mutex::new(ReadControls::default()))
     }
 
     /// A per-key backend read gate. Dropping it releases every blocked reader.
     pub struct ReadGate {
-        key: String,
-        gate: Arc<Gate>,
+        pub key: String,
+        pub gate: Arc<Gate>,
     }
 
     impl ReadGate {
@@ -534,7 +534,7 @@ pub mod mock_keychain {
             .unwrap_or(0)
     }
 
-    fn before_read(key: &str) {
+    pub fn before_read(key: &str) {
         let gate = {
             let mut controls = controls().lock().unwrap();
             *controls.counts.entry(key.to_owned()).or_default() += 1;
@@ -550,12 +550,12 @@ pub mod mock_keychain {
         }
     }
 
-    type Store = Arc<Mutex<HashMap<String, Vec<u8>>>>;
+    pub type Store = Arc<Mutex<HashMap<String, Vec<u8>>>>;
 
     #[derive(Debug)]
-    struct MemCredential {
-        key: String,
-        store: Store,
+    pub struct MemCredential {
+        pub key: String,
+        pub store: Store,
     }
 
     impl CredentialApi for MemCredential {
@@ -588,8 +588,8 @@ pub mod mock_keychain {
     }
 
     #[derive(Debug)]
-    struct MemBuilder {
-        store: Store,
+    pub struct MemBuilder {
+        pub store: Store,
     }
 
     impl CredentialBuilderApi for MemBuilder {

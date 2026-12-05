@@ -249,7 +249,7 @@ fn embedding_target(route: inference_route::Route) -> (EmbedRoute, String) {
 }
 
 /// One served model as the catalog lists it, by its real name.
-pub(crate) fn discovered(served: &ServedModel) -> DiscoveredModel {
+pub fn discovered(served: &ServedModel) -> DiscoveredModel {
     DiscoveredModel {
         maker: None,
         id: served.id.clone(),

@@ -2,7 +2,7 @@
 
 use crate::messages::queued::DeliveryUrgency;
 
-pub(crate) struct Reporter {
+pub struct Reporter {
     pub name: &'static str,
     pub uri: &'static str,
     pub reports: &'static str,
@@ -34,4 +34,4 @@ pub(crate) const DEFAULT_BRANCH_WATCH: Reporter = Reporter {
     urgency_reason: "The incident blocks landings and risks carrying unreviewed commits into other work.",
 };
 
-pub(crate) const ALL: &[Reporter] = &[MAIN_CADENCE, JJ_BRANCH_RECOVERY, DEFAULT_BRANCH_WATCH];
+pub const ALL: &[Reporter] = &[MAIN_CADENCE, JJ_BRANCH_RECOVERY, DEFAULT_BRANCH_WATCH];

@@ -202,7 +202,7 @@ pub(crate) async fn run_of_verification(
 /// run and whether this call recorded it. Two starts that each read none
 /// conflict on the partial unique index, and the later re-runs this and
 /// finds the earlier.
-async fn claim(
+pub async fn claim(
     db: &LocalDb,
     model: &str,
     pool: &str,
@@ -484,14 +484,14 @@ pub struct RunView {
 
 /// A question a generation's agent still waits on.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Pending {
+pub struct Pending {
     pub id: String,
     pub segment: String,
 }
 
 /// Everything a run's stage is read from.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Facts {
+pub struct Facts {
     pub generation: Option<GenerationRow>,
     pub pending: Vec<Pending>,
     pub verification: Option<VerificationRow>,
@@ -1296,7 +1296,7 @@ pub async fn reconcile(orch: &Orchestrator) -> Result<(), String> {
 }
 
 /// [`reconcile`] in the background, from a path that must not wait on it.
-pub(crate) fn spawn_reconcile(orch: &Orchestrator) {
+pub fn spawn_reconcile(orch: &Orchestrator) {
     let orch = orch.clone();
     cairn_common::task::spawn(async move {
         if let Err(error) = reconcile(&orch).await {
@@ -1328,14 +1328,12 @@ pub fn spawn_watch(orch: Orchestrator) {
     });
 }
 
-#[cfg(test)]
-mod tests {
-    use std::collections::BTreeMap;
-
+/// Fixtures this module's tests share with the resource-surface tests in cairn-resources.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing {
     use super::*;
-    use crate::orchestrator::inference_generate::RUNNING;
 
-    fn run() -> RunRow {
+    pub fn run() -> RunRow {
         RunRow {
             id: 1,
             model: "org/Model".into(),
@@ -1356,6 +1354,30 @@ mod tests {
         }
     }
 
+    pub fn request(state: RequestState) -> Request {
+        Request {
+            id: 4,
+            pool: "box".into(),
+            deployment: "d-box".into(),
+            model: "org/Model".into(),
+            requester: requester(1),
+            at: 0,
+            state,
+        }
+    }
+
+    pub fn stage(run: &RunRow, facts: Facts) -> RunStage {
+        project(run, &facts).0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::request;
+    pub use super::testing::*;
+    use super::*;
+    use crate::orchestrator::inference_generate::RUNNING;
+    use std::collections::BTreeMap;
     fn generation(state: &str) -> GenerationRow {
         GenerationRow {
             id: "g".into(),
@@ -1386,7 +1408,6 @@ mod tests {
             finished_at: None,
         }
     }
-
     fn verification(outcome: &str, stage: &str) -> VerificationRow {
         VerificationRow {
             id: "v".into(),
@@ -1419,30 +1440,12 @@ mod tests {
             created_deployment: true,
         }
     }
-
-    fn request(state: RequestState) -> Request {
-        Request {
-            id: 4,
-            pool: "box".into(),
-            deployment: "d-box".into(),
-            model: "org/Model".into(),
-            requester: requester(1),
-            at: 0,
-            state,
-        }
-    }
-
     fn pending(id: &str) -> Pending {
         Pending {
             id: id.into(),
             segment: "q-1".into(),
         }
     }
-
-    fn stage(run: &RunRow, facts: Facts) -> RunStage {
-        project(run, &facts).0
-    }
-
     #[test]
     fn every_stage_is_read_from_the_rows_a_run_links() {
         let open = || Some(generation(RUNNING));
@@ -1678,7 +1681,6 @@ mod tests {
             "a cancelled run is dropped by the page, never shown as failed"
         );
     }
-
     #[test]
     fn a_failed_attempt_shows_while_its_generation_tries_again_unless_the_operator_is_asked() {
         let mut failed = verification("failed", "start");
@@ -1736,7 +1738,6 @@ mod tests {
             "no candidates left: nothing is being retried"
         );
     }
-
     #[test]
     fn a_starting_deployment_downloads_while_its_head_fetches_weights_then_loads() {
         let starting = Some(Phase::Starting {
@@ -1847,7 +1848,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn downloading_says_its_counts_are_unknown_rather_than_guessing_them() {
         let json = serde_json::to_value(RunStage::Downloading {
@@ -1882,7 +1882,6 @@ mod tests {
             serde_json::json!({"kind": "cancelled"})
         );
     }
-
     #[tokio::test]
     async fn a_repeated_or_concurrent_start_returns_the_one_unfinished_run() {
         let db = crate::storage::migrated_test_db("inference-run-claim").await;
@@ -1937,79 +1936,6 @@ mod tests {
             Some("someone/Model-GGUF")
         );
     }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn cancel_ends_a_choosing_waiting_or_ready_run_cancelled() {
-        let orch = crate::resources::references::test_orchestrator(
-            crate::storage::migrated_test_db("inference-run-cancel").await,
-        );
-        let db = &orch.db.local;
-        let request_for = |run: i64, pool: &'static str| async move {
-            models::store::insert_request(
-                db,
-                &PoolKey::from(pool),
-                &DeploymentId::from("d"),
-                "org/Model",
-                &requester(run),
-                1,
-            )
-            .await
-            .unwrap()
-        };
-        let state_of = |id: i64| async move {
-            models::store::load_requests(db)
-                .await
-                .unwrap()
-                .into_iter()
-                .find(|request| request.id == id)
-                .unwrap()
-                .state
-        };
-
-        // Choosing: nothing bound yet.
-        let (choosing, _) = claim(db, "org/Model", "box", None, "operator", now_ms(), None)
-            .await
-            .unwrap();
-        cancel(&orch, choosing.id, "operator").await.unwrap();
-        let ended = get_run(db, choosing.id).await.unwrap().unwrap();
-        assert_eq!(ended.outcome.as_deref(), Some("cancelled"));
-        assert_eq!(view(&orch, ended).await.unwrap().stage, RunStage::Cancelled);
-        assert!(cancel(&orch, choosing.id, "operator")
-            .await
-            .unwrap_err()
-            .contains("already ended"));
-
-        // Waiting on placement: its request is cancelled with it.
-        let (waiting, _) = claim(db, "org/Model", "halo", None, "operator", now_ms(), None)
-            .await
-            .unwrap();
-        let request = request_for(waiting.id, "halo").await;
-        cancel(&orch, waiting.id, "operator").await.unwrap();
-        assert!(matches!(
-            state_of(request).await,
-            RequestState::Cancelled { .. }
-        ));
-        let ended = get_run(db, waiting.id).await.unwrap().unwrap();
-        assert_eq!(view(&orch, ended).await.unwrap().stage, RunStage::Cancelled);
-
-        // Ready: the answered request has nothing left to cancel.
-        let (ready, _) = claim(db, "org/Model", "box", None, "operator", now_ms(), None)
-            .await
-            .unwrap();
-        let request = request_for(ready.id, "box").await;
-        models::store::settle(db, &[(request, RequestState::Ready { at: 2 })])
-            .await
-            .unwrap();
-        cancel(&orch, ready.id, "operator").await.unwrap();
-        assert!(matches!(
-            state_of(request).await,
-            RequestState::Ready { .. }
-        ));
-        let ended = get_run(db, ready.id).await.unwrap().unwrap();
-        assert_eq!(ended.outcome.as_deref(), Some("cancelled"));
-        assert_eq!(view(&orch, ended).await.unwrap().stage, RunStage::Cancelled);
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn reconcilers_racing_for_a_runs_request_make_exactly_one() {
         let db = crate::storage::migrated_test_db("inference-run-one-request").await;

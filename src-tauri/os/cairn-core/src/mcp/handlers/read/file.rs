@@ -2842,6 +2842,7 @@ mod tests {
             db,
             Arc::new(TestServicesBuilder::new().build()),
             worktree.path().to_path_buf(),
+            crate::resource_support::testing::port(),
         )
         .build();
         (orch, worktree)

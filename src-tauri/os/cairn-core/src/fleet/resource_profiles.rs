@@ -1484,7 +1484,7 @@ enum KillsSeen {
 /// was in, and the solo-kill ceiling its command profiles hold: the
 /// operator's `repaired`, the word for what no run of the machine has had the
 /// chance to show. Returns the suites cleared.
-pub(crate) async fn forget_kills_on(db: &LocalDb, executor_id: &str) -> Result<u64, String> {
+pub async fn forget_kills_on(db: &LocalDb, executor_id: &str) -> Result<u64, String> {
     let _written = Writing::of(db);
     // A context is `device:executor`; the device can be unknown to a runner
     // the machine is not connected to, so the executor's half identifies it.

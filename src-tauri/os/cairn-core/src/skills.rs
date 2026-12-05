@@ -175,7 +175,7 @@ fn slugify(name: &str) -> String {
 /// Validate a skill name against the Agent Skills spec rules.
 ///
 /// Rules: 1-64 chars, lowercase `[a-z0-9-]` only, no leading/trailing/consecutive hyphens.
-pub(crate) fn validate_skill_name(name: &str) -> Result<(), String> {
+pub fn validate_skill_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("Skill name cannot be empty".to_string());
     }
@@ -359,7 +359,7 @@ pub(crate) fn skill_to_markdown_spec(data: SkillExportDataSpec) -> String {
 }
 
 /// Titlecase a slug: "my-skill" → "My Skill"
-pub(crate) fn titlecase_slug(slug: &str) -> String {
+pub fn titlecase_slug(slug: &str) -> String {
     titlecase(slug)
 }
 
@@ -383,7 +383,7 @@ fn titlecase(slug: &str) -> String {
 /// Replace a markdown section by heading, returning the new prompt.
 ///
 /// Finds the heading line, replaces content until the next same-level heading or EOF.
-pub(crate) fn replace_section_in_prompt(
+pub fn replace_section_in_prompt(
     prompt: &str,
     heading: &str,
     new_content: &str,

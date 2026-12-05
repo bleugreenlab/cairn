@@ -262,7 +262,7 @@ pub(crate) struct ProjectRef {
 /// with `dismissals` (entry key to dismissal time) applied. `db` is the
 /// project's owning database (a team project's replica); `local` the private
 /// one, which holds the operator's own messages.
-pub(crate) async fn read_project(
+pub async fn read_project(
     db: &LocalDb,
     local: &LocalDb,
     holds: &HoldRegistry,

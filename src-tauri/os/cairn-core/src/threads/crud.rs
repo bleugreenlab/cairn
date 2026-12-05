@@ -126,7 +126,7 @@ async fn session_job_id(db: &LocalDb, thread_id: &str) -> Result<Option<String>,
 ///
 /// A provider the model name cannot identify must be named explicitly.
 /// Creation and edits use the same admission and host-snapshot pin.
-pub(crate) async fn resolve_thread_model(
+pub async fn resolve_thread_model(
     orch: &crate::orchestrator::Orchestrator,
     db: &LocalDb,
     thread_id: &str,
@@ -1081,6 +1081,7 @@ mod tests {
             std::sync::Arc::new(crate::db::DbState::new(std::sync::Arc::new(local), search)),
             std::sync::Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
+            crate::resource_support::testing::port(),
         )
         .build();
         crate::execution::provider_change::tests::seed_edit_catalog(&orch).await;

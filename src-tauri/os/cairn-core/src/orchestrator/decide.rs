@@ -129,7 +129,7 @@ pub struct DecisionDiagnostic {
 /// Why a decision produced no answers, split by what a caller should do
 /// about it.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum DecisionFailure {
+pub enum DecisionFailure {
     /// Nothing in scope can answer these questions as asked: no offer serves
     /// `decide`, the one selected cannot measure them, none could be
     /// confirmed, or the request itself cannot be asked (no model named,
@@ -267,7 +267,7 @@ fn select(
 /// chosen for the caller: no workspace default, no best offer.
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct DecideRequest {
+pub struct DecideRequest {
     /// A catalog id, native id, alias, or `provider/model`, as any verb's
     /// selector reads it. Optional only so its absence is refused by name.
     #[serde(default)]
@@ -285,7 +285,7 @@ pub(crate) struct DecideRequest {
 /// The offer that answered a named decision.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct OfferView {
+pub struct OfferView {
     pub provider: String,
     /// The id the provider was sent.
     pub model: String,
@@ -299,7 +299,7 @@ pub(crate) struct OfferView {
 /// how a zero-data-retention requirement was met when one applied.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct DecideOutcome {
+pub struct DecideOutcome {
     /// Its `cost` is the provider's figure, or the catalog's list price for
     /// what it reported when it gave none (`cost_source` says which).
     #[serde(flatten)]
@@ -630,7 +630,7 @@ impl Orchestrator {
     /// cancel token. Dropping this future releases the caller at once; the
     /// blocking worker then detaches and ends within its own bounds, a
     /// [`PROBE_TIMEOUT`] probe and a [`DECISION_TIMEOUT`] per provider request.
-    pub(crate) async fn decide_named(
+    pub async fn decide_named(
         &self,
         project_id: Option<&str>,
         request: DecideRequest,
@@ -785,40 +785,36 @@ impl Orchestrator {
 
 /// The scripted provider these tests ask, shared with the run handler's tests
 /// of the decide door.
-#[cfg(test)]
-pub(crate) mod tests {
+/// Fixtures this module's tests share with other modules' and crates' tests.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing {
+    use super::DecideRequest;
+    use cairn_models::interface::retention::Requirements;
+
+    use crate::credentials::{CustomModelPolicy, CustomProtocol, CustomSampling, ProviderAuth};
+
+    use crate::orchestrator::models::ModelRuntime;
+    use crate::orchestrator::Orchestrator;
+    use cairn_models::interface::complete::{
+        Complete, CompletionCall, CompletionError, CompletionReply, CompletionWire,
+    };
+
+    use serde_json::{json, Value};
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use cairn_models::interface::complete::{
-        Complete, CompletionCall, CompletionError, CompletionReply, CompletionWire,
-    };
-    use cairn_models::interface::{ModelScope, Models};
-    use cairn_models::types::catalog::VerbKind;
-    use serde_json::{json, Value};
-
-    pub(crate) use super::DecideOutcome;
-    use super::{DecideRequest, DecisionFailure, OfferView};
-    use crate::credentials::{CustomModelPolicy, CustomProtocol, CustomSampling, ProviderAuth};
-    use crate::models::decision::{DecisionAnswer, MeasuredBy};
-    use crate::models::{CreateRecipe, Recipe, RecipeFile, UpdateRecipe, UpdateSettings};
-    use crate::orchestrator::models::ModelRuntime;
-    use crate::orchestrator::Orchestrator;
-    use cairn_models::interface::retention::Requirements;
-    use cairn_models::types::catalog::Wire;
-
     /// A server that answers from a script and counts what it was asked.
     #[derive(Default)]
-    pub(crate) struct Scripted {
-        replies: Mutex<VecDeque<Value>>,
-        calls: Mutex<usize>,
+    pub struct Scripted {
+        pub replies: Mutex<VecDeque<Value>>,
+        pub calls: Mutex<usize>,
         /// How long each reply takes, when it should not be at once.
-        delay: Mutex<Option<Duration>>,
+        pub delay: Mutex<Option<Duration>>,
     }
 
     impl Scripted {
-        pub(crate) fn calls(&self) -> usize {
+        pub fn calls(&self) -> usize {
             *self.calls.lock().unwrap()
         }
     }
@@ -849,13 +845,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// What a chat server that serves no logprobs answers.
-    fn without_logprobs() -> Value {
-        json!({"model": "qwen3", "choices": [{"message": {"role": "assistant", "content": "Yes"}}]})
-    }
-
     /// What a chat server that serves logprobs answers.
-    pub(crate) fn with_logprobs() -> Value {
+    pub fn with_logprobs() -> Value {
         json!({"model": "qwen3", "choices": [{
             "message": {"role": "assistant", "content": "Yes"},
             "logprobs": {"content": [{"token": "Yes", "logprob": -0.1, "top_logprobs": [
@@ -864,29 +855,16 @@ pub(crate) mod tests {
         }]})
     }
 
-    /// A bare workspace whose one provider is a custom chat server serving
-    /// `qwen3`, answering from `replies`.
-    async fn workspace_with_chat_server(replies: Vec<Value>) -> (Orchestrator, Arc<Scripted>) {
-        let (orch, scripted, _) = workspace_with_server(
-            CustomProtocol::OpenAiChatCompletions,
-            None,
-            "qwen3",
-            replies,
-        )
-        .await;
-        (orch, scripted)
-    }
-
     /// A bare workspace whose one provider is a custom server speaking
     /// `protocol` and serving `model`, answering from `replies`, with that
     /// provider's backend key.
-    pub(crate) async fn workspace_with_server(
+    pub async fn workspace_with_server(
         protocol: CustomProtocol,
         api_key: Option<&str>,
         model: &str,
         replies: Vec<Value>,
     ) -> (Orchestrator, Arc<Scripted>, String) {
-        let mut orch = crate::orchestrator::models::tests::bare_orchestrator().await;
+        let mut orch = crate::orchestrator::models::testing::bare_orchestrator().await;
         let scripted = Arc::new(Scripted {
             replies: Mutex::new(replies.into()),
             ..Scripted::default()
@@ -920,7 +898,7 @@ pub(crate) mod tests {
 
     /// What a chat server that serves logprobs answers to a two-option
     /// choice, offered as `A` and `B`: mostly the second.
-    pub(crate) fn choosing_b() -> Value {
+    pub fn choosing_b() -> Value {
         json!({"model": "qwen3", "choices": [{
             "message": {"role": "assistant", "content": "B"},
             "logprobs": {"content": [{"token": "B", "logprob": 0.86_f64.ln(), "top_logprobs": [
@@ -929,7 +907,7 @@ pub(crate) mod tests {
         }]})
     }
 
-    fn named_request(model: Option<&str>, questions: Value) -> DecideRequest {
+    pub fn named_request(model: Option<&str>, questions: Value) -> DecideRequest {
         serde_json::from_value(json!({
             "model": model,
             "input": "The checkout page times out for every customer.",
@@ -938,18 +916,145 @@ pub(crate) mod tests {
         .unwrap()
     }
 
+    /// Records where each System One request went and answers OpenRouter's
+    /// documented reply.
+    #[derive(Default)]
+    pub struct OpenRouterDecisions {
+        pub sent: Mutex<Vec<SentRequest>>,
+        /// Answer without `usage.cost`, as a provider that reports no cost.
+        pub omit_cost: std::sync::atomic::AtomicBool,
+    }
+
+    impl Complete for OpenRouterDecisions {
+        fn complete(&self, call: CompletionCall<'_>) -> Result<CompletionReply, CompletionError> {
+            let CompletionWire::SystemOne(endpoint) = call.wire else {
+                panic!("expected System One, got {}", call.wire.family());
+            };
+            self.sent.lock().unwrap().push((
+                endpoint.url.clone(),
+                endpoint.headers.clone(),
+                call.body,
+            ));
+            let usage = if self.omit_cost.load(std::sync::atomic::Ordering::SeqCst) {
+                json!({"input_tokens": 476, "output_tokens": 70})
+            } else {
+                json!({"cost": 0.000019992, "input_tokens": 476, "output_tokens": 70})
+            };
+            Ok(CompletionReply::SystemOne(
+                serde_json::from_value(json!({
+                    "answers": {
+                        "is_bug": {"noul": 0.96, "type": "noul"},
+                        "team": {"choice": "payments", "confidence": 0.75, "type": "choice",
+                                 "probabilities": {"account": 0, "frontend": 0.16, "payments": 0.84}},
+                        "urgency": {"confidence": 0.99, "score": 1.99, "type": "score",
+                                    "legend": {"0": "later", "1": "this week", "2": "now"},
+                                    "probabilities": {"0": 0, "1": 0.01, "2": 0.99}}
+                    },
+                    "id": "gen-dec-1789738314-X5e5eKGQdvR9rblyX250",
+                    "model": "typesafe/jev-1.14-20261014",
+                    "provider": "TypeSafe",
+                    "usage": usage
+                }))
+                .unwrap(),
+            ))
+        }
+    }
+
+    /// OpenRouter's decision models reach `decide` through what discovery
+    /// declared: selected by id, sent over System One to the Decisions API on
+    /// the workspace key, answered with typed answers, and listed with their
+    /// price on every surface that shows decision offers.
+    /// A workspace with OpenRouter's decision models listed, its System One
+    /// requests recorded.
+    pub async fn openrouter_decisions() -> (Orchestrator, Arc<OpenRouterDecisions>) {
+        let mut orch = crate::orchestrator::models::testing::bare_orchestrator().await;
+        let recorder = Arc::new(OpenRouterDecisions::default());
+        orch.models_runtime = ModelRuntime {
+            complete: recorder.clone(),
+            ..orch.models_runtime.clone()
+        };
+        crate::backends::retention::fixtures::install_openrouter(&orch);
+        orch.seed_model_catalog_for_test(cairn_models::types::catalog::ProviderModelCatalog {
+            backend: "openrouter".into(),
+            models: crate::backends::openrouter::decode_decision_models(include_str!(
+                "../backends/openrouter/testdata/decisions_models.json"
+            ))
+            .unwrap(),
+            options: Vec::new(),
+            refreshed_at: Some(1_790_000_000),
+            error: None,
+        });
+        (orch, recorder)
+    }
+
+    /// The three questions the scripted System One reply answers.
+    pub fn triage() -> Value {
+        json!([
+            {"name": "is_bug", "type": "predicate", "instructions": "Is this a defect?"},
+            {"name": "team", "type": "choice", "instructions": "Which team?",
+             "options": [{"value": "account"}, {"value": "frontend"}, {"value": "payments"}]},
+            {"name": "urgency", "type": "score", "instructions": "How urgent?",
+             "levels": [{"label": "later"}, {"label": "this week"}, {"label": "now"}]}
+        ])
+    }
+
+    /// Jev on OpenRouter asked [`triage`], held to `requirements`.
+    pub fn jev(requirements: Requirements) -> DecideRequest {
+        DecideRequest {
+            requirements,
+            ..named_request(Some("openrouter/typesafe/jev-1.14"), triage())
+        }
+    }
+
+    /// One System One request as it left: its URL, headers, and body.
+    pub type SentRequest = (String, Vec<(String, String)>, Value);
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    pub use super::testing::*;
+    pub(crate) use super::DecideOutcome;
+    use super::{DecideRequest, DecisionFailure, OfferView};
+    use crate::credentials::CustomProtocol;
+    use crate::models::decision::{DecisionAnswer, MeasuredBy};
+    use crate::models::{CreateRecipe, Recipe, RecipeFile, UpdateRecipe, UpdateSettings};
+
+    use crate::orchestrator::Orchestrator;
+
+    use cairn_models::interface::retention::Requirements;
+    use cairn_models::interface::{ModelScope, Models};
+    use cairn_models::types::catalog::VerbKind;
+    use cairn_models::types::catalog::Wire;
+    use serde_json::{json, Value};
+
+    use std::sync::Arc;
+
+    /// What a chat server that serves no logprobs answers.
+    fn without_logprobs() -> Value {
+        json!({"model": "qwen3", "choices": [{"message": {"role": "assistant", "content": "Yes"}}]})
+    }
+    /// A bare workspace whose one provider is a custom chat server serving
+    /// `qwen3`, answering from `replies`.
+    async fn workspace_with_chat_server(replies: Vec<Value>) -> (Orchestrator, Arc<Scripted>) {
+        let (orch, scripted, _) = workspace_with_server(
+            CustomProtocol::OpenAiChatCompletions,
+            None,
+            "qwen3",
+            replies,
+        )
+        .await;
+        (orch, scripted)
+    }
     fn scale() -> Value {
         json!([{"name": "scale", "type": "choice", "instructions": "How large is this issue?",
                 "options": [{"value": "small"}, {"value": "large"}]}])
     }
-
     fn unanswerable(failure: DecisionFailure) -> String {
         match failure {
             DecisionFailure::Unanswerable(text) => text,
             DecisionFailure::Failed(text) => panic!("expected a refusal, got a failure: {text}"),
         }
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn the_door_returns_the_full_distribution_and_the_offer_that_answered() {
         let (orch, server, key) = workspace_with_server(
@@ -1007,7 +1112,6 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(server.calls(), 3, "what the probe saw stands");
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn a_refused_question_comes_back_as_a_refusal_in_its_position() {
         let (orch, server, _) = workspace_with_server(
@@ -1047,100 +1151,6 @@ pub(crate) mod tests {
         assert!(back.decision.answers[0].is_refusal());
         assert_eq!(back, outcome);
     }
-
-    /// One System One request as it left: its URL, headers, and body.
-    type SentRequest = (String, Vec<(String, String)>, Value);
-
-    /// Records where each System One request went and answers OpenRouter's
-    /// documented reply.
-    #[derive(Default)]
-    struct OpenRouterDecisions {
-        sent: Mutex<Vec<SentRequest>>,
-        /// Answer without `usage.cost`, as a provider that reports no cost.
-        omit_cost: std::sync::atomic::AtomicBool,
-    }
-
-    impl Complete for OpenRouterDecisions {
-        fn complete(&self, call: CompletionCall<'_>) -> Result<CompletionReply, CompletionError> {
-            let CompletionWire::SystemOne(endpoint) = call.wire else {
-                panic!("expected System One, got {}", call.wire.family());
-            };
-            self.sent.lock().unwrap().push((
-                endpoint.url.clone(),
-                endpoint.headers.clone(),
-                call.body,
-            ));
-            let usage = if self.omit_cost.load(std::sync::atomic::Ordering::SeqCst) {
-                json!({"input_tokens": 476, "output_tokens": 70})
-            } else {
-                json!({"cost": 0.000019992, "input_tokens": 476, "output_tokens": 70})
-            };
-            Ok(CompletionReply::SystemOne(
-                serde_json::from_value(json!({
-                    "answers": {
-                        "is_bug": {"noul": 0.96, "type": "noul"},
-                        "team": {"choice": "payments", "confidence": 0.75, "type": "choice",
-                                 "probabilities": {"account": 0, "frontend": 0.16, "payments": 0.84}},
-                        "urgency": {"confidence": 0.99, "score": 1.99, "type": "score",
-                                    "legend": {"0": "later", "1": "this week", "2": "now"},
-                                    "probabilities": {"0": 0, "1": 0.01, "2": 0.99}}
-                    },
-                    "id": "gen-dec-1789738314-X5e5eKGQdvR9rblyX250",
-                    "model": "typesafe/jev-1.14-20261014",
-                    "provider": "TypeSafe",
-                    "usage": usage
-                }))
-                .unwrap(),
-            ))
-        }
-    }
-
-    /// OpenRouter's decision models reach `decide` through what discovery
-    /// declared: selected by id, sent over System One to the Decisions API on
-    /// the workspace key, answered with typed answers, and listed with their
-    /// price on every surface that shows decision offers.
-    /// A workspace with OpenRouter's decision models listed, its System One
-    /// requests recorded.
-    async fn openrouter_decisions() -> (Orchestrator, Arc<OpenRouterDecisions>) {
-        let mut orch = crate::orchestrator::models::tests::bare_orchestrator().await;
-        let recorder = Arc::new(OpenRouterDecisions::default());
-        orch.models_runtime = ModelRuntime {
-            complete: recorder.clone(),
-            ..orch.models_runtime.clone()
-        };
-        crate::backends::retention::fixtures::install_openrouter(&orch);
-        orch.seed_model_catalog_for_test(cairn_models::types::catalog::ProviderModelCatalog {
-            backend: "openrouter".into(),
-            models: crate::backends::openrouter::decode_decision_models(include_str!(
-                "../backends/openrouter/testdata/decisions_models.json"
-            ))
-            .unwrap(),
-            options: Vec::new(),
-            refreshed_at: Some(1_790_000_000),
-            error: None,
-        });
-        (orch, recorder)
-    }
-
-    /// The three questions the scripted System One reply answers.
-    fn triage() -> Value {
-        json!([
-            {"name": "is_bug", "type": "predicate", "instructions": "Is this a defect?"},
-            {"name": "team", "type": "choice", "instructions": "Which team?",
-             "options": [{"value": "account"}, {"value": "frontend"}, {"value": "payments"}]},
-            {"name": "urgency", "type": "score", "instructions": "How urgent?",
-             "levels": [{"label": "later"}, {"label": "this week"}, {"label": "now"}]}
-        ])
-    }
-
-    /// Jev on OpenRouter asked [`triage`], held to `requirements`.
-    fn jev(requirements: Requirements) -> DecideRequest {
-        DecideRequest {
-            requirements,
-            ..named_request(Some("openrouter/typesafe/jev-1.14"), triage())
-        }
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn a_zero_retention_decision_on_openrouter_carries_zdr_and_says_how_it_was_kept() {
         use crate::backends::retention::fixtures::zdr_list;
@@ -1176,7 +1186,6 @@ pub(crate) mod tests {
         assert_eq!(body["cost"], json!(0.000019992));
         assert_eq!(body["costSource"], "provider");
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn a_model_without_a_zero_retention_endpoint_is_refused_before_any_request() {
         use crate::backends::retention::fixtures::{unreadable_zdr_list, zdr_list};
@@ -1212,7 +1221,6 @@ pub(crate) mod tests {
         assert!(refused.contains("could not be read"), "{refused}");
         assert!(recorder.sent.lock().unwrap().is_empty(), "nothing was sent");
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn the_workspace_setting_requires_zero_retention_of_a_decision_that_says_nothing() {
         use crate::backends::retention::fixtures::{require_zdr_of_openrouter, zdr_list};
@@ -1248,7 +1256,6 @@ pub(crate) mod tests {
             json!({"zdr": true})
         );
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn a_decision_whose_provider_reports_no_cost_is_priced_from_the_catalog() {
         let (orch, recorder) = openrouter_decisions().await;
@@ -1265,7 +1272,6 @@ pub(crate) mod tests {
         assert!((cost - 476.0 * 0.042e-6).abs() < 1e-12, "{cost}");
         assert_eq!(body["costSource"], "catalog");
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn a_hosted_custom_provider_refuses_zero_retention_unless_the_operator_declares_it() {
         let (orch, server, key) = workspace_with_server(
@@ -1303,76 +1309,6 @@ pub(crate) mod tests {
         );
         assert_eq!(server.calls(), 1);
     }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn an_openrouter_decision_model_is_selected_by_id_and_answers_over_system_one() {
-        let (orch, recorder) = openrouter_decisions().await;
-
-        let request = named_request(Some("openrouter/typesafe/jev-1.14"), triage());
-        let outcome = orch.decide_named(None, request).await.unwrap();
-        assert_eq!(
-            outcome.offer,
-            OfferView {
-                provider: "openrouter".into(),
-                model: "typesafe/jev-1.14".into(),
-                measured_by: MeasuredBy::Native,
-                wire: Wire::SystemOne,
-            }
-        );
-        let body = serde_json::to_value(&outcome).unwrap();
-        assert_eq!(body["cost"], json!(0.000019992));
-        assert_eq!(body["inputTokens"], 476);
-        assert_eq!(body["model"], "typesafe/jev-1.14-20261014");
-        assert_eq!(body["offer"]["wire"], "systemone");
-        let picks: Vec<_> = outcome
-            .decision
-            .answers
-            .iter()
-            .map(|answer| (answer.pick().unwrap(), answer.confidence().is_some()))
-            .collect();
-        assert_eq!(
-            picks,
-            vec![("yes", true), ("payments", true), ("now", true)]
-        );
-
-        let sent = recorder.sent.lock().unwrap().clone();
-        assert_eq!(sent.len(), 1, "a native offer is never probed");
-        let (url, headers, sent_body) = &sent[0];
-        assert_eq!(url, "https://openrouter.ai/api/alpha/decisions");
-        assert!(headers
-            .iter()
-            .any(|(name, value)| name.eq_ignore_ascii_case("authorization")
-                && value == "Bearer sk-or-test"));
-        assert_eq!(sent_body["model"], "typesafe/jev-1.14");
-        assert_eq!(sent_body["questions"]["is_bug"]["type"], "noul");
-
-        let request = crate::mcp::types::McpCallbackRequest {
-            answer_bound_ms: None,
-            thread_id: None,
-            cwd: "/tmp".to_string(),
-            run_id: None,
-            tool: "read".to_string(),
-            payload: json!({}),
-            tool_use_id: None,
-            origin: None,
-        };
-        let read = |uri: &'static str| {
-            let orch = orch.clone();
-            let request = request.clone();
-            async move { crate::resources::read_cairn_resource(&orch, &request, uri).await }
-        };
-        let page = read("cairn://models/decide").await;
-        assert!(
-            page.contains("`typesafe/jev-1.14` on `openrouter` — measured by native"),
-            "{page}"
-        );
-        let catalog = read("cairn://models/catalog?provider=openrouter&serves=decide").await;
-        assert!(catalog.contains("typesafe/jev-1.14"), "{catalog}");
-        assert!(catalog.contains("~typesafe/jev-latest"), "{catalog}");
-        assert!(catalog.contains("in $0.042/M"), "{catalog}");
-        assert!(catalog.contains("in $0.1/M"), "{catalog}");
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn a_model_that_cannot_decide_is_refused_naming_the_offers_that_can() {
         let (orch, server, key) = workspace_with_chat_server_keyed().await;
@@ -1401,7 +1337,6 @@ pub(crate) mod tests {
         );
         assert_eq!(server.calls(), 0, "nothing was asked of any provider");
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn the_door_never_chooses_a_model() {
         let (orch, server, key) = workspace_with_chat_server_keyed().await;
@@ -1426,7 +1361,6 @@ pub(crate) mod tests {
         }
         assert_eq!(server.calls(), 0);
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn an_unknown_model_is_refused_and_never_answered_by_another() {
         let (orch, server, key) = workspace_with_chat_server_keyed().await;
@@ -1453,7 +1387,6 @@ pub(crate) mod tests {
         assert!(refused.contains("'qwen3'"), "{refused}");
         assert_eq!(server.calls(), 0);
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn malformed_requests_are_refused_before_anything_is_asked() {
         let (orch, server, _) = workspace_with_chat_server_keyed().await;
@@ -1469,7 +1402,6 @@ pub(crate) mod tests {
         .is_err());
         assert_eq!(server.calls(), 0);
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn a_recipe_node_naming_an_unserved_model_is_told_what_does_serve() {
         let (orch, server, key) = workspace_with_chat_server_keyed().await;
@@ -1497,7 +1429,6 @@ pub(crate) mod tests {
         );
         assert_eq!(server.calls(), 0);
     }
-
     async fn workspace_with_chat_server_keyed() -> (Orchestrator, Arc<Scripted>, String) {
         workspace_with_server(
             CustomProtocol::OpenAiChatCompletions,
@@ -1507,11 +1438,9 @@ pub(crate) mod tests {
         )
         .await
     }
-
     fn decision_recipe(options: &[String]) -> Recipe {
         decision_recipe_naming(options, None)
     }
-
     /// A one-decision recipe whose node's allotment is `model` alone, or none.
     fn decision_recipe_naming(options: &[String], model: Option<&str>) -> Recipe {
         let options = options
@@ -1553,11 +1482,9 @@ edges:
             .unwrap()
             .into_recipe(None, None)
     }
-
     fn yes_no() -> Recipe {
         decision_recipe(&["yes".into(), "no".into()])
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn the_workspace_decision_default_answers_only_a_node_that_names_no_model() {
         use crate::models::UpdateSettings;
@@ -1611,7 +1538,6 @@ edges:
         assert!(note.message.contains("qwen3 on"), "{}", note.message);
         assert_eq!(server.calls(), 0, "nothing was probed");
     }
-
     fn create(orch: &Orchestrator, recipe: Recipe) -> Result<Recipe, String> {
         orch.create_recipe(CreateRecipe {
             name: recipe.name,
@@ -1624,7 +1550,6 @@ edges:
             edges: Some(recipe.edges),
         })
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn a_chat_server_without_logprobs_is_refused_before_any_execution_and_then_not_offered() {
         let (orch, server) = workspace_with_chat_server(vec![without_logprobs()]).await;
@@ -1663,7 +1588,6 @@ edges:
         );
         assert_eq!(server.calls(), 1);
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn a_chat_server_seen_to_answer_is_admitted_for_what_logprobs_can_ask() {
         let (orch, server) = workspace_with_chat_server(vec![with_logprobs()]).await;
@@ -1730,10 +1654,9 @@ edges:
         // The saved recipe still loads, so it stays editable.
         assert!(orch.get_recipe(&saved.id, None).unwrap().is_some());
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn the_decision_inputs_change_with_the_setting_and_the_catalog_and_only_then() {
-        let orch = crate::orchestrator::models::tests::bare_orchestrator().await;
+        let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
         let bare = orch.decision_inputs(None).unwrap();
         assert_eq!(
             orch.decision_inputs(None).unwrap(),

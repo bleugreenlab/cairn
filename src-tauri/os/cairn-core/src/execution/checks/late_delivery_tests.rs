@@ -40,6 +40,7 @@ async fn orchestrator_with_recipient(temp: &TempDir) -> Orchestrator {
         Arc::new(DbState::new(Arc::new(local), search)),
         Arc::new(TestServicesBuilder::new().build()),
         temp.path().to_path_buf(),
+        crate::resource_support::testing::port(),
     )
     .build()
 }

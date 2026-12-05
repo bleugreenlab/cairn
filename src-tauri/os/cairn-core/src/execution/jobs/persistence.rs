@@ -23,7 +23,7 @@ fn session_from_row(row: &cairn_db::turso::Row) -> DbResult<Session> {
     })
 }
 
-pub(crate) async fn load_job_conn(
+pub async fn load_job_conn(
     conn: &crate::storage::TrackedConnection,
     job_id: &str,
 ) -> DbResult<Option<DbJob>> {
@@ -35,7 +35,7 @@ pub(crate) async fn load_job_conn(
         .transpose()
 }
 
-pub(super) async fn load_job(
+pub async fn load_job(
     db: Arc<LocalDb>,
     job_id: String,
     context: &'static str,
@@ -446,7 +446,7 @@ pub(super) async fn load_last_event_time_for_session(
 /// only after its issue has been resolved for at least the history window. So
 /// an archived session reads as cold, as it is, rather than as one that never
 /// talked to its provider.
-pub(super) async fn load_last_provider_request_for_session(
+pub async fn load_last_provider_request_for_session(
     db: Arc<LocalDb>,
     session_id: String,
 ) -> Result<Option<LastProviderRequest>, String> {
@@ -492,8 +492,8 @@ pub(super) async fn load_last_provider_request_for_session(
 
 /// The most recent request a session's own conversation made to its provider.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct LastProviderRequest {
-    pub(super) at: i64,
+pub struct LastProviderRequest {
+    pub at: i64,
     /// The account the request ran on, when its run recorded one.
     pub(super) account_id: Option<String>,
 }
@@ -1493,6 +1493,7 @@ mod child_agent_snapshot_tests {
             Arc::new(DbState::new(db.clone(), search)),
             Arc::new(TestServicesBuilder::new().build()),
             config_dir,
+            crate::resource_support::testing::port(),
         )
         .build();
         for sql in [

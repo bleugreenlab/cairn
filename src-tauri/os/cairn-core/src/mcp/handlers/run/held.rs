@@ -86,12 +86,12 @@ pub(crate) struct Hold<'a> {
 
 /// A delta that was held rather than published, and how well it is held.
 #[derive(Debug)]
-pub(crate) struct HeldDelta {
+pub struct HeldDelta {
     pub(crate) delta_commit: String,
     pub(crate) branch: String,
     pub(crate) error: String,
     /// The ref keeping the commit alive, or why writing it failed.
-    pub(crate) reference: Result<String, String>,
+    pub reference: Result<String, String>,
     /// Whether the row scheduling republication was written, or why not.
     pub(crate) recorded: Result<(), String>,
 }
@@ -399,7 +399,7 @@ async fn record_retry(db: &LocalDb, attempt_id: &str, error: &str) {
 
 /// One held delta a drain dealt with.
 #[derive(Debug)]
-pub(crate) enum Drained {
+pub enum Drained {
     /// Landed on the branch. Its remaining publication rungs (export check,
     /// origin push, dev instances, cloud pack) are climbed by
     /// [`settle_drained`] once the store lock is released.
@@ -410,7 +410,7 @@ pub(crate) enum Drained {
 }
 
 #[derive(Debug)]
-pub(crate) struct LandedHeld {
+pub struct LandedHeld {
     row: HeldRow,
     head: String,
     export: Result<(), String>,
@@ -868,7 +868,7 @@ async fn settle_landed(
 /// What a commit barrier outside a batch (a PR artifact action) did about the
 /// branch's held deltas.
 #[derive(Debug)]
-pub(crate) struct PrBarrier {
+pub struct PrBarrier {
     pub(crate) notes: Vec<String>,
     /// What is still held afterwards. `Err` when that could not be read, which
     /// a merge treats as held.
@@ -877,7 +877,7 @@ pub(crate) struct PrBarrier {
 
 impl PrBarrier {
     /// Prefix an action's reply with what the barrier published.
-    pub(crate) fn prefix(&self, reply: String) -> String {
+    pub fn prefix(&self, reply: String) -> String {
         if self.notes.is_empty() {
             return reply;
         }
@@ -886,7 +886,7 @@ impl PrBarrier {
 
     /// Append a warning to a reply when the branch still holds an unpublished
     /// commit, so a saved PR artifact cannot read as presenting all the work.
-    pub(crate) fn warn_if_held(&self, reply: String) -> String {
+    pub fn warn_if_held(&self, reply: String) -> String {
         match &self.still_held {
             Ok(rows) if !rows.is_empty() => format!(
                 "{reply}\n\n⚠️ This branch still holds {} that has not been published to it, so \
@@ -1073,7 +1073,7 @@ async fn commit_barrier(
 }
 
 /// [`pr_commit_barrier`] for the branch a job commits to.
-pub(crate) async fn job_commit_barrier(orch: &Orchestrator, job_id: &str) -> PrBarrier {
+pub async fn job_commit_barrier(orch: &Orchestrator, job_id: &str) -> PrBarrier {
     let located = async {
         let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
             .await
@@ -1178,6 +1178,7 @@ mod tests {
             std::sync::Arc::new(crate::db::DbState::new(std::sync::Arc::new(db), search)),
             std::sync::Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
+            crate::resource_support::testing::port(),
         )
         .build();
 

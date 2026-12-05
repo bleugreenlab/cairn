@@ -582,7 +582,13 @@ fn test_orchestrator_with_services(
         Arc::new(db),
         Arc::new(SearchIndex::open_or_create(index_path).unwrap()),
     ));
-    Orchestrator::builder(db_state, Arc::new(services), config_dir).build()
+    Orchestrator::builder(
+        db_state,
+        Arc::new(services),
+        config_dir,
+        crate::resource_support::testing::port(),
+    )
+    .build()
 }
 
 /// A run for `job_id`, so a delivery to it persists a direct message rather

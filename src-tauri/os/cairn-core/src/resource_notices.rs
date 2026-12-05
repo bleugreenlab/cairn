@@ -68,7 +68,7 @@ async fn project_id(orch: &Orchestrator, project: &str) -> Result<String, String
 }
 
 /// Set or clear only this author's notice. Preview performs the same validation without writing.
-pub(crate) async fn set(
+pub async fn set(
     orch: &Orchestrator,
     project: &str,
     resource: &str,
@@ -234,7 +234,7 @@ fn display(result: Result<String, String>) -> String {
 }
 
 /// Render exact notices and the single supported project rebase pattern.
-pub(crate) async fn render_for(orch: &Orchestrator, resource: &str) -> String {
+pub async fn render_for(orch: &Orchestrator, resource: &str) -> String {
     if !canonical(resource) {
         return display(Err("notice read requires a canonical resource URI".into()));
     }
@@ -242,7 +242,7 @@ pub(crate) async fn render_for(orch: &Orchestrator, resource: &str) -> String {
 }
 
 /// List live project and installation-global notices without counting a display.
-pub(crate) async fn render_project(orch: &Orchestrator, project: &str) -> String {
+pub async fn render_project(orch: &Orchestrator, project: &str) -> String {
     display(render(orch, Some(project), None).await)
 }
 
@@ -256,7 +256,7 @@ pub(crate) async fn render_for_job(orch: &Orchestrator, db: &LocalDb, job_id: &s
 
 /// Attach the same live instruction a machine's page carries to every named
 /// placement refusal. Called after placement releases its locks.
-pub(crate) async fn annotate_refusal(
+pub async fn annotate_refusal(
     orch: &Orchestrator,
     outcome: &mut cairn_common::executor_protocol::CellOutcome,
 ) {
@@ -280,7 +280,7 @@ pub(crate) async fn annotate_refusal(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::execution::gates::sweep::tests::{env, resolve_issue};
+    use crate::execution::gates::sweep::testing::{env, resolve_issue};
     use serde_json::json;
 
     #[test]

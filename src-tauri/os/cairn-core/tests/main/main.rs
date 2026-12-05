@@ -13,6 +13,18 @@ compile_error!(
 
 mod common;
 
+/// What this binary's fixtures answer resources through: nothing. A cairn-core
+/// test that reaches the resource surface panics naming where it belongs.
+pub fn resource_port(
+) -> std::sync::Arc<dyn cairn_core::internal::resource_support::port::ResourcePort> {
+    cairn_core::internal::resource_support::testing::port()
+}
+
+/// The tests `test_litter` runs in a child: this one serves the executor
+/// callback socket.
+#[cfg(unix)]
+pub const LITTER_PROBES: &[&str] = &["effects_checkpoint_loop::rerun_rejects_non_checkpoint"];
+
 // Seal this binary away from every live Cairn home before any test runs (see
 // `cairn_common::test_seal`), handing the provisioned `tursodb` across first,
 // because the seal moves the homes its cache is found under.
@@ -33,10 +45,7 @@ ctor::declarative::ctor! {
 mod account;
 mod accumulator;
 mod action_runs;
-mod artifact_confirm_authority;
-mod artifact_revision_delivery;
 mod artifact_seen;
-mod authority_protected_document;
 #[cfg(unix)]
 mod batch_relay_reconnect;
 mod concurrent_job_launch;
@@ -44,7 +53,7 @@ mod condition;
 mod config_scope;
 mod continue_job_queue;
 mod coordinator_attention;
-mod ctx_self_lifecycle;
+mod coordinator_attention_fixtures;
 mod disclosure_remediation;
 mod effects_checkpoint;
 mod effects_checkpoint_loop;
@@ -53,14 +62,13 @@ mod execution_dag;
 mod execution_job_creation;
 mod execution_lock;
 mod execution_supersession;
+mod execution_supersession_fixtures;
 mod executor_offer_lifecycle;
 mod github_credentials;
-mod grant_revocation;
 mod issue_outcome;
 mod issue_status_resolution;
 mod issues;
 mod job_continue_recovery;
-mod operator_compact;
 mod repeat_reads;
 // Linux-only: it pins the feature choice behind the Linux Secret Service
 // backend, and no other platform's keychain has a runtime to nest inside.
@@ -70,46 +78,35 @@ mod lane_capabilities;
 #[cfg(unix)]
 mod launch_credentials;
 mod lifecycle_stop;
-mod mcp_attachment_resources;
-mod mcp_config_resources;
-mod mcp_file_changes;
-mod mcp_issue_resources;
-mod mcp_node_permission_answer;
 mod mcp_node_question_answer;
-mod mcp_openrouter_suspend;
-mod mcp_pr_action_dispatch;
-mod mcp_registry_fence;
+mod mcp_node_question_answer_fixtures;
 mod mcp_run_execution;
-mod mcp_skill_resources;
-mod multi_recipient_messages;
-mod node_scratch_acceptance;
+mod mcp_run_execution_fixtures;
+mod node_scratch_acceptance_fixtures;
 mod pr_actions;
+mod pr_actions_fixtures;
 mod project_prs;
 mod projects;
 mod prompt_resume_event;
 mod provider_limit_holds;
 mod question_late_answer_resume;
+mod question_late_answer_resume_fixtures;
 mod queued_direct_messages;
+mod queued_direct_messages_fixtures;
 mod read_fence_grep_parity;
 mod run_fence_suspend_resume;
-mod run_ownership_fence;
 mod runs;
 mod runtime;
 mod secret_crossings;
+mod secret_crossings_fixtures;
 mod source_structure;
-mod stack_headroom;
 mod stale_run_reaper;
 mod synthetic_continuation_event;
 mod tenet_ruling_import;
-mod terminal_exit_wakes;
+mod tenet_ruling_import_fixtures;
 #[cfg(unix)]
 mod test_litter;
-mod thread_db_resources;
-mod thread_db_rows;
 mod thread_dormancy;
-mod thread_record_lifecycle;
-mod thread_task_resources;
 mod todos;
 mod transitions;
 mod watch_attention;
-mod write_home_relative_batch;

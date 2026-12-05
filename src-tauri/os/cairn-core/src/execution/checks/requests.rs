@@ -40,7 +40,7 @@ pub(crate) use planned::{
     record_planned_fold, retire_settled_requests, supersede_planned_check_request, WriteLanePhase,
 };
 
-pub(crate) enum CheckRequestInput {
+pub enum CheckRequestInput {
     Requested(Box<CheckRequestSpec>),
     Planned {
         key: String,
@@ -70,7 +70,7 @@ pub(crate) fn this_runner() -> String {
 
 /// One `check_requests` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CheckRequestRow {
+pub struct CheckRequestRow {
     pub id: String,
     pub project_id: String,
     pub suite: String,
@@ -144,11 +144,11 @@ impl CheckRequestRow {
     }
 
     /// The request's canonical address.
-    pub(crate) fn uri(&self, project_key: &str) -> String {
+    pub fn uri(&self, project_key: &str) -> String {
         request_uri(project_key, self.number)
     }
 
-    pub(crate) fn is_open(&self) -> bool {
+    pub fn is_open(&self) -> bool {
         matches!(
             self.state.as_str(),
             "accepted" | "queued" | "granted" | "running"
@@ -186,7 +186,7 @@ fn stored_placement(placement: &CheckPlacementOverride) -> String {
     rename_all_fields = "camelCase",
     tag = "state"
 )]
-pub(crate) enum CheckRequestAnswer {
+pub enum CheckRequestAnswer {
     Queued {
         diagnostic: String,
     },
@@ -250,7 +250,7 @@ pub(crate) enum CheckRequestAnswer {
 
 impl CheckRequestAnswer {
     /// The answer a settled row recorded, when it recorded one.
-    pub(crate) fn of_settled(row: &CheckRequestRow) -> Option<Self> {
+    pub fn of_settled(row: &CheckRequestRow) -> Option<Self> {
         serde_json::from_str(row.outcome_json.as_deref()?).ok()
     }
 
@@ -314,7 +314,7 @@ fn answer_from_error(error: ManualCheckError) -> CheckRequestAnswer {
 
 /// What a requester asks for.
 #[derive(Debug, Clone)]
-pub(crate) struct CheckRequestSpec {
+pub struct CheckRequestSpec {
     pub consumer: super::CheckConsumer,
     pub priority: cairn_common::wire_vocabulary::CellPriority,
     pub project_id: String,
@@ -336,7 +336,7 @@ pub(crate) struct CheckRequestSpec {
 
 /// A filed request, as its requester is answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct FiledRequest {
+pub struct FiledRequest {
     pub id: String,
     pub uri: String,
     pub suite: String,
@@ -345,12 +345,12 @@ pub(crate) struct FiledRequest {
 }
 
 /// The canonical address of a check request, by its number.
-pub(crate) fn request_uri(project_key: &str, number: u64) -> String {
+pub fn request_uri(project_key: &str, number: u64) -> String {
     cairn_uri::build_project_check_request_uri(project_key, number)
 }
 
 /// The exact `run` item that waits for a request to settle with its verdict.
-pub(crate) fn wait_line(uri: &str) -> String {
+pub fn wait_line(uri: &str) -> String {
     format!("run({{commands:[{{waitFor:{{kind:\"checks\",ref:\"{uri}\",on:\"verdict\"}}}}]}})")
 }
 
@@ -359,16 +359,13 @@ fn now_ms() -> i64 {
 }
 
 /// The database a project's requests live in.
-pub(crate) async fn request_db(
-    orch: &Orchestrator,
-    project_id: &str,
-) -> Result<Arc<LocalDb>, String> {
+pub async fn request_db(orch: &Orchestrator, project_id: &str) -> Result<Arc<LocalDb>, String> {
     crate::execution::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| error.to_string())
 }
 
-pub(crate) async fn load_request(
+pub async fn load_request(
     db: &LocalDb,
     project_id: &str,
     id: &str,
@@ -385,7 +382,7 @@ pub(crate) async fn load_request(
 /// The request an address segment names: its number within the project, or a
 /// legacy storage id, which `legacy` reports so the reply can name the
 /// mapping.
-pub(crate) async fn load_request_by_segment(
+pub async fn load_request_by_segment(
     db: &LocalDb,
     project_id: &str,
     segment: &str,
@@ -412,7 +409,7 @@ async fn load_request_by_id(db: &LocalDb, id: &str) -> Result<Option<CheckReques
 
 /// The requests a node filed, open first, then the most recently settled,
 /// from whichever database (private or a team replica) holds them.
-pub(crate) async fn requests_of_requester(
+pub async fn requests_of_requester(
     orch: &Orchestrator,
     requester_job_id: &str,
     settled_limit: usize,
@@ -428,7 +425,7 @@ pub(crate) async fn requests_of_requester(
 /// one answer to "what does `<job>/checks/requests` hold": its read renders
 /// it and a `checks` wait `on:"settled"` at that address arms on it, so the
 /// two cannot disagree about what is open.
-pub(crate) async fn open_requests_of_requester(
+pub async fn open_requests_of_requester(
     orch: &Orchestrator,
     requester_job_id: &str,
 ) -> Result<Vec<CheckRequestRow>, String> {
@@ -525,7 +522,7 @@ pub(crate) async fn open_cadence_requests_of_issue(
 /// Open requests this runner drives that are pinned to a machine, oldest
 /// first, each with the database it lives in: what waits on the runner for
 /// that machine, which the machine's own queue never shows.
-pub(crate) async fn requests_pinned_to(
+pub async fn requests_pinned_to(
     orch: &Orchestrator,
     executor_name: &str,
 ) -> Result<Vec<(Arc<LocalDb>, CheckRequestRow)>, String> {
@@ -560,7 +557,7 @@ pub(crate) async fn requests_pinned_to(
 /// managed branch is prepared once, by the driver. An open request from the
 /// same requester for the same suite, revision, placement and commit is
 /// returned instead of a second one.
-pub(crate) async fn file_check_request(
+pub async fn file_check_request(
     orch: &Orchestrator,
     input: impl Into<CheckRequestInput>,
 ) -> Result<FiledRequest, String> {
@@ -627,7 +624,7 @@ pub(crate) async fn accepted_revision(
 /// Why a check request from a thread that names no revision is refused: only
 /// when no base branch could be read to stand in for it (the agent path files
 /// one on the base, see `dispatch::checks`).
-pub(crate) const THREAD_REQUEST_NEEDS_A_REVISION: &str = "Nothing was filed: a thread has no \
+pub const THREAD_REQUEST_NEEDS_A_REVISION: &str = "Nothing was filed: a thread has no \
      branch of its own, so a check request filed from one has no head to judge and must name \
      the revision it is about. Add revision to the payload, a branch name (`main`), a commit id, \
      or a node URI (`cairn://p/PROJECT/ISSUE/EXEC/NODE`): \
@@ -636,14 +633,14 @@ pub(crate) const THREAD_REQUEST_NEEDS_A_REVISION: &str = "Nothing was filed: a t
 
 /// What an accepted request is about, as far as acceptance can tell.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Coordinate {
+pub enum Coordinate {
     /// The commit it judges, captured at acceptance.
     Commit(String),
     /// A named managed branch, resolved when the driver prepares it.
     Unresolved,
 }
 
-pub(crate) struct Accepted {
+pub struct Accepted {
     pub id: String,
     /// The number the row took when it was inserted: its address.
     pub number: u64,
@@ -685,7 +682,7 @@ pub(crate) fn open_key(spec: &CheckRequestSpec, suite: &str, coordinate: &Coordi
 /// Insert the request, or join the open one with the same identity. One
 /// statement decides which: the unique `open_key` makes two racing filings
 /// one row, and a settled row has released its key.
-pub(crate) async fn accept(
+pub async fn accept(
     db: &LocalDb,
     spec: &CheckRequestSpec,
     suite: &str,
@@ -816,7 +813,7 @@ static SETTLED: LazyLock<tokio::sync::watch::Sender<u64>> =
     LazyLock::new(|| tokio::sync::watch::channel(0).0);
 
 /// A receiver that changes whenever any request settles.
-pub(crate) fn subscribe_settlements() -> tokio::sync::watch::Receiver<u64> {
+pub fn subscribe_settlements() -> tokio::sync::watch::Receiver<u64> {
     SETTLED.subscribe()
 }
 
@@ -1371,7 +1368,7 @@ pub(crate) async fn record_progress(
 }
 
 /// Write a request's terminal answer once, then wake everything waiting on it.
-async fn settle(
+pub async fn settle(
     orch: &Orchestrator,
     db: &LocalDb,
     row: &CheckRequestRow,
@@ -1474,7 +1471,7 @@ fn cancelled_answer(row: &CheckRequestRow, by: &str) -> CheckRequestAnswer {
 /// still honours it. A request not yet submitted settles at once; a queued or
 /// running one has its physical lane withdrawn or stopped, and settles as
 /// cancelled when its driver hears so, never as passed.
-pub(crate) async fn cancel_check_request(
+pub async fn cancel_check_request(
     orch: &Orchestrator,
     db: &LocalDb,
     row: &CheckRequestRow,
@@ -1865,7 +1862,7 @@ async fn rearm(orch: &Orchestrator, db: &Arc<LocalDb>, row: CheckRequestRow) {
 // --- reading -------------------------------------------------------------------
 
 /// A request's answer: its settled one, or where it stands while open.
-pub(crate) async fn request_answer(
+pub async fn request_answer(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
     row: &CheckRequestRow,
@@ -1968,7 +1965,7 @@ pub(crate) async fn request_answer(
 }
 
 /// The settled answer in a few words, never `passed` for a non-verdict.
-pub(crate) fn verdict_words(answer: &CheckRequestAnswer) -> String {
+pub fn verdict_words(answer: &CheckRequestAnswer) -> String {
     use CheckRequestAnswer as A;
     match answer {
         A::Complete { result } => {
@@ -2000,7 +1997,7 @@ pub(crate) fn verdict_words(answer: &CheckRequestAnswer) -> String {
 
 /// A request's state as one short clause: `queued since 09:01Z, pinned to
 /// bgsrv-ub; bgsrv-ub declined it 3 times, latest: …`.
-pub(crate) fn standing(row: &CheckRequestRow) -> String {
+pub fn standing(row: &CheckRequestRow) -> String {
     match row.state.as_str() {
         "accepted" => format!("resolving its revision since {}", clock(row.accepted_at_ms)),
         "queued" => {
@@ -2056,7 +2053,7 @@ pub(crate) fn standing(row: &CheckRequestRow) -> String {
 
 /// The JSON a request reads as with `?format=json`: its row's facts and the
 /// `observation` shape `cairn check watch` renders.
-pub(crate) async fn request_value(
+pub async fn request_value(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
     project_key: &str,
@@ -2083,3 +2080,185 @@ pub(crate) async fn request_value(
 #[cfg(test)]
 #[path = "requests_tests.rs"]
 mod tests;
+
+/// Fixtures these tests share with the resource-surface tests in cairn-resources.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing {
+    use super::*;
+
+    pub const NODE_URI: &str = "cairn://p/proj/7/1/builder";
+
+    pub const SUBJECT_JOB: &str = "j";
+
+    pub fn spec(suite: &str, revision: Option<&str>) -> CheckRequestSpec {
+        CheckRequestSpec {
+            consumer: super::super::CheckConsumer::Requested,
+            cadence: Some("requested"),
+            priority: cairn_common::wire_vocabulary::CellPriority::ReviewCheck,
+            project_id: "p".into(),
+            project_key: "proj".into(),
+            suite: suite.into(),
+            revision: revision.map(str::to_string),
+            subject_job_id: SUBJECT_JOB.into(),
+            placement: None,
+            retry: false,
+            requester_ref: NODE_URI.into(),
+            requester_job_id: Some(SUBJECT_JOB.into()),
+        }
+    }
+
+    pub async fn row(orch: &Orchestrator, id: &str) -> CheckRequestRow {
+        load_request(&orch.db.local, "p", id)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    pub async fn answer(orch: &Orchestrator, id: &str) -> serde_json::Value {
+        let row = row(orch, id).await;
+        serde_json::to_value(
+            request_answer(orch, orch.db.local.clone(), &row)
+                .await
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    pub async fn row_fixture() -> (tempfile::TempDir, Orchestrator) {
+        let db = crate::storage::migrated_test_db("check-request-rows.db").await;
+        db.execute_script(
+            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
+             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
+               VALUES('p','w','P','proj','/unused',1,1),('q','w','Q','other','/unused',1,1);
+             INSERT INTO jobs(id,project_id,status,created_at,updated_at) VALUES('j','p','running',1,1),('x','p','running',1,1);
+             INSERT INTO check_result_observations(id,project_id,commit_sha,tree_hash,check_name,input_hash,environment_fingerprint,exit_code,verdict,complete,reusable,parser_version,result_schema_version,ran_at,duration_ms,cadence,output_tail,public_handle,verdict_result_json)
+               VALUES('source','p','source-commit','source-tree','rust-tests','input','env',0,'passed',1,1,1,1,1,1,'manual','source output','source-public',
+                 '{\"parser\":\"nextest\",\"complete\":true,\"selection\":\"fast\",\"passed\":9,\"failed\":0,\"skipped\":0,\"deferred\":3,\"failures\":[]}');",
+        )
+        .await
+        .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let search = std::sync::Arc::new(
+            crate::storage::SearchIndex::open_or_create(root.path().join("search")).unwrap(),
+        );
+        let orch = Orchestrator::builder(
+            std::sync::Arc::new(crate::db::DbState::new(std::sync::Arc::new(db), search)),
+            std::sync::Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
+            root.path().to_path_buf(),
+            crate::resource_support::testing::port(),
+        )
+        .build();
+        (root, orch)
+    }
+
+    /// An open request row in `state`, then `set` applied to it.
+    pub async fn insert_request(orch: &Orchestrator, state: &str, set: &str) -> String {
+        let id = uuid::Uuid::new_v4().to_string();
+        orch.db
+            .local
+            .execute(
+                "INSERT INTO check_requests(id,project_id,suite,subject_job_id,consumer,requester_ref,requester_job_id,
+                    priority,state,accepted_at_ms,state_since_ms,updated_ms)
+                 VALUES(?1,'p','rust-tests','j','requested','cairn://p/proj/7/1/builder','j','review_check',?2,1,1,1)",
+                cairn_db::turso::params![id.as_str(), state],
+            )
+            .await
+            .unwrap();
+        if !set.is_empty() {
+            orch.db
+                .local
+                .execute(
+                    format!("UPDATE check_requests SET {set} WHERE id=?1"),
+                    (id.clone(),),
+                )
+                .await
+                .unwrap();
+        }
+        // A raw insert is not a writer: give its requester the count it carries.
+        cairn_db::stored_status::jobs::seed_from_sources_for_test(&orch.db.local)
+            .await
+            .unwrap();
+        id
+    }
+
+    /// The colocated machine's answer to the one-item batch it was granted:
+    /// the item ran and exited zero.
+    pub fn passed_batch(
+        request: &crate::fleet::CellRequest,
+        header: &str,
+        generation: u64,
+    ) -> crate::fleet::CellOutcome {
+        let item = cairn_common::executor_protocol::ProcessBatchItemOutcome {
+            header: header.into(),
+            body: String::new(),
+            succeeded: true,
+            suspended: false,
+            images: Vec::new(),
+            exit_code: Some(0),
+            timed_out: false,
+            started_at_unix_ms: 1,
+            finished_at_unix_ms: 2,
+            duration_ms: 1,
+            peak_rss_bytes: None,
+            peak_process: None,
+            cpu: None,
+            granted_units: None,
+            disk_delta_bytes: None,
+            sandbox_denials: Vec::new(),
+            tracked_modifications: None,
+            environment_fingerprint: String::new(),
+            verdict_platform: None,
+            verdict_arch: None,
+            toolchain_fingerprint: None,
+            verdict_environment_hash: None,
+            stop: None,
+            build_jobs: None,
+            unrecorded_cache_checkpoint: None,
+            build_job_processes: None,
+            operator_environment: None,
+        };
+        crate::fleet::CellOutcome::Completed {
+            request_id: request.request_id.clone(),
+            attempt_id: request.attempt_id.clone(),
+            exit_code: Some(0),
+            output: serde_json::to_string(&[item]).unwrap(),
+            timed_out: false,
+            metadata: cairn_common::executor_protocol::CellExecutionMeta {
+                executor_protocol_version: None,
+                commands_exited_at_unix_ms: None,
+                warmth: None,
+                load_context: None,
+                executor_id: crate::fleet::COLOCATED_EXECUTOR_ID.into(),
+                executor_device_id: "local-device".into(),
+                executor_connection_generation: generation,
+                cell_id: "cell".into(),
+                cell_epoch: 1,
+                started_at_unix_ms: 1,
+                finished_at_unix_ms: 2,
+                duration_ms: Some(1),
+                peak_rss_bytes: None,
+                peak_physical_footprint_bytes: None,
+                peak_process: None,
+                cpu: None,
+                allocation: None,
+                disk_delta_bytes: None,
+                measurement_quality: None,
+                environment_fingerprint: String::new(),
+                verdict_platform: None,
+                verdict_arch: None,
+                verdict_environment_hash: None,
+                sandbox: None,
+                toolchain_fingerprint: None,
+                containment: None,
+                stop: None,
+                cell_origin: None,
+                test_phase: None,
+                build_job_processes: None,
+            },
+            mutation_delta: None,
+            sandbox_denials: Vec::new(),
+            tracked_modifications: None,
+            node_scratch: None,
+        }
+    }
+}

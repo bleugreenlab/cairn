@@ -41,7 +41,7 @@ pub struct JobBrowser {
 }
 
 pub const STATUS_OPEN: &str = "open";
-pub(crate) const STATUS_CLOSED: &str = "closed";
+pub const STATUS_CLOSED: &str = "closed";
 
 fn fresh_webview_label(browser_id: &str) -> String {
     format!("browser:{browser_id}:{}", uuid::Uuid::new_v4())
@@ -59,7 +59,7 @@ impl JobBrowser {
     /// Build a fresh open browser row for a scope. The browser id remains durable,
     /// while the webview label includes an opaque generation that rotates on
     /// reopen so late events from a destroyed page can be rejected.
-    pub(crate) fn new(scope: &BrowserScope, slug: &str, url: Option<String>, now: i64) -> Self {
+    pub fn new(scope: &BrowserScope, slug: &str, url: Option<String>, now: i64) -> Self {
         let id = uuid::Uuid::new_v4().to_string();
         let webview_label = fresh_webview_label(&id);
         let (job_id, project_id) = match scope {
@@ -203,7 +203,7 @@ pub async fn get_browser(db: &LocalDb, id: &str) -> Result<Option<JobBrowser>, S
     .map_err(|error| error.to_string())
 }
 
-pub(crate) async fn find_browser_by_scope_and_slug(
+pub async fn find_browser_by_scope_and_slug(
     db: &LocalDb,
     scope: BrowserScope,
     slug: &str,
@@ -246,7 +246,7 @@ pub(crate) async fn find_browser_by_scope_and_slug(
 /// can't outrank the user's active tab. When no user-activated row exists the
 /// caller falls back to the literal `default` slug — no worse than the prior
 /// always-default behavior, and self-healing the moment the user activates a tab.
-pub(crate) async fn find_most_recently_active_open_browser(
+pub async fn find_most_recently_active_open_browser(
     db: &LocalDb,
     scope: BrowserScope,
 ) -> Result<Option<JobBrowser>, String> {
@@ -541,7 +541,7 @@ pub(crate) async fn list_open_browsers_of_ended_jobs(
 /// command channel, its native webview if the desktop has one. The row is the
 /// caller's to close or delete. On hosts without a webview layer only the
 /// archive is cleared.
-pub(crate) fn release_live_browser(orch: &crate::orchestrator::Orchestrator, browser: &JobBrowser) {
+pub fn release_live_browser(orch: &crate::orchestrator::Orchestrator, browser: &JobBrowser) {
     orch.browser_network.clear(&browser.id);
     if let Some(tx) = &orch.browser_command_tx {
         let _ = tx.send(BrowserCommand::Close {
@@ -688,7 +688,7 @@ pub enum BridgeFormat {
 #[serde(rename_all = "camelCase")]
 pub struct AnnotationMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) tag: Option<String>,
+    pub tag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -696,24 +696,24 @@ pub struct AnnotationMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) aria_label: Option<String>,
+    pub aria_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) href: Option<String>,
+    pub href: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     input_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) input_name: Option<String>,
+    pub input_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     has_value: Option<bool>,
     /// A `<select>`'s option labels (capped page-side). Present so an agent can
     /// see what `select` may be given without reading the whole page.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) options: Vec<String>,
+    pub options: Vec<String>,
     /// The `<select>`'s currently selected option label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) selected: Option<String>,
+    pub selected: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) context_hint: Option<String>,
+    pub context_hint: Option<String>,
 }
 
 /// One annotation pushed host->page for rendering (and accepted as a Tauri
@@ -856,11 +856,11 @@ pub enum BridgeRequest {
 #[serde(rename_all = "camelCase")]
 pub struct InteractiveElement {
     #[serde(rename = "ref")]
-    pub(crate) ref_: String,
-    pub(crate) selector: String,
-    pub(crate) snippet: String,
+    pub ref_: String,
+    pub selector: String,
+    pub snippet: String,
     #[serde(default)]
-    pub(crate) meta: AnnotationMeta,
+    pub meta: AnnotationMeta,
 }
 
 /// One captured console entry from the page's ring buffer. `ts` is the
@@ -869,11 +869,11 @@ pub struct InteractiveElement {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConsoleEntry {
-    pub(crate) ts: i64,
-    pub(crate) level: String,
-    pub(crate) message: String,
+    pub ts: i64,
+    pub level: String,
+    pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) stack: Option<String>,
+    pub stack: Option<String>,
 }
 
 /// The result the content script posts back over IPC, parsed from the
@@ -1293,6 +1293,7 @@ mod tests {
             db,
             std::sync::Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             dir.path().to_path_buf(),
+            crate::resource_support::testing::port(),
         )
         .browser_command_tx(Some(tx))
         .build();

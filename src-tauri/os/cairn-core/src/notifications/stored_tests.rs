@@ -39,7 +39,13 @@ fn test_orchestrator(db: Arc<LocalDb>) -> Orchestrator {
         db,
         Arc::new(SearchIndex::open_or_create(root.join("search.db")).unwrap()),
     ));
-    Orchestrator::builder(state, Arc::new(TestServicesBuilder::new().build()), root).build()
+    Orchestrator::builder(
+        state,
+        Arc::new(TestServicesBuilder::new().build()),
+        root,
+        crate::resource_support::testing::port(),
+    )
+    .build()
 }
 
 async fn seeded(name: &str) -> (Arc<LocalDb>, Orchestrator) {

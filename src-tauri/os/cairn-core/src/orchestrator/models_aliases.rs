@@ -214,7 +214,7 @@ impl Orchestrator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::orchestrator::models::tests::{bare_orchestrator, seed_alias_session};
+    use crate::orchestrator::models::testing::{bare_orchestrator, seed_alias_session};
 
     async fn report(orch: &Orchestrator, name: &str, model: &str, at: i64, child: bool) {
         let child = if child { "'child'" } else { "NULL" };

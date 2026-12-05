@@ -22,7 +22,7 @@ fn now() -> i64 {
 }
 
 /// The service's job, created on first use.
-pub(crate) async fn ensure_service_job(
+pub async fn ensure_service_job(
     db: &LocalDb,
     project_id: &str,
     owner: &ServiceOwner,
@@ -83,11 +83,7 @@ pub(crate) async fn ensure_service_job(
 }
 
 /// A new live run under the service's job.
-pub(crate) async fn mint_run(
-    db: &LocalDb,
-    project_id: &str,
-    job_id: &str,
-) -> Result<String, String> {
+pub async fn mint_run(db: &LocalDb, project_id: &str, job_id: &str) -> Result<String, String> {
     let run_id = ids::mint_child(job_id);
     let noted_job = job_id;
     let (project_id, job_id, id) = (project_id.to_string(), job_id.to_string(), run_id.clone());

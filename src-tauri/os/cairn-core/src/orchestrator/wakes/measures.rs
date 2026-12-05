@@ -163,7 +163,7 @@ pub async fn validate_measure_sql(
     if source != APP_DB_SOURCE {
         return crate::search::validate_sql(&statement);
     }
-    crate::resources::sql_policy::validate_read_only_sql(&statement)?;
+    crate::resource_support::sql_policy::validate_read_only_sql(&statement)?;
     orch.db
         .local
         .read_ad_hoc(
@@ -587,7 +587,7 @@ async fn run_measure_read(
     request: &McpCallbackRequest,
     uri: &str,
 ) -> MeasureResult {
-    let rendered = crate::resources::produce_cairn_resource(orch, request, uri).await;
+    let rendered = orch.resources().produce_resource(orch, request, uri).await;
     // A SQL read that succeeds is a page of records; its refusals and failures
     // (a bound cut, a dropped table) come back as a failed segment or a line.
     if rendered.failed || rendered.natural_unit != NaturalUnit::Record {
@@ -672,6 +672,7 @@ mod tests {
             db,
             Arc::new(TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
+            crate::resource_support::testing::port(),
         )
         .build()
     }
@@ -714,64 +715,6 @@ mod tests {
         let search =
             Arc::new(SearchIndex::open_or_create(tempfile::tempdir().unwrap().keep()).unwrap());
         (Arc::new(DbState::new(Arc::new(local), search)), job_id)
-    }
-
-    async fn file(db: &LocalDb, sql: &str, issue: Option<&str>) -> WakeMeasure {
-        let now = chrono::Utc::now().timestamp();
-        create_wake_measure(
-            db,
-            "thread",
-            MeasureSpec {
-                due_at: parse_due(None, Some("1s"), now).unwrap(),
-                source: APP_DB_SOURCE.to_string(),
-                sql: sql.to_string(),
-                reason: "adoption of samples".to_string(),
-                issue_uri: issue.map(str::to_string),
-            },
-            "agent",
-        )
-        .await
-        .unwrap()
-    }
-
-    /// The system messages delivered to `job_id`, one per `measure:` push.
-    async fn delivered(db: &LocalDb, job_id: &str) -> Vec<String> {
-        let pushes = db
-            .query_opt_i64(
-                "SELECT COUNT(*) FROM attention_pushes WHERE recipient = ?1 AND key LIKE 'measure:%'",
-                (job_id.to_string(),),
-            )
-            .await
-            .unwrap()
-            .unwrap_or(0);
-        let ids = db
-            .query_all(
-                "SELECT message_id FROM message_recipients WHERE recipient_job_id = ?1",
-                (job_id.to_string(),),
-                |row| row.text(0),
-            )
-            .await
-            .unwrap();
-        assert_eq!(pushes as usize, ids.len(), "one message per push");
-        let mut contents = Vec::new();
-        for id in ids {
-            let message = crate::messages::db::get_message_by_id_async(db, &id)
-                .await
-                .unwrap()
-                .unwrap();
-            contents.push(message.content);
-        }
-        contents
-    }
-
-    async fn comments(db: &LocalDb) -> Vec<String> {
-        db.query_all(
-            "SELECT content FROM comments WHERE issue_id = 'issue-7'",
-            (),
-            |row| row.text(0),
-        )
-        .await
-        .unwrap()
     }
 
     #[tokio::test]
@@ -824,82 +767,5 @@ mod tests {
         parse_due(Some("2026-12-18"), None, now).unwrap_err();
         parse_due(Some("1970-01-12T13:46:41Z"), Some("1s"), now).unwrap_err();
         parse_due(None, None, now).unwrap_err();
-    }
-
-    /// Filed with `in:"1s"`, measurements survive a restart (a fresh
-    /// orchestrator over the same database finds them through the due index)
-    /// and each fires once: one delivers its rows and records them on its
-    /// issue, and one whose table was dropped meanwhile delivers its error.
-    #[tokio::test]
-    async fn due_measures_deliver_rows_or_their_error_and_fire_once() {
-        let (db, job_id) = fixture("measure-fire.db").await;
-        let (measure, broken) = {
-            let before_restart = orchestrator_over(db.clone());
-            (
-                file(
-                    &before_restart.db.local,
-                    "SELECT label FROM samples ORDER BY id",
-                    Some("cairn://p/p/7"),
-                )
-                .await,
-                file(&before_restart.db.local, "SELECT id FROM retired", None).await,
-            )
-        };
-        db.local.execute("DROP TABLE retired", ()).await.unwrap();
-        let orch = orchestrator_over(db.clone());
-        let first_due = measure.due_at.min(broken.due_at);
-        let last_due = measure.due_at.max(broken.due_at);
-        assert_eq!(
-            next_measure_due(&orch.db.local).await.unwrap(),
-            Some(first_due)
-        );
-        assert!(!fire_due_measures(&orch, first_due - 1).await.unwrap());
-        assert!(
-            delivered(&db.local, &job_id).await.is_empty(),
-            "not due yet"
-        );
-
-        for _ in 0..2 {
-            assert!(!fire_due_measures(&orch, last_due).await.unwrap());
-        }
-        let pushes = delivered(&db.local, &job_id).await;
-        assert_eq!(pushes.len(), 2, "{pushes:?}");
-        let push = pushes
-            .iter()
-            .find(|push| push.contains("FROM samples"))
-            .unwrap();
-        for expected in [
-            "adoption of samples",
-            "SELECT label FROM samples ORDER BY id",
-            "alpha\nbeta",
-            "Re-run: read `cairn://db?sql=",
-            "Recorded as a comment on cairn://p/p/7.",
-        ] {
-            assert!(push.contains(expected), "{expected:?} in {push}");
-        }
-        let comments = comments(&db.local).await;
-        assert_eq!(comments.len(), 1, "{comments:?}");
-        assert!(comments[0].contains("alpha\nbeta"), "{}", comments[0]);
-
-        let failed = pushes
-            .iter()
-            .find(|push| push.contains("FROM retired"))
-            .unwrap();
-        assert!(failed.contains("The query failed"), "{failed}");
-        assert!(failed.contains("no such table"), "{failed}");
-
-        let outcomes: Vec<_> = list_wake_measures(&db.local, "thread")
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|listed| (listed.id, listed.state, listed.outcome))
-            .collect();
-        for (id, outcome) in [(&measure.id, "rows"), (&broken.id, "error")] {
-            assert!(
-                outcomes.contains(&(id.clone(), "fired".into(), Some(outcome.into()))),
-                "{outcomes:?}"
-            );
-        }
-        assert_eq!(next_measure_due(&db.local).await.unwrap(), None);
     }
 }

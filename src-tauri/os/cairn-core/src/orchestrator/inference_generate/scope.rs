@@ -543,7 +543,7 @@ fn classify_change(scope: &Scope, item: &ChangeItem) -> Result<(), String> {
     let resolved = scope
         .home
         .as_deref()
-        .and_then(|home| crate::resources::resolve_home_relative_against(home, target))
+        .and_then(|home| crate::resource_support::home::resolve_home_relative_against(home, target))
         .unwrap_or_else(|| target.to_string());
     let Some(resource) = cairn_uri::parse_uri(&resolved) else {
         return Err(format!("{}: it names nothing this scope admits", what()));
@@ -1709,6 +1709,7 @@ mod tests {
             Arc::new(dbs),
             Arc::new(TestServicesBuilder::new().build()),
             dir,
+            crate::resource_support::testing::port(),
         )
         .build()
     }

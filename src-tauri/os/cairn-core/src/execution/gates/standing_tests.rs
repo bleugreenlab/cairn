@@ -13,7 +13,7 @@ use super::census::{
     gated_executions_for_issues_conn, gated_executions_for_project_conn, oracle,
     IssueGatedExecutions,
 };
-use super::sweep::tests::{env, execution, file, now, Env};
+use super::sweep::testing::{env, execution, file, now, Env};
 use super::sweep::{release, sweep_at, ReleaseCause};
 use crate::storage::{LocalDb, RowExt};
 use crate::transitions::Resolution;

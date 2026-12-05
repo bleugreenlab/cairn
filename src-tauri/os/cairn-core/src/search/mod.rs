@@ -25,7 +25,7 @@
 //! before place merging and rank fusion.
 
 pub(crate) mod grant;
-pub(crate) mod resource;
+pub mod resource;
 mod sql;
 
 /// Refuse a `?sql=` statement a search read would refuse, without running it.
@@ -35,7 +35,7 @@ pub(crate) fn validate_sql(sql: &str) -> Result<(), String> {
 
 use crate::embeddings::turns::{turn_excerpts, SemanticSearch};
 use crate::models::{SearchContentType, SearchFilters, SearchResult};
-use crate::resources::paging::ReadLimits;
+use crate::resource_support::paging::ReadLimits;
 use crate::storage::{DbError, LocalDb, RowExt, SearchIndex, SearchIndexHit};
 use cairn_db::sql::IN_LIST_CHUNK;
 use cairn_db::turso::{Row, Value};

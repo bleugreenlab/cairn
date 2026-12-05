@@ -191,8 +191,36 @@ pub mod orchestrator {
     pub use crate::orchestrator::*;
 }
 
-pub mod resources {
-    pub use crate::resources::*;
+pub mod resource_support {
+    pub use crate::resource_support::*;
+}
+
+pub mod clock {
+    pub use crate::clock::*;
+}
+
+pub mod durable_content {
+    pub use crate::durable_content::*;
+}
+
+pub mod duration {
+    pub use crate::duration::*;
+}
+
+pub mod project_services {
+    pub use crate::project_services::*;
+}
+
+pub mod resource_notices {
+    pub use crate::resource_notices::*;
+}
+
+pub mod vcs_maintenance {
+    pub use crate::vcs_maintenance::*;
+}
+
+pub mod workflow_host {
+    pub use crate::workflow_host::*;
 }
 
 pub mod library {

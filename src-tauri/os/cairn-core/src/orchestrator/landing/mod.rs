@@ -186,11 +186,7 @@ pub(crate) fn path_matches(globs: &[String], path: &str) -> bool {
 /// The `landing` section at `rev` in the store. A missing, unreadable, or
 /// invalid config declares nothing: every path keeps the line merge and no
 /// identifier is bound.
-pub(crate) fn landing_settings_at(
-    jj: &crate::jj::JjEnv,
-    store: &Path,
-    rev: &str,
-) -> LandingSettings {
+pub fn landing_settings_at(jj: &crate::jj::JjEnv, store: &Path, rev: &str) -> LandingSettings {
     let path = [CONFIG_PATH.to_string()];
     let content = crate::jj::paths_present_at(jj, store, rev, &path)
         .and_then(|present| crate::jj::file_at_revision(jj, store, rev, CONFIG_PATH, &present));
@@ -224,7 +220,7 @@ pub(crate) fn merge_rules_at(jj: &crate::jj::JjEnv, store: &Path, rev: &str) -> 
 /// by name. A kind this build does not know is skipped with a warning; a known
 /// kind missing what it needs is an error, because binding nothing where the
 /// project asked for a number would land the provisional spelling.
-pub(crate) fn identifier_rules(
+pub fn identifier_rules(
     settings: &LandingSettings,
 ) -> Result<Vec<(String, IdentifierRule)>, String> {
     let mut rules = Vec::new();

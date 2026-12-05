@@ -47,7 +47,7 @@ impl Proposer {
     /// thread that spawned it, so a thread's sub-agent proposes as its thread.
     /// A builder or coordinator working an issue carries no thread id even
     /// when a thread filed the issue: it is not the thread.
-    pub(crate) async fn for_agent(
+    pub async fn for_agent(
         db: &LocalDb,
         agent: &crate::mcp::handlers::run_context::AuthenticatedAgent,
         principal: PrincipalRef,

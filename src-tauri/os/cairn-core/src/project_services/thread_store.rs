@@ -31,7 +31,7 @@ const PAYLOAD_KEYS: &[&str] = &["title", "description", "files", "entry", "manif
 
 /// One stored version of a thread's service.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ThreadServiceRow {
+pub struct ThreadServiceRow {
     pub name: String,
     pub version: i64,
     pub data: Value,
@@ -55,7 +55,7 @@ fn row_of(row: &cairn_db::turso::Row) -> DbResult<ThreadServiceRow> {
 const COLUMNS: &str = "name, version, data, source_hash, created_at";
 
 /// The thread a service address names, as the owner of its services.
-pub(crate) async fn resolve_owner(
+pub async fn resolve_owner(
     db: &LocalDb,
     project_key: &str,
     thread: &str,
@@ -104,7 +104,7 @@ async fn latest_conn(
 }
 
 /// The newest version of `name`, or exactly `version`.
-pub(crate) async fn load(
+pub async fn load(
     db: &LocalDb,
     thread_id: &str,
     name: &str,
@@ -137,7 +137,7 @@ pub(crate) async fn load(
 
 /// Every version of `name`'s package, newest first, as (version, source hash):
 /// what a status read maps a serving hash back to.
-pub(crate) async fn versions(
+pub async fn versions(
     db: &LocalDb,
     thread_id: &str,
     name: &str,
@@ -165,10 +165,7 @@ pub(crate) async fn versions(
 }
 
 /// The newest version of every service the thread owns, by name.
-pub(crate) async fn list_latest(
-    db: &LocalDb,
-    thread_id: &str,
-) -> Result<Vec<ThreadServiceRow>, String> {
+pub async fn list_latest(db: &LocalDb, thread_id: &str) -> Result<Vec<ThreadServiceRow>, String> {
     let thread_id = thread_id.to_string();
     db.read(move |conn| {
         let thread_id = thread_id.clone();
@@ -306,13 +303,13 @@ pub(crate) fn package(name: &str, uri: &str, data: &Value) -> Result<ServicePack
 
 /// Who is writing a thread's service: an authenticated run, by its job.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ServiceWriter {
+pub struct ServiceWriter {
     pub job_id: String,
 }
 
 /// A version as written, and what it builds.
 #[derive(Debug, Clone)]
-pub(crate) struct WrittenVersion {
+pub struct WrittenVersion {
     pub version: i64,
     pub source_hash: String,
 }
@@ -408,11 +405,7 @@ async fn write_conn(
 
 /// Whether `job_id` is one of the thread's own jobs: who may write, start,
 /// stop, or restart the thread's services.
-pub(crate) async fn is_owners_job(
-    db: &LocalDb,
-    thread_id: &str,
-    job_id: &str,
-) -> Result<bool, String> {
+pub async fn is_owners_job(db: &LocalDb, thread_id: &str, job_id: &str) -> Result<bool, String> {
     let (thread_id, writer) = (
         thread_id.to_string(),
         ServiceWriter {
@@ -432,7 +425,7 @@ pub(crate) async fn is_owners_job(
 /// number and the patch base are the same read. A dry run validates the same
 /// way and stores nothing.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn write(
+pub async fn write(
     db: &LocalDb,
     project_id: &str,
     owner: &ServiceOwner,

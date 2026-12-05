@@ -24,7 +24,7 @@ use tokio::sync::oneshot;
 /// One executor link's snapshot count, read by [`Fleet::snapshot_receipts`].
 /// Counts restart with each link generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SnapshotReceipt {
+pub struct SnapshotReceipt {
     pub generation: u64,
     pub received: u64,
 }
@@ -33,7 +33,7 @@ pub(crate) struct SnapshotReceipt {
 /// placement itself derives it, so a reader outside placement asks for exactly
 /// the rows placement wrote: executor class, OS, architecture, and toolchain
 /// fingerprint, in that order.
-pub(crate) fn evidence_context(executor: &ExecutorInspection) -> [String; 4] {
+pub fn evidence_context(executor: &ExecutorInspection) -> [String; 4] {
     let context = ReservationPlan::context_for(
         &executor.health.identity.device_id,
         &executor.health.identity.executor_id,
@@ -764,7 +764,7 @@ impl Fleet {
 
     /// The runner's original request, keyed by its physical attempt, not by
     /// a display label or an executor-local process.
-    pub(crate) fn inspection_request(&self, identity: &RequestIdentity) -> Option<CellRequest> {
+    pub fn inspection_request(&self, identity: &RequestIdentity) -> Option<CellRequest> {
         self.queue
             .with_entry_by_identity(identity, |entry| entry.request.clone())
     }
@@ -784,7 +784,7 @@ impl Fleet {
     /// The live command of `request_id` on whichever attached machine reports
     /// it, with that machine's latest usage reading joined on. One lookup
     /// under the connection lock, for a request's ledger sampler.
-    pub(crate) fn executing_command(
+    pub fn executing_command(
         &self,
         request_id: &str,
     ) -> Option<crate::mcp::handlers::run::ledger::Execution> {

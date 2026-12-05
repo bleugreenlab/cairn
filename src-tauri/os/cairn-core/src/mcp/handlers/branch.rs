@@ -14,7 +14,7 @@ use crate::orchestrator::Orchestrator;
 use crate::storage::RowExt;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct BranchResolution {
+pub struct BranchResolution {
     pub project_id: String,
     /// Runner-owned jj operation repository used for coordinate mutation.
     pub repository_path: PathBuf,
@@ -31,7 +31,7 @@ pub(crate) struct BranchResolution {
 /// Resolve the durable logical coordinate owned by the current run. This is the
 /// ordinary project-content authority. Process cwd has no role in identity or
 /// coordinate resolution.
-pub(crate) async fn resolve_current_for_read(
+pub async fn resolve_current_for_read(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
 ) -> Result<BranchResolution, String> {
@@ -111,7 +111,7 @@ pub(crate) async fn project_repository_path(
 /// (`jobs.base_branch`: the parent issue's branch for a stacked child), or
 /// `None` when the job records none and so merges into the project default.
 /// The same coordinate node `/diff` measures a branch against.
-pub(crate) async fn current_base_branch(
+pub async fn current_base_branch(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
 ) -> Result<(String, Option<String>), String> {
@@ -1176,7 +1176,7 @@ fn map_coordinate_error(
     }
 }
 
-pub(crate) async fn resolve_for_read(
+pub async fn resolve_for_read(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     branch: &str,
@@ -1195,7 +1195,7 @@ pub(crate) async fn resolve_for_read(
 /// [`resolve_for_read`] for a surface addressed by project URI: a raw ref
 /// resolves in `project_id` whoever asks (a read with no run, such as the
 /// desktop's own, included), and a node URI must name a node of that project.
-pub(crate) async fn resolve_for_project_read(
+pub async fn resolve_for_project_read(
     orch: &Orchestrator,
     project_id: &str,
     branch: &str,
@@ -1542,8 +1542,8 @@ mod tests {
         let source = include_str!("branch.rs");
         for (start, end) in [
             (
-                "pub(crate) async fn resolve_current_for_read(",
-                "pub(crate) async fn current_base_branch(",
+                "pub async fn resolve_current_for_read(",
+                "pub async fn current_base_branch(",
             ),
             (
                 "async fn resolve_default_for_read(",

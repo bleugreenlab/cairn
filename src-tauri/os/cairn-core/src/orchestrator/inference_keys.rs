@@ -57,8 +57,8 @@ fn account(id: &DeploymentId) -> String {
 
 fn entry(account: &str) -> Result<keyring::Entry, String> {
     // The act side's tests start deployments, which keeps their keys: never
-    // in the machine's real keychain.
-    #[cfg(test)]
+    // in the machine's real keychain, whichever crate's tests start them.
+    #[cfg(any(test, feature = "test-utils"))]
     crate::config::secrets::mock_keychain::install();
     keyring::Entry::new(
         &format!(

@@ -8,4 +8,4 @@
 //! `check_lane_adoptions` journals runner-owned remote check lifecycle state.
 pub use cairn_db::storage::*;
 
-pub(crate) mod check_lane_adoptions;
+pub mod check_lane_adoptions;

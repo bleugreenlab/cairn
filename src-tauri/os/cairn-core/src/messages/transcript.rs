@@ -956,7 +956,13 @@ mod tests {
         ));
         let services = Arc::new(TestServicesBuilder::new().with_emitter(emitter).build());
         (
-            Orchestrator::builder(db_state, services, config_dir).build(),
+            Orchestrator::builder(
+                db_state,
+                services,
+                config_dir,
+                crate::resource_support::testing::port(),
+            )
+            .build(),
             events,
         )
     }

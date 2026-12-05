@@ -26,6 +26,7 @@ members = [
   "os/cairn-packs",
   "os/cairn-platform",
   "os/cairn-procmem",
+  "os/cairn-resources",
   "os/cairn-sandbox",
   "os/cairn-session",
   "os/cairn-speech-wire",

@@ -5,7 +5,7 @@ use std::collections::HashSet;
 /// three cases are distinct outcomes, not degrees of success: only [`Claim::One`]
 /// licenses answering a call.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Claim {
+pub enum Claim {
     /// Exactly one candidate invocation matched; this is its provider id.
     One(String),
     /// No candidate matched.
@@ -25,7 +25,7 @@ pub(crate) enum Claim {
 /// leave a call double-answered. So the candidate set is narrowed to invocations
 /// that are still unanswered and unclaimed, and a tie among those is refused
 /// rather than guessed — what makes a claim safe is exclusivity, not recency.
-pub(crate) fn claim_from_events<P>(
+pub fn claim_from_events<P>(
     event_data: &[String],
     spoken_for: &HashSet<String>,
     matches: P,
@@ -86,12 +86,7 @@ where
 ///
 /// The brief retry covers the race between callback delivery and assistant-event
 /// persistence.
-pub(crate) async fn claim_tool_use_id<P>(
-    db: &LocalDb,
-    run_id: &str,
-    turn_id: &str,
-    matches: P,
-) -> Claim
+pub async fn claim_tool_use_id<P>(db: &LocalDb, run_id: &str, turn_id: &str, matches: P) -> Claim
 where
     P: Fn(&str, &serde_json::Value) -> bool,
 {

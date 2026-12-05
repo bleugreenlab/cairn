@@ -42,27 +42,27 @@ impl StatusCounts {
 /// the per-test events (nextest's `Summary` line, vitest's report totals).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-pub(crate) struct RunnerTotals {
-    pub(crate) source: String,
-    pub(crate) total: usize,
-    pub(crate) passed: usize,
-    pub(crate) failed: usize,
-    pub(crate) skipped: usize,
-    pub(crate) timed_out: usize,
+pub struct RunnerTotals {
+    pub source: String,
+    pub total: usize,
+    pub passed: usize,
+    pub failed: usize,
+    pub skipped: usize,
+    pub timed_out: usize,
 }
 
 /// One runner pass of a lane. Identities, not attempts, are counted.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-pub(crate) struct PassAccounting {
-    pub(crate) pass: String,
+pub struct PassAccounting {
+    pub pass: String,
     pub(crate) processes: usize,
     /// `None` when the runner announces no starts (vitest's JSON report).
     pub(crate) started: Option<usize>,
     pub(crate) enumerated: StatusCounts,
     pub(crate) unresolved: usize,
     pub(crate) unresolved_ids: Vec<String>,
-    pub(crate) runner: Option<RunnerTotals>,
+    pub runner: Option<RunnerTotals>,
     pub(crate) runner_reconciled: Option<bool>,
     pub(crate) filtered_skips: usize,
     pub(crate) skip_witnesses: usize,
@@ -111,11 +111,11 @@ pub(crate) struct FinalCounts {
 /// What the producer says its result accounts for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct EvidenceAccounting {
+pub struct EvidenceAccounting {
     pub(crate) version: u32,
     pub(crate) inventory: Inventory,
     #[serde(default)]
-    pub(crate) passes: Vec<PassAccounting>,
+    pub passes: Vec<PassAccounting>,
     #[serde(default)]
     pub(crate) transfers: Transfers,
     #[serde(default, rename = "final")]
@@ -196,7 +196,7 @@ fn is_zero(count: &usize) -> bool {
 /// consequential gap, and `findings` names every one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
-pub(crate) enum EvidenceClass {
+pub enum EvidenceClass {
     /// Every started test has a terminal row, the runner's tally reconciles
     /// under named transfers, and every ingested row is stored.
     Accounted,
@@ -252,7 +252,7 @@ impl EvidenceClass {
 
     /// Whether a gap of this class overrides a recorded `complete`/`reusable`
     /// claim when it is shown: the rows cannot stand for what ran.
-    pub(crate) fn revokes_authority(self) -> bool {
+    pub fn revokes_authority(self) -> bool {
         matches!(
             self,
             Self::Interrupted | Self::Incomplete | Self::LostEvidence | Self::CompileBlocked
@@ -264,8 +264,8 @@ impl EvidenceClass {
 /// read are `None`, never zero.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct EvidenceReconciliation {
-    pub(crate) class: EvidenceClass,
+pub struct EvidenceReconciliation {
+    pub class: EvidenceClass,
     /// False for a verdict reused from an earlier execution: its populations
     /// are that execution's, cited by `reused_from`, and nothing here ran.
     pub(crate) fresh: bool,
@@ -289,21 +289,21 @@ pub(crate) struct EvidenceReconciliation {
 }
 
 /// The facts one surface has about a lane result.
-pub(crate) struct EvidenceInputs<'a> {
+pub struct EvidenceInputs<'a> {
     /// The stored structured result; `None` when the run produced none.
-    pub(crate) parsed: Option<&'a ParsedCheckResult>,
-    pub(crate) failure_kind: Option<&'a str>,
+    pub parsed: Option<&'a ParsedCheckResult>,
+    pub failure_kind: Option<&'a str>,
     /// Whether the lane's command is a test runner's, when the surface knows
     /// the command; `None` when it does not.
-    pub(crate) expects_enumeration: Option<bool>,
+    pub expects_enumeration: Option<bool>,
     /// The rows the store holds, when the surface read them.
-    pub(crate) persisted: Option<&'a ObservationTestCounts>,
+    pub persisted: Option<&'a ObservationTestCounts>,
     /// The original evidence a reused verdict came from.
-    pub(crate) reused_from: Option<String>,
+    pub reused_from: Option<String>,
     /// For a result recorded without accounting: the runner tally retained in
     /// its output disagrees with the stored rows, as the reader that compared
     /// them worded it.
-    pub(crate) retained_tally_mismatch: Option<String>,
+    pub retained_tally_mismatch: Option<String>,
 }
 
 fn named(ids: &[String], count: usize) -> String {
@@ -353,7 +353,7 @@ pub(crate) fn unsupported_evidence() -> EvidenceReconciliation {
 }
 
 /// Classify one lane result's evidence. See [`EvidenceClass`] for the order.
-pub(crate) fn reconcile_evidence(inputs: EvidenceInputs<'_>) -> EvidenceReconciliation {
+pub fn reconcile_evidence(inputs: EvidenceInputs<'_>) -> EvidenceReconciliation {
     let EvidenceInputs {
         parsed,
         failure_kind,
@@ -711,7 +711,7 @@ impl EvidenceReconciliation {
     }
 
     /// The reconciliation as observation-page lines.
-    pub(crate) fn lines(&self) -> Vec<String> {
+    pub fn lines(&self) -> Vec<String> {
         let population = |value: Option<usize>| {
             value.map_or_else(|| "not recorded".to_string(), |value| value.to_string())
         };

@@ -34,7 +34,7 @@ use crate::storage::LocalDb;
 /// Numeric issue addresses remain issue addresses while an issue row exists;
 /// only a number vacated by the thread cutover can resolve through
 /// `threads.migrated_from_number`.
-pub(crate) async fn resolve_parent_thread_uri_conn(
+pub async fn resolve_parent_thread_uri_conn(
     conn: &cairn_db::storage::TrackedConnection,
     uri: &str,
 ) -> crate::storage::DbResult<Option<(String, String, String)>> {
@@ -165,7 +165,7 @@ pub(crate) async fn thread_id_by_name_conn(
 
 /// [`thread_id_by_name_conn`] for a caller holding a routed handle rather than a
 /// connection, addressed by project KEY the way a URI spells it.
-pub(crate) async fn thread_id_by_name(
+pub async fn thread_id_by_name(
     db: &crate::storage::LocalDb,
     project_key: &str,
     name: &str,
@@ -181,7 +181,7 @@ pub(crate) async fn thread_id_by_name(
 
 /// The one answer to "which job runs this thread's session", addressed the way
 /// a URI addresses a thread.
-pub(crate) async fn session_job_id_by_name_conn(
+pub async fn session_job_id_by_name_conn(
     conn: &cairn_db::storage::TrackedConnection,
     project_key: &str,
     thread_name: &str,
@@ -269,7 +269,7 @@ pub(crate) const THREAD_KEEPS_NO_ARTIFACTS: &str = "A thread keeps no artifacts:
 
 /// The refusal for an artifact named `name` on a thread session, leading with
 /// the arc's retirement when that is what was addressed.
-pub(crate) fn thread_artifact_refusal(name: Option<&str>) -> String {
+pub fn thread_artifact_refusal(name: Option<&str>) -> String {
     if name == Some(intent_import::RETIRED_ARC_NAME) {
         format!("`cairn:~/arc` is retired. {THREAD_KEEPS_NO_ARTIFACTS}")
     } else {
@@ -348,7 +348,7 @@ pub(crate) async fn task_job_id_by_name_conn(
 /// admits resumes (`continue_job_impl_with_intent`), and a new prompt, which is
 /// refused at `messages::delivery::append_thread_message`; both check the thread
 /// directly rather than relying on this one.
-pub(crate) async fn ensure_thread_session_conn(
+pub async fn ensure_thread_session_conn(
     conn: &cairn_db::storage::TrackedConnection,
     thread_id: &str,
     model: Option<&crate::models::ModelSelection>,

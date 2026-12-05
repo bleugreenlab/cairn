@@ -200,38 +200,37 @@ fn wav(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
     out
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+/// Fixtures these tests share with the resource-surface tests in cairn-resources.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing {
     use super::*;
+    use crate::credentials::{CustomModelPolicy, CustomProtocol, CustomSampling, ProviderAuth};
+
+    use crate::orchestrator::models::ModelRuntime;
+    use cairn_models::interface::speak::{
+        ClipRequest, ClipUpstream, ClipUsage, SpeechTransport, SpeechWireError, StreamOpen,
+        StreamUpstream,
+    };
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use cairn_models::interface::speak::{
-        ClipRequest, ClipUpstream, ClipUsage, SpeechTransport, SpeechWireError, StreamOpen,
-        StreamUpstream,
-    };
-
-    use crate::credentials::{CustomModelPolicy, CustomProtocol, CustomSampling, ProviderAuth};
-    use crate::models::UpdateSettings;
-    use crate::orchestrator::models::ModelRuntime;
-
     /// What one clip asked for: model, text, format and voice-style instructions.
-    type Asked = (String, String, String, Option<String>);
+    pub type Asked = (String, String, String, Option<String>);
 
     /// An `audio/speech` server that answers every clip with the same chunks,
     /// each after `hold`, and records the model, text, format and voice-style
     /// instructions it was asked for.
-    pub(crate) struct Voicebox {
-        chunks: Vec<Vec<u8>>,
-        hold: Duration,
-        pub(crate) asked: Mutex<Vec<Asked>>,
-        cancelled: Arc<AtomicBool>,
+    pub struct Voicebox {
+        pub chunks: Vec<Vec<u8>>,
+        pub hold: Duration,
+        pub asked: Mutex<Vec<Asked>>,
+        pub cancelled: Arc<AtomicBool>,
     }
 
     impl Voicebox {
-        pub(crate) fn new(chunks: &[&[u8]], hold: Duration) -> Self {
+        pub fn new(chunks: &[&[u8]], hold: Duration) -> Self {
             Self {
                 chunks: chunks.iter().map(|chunk| chunk.to_vec()).collect(),
                 hold,
@@ -241,11 +240,11 @@ pub(crate) mod tests {
         }
     }
 
-    struct Clip {
-        chunks: VecDeque<Vec<u8>>,
-        hold: Duration,
-        cancel: Arc<AtomicBool>,
-        cancelled: Arc<AtomicBool>,
+    pub struct Clip {
+        pub chunks: VecDeque<Vec<u8>>,
+        pub hold: Duration,
+        pub cancel: Arc<AtomicBool>,
+        pub cancelled: Arc<AtomicBool>,
     }
 
     impl Iterator for Clip {
@@ -305,16 +304,16 @@ pub(crate) mod tests {
 
     /// A workspace whose one speech provider is a custom OpenAI speech server
     /// offering `tts-1`, answered by `voicebox`.
-    pub(crate) async fn workspace(voicebox: Voicebox) -> (Orchestrator, Arc<Voicebox>, String) {
+    pub async fn workspace(voicebox: Voicebox) -> (Orchestrator, Arc<Voicebox>, String) {
         offering(voicebox, &["tts-1"]).await
     }
 
     /// [`workspace`], its speech server offering the models `ids` instead.
-    pub(crate) async fn offering(
+    pub async fn offering(
         voicebox: Voicebox,
         ids: &[&str],
     ) -> (Orchestrator, Arc<Voicebox>, String) {
-        let mut orch = crate::orchestrator::models::tests::bare_orchestrator().await;
+        let mut orch = crate::orchestrator::models::testing::bare_orchestrator().await;
         let voicebox = Arc::new(voicebox);
         orch.models_runtime = ModelRuntime {
             speech: voicebox.clone(),
@@ -339,17 +338,27 @@ pub(crate) mod tests {
             )
             .unwrap();
         let key = catalog::custom_key(&account.id);
-        crate::orchestrator::image::tests::refresh(&orch, &key).await;
+        crate::orchestrator::image::testing::refresh(&orch, &key).await;
         (orch, voicebox, key)
     }
+}
 
+#[cfg(test)]
+pub(crate) mod tests {
+    pub use super::testing::*;
+    use super::*;
+
+    use crate::models::UpdateSettings;
+
+    use std::sync::atomic::Ordering;
+
+    use std::time::Duration;
     fn mp3() -> SpeechRequest {
         SpeechRequest {
             formats: vec![AudioFormat::any(AudioEncoding::Mp3)],
             ..SpeechRequest::new("alloy")
         }
     }
-
     async fn speak(
         orch: &Orchestrator,
         model: Option<&str>,
@@ -377,9 +386,7 @@ pub(crate) mod tests {
         .await
         .unwrap()
     }
-
     const SECOND: Duration = Duration::from_secs(1);
-
     #[tokio::test(flavor = "multi_thread")]
     async fn a_named_model_speaks_one_finished_clip_in_the_format_asked() {
         let (orch, voicebox, key) =
@@ -404,7 +411,6 @@ pub(crate) mod tests {
         assert_eq!(asked[0].1.trim(), "Hello there.");
         assert_eq!(asked[0].2, "mp3");
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn the_offer_default_pcm_comes_back_as_a_wav_file() {
         let (orch, _, _) = workspace(Voicebox::new(&[b"\x01\x00\x02\x00"], Duration::ZERO)).await;
@@ -423,7 +429,6 @@ pub(crate) mod tests {
         assert_eq!(&spoken.audio[0..4], b"RIFF");
         assert_eq!(spoken.audio.len(), 44 + 4);
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn what_cannot_be_spoken_is_refused_before_any_call() {
         let (orch, voicebox, _) = workspace(Voicebox::new(&[b"x"], Duration::ZERO)).await;
@@ -457,7 +462,6 @@ pub(crate) mod tests {
             .await
             .is_ok());
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn a_clip_that_outruns_its_deadline_is_dropped_and_its_call_cancelled() {
         let (orch, voicebox, _) = workspace(Voicebox::new(&[b"x"], 3 * SECOND)).await;
@@ -481,7 +485,6 @@ pub(crate) mod tests {
             "the upstream clip was cancelled"
         );
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn a_clip_past_the_attachment_ceiling_is_refused() {
         let (orch, _, _) = workspace(Voicebox::new(&[b"0123456789"], Duration::ZERO)).await;
@@ -490,7 +493,6 @@ pub(crate) mod tests {
             .unwrap_err();
         assert!(refused.contains("a stored clip may hold"), "{refused}");
     }
-
     #[test]
     fn pcm_is_wrapped_as_a_playable_wav() {
         let pcm = [1u8, 0, 2, 0, 3, 0];

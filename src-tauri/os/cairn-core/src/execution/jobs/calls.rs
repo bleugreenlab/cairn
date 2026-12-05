@@ -1806,6 +1806,7 @@ mod restart_call_tests {
             Arc::new(DbState::new(local, search)),
             Arc::new(TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
+            crate::resource_support::testing::port(),
         )
         .host_memory(Arc::new(
             crate::agent_process::memory::StubMemoryProbe::new(system),
@@ -1828,6 +1829,7 @@ mod restart_call_tests {
             db,
             Arc::new(TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
+            crate::resource_support::testing::port(),
         )
         .build();
         (orch, local)

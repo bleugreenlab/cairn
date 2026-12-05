@@ -548,9 +548,9 @@ impl CodexBackend {
 
     /// A dedicated session's reader over `notifications`, run to the end on
     /// this thread.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn reader_thread_app_server(
+    pub fn reader_thread_app_server(
         orch: &Orchestrator,
         emitter: &Arc<dyn crate::services::EventEmitter>,
         run_id: &str,
@@ -982,13 +982,115 @@ impl CodexHost for CodexReaderHost {
     }
 }
 
+/// Fixtures this module's tests share with the resource-surface tests in cairn-resources.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing {
+    use super::*;
+    use crate::agent_process::process::RunHandle;
+    use crate::db::DbState;
+    use crate::orchestrator::OrchestratorBuilder;
+    use crate::services::testing::TestServicesBuilder;
+    use crate::storage::SearchIndex;
+
+    use serde_json::json;
+
+    pub fn scripted_test_orchestrator(db: Arc<LocalDb>) -> Orchestrator {
+        let root = tempfile::tempdir().unwrap().keep();
+        let state = Arc::new(DbState::new(
+            db,
+            Arc::new(SearchIndex::open_or_create(root.join("search.db")).unwrap()),
+        ));
+        OrchestratorBuilder::new(
+            state,
+            Arc::new(TestServicesBuilder::new().build()),
+            root,
+            crate::resource_support::testing::port(),
+        )
+        .build()
+    }
+
+    /// A Codex job mid-turn on a warm persistent session: job `j` (shaped by
+    /// `job_sql`), session `s` on native thread `native-thread`, live run `r`
+    /// serving Cairn turn `t`, which maps to provider turn `p1`.
+    pub async fn persistent_codex_turn(name: &str, job_sql: &str) -> (Arc<LocalDb>, Orchestrator) {
+        let db = Arc::new(crate::storage::migrated_test_db(name).await);
+        db.execute_script(format!(
+            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
+             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','w','P','p','/tmp/p',1,1);
+             INSERT INTO jobs(id,project_id,status,node_name,created_at,updated_at) VALUES('pj','p','running','parent',1,1);
+             INSERT INTO jobs(id,project_id,status,node_name,created_at,updated_at) VALUES('j','p','running','planner',1,1);
+             {job_sql}
+             INSERT INTO sessions(id,job_id,backend,backend_id,status,sequence,created_at,updated_at) VALUES('s','j','codex','native-thread','open',1,1,1);
+             INSERT INTO runs(id,project_id,job_id,status,session_id,created_at,updated_at) VALUES('r','p','j','live','s',1,1);
+             INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,started_at,updated_at) VALUES('t','s','r','j',1,'running','prompt_response',1,1,1);
+             UPDATE jobs SET current_turn_id='t',current_session_id='s' WHERE id='j';"
+        ))
+        .await
+        .unwrap();
+        let orch = scripted_test_orchestrator(db.clone());
+        let mut handle = RunHandle::new(
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(Some(
+                cairn_models::session::claude::ClaudeControl::boxed(Box::new(Vec::<u8>::new())),
+            ))),
+            Some("s".into()),
+            Some("j".into()),
+        );
+        handle.begin_turn("t");
+        orch.process_state
+            .processes
+            .lock()
+            .unwrap()
+            .register("r".into(), handle);
+        orch.process_state.set_current_turn_id("r", Some("t"));
+        (db, orch)
+    }
+
+    /// Run the dedicated-session reader over `notifications` to the end.
+    pub fn read_notifications(orch: &Orchestrator, db: &Arc<LocalDb>, notifications: Vec<Value>) {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        for notification in notifications {
+            tx.send(notification).unwrap();
+        }
+        drop(tx);
+        CodexBackend::reader_thread_app_server(
+            orch,
+            &orch.services.emitter,
+            "r",
+            Some("s".into()),
+            rx,
+            Arc::new(AppServerClient::for_test_scripted(
+                vec![],
+                Arc::new(Mutex::new(Vec::new())),
+            )),
+            Arc::new(Mutex::new(Some("p1".into()))),
+            None,
+            "codex".into(),
+            db.clone(),
+            None,
+        );
+    }
+
+    pub async fn text(db: &LocalDb, sql: &str) -> Option<String> {
+        db.query_opt_text(sql, ()).await.unwrap()
+    }
+
+    pub fn provider_error(message: &str) -> Value {
+        json!({"method": "error", "params": {
+            "turnId": "p1",
+            "error": {"message": message},
+            "willRetry": false,
+        }})
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    pub use super::testing::*;
     use super::*;
     use cairn_models::wire::codex_app_server::{
         Notification, AUTH_TOKENS_REFRESH_METHOD, SUPPORTED_SERVER_REQUESTS,
     };
-
     #[test]
     fn every_supported_server_request_routes_to_a_real_handler() {
         for method in SUPPORTED_SERVER_REQUESTS {
@@ -1012,7 +1114,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn unlisted_server_requests_are_refused_as_unsupported() {
         for method in [
@@ -1033,16 +1134,6 @@ mod tests {
     use crate::services::testing::TestServicesBuilder;
     use crate::storage::SearchIndex;
     use serde_json::json;
-
-    fn scripted_test_orchestrator(db: Arc<LocalDb>) -> Orchestrator {
-        let root = tempfile::tempdir().unwrap().keep();
-        let state = Arc::new(DbState::new(
-            db,
-            Arc::new(SearchIndex::open_or_create(root.join("search.db")).unwrap()),
-        ));
-        OrchestratorBuilder::new(state, Arc::new(TestServicesBuilder::new().build()), root).build()
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn terminal_notifications_flush_buffered_text_before_the_result_and_turn_transition() {
         for (terminal, settled) in [
@@ -1136,7 +1227,6 @@ mod tests {
             ).await.unwrap(), Some(0));
         }
     }
-
     /// An orchestrator whose Codex refresh authority can no longer renew
     /// anything, and a session on Cairn account `acct-cairn` holding `at-1`.
     fn refusing_orchestrator(db: Arc<LocalDb>) -> (Orchestrator, Arc<Mutex<CodexAuthState>>) {
@@ -1145,12 +1235,16 @@ mod tests {
             db,
             Arc::new(SearchIndex::open_or_create(root.join("search.db")).unwrap()),
         ));
-        let orch =
-            OrchestratorBuilder::new(state, Arc::new(TestServicesBuilder::new().build()), root)
-                .subscriptions(Arc::new(
-                    cairn_models::subscription::testing::RenewingCodex::refusing(),
-                ))
-                .build();
+        let orch = OrchestratorBuilder::new(
+            state,
+            Arc::new(TestServicesBuilder::new().build()),
+            root,
+            crate::resource_support::testing::port(),
+        )
+        .subscriptions(Arc::new(
+            cairn_models::subscription::testing::RenewingCodex::refusing(),
+        ))
+        .build();
         let login = json!({"tokens": {
             "id_token": "id-1",
             "access_token": "at-1",
@@ -1164,7 +1258,6 @@ mod tests {
         .unwrap();
         (orch, Arc::new(Mutex::new(auth)))
     }
-
     /// Codex drops the message a refused token request carries and fails the
     /// turn in its own words; the run must still hear Cairn's.
     #[tokio::test(flavor = "multi_thread")]
@@ -1287,7 +1380,6 @@ mod tests {
             Some("turn_failed")
         );
     }
-
     /// A pooled call's token requests are answered by its pool, which keeps
     /// what it refused for the calls it serves.
     #[tokio::test(flavor = "multi_thread")]
@@ -1307,7 +1399,6 @@ mod tests {
             .to_string();
         host.standing_token_refusal().expect("the refusal stands");
     }
-
     /// The interleaving that crashed fresh launches while the transport published
     /// a launch turn before persisting it: the provider's first turn reaches the
     /// real reader while the published turn is not yet started. The identity
@@ -1403,7 +1494,6 @@ mod tests {
             );
         }
     }
-
     /// The transport must deliver a response while admission is parked behind
     /// launch ownership; notification handling must not hold the sender's lock.
     #[cfg(unix)]
@@ -1572,44 +1662,6 @@ mod tests {
             Some(1)
         );
     }
-
-    /// A Codex job mid-turn on a warm persistent session: job `j` (shaped by
-    /// `job_sql`), session `s` on native thread `native-thread`, live run `r`
-    /// serving Cairn turn `t`, which maps to provider turn `p1`.
-    async fn persistent_codex_turn(name: &str, job_sql: &str) -> (Arc<LocalDb>, Orchestrator) {
-        let db = Arc::new(crate::storage::migrated_test_db(name).await);
-        db.execute_script(format!(
-            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
-             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','w','P','p','/tmp/p',1,1);
-             INSERT INTO jobs(id,project_id,status,node_name,created_at,updated_at) VALUES('pj','p','running','parent',1,1);
-             INSERT INTO jobs(id,project_id,status,node_name,created_at,updated_at) VALUES('j','p','running','planner',1,1);
-             {job_sql}
-             INSERT INTO sessions(id,job_id,backend,backend_id,status,sequence,created_at,updated_at) VALUES('s','j','codex','native-thread','open',1,1,1);
-             INSERT INTO runs(id,project_id,job_id,status,session_id,created_at,updated_at) VALUES('r','p','j','live','s',1,1);
-             INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,started_at,updated_at) VALUES('t','s','r','j',1,'running','prompt_response',1,1,1);
-             UPDATE jobs SET current_turn_id='t',current_session_id='s' WHERE id='j';"
-        ))
-        .await
-        .unwrap();
-        let orch = scripted_test_orchestrator(db.clone());
-        let mut handle = RunHandle::new(
-            Arc::new(Mutex::new(None)),
-            Arc::new(Mutex::new(Some(
-                cairn_models::session::claude::ClaudeControl::boxed(Box::new(Vec::<u8>::new())),
-            ))),
-            Some("s".into()),
-            Some("j".into()),
-        );
-        handle.begin_turn("t");
-        orch.process_state
-            .processes
-            .lock()
-            .unwrap()
-            .register("r".into(), handle);
-        orch.process_state.set_current_turn_id("r", Some("t"));
-        (db, orch)
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn exhausted_capacity_distinguishes_unarmed_fallback_from_armed_hold() {
         for arm_hold in [false, true] {
@@ -1696,7 +1748,6 @@ mod tests {
             );
         }
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn stale_capacity_owner_cannot_settle_or_hold_a_successor() {
         let (db, orch) = persistent_codex_turn("codex-stale-capacity-owner", "").await;
@@ -1758,7 +1809,6 @@ mod tests {
             Some("0")
         );
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn replayed_terminal_provider_marker_cannot_reattach_over_successor() {
         let (db, orch) = persistent_codex_turn("codex-terminal-marker-replay", "").await;
@@ -1780,36 +1830,6 @@ mod tests {
             Some("successor")
         );
     }
-
-    /// Run the dedicated-session reader over `notifications` to the end.
-    fn read_notifications(orch: &Orchestrator, db: &Arc<LocalDb>, notifications: Vec<Value>) {
-        let (tx, rx) = crossbeam_channel::unbounded();
-        for notification in notifications {
-            tx.send(notification).unwrap();
-        }
-        drop(tx);
-        CodexBackend::reader_thread_app_server(
-            orch,
-            &orch.services.emitter,
-            "r",
-            Some("s".into()),
-            rx,
-            Arc::new(AppServerClient::for_test_scripted(
-                vec![],
-                Arc::new(Mutex::new(Vec::new())),
-            )),
-            Arc::new(Mutex::new(Some("p1".into()))),
-            None,
-            "codex".into(),
-            db.clone(),
-            None,
-        );
-    }
-
-    async fn text(db: &LocalDb, sql: &str) -> Option<String> {
-        db.query_opt_text(sql, ()).await.unwrap()
-    }
-
     /// [`read_notifications`] through `client`, so a test can record an
     /// interrupt's cause on it first and see what the reader asked of it.
     fn read_through(
@@ -1837,7 +1857,6 @@ mod tests {
             None,
         );
     }
-
     /// A client that has already sent one `turn/interrupt` for `p1` with
     /// `cause`, and records anything the reader sends after.
     fn client_that_interrupted(
@@ -1854,11 +1873,9 @@ mod tests {
         requests.lock().unwrap().clear();
         (client, requests)
     }
-
     fn aborted(reason: &str) -> Value {
         json!({"method": "turn/aborted", "params": {"turnId": "p1", "reason": reason}})
     }
-
     async fn turn_row(db: &LocalDb) -> Option<String> {
         text(
             db,
@@ -1866,7 +1883,6 @@ mod tests {
         )
         .await
     }
-
     async fn interrupted_record(db: &LocalDb) -> Option<String> {
         text(
             db,
@@ -1875,7 +1891,6 @@ mod tests {
         )
         .await
     }
-
     /// cairn/4634 acceptance 1 and 3: a read completes, the model reasons and
     /// answers. Nothing interrupts the turn and it completes as itself.
     #[tokio::test(flavor = "multi_thread")]
@@ -1907,7 +1922,6 @@ mod tests {
         assert_eq!(turn_row(&db).await.as_deref(), Some("complete/"));
         assert_eq!(interrupted_record(&db).await, None);
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn resolution_response_completion_accounts_cancelled_turn_once() {
         let (db, orch) = persistent_codex_turn("codex-resolution-accounting", "").await;
@@ -1971,7 +1985,6 @@ mod tests {
         );
         assert_ne!(orch.process_state.has_process("r"), Some(true));
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn resolution_response_stale_callback_cannot_consume_successor_guard() {
         let (db, orch) = persistent_codex_turn("codex-resolution-stale", "").await;
@@ -2029,7 +2042,6 @@ mod tests {
             Some("live")
         );
     }
-
     /// An abort Cairn never asked for is the provider's own: the turn is cut
     /// off, never laundered into `complete`, and the ledger says so.
     #[tokio::test(flavor = "multi_thread")]
@@ -2052,7 +2064,6 @@ mod tests {
             "the session stays open for whatever continues the job"
         );
     }
-
     /// The watchdog's post-tool interrupt, attributed through the client.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_watchdog_post_tool_interrupt_reads_as_the_watchdogs() {
@@ -2075,17 +2086,14 @@ mod tests {
             "consumed by the abort"
         );
     }
-
     type RetirementReaderHook = Box<dyn FnMut(&str) + Send>;
     type RetirementDbChangeHook = Box<dyn FnOnce() + Send>;
-
     #[derive(Clone, Default)]
     struct RetirementReaderEmitter {
         events: Arc<Mutex<Vec<String>>>,
         on_marker: Arc<Mutex<Option<RetirementReaderHook>>>,
         on_db_change: Arc<Mutex<Option<RetirementDbChangeHook>>>,
     }
-
     impl crate::services::EventEmitter for RetirementReaderEmitter {
         fn emit(&self, event: &str, payload: Value) -> Result<(), String> {
             self.events.lock().unwrap().push(event.to_string());
@@ -2113,7 +2121,6 @@ mod tests {
             self.emit(event, Value::Null)
         }
     }
-
     /// Actual park/Stop release precedes the terminal report. Its accepted
     /// binding still owns accounting, not the successor's stream or lifecycle.
     #[tokio::test(flavor = "multi_thread")]
@@ -2151,6 +2158,7 @@ mod tests {
                         .build(),
                 ),
                 root,
+                crate::resource_support::testing::port(),
             )
             .build();
             let goal = |status: &str| {
@@ -2616,7 +2624,6 @@ mod tests {
                     && request["params"]["status"] != "active"));
         }
     }
-
     /// A teardown's abort leaves the turn to the teardown's finalization, so
     /// the outcome cannot depend on whether the abort beat the process exit.
     #[tokio::test(flavor = "multi_thread")]
@@ -2633,7 +2640,6 @@ mod tests {
             Some("teardown/interrupted/p1")
         );
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn handoff_terminal_accounts_predecessor_once_without_touching_native_successor() {
         for (successor, finish_successor) in [(false, false), (true, false), (true, true)] {
@@ -2743,7 +2749,6 @@ mod tests {
             }
         }
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn terminal_boundary_settles_before_native_successor_and_cannot_replay() {
         let (db, orch) = persistent_codex_turn("codex-terminal-boundary-owner", "").await;
@@ -2787,7 +2792,6 @@ mod tests {
             Some("running")
         );
     }
-
     /// A terminal tool's handoff still completes as a handoff.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_terminal_tool_turn_still_completes_as_a_handoff() {
@@ -2806,7 +2810,6 @@ mod tests {
             Some("complete/artifact_handoff")
         );
     }
-
     /// cairn/4634 test 5: the watchdog's interrupt raced a natural completion.
     /// The turn completes as itself, and the cause recorded for it is dropped
     /// with it rather than left to misattribute a later turn.
@@ -2828,17 +2831,7 @@ mod tests {
         assert_eq!(client.take_interrupt_cause("p1"), None);
         assert_eq!(interrupted_record(&db).await, None);
     }
-
-    fn provider_error(message: &str) -> Value {
-        json!({"method": "error", "params": {
-            "turnId": "p1",
-            "error": {"message": message},
-            "willRetry": false,
-        }})
-    }
-
     const CAPACITY: &str = "Selected model is at capacity. Please try a different model.";
-
     /// A run reused warm serves a newer provider turn (`p1`) when the terminal
     /// callbacks of an earlier one (`p0`), which Cairn already settled, arrive
     /// late. They name `p0`, so they neither end the delegated task's current
@@ -2892,7 +2885,6 @@ mod tests {
             "the current turn's fatal error fails the task with its cause"
         );
     }
-
     /// cairn/6189's specimen: a recipe planner's turn reads a tool result, then
     /// the provider refuses the next sampling for capacity, without retrying. The
     /// process is alive and was reused hours later, so the turn must not read as
@@ -2959,7 +2951,6 @@ mod tests {
             "the retry is announced once"
         );
     }
-
     /// A delegated agent gets the same retry on its own warm conversation,
     /// rather than failing its parent's wait on a transient refusal.
     #[tokio::test(flavor = "multi_thread")]
@@ -2997,7 +2988,6 @@ mod tests {
             Some("retry")
         );
     }
-
     /// Once its retries are spent, a delegated agent holds rather than failing
     /// its parent (cairn/6069): at capacity is a want of supply that waiting
     /// cures. Codex declares no reset and none is inferred, so the hold
@@ -3132,7 +3122,6 @@ mod tests {
             "it resumes on the same session"
         );
     }
-
     /// Any other fatal provider error on a top-level job ends the turn, not the
     /// process: the diagnostic is kept, and the job is left for the queued-content
     /// flush and the unowned-running sweep to continue.
@@ -3179,70 +3168,6 @@ mod tests {
             "no exit is recorded for a process that did not exit"
         );
     }
-
-    /// A Codex turn refused by the provider holds only its prompt and the cause.
-    /// The cause is stamped with the failing turn, so the digest, the turn read,
-    /// the Markdown raw stream and a transcript grep all show it; before, only
-    /// `chat/raw?format=json` did, and the turn read as having nothing to say.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_refused_turns_cause_reads_in_the_digest_the_turn_and_markdown_raw() {
-        use crate::mcp::types::McpCallbackRequest;
-        use crate::resources::produce_cairn_resource;
-
-        const NODE: &str = "cairn://p/p/1/1/planner";
-        const REFUSAL: &str =
-            "The 'gpt-5.5' model is not supported when using Codex with a ChatGPT account.";
-        let (db, orch) = persistent_codex_turn(
-            "codex-refused-model-transcript",
-            "INSERT INTO issues(id,project_id,number,title,status,progress,attention,created_at,updated_at) VALUES('i','p',1,'I','active','active','none',1,1);
-             INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq) VALUES('e','recipe','i','p','running',1,1);
-             UPDATE jobs SET execution_id='e', issue_id='i', uri_segment='planner' WHERE id='j';",
-        )
-        .await;
-        db.execute(
-            "INSERT INTO events(id,run_id,session_id,sequence,timestamp,event_type,data,created_at,turn_id) VALUES('ev-prompt','r','s',1,1,'user',?1,1,'t')",
-            (json!({"content": "Plan the change."}).to_string(),),
-        )
-        .await
-        .unwrap();
-        read_notifications(&orch, &db, vec![provider_error(REFUSAL)]);
-
-        assert_eq!(
-            text(
-                &db,
-                "SELECT turn_id FROM events WHERE event_type='system:error'"
-            )
-            .await
-            .as_deref(),
-            Some("t"),
-            "the cause belongs to the turn it failed"
-        );
-        let request = McpCallbackRequest {
-            answer_bound_ms: None,
-            thread_id: None,
-            cwd: String::new(),
-            run_id: None,
-            tool: "read".to_string(),
-            payload: json!({}),
-            tool_use_id: None,
-            origin: None,
-        };
-        for surface in ["chat", "chat/turn/1", "chat/raw"] {
-            let read = produce_cairn_resource(&orch, &request, &format!("{NODE}/{surface}")).await;
-            assert!(
-                read.content.contains(REFUSAL),
-                "{surface}: {}",
-                read.content
-            );
-        }
-        for surface in ["chat", "chat/turn/1"] {
-            let found =
-                produce_cairn_resource(&orch, &request, &format!("{NODE}/{surface}?grep=ChatGPT"))
-                    .await;
-            assert_eq!(found.match_count, Some(1), "{surface}: {}", found.content);
-        }
-    }
-
     /// The post-tool shape the issue first suspected: Codex ends a turn normally
     /// with no assistant item after a tool result. That is a completed turn on a
     /// live process, never a crash.
@@ -3278,7 +3203,6 @@ mod tests {
         );
         assert!(orch.process_state.is_warm("r"));
     }
-
     #[tokio::test]
     async fn nodeless_run_does_not_enter_goal_turn_admission() {
         let db = Arc::new(crate::storage::migrated_test_db("nodeless-goal-admission").await);

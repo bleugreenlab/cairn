@@ -661,6 +661,7 @@ mod tests {
             Arc::new(DbState::new(db.clone(), search)),
             Arc::new(TestServicesBuilder::new().build()),
             temp,
+            crate::resource_support::testing::port(),
         )
         .build();
         (orch, db)
@@ -833,6 +834,7 @@ mod tests {
             Arc::new(DbState::new(db.clone(), search)),
             Arc::new(TestServicesBuilder::new().build()),
             temp.path().to_path_buf(),
+            crate::resource_support::testing::port(),
         )
         .build();
         let terminal = ResidentProcessKind::Terminal { slug: "lab".into() };
@@ -944,6 +946,7 @@ mod tests {
             Arc::new(DbState::new(db, search)),
             Arc::new(TestServicesBuilder::new().build()),
             temp.path().to_path_buf(),
+            crate::resource_support::testing::port(),
         )
         .build();
         // Fixtures otherwise start initialized; emulate the untouched startup
@@ -980,6 +983,7 @@ mod tests {
             Arc::new(DbState::new(db, search)),
             Arc::new(TestServicesBuilder::new().build()),
             temp.path().to_path_buf(),
+            crate::resource_support::testing::port(),
         )
         .build();
         let settings = temp.path().join("settings.yaml");

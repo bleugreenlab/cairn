@@ -1200,10 +1200,7 @@ pub(crate) async fn resolve_fence_policy(
 /// names, so an unresolvable fence is nearly always a job that started without
 /// that invariant being established. Naming the missing link is what turns a
 /// refused `run` batch from a dead end into a pointer at the path that skipped it.
-pub(crate) async fn fence_policy_for_run(
-    orch: &Orchestrator,
-    run_id: &str,
-) -> Result<Fence, String> {
+pub async fn fence_policy_for_run(orch: &Orchestrator, run_id: &str) -> Result<Fence, String> {
     // A live service run is fenced before any lookup that could fail.
     if orch.project_services.runs.get(run_id).is_some() {
         return Ok(Fence::Deny);
@@ -3895,33 +3892,31 @@ pub async fn ensure_wait_resolved_successor(
     .await
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+/// Fixtures this module's tests share with other modules' and crates' tests.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing {
     use super::*;
     use crate::db::DbState;
     use crate::services::testing::TestServicesBuilder;
     use crate::storage::SearchIndex;
     use std::sync::Arc;
 
-    #[test]
-    fn operator_approval_rejects_actor_snapshot_mismatch() {
-        let approval = desktop_approval();
-        let other = PrincipalRef::Machine {
-            device_id: "other-device".to_string(),
-        };
-        assert!(OperatorApproval::authenticated(other, approval.appearance().clone()).is_err());
-    }
-
-    pub(crate) async fn test_orchestrator() -> Orchestrator {
+    pub async fn test_orchestrator() -> Orchestrator {
         let root = tempfile::tempdir().unwrap().keep();
         let db_path = root.join("test.db");
         let local = LocalDb::open_migrated_for_test(db_path).await.unwrap();
         let search = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
         let db = Arc::new(DbState::new(Arc::new(local), search));
-        Orchestrator::builder(db, Arc::new(TestServicesBuilder::new().build()), root).build()
+        Orchestrator::builder(
+            db,
+            Arc::new(TestServicesBuilder::new().build()),
+            root,
+            crate::resource_support::testing::port(),
+        )
+        .build()
     }
 
-    pub(crate) async fn seed_allow_all_permission(orch: &Orchestrator) {
+    pub async fn seed_allow_all_permission(orch: &Orchestrator) {
         seed_permission_lineage(orch).await;
         orch.db
             .local
@@ -3941,7 +3936,7 @@ pub(crate) mod tests {
 
     /// The issue, execution, parent and child jobs and runs that
     /// [`seed_allow_all_permission`] files its prompt under, with no prompt filed.
-    pub(crate) async fn seed_permission_lineage(orch: &Orchestrator) {
+    pub async fn seed_permission_lineage(orch: &Orchestrator) {
         let snapshot = serde_json::json!({
             "recipe": {
                 "id": "recipe-1",
@@ -4021,31 +4016,6 @@ pub(crate) mod tests {
             .unwrap();
     }
 
-    /// Overwrite the seeded prompt with a real crossing `tool_input`, exactly as
-    /// `raise_fence` stores one.
-    async fn store_crossing(orch: &Orchestrator, crossing: super::super::fence::Crossing) {
-        let tool_input = crossing.stored_tool_input_for_test().replace('\'', "''");
-        orch.db
-            .local
-            .execute_script(format!(
-                "UPDATE permission_requests SET tool_input = '{tool_input}' \
-                 WHERE id = 'perm-request-1'"
-            ))
-            .await
-            .unwrap();
-    }
-
-    async fn perm_status(orch: &Orchestrator) -> Option<String> {
-        orch.db
-            .local
-            .query_opt_text(
-                "SELECT status FROM permission_requests WHERE id = 'perm-request-1'",
-                (),
-            )
-            .await
-            .unwrap()
-    }
-
     /// The property, asserted from the agent's side rather than at a boundary.
     ///
     /// An authenticated ancestor answers through a `permissions` resource, an
@@ -4057,7 +4027,7 @@ pub(crate) mod tests {
     /// This is deliberately not a test about the invoke boundary. Closing one
     /// switch there left two others open, because the boundary tests pinned the
     /// gate rather than the property.
-    pub(crate) fn desktop_approval() -> OperatorApproval {
+    pub fn desktop_approval() -> OperatorApproval {
         use cairn_common::identity::{
             Address, AppearanceEvidence, CredentialRef, VerificationMethod, VerificationRecord,
             VerificationStatus, VerificationStrength,
@@ -4090,6 +4060,61 @@ pub(crate) mod tests {
         OperatorApproval::authenticated(actor, snapshot).unwrap()
     }
 
+    /// Put the fixture's requesting run in a session of its own (`session-a`),
+    /// beside the parent's run in `session-parent`, so two agents' sessions
+    /// share one orchestrator.
+    pub async fn seed_two_sessions(orch: &Orchestrator) {
+        orch.db
+            .local
+            .execute_script(
+                "
+                INSERT INTO sessions(id, job_id, backend, status, created_at, updated_at)
+                 VALUES ('session-a','job-1','claude','active',1,1);
+                UPDATE runs SET session_id = 'session-a' WHERE id = 'run-1';
+                "
+                .to_string(),
+            )
+            .await
+            .unwrap();
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    pub use super::testing::*;
+    use super::*;
+
+    #[test]
+    fn operator_approval_rejects_actor_snapshot_mismatch() {
+        let approval = desktop_approval();
+        let other = PrincipalRef::Machine {
+            device_id: "other-device".to_string(),
+        };
+        assert!(OperatorApproval::authenticated(other, approval.appearance().clone()).is_err());
+    }
+    /// Overwrite the seeded prompt with a real crossing `tool_input`, exactly as
+    /// `raise_fence` stores one.
+    async fn store_crossing(orch: &Orchestrator, crossing: super::super::fence::Crossing) {
+        let tool_input = crossing.stored_tool_input_for_test().replace('\'', "''");
+        orch.db
+            .local
+            .execute_script(format!(
+                "UPDATE permission_requests SET tool_input = '{tool_input}' \
+                 WHERE id = 'perm-request-1'"
+            ))
+            .await
+            .unwrap();
+    }
+    async fn perm_status(orch: &Orchestrator) -> Option<String> {
+        orch.db
+            .local
+            .query_opt_text(
+                "SELECT status FROM permission_requests WHERE id = 'perm-request-1'",
+                (),
+            )
+            .await
+            .unwrap()
+    }
     #[tokio::test]
     async fn unknown_stored_channel_winner_fails_closed() {
         let orch = test_orchestrator().await;
@@ -4118,7 +4143,6 @@ pub(crate) mod tests {
         .expect_err("unknown historical answers must remain invalid");
         assert_eq!(perm_status(&orch).await.as_deref(), Some("pending"));
     }
-
     #[tokio::test]
     async fn persisted_resource_permission_claim_is_executed_once_by_direct_retry() {
         let orch = test_orchestrator().await;
@@ -4213,7 +4237,6 @@ pub(crate) mod tests {
             Some("1")
         );
     }
-
     #[tokio::test]
     async fn persisted_authenticated_claim_accepts_only_matching_fresh_proof() {
         let orch = test_orchestrator().await;
@@ -4275,7 +4298,6 @@ pub(crate) mod tests {
             Some("1")
         );
     }
-
     #[tokio::test]
     async fn persisted_authenticated_claim_rejects_mismatched_actor_or_transport_before_lease() {
         for (winner_transport, winner_actor) in [
@@ -4344,7 +4366,6 @@ pub(crate) mod tests {
             );
         }
     }
-
     fn agent_resource_answer(decision: PermissionDecision) -> PermissionAnswer {
         let (actor, appearance) = super::super::run_context::AuthenticatedAgent {
             home: "cairn://p/prj/1/1/parent".to_string(),
@@ -4357,7 +4378,6 @@ pub(crate) mod tests {
             .with_authenticated_appearance(actor, appearance)
             .unwrap()
     }
-
     #[tokio::test]
     async fn an_agent_cannot_allow_a_stored_prompt_that_names_no_path() {
         for scope in [PermissionScope::Once, PermissionScope::Session] {
@@ -4391,7 +4411,6 @@ pub(crate) mod tests {
             );
         }
     }
-
     /// "The request is still pending for the operator" has to be true of the
     /// GATE, not just of the row.
     ///
@@ -4491,7 +4510,6 @@ pub(crate) mod tests {
             "the decision that executed is the one the gate records"
         );
     }
-
     /// An authenticated parent with an allow fence may delegate a bounded path
     /// crossing to its child without granting an escape from the sandbox.
     #[tokio::test]
@@ -4517,7 +4535,6 @@ pub(crate) mod tests {
 
         assert_eq!(perm_status(&orch).await.as_deref(), Some("allowed"));
     }
-
     #[tokio::test]
     async fn an_ancestor_path_allow_requires_its_own_fence_or_exact_session_grant() {
         let orch = test_orchestrator().await;
@@ -4569,25 +4586,6 @@ pub(crate) mod tests {
         .expect("an ancestor may delegate its existing exact crossing grant");
         assert_eq!(perm_status(&orch).await.as_deref(), Some("allowed"));
     }
-
-    /// Put the fixture's requesting run in a session of its own (`session-a`),
-    /// beside the parent's run in `session-parent`, so two agents' sessions
-    /// share one orchestrator.
-    pub(crate) async fn seed_two_sessions(orch: &Orchestrator) {
-        orch.db
-            .local
-            .execute_script(
-                "
-                INSERT INTO sessions(id, job_id, backend, status, created_at, updated_at)
-                 VALUES ('session-a','job-1','claude','active',1,1);
-                UPDATE runs SET session_id = 'session-a' WHERE id = 'run-1';
-                "
-                .to_string(),
-            )
-            .await
-            .unwrap();
-    }
-
     /// Whether `run_id` gets `crossing` from the fence without anyone being
     /// asked. A crossing nothing grants files a prompt and waits on it, which
     /// the bound cuts short.
@@ -4616,7 +4614,6 @@ pub(crate) mod tests {
             Ok(super::super::fence::FenceDecision::Allow)
         )
     }
-
     /// An operator's "allow for this session" answers the session it was given
     /// to. Another agent's session raising the same crossing is still asked.
     #[tokio::test]
@@ -4646,7 +4643,6 @@ pub(crate) mod tests {
             "session B must not be answered by session A's grant"
         );
     }
-
     /// A `once` approval answers the one call it was given for, while that call
     /// is re-dispatched: not another call of the same session, not another
     /// session's call, and nothing once it is released.
@@ -4687,7 +4683,6 @@ pub(crate) mod tests {
         );
         assert!(orch.containment_grants.is_empty());
     }
-
     /// A session's grants end with it, and the sweep that ends them leaves an
     /// open session's alone.
     #[tokio::test]
@@ -4729,7 +4724,6 @@ pub(crate) mod tests {
             "another session's grants outlive it"
         );
     }
-
     #[tokio::test]
     async fn nonoperator_answers_require_authenticated_strict_ancestor_provenance() {
         for decision in [PermissionDecision::Allow, PermissionDecision::Deny] {
@@ -4806,7 +4800,6 @@ pub(crate) mod tests {
             }
         }
     }
-
     /// Only a fence crossing is delegable to an ancestor. A tool prompt is the
     /// operator's to answer on every backend, even when a Codex session
     /// approval already covers the very tool.
@@ -4851,7 +4844,6 @@ pub(crate) mod tests {
             .is_none());
         }
     }
-
     /// An agent may not give itself the sensitive-read denylist, through a `run`
     /// read crossing, the `read` verb's, or a write whose path overlaps the list.
     /// It may still deny one, and an operator may allow one.
@@ -4917,7 +4909,6 @@ pub(crate) mod tests {
             }
         }
     }
-
     /// An agent may not approve its own way into Cairn's state through any verb.
     /// `Crossing::write_outside` is what the `write` verb raises, and it builds
     /// no policy for `grant_crossing` to refuse, so this gate is what stops it.
@@ -5000,7 +4991,6 @@ pub(crate) mod tests {
             );
         }
     }
-
     /// A prompt written before the path/command kinds were split is treated as
     /// an escape rather than as a crossing.
     ///
@@ -5046,7 +5036,6 @@ pub(crate) mod tests {
         .expect_err("a legacy command crossing must not be self-approvable");
         assert_eq!(perm_status(&orch).await.as_deref(), Some("pending"));
     }
-
     /// A stored escape, as an earlier build raised one for a command the
     /// sandbox blocked without reporting a path.
     fn stored_escape() -> super::super::fence::Crossing {
@@ -5055,7 +5044,6 @@ pub(crate) mod tests {
             "make check > /var/tmp/check.log",
         )
     }
-
     async fn perm_column(orch: &Orchestrator, column: &str) -> Option<String> {
         orch.db
             .local
@@ -5066,7 +5054,6 @@ pub(crate) mod tests {
             .await
             .unwrap()
     }
-
     async fn tool_results(orch: &Orchestrator) -> i64 {
         orch.db
             .local
@@ -5078,7 +5065,6 @@ pub(crate) mod tests {
             .await
             .unwrap()
     }
-
     /// cairn/5529's specimen: the operator's desktop allowed the escape, then
     /// the parent thread's deny arrived. That deny was refused with "cannot
     /// reconstruct AuthenticatedDesktop permission authority", which read as
@@ -5120,7 +5106,6 @@ pub(crate) mod tests {
             "the late answer resumes nothing"
         );
     }
-
     /// The same race before the operator's answer has been applied. Only the
     /// operator's own retry can apply it, so a later answer neither replaces it
     /// nor fails trying to rebuild the operator's authority.
@@ -5183,7 +5168,6 @@ pub(crate) mod tests {
         .expect("the operator's own retry still applies it");
         assert_eq!(perm_status(&orch).await.as_deref(), Some("allowed"));
     }
-
     /// An agent's deny names the agent, not the operator, and its note reaches
     /// both a waiter that is still inline (through the broadcast) and the
     /// durable record.
@@ -5229,7 +5213,6 @@ pub(crate) mod tests {
             }
         );
     }
-
     #[test]
     fn a_denial_names_its_denier_and_reads_plainly_without_one() {
         assert_eq!(
@@ -5259,7 +5242,6 @@ pub(crate) mod tests {
             "an unverified local caller"
         );
     }
-
     fn codex_mcp_request_input() -> String {
         serde_json::json!({
             "serverName": "cairn",
@@ -5274,7 +5256,6 @@ pub(crate) mod tests {
         })
         .to_string()
     }
-
     #[tokio::test]
     async fn an_allow_all_answer_sets_requesting_agent_fence_to_allow() {
         let orch = test_orchestrator().await;
@@ -5303,13 +5284,11 @@ pub(crate) mod tests {
         let snapshot = crate::config::snapshot_migrate::load(&snapshot).unwrap();
         assert_eq!(snapshot.agents["agent-1"].fence, Some(Fence::Allow));
     }
-
     #[test]
     fn codex_command_execution_allow_uses_decision_shape() {
         let response = build_codex_permission_response("codex/command_execution", "{}", "allow");
         assert_eq!(response, serde_json::json!({ "decision": "accept" }));
     }
-
     #[test]
     fn codex_permissions_allow_uses_permissions_shape() {
         let response = build_codex_permission_response(
@@ -5328,7 +5307,6 @@ pub(crate) mod tests {
             })
         );
     }
-
     #[test]
     fn codex_permissions_deny_grants_no_permissions() {
         let response = build_codex_permission_response(
@@ -5341,7 +5319,6 @@ pub(crate) mod tests {
             serde_json::json!({ "permissions": {}, "scope": "turn" })
         );
     }
-
     #[test]
     fn codex_mcp_elicitation_allow_uses_action_shape() {
         let response = build_codex_mcp_elicitation_response(&codex_mcp_request_input(), "allow");
@@ -5350,7 +5327,6 @@ pub(crate) mod tests {
             serde_json::json!({ "action": "accept", "content": null, "_meta": null })
         );
     }
-
     #[test]
     fn codex_mcp_elicitation_deny_uses_decline_action_shape() {
         let response = build_codex_mcp_elicitation_response(&codex_mcp_request_input(), "deny");
@@ -5359,7 +5335,6 @@ pub(crate) mod tests {
             serde_json::json!({ "action": "decline", "content": null, "_meta": null })
         );
     }
-
     /// A job with one session and run, and a predecessor turn in `state`.
     async fn seed_successor_lineage(orch: &Orchestrator, predecessor_state: &str) {
         orch.db
@@ -5387,7 +5362,6 @@ pub(crate) mod tests {
             .await
             .unwrap();
     }
-
     #[tokio::test]
     async fn inline_host_wait_stale_owner_preserves_answer_and_unwinds_pending_head() {
         use crate::agent_process::process::RunHandle;
@@ -5583,7 +5557,6 @@ pub(crate) mod tests {
             assert!(orch.job_launch_lock("job-1").try_lock().is_ok());
         }
     }
-
     #[tokio::test]
     async fn inline_host_wait_foreign_successor_delivers_without_rotation() {
         use crate::agent_process::process::RunHandle;
@@ -5655,7 +5628,6 @@ pub(crate) mod tests {
             );
         }
     }
-
     async fn successor_for(orch: &Orchestrator, run_id: &str) -> HostWaitSuccessor {
         let run_id = run_id.to_string();
         orch.db
@@ -5675,7 +5647,6 @@ pub(crate) mod tests {
             .await
             .unwrap()
     }
-
     #[tokio::test]
     async fn a_yielded_predecessor_mints_a_pending_successor_without_starting_it() {
         let orch = test_orchestrator().await;
@@ -5717,7 +5688,6 @@ pub(crate) mod tests {
         assert_eq!(reason, "permission_response");
         assert_eq!(current.as_deref(), Some(turn_id.as_str()));
     }
-
     #[tokio::test]
     async fn an_open_provider_turn_mints_nothing() {
         let orch = test_orchestrator().await;
@@ -5736,7 +5706,6 @@ pub(crate) mod tests {
             1
         );
     }
-
     #[tokio::test]
     async fn a_sibling_answer_reuses_the_existing_successor() {
         let orch = test_orchestrator().await;
@@ -5765,7 +5734,6 @@ pub(crate) mod tests {
             "a second answer for the same predecessor mints nothing"
         );
     }
-
     #[tokio::test]
     async fn a_busy_job_and_a_foreign_successor_are_not_adopted() {
         let orch = test_orchestrator().await;
@@ -5802,7 +5770,6 @@ pub(crate) mod tests {
             "a steer that already continued the predecessor is not this answer's turn"
         );
     }
-
     #[tokio::test]
     async fn a_run_without_a_job_is_unowned() {
         let orch = test_orchestrator().await;
@@ -5821,7 +5788,6 @@ pub(crate) mod tests {
             HostWaitSuccessor::Unowned
         );
     }
-
     #[test]
     fn permission_response_does_not_cold_resume_when_inline_waiter_was_present() {
         let resume = PermissionResponseResume {
@@ -5842,7 +5808,6 @@ pub(crate) mod tests {
         assert!(should_resume_permission_response(None, &resume, false));
         assert!(!should_resume_permission_response(None, &resume, true));
     }
-
     #[test]
     fn terminal_origin_permission_response_never_resumes_agent_turn() {
         // `shell_command_escape`, matching what this fixture actually is: the
@@ -5886,7 +5851,6 @@ pub(crate) mod tests {
             false
         ));
     }
-
     #[test]
     fn grant_error_rides_on_the_response_without_rewriting_the_answer() {
         let augmented = with_grant_error(r#"{"behavior":"allow"}"#, "disk full");
@@ -5895,7 +5859,6 @@ pub(crate) mod tests {
         assert_eq!(value["behavior"], "allow");
         assert_eq!(value[GRANT_ERROR_KEY], "disk full");
     }
-
     #[test]
     fn grant_error_survives_a_response_that_is_not_json() {
         let augmented = with_grant_error("not json at all", "disk full");
