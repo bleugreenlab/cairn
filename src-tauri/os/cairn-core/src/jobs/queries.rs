@@ -1930,7 +1930,7 @@ mod tests {
         derive_node_activity, issue_status_indicators, mark_thread_viewed, thread_live_activity,
         thread_unread_counts, JobTabs, NodeActivity,
     };
-    use crate::storage::{LocalDb, MigrationRunner, RowExt, TURSO_MIGRATIONS};
+    use crate::storage::{LocalDb, RowExt};
     use cairn_db::turso::params;
 
     #[test]
@@ -1991,17 +1991,8 @@ mod tests {
     }
 
     async fn test_db() -> LocalDb {
-        let temp = tempfile::tempdir().unwrap();
-        std::mem::forget(temp.path().to_path_buf());
-        let db = LocalDb::open(temp.path().join("node-status.db"))
-            .await
-            .unwrap();
-        std::mem::forget(temp);
-        MigrationRunner::new(TURSO_MIGRATIONS.to_vec())
-            .run(&db)
-            .await
-            .unwrap();
-        db
+        let path = tempfile::tempdir().unwrap().keep().join("node-status.db");
+        LocalDb::open_migrated_for_test(path).await.unwrap()
     }
 
     // ── Per-thread unread transcript counts ────────────────────────────────

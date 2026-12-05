@@ -81,14 +81,10 @@ pub(in crate::backends) async fn orchestrator(
     use crate::db::DbState;
     use crate::orchestrator::OrchestratorBuilder;
     use crate::services::testing::TestServicesBuilder;
-    use crate::storage::{MigrationRunner, SearchIndex, TURSO_MIGRATIONS};
+    use crate::storage::SearchIndex;
 
     let db_dir = tempfile::tempdir().unwrap();
-    let db = LocalDb::open(db_dir.path().join("scripted.db"))
-        .await
-        .unwrap();
-    MigrationRunner::new(TURSO_MIGRATIONS.to_vec())
-        .run(&db)
+    let db = LocalDb::open_migrated_for_test(db_dir.path().join("scripted.db"))
         .await
         .unwrap();
     let root = tempfile::tempdir().unwrap().keep();

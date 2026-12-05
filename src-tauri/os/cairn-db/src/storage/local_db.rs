@@ -777,6 +777,13 @@ pub struct LocalDb {
     /// against reintroducing per-call connect.
     #[cfg(test)]
     connections_created: AtomicUsize,
+    /// Every connection this handle opens runs `PRAGMA synchronous = OFF`, so
+    /// commits and checkpoints skip `fsync`. Set only by
+    /// [`Self::open_unsynced_for_test`], for throwaway test databases whose
+    /// durability across a power loss is meaningless; on a write-saturated
+    /// disk-backed temp dir those fsyncs dominated database-backed tests.
+    #[cfg(any(test, feature = "test-utils"))]
+    synchronous_off: bool,
     /// [`READ_STATEMENT_BOUND`] outside tests, which shorten it.
     read_bound: Duration,
     /// Forces the history read seam's source for tests and the clone harness.
@@ -830,11 +837,30 @@ impl LocalDb {
         Self::open_local(path, RetryConfig::default(), Some(lineage)).await
     }
 
+    /// Open a throwaway test database whose connections never `fsync`.
+    ///
+    /// Production opens keep the engine's default `synchronous = FULL`; only the
+    /// migrated-test-database fixture and its template build come through here.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(super) async fn open_unsynced_for_test(path: impl AsRef<Path>) -> DbResult<Self> {
+        let mut db = Self::unconfigured(path, RetryConfig::default()).await?;
+        db.synchronous_off = true;
+        db.finish_open(None).await
+    }
+
     async fn open_local(
         path: impl AsRef<Path>,
         retry: RetryConfig,
         lineage: Option<&[Migration]>,
     ) -> DbResult<Self> {
+        Self::unconfigured(path, retry)
+            .await?
+            .finish_open(lineage)
+            .await
+    }
+
+    /// The handle over the engine database, before any connection is opened.
+    async fn unconfigured(path: impl AsRef<Path>, retry: RetryConfig) -> DbResult<Self> {
         let path = path.as_ref().to_path_buf();
         require_db_path(&path)?;
         let path_string = path.to_string_lossy().to_string();
@@ -858,6 +884,8 @@ impl LocalDb {
             write_transaction_count: AtomicUsize::new(0),
             #[cfg(test)]
             connections_created: AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-utils"))]
+            synchronous_off: false,
             read_bound: READ_STATEMENT_BOUND,
             #[cfg(any(test, feature = "test-utils"))]
             history_source_override: Mutex::new(None),
@@ -865,12 +893,16 @@ impl LocalDb {
             history_evicted: AtomicBool::new(false),
             announcements: Arc::default(),
         };
-        if let Some(lineage) = lineage {
-            db.refuse_newer_store(lineage).await?;
-        }
-        db.configure().await?;
-        db.initialize_history_capability().await?;
         Ok(db)
+    }
+
+    async fn finish_open(self, lineage: Option<&[Migration]>) -> DbResult<Self> {
+        if let Some(lineage) = lineage {
+            self.refuse_newer_store(lineage).await?;
+        }
+        self.configure().await?;
+        self.initialize_history_capability().await?;
+        Ok(self)
     }
 
     /// Refuse this store with [`DbError::StoreNewerThanBuild`] when its ledger
@@ -1294,6 +1326,12 @@ impl LocalDb {
         conn.execute("PRAGMA foreign_keys = ON", ()).await?;
         conn.execute(&format!("PRAGMA cache_size = {PAGE_CACHE_LIMIT}"), ())
             .await?;
+        // Per connection in the engine: the sync mode a commit or checkpoint
+        // honours is the one on the connection that runs it.
+        #[cfg(any(test, feature = "test-utils"))]
+        if self.synchronous_off {
+            conn.execute("PRAGMA synchronous = OFF", ()).await?;
+        }
         Ok(conn)
     }
 
@@ -4073,6 +4111,32 @@ mod tests {
             value, PAGE_CACHE_LIMIT as i64,
             "a connection opened outside the pool must be configured too"
         );
+    }
+
+    /// Only the test fixture trades durability for speed: a production open
+    /// keeps the engine's `synchronous = FULL` (2), while every connection of a
+    /// migrated test database, pooled or direct, runs with `OFF` (0).
+    #[tokio::test]
+    async fn only_test_databases_skip_fsync() {
+        let dir = tempdir().unwrap();
+        let production = LocalDb::open(dir.path().join("production.db"))
+            .await
+            .unwrap();
+        assert_eq!(
+            query_i64(&production, "PRAGMA synchronous").await.unwrap(),
+            2
+        );
+        let direct = production.connect().await.unwrap();
+        let mut rows = direct.query("PRAGMA synchronous", ()).await.unwrap();
+        assert_eq!(rows.next().await.unwrap().unwrap().i64(0).unwrap(), 2);
+
+        let test = LocalDb::open_migrated_for_test(dir.path().join("test.db"))
+            .await
+            .unwrap();
+        assert_eq!(query_i64(&test, "PRAGMA synchronous").await.unwrap(), 0);
+        let direct = test.connect().await.unwrap();
+        let mut rows = direct.query("PRAGMA synchronous", ()).await.unwrap();
+        assert_eq!(rows.next().await.unwrap().unwrap().i64(0).unwrap(), 0);
     }
 
     /// A read that finished must not be failed by its own teardown. The engine

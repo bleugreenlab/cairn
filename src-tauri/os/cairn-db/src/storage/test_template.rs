@@ -41,6 +41,11 @@ impl LocalDb {
     /// this opens it and runs the chain over it exactly as that pair of calls
     /// would, since a copy would clobber what the caller put there.
     ///
+    /// Its connections run `PRAGMA synchronous = OFF`: a test database is
+    /// deleted moments after use, so the `fsync` on every commit and checkpoint
+    /// buys nothing and, across parallel test processes on a disk-backed temp
+    /// dir, saturates the volume.
+    ///
     /// Either way the handle carries a [`FileContentStore`] at `<path>.archive`,
     /// as every production private database does, so archival under test takes
     /// the one offloaded path. A test that needs a storeless handle opens with
@@ -48,7 +53,7 @@ impl LocalDb {
     pub async fn open_migrated_for_test(path: impl AsRef<Path>) -> DbResult<Self> {
         let path = path.as_ref();
         if db_set_paths(path).iter().any(|member| member.exists()) {
-            let db = Self::open(path).await?;
+            let db = Self::open_unsynced_for_test(path).await?;
             MigrationRunner::new(TURSO_MIGRATIONS.to_vec())
                 .run(&db)
                 .await?;
@@ -67,7 +72,7 @@ impl LocalDb {
                 })?;
             }
         }
-        let db = Self::open(path).await?;
+        let db = Self::open_unsynced_for_test(path).await?;
         install_test_archive(&db, path);
         Ok(db)
     }
@@ -101,7 +106,10 @@ async fn published_template() -> DbResult<PathBuf> {
         .tempdir_in(&root)
         .map_err(|e| io("staging dir", e))?;
     {
-        let db = LocalDb::open(staging.path().join(TEMPLATE_FILE)).await?;
+        // Unsynced is safe here too: copies read the image back through the
+        // page cache on this host, and publication's rename is what makes it
+        // visible, not durability.
+        let db = LocalDb::open_unsynced_for_test(staging.path().join(TEMPLATE_FILE)).await?;
         MigrationRunner::new(TURSO_MIGRATIONS.to_vec())
             .run(&db)
             .await?;

@@ -929,7 +929,6 @@ pub(crate) async fn collect_inputs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::{MigrationRunner, TURSO_MIGRATIONS};
 
     const HEAD: &str = "head000000000000000000000000000000000000";
     const PARENT: &str = "parent0000000000000000000000000000000000";
@@ -1406,9 +1405,7 @@ pinBumps:
 
     async fn verdict_db() -> LocalDb {
         let dir = tempfile::tempdir().unwrap();
-        let db = LocalDb::open(dir.keep().join("pin-bump.db")).await.unwrap();
-        MigrationRunner::new(TURSO_MIGRATIONS.to_vec())
-            .run(&db)
+        let db = LocalDb::open_migrated_for_test(dir.keep().join("pin-bump.db"))
             .await
             .unwrap();
         db.execute(
