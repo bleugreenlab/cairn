@@ -65,6 +65,9 @@ pub const CLAUDE_HARDENING_ENV: &[(&str, &str)] = &[
 /// every held call, which is what keeps the idle bound from firing; the idle
 /// setting is the backstop for a CLI build that stops honoring them. It is not
 /// 0, which would disable the bound even for a wedged socket.
+///
+/// [`AUTO_COMPACT_WINDOW_ENV`] is set so that Cairn, not a server experiment,
+/// decides when the CLI compacts on its own; see [`claude_auto_compact_window`].
 pub fn claude_session_env() -> Vec<(&'static str, String)> {
     let tool_timeout_ms = AGENT_MCP_TOOL_TIMEOUT.as_millis().to_string();
     CLAUDE_HARDENING_ENV
@@ -75,8 +78,39 @@ pub fn claude_session_env() -> Vec<(&'static str, String)> {
             ("CLAUDE_CODE_ENABLE_TASKS", "false".to_string()),
             ("MCP_TOOL_TIMEOUT", tool_timeout_ms.clone()),
             ("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT", tool_timeout_ms),
+            (
+                AUTO_COMPACT_WINDOW_ENV,
+                claude_auto_compact_window().to_string(),
+            ),
         ])
         .collect()
+}
+
+/// The variable that sets the Claude CLI's auto-compact window. It outranks
+/// `autoCompactWindow` in any settings file, and the server-tuned default.
+pub const AUTO_COMPACT_WINDOW_ENV: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
+
+/// The auto-compact window every Claude session is launched with: the largest
+/// window any Claude model is served with, whatever the session's model.
+///
+/// Without it, CLI 2.1.336 compacts a 1M-context model at a server-tuned
+/// `auto` window, observed near 400k. Cairn's profiles carry no settings file,
+/// so nothing else overrides that. A thread rebuilds itself from its seed at
+/// `thread_compact_threshold` of the window (0.8 by default), so the CLI
+/// compacting first replaces the thread's arc with the CLI's generic summary.
+/// With this set, the CLI's own compaction sits above Cairn's rebuild as a
+/// backstop.
+///
+/// It is not the model's window as `claude_context_window` resolves it. That
+/// resolution is biased low, because a window read too small only rebuilds
+/// early; it answers 200k for the bare `sonnet` alias, which 2.1.302 and later
+/// serve at 1M. Here the bias has to run the other way. 2.1.336 uses
+/// `min(model window, this value)` (`/autocompact` reports "capped to N by
+/// model"), so a value above a model's window costs nothing, while one below
+/// it makes the CLI compact before Cairn's rebuild can. Recheck that cap on a
+/// pin bump.
+pub fn claude_auto_compact_window() -> i64 {
+    cairn_models_types::catalog::CLAUDE_LONG_WINDOW
 }
 
 /// Every way a Claude CLI can be handed a credential through its environment.
@@ -530,6 +564,63 @@ mod tests {
         let tool_timeout_ms = AGENT_MCP_TOOL_TIMEOUT.as_millis().to_string();
         for name in ["MCP_TOOL_TIMEOUT", "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT"] {
             assert_eq!(config.env.get(name), Some(&tool_timeout_ms), "{name}");
+        }
+    }
+
+    /// Every launch names the CLI's auto-compact window, at or above the
+    /// window Cairn reads for the session's model. Cairn rebuilds a thread at a
+    /// fraction of that window, so a CLI window any lower would compact first.
+    #[test]
+    fn every_launch_sets_an_auto_compact_window_at_or_above_the_models_window() {
+        use crate::interface::session::{
+            ApprovalMode, ClaudeSpec, PlacedFile, SecretEnv, SessionSpec,
+        };
+        use cairn_models_types::catalog::claude_context_window;
+        let launch = |model: Option<&str>| {
+            let spec = SessionSpec {
+                start: SessionStart::New {
+                    session_id: "window".to_string(),
+                },
+                model: model.map(str::to_string),
+                effort: None,
+                approval: ApprovalMode::Deny,
+                output_schema: None,
+                cwd: "/tmp/scratch".to_string(),
+                env: std::collections::BTreeMap::new(),
+                mcp: None,
+                secrets: SecretEnv::new().with("CLAUDE_CONFIG_DIR", "/cairn/claude-home"),
+                account_id: None,
+                provider: ProviderSpec::Claude(ClaudeSpec {
+                    system_prompt: PlacedFile {
+                        dir: "/tmp/scratch".to_string(),
+                        name: "system.md".to_string(),
+                        contents: "answer".to_string(),
+                    },
+                    hook_settings: None,
+                    mode: ClaudeMode::OneShot {
+                        prompt: "hello".to_string(),
+                    },
+                }),
+            };
+            ClaudeCli::spawn_config("/bin/claude", &spec, None, None)
+                .unwrap()
+                .env
+                .get(AUTO_COMPACT_WINDOW_ENV)
+                .cloned()
+        };
+
+        // Opus is launched as `opus[1m]`: its full 1M window.
+        assert_eq!(launch(Some("opus")).as_deref(), Some("1000000"));
+        assert_eq!(claude_context_window("opus"), 1_000_000);
+        // A 200k model gets the same value; the CLI caps it at the model's
+        // own window. So does a bare alias Cairn reads as 200k but a current
+        // CLI serves at 1M, and a launch that names no model at all.
+        for model in [Some("claude-opus-4-6"), Some("sonnet"), None] {
+            assert_eq!(launch(model).as_deref(), Some("1000000"), "{model:?}");
+        }
+        assert_eq!(claude_context_window("claude-opus-4-6"), 200_000);
+        for model in ["opus", "opus[1m]", "claude-opus-4-6", "sonnet", "haiku"] {
+            assert!(claude_auto_compact_window() >= claude_context_window(model));
         }
     }
 

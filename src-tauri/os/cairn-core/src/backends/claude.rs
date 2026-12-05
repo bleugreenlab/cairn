@@ -2142,7 +2142,9 @@ mod launch_contract_tests {
     use cairn_models::interface::session::{
         ApprovalMode, ClaudeMode, ClaudeSpec, PlacedFile, ProviderSpec, SecretEnv, SessionSpec,
     };
-    use cairn_models::session::claude::{ClaudeCli, CLAUDE_HARDENING_ENV};
+    use cairn_models::session::claude::{
+        claude_auto_compact_window, ClaudeCli, AUTO_COMPACT_WINDOW_ENV, CLAUDE_HARDENING_ENV,
+    };
     use cairn_models::session::mcp::{McpServer, McpServers};
     use std::collections::{BTreeMap, HashMap};
 
@@ -2234,6 +2236,7 @@ mod launch_contract_tests {
         let tool_timeout_ms = cairn_common::callback_contract::AGENT_MCP_TOOL_TIMEOUT
             .as_millis()
             .to_string();
+        let auto_compact_window = claude_auto_compact_window().to_string();
         CLAUDE_HARDENING_ENV
             .iter()
             .copied()
@@ -2247,6 +2250,7 @@ mod launch_contract_tests {
                     "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT",
                     tool_timeout_ms.as_str(),
                 ),
+                (AUTO_COMPACT_WINDOW_ENV, auto_compact_window.as_str()),
                 ("GIT_AUTHOR_NAME", "Cairn Agent"),
                 ("GIT_AUTHOR_EMAIL", "agent@example.com"),
                 ("GIT_COMMITTER_NAME", "Cairn Agent"),
@@ -3495,6 +3499,19 @@ impl ClaudeHost for ClaudeReaderHost {
     }
     fn context_snapshot(&self, snapshot: ContextTokenState) {
         self.orch.store_context_token_snapshot(snapshot);
+    }
+    fn native_compaction(&self, compaction: NativeCompaction) {
+        let Some(job_id) = run_job_id(CLAUDE_BACKEND_NAME, &self.run_db, &self.run_id) else {
+            return;
+        };
+        crate::execution::jobs::warn_native_thread_compaction(
+            &self.orch,
+            &self.run_db,
+            &job_id,
+            self.session_id.as_deref(),
+            compaction.trigger.as_deref(),
+            compaction.pre_tokens,
+        );
     }
     fn complete(&self, outcome: ClaudeTurnOutcome, context: ClaudeTurnContext) {
         apply_claude_turn_completion(

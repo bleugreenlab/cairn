@@ -1252,7 +1252,8 @@ pub struct ProviderModelCatalog {
     pub error: Option<String>,
 }
 
-const CLAUDE_LONG_WINDOW: i64 = 1_000_000;
+/// The largest context window any Claude model is served with.
+pub const CLAUDE_LONG_WINDOW: i64 = 1_000_000;
 const CLAUDE_DEFAULT_WINDOW: i64 = 200_000;
 
 /// The context window assumed for a Claude model the CLI has not yet reported a

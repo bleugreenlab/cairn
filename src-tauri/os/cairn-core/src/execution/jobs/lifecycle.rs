@@ -6132,6 +6132,47 @@ fn thread_compaction_capability(owning_db: &Arc<LocalDb>, job_id: &str) -> Threa
     .unwrap_or(ThreadCompaction::Disabled)
 }
 
+/// Warn that a provider compacted a thread's session on its own, and answer
+/// the warning, or `None` for a job that does not compact as a thread.
+///
+/// A thread carries its history forward through its own rebuild, which fires
+/// at `thread_compact_threshold` of the window. A provider compaction that
+/// lands first replaces the conversation with the provider's generic summary,
+/// and the thread's arc is never carried forward. Nothing is rebuilt after the
+/// fact; this warning is how a CLI change that moves the provider's compaction
+/// below Cairn's threshold gets noticed.
+pub(crate) fn warn_native_thread_compaction(
+    orch: &Orchestrator,
+    owning_db: &Arc<LocalDb>,
+    job_id: &str,
+    session_id: Option<&str>,
+    trigger: Option<&str>,
+    pre_tokens: Option<i64>,
+) -> Option<String> {
+    if !thread_compaction_capability(owning_db, job_id).is_enabled() {
+        return None;
+    }
+    let reading = session_id.and_then(|session_id| session_occupancy(orch, session_id));
+    let window = reading.map(|(_, window)| window);
+    let occupancy = match (pre_tokens.or(reading.map(|(used, _)| used)), window) {
+        (Some(used), Some(window)) if window > 0 => {
+            format!("{used} of {window} tokens ({}%)", used * 100 / window)
+        }
+        (Some(used), _) => format!("{used} tokens of an unknown window"),
+        (None, _) => "an unreported occupancy".to_string(),
+    };
+    let warning = format!(
+        "Thread job {} was compacted by its provider ({} trigger) at {occupancy}, before \
+         Cairn's thread rebuild at {:.0}% of the window: the provider's summary replaced the \
+         conversation and the thread's arc was not carried forward",
+        &job_id[..job_id.len().min(8)],
+        trigger.unwrap_or("unreported"),
+        orch.get_settings().thread_compact_threshold * 100.0,
+    );
+    log::warn!("{warning}");
+    Some(warning)
+}
+
 /// The session's live context occupancy, as the provider last reported it.
 ///
 /// `None` — no snapshot yet, an unrecognized model, a backend catalog without a
@@ -9353,6 +9394,58 @@ mod tests {
                 .as_deref(),
             Some("rotated_compaction")
         );
+    }
+
+    /// A provider compaction on a thread's session bypassed the thread's arc,
+    /// and says so naming the job and how full the window was; on an ordinary
+    /// node it is the provider doing its job, and says nothing.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_provider_compaction_warns_only_on_a_thread() {
+        let (orch, db) = node_with_a_provider_request("native-thread-compaction").await;
+        orch.store_context_token_snapshot(crate::models::ContextTokenState {
+            run_id: "r1".to_string(),
+            session_id: Some("s1".to_string()),
+            backend: "claude".to_string(),
+            model: Some("opus".to_string()),
+            used_tokens: 390_000,
+            context_window: Some(1_000_000),
+            auto_compact_limit: None,
+            reasoning_tokens: None,
+            last_output_tokens: None,
+            captured_at: 1,
+            estimate: false,
+        });
+        let warn = || {
+            super::warn_native_thread_compaction(
+                &orch,
+                &db,
+                "j",
+                Some("s1"),
+                Some("auto"),
+                Some(400_000),
+            )
+        };
+        assert_eq!(
+            warn(),
+            None,
+            "an ordinary node's compaction is not a bypass"
+        );
+
+        db.execute_script(
+            "INSERT INTO threads(id, project_id, name, status, attention, created_at, updated_at)
+               VALUES('t','p','general','active','none',1,1);
+             UPDATE jobs SET thread_id = 't' WHERE id = 'j';",
+        )
+        .await
+        .unwrap();
+        let warning = warn().expect("a thread's provider compaction warns");
+        assert!(warning.contains("Thread job j "), "{warning}");
+        assert!(warning.contains("(auto trigger)"), "{warning}");
+        assert!(
+            warning.contains("400000 of 1000000 tokens (40%)"),
+            "{warning}"
+        );
+        assert!(warning.contains("arc was not carried forward"), "{warning}");
     }
 
     /// A thread pays for a rebuild in its own reasoning, and a thread with

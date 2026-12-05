@@ -59,6 +59,9 @@ pub trait ClaudeHost: Send + Sync {
     /// persisted.
     fn provider_limit_result(&self, report: ProviderLimitReport<'_>) -> bool;
     fn context_snapshot(&self, snapshot: ContextTokenState);
+    /// The CLI compacted the conversation itself (`system`/`compact_boundary`).
+    /// The boundary is still recorded in the transcript as any system event is.
+    fn native_compaction(&self, compaction: NativeCompaction);
     fn complete(&self, outcome: ClaudeTurnOutcome, context: ClaudeTurnContext);
     fn artifact_handoff(&self);
     fn interrupt(&self) -> Result<(), String>;
@@ -95,6 +98,29 @@ pub struct ProviderLimitReport<'a> {
     /// could run it again.
     pub tool_in_flight: bool,
     pub now: i64,
+}
+
+/// A compaction the CLI ran on its own conversation, as its `compact_boundary`
+/// event's `compact_metadata` reported it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeCompaction {
+    /// `auto` when the CLI's auto-compact window fired, `manual` for `/compact`.
+    pub trigger: Option<String>,
+    /// The context occupancy the CLI compacted from.
+    pub pre_tokens: Option<i64>,
+}
+
+impl NativeCompaction {
+    fn of(data: &serde_json::Value) -> Self {
+        let metadata = data.get("compact_metadata");
+        let field = |name: &str| metadata.and_then(|metadata| metadata.get(name));
+        Self {
+            trigger: field("trigger")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string),
+            pre_tokens: field("pre_tokens").and_then(serde_json::Value::as_i64),
+        }
+    }
 }
 
 pub struct ClaudeEof {
@@ -1446,6 +1472,9 @@ impl ClaudeRuntime {
                                 host.process_state.set_reported_model(run_id, model);
                             }
                         }
+                        if subtype == "compact_boundary" {
+                            host.host.native_compaction(NativeCompaction::of(data));
+                        }
                     }
 
                     // The facet's one rule for credential events; the host
@@ -2542,6 +2571,12 @@ mod depletion_order_tests {
         fn context_snapshot(&self, snapshot: ContextTokenState) {
             self.snapshots.lock().unwrap().push(snapshot);
         }
+        fn native_compaction(&self, compaction: NativeCompaction) {
+            self.record(format!(
+                "native_compaction:{:?}:{:?}",
+                compaction.trigger, compaction.pre_tokens
+            ));
+        }
         fn complete(&self, _outcome: ClaudeTurnOutcome, context: ClaudeTurnContext) {
             let _ = context;
             self.record("complete".to_string());
@@ -2596,6 +2631,30 @@ mod depletion_order_tests {
         let host = run_script_host(lines, None).await;
         let calls = host.calls.lock().unwrap().clone();
         calls
+    }
+
+    /// The CLI's own compaction reaches the host with what it reported, and is
+    /// still recorded as a transcript boundary.
+    #[tokio::test]
+    async fn a_cli_compaction_reaches_the_host_and_the_transcript() {
+        let boundary = serde_json::json!({
+            "type": "system", "subtype": "compact_boundary", "session_id": "s1",
+            "uuid": "u1",
+            "compact_metadata": {"trigger": "auto", "pre_tokens": 412_345},
+        })
+        .to_string();
+        let host = run_script_host(&[&boundary], None).await;
+        assert!(host
+            .calls
+            .lock()
+            .unwrap()
+            .contains(&"native_compaction:Some(\"auto\"):Some(412345)".to_string()));
+        assert!(host
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| event.event_type == "system:compact_boundary"));
     }
 
     #[tokio::test]
