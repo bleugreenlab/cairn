@@ -849,22 +849,22 @@ struct Now {
 }
 
 impl Now {
+    /// The two clocks read together. This and [`Now::advanced_to`] are the only
+    /// ways to get a `Now`: pairing an instant read earlier with a wall clock
+    /// read later would put the wall reading ahead by the instant's age.
     fn read() -> Self {
-        Self::at(Instant::now())
-    }
-
-    /// `instant` paired with the wall clock as it reads now.
-    fn at(instant: Instant) -> Self {
         Self {
-            instant,
-            epoch_ms: chrono::Utc::now().timestamp_millis(),
+            instant: Instant::now(),
+            epoch_ms: wall_epoch_ms(),
         }
     }
 
     /// This reading carried forward to a later `instant` on tokio's clock, so a
     /// step after a slow call (a presence lookup, a send) keeps to the wall time
-    /// its decision was made against.
+    /// its decision was made against. A reading never moves back: an `instant`
+    /// before this one leaves it as it is.
     fn advanced_to(self, instant: Instant) -> Self {
+        let instant = instant.max(self.instant);
         let elapsed = instant.saturating_duration_since(self.instant);
         Self {
             instant,
@@ -880,6 +880,26 @@ impl Now {
         let wait = at_ms.saturating_sub(self.epoch_ms).max(0) as u64;
         self.instant + Duration::from_millis(wait)
     }
+}
+
+/// The wall clock in epoch milliseconds, as a [`Now`] reads it.
+fn wall_epoch_ms() -> i64 {
+    #[cfg(test)]
+    if let Some((instant, epoch_ms)) = PINNED_WALL_CLOCK.get() {
+        let elapsed = Instant::now().saturating_duration_since(instant);
+        return epoch_ms.saturating_add(i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX));
+    }
+    chrono::Utc::now().timestamp_millis()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A wall clock that runs on tokio's: the epoch milliseconds it read at an
+    /// instant. Paused tokio time cannot move `chrono::Utc::now()`, so a test
+    /// that needs [`Now`]'s wall reading to advance with
+    /// `tokio::time::advance` pins it here.
+    static PINNED_WALL_CLOCK: std::cell::Cell<Option<(Instant, i64)>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// The instant a wall-clock time in epoch milliseconds falls at, or now if it
@@ -1499,7 +1519,7 @@ impl ChannelRouter {
         submission: ChannelSubmission,
         conversation: Option<String>,
         presence: OperatorPresence,
-        now: Instant,
+        now: Now,
     ) -> Result<bool, String> {
         let initiated_by = route_initiator(&submission);
         self.deliver_or_defer(
@@ -1519,7 +1539,7 @@ impl ChannelRouter {
                 reply_to: None,
             },
             presence,
-            Now::at(now),
+            now,
         )
         .await
     }
@@ -1528,7 +1548,7 @@ impl ChannelRouter {
         &self,
         submission: ChannelSubmission,
         presence: OperatorPresence,
-        now: Instant,
+        now: Now,
     ) -> Result<(), String> {
         let conversation = match self.route_gate_conversation(&submission).await? {
             RouteConversation::Deliver(conversation) => conversation,
@@ -1540,7 +1560,7 @@ impl ChannelRouter {
                     .or_insert(HeldRoute {
                         submission,
                         target,
-                        deadline: now + SURFACE_WAIT,
+                        deadline: now.instant + SURFACE_WAIT,
                     });
                 return Ok(());
             }
@@ -1667,10 +1687,13 @@ impl ChannelRouter {
     /// Re-resolve every route waiting on a Discord surface: send those whose
     /// structural binding has landed, and fail those that outwaited
     /// [`SURFACE_WAIT`], so a sink that never resolves still leaves a firing.
-    async fn retry_held_routes(&self, presence: OperatorPresence, now: Instant) {
+    async fn retry_held_routes(&self, presence: OperatorPresence, mut now: Now) {
         let held = std::mem::take(&mut *self.held_routes.lock().expect("held route set poisoned"));
         for (binding_ref, route) in held {
-            let failure = match self.route_gate_conversation(&route.submission).await {
+            let resolved = self.route_gate_conversation(&route.submission).await;
+            // Each route is decided after the sends of the ones before it.
+            now = now.advanced_to(Instant::now());
+            let failure = match resolved {
                 Ok(RouteConversation::Deliver(_)) => {
                     record_act(|| format!("held route {binding_ref}"));
                     if let Err(error) = self.submit_route(route.submission, presence, now).await {
@@ -1678,7 +1701,7 @@ impl ChannelRouter {
                     }
                     continue;
                 }
-                Ok(RouteConversation::Awaiting(_)) if now < route.deadline => None,
+                Ok(RouteConversation::Awaiting(_)) if now.instant < route.deadline => None,
                 Ok(RouteConversation::Awaiting(target)) => Some(format!(
                     "the Discord surface for {target} was not ready within {} minutes",
                     SURFACE_WAIT.as_secs() / 60
@@ -1757,7 +1780,7 @@ impl ChannelRouter {
     async fn recover_pending_routes(
         &self,
         presence: OperatorPresence,
-        now: Instant,
+        now: Now,
     ) -> Result<(), String> {
         let pending = ledger::list_pending_routes(self.ledger(), self.provider_id).await?;
         self.recover_routes(pending, presence, now).await
@@ -1769,7 +1792,7 @@ impl ChannelRouter {
         &self,
         pending: Vec<ledger::OutboundRecord>,
         presence: OperatorPresence,
-        now: Instant,
+        mut now: Now,
     ) -> Result<(), String> {
         for record in pending {
             let json = record.options_json.as_deref().ok_or_else(|| {
@@ -1842,10 +1865,9 @@ impl ChannelRouter {
                 ledger::adopt_pending_conversation(self.ledger(), &record.id, &conversation)
                     .await?;
             }
-            let elapsed_ms = chrono::Utc::now()
-                .timestamp_millis()
-                .saturating_sub(record.created_at)
-                .max(0) as u64;
+            // Each route is decided after the sends of the ones before it.
+            now = now.advanced_to(Instant::now());
+            let elapsed_ms = now.epoch_ms.saturating_sub(record.created_at).max(0) as u64;
             let remaining = ATTENTION_GRACE.saturating_sub(Duration::from_millis(elapsed_ms));
             let delivery_key = gate.delivery_key(self.provider_id, &self.destination);
             self.deferred_attention
@@ -1856,10 +1878,10 @@ impl ChannelRouter {
                     DeferredAttention {
                         id: record.id.clone(),
                         gate: gate.clone(),
-                        deadline: now + remaining,
+                        deadline: now.instant + remaining,
                     },
                 );
-            self.deliver_or_defer(gate, presence, Now::at(now)).await?;
+            self.deliver_or_defer(gate, presence, now).await?;
             let updated = ledger::get_by_id(self.ledger(), &record.id)
                 .await?
                 .ok_or("recovered route intent disappeared")?;
@@ -3298,13 +3320,12 @@ impl ChannelRouter {
         let now = plan.now.advanced_to(Instant::now());
         if retry_held {
             take_acts();
-            self.retry_held_routes(presence, now.instant).await;
+            self.retry_held_routes(presence, now).await;
             self.report_unannounced(plan, "held_routes", held_announced);
         }
         if let Some(pending_routes) = pending_routes {
             take_acts();
-            self.recover_routes(pending_routes, presence, now.instant)
-                .await?;
+            self.recover_routes(pending_routes, presence, now).await?;
             self.report_unannounced(plan, "route_recovery", recovery_announced);
             trace.step("route_recovery");
         }
@@ -4808,7 +4829,7 @@ pub fn spawn(
                 RouterSubmission::Route(submission) => {
                     let presence = super::operator_presence_status().await.presence;
                     if let Err(error) = route_router
-                        .submit_route(*submission, presence, Instant::now())
+                        .submit_route(*submission, presence, Now::read())
                         .await
                     {
                         log::warn!("route channel submission failed: {error}");
@@ -7420,7 +7441,7 @@ mod tests {
             .submit_route(
                 undirected_route_submission("expires", "detailUri", "cairn://p/cairn/42"),
                 OperatorPresence::Away,
-                Instant::now(),
+                Now::read(),
             )
             .await
             .unwrap();
@@ -8589,7 +8610,7 @@ mod tests {
                 .submit_route(
                     route_submission("cairn://p/cairn/3727:review_ready"),
                     OperatorPresence::Away,
-                    Instant::now(),
+                    Now::read(),
                 )
                 .await
                 .unwrap();
@@ -8625,7 +8646,7 @@ mod tests {
         let mut submission = route_submission("directed");
         submission.destination = Some("imessage:TARGET@example.com".parse().unwrap());
         router
-            .submit_route(submission, OperatorPresence::Away, Instant::now())
+            .submit_route(submission, OperatorPresence::Away, Now::read())
             .await
             .unwrap();
 
@@ -8704,7 +8725,7 @@ mod tests {
         let mut submission = route_submission("directed");
         submission.destination = Some("discord:1/99".parse().unwrap());
         router
-            .submit_route(submission, OperatorPresence::Away, Instant::now())
+            .submit_route(submission, OperatorPresence::Away, Now::read())
             .await
             .unwrap();
 
@@ -8762,7 +8783,7 @@ mod tests {
         let mut submission = route_submission("directed");
         submission.destination = Some("discord:1/99".parse().unwrap());
         router
-            .submit_route(submission, OperatorPresence::Away, Instant::now())
+            .submit_route(submission, OperatorPresence::Away, Now::read())
             .await
             .unwrap();
 
@@ -8828,7 +8849,7 @@ mod tests {
         let router = discord_route_router(orch, provider.clone());
 
         router
-            .recover_pending_routes(OperatorPresence::Away, Instant::now())
+            .recover_pending_routes(OperatorPresence::Away, Now::read())
             .await
             .unwrap();
 
@@ -8852,7 +8873,7 @@ mod tests {
 
         // The same fact observed again finds the recovered row and stays quiet.
         router
-            .submit_route(submission, OperatorPresence::Away, Instant::now())
+            .submit_route(submission, OperatorPresence::Away, Now::read())
             .await
             .unwrap();
         assert_eq!(provider.sends.lock().unwrap().len(), 1);
@@ -8890,7 +8911,7 @@ mod tests {
         let router = discord_route_router(orch, provider.clone());
 
         router
-            .recover_pending_routes(OperatorPresence::Away, Instant::now())
+            .recover_pending_routes(OperatorPresence::Away, Now::read())
             .await
             .unwrap();
 
@@ -8921,7 +8942,7 @@ mod tests {
 
         for _ in 0..2 {
             router
-                .recover_pending_routes(OperatorPresence::Away, Instant::now())
+                .recover_pending_routes(OperatorPresence::Away, Now::read())
                 .await
                 .unwrap();
         }
@@ -8952,7 +8973,7 @@ mod tests {
             .submit_route(
                 route_submission("failure"),
                 OperatorPresence::Away,
-                Instant::now(),
+                Now::read(),
             )
             .await
             .unwrap();
@@ -8986,7 +9007,7 @@ mod tests {
             .submit_route(
                 route_submission("restart"),
                 OperatorPresence::Present,
-                Instant::now(),
+                Now::read(),
             )
             .await
             .unwrap();
@@ -9013,7 +9034,7 @@ mod tests {
             },
         );
         resumed
-            .recover_pending_routes(OperatorPresence::Away, Instant::now())
+            .recover_pending_routes(OperatorPresence::Away, Now::read())
             .await
             .unwrap();
 
@@ -9024,6 +9045,99 @@ mod tests {
             .pop()
             .unwrap();
         assert_eq!(firing.status, "fired");
+    }
+
+    const SLOW_SEND: Duration = Duration::from_secs(3);
+
+    /// Every send takes [`SLOW_SEND`] of tokio time.
+    struct SlowProvider {
+        sends: Mutex<Vec<OutboundMessage>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ChannelProvider for SlowProvider {
+        fn capabilities(&self) -> crate::channels::ChannelCapabilities {
+            crate::channels::ChannelCapabilities::default()
+        }
+
+        async fn send(
+            &self,
+            message: &OutboundMessage,
+        ) -> Result<crate::channels::SentIds, String> {
+            tokio::time::advance(SLOW_SEND).await;
+            self.sends.lock().unwrap().push(message.clone());
+            Ok(crate::channels::SentIds {
+                primary_guid: format!("guid-{}", message.intent_id),
+                caption_guid: None,
+            })
+        }
+
+        fn subscribe(&self) -> tokio::sync::mpsc::Receiver<InboundEvent> {
+            tokio::sync::mpsc::channel(1).1
+        }
+
+        fn health(&self) -> crate::channels::ChannelHealth {
+            crate::channels::ChannelHealth::Ready
+        }
+    }
+
+    /// Recovery offers its routes one after another, each waiting on its send,
+    /// so a later route is decided well after the recovery began. Its ledger
+    /// times must be the wall time it was actually sent at: carrying the
+    /// recovery's start reading forward counts the earlier sends once, and
+    /// pairing that old reading with a fresh wall clock would count them twice.
+    #[tokio::test(start_paused = true)]
+    async fn recovered_routes_record_each_send_at_the_wall_time_it_happened() {
+        let (orch, db) = route_test_orchestrator("route-recovery-slow-sends.db").await;
+        let config = IMessageChannelConfig {
+            enabled: true,
+            to: "+15551234567".into(),
+            ..Default::default()
+        };
+        let provider = Arc::new(SlowProvider {
+            sends: Mutex::new(Vec::new()),
+        });
+        // Held for the operator's attention, both routes are left pending.
+        let first = ChannelRouter::new(orch.clone(), provider.clone(), config.clone());
+        for identity in ["first", "second"] {
+            first
+                .submit_route(
+                    route_submission(identity),
+                    OperatorPresence::Present,
+                    Now::read(),
+                )
+                .await
+                .unwrap();
+        }
+        drop(first);
+        assert!(provider.sends.lock().unwrap().is_empty());
+
+        let start_ms = 1_800_000_000_000;
+        PINNED_WALL_CLOCK.set(Some((Instant::now(), start_ms)));
+        let resumed = ChannelRouter::new(orch, provider.clone(), config);
+        resumed
+            .recover_pending_routes(OperatorPresence::Away, Now::read())
+            .await
+            .unwrap();
+
+        assert_eq!(provider.sends.lock().unwrap().len(), 2);
+        let mut sent_at = Vec::new();
+        for identity in ["first", "second"] {
+            let row = ledger::get_by_binding(
+                &db,
+                CHANNEL,
+                "route",
+                &format!("route:route-test:{identity}"),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(row.status, "sent");
+            sent_at.push(row.sent_at.unwrap());
+        }
+        sent_at.sort();
+        let slow_ms = SLOW_SEND.as_millis() as i64;
+        assert_eq!(sent_at, vec![start_ms + slow_ms, start_ms + 2 * slow_ms]);
     }
 
     struct UnavailableProvider {
@@ -10599,7 +10713,7 @@ mod tests {
         let router = agent_message_router(orch, provider.clone(), "discord");
         // Route recovery neither claims nor trips over a message row.
         router
-            .recover_pending_routes(OperatorPresence::Away, Instant::now())
+            .recover_pending_routes(OperatorPresence::Away, Now::read())
             .await
             .unwrap();
         assert!(provider.sends.lock().unwrap().is_empty());
@@ -10710,7 +10824,7 @@ mod tests {
         bound.destination = Some("imessage:operator@example.com".parse().unwrap());
         assert_eq!(route_initiator(&bound), OutboundInitiator::OperatorInbound);
         router
-            .submit_route(bound, OperatorPresence::Present, Instant::now())
+            .submit_route(bound, OperatorPresence::Present, Now::read())
             .await
             .unwrap();
         assert_eq!(
@@ -10723,7 +10837,7 @@ mod tests {
         let undirected = route_submission("cairn://p/cairn/3727:review_ready");
         assert_eq!(route_initiator(&undirected), OutboundInitiator::CairnPush);
         router
-            .submit_route(undirected, OperatorPresence::Present, Instant::now())
+            .submit_route(undirected, OperatorPresence::Present, Now::read())
             .await
             .unwrap();
         assert_eq!(
@@ -11674,7 +11788,7 @@ mod tests {
                     "cairn://p/cairn/42/1/builder/create-pr",
                 ),
                 OperatorPresence::Away,
-                Instant::now(),
+                Now::read(),
             )
             .await
             .unwrap();
@@ -11708,7 +11822,7 @@ mod tests {
                     "cairn://p/cairn/channels",
                 ),
                 OperatorPresence::Away,
-                Instant::now(),
+                Now::read(),
             )
             .await
             .unwrap();
@@ -11727,7 +11841,7 @@ mod tests {
             .submit_route(
                 route_submission("no-subject"),
                 OperatorPresence::Away,
-                Instant::now(),
+                Now::read(),
             )
             .await
             .unwrap();
@@ -11757,7 +11871,7 @@ mod tests {
         let (orch, db) = route_test_orchestrator("route-undirected-discord-timeout.db").await;
         seed_route_subject_issue(&db, 42, "active").await;
         let (router, provider) = guild_discord_router(orch);
-        let start = Instant::now();
+        let start = Now::read();
         router
             .submit_route(
                 undirected_route_submission("times-out", "detailUri", "cairn://p/cairn/42"),
@@ -11768,7 +11882,10 @@ mod tests {
             .unwrap();
 
         router
-            .retry_held_routes(OperatorPresence::Away, start + SURFACE_WAIT)
+            .retry_held_routes(
+                OperatorPresence::Away,
+                start.advanced_to(start.instant + SURFACE_WAIT),
+            )
             .await;
 
         assert!(provider.sends.lock().unwrap().is_empty());
@@ -11790,7 +11907,7 @@ mod tests {
             .submit_route(
                 undirected_route_submission("guild", "detailUri", "cairn://p/cairn/42"),
                 OperatorPresence::Away,
-                Instant::now(),
+                Now::read(),
             )
             .await
             .unwrap();
@@ -11857,7 +11974,7 @@ mod tests {
             .submit_route(
                 undirected_route_submission("present", "detailUri", "cairn://p/cairn/42"),
                 OperatorPresence::Present,
-                Instant::now(),
+                Now::read(),
             )
             .await
             .unwrap();
@@ -11941,7 +12058,7 @@ mod tests {
         let (router, provider) = guild_discord_router(orch);
 
         router
-            .recover_pending_routes(OperatorPresence::Away, Instant::now())
+            .recover_pending_routes(OperatorPresence::Away, Now::read())
             .await
             .unwrap();
 
@@ -12754,7 +12871,7 @@ mod tests {
         seed_route_subject_issue(&db, 42, "active").await;
         let (router, provider) = guild_discord_router(orch);
         let submission = undirected_route_submission("awaits", "detailUri", "cairn://p/cairn/42");
-        let start = Instant::now();
+        let start = Now::read();
 
         for _ in 0..3 {
             router
@@ -12769,13 +12886,19 @@ mod tests {
 
         // Still being created: the next sweep keeps waiting.
         router
-            .retry_held_routes(OperatorPresence::Away, start + Duration::from_secs(5))
+            .retry_held_routes(
+                OperatorPresence::Away,
+                start.advanced_to(start.instant + Duration::from_secs(5)),
+            )
             .await;
         assert_eq!(router.held_routes.lock().unwrap().len(), 1);
 
         bind_structural(&db, "discord:1/77", "cairn://p/cairn/42").await;
         router
-            .retry_held_routes(OperatorPresence::Away, start + Duration::from_secs(10))
+            .retry_held_routes(
+                OperatorPresence::Away,
+                start.advanced_to(start.instant + Duration::from_secs(10)),
+            )
             .await;
 
         {
@@ -12802,7 +12925,7 @@ mod tests {
             .submit_route(
                 undirected_route_submission("closed", "detailUri", "cairn://p/cairn/43"),
                 OperatorPresence::Away,
-                Instant::now(),
+                Now::read(),
             )
             .await
             .unwrap();
