@@ -1816,13 +1816,7 @@ async fn close_browsers_for_jobs(orch: &Orchestrator, db: &LocalDb, job_ids: &[S
     match crate::browsers::list_running_browsers_for_jobs(db, job_ids).await {
         Ok(running) => {
             for browser in &running {
-                orch.browser_network.clear(&browser.id);
-                if let Some(tx) = &orch.browser_command_tx {
-                    let _ = tx.send(crate::browsers::BrowserCommand::Close {
-                        id: browser.id.clone(),
-                        label: browser.webview_label.clone(),
-                    });
-                }
+                crate::browsers::release_live_browser(orch, browser);
             }
         }
         Err(e) => log::warn!("Teardown: failed to load running browsers: {e}"),

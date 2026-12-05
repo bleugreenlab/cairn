@@ -289,6 +289,7 @@ pub async fn job_status_written(
     if live {
         return Ok(written);
     }
+    conn.on_commit(crate::job_end_hint::job_ended);
     Ok(written.merge(owed_failures_handed_back(conn, job_id).await?))
 }
 

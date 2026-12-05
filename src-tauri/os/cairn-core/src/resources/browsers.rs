@@ -1059,14 +1059,21 @@ async fn prepare_live_browser(orch: &Orchestrator, resource: &CairnResource) -> 
     }
 }
 
-/// Best-effort rehydrate of a known browser id's webview before a bridge
-/// round-trip driven from the frontend (where the browser id is already known
-/// and a header is not needed).
-async fn rehydrate_browser(orch: &Orchestrator, browser_id: &str) {
+/// Best-effort rehydrate of a known, open browser's webview, for callers driven
+/// from the frontend where the browser id is already known: a pane becoming
+/// visible (the desktop opens pane webviews lazily, never at launch) and the
+/// console panel before its bridge round-trip. Idempotent host-side: a live
+/// webview is reused. A closed row is left closed.
+pub async fn rehydrate_browser(orch: &Orchestrator, browser_id: &str) {
     let Some(tx) = &orch.browser_command_tx else {
         return;
     };
     if let Ok(Some(browser)) = get_browser(&orch.db.local, browser_id).await {
+        if browser.status != STATUS_OPEN {
+            return;
+        }
+        orch.browser_network
+            .activate(&browser.id, &browser.webview_label);
         let _ = tx.send(BrowserCommand::Open {
             id: browser.id,
             label: browser.webview_label,

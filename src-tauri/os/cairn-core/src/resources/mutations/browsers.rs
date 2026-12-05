@@ -470,14 +470,7 @@ pub(super) async fn apply_browser_delete(
         .ok_or_else(|| format!("No browser open at slug '{slug}'"))?;
     let now = chrono::Utc::now().timestamp();
     mark_browser_closed(&orch.db.local, &browser.id, now).await?;
-    orch.browser_network.clear(&browser.id);
-    send_command(
-        orch,
-        BrowserCommand::Close {
-            id: browser.id.clone(),
-            label: browser.webview_label.clone(),
-        },
-    );
+    crate::browsers::release_live_browser(orch, &browser);
     emit_db_change(orch, "delete");
     Ok(format!("Closed browser '{slug}'"))
 }

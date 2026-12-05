@@ -24,6 +24,7 @@ pub mod admission_hint;
 pub mod artifacts;
 pub mod changes;
 mod condition_sql;
+pub mod job_end_hint;
 pub mod lineage;
 pub mod relations;
 pub mod sql;
