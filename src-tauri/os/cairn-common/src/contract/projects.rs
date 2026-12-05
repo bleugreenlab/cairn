@@ -383,7 +383,7 @@ pub(crate) const PROJECT_ISSUES_CONTRACT: ResourceContract =
         read_projections: &[
             ProjectionSpec {
                 key: "status",
-                values: "backlog,active",
+                values: "backlog,queued,parked,active,waiting,complete,failed,merged,closed (comma-separated; unknown values ignored when a valid status remains)",
             },
             ProjectionSpec {
                 key: "limit",

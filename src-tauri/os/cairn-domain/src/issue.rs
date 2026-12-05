@@ -190,6 +190,19 @@ impl std::str::FromStr for IssueAttention {
 }
 
 impl IssueStatus {
+    /// Every status in display order, shared by collection filters and diagnostics.
+    pub const ALL: [Self; 9] = [
+        Self::Backlog,
+        Self::Queued,
+        Self::Parked,
+        Self::Active,
+        Self::Waiting,
+        Self::Complete,
+        Self::Failed,
+        Self::Merged,
+        Self::Closed,
+    ];
+
     /// Finished issues are archived from the working set, unlike failed or complete.
     pub fn is_finished(&self) -> bool {
         matches!(self, Self::Merged | Self::Closed)
@@ -328,6 +341,25 @@ pub struct CreateComment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn issue_status_all_is_exhaustive_and_round_trips() {
+        for (position, status) in IssueStatus::ALL.iter().enumerate() {
+            let index = match status {
+                IssueStatus::Backlog => 0,
+                IssueStatus::Queued => 1,
+                IssueStatus::Parked => 2,
+                IssueStatus::Active => 3,
+                IssueStatus::Waiting => 4,
+                IssueStatus::Complete => 5,
+                IssueStatus::Failed => 6,
+                IssueStatus::Merged => 7,
+                IssueStatus::Closed => 8,
+            };
+            assert_eq!(index, position);
+            assert_eq!(&status.to_string().parse::<IssueStatus>().unwrap(), status);
+        }
+    }
 
     #[test]
     fn issue_progress_display_fromstr_round_trip() {

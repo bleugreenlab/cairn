@@ -126,6 +126,7 @@ enum ProjectIssuesSortDir {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ProjectIssuesQuery {
     statuses: Option<Vec<String>>,
+    ignored_statuses: Vec<String>,
     /// `None`: every matching issue past `offset`.
     limit: Option<usize>,
     offset: i64,
@@ -163,9 +164,12 @@ fn project_issues_supported_params() -> impl Iterator<Item = &'static str> {
         .map(|projection| projection.key)
 }
 
-const PROJECT_ISSUES_ALLOWED_STATUSES: &[&str] = &[
-    "backlog", "active", "waiting", "merged", "closed", "failed", "complete",
-];
+fn project_issue_status_names() -> Vec<String> {
+    cairn_core::models::IssueStatus::ALL
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+}
 
 /// A model's `/issues` page when it names no `limit`.
 const PROJECT_ISSUES_DEFAULT_LIMIT: usize = 20;
@@ -174,6 +178,7 @@ impl Default for ProjectIssuesQuery {
     fn default() -> Self {
         Self {
             statuses: None,
+            ignored_statuses: Vec::new(),
             limit: Some(PROJECT_ISSUES_DEFAULT_LIMIT),
             offset: 0,
             sort_field: ProjectIssuesSortField::Updated,
@@ -207,7 +212,9 @@ impl ProjectIssuesQuery {
 
         let mut query = Self::default();
         if let Some(value) = find_query_value(params, "status") {
-            query.statuses = Some(parse_project_issue_statuses(value)?);
+            let (statuses, ignored) = parse_project_issue_statuses(value)?;
+            query.statuses = Some(statuses);
+            query.ignored_statuses = ignored;
         }
         let requested = find_query_value(params, "limit")
             .map(parse_project_issues_limit)
@@ -246,25 +253,19 @@ impl ProjectIssuesQuery {
     }
 }
 
-fn parse_project_issue_statuses(value: &str) -> Result<Vec<String>, String> {
-    let statuses = value
+fn parse_project_issue_statuses(value: &str) -> Result<(Vec<String>, Vec<String>), String> {
+    let (statuses, ignored): (Vec<_>, Vec<_>) = value
         .split(',')
         .map(|status| status.trim().to_ascii_lowercase())
         .filter(|status| !status.is_empty())
-        .collect::<Vec<_>>();
+        .partition(|status| status.parse::<cairn_core::models::IssueStatus>().is_ok());
     if statuses.is_empty() {
-        return Err("Invalid status query parameter: expected at least one status".to_string());
-    }
-    if let Some(invalid) = statuses
-        .iter()
-        .find(|status| !PROJECT_ISSUES_ALLOWED_STATUSES.contains(&status.as_str()))
-    {
         return Err(format!(
-            "Invalid status query parameter: {invalid}. Supported statuses: {}",
-            PROJECT_ISSUES_ALLOWED_STATUSES.join(", ")
+            "Invalid status query parameter: {value}. Supported statuses: {}",
+            project_issue_status_names().join(", ")
         ));
     }
-    Ok(statuses)
+    Ok((statuses, ignored))
 }
 
 fn parse_project_issues_limit(value: &str) -> Result<usize, String> {
@@ -569,6 +570,13 @@ pub(super) async fn produce_project_issues(
         body.push_str(&format!("{shown} issue(s), filtered by {filters}\n\n"));
     } else {
         body.push_str(&format!("{shown} issue(s)\n\n"));
+    }
+    if !query.ignored_statuses.is_empty() {
+        body.push_str(&format!(
+            "Ignored unknown status value(s): {}. Supported statuses: {}.\n\n",
+            query.ignored_statuses.join(", "),
+            project_issue_status_names().join(", ")
+        ));
     }
     body.push_str(&render_project_issue_entries(
         &project_ctx.project_key,
@@ -2217,6 +2225,90 @@ mod project_issues_query_tests {
         )
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn issue_status_affordance_matches_domain_vocabulary() {
+        let contract =
+            cairn_common::contract::contract_for(cairn_uri::ResourceKind::ProjectIssues).unwrap();
+        let statuses = contract
+            .read_projections
+            .iter()
+            .find(|projection| projection.key == "status")
+            .unwrap()
+            .values
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .split(',')
+            .collect::<Vec<_>>();
+        assert_eq!(statuses, project_issue_status_names());
+    }
+
+    #[tokio::test]
+    async fn status_filters_match_issue_reads_and_keep_valid_values() {
+        let db = test_db().await;
+        db.write(|conn| {
+            Box::pin(async move {
+                seed_project(conn).await;
+                conn.execute("UPDATE projects SET key = 'lbl'", ()).await?;
+                for (index, status) in project_issue_status_names().iter().enumerate() {
+                    let id = format!("status-{index}");
+                    seed_issue(conn, &id, index as i32 + 1, status).await;
+                    conn.execute(
+                        "UPDATE issues SET status = ?1 WHERE id = ?2",
+                        params![status.as_str(), id],
+                    )
+                    .await?;
+                }
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+
+        for (index, status) in project_issue_status_names().iter().enumerate() {
+            let page =
+                produce_project_issues(&db, "lbl", &[param("status", status)], ReadLimits::Whole)
+                    .await
+                    .unwrap();
+            assert_eq!(page.total, 1, "{status}: {}", page.body);
+            let number = index as i32 + 1;
+            assert!(
+                page.body.contains(&format!("(cairn://p/lbl/{number})")),
+                "{}",
+                page.body
+            );
+            let issue = super::issue::read_issue(&db, &db, "lbl", number).await;
+            assert!(issue.contains(&format!("Status: {status} |")), "{issue}");
+            assert_eq!(
+                status
+                    .parse::<cairn_core::models::IssueStatus>()
+                    .unwrap()
+                    .to_string(),
+                *status
+            );
+        }
+        let page = produce_project_issues(
+            &db,
+            "lbl",
+            &[param("status", "active,bogus")],
+            ReadLimits::Whole,
+        )
+        .await
+        .unwrap();
+        assert_eq!(page.total, 1);
+        assert!(page
+            .body
+            .contains("Ignored unknown status value(s): bogus."));
+        assert!(page.body.contains("Supported statuses:"));
+        let error =
+            produce_project_issues(&db, "lbl", &[param("status", "bogus")], ReadLimits::Whole)
+                .await
+                .err()
+                .unwrap();
+        assert!(error.contains("bogus"));
+        assert!(error.contains(&project_issue_status_names().join(", ")));
     }
 
     /// A held execution's gates and their evidence reach both the project
