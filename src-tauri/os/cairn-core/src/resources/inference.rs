@@ -477,7 +477,7 @@ pub(crate) fn render_deployments(view: &InferenceView, params: &[QueryParam]) ->
 }
 
 /// A duration in milliseconds, to the second.
-fn duration(ms: u64) -> String {
+pub(crate) fn duration(ms: u64) -> String {
     let s = ms / 1_000;
     if s < 60 {
         format!("{s}s")
@@ -608,7 +608,7 @@ fn need_line(
 }
 
 /// Bytes in decimal units, as a download is usually read: `16.8 GB`.
-fn bytes(count: u64) -> String {
+pub(crate) fn bytes(count: u64) -> String {
     let value = count as f64;
     match count {
         0..=999 => format!("{count} B"),

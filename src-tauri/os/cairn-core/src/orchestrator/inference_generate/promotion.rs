@@ -5,13 +5,15 @@
 //! `inference_generated_profiles`, written by the generated-draft door in the
 //! same transaction as the draft and keyed by profile id so that neither a
 //! rewrite nor an edited `origin` erases it, carries the draft's revision, its
-//! full-profile digest and its runnable-surface digest. Only a verification
-//! pass of exactly that revision, claimed under the operator's approval of
-//! exactly that surface on the generation's pool, promotes it ([`settle`]).
+//! full-profile digest and its runnable-surface digest. A generation's own
+//! agent claims one verification of each revision on the generation's pool;
+//! only that claim's pass promotes it ([`settle`]), and only once the
+//! operator has confirmed the profile Cairn rendered from exactly that pass
+//! of exactly that surface. A pass alone saves nothing.
 //!
 //! A container start of a governed profile is refused unless the profile is
-//! promoted as it stands now, or the deployment is the one verification claim
-//! that approval admits. [`Gate`] is the single reading of that rule: the
+//! promoted as it stands now, or the deployment is the running verification
+//! claim of its generation's current draft. [`Gate`] is the single reading of that rule: the
 //! final start (`inference_control::launch`), verification's start
 //! (`inference_verify::begin`), placement's catalog and the Settings offers
 //! all consult it, so an early filter and the final refusal never disagree.
@@ -91,8 +93,8 @@ pub async fn load_owned(db: &LocalDb) -> Result<BTreeMap<String, Owned>, String>
     .map_err(|error| format!("read inference_generated_profiles: {error}"))
 }
 
-/// The digest of what `profile` runs, as the draft door and the approval
-/// prompt compute it. The draft door records an ownership row with this and
+/// The digest of what `profile` runs, as the draft door and the profile
+/// binding compute it. The draft door records an ownership row with this and
 /// [`digest`] of the profile it stores, in the same transaction; a later
 /// change to the stored profile clears the row's promotion as it is written.
 pub fn surface_of(profile: &InferenceProfile) -> String {
@@ -104,8 +106,8 @@ pub fn surface_of(profile: &InferenceProfile) -> String {
 pub enum Admission {
     /// The profile is not a generation's, or is promoted as it stands.
     Ordinary,
-    /// The approval-bound claim of a generation's current draft revision:
-    /// claiming it must still find the generation bound exactly so.
+    /// The claim of a generation's current draft revision: claiming it must
+    /// still find the generation's draft exactly so.
     Draft(Binding),
     /// That revision's one claim already runs; a repeated start returns it.
     Replay(Box<VerificationRow>),
@@ -136,15 +138,25 @@ pub struct Gate {
     moves: Vec<PinMove>,
 }
 
-/// Whether `generation` is bound to `owned` exactly: the same draft, revision
-/// and full digest, and the operator's approval of that revision's surface.
-fn bound(generation: &GenerationRow, owned: &Owned) -> bool {
+/// Whether `owned` is `generation`'s current draft exactly: the same draft,
+/// revision and full digest.
+fn drafted(generation: &GenerationRow, owned: &Owned) -> bool {
     generation.id == owned.generation
         && generation.draft_profile.as_deref() == Some(owned.profile.as_str())
         && generation.draft_revision == owned.revision
         && generation.draft_digest.as_deref() == Some(owned.profile_digest.as_str())
-        && generation.approval_revision == Some(owned.revision)
-        && generation.approved_surface.as_deref() == Some(owned.surface_digest.as_str())
+}
+
+/// Whether the operator confirmed the profile of `generation`'s current
+/// draft `owned`: the profile Cairn rendered names this revision, its
+/// surface and the generation's claimed verification, and was confirmed.
+fn bound(generation: &GenerationRow, owned: &Owned) -> bool {
+    drafted(generation, owned)
+        && generation.profile_confirmed_at.is_some()
+        && generation.profile_revision == Some(owned.revision)
+        && generation.profile_surface_digest.as_deref() == Some(owned.surface_digest.as_str())
+        && generation.verification_id.is_some()
+        && generation.profile_verification_id == generation.verification_id
 }
 
 impl Gate {
@@ -329,8 +341,8 @@ impl Gate {
     }
 
     /// The running verification `deployment` belongs to, when it is the one
-    /// claim the operator's approval of `profile`'s current revision admits,
-    /// on its generation's pool.
+    /// claim of `profile`'s current revision as its open generation wrote it,
+    /// on that generation's pool.
     pub fn admitted_claim(
         &self,
         profile: &InferenceProfile,
@@ -346,7 +358,7 @@ impl Gate {
             return None;
         }
         let generation = self.generations.get(&owned.generation)?;
-        if !generation.is_open() || !bound(generation, owned) {
+        if !generation.is_open() || !drafted(generation, owned) {
             return None;
         }
         let claim = self.verification(generation.verification_id.as_deref()?)?;
@@ -361,7 +373,7 @@ impl Gate {
     /// The running verification `deployment` belongs to, when it is the claim
     /// re-verify `m` admitted of its candidate `profile` as it stands, on the
     /// re-verify's pool. A governed profile's candidate must still be exactly
-    /// what the operator approved.
+    /// what the re-verify recorded.
     fn reverify_claim(
         &self,
         m: &PinMove,
@@ -397,7 +409,7 @@ impl Gate {
             return None;
         }
         Some(format!(
-            "{why}. A generated profile starts only once a verification pass promoted it as it stands, or as the verification the operator approved"
+            "{why}. A generated profile starts only once the operator confirmed the profile of a verification pass of it as it stands, or as its own generation's verification"
         ))
     }
 
@@ -505,7 +517,7 @@ impl Gate {
         }
         let Some(owned) = self.owned.get(id) else {
             return refuse(
-                "it was generated, and no generation owns it as it stands, so nothing the operator approved covers what it runs; generate a profile for its model anew".into(),
+                "it was generated, and no generation owns it as it stands; generate a profile for its model anew".into(),
             );
         };
         let Some(generation) = self.generations.get(&owned.generation) else {
@@ -541,12 +553,6 @@ impl Gate {
                 generation.id, generation.pool
             ));
         }
-        if !bound(generation, owned) {
-            return refuse(format!(
-                "the operator has not approved what revision {} runs (surface {}); generation {} asks before verifying it",
-                owned.revision, owned.surface_digest, generation.id
-            ));
-        }
         if let Some(claimed) = generation.verification_id.as_deref() {
             return match self.verification(claimed) {
                 Some(row) if row.outcome == "running" => {
@@ -573,7 +579,7 @@ impl Gate {
 
     /// The ownership row `verification`'s pass promotes: a pass of the
     /// current draft revision as it stands, on its generation's pool, that is
-    /// the revision's one approval-bound claim.
+    /// the revision's one claim and whose profile the operator confirmed.
     fn promotion(&self, inventory: &Inventory, verification: &str) -> Option<&Owned> {
         let row = self
             .verification(verification)
@@ -708,10 +714,11 @@ pub(crate) async fn inventory_refusals(
     Ok(refusals(&owned, &running, current, next, generation))
 }
 
-/// Promote what `verification` passed, when it is the approval-bound claim of
-/// its generation's current draft revision as it stands. Answers the profile
-/// it promoted. Verification settlement calls this once the verification's
-/// outcome is stored; it is idempotent, so the boot backstop may repeat it.
+/// Promote what `verification` passed, when it is the claim of its
+/// generation's current draft revision as it stands and the operator
+/// confirmed the profile rendered from it. Answers the profile it promoted.
+/// Confirming that profile calls this; it is idempotent, so verification
+/// settlement and the boot backstop may repeat it.
 pub async fn settle(db: &LocalDb, verification: &str) -> Result<Option<String>, String> {
     let _held = INVENTORY.lock().await;
     let inventory = load_inventory(db).await?;
@@ -924,8 +931,8 @@ requirements: {{machines: 1}}
         }
     }
 
-    /// Generation `g`, open, bound to `owned` and approved, with `claim` as
-    /// its revision's verification.
+    /// Generation `g`, open, drafting `owned`, with `claim` as its revision's
+    /// verification and the profile rendered from that claim confirmed.
     pub(crate) fn generation(owned: &Owned, claim: Option<&str>) -> GenerationRow {
         GenerationRow {
             id: "g".into(),
@@ -937,9 +944,6 @@ requirements: {{machines: 1}}
             attempts: 1,
             draft_revision: owned.revision,
             draft_digest: Some(owned.profile_digest.clone()),
-            approval_prompt_id: Some("prompt".into()),
-            approval_run_id: Some("run".into()),
-            approval_revision: Some(owned.revision),
             verification_id: claim.map(str::to_string),
             cleanup_pending: false,
             node_uri: "cairn://p/x/1/1/agent".into(),
@@ -948,7 +952,11 @@ requirements: {{machines: 1}}
             state: super::super::RUNNING.into(),
             draft_profile: Some(owned.profile.clone()),
             draft_written_at: Some(1),
-            approved_surface: Some(owned.surface_digest.clone()),
+            profile_artifact_id: claim.map(|_| "artifact".into()),
+            profile_revision: claim.map(|_| owned.revision),
+            profile_surface_digest: claim.map(|_| owned.surface_digest.clone()),
+            profile_verification_id: claim.map(str::to_string),
+            profile_confirmed_at: claim.map(|_| 3),
             hardware: BTreeMap::new(),
             outcome: None,
             started_at: 0,
@@ -1108,7 +1116,7 @@ requirements: {{machines: 1}}
     }
 
     #[test]
-    fn an_unpromoted_draft_never_starts_and_only_its_approved_claim_does() {
+    fn an_unpromoted_draft_never_starts_and_only_its_running_claim_does() {
         let draft = profile("d", "one", Some("run"));
         let row = owned(&draft, 1);
         let claim = deployment("verify-d-box", "d");
@@ -1132,13 +1140,23 @@ requirements: {{machines: 1}}
         // The claim admits its own deployment, not another of the draft.
         assert!(claimed.start_refusal(&records, &stale).is_some());
 
-        // A claim that is not bound to the operator's approval of this
-        // revision admits nothing.
-        let mut unapproved = generation(&row, Some("v"));
-        unapproved.approval_revision = Some(0);
+        // Nor does an unconfirmed one: the trial runs before any confirmation.
+        let mut unconfirmed = generation(&row, Some("v"));
+        unconfirmed.profile_confirmed_at = None;
+        unconfirmed.profile_verification_id = None;
+        let trial = gate(
+            std::slice::from_ref(&row),
+            vec![unconfirmed],
+            vec![verification("v", &draft, "running")],
+        );
+        assert_eq!(trial.start_refusal(&records, &claim), None);
+
+        // A claim of a revision the generation no longer drafts admits nothing.
+        let mut moved = generation(&row, Some("v"));
+        moved.draft_revision = 0;
         let refused = gate(
             std::slice::from_ref(&row),
-            vec![unapproved],
+            vec![moved],
             vec![verification("v", &draft, "running")],
         );
         assert!(refused.start_refusal(&records, &claim).is_some());
@@ -1250,7 +1268,7 @@ requirements: {{machines: 1}}
     }
 
     #[test]
-    fn a_draft_is_verified_once_per_revision_on_its_pool_under_the_operators_approval() {
+    fn a_draft_is_verified_once_per_revision_on_its_pool_with_no_approval_first() {
         let draft = profile("d", "one", Some("run"));
         let row = owned(&draft, 2);
         let admitted = gate(
@@ -1273,7 +1291,7 @@ requirements: {{machines: 1}}
             .unwrap_err();
         assert!(why.contains("on pool box, not other"), "{why}");
 
-        // The snapshot claimed must be the revision approved.
+        // The snapshot claimed must be the revision written.
         let changed = profile("d", "two", Some("run"));
         let why = admitted
             .verification_admission(&changed, "box")
@@ -1282,13 +1300,6 @@ requirements: {{machines: 1}}
             why.contains("changed since generation g wrote revision 2"),
             "{why}"
         );
-
-        let mut unapproved = generation(&row, None);
-        unapproved.approved_surface = Some("something-else".into());
-        let why = gate(std::slice::from_ref(&row), vec![unapproved], Vec::new())
-            .verification_admission(&draft, "box")
-            .unwrap_err();
-        assert!(why.contains("has not approved"), "{why}");
 
         let running = gate(
             std::slice::from_ref(&row),
@@ -1334,6 +1345,24 @@ requirements: {{machines: 1}}
             vec![verification("v", &draft, "passed")],
         );
         assert_eq!(bound_pass.promotion(&records, "v"), Some(&row));
+        // A pass whose profile the operator has not confirmed saves nothing.
+        let mut shown = generation(&row, Some("v"));
+        shown.profile_confirmed_at = None;
+        let unconfirmed = gate(
+            std::slice::from_ref(&row),
+            vec![shown],
+            vec![verification("v", &draft, "passed")],
+        );
+        assert_eq!(unconfirmed.promotion(&records, "v"), None);
+        // Nor one whose confirmed profile showed another surface.
+        let mut elsewhere = generation(&row, Some("v"));
+        elsewhere.profile_surface_digest = Some("another-surface".into());
+        let other_surface = gate(
+            std::slice::from_ref(&row),
+            vec![elsewhere],
+            vec![verification("v", &draft, "passed")],
+        );
+        assert_eq!(other_surface.promotion(&records, "v"), None);
         // A pass the generation did not claim for this revision does not.
         let other = gate(
             std::slice::from_ref(&row),

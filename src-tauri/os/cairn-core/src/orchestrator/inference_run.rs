@@ -12,11 +12,11 @@
 //!   (`<profile>-<pool>`) is written first. Fit, eligibility and freshness are
 //!   the Inference page's own (`inference_overview::run_choice`).
 //! - **Generate.** Otherwise a profile generation starts, exactly as Settings
-//!   starts one, and the run is bound to it. Its draft's approval-bound
-//!   verification reads that binding when it claims its pool and is kept
-//!   loaded under the ordinary deployment id it chose then
-//!   (`inference_verify`), handed to this run's ordinary request while its pin
-//!   still holds it. No further action from the operator is needed.
+//!   starts one, and the run is bound to it. Its draft's verification is a
+//!   trial: it reads that binding when it claims its pool, and is released
+//!   once it passes (`inference_verify`). The operator then confirms the
+//!   profile Cairn renders from the pass, which saves it, and this run makes
+//!   an ordinary load of it under the deployment id the claim chose.
 //!
 //! A run of a model that is unverified on the pool generates; it never quietly
 //! verifies an imported profile on the operator's behalf.
@@ -25,7 +25,7 @@
 //! model's residency is placement's, as for any load.
 //!
 //! The run's stage is not stored. [`view`] reads it from the rows that own
-//! each fact (the generation, its questions and approval, its verification,
+//! each fact (the generation, its questions and profile, its verification,
 //! the deployment's phase and the run's request), so it survives restart for
 //! free. Only how a run ended is stored: `ready` once its request is ready
 //! and its deployment healthy, or `failed` or `cancelled` with a one-line
@@ -338,8 +338,11 @@ pub enum RunStage {
     Choosing,
     /// The generation's agent asked the operator something.
     Question,
-    /// The operator is asked to approve exactly what the draft runs.
-    Approval,
+    /// The trial passed, and the profile Cairn rendered from it waits for the
+    /// operator to confirm, which saves it. `job_id` is the generation's agent
+    /// job, whose gated artifact the confirmation confirms.
+    #[serde(rename_all = "camelCase")]
+    Confirm { job_id: String },
     /// Its deployment's head reports fetching the pinned weights. The counts
     /// are the head's, unknown (`null`) until it reports them; `total` is
     /// also unknown when a file pins no size. They are never estimated.
@@ -442,8 +445,9 @@ pub struct RunLinks {
     pub agent: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub question: Option<String>,
+    /// The profile artifact waiting for the operator to confirm.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub approval: Option<String>,
+    pub confirm: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verification: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -536,6 +540,15 @@ fn starting(facts: &Facts) -> (RunStage, bool) {
 
 const FETCHING: &str = "its deployment is fetching its weights";
 
+/// Whether `generation`'s profile, rendered from `verification`'s pass,
+/// waits for the operator to confirm it.
+fn awaiting_confirmation(generation: &GenerationRow, verification: &VerificationRow) -> bool {
+    generation.profile_artifact_id.is_some()
+        && generation.profile_confirmed_at.is_none()
+        && generation.profile_revision == Some(generation.draft_revision)
+        && generation.profile_verification_id.as_deref() == Some(verification.id.as_str())
+}
+
 /// The stage `run` is at, read from `facts`, and what it waits on.
 pub(crate) fn project(run: &RunRow, facts: &Facts) -> (RunStage, Option<String>) {
     match run.outcome.as_deref() {
@@ -627,11 +640,22 @@ pub(crate) fn project(run: &RunRow, facts: &Facts) -> (RunStage, Option<String>)
                     }
                 }
             }
-            "passed" => {
-                return (
-                    RunStage::Loading,
-                    Some("verified; being handed to its ordinary load".to_string()),
-                )
+            "passed" if generation.is_open() => {
+                return match awaiting_confirmation(generation, verification) {
+                    true => (
+                        RunStage::Confirm {
+                            job_id: generation.job_id.clone(),
+                        },
+                        Some("its profile waits for you to confirm".to_string()),
+                    ),
+                    false => (
+                        RunStage::Checking,
+                        Some(
+                            "verified; its agent is writing the profile for you to confirm"
+                                .to_string(),
+                        ),
+                    ),
+                }
             }
             _ => {}
         }
@@ -641,14 +665,6 @@ pub(crate) fn project(run: &RunRow, facts: &Facts) -> (RunStage, Option<String>)
             RunStage::Loading,
             Some("verified; its ordinary load is being requested".to_string()),
         );
-    }
-    let approval = generation.approval_prompt_id.as_deref();
-    if facts
-        .pending
-        .iter()
-        .any(|p| Some(p.id.as_str()) == approval)
-    {
-        return (RunStage::Approval, None);
     }
     if !facts.pending.is_empty() {
         return (RunStage::Question, None);
@@ -825,17 +841,18 @@ async fn links(orch: &Orchestrator, run: &RunRow, facts: &Facts) -> RunLinks {
             let at = |pending: &Pending| {
                 format!("{}/questions/{}", generation.node_uri, pending.segment)
             };
-            let approval = generation.approval_prompt_id.as_deref();
-            links.approval = facts
-                .pending
-                .iter()
-                .find(|p| Some(p.id.as_str()) == approval)
-                .map(at);
-            links.question = facts
-                .pending
-                .iter()
-                .find(|p| Some(p.id.as_str()) != approval)
-                .map(at);
+            links.question = facts.pending.first().map(at);
+            let awaiting = facts
+                .verification
+                .as_ref()
+                .is_some_and(|row| generation.is_open() && awaiting_confirmation(generation, row));
+            if awaiting {
+                links.confirm = Some(format!(
+                    "{}/{}",
+                    generation.node_uri,
+                    generate::profile::PROFILE_ARTIFACT
+                ));
+            }
         }
         if links.profile.is_none() {
             links.profile = generation.draft_profile.clone();
@@ -1350,9 +1367,11 @@ mod tests {
             attempts: 1,
             draft_revision: 1,
             draft_digest: None,
-            approval_prompt_id: Some("approval".into()),
-            approval_run_id: None,
-            approval_revision: Some(1),
+            profile_artifact_id: None,
+            profile_revision: None,
+            profile_surface_digest: None,
+            profile_verification_id: None,
+            profile_confirmed_at: None,
             verification_id: None,
             cleanup_pending: false,
             node_uri: "cairn://p/x/1/1/profiler".into(),
@@ -1361,7 +1380,6 @@ mod tests {
             state: state.into(),
             draft_profile: Some("d".into()),
             draft_written_at: None,
-            approved_surface: None,
             hardware: BTreeMap::new(),
             outcome: None,
             started_at: 0,
@@ -1459,16 +1477,48 @@ mod tests {
             ),
             RunStage::Question
         );
+        // A pass of an open generation's draft waits on its agent's profile,
+        // then on the operator's confirmation of it; never on a load.
         assert_eq!(
             stage(
                 &run(),
                 Facts {
                     generation: open(),
-                    pending: vec![pending("approval")],
+                    verification: Some(verification("passed", "done")),
                     ..Facts::default()
                 }
             ),
-            RunStage::Approval
+            RunStage::Checking
+        );
+        let mut shown = generation(RUNNING);
+        shown.profile_artifact_id = Some("artifact".into());
+        shown.profile_revision = Some(1);
+        shown.profile_verification_id = Some("v".into());
+        assert_eq!(
+            stage(
+                &run(),
+                Facts {
+                    generation: Some(shown.clone()),
+                    verification: Some(verification("passed", "done")),
+                    ..Facts::default()
+                }
+            ),
+            RunStage::Confirm {
+                job_id: "job".into()
+            }
+        );
+        shown.draft_revision = 2;
+        assert_eq!(
+            stage(
+                &run(),
+                Facts {
+                    generation: Some(shown),
+                    verification: Some(verification("passed", "done")),
+                    ..Facts::default()
+                }
+            ),
+            RunStage::Checking,
+            "a profile of an earlier revision is not the one to confirm"
         );
         assert_eq!(
             stage(
@@ -1670,11 +1720,11 @@ mod tests {
             "a newer draft names what Cairn is trying instead"
         );
         let mut asked = facts(&open);
-        asked.pending = vec![pending("approval")];
+        asked.pending = vec![pending("question")];
         assert_eq!(
             stage(&run(), asked),
-            RunStage::Approval,
-            "an approval the operator can act on wins over the failure"
+            RunStage::Question,
+            "a question the operator can act on wins over the failure"
         );
         open.attempts = 3;
         assert!(

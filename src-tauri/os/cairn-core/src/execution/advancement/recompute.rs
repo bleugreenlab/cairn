@@ -932,8 +932,12 @@ mod port_gate_tests {
         let confirmed = db
             .write(|conn| {
                 Box::pin(async move {
-                    crate::execution::checkpoints::confirm_latest_artifact_conn(conn, "j-planner")
-                        .await
+                    crate::execution::checkpoints::confirm_latest_artifact_conn(
+                        conn,
+                        "j-planner",
+                        None,
+                    )
+                    .await
                 })
             })
             .await

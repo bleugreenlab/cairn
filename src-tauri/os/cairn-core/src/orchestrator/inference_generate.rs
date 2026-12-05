@@ -2,9 +2,10 @@
 //!
 //! The issue owns conversation and execution status. The private generation
 //! ledger owns its exact launch binding, candidate budget, draft revision,
-//! consent and cleanup. A candidate advances inventory and authority together.
-//! Only server-minted operator consent admits the exact revision to verification;
-//! only verification can promote it for ordinary loading.
+//! profile binding and cleanup. A candidate advances inventory and authority
+//! together. Its own agent verifies each revision in a trial; Cairn renders
+//! the profile from a passing trial, and only the operator's confirmation of
+//! that profile promotes the draft for ordinary loading ([`profile`]).
 //!
 //! Scope survives terminal state and session rotation. Legacy workflows are
 //! fenced and reconciled at upgrade, never converted into ordinary sessions.
@@ -33,15 +34,15 @@ use crate::fleet::pools::Pool;
 pub(crate) mod scope;
 use crate::storage::{LocalDb, RowExt};
 
-mod approval;
-pub(crate) use approval::{
-    approval_answered, approval_draft, draft_replaced, request_approval, stamp_operator_answers,
-    LAST_ATTEMPT,
-};
-pub use approval::{
-    approval_holds, approval_question, approve_payload, current_draft, unapproved_draft,
-    ApprovalOutcome, Draft, APPROVE, REJECT,
-};
+/// The operator's own answers a generated draft's origin records.
+mod answers;
+pub(crate) use answers::stamp_operator_answers;
+pub use answers::Answerer;
+pub(crate) use lifecycle::LAST_ATTEMPT;
+
+/// The profile artifact a generation ends in, which the operator confirms.
+pub mod profile;
+pub use profile::{current_draft, open_draft_owner, Draft};
 
 /// Revision-bound verification and promotion of generated profiles.
 pub mod promotion;
@@ -50,7 +51,7 @@ pub mod promotion;
 pub(crate) mod replacement;
 /// The orchestrator's settlement of a verification.
 pub(crate) mod settlement;
-/// The summary an approval shows beside a draft's runnable surface.
+/// The plain summary of a draft as written, which its profile opens with.
 pub mod summary;
 
 /// A generation still being worked on.
@@ -564,12 +565,6 @@ pub struct GenerationRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub draft_digest: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub approval_prompt_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub approval_run_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub approval_revision: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub verification_id: Option<String>,
     pub cleanup_pending: bool,
     /// The workflow node running it: the provenance `run` of what it writes.
@@ -586,9 +581,20 @@ pub struct GenerationRow {
     /// started after.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub draft_written_at: Option<i64>,
-    /// The digest of the draft's runnable surface the operator approved.
+    /// The profile artifact Cairn rendered from a passed verification of the
+    /// draft, for the operator to confirm: its id and revision, the runnable
+    /// surface and the verification it shows. Any new draft clears it.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub approved_surface: Option<String>,
+    pub profile_artifact_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_revision: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_surface_digest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_verification_id: Option<String>,
+    /// When the operator confirmed that profile, saving it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_confirmed_at: Option<i64>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub hardware: BTreeMap<String, StatedHardware>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -606,8 +612,9 @@ impl GenerationRow {
 
 const COLUMNS: &str = "id, project_id, issue_id, job_id, node_uri, model, pool, state, \
      draft_profile, hardware_json, outcome_json, started_at, finished_at, draft_written_at, \
-     approved_surface, mode, execution_id, attempts, draft_revision, draft_digest, \
-     approval_prompt_id, approval_run_id, approval_revision, verification_id, cleanup_pending";
+     profile_artifact_id, mode, execution_id, attempts, draft_revision, draft_digest, \
+     profile_revision, profile_surface_digest, profile_verification_id, verification_id, \
+     cleanup_pending, profile_confirmed_at";
 
 fn generation_of(row: &cairn_db::turso::Row) -> crate::storage::DbResult<GenerationRow> {
     Ok(GenerationRow {
@@ -630,17 +637,18 @@ fn generation_of(row: &cairn_db::turso::Row) -> crate::storage::DbResult<Generat
         started_at: row.i64(11)?,
         finished_at: row.opt_i64(12)?,
         draft_written_at: row.opt_i64(13)?,
-        approved_surface: row.opt_text(14)?,
+        profile_artifact_id: row.opt_text(14)?,
         mode: row.text(15)?,
         execution_id: row.opt_text(16)?,
         attempts: row.i64(17)?,
         draft_revision: row.i64(18)?,
         draft_digest: row.opt_text(19)?,
-        approval_prompt_id: row.opt_text(20)?,
-        approval_run_id: row.opt_text(21)?,
-        approval_revision: row.opt_i64(22)?,
+        profile_revision: row.opt_i64(20)?,
+        profile_surface_digest: row.opt_text(21)?,
+        profile_verification_id: row.opt_text(22)?,
         verification_id: row.opt_text(23)?,
         cleanup_pending: row.i64(24)? != 0,
+        profile_confirmed_at: row.opt_i64(25)?,
     })
 }
 
@@ -716,7 +724,7 @@ pub(crate) async fn insert_generation_in(
     conn.execute(
         &format!(
             "INSERT INTO inference_generations ({COLUMNS}) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)"
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)"
         ),
         cairn_db::turso::params![
             row.id.as_str(),
@@ -733,17 +741,18 @@ pub(crate) async fn insert_generation_in(
             row.started_at,
             row.finished_at,
             row.draft_written_at,
-            row.approved_surface.as_deref(),
+            row.profile_artifact_id.as_deref(),
             row.mode.as_str(),
             row.execution_id.as_deref(),
             row.attempts,
             row.draft_revision,
             row.draft_digest.as_deref(),
-            row.approval_prompt_id.as_deref(),
-            row.approval_run_id.as_deref(),
-            row.approval_revision,
+            row.profile_revision,
+            row.profile_surface_digest.as_deref(),
+            row.profile_verification_id.as_deref(),
             row.verification_id.as_deref(),
-            i64::from(row.cleanup_pending)
+            i64::from(row.cleanup_pending),
+            row.profile_confirmed_at
         ],
     )
     .await?;
@@ -751,13 +760,13 @@ pub(crate) async fn insert_generation_in(
 }
 
 /// What a container or native profile runs on its machines: everything that
-/// decides what code executes there and what of the host it reaches. The
-/// operator approves this before a generated draft is verified, since
-/// verifying runs it on the fleet. A container's surface is unchanged by the
-/// native one's arrival, so approvals and promotions recorded against it
+/// decides what code executes there and what of the host it reaches. A
+/// generated draft's profile binds the surface its verification ran, and
+/// confirming it saves exactly that surface. A container's surface is
+/// unchanged by the native one's arrival, so promotions recorded against it
 /// still hold. A native surface carries `context` only when the profile sets
-/// one, so a profile that sets none keeps the surface, and the approvals,
-/// it had before the field existed; setting one is a new surface to approve.
+/// one, so a profile that sets none keeps the surface it had before the
+/// field existed; setting one is a new surface.
 pub fn runnable_surface(profile: &InferenceProfile) -> Option<Value> {
     let container = match &profile.engine {
         Engine::Container(container) => container,
@@ -798,7 +807,8 @@ pub fn runnable_surface(profile: &InferenceProfile) -> Option<Value> {
     }))
 }
 
-/// The sha256 of a runnable surface's JSON, which names what was approved.
+/// The sha256 of a runnable surface's JSON, which names what was verified
+/// and what a confirmed profile saves.
 pub fn surface_digest(surface: &Value) -> String {
     use sha2::{Digest, Sha256};
     format!("{:x}", Sha256::digest(surface.to_string().as_bytes()))
@@ -862,7 +872,7 @@ struct GeneratedWrite {
     answers: Vec<OperatorAnswer>,
     #[serde(default)]
     starting_template: Option<String>,
-    /// The agent's one-line reason for this draft, shown in its approval as
+    /// The agent's one-line reason for this draft, shown in its profile as
     /// the agent's words.
     #[serde(default)]
     rationale: Option<String>,
@@ -876,7 +886,7 @@ struct GeneratedWrite {
 /// operator's to write), it may replace only this generation's earlier
 /// draft, and the inventory validates it as a whole. Answers the summary and
 /// `{profile, generation, surface, surfaceDigest}`: what the draft would run,
-/// which the operator approves before it is verified.
+/// which its verification runs and its confirmed profile saves.
 pub async fn write_generated(
     db: &LocalDb,
     caller_home: &str,
@@ -932,7 +942,7 @@ pub async fn write_generated(
                 .into(),
         ),
     };
-    // The final accepted candidate still gets its approval and verification.
+    // The final accepted candidate still gets its verification and profile.
     // Only a failed submission (or a request beyond the budget) exhausts it.
     if result.is_err() && (generation.attempts == 3 || reserved.is_none()) {
         // The finalizer takes the inventory lock itself.
@@ -1095,8 +1105,10 @@ async fn write_generated_held(
             let replaces_target = replacement::validate_in(conn, &generation_id, &profile_id).await?;
             let changed = conn.execute(
                 "UPDATE inference_generations SET draft_profile = ?2, draft_written_at = ?3,
-                 draft_revision = ?4, draft_digest = ?5, approved_surface = NULL,
-                 approval_revision = NULL, verification_id = NULL, cleanup_pending = 0
+                 draft_revision = ?4, draft_digest = ?5, profile_artifact_id = NULL,
+                 profile_revision = NULL, profile_surface_digest = NULL,
+                 profile_verification_id = NULL, profile_confirmed_at = NULL,
+                 verification_id = NULL, cleanup_pending = 0
                  WHERE id = ?1 AND state = 'running' AND draft_revision = ?6 AND attempts = ?7",
                 cairn_db::turso::params![
                     generation_id.as_str(), profile_id.as_str(), at, revision,
@@ -1163,7 +1175,7 @@ async fn write_generated_held(
     }).await.map_err(|error| error.to_string())?;
     Ok((
         format!(
-            "Wrote profile {id} as generation {generation}'s draft. Once the operator approves what it runs (surface {digest}), verify it: patch cairn://inference/profiles/{id} {{verify:{{pool:\"{pool}\"}}}}.\n{wrote}",
+            "Wrote profile {id} as generation {generation}'s draft. Verify it now: patch cairn://inference/profiles/{id} {{verify:{{pool:\"{pool}\"}}}}. Once it passes, write cairn:~/profile {{}} and Cairn renders the profile for the operator to confirm.\n{wrote}",
             id = profile.id,
             generation = generation.id,
             pool = generation.pool,
@@ -1214,88 +1226,10 @@ pub struct GenerationView {
     pub surface: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub surface_digest: Option<String>,
-    /// What the approval of its current draft revision showed beside the
-    /// surface, once it was asked for.
+    /// Cairn's summary of its current draft revision, snapshotted when the
+    /// draft was written.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub approval_summary: Option<summary::ApprovalSummary>,
-    /// Exactly what that approval runs, as the page shows it collapsed: the
-    /// surface's sha256, its command line and the checksums of its files.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub approval_surface: Option<ApprovalSurface>,
-}
-
-/// A runnable surface as the operator reads it before approving it.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApprovalSurface {
-    /// The surface digest the approval names.
-    pub sha256: String,
-    /// The command it starts: a native program and its arguments, or a
-    /// container's image, entrypoint and arguments.
-    pub command: String,
-    /// Every pinned weight and configuration file, with its checksum.
-    pub files: Vec<SurfaceFile>,
-    /// A native engine's pinned artifact's checksum.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub artifact_sha256: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SurfaceFile {
-    pub repo: String,
-    pub path: String,
-    pub sha256: String,
-}
-
-/// `surface` (a [`runnable_surface`]) as the operator reads it.
-pub fn approval_surface(surface: &Value) -> ApprovalSurface {
-    let words = |key: &str| -> Vec<String> {
-        match surface.get(key) {
-            Some(Value::String(word)) => vec![word.clone()],
-            Some(Value::Array(list)) => list
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect(),
-            _ => Vec::new(),
-        }
-    };
-    let quoted = |word: String| {
-        if word.is_empty() || word.contains(char::is_whitespace) {
-            format!("'{word}'")
-        } else {
-            word
-        }
-    };
-    let command = ["program", "image", "entrypoint", "args"]
-        .iter()
-        .flat_map(|key| words(key))
-        .map(quoted)
-        .collect::<Vec<_>>()
-        .join(" ");
-    let files = ["weights", "configFiles"]
-        .iter()
-        .filter_map(|key| surface.get(*key)?.as_array())
-        .flatten()
-        .filter_map(|file| {
-            Some(SurfaceFile {
-                repo: file.get("repo")?.as_str()?.to_string(),
-                path: file.get("path")?.as_str()?.to_string(),
-                sha256: file.get("sha256")?.as_str()?.to_string(),
-            })
-        })
-        .collect();
-    ApprovalSurface {
-        sha256: surface_digest(surface),
-        command,
-        files,
-        artifact_sha256: surface
-            .get("artifact")
-            .and_then(|artifact| artifact.get("sha256"))
-            .and_then(Value::as_str)
-            .map(str::to_string),
-    }
+    pub draft_summary: Option<summary::DraftSummary>,
 }
 
 pub async fn generation_views(orch: &Orchestrator) -> Result<Vec<GenerationView>, String> {
@@ -1312,24 +1246,17 @@ pub async fn generation_view(orch: &Orchestrator, row: GenerationRow) -> Generat
         .await
         .ok()
         .flatten();
-    let approval_summary = match &surface {
+    let draft_summary = match &surface {
         Some(_) => summary::stored(&orch.db.local, &row).await,
         None => None,
     };
-    // Shown beside the summary, from the same revision, once approval of it
-    // was asked for.
-    let approval_surface = surface
-        .as_ref()
-        .filter(|_| approval_summary.is_some())
-        .map(approval_surface);
     GenerationView {
         status: row.state.clone(),
         row,
         issue_uri,
         surface_digest: surface.as_ref().map(surface_digest),
         surface,
-        approval_summary,
-        approval_surface,
+        draft_summary,
     }
 }
 
@@ -1383,37 +1310,8 @@ mod tests {
 
     const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-    #[test]
-    fn an_approval_shows_the_surface_s_command_and_its_files_checksums() {
-        let surface = serde_json::json!({
-            "schema": 2,
-            "engine": "native",
-            "weights": [{"repo": "mlx-community/M-4bit", "revision": "r", "path": "model.safetensors", "sha256": SHA}],
-            // A git-stored configuration file has no sha256 to show.
-            "configFiles": [{"repo": "mlx-community/M-4bit", "revision": "r", "path": "config.json", "gitBlob": "abc"}],
-            "artifact": {"url": "https://example/omlx.whl", "version": "0.8.4", "sha256": SHA},
-            "program": "omlx",
-            "args": ["serve", "--model-dir", "/models dir", "--port", "{port}"],
-        });
-        let shown = approval_surface(&surface);
-        assert_eq!(shown.sha256, surface_digest(&surface));
-        assert_eq!(
-            shown.command,
-            "omlx serve --model-dir '/models dir' --port {port}"
-        );
-        assert_eq!(
-            shown.files,
-            vec![SurfaceFile {
-                repo: "mlx-community/M-4bit".into(),
-                path: "model.safetensors".into(),
-                sha256: SHA.into(),
-            }]
-        );
-        assert_eq!(shown.artifact_sha256.as_deref(), Some(SHA));
-    }
-
-    /// A native profile that sets no context approves exactly the surface it
-    /// did before the field existed; setting one changes what is approved.
+    /// A native profile that sets no context keeps exactly the surface it
+    /// had before the field existed; setting one changes the surface.
     #[test]
     fn a_native_surface_names_context_only_when_the_profile_sets_one() {
         let mut profile: InferenceProfile = serde_json::from_value(serde_json::json!({
@@ -1488,9 +1386,6 @@ mod tests {
             attempts: 0,
             draft_revision: 0,
             draft_digest: None,
-            approval_prompt_id: None,
-            approval_run_id: None,
-            approval_revision: None,
             verification_id: None,
             cleanup_pending: false,
             node_uri: "cairn://p/prj/9/1/wf".into(),
@@ -1499,7 +1394,11 @@ mod tests {
             state: RUNNING.into(),
             draft_profile: None,
             draft_written_at: None,
-            approved_surface: None,
+            profile_artifact_id: None,
+            profile_revision: None,
+            profile_surface_digest: None,
+            profile_verification_id: None,
+            profile_confirmed_at: None,
             hardware: BTreeMap::new(),
             outcome: None,
             started_at: 1,
@@ -1815,8 +1714,7 @@ requirements:
         let row = get_generation(&db, "new").await.unwrap().unwrap();
         assert_eq!((row.attempts, row.draft_revision), (2, 1));
         assert_eq!(row.draft_profile.as_deref(), Some("a"));
-        assert!(row.approved_surface.is_none());
-        assert!(row.approval_revision.is_none());
+        assert!(row.profile_artifact_id.is_none());
         assert!(row.verification_id.is_none());
         assert_eq!(data["profile"], "a");
         let receipt = db
@@ -2061,7 +1959,7 @@ requirements:
     }
 
     #[tokio::test]
-    async fn editing_and_undoing_a_draft_does_not_restore_approval() {
+    async fn editing_and_undoing_a_draft_does_not_restore_its_profile() {
         let db = crate::storage::migrated_test_db("generation-edit-undo-consent").await;
         registered(&db).await;
         insert_generation(&db, &generation("g", "job"))
@@ -2071,8 +1969,9 @@ requirements:
             .await
             .unwrap();
         db.execute(
-            "UPDATE inference_generations SET approved_surface = ?1, approval_revision = 1,
-             approval_prompt_id = 'old-prompt', approval_run_id = 'old-run' WHERE id = 'g'",
+            "UPDATE inference_generations SET profile_surface_digest = ?1, profile_revision = 1,
+             profile_artifact_id = 'old-artifact', profile_verification_id = 'old-verification'
+             WHERE id = 'g'",
             (data["surfaceDigest"].as_str().unwrap(),),
         )
         .await
@@ -2094,9 +1993,9 @@ requirements:
             .unwrap();
         }
         let row = get_generation(&db, "g").await.unwrap().unwrap();
-        assert!(row.approved_surface.is_none());
-        assert!(row.approval_revision.is_none());
-        assert_eq!(row.approval_prompt_id.as_deref(), Some("old-prompt"));
+        assert!(row.profile_artifact_id.is_none());
+        assert!(row.profile_surface_digest.is_none());
+        assert!(row.profile_verification_id.is_none());
         assert_eq!((row.attempts, row.draft_revision), (1, 1));
         let revision = db.query_opt(
             "SELECT inventory_revision FROM inference_generated_profiles WHERE profile_id = 'a'",
@@ -2180,7 +2079,7 @@ requirements:
     }
 
     #[tokio::test]
-    async fn the_third_accepted_candidate_keeps_its_approval_opportunity() {
+    async fn the_third_accepted_candidate_keeps_its_verification_opportunity() {
         let db = crate::storage::migrated_test_db("generation-third-candidate").await;
         registered(&db).await;
         let mut row = generation("g", "job");
@@ -2201,8 +2100,7 @@ requirements:
             assert_eq!((row.attempts, row.draft_revision), (attempt, attempt));
             assert_eq!(row.state, RUNNING);
             assert_eq!(data["revision"], attempt);
-            assert!(row.approved_surface.is_none());
-            assert!(row.approval_revision.is_none());
+            assert!(row.profile_artifact_id.is_none());
             let inventory = load_inventory(&db).await.unwrap();
             let profile = &inventory.profiles[&InferenceProfileId::from("a")];
             assert_eq!(

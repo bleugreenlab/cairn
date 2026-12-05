@@ -339,7 +339,7 @@ async fn write_artifact(db: &LocalDb) {
 async fn confirm_artifact(db: &LocalDb) {
     db.write(|conn| {
         Box::pin(async move {
-            cairn_workflow::checkpoints::confirm_latest_artifact_conn(conn, "j")
+            cairn_workflow::checkpoints::confirm_latest_artifact_conn(conn, "j", None)
                 .await
                 .map(|_| ())
         })

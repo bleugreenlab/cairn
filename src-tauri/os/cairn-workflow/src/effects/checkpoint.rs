@@ -22,7 +22,7 @@ pub fn approve_job_pure(
         db.write(|conn| {
             let job_id = job_id_owned.clone();
             Box::pin(async move {
-                crate::checkpoints::confirm_latest_artifact_conn(conn, &job_id).await
+                crate::checkpoints::confirm_latest_artifact_conn(conn, &job_id, None).await
             })
         })
         .await

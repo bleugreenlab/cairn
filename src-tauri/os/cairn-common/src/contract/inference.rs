@@ -199,7 +199,7 @@ const INFERENCE_IMPORT: KeySpec = KeySpec::new(
 const INFERENCE_GENERATED: KeySpec = KeySpec::new(
     "generated",
     KeyType::Object,
-    "{profile, sources?[{url, title}], answers?[{question, answer}], startingTemplate?, rationale?}: a profile generation's draft, written only by that generation's bound ordinary agent; a digest-pinned container or hash-pinned native profile of its model, its origin stamped from the writer. rationale is the agent's one line (at most 300 characters) on why this draft, which its approval shows as the agent's words",
+    "{profile, sources?[{url, title}], answers?[{question, answer}], startingTemplate?, rationale?}: a profile generation's draft, written only by that generation's bound ordinary agent; a digest-pinned container or hash-pinned native profile of its model, its origin stamped from the writer. rationale is the agent's one line (at most 300 characters) on why this draft, which its profile shows as the agent's words",
 );
 
 const INFERENCE_VERIFY: KeySpec = KeySpec::new(
@@ -211,13 +211,7 @@ const INFERENCE_VERIFY: KeySpec = KeySpec::new(
 const INFERENCE_OUTCOME: KeySpec = KeySpec::new(
     "outcome",
     KeyType::Object,
-    "{outcome: verified|cannotRun|gaveUp, verification?, why?, measured?, sources?, attempts?}: how the generation ended, from its bound ordinary agent; verified requires the server's exact revision-bound verification pass on its pool, regardless of caller-supplied proof, and any other ending removes the draft",
-);
-
-const INFERENCE_APPROVE: KeySpec = KeySpec::new(
-    "approve",
-    KeyType::Object,
-    "{} and nothing else: Cairn raises the operator's approval question itself, showing the draft's plain summary and privately binding its runnable surface by sha256, and returns the same pending question when asked again; once the operator has answered, asking again records an Approve, which verifying that revision requires. Only the operator's own answer approves.",
+    "{outcome: cannotRun|gaveUp, why?, measured?, sources?, attempts?}: how a generation ended without a profile to save, from its bound ordinary agent; ending removes the draft. A generation is never reported verified: once its draft's verification passes, its agent writes cairn:~/profile {}, Cairn renders the profile from that pass, and the operator's confirmation of it saves the draft and ends the generation verified",
 );
 
 const FORMAT_JSON: ProjectionSpec = ProjectionSpec {
@@ -429,7 +423,7 @@ pub(crate) const INFERENCE_GENERATIONS_CONTRACT: ResourceContract = ResourceCont
     kind: ResourceKind::InferenceGenerations,
     uri_template: "cairn://inference/generations",
     name: "Inference profile generations",
-    description: "Every profile generation, newest first: its ordinary issue, model and pool, bound agent, authorization state, candidate budget, draft revision, approval, terminal outcome and pending cleanup. Conversation, questions and execution progress belong to the ordinary issue. Generation starts from Settings > Inference; verification decides whether its draft is promoted.",
+    description: "Every profile generation, newest first: its ordinary issue, model and pool, bound agent, authorization state, candidate budget, draft revision, the profile awaiting confirmation, terminal outcome and pending cleanup. Conversation, questions and execution progress belong to the ordinary issue. Generation starts from Settings > Inference; verification decides whether its draft is promoted.",
     read_projections: &[FORMAT_JSON],
     related: INFERENCE_BACK,
     cross_actions: NO_CROSS_ACTIONS,
@@ -440,15 +434,15 @@ pub(crate) const INFERENCE_GENERATION_CONTRACT: ResourceContract = ResourceContr
     kind: ResourceKind::InferenceGeneration,
     uri_template: "cairn://inference/generations/{id}",
     name: "Inference profile generation",
-    description: "One generation's domain ledger: its ordinary issue and bound agent, state, model and pool, candidate budget, current draft revision and runnable surface, approval, outcome and pending cleanup. Its bound agent requests a server-rendered operator approval question or reports an outcome; conversation and execution progress remain on the ordinary issue.",
+    description: "One generation's domain ledger: its ordinary issue and bound agent, state, model and pool, candidate budget, current draft revision and runnable surface, the profile awaiting confirmation, outcome and pending cleanup. Its bound agent reports an outcome when there is no profile to save; the operator's confirmation of its profile is what saves one. Conversation and execution progress remain on the ordinary issue.",
     read_projections: &[FORMAT_JSON],
     related: INFERENCE_BACK,
     cross_actions: NO_CROSS_ACTIONS,
     mutations: &[MutationSpec {
         mode: ChangeMode::Patch,
         required: &[],
-        optional: &[INFERENCE_APPROVE, INFERENCE_OUTCOME],
-        label: "end the generation with its outcome, or raise and then record the operator's approval of its draft (its own agent only)",
+        optional: &[INFERENCE_OUTCOME],
+        label: "end the generation with no profile to save (its own agent only)",
         example: r#"write({changes:[{target:"cairn://inference/generations/ID",mode:"patch",payload:{outcome:{outcome:"cannotRun",why:"..."}}}]})"#,
     }],
 };
@@ -483,7 +477,7 @@ pub(crate) const INFERENCE_RUNS_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::InferenceRuns,
     uri_template: "cairn://inference/runs",
     name: "Inference runs",
-    description: "Every run of a model on a pool, newest first, with its stage: choosing, question, approval, downloading {bytes, total} (unknown until the executor reports fetch progress), loading, checking, ready, cancelled, or failed with its reason, the engine's last error line, and while its generation is still trying, which attempt of how many; and links to its generation, agent, question or approval, verification, deployment and request. Append {model, pool} to run one: a current verified profile that fits the pool is an ordinary load request (its ordinary deployment written first if it has none there); otherwise, when something of the model fits the pool, a profile generation starts and what its verification passes stays loaded under the model's real name. A repeated run of the same model and pool returns the unfinished one. Settings > Inference starts the same run.",
+    description: "Every run of a model on a pool, newest first, with its stage: choosing, question, confirm {jobId} (the trial passed and its profile waits for the operator to confirm), downloading {bytes, total} (unknown until the executor reports fetch progress), loading, checking, ready, cancelled, or failed with its reason, the engine's last error line, and while its generation is still trying, which attempt of how many; and links to its generation, agent, question, profile to confirm, verification, deployment and request. Append {model, pool} to run one: a current verified profile that fits the pool is an ordinary load request (its ordinary deployment written first if it has none there); otherwise, when something of the model fits the pool, a profile generation starts, its draft is verified in a trial that is released once it passes, and confirming the profile rendered from that pass saves it and loads it under the model's real name. A repeated run of the same model and pool returns the unfinished one. Settings > Inference starts the same run.",
     read_projections: &[FORMAT_JSON],
     related: INFERENCE_BACK,
     cross_actions: NO_CROSS_ACTIONS,
@@ -500,7 +494,7 @@ pub(crate) const INFERENCE_RUN_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::InferenceRun,
     uri_template: "cairn://inference/runs/{id}",
     name: "Inference run",
-    description: "One run of a model on a pool: its stage, read from the generation, approval, verification, deployment and request it links (never stored), what that stage waits on, and how it ended. Ready means its ordinary deployment is healthy under its request, not merely that a verification passed. A patch with action cancel stops its generation's agent and ends the generation, cancels a request still waiting, and ends the run cancelled; what a ready request loaded stays loaded under placement's ordinary rules.",
+    description: "One run of a model on a pool: its stage, read from the generation, its profile, verification, deployment and request it links (never stored), what that stage waits on, and how it ended. Ready means its ordinary deployment is healthy under its request, not merely that a verification passed. A patch with action cancel stops its generation's agent and ends the generation, cancels a request still waiting, and ends the run cancelled; what a ready request loaded stays loaded under placement's ordinary rules.",
     read_projections: &[FORMAT_JSON],
     related: INFERENCE_BACK,
     cross_actions: NO_CROSS_ACTIONS,

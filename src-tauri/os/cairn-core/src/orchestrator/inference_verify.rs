@@ -550,15 +550,13 @@ async fn claim_pool(db: &LocalDb, claim: Claim) -> Result<Claimed, String> {
                         "UPDATE inference_generations SET verification_id = ?1
                           WHERE id = ?2 AND state = 'running' AND draft_profile = ?3
                             AND draft_revision = ?4 AND draft_digest = ?5
-                            AND approval_revision = ?4 AND approved_surface = ?6
                             AND verification_id IS NULL",
                         params![
                             claim.id.clone(),
                             binding.generation.clone(),
                             binding.profile.clone(),
                             binding.revision,
-                            binding.profile_digest.clone(),
-                            binding.surface_digest.clone()
+                            binding.profile_digest.clone()
                         ],
                     )
                     .await?;
@@ -668,7 +666,12 @@ fn replayed(
         pool: PoolKey::from(claim.pool.as_str()),
         deployment: deployment.id.clone(),
         head,
-        then_keep: claim.run_id.map(super::inference_run::requester),
+        // A generation draft's trial is never kept: confirming its profile
+        // loads it afresh.
+        then_keep: claim
+            .run_id
+            .filter(|_| claim.generation_id.is_none())
+            .map(super::inference_run::requester),
         run: claim.run_id,
         created_deployment: claim.created_deployment,
         replayed: true,
@@ -677,8 +680,8 @@ fn replayed(
 
 /// Refuse a verification that cannot start, write its deployment and its row,
 /// and return what to run. Every way a verification starts comes through
-/// here, so this is where a generation's draft is held to the operator's
-/// approval: the snapshot checked is the snapshot claimed and rendered, read
+/// here, so this is where a generation's draft is held to its one claim per
+/// revision: the snapshot checked is the snapshot claimed and rendered, read
 /// and claimed under the inventory lock so nothing replaces it in between,
 /// and a refusal writes nothing. A machine it would use whose address is
 /// unknown is refused before anything is written. A repeated start of a draft
@@ -751,8 +754,9 @@ pub async fn begin(
         ));
     }
     // A run that wants this draft loaded is read here, from the database,
-    // under the inventory lock the claim is written under: what passes stays
-    // loaded under its final ordinary id, chosen now and never renamed.
+    // under the inventory lock the claim is written under: its trial runs
+    // under the final ordinary id, chosen now and never renamed, which the
+    // ordinary load confirming its profile starts afresh.
     let run = match &binding {
         Some(binding) => {
             super::inference_run::active_for_generation(db, &binding.generation).await?
@@ -772,6 +776,7 @@ pub async fn begin(
         }
     }
     let created_deployment = !inventory.deployments.contains_key(&deployment.id);
+    let binding_generation = binding.as_ref().map(|binding| binding.generation.clone());
     let mut records = Inventory::default();
     records.insert_deployment(deployment.clone());
     let (changes, _) = prepare_inventory_write(
@@ -851,7 +856,11 @@ pub async fn begin(
         pool: pool_id.clone(),
         deployment: deployment.id,
         head,
-        then_keep: run.map(super::inference_run::requester),
+        // A generation draft's trial is never kept: confirming its profile
+        // loads it afresh.
+        then_keep: run
+            .filter(|_| binding_generation.is_none())
+            .map(super::inference_run::requester),
         run,
         created_deployment,
         replayed: false,
@@ -1031,26 +1040,33 @@ async fn add_afterwards(
     .map_err(|error| format!("write inference_verifications: {error}"))
 }
 
-/// Run one verification to its end, then settle it: a pass of a generation
-/// draft revision's approved claim promotes that revision.
+/// Run one verification to its end, then settle it.
 ///
 /// One that is not kept is unloaded, then its outcome stored and settled. One
 /// that is kept (for a load, or a run) has its pass stored and settled first,
 /// while its pin still holds the pool, and only then is handed to an ordinary
-/// request; a generated draft that the pass did not promote is unloaded
-/// instead, never left resident unpromoted.
+/// request; a generated profile that is not promoted is unloaded instead,
+/// never left resident unpromoted.
+///
+/// A generation draft's claim is a trial and is never kept: its engine is
+/// released before its pass is stored, and the pass promotes nothing until
+/// the operator confirms the profile Cairn renders from it. Confirming loads
+/// the saved profile afresh as an ordinary load.
 ///
 /// A generation's draft is never revised by its own verification: clamping its
-/// context would change the revision the operator approved and this claim is
-/// for. A draft whose context does not fit its cache fails, naming the cache
+/// context would change the revision this claim is for and its profile
+/// shows. A draft whose context does not fit its cache fails, naming the cache
 /// it measured, so the generation can write a revision that fits. The same
 /// holds for the candidate of a generated profile's re-verify, which is
-/// exactly the surface the operator approved.
+/// exactly the surface its re-verify recorded.
 pub async fn run(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Result<Outcome, String> {
     let generated = promotion::load_owned(db)
         .await?
         .contains_key(plan.profile.as_str())
         || super::inference_reverify::approved_candidate(db, plan.profile.as_str()).await?;
+    let trial = load_verification(db, &plan.id)
+        .await?
+        .is_some_and(|row| row.generation_id.is_some());
     set_stage(db, &plan.id, Stage::Start).await?;
     if let Err(why) = act.pin(plan.deployment.to_string(), holder(&plan.id)).await {
         finish(db, &plan.id, false, Some(why.clone()), act.now_ms()).await?;
@@ -1074,7 +1090,7 @@ pub async fn run(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Result<Outcome,
         }
     }
     let keeping = match (&measured, &plan.then_keep) {
-        (Ok(_), Some(requester)) => Some(requester.clone()),
+        (Ok(_), Some(requester)) if !trial => Some(requester.clone()),
         _ => None,
     };
     let problems = match keeping {
@@ -2173,10 +2189,10 @@ machines:
         db
     }
 
-    /// Make `profile` revision 1 of an open generation's draft on `box`,
-    /// approved by the operator or not. Its stored origin says nothing about
-    /// a generation: the ownership row alone governs it.
-    async fn own(db: &LocalDb, profile: &str, approved: bool) -> GenerationRow {
+    /// Make `profile` revision 1 of an open generation's draft on `box`. Its
+    /// stored origin says nothing about a generation: the ownership row alone
+    /// governs it.
+    async fn own(db: &LocalDb, profile: &str) -> GenerationRow {
         use crate::orchestrator::inference_generate::promotion::tests::{generation, owned};
         let inventory = load_inventory(db).await.unwrap();
         let row = owned(&inventory.profiles[&InferenceProfileId::from(profile)], 1);
@@ -2194,13 +2210,25 @@ machines:
         )
         .await
         .unwrap();
-        let mut generation = generation(&row, None);
-        if !approved {
-            generation.approval_revision = None;
-            generation.approved_surface = None;
-        }
+        let generation = generation(&row, None);
         insert_generation(db, &generation).await.unwrap();
         generation
+    }
+
+    /// The operator confirms the profile Cairn rendered from generation
+    /// `g`'s claimed verification of its current draft.
+    async fn confirm(db: &LocalDb) {
+        db.execute(
+            "UPDATE inference_generations SET profile_artifact_id = 'artifact',
+                    profile_revision = draft_revision,
+                    profile_surface_digest = (SELECT surface_digest FROM inference_generated_profiles
+                                               WHERE profile_id = draft_profile),
+                    profile_verification_id = verification_id, profile_confirmed_at = 1
+              WHERE id = 'g'",
+            (),
+        )
+        .await
+        .unwrap();
     }
 
     async fn edit(db: &LocalDb, profile: &str, from: &str, to: &str) -> Result<String, WriteError> {
@@ -2212,43 +2240,9 @@ machines:
     }
 
     #[tokio::test]
-    async fn an_unapproved_draft_is_refused_by_every_start_of_its_verification_and_nothing_is_written(
-    ) {
-        let db = seeded("inference-verify-unapproved-draft").await;
-        own(&db, "embed", false).await;
-        let before = load_inventory(&db).await.unwrap();
-        let why = begin(&db, "embed", &solo(), &Network::default(), "operator", 1)
-            .await
-            .unwrap_err();
-        assert!(why.contains("has not approved"), "{why}");
-        // A load verifies its candidates in order through the same start.
-        let fake = Fake::new(&db);
-        let results = verify_in_order(
-            &db,
-            &fake,
-            vec!["embed".into()],
-            &solo(),
-            "operator",
-            false,
-            Some("operator"),
-            None,
-        )
-        .await
-        .unwrap();
-        assert!(
-            matches!(&results[..], [(id, Outcome::Failed(why))] if id.is_empty() && why.contains("has not approved")),
-            "{results:?}"
-        );
-        assert_eq!(
-            load_inventory(&db).await.unwrap().deployments,
-            before.deployments,
-            "no deployment was written"
-        );
-        assert!(load_verifications(&db).await.unwrap().is_empty());
-        assert!(fake.calls().is_empty(), "nothing was pinned");
-        // Nor on another pool than its generation's, approved or not.
+    async fn a_draft_is_verified_only_on_its_generations_pool() {
         let db = seeded("inference-verify-other-pool").await;
-        own(&db, "embed", true).await;
+        own(&db, "embed").await;
         let why = begin(
             &db,
             "embed",
@@ -2264,9 +2258,10 @@ machines:
     }
 
     #[tokio::test]
-    async fn an_approved_draft_is_claimed_once_held_while_it_runs_and_promoted_only_by_its_pass() {
-        let db = seeded("inference-verify-approved-draft").await;
-        let generation = own(&db, "embed", true).await;
+    async fn a_draft_is_claimed_once_held_while_it_runs_and_promoted_only_once_its_profile_is_confirmed(
+    ) {
+        let db = seeded("inference-verify-draft-claim").await;
+        let generation = own(&db, "embed").await;
         let plan = begin(&db, "embed", &solo(), &Network::default(), "agent", 1)
             .await
             .unwrap();
@@ -2292,6 +2287,26 @@ machines:
         let fake = Fake::new(&db);
         *fake.kv_tokens.lock().unwrap() = 262_144;
         assert_eq!(run(&db, &fake, &plan).await.unwrap(), Outcome::Passed);
+        // The pass is a trial: it saves nothing, and its engine is released.
+        assert_eq!(
+            fake.calls().last().unwrap(),
+            &format!("unload verify-embed-box verify:{}", plan.id)
+        );
+        assert_eq!(
+            promotion::load_owned(&db).await.unwrap()["embed"].promoted,
+            None
+        );
+        assert!(Gate::load(&db)
+            .await
+            .unwrap()
+            .unpromoted_profiles(&load_inventory(&db).await.unwrap())
+            .contains("embed"));
+        // Confirming the profile rendered from that pass promotes it.
+        confirm(&db).await;
+        assert_eq!(
+            promotion::settle(&db, &plan.id).await.unwrap().as_deref(),
+            Some("embed")
+        );
         let owned = &promotion::load_owned(&db).await.unwrap()["embed"];
         assert_eq!(owned.promoted.as_deref(), Some(plan.id.as_str()));
         let gate = Gate::load(&db).await.unwrap();
@@ -2318,7 +2333,7 @@ machines:
     #[tokio::test]
     async fn a_failed_verification_spends_its_revision() {
         let db = seeded("inference-verify-draft-spent").await;
-        own(&db, "embed", true).await;
+        own(&db, "embed").await;
         let plan = begin(&db, "embed", &solo(), &Network::default(), "agent", 1)
             .await
             .unwrap();
@@ -2344,7 +2359,7 @@ machines:
     #[tokio::test]
     async fn a_generated_draft_that_does_not_fit_its_cache_fails_and_is_not_rewritten() {
         let db = seeded("inference-verify-draft-no-clamp").await;
-        own(&db, "chat", true).await;
+        own(&db, "chat").await;
         let before =
             load_inventory(&db).await.unwrap().profiles[&InferenceProfileId::from("chat")].clone();
         let plan = begin(&db, "chat", &solo(), &Network::default(), "agent", 1)
@@ -2359,7 +2374,7 @@ machines:
         assert_eq!(
             load_inventory(&db).await.unwrap().profiles[&InferenceProfileId::from("chat")],
             before,
-            "the approved revision is not clamped in place"
+            "the claimed revision is not clamped in place"
         );
         assert_eq!(
             promotion::load_owned(&db).await.unwrap()["chat"].promoted,
@@ -2368,13 +2383,13 @@ machines:
     }
 
     #[tokio::test]
-    async fn the_final_start_refuses_an_unpromoted_draft_and_starts_only_its_approved_claim() {
+    async fn the_final_start_refuses_an_unpromoted_draft_and_starts_only_its_claim() {
         use crate::orchestrator::inference_control::tests::FakeHeads;
         use crate::orchestrator::inference_control::{launch, load_states, request};
         use cairn_inference::control::Request;
 
         let db = seeded("inference-verify-final-start").await;
-        own(&db, "embed", true).await;
+        own(&db, "embed").await;
         // A deployment of the draft written by hand, as a stale one would be.
         write_inventory(
             &db,
@@ -2401,7 +2416,7 @@ machines:
             "{phase:?}"
         );
 
-        // The approved claim's own deployment starts.
+        // The claim's own deployment starts.
         let plan = begin(&db, "embed", &solo(), &Network::default(), "agent", 3)
             .await
             .unwrap();
@@ -2856,10 +2871,9 @@ machines:
     }
 
     #[tokio::test]
-    async fn a_runs_draft_passes_under_its_ordinary_id_is_promoted_then_handed_over_never_stopped()
-    {
-        let db = seeded("inference-verify-run-keep").await;
-        own(&db, "embed", true).await;
+    async fn a_runs_draft_trial_runs_under_its_ordinary_id_and_is_released_at_its_pass() {
+        let db = seeded("inference-verify-run-trial").await;
+        own(&db, "embed").await;
         let run_id = wanted(&db).await;
         let fake = roomy(&db);
         let plan = begin(&db, "embed", &solo(), &Network::default(), "agent", 1)
@@ -2871,7 +2885,7 @@ machines:
             "the claim chose the final ordinary id; nothing is renamed later"
         );
         assert_eq!(plan.run, Some(run_id));
-        assert_eq!(plan.then_keep, Some(format!("run:{run_id}")));
+        assert_eq!(plan.then_keep, None, "a trial is never kept");
         assert!(plan.created_deployment);
         assert_eq!(run(&db, &fake, &plan).await.unwrap(), Outcome::Passed);
         let holder = format!("verify:{}", plan.id);
@@ -2879,13 +2893,12 @@ machines:
             fake.calls(),
             vec![
                 format!("pin embed-box {holder}"),
-                format!("request embed-box Qwen/Qwen3-Embedding-4B box run:{run_id}"),
-                format!("unpin embed-box {holder}"),
+                format!("unload embed-box {holder}"),
             ],
-            "promoted before the request, the request recorded while the pin holds it, and never unloaded"
+            "released at its pass, never handed to the run"
         );
         let owned = promotion::load_owned(&db).await.unwrap();
-        assert_eq!(owned["embed"].promoted.as_deref(), Some(plan.id.as_str()));
+        assert_eq!(owned["embed"].promoted, None);
         let row = load_verification(&db, &plan.id).await.unwrap().unwrap();
         assert_eq!(
             (row.outcome.as_str(), row.reason.as_deref()),
@@ -2902,13 +2915,16 @@ machines:
             .await
             .unwrap();
         assert_eq!(bound, plan.id);
-        assert!(deployments(&db).await.contains(&"embed-box".to_string()));
+        assert!(
+            deployments(&db).await.contains(&"embed-box".to_string()),
+            "the ordinary deployment stays for the load confirming its profile starts"
+        );
     }
 
     #[tokio::test]
     async fn a_verification_of_a_draft_no_run_wants_still_unloads_under_its_verify_id() {
         let db = seeded("inference-verify-run-none").await;
-        own(&db, "embed", true).await;
+        own(&db, "embed").await;
         let fake = roomy(&db);
         let plan = begin(&db, "embed", &solo(), &Network::default(), "agent", 1)
             .await
@@ -2923,38 +2939,9 @@ machines:
     }
 
     #[tokio::test]
-    async fn a_runs_pass_that_promoted_nothing_is_unloaded_not_left_resident() {
-        let db = seeded("inference-verify-run-unpromoted").await;
-        own(&db, "embed", true).await;
-        wanted(&db).await;
-        let fake = roomy(&db);
-        *fake.skip_settle.lock().unwrap() = true;
-        let plan = begin(&db, "embed", &solo(), &Network::default(), "agent", 1)
-            .await
-            .unwrap();
-        assert_eq!(run(&db, &fake, &plan).await.unwrap(), Outcome::Passed);
-        let calls = fake.calls();
-        assert!(
-            calls.iter().all(|call| !call.starts_with("request")),
-            "{calls:?}"
-        );
-        assert_eq!(
-            calls.last().unwrap(),
-            &format!("unload embed-box verify:{}", plan.id)
-        );
-        let row = load_verification(&db, &plan.id).await.unwrap().unwrap();
-        assert!(
-            row.reason
-                .as_deref()
-                .is_some_and(|reason| reason.contains("did not promote")),
-            "{row:?}"
-        );
-    }
-
-    #[tokio::test]
     async fn a_runs_failed_verification_removes_only_the_deployment_its_claim_wrote() {
         let db = seeded("inference-verify-run-fail").await;
-        own(&db, "embed", true).await;
+        own(&db, "embed").await;
         wanted(&db).await;
         let fake = roomy(&db);
         fake.failures.lock().unwrap().push("out of memory".into());
@@ -2985,7 +2972,7 @@ machines:
         )
         .await
         .unwrap();
-        own(&db, "embed", true).await;
+        own(&db, "embed").await;
         wanted(&db).await;
         let fake = roomy(&db);
         fake.failures.lock().unwrap().push("out of memory".into());
@@ -3015,7 +3002,7 @@ machines:
         )
         .await
         .unwrap();
-        own(&db, "embed", true).await;
+        own(&db, "embed").await;
         wanted(&db).await;
         let why = begin(&db, "embed", &solo(), &Network::default(), "agent", 1)
             .await
@@ -3029,16 +3016,16 @@ machines:
     }
 
     #[tokio::test]
-    async fn boot_hands_over_a_settled_run_pass_whose_pin_a_crash_left_and_unloads_others() {
+    async fn boot_unloads_a_draft_trial_whose_pin_a_crash_left_and_any_other() {
         let db = seeded("inference-verify-run-recover").await;
-        own(&db, "embed", true).await;
+        own(&db, "embed").await;
         let run_id = wanted(&db).await;
         let plan = begin(&db, "embed", &solo(), &Network::default(), "agent", 1)
             .await
             .unwrap();
         run(&db, &roomy(&db), &plan).await.unwrap();
-        // A crash after the pass was stored and promoted, before its pin was
-        // released: the verification's pin still holds the deployment.
+        // A crash that left the trial's pin holding the deployment: its pass
+        // saved nothing, so it is unloaded rather than handed to the run.
         save_pin(
             &db,
             &DeploymentId::from("embed-box"),
@@ -3071,19 +3058,13 @@ machines:
         let holder = format!("verify:{}", plan.id);
         let calls = fake.calls();
         assert!(
-            calls.contains(&format!(
+            !calls.contains(&format!(
                 "request embed-box Qwen/Qwen3-Embedding-4B box run:{run_id}"
             )),
             "{calls:?}"
         );
         assert!(
-            calls.contains(&format!("unpin embed-box {holder}")),
-            "{calls:?}"
-        );
-        assert!(
-            !calls
-                .iter()
-                .any(|call| call.starts_with("unload embed-box")),
+            calls.contains(&format!("unload embed-box {holder}")),
             "{calls:?}"
         );
         assert!(

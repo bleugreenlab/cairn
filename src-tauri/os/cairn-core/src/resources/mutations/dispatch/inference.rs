@@ -774,9 +774,8 @@ pub(super) async fn dispatch(
             for profile in
                 inference_verify::candidates(&inventory, name, detected.members.len(), family)
             {
-                // An open generation's draft is verified only once the
-                // operator approved what it runs.
-                if generation::unapproved_draft(&orch.db.local, profile.as_str())
+                // An open generation's draft is its own agent's to verify.
+                if generation::open_draft_owner(&orch.db.local, profile.as_str())
                     .await
                     .map_err(fail)?
                     .is_none()
@@ -890,14 +889,22 @@ pub(super) async fn dispatch(
                 .and_then(Value::as_str)
                 .map(str::to_string)
             {
-                generation::draft_replaced(orch, &id).await;
-                // The summary its approval will show, snapshotted now for this
-                // revision.
+                // The summary its profile will open with, snapshotted now for
+                // this revision.
                 if let Ok(Some(row)) = generation::get_generation(&orch.db.local, &id).await {
-                    if let Ok(draft) = generation::approval_draft(orch, &row).await {
-                        if let Some(summary) = draft.summary {
-                            data["summary"] = serde_json::to_value(summary).unwrap_or(Value::Null);
-                        }
+                    let summary = match crate::orchestrator::inference::load_inventory(
+                        &orch.db.local,
+                    )
+                    .await
+                    {
+                        Ok(inventory) => generation::summary::snapshot(orch, &row, &inventory)
+                            .await
+                            .ok()
+                            .flatten(),
+                        Err(_) => None,
+                    };
+                    if let Some(summary) = summary {
+                        data["summary"] = serde_json::to_value(summary).unwrap_or(Value::Null);
                     }
                 }
             }
@@ -921,27 +928,11 @@ pub(super) async fn dispatch(
                         .map_err(|_| fail("only the generation's bound agent patches it".into()))?,
                 )
             };
-            if payload.get("approve").is_some() {
-                generation::approve_payload(payload).map_err(fail)?;
-                let Some(agent) = agent else {
-                    return Ok(Some(format!(
-                        "Would raise or record the operator's approval of generation {id}'s draft"
-                    )));
-                };
-                let (outcome, draft) =
-                    generation::request_approval(orch, request, &agent.home, &agent.job_id, id)
-                        .await
-                        .map_err(fail)?;
-                orch.notifier.emit_change("inference_generations");
-                let (said, data) = outcome.report(id, &draft);
-                *applied_data = Some(data);
-                return Ok(Some(said));
-            }
             let outcome = payload
                 .get("outcome")
                 .filter(|outcome| outcome.is_object())
                 .ok_or_else(|| {
-                    fail("payload takes approve:{}, or outcome:{outcome: verified|cannotRun|gaveUp, verification?, why?, measured?, sources?, attempts?}".into())
+                    fail("payload takes outcome:{outcome: cannotRun|gaveUp, why?, measured?, sources?, attempts?}; a generation that verifies ends when the operator confirms its profile".into())
                 })?;
             let Some(agent) = agent else {
                 return Ok(Some(format!("Would end generation {id}")));
@@ -967,11 +958,22 @@ pub(super) async fn dispatch(
             if dry_run {
                 return Ok(Some(format!("Would verify profile {id} on pool {pool}")));
             }
-            if let Some(refusal) = generation::unapproved_draft(&orch.db.local, id)
+            // An open generation's draft runs on the machines only through
+            // its own agent's verification, the trial its profile reports.
+            if let Some(owner) = generation::open_draft_owner(&orch.db.local, id)
                 .await
                 .map_err(fail)?
             {
-                return Err(fail(refusal));
+                let caller =
+                    crate::mcp::handlers::run_context::authenticated_agent(&orch.db, request)
+                        .await
+                        .ok();
+                if caller.map(|agent| agent.job_id).as_deref() != Some(owner.job_id.as_str()) {
+                    return Err(fail(format!(
+                        "profile {id} is generation {}'s draft, which only its own agent verifies",
+                        owner.id
+                    )));
+                }
             }
             let detected = detected_pool(orch, &pool).map_err(fail)?;
             let requester = actor(orch, request, None).await;

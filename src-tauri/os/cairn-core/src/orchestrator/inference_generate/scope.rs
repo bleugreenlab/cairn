@@ -14,8 +14,9 @@
 //! conversation, a sub-agent and a second agent on the issue are all held to
 //! reads and their own bookkeeping. Only the one job a running generation is
 //! bound to (its exact job, node and execution) also reaches that
-//! generation's own doors: its draft, its approval and outcome, and
-//! verification of its current draft on its pool. A binding proven only by a
+//! generation's own doors: its draft, verification of its current draft on
+//! its pool, the request for its profile (`cairn:~/profile {}`, which Cairn
+//! renders from the passing trial) and its outcome. A binding proven only by a
 //! team replica's synced rows binds nothing, and a lookup that cannot answer
 //! refuses.
 //!
@@ -37,12 +38,13 @@ use crate::storage::{LocalDb, RowExt};
 /// the retired workflow; they still scope their issue, and open no door.
 const AGENT_MODE: &str = "agent";
 
-/// The node artifacts a scoped session may write to finish its work.
-pub(crate) const COMPLETION_ARTIFACTS: &[&str] = &["return"];
+/// The node artifacts a scoped session may write to finish its work. The
+/// profile is the bound session's alone, and only asked for with `{}`.
+pub(crate) const COMPLETION_ARTIFACTS: &[&str] = &["return", super::profile::PROFILE_ARTIFACT];
 
 /// The operations a bound session may patch onto its own generation, one per
 /// patch.
-pub(crate) const GENERATION_OPERATIONS: &[&str] = &["approve", "outcome"];
+pub(crate) const GENERATION_OPERATIONS: &[&str] = &["outcome"];
 
 /// Tools that only read.
 const READ_TOOLS: &[&str] = &[
@@ -87,10 +89,11 @@ impl Scope {
         let doors = if self.bound {
             format!(
                 " As the generation's bound session it may also submit its draft as `generated`, \
-                 patch its own generation ({}) with one of {}, and verify its current draft on pool {}.",
+                 verify its current draft on pool {}, write `cairn:~/profile {{}}` once that passes, \
+                 and patch its own generation ({}) with {}.",
+                generation.pool,
                 generation.id,
-                GENERATION_OPERATIONS.join(", "),
-                generation.pool
+                GENERATION_OPERATIONS.join(", ")
             )
         } else {
             format!(" {}", self.closed())
@@ -108,11 +111,11 @@ impl Scope {
     fn closed(&self) -> String {
         if self.generation.state != RUNNING {
             format!(
-                "The generation is {}, so its draft, approval, outcome and verification are closed to every session.",
+                "The generation is {}, so its draft, verification, profile and outcome are closed to every session.",
                 self.generation.state
             )
         } else {
-            "The generation's draft, approval, outcome and verification are open only to the exact job, node \
+            "The generation's draft, verification, profile and outcome are open only to the exact job, node \
              and execution its launch bound, and this session is not that one."
                 .to_string()
         }
@@ -564,6 +567,19 @@ fn classify_change(scope: &Scope, item: &ChangeItem) -> Result<(), String> {
                 _ => Err(what()),
             };
         }
+        if own(super::profile::PROFILE_ARTIFACT) {
+            scope.door("write the generation's profile")?;
+            let asks = matches!(item.mode, ChangeMode::Create | ChangeMode::Patch)
+                && item
+                    .payload
+                    .as_ref()
+                    .and_then(Value::as_object)
+                    .is_some_and(|payload| payload.is_empty());
+            return match asks {
+                true => Ok(()),
+                false => Err(format!("{}: {}", what(), super::profile::SEND_EMPTY)),
+            };
+        }
         if COMPLETION_ARTIFACTS.iter().any(|artifact| own(artifact)) {
             return completion(item).map_err(|why| format!("{}: {why}", what()));
         }
@@ -698,9 +714,11 @@ mod tests {
             attempts: 0,
             draft_revision: 1,
             draft_digest: None,
-            approval_prompt_id: None,
-            approval_run_id: None,
-            approval_revision: None,
+            profile_artifact_id: None,
+            profile_revision: None,
+            profile_surface_digest: None,
+            profile_verification_id: None,
+            profile_confirmed_at: None,
             verification_id: None,
             cleanup_pending: false,
             node_uri: HOME.into(),
@@ -709,7 +727,6 @@ mod tests {
             state: state.into(),
             draft_profile: Some("qwen-draft".into()),
             draft_written_at: Some(1),
-            approved_surface: None,
             hardware: Default::default(),
             outcome: None,
             started_at: 1,
@@ -982,15 +999,11 @@ mod tests {
             "append",
             json!({"generated": {"profile": "x"}}),
         );
+        let profile = one(&format!("{HOME}/profile"), "create", json!({}));
         let approve = one(
             "cairn://inference/generations/g-1",
             "patch",
             json!({"approve": {}}),
-        );
-        let raise = one(
-            "cairn://inference/generations/g-1",
-            "patch",
-            json!({"requestApproval": true}),
         );
         let outcome = one(
             "cairn://inference/generations/g-1",
@@ -1007,14 +1020,39 @@ mod tests {
             "patch",
             json!({"verify": {"pool": "bbs-2+bbs-1"}}),
         );
-        for door in [&draft, &approve, &outcome, &verify, &verify_alias] {
+        for door in [&draft, &profile, &outcome, &verify, &verify_alias] {
             assert!(admits(&bound, "write", door.clone()), "{door}");
             let refusal = classify(&other, "write", door).unwrap_err();
             assert!(refusal.contains("exact job, node"), "{refusal}");
         }
-        // Approval is raised by the server, never by an operation the agent names.
-        assert!(classify(&bound, "write", &raise).is_err());
-        assert!(classify(&other, "write", &raise).is_err());
+        // There is no approval to ask for: confirming the profile saves it.
+        assert!(classify(&bound, "write", &approve).is_err());
+        assert!(classify(&other, "write", &approve).is_err());
+        // The profile is Cairn's to write: the agent only asks for it.
+        for written in [
+            one(
+                &format!("{HOME}/profile"),
+                "create",
+                json!({"title": "t", "content": "mine"}),
+            ),
+            one(
+                &format!("{HOME}/profile"),
+                "patch",
+                json!({"confirmed": true}),
+            ),
+            one(&format!("{HOME}/profile"), "replace", json!({})),
+        ] {
+            let refusal = classify(&bound, "write", &written).unwrap_err();
+            assert!(
+                refusal.contains("Cairn writes the profile from your verified draft; send {}"),
+                "{refusal}"
+            );
+        }
+        assert!(admits(
+            &bound,
+            "write",
+            one(&format!("{HOME}/profile"), "patch", json!({}))
+        ));
         let preview = one(
             "cairn://inference/profiles",
             "append",
@@ -1046,7 +1084,7 @@ mod tests {
             one(
                 "cairn://inference/generations/g-2",
                 "patch",
-                json!({"approve": {}}),
+                json!({"outcome": {"outcome": "gaveUp"}}),
             ),
             one(
                 "cairn://inference/generations/g-1",
@@ -1391,8 +1429,9 @@ mod tests {
                 one(
                     "cairn://inference/generations/g-1",
                     "patch",
-                    json!({"approve": {}}),
+                    json!({"outcome": {"outcome": "gaveUp"}}),
                 ),
+                one(&format!("{HOME}/profile"), "create", json!({})),
                 one(
                     "cairn://inference/profiles/qwen-draft",
                     "patch",

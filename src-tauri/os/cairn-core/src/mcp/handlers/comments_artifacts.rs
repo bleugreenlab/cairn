@@ -6,6 +6,7 @@
 use crate::mcp::text_replacement::{ChosenField, FieldNoun, FieldSearch, TextReplacement};
 use crate::mcp::types::McpCallbackRequest;
 use crate::models::ConfirmPolicy;
+use crate::orchestrator::inference_generate::profile as inference_profile;
 use crate::orchestrator::Orchestrator;
 use crate::storage::{DbError, DbResult, RowExt};
 use cairn_common::adjustment::Adjustment;
@@ -592,6 +593,36 @@ pub(crate) async fn write_artifact_change(
     let contract = resolve_artifact_contract(orch, &job_id, task_name, artifact_name).await;
     let policy = contract.confirm_policy;
 
+    // The addressed name (`cairn:~/<name>`) is the artifact's identity and the
+    // key of its version chain. The resolved contract type drives the
+    // `artifact_type` column and is the fallback identity when the caller used
+    // the generic `/artifact` alias (`artifact_name` is `None`). Resolving once
+    // keeps the patch-base load and the store on the same `(job_id, output_name)`
+    // chain. For a single-artifact node the addressed name equals the resolved
+    // type, so identity is unchanged.
+    let (artifact_type, output_name) =
+        resolve_artifact_identity(orch, &job_id, artifact_name).await;
+    refuse_generic_page(Some(&artifact_type))?;
+
+    // A profile generation's profile is Cairn's to write, rendered from its
+    // passing trial; the agent's `{}` only asks for it, and every rendering
+    // is a whole new version. The write holds the profile turn from rendering
+    // through binding, so it never lands beside a confirmation.
+    let _profile_turn = if output_name == inference_profile::PROFILE_ARTIFACT {
+        Some(inference_profile::profile_turn().await)
+    } else {
+        None
+    };
+    let profile_render = if output_name == inference_profile::PROFILE_ARTIFACT {
+        inference_profile::render_for_write(orch, &job_id, payload).await?
+    } else {
+        None
+    };
+    let (payload, is_patch) = match &profile_render {
+        Some((rendered, _)) => (rendered, false),
+        None => (payload, is_patch),
+    };
+
     // Only a fresh create of the terminal (context-out) artifact arms the boundary
     // interrupt; a ctx-self write never does.
     let should_arm_terminal_interrupt = !contract.is_ctx_self()
@@ -607,17 +638,6 @@ pub(crate) async fn write_artifact_change(
     // partial patch (e.g. `{content}` against a plan) can't drop required fields
     // like `title`. File-style text replacement payloads are operations over a
     // prose field, not metadata to store on the artifact.
-    // The addressed name (`cairn:~/<name>`) is the artifact's identity and the
-    // key of its version chain. The resolved contract type drives the
-    // `artifact_type` column and is the fallback identity when the caller used
-    // the generic `/artifact` alias (`artifact_name` is `None`). Resolving once
-    // keeps the patch-base load and the store on the same `(job_id, output_name)`
-    // chain. For a single-artifact node the addressed name equals the resolved
-    // type, so identity is unchanged.
-    let (artifact_type, output_name) =
-        resolve_artifact_identity(orch, &job_id, artifact_name).await;
-    refuse_generic_page(Some(&artifact_type))?;
-
     let latest = load_latest_artifact(orch, &job_id, &output_name).await;
     let prior_confirmed = latest.as_ref().map(|(_, confirmed)| *confirmed);
 
@@ -698,6 +718,9 @@ pub(crate) async fn write_artifact_change(
         confirmed,
     )
     .await?;
+    if let Some((_, binding)) = &profile_render {
+        inference_profile::bind(orch, binding, &stored.artifact_id).await?;
+    }
 
     // A PR-artifact create or refresh is the handoff: it arms one wave of the
     // handoff-cadence suites at the job's head now. Off the write's path, so
@@ -1051,7 +1074,7 @@ pub(crate) async fn capture_call_structured_output(
 }
 
 pub(crate) struct StoredArtifact {
-    artifact_id: String,
+    pub(crate) artifact_id: String,
     artifact_type: String,
     version: i32,
     parent_version_id: Option<String>,
@@ -1526,7 +1549,7 @@ async fn resolve_terminal_artifact_name(orch: &Orchestrator, job_id: &str) -> Op
         .and_then(|info| info.artifact_name)
 }
 
-async fn store_artifact(
+pub(crate) async fn store_artifact(
     orch: &Orchestrator,
     job_id: &str,
     artifact_type: &str,

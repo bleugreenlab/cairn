@@ -33,7 +33,7 @@ use super::{
     executor_snapshots, load_inventory, pool_hardware, preflight, resolve_pool, select_generations,
     GenerationRow, RUNNING,
 };
-use crate::models::{ExecutionSnapshot, RecipeNode, RecipeNodeType};
+use crate::models::{ConfirmPolicy, ExecutionSnapshot, RecipeNode, RecipeNodeType};
 use crate::orchestrator::Orchestrator;
 use crate::storage::{LocalDb, RowExt};
 
@@ -50,13 +50,17 @@ pub const LAUNCH_FAILED: &str = "launchFailed";
 /// The mode of a generation run by an ordinary issue's agent.
 pub const AGENT_MODE: &str = "agent";
 
+/// The artifact a generation ends in: the profile Cairn renders from its
+/// passing verification, which the operator confirms to save.
+pub const PROFILE_ARTIFACT: &str = "profile";
+
 /// The one agent node a generation's snapshot runs, or why the topology is
 /// not one Cairn can bind: anything that would run a second agent, open a pull
-/// request, act on its own or carry an output contract is refused, whichever
-/// recipe file or override produced it. The agent must also be long-running
-/// (`execution::jobs::is_long_running_node`): its turn end leaves it idle and
-/// messageable, where a completing node would end the generation at its first
-/// turn and delete its draft.
+/// request or act on its own is refused, whichever recipe file or override
+/// produced it. The agent's one output contract is the profile artifact the
+/// operator confirms ([`profile_node`]), so a turn end without it leaves the
+/// agent waiting rather than complete, and the generation ends only through
+/// its own outcome, the operator, or that confirmation.
 pub(crate) fn sole_agent(snapshot: &ExecutionSnapshot) -> Result<&RecipeNode, String> {
     let agent = only_agent(&snapshot.recipe.nodes)?;
     if snapshot.recipe.edges.iter().any(|edge| {
@@ -67,16 +71,69 @@ pub(crate) fn sole_agent(snapshot: &ExecutionSnapshot) -> Result<&RecipeNode, St
             agent.name
         ));
     }
-    // Artifact nodes are refused above, so no downstream output contract can
-    // exist; `false` states that.
-    if !crate::execution::jobs::is_long_running_node(snapshot, &agent.id, false) {
+    profile_node(snapshot, agent)?;
+    Ok(agent)
+}
+
+/// The recipe's one artifact node: `profile`, confirmed by the operator, fed
+/// by the agent's context output and ending the graph.
+fn profile_node<'s>(
+    snapshot: &'s ExecutionSnapshot,
+    agent: &RecipeNode,
+) -> Result<&'s RecipeNode, String> {
+    let artifacts: Vec<&RecipeNode> = snapshot
+        .recipe
+        .nodes
+        .iter()
+        .filter(|node| node.node_type == RecipeNodeType::Artifact)
+        .collect();
+    let [profile] = artifacts.as_slice() else {
         return Err(format!(
-            "the {RECIPE} recipe's agent node {} would complete at its first turn end; a \
-             generation's agent must stand idle between turns",
+            "the {RECIPE} recipe must end in exactly one {PROFILE_ARTIFACT} artifact, and it has {}",
+            artifacts.len()
+        ));
+    };
+    let confirmed = profile.artifact_config.as_ref().is_some_and(|config| {
+        config.name == PROFILE_ARTIFACT && config.confirm_policy == ConfirmPolicy::User
+    });
+    if !confirmed {
+        return Err(format!(
+            "the {RECIPE} recipe's artifact node {} must be the {PROFILE_ARTIFACT} artifact the operator confirms",
+            profile.name
+        ));
+    }
+    let fed = snapshot.recipe.edges.iter().any(|edge| {
+        edge.edge_type == crate::models::RecipeEdgeType::Context
+            && edge.source_node_id == agent.id
+            && edge.source_handle == "context-out"
+            && edge.target_node_id == profile.id
+    });
+    if !fed {
+        return Err(format!(
+            "the {RECIPE} recipe's agent node {} must write the {PROFILE_ARTIFACT} artifact",
             agent.name
         ));
     }
-    Ok(agent)
+    if snapshot
+        .recipe
+        .edges
+        .iter()
+        .any(|edge| edge.source_node_id == profile.id)
+    {
+        return Err(format!(
+            "the {RECIPE} recipe's {PROFILE_ARTIFACT} artifact must end the graph, and an edge leaves it"
+        ));
+    }
+    Ok(profile)
+}
+
+/// Whether an execution's stored snapshot runs a generation that ends in the
+/// confirmed profile; `None` when the execution or its snapshot cannot be
+/// read, which proves nothing either way.
+pub(crate) async fn ends_in_profile(owning: &LocalDb, execution_id: &str) -> Option<bool> {
+    let snapshot = stored_snapshot(owning, execution_id).await.ok()?;
+    let agent = only_agent(&snapshot.recipe.nodes).ok()?;
+    Some(profile_node(&snapshot, agent).is_ok())
 }
 
 fn only_agent(nodes: &[RecipeNode]) -> Result<&RecipeNode, String> {
@@ -84,7 +141,10 @@ fn only_agent(nodes: &[RecipeNode]) -> Result<&RecipeNode, String> {
     for node in nodes {
         match &node.node_type {
             RecipeNodeType::Agent => agents.push(node),
-            RecipeNodeType::Trigger | RecipeNodeType::Context | RecipeNodeType::Instruction => {}
+            RecipeNodeType::Trigger
+            | RecipeNodeType::Context
+            | RecipeNodeType::Instruction
+            | RecipeNodeType::Artifact => {}
             other => {
                 return Err(format!(
                     "the {RECIPE} recipe must run one agent and nothing else, and its node \
@@ -192,10 +252,11 @@ fn launch_prompt(
          preferring engine-native builds (mlx-community / oQ for oMLX). Never ask the \
          operator to choose engines or quantisations. Ask only real trade-offs, in plain \
          words with each option's cost and a suggested default, only when the default is \
-         not obviously right. Research, draft, request approval, then start verification \
-         and end your turn. Cairn wakes you when verification settles; never tell the \
-         operator to come back when it finishes. Read its result on waking and repair \
-         failures before resubmitting; keep only a verified draft."
+         not obviously right. Research, draft, then start verification and end your turn. \
+         Cairn wakes you when verification settles; never tell the operator to come back \
+         when it finishes. Read its result on waking and repair failures before \
+         resubmitting. When it passes, write cairn:~/profile {{}} and end your turn: Cairn \
+         renders the profile from the passing trial, and confirming it is what saves it."
     );
     if let Some(build) = build {
         description.push_str(&format!(
@@ -214,16 +275,16 @@ fn launch_prompt(
          The operator started this generation to regenerate the existing profile `{profile}` \
          in place.\n\n\
          - Starting it does not change the saved profile. Until this generation's first draft \
-         is accepted, `{profile}` stays exactly as saved, and it stays unstartable until a \
-         verification passes it.\n\
+         is accepted, `{profile}` stays exactly as saved, and it stays unstartable until the \
+         operator confirms a profile of it.\n\
          - The first accepted draft overwrites `{profile}`. If the generation then ends \
-         without a verification pass (it fails, is cancelled or is abandoned), that draft is \
-         removed.\n\
+         without the operator confirming its profile (it fails, is cancelled or is \
+         abandoned), that draft is removed.\n\
          - The saved profile as it stood at the start is kept below, on this issue, whatever \
          happens to the inventory.\n\
-         - Starting a regeneration approves nothing a draft runs. The operator approves the \
-         actual draft's runnable surface and hash before it is verified, even when the draft \
-         is the saved profile unchanged.\n\n\
+         - Starting a regeneration saves nothing a draft runs. Each draft is verified as \
+         written, and only the operator's confirmation of the profile Cairn renders from its \
+         passing trial saves it, even when the draft is the saved profile unchanged.\n\n\
          Captured at the start: revision {prior_revision} of generation `{prior}`, inventory \
          revision {inventory_revision}, profile digest `{digest}`, runnable-surface digest \
          `{surface}`.\n\n\
@@ -442,9 +503,6 @@ pub async fn launch(
         attempts: 0,
         draft_revision: 0,
         draft_digest: None,
-        approval_prompt_id: None,
-        approval_run_id: None,
-        approval_revision: None,
         verification_id: None,
         cleanup_pending: false,
         node_uri: String::new(),
@@ -453,7 +511,11 @@ pub async fn launch(
         state: STARTING.to_string(),
         draft_profile: None,
         draft_written_at: None,
-        approved_surface: None,
+        profile_artifact_id: None,
+        profile_revision: None,
+        profile_surface_digest: None,
+        profile_verification_id: None,
+        profile_confirmed_at: None,
         hardware: BTreeMap::new(),
         outcome: None,
         started_at: super::super::inference::now_ms(),
@@ -1145,7 +1207,8 @@ mod tests {
     }
 
     #[test]
-    fn the_shipped_recipe_runs_one_long_running_inference_profiler_and_nothing_else() {
+    fn the_shipped_recipe_runs_one_inference_profiler_ending_in_the_profile_the_operator_confirms()
+    {
         let snapshot = shipped_snapshot();
         let agent = sole_agent(&snapshot).expect("one agent");
         assert_eq!(
@@ -1155,8 +1218,14 @@ mod tests {
                 .and_then(|config| config.agent_config_id.as_deref()),
             Some("inference-profiler")
         );
-        assert!(crate::execution::jobs::is_long_running_node(
-            &snapshot, &agent.id, false
+        let profile = profile_node(&snapshot, agent).expect("the profile artifact");
+        let config = profile.artifact_config.as_ref().unwrap();
+        assert_eq!(config.name, PROFILE_ARTIFACT);
+        assert_eq!(config.confirm_policy, ConfirmPolicy::User);
+        // Its output contract keeps it from completing at a turn end that
+        // has not written the profile.
+        assert!(!crate::execution::jobs::is_long_running_node(
+            &snapshot, &agent.id, true
         ));
     }
 
@@ -1217,6 +1286,34 @@ mod tests {
         assert!(sole_agent(&completing)
             .unwrap_err()
             .contains("control edge leaves it"));
+
+        // The profile artifact is required, confirmed by the operator, and
+        // written by the agent.
+        let mut unended = snapshot.clone();
+        unended
+            .recipe
+            .nodes
+            .retain(|node| node.node_type != RecipeNodeType::Artifact);
+        assert!(sole_agent(&unended)
+            .unwrap_err()
+            .contains("exactly one profile artifact"));
+        let mut automatic = snapshot.clone();
+        for node in &mut automatic.recipe.nodes {
+            if let Some(config) = node.artifact_config.as_mut() {
+                config.confirm_policy = ConfirmPolicy::Auto;
+            }
+        }
+        assert!(sole_agent(&automatic)
+            .unwrap_err()
+            .contains("the operator confirms"));
+        let mut unwritten = snapshot.clone();
+        unwritten
+            .recipe
+            .edges
+            .retain(|edge| edge.source_node_id != agent.id);
+        assert!(sole_agent(&unwritten)
+            .unwrap_err()
+            .contains("must write the profile artifact"));
     }
 
     /// One test per backend that can serve an agent session: Claude's launch
@@ -1293,7 +1390,7 @@ mod tests {
             "The first accepted draft overwrites `edited`",
             "that draft is removed",
             "kept below, on this issue",
-            "Starting a regeneration approves nothing a draft runs",
+            "Starting a regeneration saves nothing a draft runs",
             "revision 2 of generation `g-old`",
             "inventory revision 5",
             &"d".repeat(64),
@@ -1446,9 +1543,6 @@ mod tests {
             attempts: 0,
             draft_revision: 0,
             draft_digest: None,
-            approval_prompt_id: None,
-            approval_run_id: None,
-            approval_revision: None,
             verification_id: None,
             cleanup_pending: false,
             node_uri: String::new(),
@@ -1457,7 +1551,11 @@ mod tests {
             state: STARTING.into(),
             draft_profile: None,
             draft_written_at: None,
-            approved_surface: None,
+            profile_artifact_id: None,
+            profile_revision: None,
+            profile_surface_digest: None,
+            profile_verification_id: None,
+            profile_confirmed_at: None,
             hardware: BTreeMap::new(),
             outcome: None,
             started_at: 1,

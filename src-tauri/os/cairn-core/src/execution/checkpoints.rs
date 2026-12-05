@@ -35,6 +35,10 @@ pub enum ConfirmError {
     /// The confirmer may not confirm this gate. Nothing changed and the gate
     /// is still pending.
     Refused(ConfirmRefusal),
+    /// What the artifact shows no longer holds (a generation's profile whose
+    /// draft has moved on), so confirming it would save something else.
+    /// Nothing changed and the gate is still pending.
+    Superseded(String),
     /// The gate could not be confirmed for another reason (nothing to confirm,
     /// an unknown job, a storage failure).
     Failed(String),
@@ -44,6 +48,7 @@ impl std::fmt::Display for ConfirmError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ConfirmError::Refused(refusal) => refusal.fmt(f),
+            ConfirmError::Superseded(why) => f.write_str(why),
             ConfirmError::Failed(error) => f.write_str(error),
         }
     }
@@ -108,17 +113,41 @@ pub async fn confirm_gated_artifact(
     // Record the resolution fact (artifact.confirmed), then let the projection
     // derive Complete and advance the DAG. Agent jobs from the resulting
     // AdvanceDag are started by the executor directly.
-    let job_id_owned = job_id.to_string();
-    let artifact = db
-        .write(|conn| {
-            let job_id = job_id_owned.clone();
-            Box::pin(async move { confirm_latest_artifact_conn(conn, &job_id).await })
-        })
-        .await
-        .map_err(|error| ConfirmError::Failed(error.to_string()))?;
+    let artifact = confirm_artifact(orch, &db, job_id).await?;
     orch.notifier.artifact(&db, &artifact).await;
     crate::execution::advancement::recompute_job(orch, job_id).map_err(ConfirmError::Failed)?;
     Ok(Confirmed::Now)
+}
+
+/// Record the confirmation of `job_id`'s authorized gate in its owning `db`.
+///
+/// A generation's profile is saved by its confirmation, so what it shows must
+/// still hold, and the confirmation then names exactly that version. The
+/// check, the save and the flip run in one profile turn, so no profile write
+/// lands between them.
+pub(crate) async fn confirm_artifact(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    job_id: &str,
+) -> Result<crate::models::Artifact, ConfirmError> {
+    use crate::orchestrator::inference_generate::profile;
+    let _turn = profile::profile_turn().await;
+    let saved = profile::before_confirm(orch, db, job_id).await?;
+    let job_id_owned = job_id.to_string();
+    let expected = saved.as_ref().map(|saved| saved.artifact_id.clone());
+    let artifact = db
+        .write(|conn| {
+            let (job_id, expected) = (job_id_owned.clone(), expected.clone());
+            Box::pin(async move {
+                confirm_latest_artifact_conn(conn, &job_id, expected.as_deref()).await
+            })
+        })
+        .await
+        .map_err(|error| ConfirmError::Failed(error.to_string()))?;
+    if let Some(saved) = &saved {
+        profile::after_confirm(orch, saved).await;
+    }
+    Ok(artifact)
 }
 
 /// What a confirmation did.

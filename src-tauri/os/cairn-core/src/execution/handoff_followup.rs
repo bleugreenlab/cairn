@@ -44,6 +44,11 @@
 //! the builder, not the other way round. The node summary and census read the
 //! same predicate ([`will_wake_by_itself`]), so they never say "nothing resumes
 //! it" about a node this leaves alone.
+//!
+//! A profile generation's agent that ended its turn while its draft's trial
+//! (its verification) runs owes nothing either: the trial's settlement wakes
+//! it with what to do next. That fact lives in the private database, so it is
+//! asked before the owning database's predicate ([`trial_running`]).
 
 use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;
@@ -92,6 +97,9 @@ pub(crate) fn settle_missing_handoff(
     let job_id = job_id.to_string();
     let run_id = run_id.to_string();
     crate::storage::run_db_blocking(move || async move {
+        if trial_running(&dbs.local, &job_id).await? {
+            return Ok(MissingHandoff::NotOwed);
+        }
         let db = crate::execution::routing::owning_db_for_job(&dbs, &job_id)
             .await
             .map_err(|e| e.to_string())?;
@@ -103,6 +111,26 @@ pub(crate) fn settle_missing_handoff(
         .await
         .map_err(|e| e.to_string())
     })
+}
+
+/// Whether job `job_id`'s agent runs an open profile generation whose draft's
+/// verification is still running: its settlement wakes the agent.
+pub(crate) async fn trial_running(
+    private: &crate::storage::LocalDb,
+    job_id: &str,
+) -> Result<bool, String> {
+    private
+        .query_opt(
+            "SELECT 1 FROM inference_generations g
+               JOIN inference_verifications v ON v.id = g.verification_id
+              WHERE g.job_id = ?1 AND g.state = 'running' AND v.outcome = 'running'
+              LIMIT 1",
+            params![job_id],
+            |row| row.i64(0),
+        )
+        .await
+        .map(|found| found.is_some())
+        .map_err(|error| error.to_string())
 }
 
 fn steer_idempotency_key(job_id: &str) -> String {

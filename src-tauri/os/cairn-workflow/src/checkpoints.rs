@@ -206,9 +206,13 @@ async fn load_job_by_id_conn(
 /// terminal gate permanently unresolvable. A job with no resolvable terminal
 /// name (task jobs, standalone checkpoint nodes, legacy/unnamed contracts) falls
 /// back to the latest artifact overall.
+///
+/// With `expected`, the confirmation holds only if that artifact version is
+/// still the latest: a newer one written meanwhile is not what was checked.
 pub async fn confirm_latest_artifact_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
+    expected: Option<&str>,
 ) -> DbResult<Artifact> {
     let now = chrono::Utc::now().timestamp() as i32;
     let terminal_name = resolve_terminal_artifact_name_conn(conn, job_id).await?;
@@ -240,6 +244,13 @@ pub async fn confirm_latest_artifact_conn(
             .map(|row| cairn_db::artifacts::artifact_from_row(&row))
             .transpose()?
     };
+    if let Some(expected) = expected {
+        if existing.as_ref().map(|artifact| artifact.id.as_str()) != Some(expected) {
+            return Err(DbError::Row(format!(
+                "artifact {expected} is no longer this job's latest, so it was not confirmed"
+            )));
+        }
+    }
     match existing {
         Some(mut artifact) => {
             conn.execute(

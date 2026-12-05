@@ -1814,12 +1814,6 @@ async fn resolve_prompt_impl(
         uri: resume.question_uri.clone(),
     };
     let response = rendered;
-    if !resume.duplicate {
-        // An operator's rejection of a generation's last candidate ends it
-        // here, at the answer, whatever its agent does next.
-        crate::orchestrator::inference_generate::approval_answered(orch, prompt_id).await;
-    }
-
     // Read after the commit and immediately before the broadcast, so an inline
     // budget expiring during the commit cannot leave an answer that believes a
     // waiter took it. Read after the send instead, the waiter's own wakeup would

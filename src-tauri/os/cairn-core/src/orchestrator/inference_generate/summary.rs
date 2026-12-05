@@ -1,8 +1,7 @@
-//! The plain summary an approval shows beside a draft's runnable surface.
+//! The plain summary of a generated draft, which its profile opens with.
 //!
-//! The surface and its sha256 are what the operator approves; nothing here
-//! changes that. The summary says, in a few lines, what that surface amounts
-//! to: the engine and its pinned version, the weights' repositories and
+//! The summary says, in a few lines, what the draft's runnable surface
+//! amounts to: the engine and its pinned version, the weights' repositories and
 //! quantization, how much a first start downloads, the memory it needs
 //! against what each of the pool's machines has, the context the profile
 //! declares, and the generating agent's own one-line reason with the sources
@@ -12,14 +11,14 @@
 //! and the pool's hardware, and says what kind of fact it is: the download is
 //! the pinned files' recorded sizes (a plan, not transfer progress), the
 //! memory is the profile's declared estimate, the context is what its
-//! arguments declare (this approval neither verifies nor enforces it), and the
-//! agent's reason is its words, not a checked fact. What is not known is named
-//! as unknown, never guessed.
+//! arguments declare (the trial's measurements beside it say what it served),
+//! and the agent's reason is its words, not a checked fact. What is not known
+//! is named as unknown, never guessed.
 //!
 //! A summary is snapshotted once per draft revision
-//! (`inference_draft_summaries`), the first time it is needed, so a later
-//! change to the pool or the registry cannot change what an approval of that
-//! revision showed.
+//! (`inference_draft_summaries`), when the draft is written, so a later
+//! change to the pool or the registry cannot change what that revision's
+//! profile shows.
 
 use cairn_db::turso::params;
 use cairn_inference::{
@@ -86,10 +85,10 @@ pub struct MemoryFacts {
     pub pool_total_bytes: Option<u64>,
 }
 
-/// What an approval shows beside the surface it approves.
+/// What Cairn reads a draft's runnable surface to amount to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ApprovalSummary {
+pub struct DraftSummary {
     pub engine: EngineFacts,
     pub weights: Vec<WeightRepo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -99,8 +98,7 @@ pub struct ApprovalSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub download_bytes: Option<u64>,
     pub memory: MemoryFacts,
-    /// The context the profile's arguments declare; not verified or enforced
-    /// by approving it.
+    /// The context the profile's arguments declare, as written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declared_context: Option<u64>,
     /// The generating agent's one-line reason, in its own words.
@@ -142,7 +140,7 @@ pub fn derive(
     profile: &InferenceProfile,
     rationale: Option<String>,
     pool: Result<&PoolFacts, &str>,
-) -> ApprovalSummary {
+) -> DraftSummary {
     let mut unknown = Vec::new();
     let engine = match &profile.engine {
         Engine::Container(container) => EngineFacts {
@@ -225,7 +223,7 @@ pub fn derive(
         ProfileOrigin::Generated { sources, .. } => sources.clone(),
         _ => Vec::new(),
     };
-    ApprovalSummary {
+    DraftSummary {
         engine,
         weights,
         quantization: profile.quantization.clone(),
@@ -248,9 +246,9 @@ fn gib(bytes: u64) -> String {
     format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
 }
 
-/// The plain summary as the approval question shows it, without execution pins.
-pub fn render(summary: &ApprovalSummary) -> String {
-    let mut lines = vec!["In brief (Cairn's reading of the draft as written):".to_string()];
+/// The plain summary as a profile shows it, without execution pins.
+pub fn render(summary: &DraftSummary) -> String {
+    let mut lines = vec!["In brief (Cairn's reading of the profile as written):".to_string()];
     let engine = &summary.engine;
     lines.push(format!(
         "- engine: {} {}{}",
@@ -280,7 +278,7 @@ pub fn render(summary: &ApprovalSummary) -> String {
     }
     lines.push(match summary.download_bytes {
         Some(bytes) => format!(
-            "- download: {} planned, the pinned weight files' recorded sizes (nothing is downloaded until it is verified)",
+            "- download: {} planned, the pinned weight files' recorded sizes",
             gib(bytes)
         ),
         None => "- download: unknown".to_string(),
@@ -315,9 +313,7 @@ pub fn render(summary: &ApprovalSummary) -> String {
         None => format!("- memory: unknown; the pool has {have}"),
     });
     lines.push(match summary.declared_context {
-        Some(tokens) => format!(
-            "- context: {tokens} tokens as the profile's arguments declare it (approving does not verify it)"
-        ),
+        Some(tokens) => format!("- context: {tokens} tokens as the profile's arguments declare it"),
         None => "- context: not declared".to_string(),
     });
     if let Some(rationale) = &summary.rationale {
@@ -366,7 +362,7 @@ async fn stored_row(
     db: &LocalDb,
     generation: &str,
     revision: i64,
-) -> Result<Option<(Option<String>, Option<ApprovalSummary>)>, String> {
+) -> Result<Option<(Option<String>, Option<DraftSummary>)>, String> {
     db.query_opt(
         "SELECT rationale, summary_json FROM inference_draft_summaries
           WHERE generation_id = ?1 AND revision = ?2",
@@ -385,7 +381,7 @@ async fn stored_row(
 
 /// The summary snapshotted for `generation`'s current draft revision, if one
 /// has been.
-pub async fn stored(db: &LocalDb, generation: &GenerationRow) -> Option<ApprovalSummary> {
+pub async fn stored(db: &LocalDb, generation: &GenerationRow) -> Option<DraftSummary> {
     stored_row(db, &generation.id, generation.draft_revision)
         .await
         .ok()
@@ -400,7 +396,7 @@ pub(crate) async fn snapshot(
     orch: &Orchestrator,
     generation: &GenerationRow,
     inventory: &Inventory,
-) -> Result<Option<ApprovalSummary>, String> {
+) -> Result<Option<DraftSummary>, String> {
     let db = &orch.db.local;
     let Some(draft) = generation.draft_profile.as_deref() else {
         return Ok(None);
@@ -552,7 +548,7 @@ requirements:
             "2.0 GiB planned, the pinned weight files' recorded sizes",
             "8.0 GiB discrete on each of 1 machine(s), the profile's estimate",
             "sp1 24.0 GiB (21.6 GiB usable), sp2 24.0 GiB (21.6 GiB usable); 48.0 GiB in all",
-            "131072 tokens as the profile's arguments declare it (approving does not verify it)",
+            "131072 tokens as the profile's arguments declare it",
             "the agent's reason, in its words: llama.cpp serves this GGUF",
             "Guide (https://example.com/guide)",
         ] {
@@ -610,9 +606,6 @@ requirements:
             attempts: 1,
             draft_revision: 1,
             draft_digest: None,
-            approval_prompt_id: None,
-            approval_run_id: None,
-            approval_revision: None,
             verification_id: None,
             cleanup_pending: false,
             node_uri: String::new(),
@@ -621,7 +614,11 @@ requirements:
             state: RUNNING.into(),
             draft_profile: Some("d".into()),
             draft_written_at: None,
-            approved_surface: None,
+            profile_artifact_id: None,
+            profile_revision: None,
+            profile_surface_digest: None,
+            profile_verification_id: None,
+            profile_confirmed_at: None,
             hardware: BTreeMap::new(),
             outcome: None,
             started_at: 0,
@@ -642,8 +639,8 @@ requirements:
             .unwrap();
         assert_eq!(first.rationale.as_deref(), Some("the agent's line"));
         assert_eq!(first.download_bytes, Some(2 << 30));
-        // The same profile id rewritten with other weights: the approval of
-        // revision 1 still shows what it showed.
+        // The same profile id rewritten with other weights: revision 1's
+        // summary still shows what it showed.
         let mut inventory = Inventory::from_yaml("models:\n  - {name: org/Model}\n").unwrap();
         inventory.insert_profile(profile(", size: 5", ""));
         write_inventory(db, &Authoring::Replace(inventory.to_yaml()))

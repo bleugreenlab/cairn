@@ -37,8 +37,8 @@ pub(crate) fn stage_said(stage: &RunStage) -> String {
     match stage {
         RunStage::Choosing => "choosing".into(),
         RunStage::Question => "question: its agent asked the operator something".into(),
-        RunStage::Approval => {
-            "approval: the operator is asked to approve what its draft runs".into()
+        RunStage::Confirm { .. } => {
+            "confirm: the trial passed, and its profile waits for the operator to confirm it".into()
         }
         RunStage::Downloading { bytes, total } => match (bytes, total) {
             (Some(bytes), Some(total)) => format!("downloading {bytes} of {total} bytes"),
@@ -94,7 +94,7 @@ fn section(out: &mut String, view: &RunView) {
         ("issue", &links.issue),
         ("agent", &links.agent),
         ("question", &links.question),
-        ("approval", &links.approval),
+        ("profile to confirm", &links.confirm),
         ("verification", &links.verification),
         ("profile", &links.profile),
         ("deployment", &links.deployment),

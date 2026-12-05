@@ -17,10 +17,35 @@ nodes:
   position: 240@260
   config:
     agent: inference-profiler
+- id: profile-1
+  type: artifact
+  name: Profile
+  position: 240@430
+  config:
+    artifactType: profile
+    schema:
+      properties:
+        content:
+          description: The profile as Cairn renders it from the passing verification (markdown)
+          type: string
+        summary:
+          description: 1-2 sentence summary
+          type: string
+        title:
+          description: Profile title
+          type: string
+      required:
+      - title
+      - content
+      type: object
+    confirmPolicy: user
 edges:
 - from: trigger-1@control-out
   to: profiler-1@control-in
   type: control
 - from: trigger-1@context-out
   to: profiler-1@context-in
+  type: context
+- from: profiler-1@context-out
+  to: profile-1@context-in
   type: context

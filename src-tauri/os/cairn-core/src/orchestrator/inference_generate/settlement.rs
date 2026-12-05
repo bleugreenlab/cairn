@@ -1,9 +1,11 @@
 //! The orchestrator's settlement of a verification: the one place a stored
 //! verification outcome becomes observable.
 //!
-//! [`lifecycle::settle_verification`] is the database's half: it promotes
-//! what a pass earned, ends the generation it settles and retries pending
-//! draft removals, and it is idempotent. [`settle`] runs it and then does what
+//! [`lifecycle::settle_verification`] is the database's half: it promotes a
+//! pass whose profile the operator already confirmed, ends a generation whose
+//! last candidate failed and retries pending draft removals, and it is
+//! idempotent. A pass of an open generation's draft ends nothing: its notice
+//! tells the agent to write the profile the operator confirms. [`settle`] runs it and then does what
 //! only the orchestrator can: withdraws an ended generation's questions, tells
 //! Settings and refreshes what the model catalog offers, delivers the result
 //! to the generation's bound agent, and moves runs on. Normal completion,
@@ -32,6 +34,9 @@ use crate::orchestrator::wakes::{
 use crate::orchestrator::Orchestrator;
 use crate::resources::inference::startup_phrase;
 use crate::storage::LocalDb;
+
+/// What a pass of an open generation's draft tells its agent to do next.
+pub(crate) const WRITE_PROFILE: &str = "Passed. Write `cairn:~/profile {}` as the only item of its write; Cairn renders it from this verification for the operator to confirm. Then end your turn.";
 
 /// The notice row verification `id`'s result is queued under.
 pub(crate) fn notice_id(verification: &str) -> String {
@@ -300,6 +305,10 @@ pub(crate) fn notice(
     if let Some(run) = run {
         out.push_str(&format!("\n- run: cairn://inference/runs/{run}"));
     }
+    if row.outcome == "passed" && generation.is_open() {
+        out.push('\n');
+        out.push_str(WRITE_PROFILE);
+    }
     out
 }
 
@@ -320,9 +329,6 @@ mod tests {
             attempts,
             draft_revision: attempts,
             draft_digest: None,
-            approval_prompt_id: None,
-            approval_run_id: None,
-            approval_revision: None,
             verification_id: Some("v".into()),
             cleanup_pending: false,
             node_uri: "cairn://p/x/1/1/profiler".into(),
@@ -331,7 +337,11 @@ mod tests {
             state: state.into(),
             draft_profile: Some("d".into()),
             draft_written_at: None,
-            approved_surface: None,
+            profile_artifact_id: None,
+            profile_revision: None,
+            profile_surface_digest: None,
+            profile_verification_id: None,
+            profile_confirmed_at: None,
             hardware: BTreeMap::new(),
             outcome: None,
             started_at: 0,
@@ -372,10 +382,11 @@ mod tests {
     }
 
     #[test]
-    fn a_pass_tells_its_agent_what_it_recorded_where_the_generation_stands_and_its_run() {
+    fn a_pass_tells_its_agent_what_it_recorded_where_the_generation_stands_and_to_write_its_profile(
+    ) {
         let said = notice(
             &verification("passed", None),
-            &generation("verified", 1),
+            &generation("running", 1),
             Some(3),
         );
         assert!(
@@ -396,10 +407,20 @@ mod tests {
             "{said}"
         );
         assert!(
-            said.contains("cairn://inference/generations/g is ended verified"),
-            "{said}"
+            said.contains("cairn://inference/generations/g is open, 1 of 3"),
+            "a pass ends nothing: {said}"
         );
         assert!(said.contains("- run: cairn://inference/runs/3"), "{said}");
+        assert!(said.ends_with(WRITE_PROFILE), "{said}");
+        assert!(
+            !notice(
+                &verification("failed", Some("oom")),
+                &generation("running", 1),
+                None
+            )
+            .contains("cairn:~/profile"),
+            "only a pass asks for the profile"
+        );
     }
 
     #[test]

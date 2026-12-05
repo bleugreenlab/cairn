@@ -1810,13 +1810,38 @@ async fn settled_statuses(
             .ok()
             .flatten();
     clock.lap("live_range");
+    let base = live_range.map(|range| range.base);
+    // A head the target already contains has no change left to measure: a
+    // squash landing re-points the branch onto the commit it landed before the
+    // issue resolves. Measured there, every impact-gated lane would read as not
+    // applicable and the reused verdicts as a pass. The lanes are the ones the
+    // node's last wave planned, at the head it planned them for, which is what
+    // the retired projection answers once the resolution is recorded.
+    if base.as_deref() == Some(logical_head.as_str()) {
+        if let Ok(Some(plan)) = latest_recorded_wave_plan(db, job_id).await {
+            if plan.head != logical_head {
+                return statuses_at_range(
+                    orch,
+                    job_id,
+                    db,
+                    coords,
+                    plan.head.clone(),
+                    Some(plan.base.clone()),
+                    cadence,
+                    None,
+                    clock,
+                )
+                .await;
+            }
+        }
+    }
     statuses_at_range(
         orch,
         job_id,
         db,
         coords,
         logical_head,
-        live_range.map(|range| range.base),
+        base,
         cadence,
         None,
         clock,
@@ -5552,6 +5577,169 @@ mod moved_wave_projection_tests {
         assert!(out_of_scope.get("verifiedOn").is_none(), "{snapshot}");
         assert!(out_of_scope.get("cancelledBy").is_none(), "{snapshot}");
         drop(slot);
+    }
+
+    /// cairn/8266, the squash-merge case of cairn/8067. A wave planned and ran
+    /// lanes at head A; the landing squashed A onto the target as B and
+    /// re-pointed the node's branch onto B; the issue has not resolved yet. A
+    /// waiter reading the node in that window must see A's lanes: the one with
+    /// no verdict is owed one, not excluded, and the node has not passed.
+    #[tokio::test]
+    async fn a_waiter_reads_the_planned_head_after_a_squash_landing_moved_the_branch() {
+        let Some(bin) = jj_bin() else { return };
+        let mut f = Fixture::new("lint-a").await;
+        f.orch.jj_binary_path = bin.clone();
+        let repo = f.root.path().join("repo");
+        for dir in [".cairn", "src", "docs"] {
+            std::fs::create_dir_all(repo.join(dir)).unwrap();
+        }
+        init_project(&repo);
+        let mut config = "checks:\n".to_string();
+        f.checks.clear();
+        for (name, impact) in [
+            ("lint-a", "src/**"),
+            ("tests-b", "src/**"),
+            ("docs-c", "docs/**"),
+        ] {
+            let yaml = format!(
+                "command: bun run {name}\nwhen: review\npolicy: advisory\nimpact: ['{impact}']\n"
+            );
+            f.checks
+                .insert(name.into(), serde_yaml::from_str(&yaml).unwrap());
+            config.push_str(&format!("  {name}:\n"));
+            for line in yaml.lines() {
+                config.push_str(&format!("    {line}\n"));
+            }
+        }
+        std::fs::write(repo.join(".cairn/config.yaml"), config).unwrap();
+        std::fs::write(repo.join("src/lib.txt"), "one").unwrap();
+        std::fs::write(repo.join("docs/guide.txt"), "guide").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "contract"]);
+        let base = git_stdout(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["checkout", "-qb", "review-branch"]);
+        std::fs::write(repo.join("src/lib.txt"), "two").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "the judged change"]);
+        let head = git_stdout(&repo, &["rev-parse", "HEAD"]);
+
+        let recipe = serde_json::json!({
+            "recipe": {
+                "id": "r", "name": "Recipe", "description": null, "trigger": "manual",
+                "nodes": [{"id": "builder", "nodeType": "agent", "name": "Builder", "position": {"x": 0.0, "y": 0.0}}],
+                "edges": []
+            },
+            "agents": {}, "skills": {},
+            "triggerContext": {"issueId": "issue-a", "projectId": "project-a", "triggerType": "manual"},
+            "createdAt": 1
+        })
+        .to_string();
+        f.db.execute(
+            "UPDATE projects SET repo_path=?1 WHERE id='project-a'",
+            (repo.to_string_lossy().into_owned(),),
+        )
+        .await
+        .unwrap();
+        f.db.execute(
+            "INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
+               VALUES('issue-a','project-a',1,'I','active',1,1)",
+            (),
+        )
+        .await
+        .unwrap();
+        f.db.execute(
+            "INSERT INTO executions(id,recipe_id,issue_id,project_id,status,snapshot,started_at,seq)
+               VALUES('exec-a','r','issue-a','project-a','running',?1,1,1)",
+            (recipe,),
+        )
+        .await
+        .unwrap();
+        f.db.execute_script(
+            "INSERT INTO jobs(id,project_id,issue_id,execution_id,recipe_node_id,status,node_name,uri_segment,branch,base_branch,created_at,updated_at)
+               VALUES('job-a','project-a','issue-a','exec-a','builder','complete','builder','builder','review-branch','main',1,1);",
+        )
+        .await
+        .unwrap();
+
+        f.tools = cairn_checkenv::expected_toolchain_identity_in(&repo);
+        let jj = crate::jj::environment(&bin, &f.orch.config_dir);
+        let store = crate::jj::coordinate_repository(&jj, &f.orch.config_dir, &repo).unwrap();
+        let judged = captured_keys(&f, &jj, &store, &head, &base);
+        let plan = WavePlan {
+            capture: None,
+            head: head.clone(),
+            base: base.clone(),
+            tree_hash: judged.tree_hash.clone(),
+            checks: f.checks.clone(),
+            applicable_names: HashSet::from(["lint-a".into(), "tests-b".into()]),
+            input_hashes: judged.input_hashes.clone(),
+            expected_toolchain: judged.expected_toolchain.clone(),
+            unsupported: BTreeMap::new(),
+        };
+        f.db.execute(
+            "INSERT INTO turn_end_check_attempts(id,job_id,state,reason,sealed_commit,plan_json,created_at,updated_at)
+               VALUES('wave-1','job-a','completed','check wave completed',?1,?2,1,1)",
+            (head.clone(), serde_json::to_string(&plan).unwrap()),
+        )
+        .await
+        .unwrap();
+        f.name = "lint-a".into();
+        f.observe(&judged, true, "lint-a-pass");
+
+        // The squash lands as a new commit on the target, and the node's
+        // branch is re-pointed onto it.
+        git(&repo, &["checkout", "-q", "main"]);
+        git(&repo, &["merge", "-q", "--squash", "review-branch"]);
+        git(&repo, &["commit", "-qm", "squash of the judged change"]);
+        let landed = git_stdout(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["update-ref", "refs/heads/review-branch", &landed]);
+        crate::jj::import_git(&jj, &store).unwrap();
+        assert_ne!(landed, head);
+        assert_eq!(
+            cairn_vcs::resolve_coordinate(&store, "review-branch")
+                .await
+                .unwrap(),
+            landed,
+            "the landing moved the node's branch"
+        );
+        f.orch.invalidate_node_check_status("job-a", "test-landing");
+
+        let snapshot =
+            crate::execution::checks_settlement::node_checks_settlement(&f.orch, "job-a", None)
+                .await
+                .unwrap();
+        let state = |name: &str| {
+            snapshot
+                .statuses
+                .iter()
+                .find(|status| status.name == name)
+                .unwrap_or_else(|| panic!("{name} is a lane: {:?}", snapshot.statuses))
+                .state
+        };
+        assert_eq!(
+            state("lint-a"),
+            NodeCheckState::Passed,
+            "{:?}",
+            snapshot.lane_lines()
+        );
+        assert_eq!(
+            state("tests-b"),
+            NodeCheckState::Pending,
+            "{:?}",
+            snapshot.lane_lines()
+        );
+        assert_eq!(
+            state("docs-c"),
+            NodeCheckState::NotApplicable,
+            "{:?}",
+            snapshot.lane_lines()
+        );
+        assert_eq!(
+            snapshot.verdict(),
+            "incomplete",
+            "{:?}",
+            snapshot.lane_lines()
+        );
     }
 
     /// cairn/6681's retired `/checks`. The review wave's recorded plan names

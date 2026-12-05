@@ -202,10 +202,12 @@ pub(crate) async fn save_rows_in(
                     )));
                 }
             }
-            // Preserve the stale prompt coordinate so the approval door can
-            // withdraw it, but never let an edit-and-undo restore consent.
+            // An edit of the draft is a new draft: the profile shown for the
+            // old one no longer holds, and undoing the edit never restores it.
             conn.execute(
-                "UPDATE inference_generations SET approved_surface = NULL, approval_revision = NULL
+                "UPDATE inference_generations SET profile_artifact_id = NULL, profile_revision = NULL,
+                        profile_surface_digest = NULL, profile_verification_id = NULL,
+                        profile_confirmed_at = NULL
                  WHERE draft_profile = ?1 AND state = 'running'",
                 (change.id.as_str(),),
             )
