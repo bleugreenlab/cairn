@@ -719,8 +719,10 @@ pub fn clear_cached_provider_turn_if_current(
 }
 
 /// The context-gauge snapshot for a token-usage notification. Occupancy comes
-/// from the wire crate's reading of `tokenUsage.last`, never `total`.
+/// from the wire crate's reading of `tokenUsage.last`, never `total`. Records
+/// a valid reported window so delivery sizing does not depend on the catalog.
 pub(crate) fn codex_context_tokens_from_notification(
+    process_state: &AgentProcessState,
     params: &Value,
     run_id: &str,
     session_id: Option<String>,
@@ -729,6 +731,9 @@ pub(crate) fn codex_context_tokens_from_notification(
     captured_at: i64,
 ) -> Option<ContextTokenState> {
     let context = context_usage(params)?;
+    if let Some(window) = context.context_window.filter(|window| *window > 0) {
+        process_state.set_reported_context_window(run_id, window);
+    }
     Some(ContextTokenState {
         run_id: run_id.to_string(),
         session_id,
@@ -2291,6 +2296,7 @@ impl CodexRuntime {
                         }
                         let model = host.process_state.get_model(run_id);
                         if let Some(state) = codex_context_tokens_from_notification(
+                            &host.process_state,
                             params,
                             run_id,
                             session_id.clone(),
@@ -2356,6 +2362,40 @@ impl CodexRuntime {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reported_window_sizes_results_without_a_catalog_model() {
+        use crate::agent_process::process::RunHandle;
+        let process_state = AgentProcessState::default();
+        process_state
+            .processes
+            .lock()
+            .unwrap()
+            .register("r".into(), RunHandle::test_handle(Some("s"), Some("j")));
+        for model in [None, Some("not-in-the-catalog".to_string())] {
+            let snapshot = codex_context_tokens_from_notification(
+                &process_state,
+                &json!({"tokenUsage": {
+                    "last": {"inputTokens": 100, "outputTokens": 10},
+                    "modelContextWindow": 272_000
+                }}),
+                "r",
+                Some("s".to_string()),
+                "codex".to_string(),
+                model,
+                1,
+            )
+            .unwrap();
+            assert_eq!(snapshot.context_window, Some(272_000));
+            let (_, window) = process_state.reported_model_and_window("r");
+            assert_eq!(window, Some(272_000));
+            assert_eq!(
+                cairn_common::delivery::window_share_delivery_bytes(window),
+                68_000
+            );
+        }
+    }
+
     #[test]
     fn reader_completion_keeps_predecessor_and_consumes_provider_identity_once() {
         use crate::agent_process::process::RunHandle;

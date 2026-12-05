@@ -8,8 +8,9 @@
 //! truncation policy), so Cairn composes below it and a cut result still ends
 //! on Cairn's own `continue:` footer. A backend whose client delivers far more
 //! than any one result should take (Cairn's own HTTP loop, with no client in
-//! between, and Claude, whose every Cairn tool declares
-//! [`AGENT_TOOL_RESULT_CHAR_CEILING`]) bounds a result by a share of the
+//! between, Claude, whose every Cairn tool declares
+//! [`AGENT_TOOL_RESULT_CHAR_CEILING`], and Codex, configured to carry that
+//! ceiling inline) bounds a result by a share of the
 //! model's context window instead: [`window_share_delivery_bytes`].
 //!
 //! Each value carries its provenance: measured, configured by Cairn, or
@@ -18,21 +19,6 @@
 //! constants. Text whose receiving backend cannot be resolved (a model-facing
 //! request with no live run, an MCP door with no backend in sight) composes
 //! under [`SMALLEST_DECLARED_DELIVERY_BYTES`], which no client overshoots.
-
-/// Codex: configured by Cairn and read from the pinned source (`rust-v0.173.0`),
-/// not measured. Codex cuts each tool output it records for the model to its
-/// model's truncation policy (10,000 tokens by default):
-/// `core/src/context_manager/history.rs` truncates every function and custom
-/// tool output, MCP results included, to the turn's policy, and
-/// `models-manager/src/model_info.rs` replaces that policy with the config's
-/// `tool_output_token_limit`, which Cairn's generated `config.toml` sets to
-/// [`CODEX_TOOL_OUTPUT_TOKEN_LIMIT`]. A token-mode policy is itself a byte
-/// budget at [`CODEX_BYTES_PER_TOKEN`] (`utils/string/src/truncate.rs`,
-/// `plan_token_truncation`), so Codex delivers that many tokens times four
-/// bytes whole. The smaller cap in `core/src/mcp_tool_call.rs` bounds only the
-/// completion event, not what the model sees.
-pub const CODEX_TOOL_RESULT_DELIVERY_BYTES: usize =
-    CODEX_TOOL_OUTPUT_TOKEN_LIMIT * CODEX_BYTES_PER_TOKEN;
 
 /// The most text, in characters, Cairn has every agent CLI carry inline from
 /// one tool result: the `anthropic/maxResultSizeChars` every Cairn MCP tool
@@ -50,7 +36,14 @@ pub const AGENT_TOOL_RESULT_CHAR_CEILING: usize = 500_000;
 /// The `tool_output_token_limit` Cairn writes into Codex's generated
 /// `config.toml`: enough tokens that Codex carries
 /// [`AGENT_TOOL_RESULT_CHAR_CEILING`] whole rather than cutting it to its
-/// default 10,000.
+/// default 10,000. Configured by Cairn and read from the pinned source
+/// (`rust-v0.173.0`): `core/src/context_manager/history.rs` truncates tool
+/// outputs to the policy that `models-manager/src/model_info.rs` replaces
+/// with this setting. `utils/string/src/truncate.rs` converts that policy to
+/// bytes at [`CODEX_BYTES_PER_TOKEN`]. The smaller cap in
+/// `core/src/mcp_tool_call.rs` bounds only the completion event, not what the
+/// model sees. Cairn composes ordinary results under the smaller
+/// [`window_share_delivery_bytes`] budget.
 pub const CODEX_TOOL_OUTPUT_TOKEN_LIMIT: usize =
     AGENT_TOOL_RESULT_CHAR_CEILING / CODEX_BYTES_PER_TOKEN;
 
@@ -72,12 +65,10 @@ pub const WINDOW_SHARE_MAX_DELIVERY_BYTES: usize = 100_000;
 
 /// The smallest limit any backend declares: what a model-facing result composes
 /// under when the backend that will receive it cannot be resolved, and what
-/// a window-share backend uses for a model whose window Cairn does not know.
+/// Claude and the HTTP loop use for a model whose window Cairn does not know.
+/// Codex instead uses its safe configured window-share maximum until reported.
 pub const SMALLEST_DECLARED_DELIVERY_BYTES: usize = min(
-    min(
-        CODEX_TOOL_RESULT_DELIVERY_BYTES,
-        AGY_TOOL_RESULT_DELIVERY_BYTES,
-    ),
+    AGY_TOOL_RESULT_DELIVERY_BYTES,
     WINDOW_SHARE_MAX_DELIVERY_BYTES,
 );
 
@@ -90,7 +81,7 @@ pub const SMALLEST_DECLARED_DELIVERY_BYTES: usize = min(
 /// four bytes a token, take a sixteenth. A model whose window Cairn does not
 /// know gets [`SMALLEST_DECLARED_DELIVERY_BYTES`].
 ///
-/// Two backends size by it:
+/// Three backend families size by it:
 ///
 /// - Cairn's own HTTP agent loop (OpenRouter, OpenCode Go, Ollama, Actual, the
 ///   inference fleet, custom providers) hands a tool result to the model API
@@ -106,6 +97,12 @@ pub const SMALLEST_DECLARED_DELIVERY_BYTES: usize = min(
 ///   result from an annotated tool named `read` reached the model whole, while
 ///   the same result from an unannotated tool arrived as an "Output too large
 ///   (87.9KB)" preview.
+/// - Codex carries tool results inline up to [`CODEX_TOOL_OUTPUT_TOKEN_LIMIT`]
+///   times [`CODEX_BYTES_PER_TOKEN`], configured to match
+///   [`AGENT_TOOL_RESULT_CHAR_CEILING`]. This native allowance stays above
+///   Cairn's composition budget so Codex preserves the `continue:` footer.
+///   Before a window is known, Codex uses [`WINDOW_SHARE_MAX_DELIVERY_BYTES`]
+///   rather than this function's conservative unknown-backend fallback.
 pub fn window_share_delivery_bytes(context_window_tokens: Option<i64>) -> usize {
     match context_window_tokens.and_then(|tokens| usize::try_from(tokens).ok()) {
         Some(tokens) if tokens > 0 => WINDOW_SHARE_MAX_DELIVERY_BYTES.min(tokens / 4),
@@ -298,5 +295,27 @@ const fn min(a: usize, b: usize) -> usize {
         a
     } else {
         b
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_share_budget_stays_below_the_native_codex_allowance() {
+        assert_eq!(CODEX_TOOL_OUTPUT_TOKEN_LIMIT, 125_000);
+        for (window, expected) in [
+            (Some(1_000_000), 100_000),
+            (Some(400_000), 100_000),
+            (Some(272_000), 68_000),
+            (None, SMALLEST_DECLARED_DELIVERY_BYTES),
+            (Some(0), SMALLEST_DECLARED_DELIVERY_BYTES),
+            (Some(-1), SMALLEST_DECLARED_DELIVERY_BYTES),
+        ] {
+            let budget = window_share_delivery_bytes(window);
+            assert_eq!(budget, expected, "{window:?}");
+            assert!(budget < CODEX_TOOL_OUTPUT_TOKEN_LIMIT * CODEX_BYTES_PER_TOKEN);
+        }
     }
 }

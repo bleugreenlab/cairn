@@ -1474,6 +1474,34 @@ mod tests {
                 .register(run_id.to_string(), handle);
         }
 
+        for model in [None, Some("not-in-the-catalog".to_string())] {
+            let run_id = "run-codex";
+            let mut handle =
+                crate::agent_process::process::RunHandle::test_handle(Some(run_id), Some("job"));
+            handle.facts = Some(SessionFacts {
+                provider: "codex".to_string(),
+                backend_session_id: None,
+                account_id: None,
+                host: cairn_models::interface::LOCAL_HOST.to_string(),
+                model,
+            });
+            orch.process_state
+                .processes
+                .lock()
+                .unwrap()
+                .register(run_id.to_string(), handle);
+            assert_eq!(
+                crate::backends::tool_result_delivery_bytes_for_run(&orch, Some(run_id)),
+                100_000
+            );
+            orch.process_state
+                .set_reported_context_window(run_id, 272_000);
+            assert_eq!(
+                crate::backends::tool_result_delivery_bytes_for_run(&orch, Some(run_id)),
+                68_000
+            );
+        }
+
         let worktree = tempfile::tempdir().unwrap();
         // One 300 KB line of numbered words, so any 64 bytes of it say where
         // in the target they come from.

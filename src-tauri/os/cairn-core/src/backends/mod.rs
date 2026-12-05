@@ -451,8 +451,9 @@ pub trait AgentBackend: Send + Sync {
     /// a model-facing `read` or `run` result in that session composes under.
     /// Each value and its provenance lives in [`cairn_common::delivery`]. A
     /// backend whose client does not spill below what Cairn composes (the HTTP
-    /// loop, with no client at all, and Claude, whose every Cairn tool declares
-    /// its result size) sizes it by the window. A backend that runs no agent
+    /// loop, with no client at all, Claude, whose every Cairn tool declares
+    /// its result size, and Codex, configured to carry that size inline) sizes
+    /// it by the window. A backend that runs no agent
     /// session keeps the default, the smallest any backend declares.
     fn tool_result_delivery_bytes(&self, _context_window_tokens: Option<i64>) -> usize {
         cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES
@@ -754,6 +755,42 @@ mod catalog_coverage_tests {
                 "catalog entry {} has no backend of its own",
                 entry.key
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::backend_for_name;
+    use cairn_common::delivery::{window_share_delivery_bytes, SMALLEST_DECLARED_DELIVERY_BYTES};
+
+    #[test]
+    fn codex_claude_and_http_share_the_window_budget() {
+        for (window, expected) in [
+            (Some(1_000_000), 100_000),
+            (Some(400_000), 100_000),
+            (Some(272_000), 68_000),
+            (None, SMALLEST_DECLARED_DELIVERY_BYTES),
+        ] {
+            assert_eq!(window_share_delivery_bytes(window), expected);
+            for (key, name) in [
+                ("codex", "Codex"),
+                ("claude", "Claude"),
+                ("openrouter", "OpenRouter"),
+            ] {
+                let backend = backend_for_name(Some(key));
+                assert_eq!(backend.name(), name);
+                let expected = if key == "codex" && window.is_none() {
+                    cairn_common::delivery::WINDOW_SHARE_MAX_DELIVERY_BYTES
+                } else {
+                    expected
+                };
+                assert_eq!(
+                    backend.tool_result_delivery_bytes(window),
+                    expected,
+                    "{name}: {window:?}"
+                );
+            }
         }
     }
 }
