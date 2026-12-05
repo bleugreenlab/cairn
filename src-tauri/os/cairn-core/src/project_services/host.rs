@@ -159,12 +159,13 @@ const FIRST_COLOCATED_ATTACH_WAIT: std::time::Duration = std::time::Duration::fr
 
 /// What the supervisor is told about a refused placement or start. Only a
 /// refusal the substrate made without judging the service is `Unplaced`: a
-/// residency the fleet would not grant, or a start it could not route.
+/// residency the fleet would not grant, a start it could not route, or a
+/// start the executor would not admit.
 fn launch_error(error: ServicePlacementError) -> LaunchError {
     match &error {
-        ServicePlacementError::Unroutable(_) | ServicePlacementError::Ungranted(_) => {
-            LaunchError::Unplaced(error.to_string())
-        }
+        ServicePlacementError::Unroutable(_)
+        | ServicePlacementError::Ungranted(_)
+        | ServicePlacementError::Unadmitted(_) => LaunchError::Unplaced(error.to_string()),
         _ => LaunchError::Failed(error.to_string()),
     }
 }
@@ -756,12 +757,14 @@ mod tests {
     }
 
     /// Only the substrate's own refusals reach the supervisor as `Unplaced`:
-    /// a start it could not route, and a residency it would not grant.
+    /// a start it could not route, a residency it would not grant, and a start
+    /// the executor would not admit.
     #[test]
     fn only_the_substrates_refusals_are_unplaced() {
         for unplaced in [
             ServicePlacementError::Unroutable("lagging".into()),
             ServicePlacementError::Ungranted("no executor is currently attached".into()),
+            ServicePlacementError::Unadmitted("resident storage guard refused preparation".into()),
         ] {
             assert!(matches!(launch_error(unplaced), LaunchError::Unplaced(_)));
         }

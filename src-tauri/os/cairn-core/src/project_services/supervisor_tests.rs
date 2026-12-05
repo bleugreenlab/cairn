@@ -3170,6 +3170,44 @@ async fn a_machine_service_backs_off_and_fails_like_any_service() {
     ));
 }
 
+/// An executor that will not admit a machine service's start (its storage
+/// guard cannot yet account for the volume, as at boot) started no process:
+/// the start backs off as a placement refusal, spends none of the crash
+/// budget however many refusals come, and the resident starts once the
+/// machine admits it.
+#[tokio::test]
+async fn a_machine_service_its_executor_will_not_admit_backs_off_without_failing() {
+    let m = machine_harness("none", &["alpha"]).await;
+    for _ in 0..=CRASH_LIMIT {
+        m.h.host
+            .refuse
+            .lock()
+            .unwrap()
+            .push_back(LaunchError::Unplaced(
+                "service process was not admitted by its executor: resident storage guard refused \
+             preparation: GuardEvidence { reason: AccountingUnavailable }"
+                    .into(),
+            ));
+    }
+    select(&m.h, "alpha");
+    machine::apply_machine_services(&m.h.orch, "test").await;
+    let cell = machine_cell(&m.h, "alpha").unwrap();
+    assert_eq!(cell.state.lock().unwrap().status, ServiceState::Backoff);
+    assert!(launched_on(&m.h).is_empty());
+
+    eventually("the resident to start once admitted", || {
+        launched_on(&m.h) == ["alpha"]
+    })
+    .await;
+    eventually("the service to run", || {
+        cell.state.lock().unwrap().status == ServiceState::Running
+    })
+    .await;
+    let state = cell.state.lock().unwrap();
+    assert!(state.crashes.is_empty(), "no refusal counted as a crash");
+    assert_eq!(state.placement_refusals, 0, "the placement reset the count");
+}
+
 #[tokio::test]
 async fn a_probe_that_does_not_answer_degrades_without_a_crash() {
     let m = machine_harness("none", &["alpha"]).await;

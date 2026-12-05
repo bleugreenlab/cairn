@@ -7276,6 +7276,14 @@ pub struct LearnedResourceEstimate {
 /// `None` as it always has. The number moves as a rollout trigger, as 137 and
 /// 151 did: without it no attached machine would run the corrected forecast.
 ///
+/// cairn/8208 does not move the number. A runner now reads a resident start
+/// refused as `Admission`, or as a `Failed` result carrying a
+/// `CellOutcome::StorageFailure` (the storage guard refusing preparation), as
+/// the substrate's refusal and retries its service's placement instead of
+/// counting a crash. Only the runner's reading of results it already receives
+/// changes; no frame, field or variant does, and an older executor sends the
+/// same results.
+///
 /// cairn/8224 does not move the number. On macOS `volume::space` now reads the
 /// 64-bit `statfs` instead of `statvfs`, whose 32-bit counts wrapped APFS's
 /// synthesized free-inode figure to near zero and tripped false

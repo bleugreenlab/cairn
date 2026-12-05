@@ -2,7 +2,7 @@ use crate::fleet::placement::PlacementRefusal;
 use crate::fleet::unix_time_ms;
 use crate::orchestrator::Orchestrator;
 use cairn_common::executor_protocol::{
-    ExecutorSelector, OwnerDeathPolicy, ProcessSandboxMode, RepositoryLocator,
+    CellOutcome, ExecutorSelector, OwnerDeathPolicy, ProcessSandboxMode, RepositoryLocator,
     ResidencyAcquireRequest, ResidencyFailureKind, ResidencyFence, ResidencyFootprint,
     ResidencyHolder, ResidencyOperation, ResidencyResult, ResidentProcessCwdRoot,
     ResidentProcessEvent, ResidentProcessEventKind, ResidentProcessIoMode, ResidentProcessKind,
@@ -49,6 +49,12 @@ pub(crate) enum ServicePlacementError {
     /// Like `Unroutable`, it says nothing about the service it was for.
     #[error("service residency was not granted: {0}")]
     Ungranted(String),
+    /// The executor holding the residency would not admit the start for a
+    /// reason about its machine: the pipe-health floor, or the storage guard
+    /// refusing or stopping the process's preparation. No service process
+    /// started, so like `Unroutable` it says nothing about the service.
+    #[error("service process was not admitted by its executor: {0}")]
+    Unadmitted(String),
     #[error("service process `{process_key}` did not exit within {timeout:?}")]
     Timeout {
         process_key: String,
@@ -931,10 +937,24 @@ fn process_generation(
                     "executor returned no state for process `{process_key}`"
                 ))
             }),
+        // The storage guard's refusal arrives typed `Process`, carrying its
+        // evidence as a storage-failure outcome: the volume could not be
+        // accounted for or is below its floor, so preparation never reached
+        // the service's process. The outcome, not the kind, says whose it is.
+        ResidencyResult::Failed {
+            diagnostic,
+            cell_outcome: Some(outcome),
+            ..
+        } if matches!(**outcome, CellOutcome::StorageFailure { .. }) => {
+            Err(ServicePlacementError::Unadmitted(diagnostic.clone()))
+        }
         ResidencyResult::Failed {
             kind, diagnostic, ..
         } => match kind {
-            ResidencyFailureKind::Admission | ResidencyFailureKind::NotFound => {
+            ResidencyFailureKind::Admission => {
+                Err(ServicePlacementError::Unadmitted(diagnostic.clone()))
+            }
+            ResidencyFailureKind::NotFound => {
                 Err(ServicePlacementError::Unavailable(diagnostic.clone()))
             }
             // The substrate's refusal, not the process's: the runner could not
@@ -1601,8 +1621,9 @@ pub(crate) mod tests {
         .is_err());
     }
 
-    /// A start the runner could not route is the substrate's refusal and says
-    /// so in its variant; a refusal about the process stays an `Operation`.
+    /// A start the runner could not route, or the executor would not admit,
+    /// is the substrate's refusal and says so in its variant; a refusal about
+    /// the process stays an `Operation`.
     #[test]
     fn an_unroutable_start_is_its_own_refusal() {
         let refused = |kind| ResidencyResult::Failed {
@@ -1620,7 +1641,31 @@ pub(crate) mod tests {
         ));
         assert!(matches!(
             process_generation(&refused(ResidencyFailureKind::Admission), "svc-1"),
+            Err(ServicePlacementError::Unadmitted(_))
+        ));
+        assert!(matches!(
+            process_generation(&refused(ResidencyFailureKind::NotFound), "svc-1"),
             Err(ServicePlacementError::Unavailable(_))
+        ));
+
+        // The storage guard refusing preparation, as the executor reports it.
+        let diagnostic = "resident storage guard refused preparation: GuardEvidence { reason: AccountingUnavailable }";
+        let guarded = ResidencyResult::Failed {
+            kind: ResidencyFailureKind::Process,
+            diagnostic: diagnostic.into(),
+            cell_outcome: Some(Box::new(CellOutcome::StorageFailure {
+                request_id: "svc-1".into(),
+                attempt_id: "admission".into(),
+                stage: cairn_common::executor_protocol::StorageFailureStage::RuntimeGuard,
+                kind: cairn_common::executor_protocol::StorageFailureKind::AccountingUnavailable,
+                diagnostic: diagnostic.into(),
+                slot_retired: false,
+                evidence: None,
+            })),
+        };
+        assert!(matches!(
+            process_generation(&guarded, "svc-1"),
+            Err(ServicePlacementError::Unadmitted(_))
         ));
     }
 

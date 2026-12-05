@@ -470,6 +470,11 @@ async fn ensure_cell(orch: &Orchestrator, cell: &Arc<Cell>, reason: &str) {
             }
             match boot(orch, cell, &package, reason).await {
                 Ok(incarnation) => install(orch, cell, incarnation),
+                // The substrate refused it and no process started: placed
+                // again on its own backoff, spending none of the crash budget.
+                Err(error) if error.code == PLACEMENT_UNAVAILABLE => {
+                    retry_placement(orch, cell, &error.message).await;
+                }
                 // A resident that cannot start is crashing as far as backoff
                 // is concerned: retrying it every pass would be a hot loop.
                 Err(error) => {
