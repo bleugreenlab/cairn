@@ -10616,6 +10616,11 @@ pub struct LearnedResourceEstimate {
 /// `EngineMemorySource` channel), and no placement, admission, capacity or
 /// verdict reads the new fields. `MachineModelResident` is runner-side only.
 ///
+/// cairn/8306 does not move the number. `fits` now decides its capacity stage
+/// through `AnnouncedRoom::capacity_short`, the same four conditions it always
+/// checked, so both peers still admit exactly the same work; the runner's
+/// refusal text names the figure that was short. No wire shape changes.
+///
 /// Version 190 (cairn/8244) gives a [`ProcessBatchItem`] a defaulted
 /// `environment` ([`ProcessEnvironment`]) and its outcome an
 /// `operatorEnvironment` naming the variables passed. The runner sets
@@ -14604,28 +14609,61 @@ pub fn fits(room: &AnnouncedRoom, need: &Need) -> Result<(), RoomShort> {
     {
         return Err(memory_short(need.memory_bytes, None));
     }
-    let cores = Allowance {
-        committed: if need.compile && (room.memory.is_some() || room.memory_budget.is_some()) {
-            room.cores
-                .committed
-                .saturating_sub(u64::from(room.test_cores))
-        } else {
-            room.cores.committed
-        },
-        ..room.cores
-    };
-    if (need.compile && room.free_slots() == 0)
-        || !cores.holds(u64::from(need.cores))
-        || room
-            .memory_budget
-            .is_some_and(|budget| !budget.holds(need.budget_memory_bytes))
-        || room
-            .disk_budget
-            .is_some_and(|budget| !budget.holds(need.disk_bytes))
-    {
+    if room.capacity_short(need).any() {
         return Err(RoomShort::Capacity);
     }
     Ok(())
+}
+
+/// Which capacity figures [`fits`] found short when it returns
+/// [`RoomShort::Capacity`]: one or more of these is set.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CapacityShort {
+    /// Compile-class work and every compile slot occupied.
+    pub compile_slot: bool,
+    /// Concurrency units, judged against [`AnnouncedRoom::cores_for`].
+    pub cores: bool,
+    pub memory_budget: bool,
+    pub disk_budget: bool,
+}
+
+impl CapacityShort {
+    pub fn any(&self) -> bool {
+        self.compile_slot || self.cores || self.memory_budget || self.disk_budget
+    }
+}
+
+impl AnnouncedRoom {
+    /// The concurrency units `need` is judged against. A compile does not pay
+    /// for standalone test phases' units while a memory reading or budget
+    /// bounds accumulation ([`Self::test_cores`]).
+    pub fn cores_for(&self, need: &Need) -> Allowance {
+        Allowance {
+            committed: if need.compile && (self.memory.is_some() || self.memory_budget.is_some()) {
+                self.cores
+                    .committed
+                    .saturating_sub(u64::from(self.test_cores))
+            } else {
+                self.cores.committed
+            },
+            ..self.cores
+        }
+    }
+
+    /// The capacity figures `need` overruns here: the last stage of [`fits`],
+    /// and the one account of what a [`RoomShort::Capacity`] was short of.
+    pub fn capacity_short(&self, need: &Need) -> CapacityShort {
+        CapacityShort {
+            compile_slot: need.compile && self.free_slots() == 0,
+            cores: !self.cores_for(need).holds(u64::from(need.cores)),
+            memory_budget: self
+                .memory_budget
+                .is_some_and(|budget| !budget.holds(need.budget_memory_bytes)),
+            disk_budget: self
+                .disk_budget
+                .is_some_and(|budget| !budget.holds(need.disk_bytes)),
+        }
+    }
 }
 
 /// Where an offer stands against the protected standing headroom hold

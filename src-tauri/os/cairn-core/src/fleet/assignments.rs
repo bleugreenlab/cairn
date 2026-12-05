@@ -180,30 +180,41 @@ fn describe_room_short(short: &RoomShort, need: &Need, room: &AnnouncedRoom) -> 
     use cairn_common::executor_protocol::describe_gib;
     match short {
         RoomShort::Capacity => {
-            let mut parts = vec![format!(
-                "{} unit(s), {} of {} free",
-                need.cores,
-                room.cores.free(),
-                room.cores.limit
-            )];
-            if let Some(budget) = room.memory_budget.filter(|budget| {
-                budget.committed.saturating_add(need.budget_memory_bytes) > budget.limit
-            }) {
+            let short = room.capacity_short(need);
+            let mut parts = Vec::new();
+            if short.compile_slot {
+                parts.push(format!(
+                    "1 compile slot, {} of {} free",
+                    room.free_slots(),
+                    room.slots.slots
+                ));
+            }
+            if short.cores {
+                let cores = room.cores_for(need);
+                parts.push(format!(
+                    "{} unit(s), {} of {} free",
+                    need.cores,
+                    cores.free(),
+                    cores.limit
+                ));
+            }
+            if let Some(budget) = room.memory_budget.filter(|_| short.memory_budget) {
                 parts.push(format!(
                     "{} of memory budget, {} free",
                     describe_gib(need.budget_memory_bytes),
                     describe_gib(budget.free())
                 ));
             }
-            if let Some(budget) = room
-                .disk_budget
-                .filter(|budget| budget.committed.saturating_add(need.disk_bytes) > budget.limit)
-            {
+            if let Some(budget) = room.disk_budget.filter(|_| short.disk_budget) {
                 parts.push(format!(
                     "{} of disk budget, {} free",
                     describe_gib(need.disk_bytes),
                     describe_gib(budget.free())
                 ));
+            }
+            if parts.is_empty() {
+                // A shortfall judged against another room than this one.
+                parts.push("capacity this room now has".into());
             }
             parts.join("; ")
         }
@@ -2495,5 +2506,96 @@ impl Fleet {
             .unwrap_or_default();
         machines.sort();
         machines
+    }
+}
+
+#[cfg(test)]
+mod room_short_tests {
+    use super::describe_room_short;
+    use cairn_common::executor_protocol::{
+        fits, Allowance, AnnouncedRoom, CompileSlots, MemoryRoom, Need, RoomShort,
+    };
+    use cairn_common::pipe_health::PipeFloorWork;
+
+    const GIB: u64 = 1 << 30;
+
+    /// A 14-unit machine with one compile slot 8 jobs wide, 8 units free.
+    fn room() -> AnnouncedRoom {
+        AnnouncedRoom {
+            standing: Default::default(),
+            slots: CompileSlots { slots: 1, width: 8 },
+            compiling: 0,
+            test_cores: 0,
+            cores: Allowance {
+                limit: 14,
+                committed: 6,
+            },
+            memory: Some(MemoryRoom {
+                available_bytes: 40 * GIB,
+                owed_bytes: 0,
+                total_bytes: 48 * GIB,
+            }),
+            memory_budget: Some(Allowance {
+                limit: 40 * GIB,
+                committed: 0,
+            }),
+            disk: None,
+            disk_budget: None,
+            reclaimable_memory_bytes: 0,
+            alone: None,
+            provisioning: Vec::new(),
+            holds: Vec::new(),
+            closures: Vec::new(),
+        }
+    }
+
+    fn compile() -> Need {
+        Need {
+            memory_bytes: 4 * GIB,
+            budget_memory_bytes: 4 * GIB,
+            cores: 8,
+            charged_cores: 8,
+            disk_bytes: 0,
+            compile: true,
+            interactive: false,
+            work: PipeFloorWork::Process,
+            needs_build_volume: false,
+            provisions: None,
+        }
+    }
+
+    fn describe(room: &AnnouncedRoom, need: &Need) -> String {
+        let short = fits(room, need).unwrap_err();
+        assert_eq!(short, RoomShort::Capacity);
+        describe_room_short(&short, need, room)
+    }
+
+    #[test]
+    fn exhausted_compile_slot_is_named_not_units() {
+        let mut room = room();
+        room.compiling = 1;
+        assert_eq!(describe(&room, &compile()), "1 compile slot, 0 of 1 free");
+    }
+
+    #[test]
+    fn short_memory_budget_alone_names_only_the_budget() {
+        let mut room = room();
+        room.memory_budget = Some(Allowance {
+            limit: 40 * GIB,
+            committed: 38 * GIB,
+        });
+        assert_eq!(
+            describe(&room, &compile()),
+            "4.0 GiB of memory budget, 2.0 GiB free"
+        );
+    }
+
+    #[test]
+    fn short_units_are_counted_net_of_test_cores() {
+        let mut room = room();
+        room.cores.committed = 12;
+        room.test_cores = 3;
+        // Of 12 committed, 3 are test phases a compile does not pay for.
+        assert_eq!(describe(&room, &compile()), "8 unit(s), 5 of 14 free");
     }
 }
