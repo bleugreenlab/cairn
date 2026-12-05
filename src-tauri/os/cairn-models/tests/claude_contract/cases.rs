@@ -1908,12 +1908,26 @@ fn interrupt_context_case(
         )
     })?;
     c.that(
-        terminal.raw["terminal_reason"]
-            == if consumed {
-                "aborted_streaming"
-            } else {
-                "aborted_tools"
-            },
+        terminal.raw["subtype"] == "error_during_execution" && terminal.raw["is_error"] == true,
+        || {
+            format!(
+                "the interrupted turn did not end as an interruption: {}",
+                terminal.raw
+            )
+        },
+    )?;
+    // CLI 2.1.336 labels an interrupt during held tool execution either
+    // aborted_tools or aborted_streaming, even after the tool call reached the
+    // barrier and message_stop was observed; one run has produced both
+    // (check-observations 229562, 233442, 246473). Cairn's driver never reads
+    // terminal_reason, so the exact model context above is the contract.
+    let reason = &terminal.raw["terminal_reason"];
+    c.that(
+        if consumed {
+            reason == "aborted_streaming"
+        } else {
+            reason == "aborted_tools" || reason == "aborted_streaming"
+        },
         || format!("unexpected terminal: {}", terminal.raw),
     )?;
     c.that(env.fake.egress().is_empty(), || {
