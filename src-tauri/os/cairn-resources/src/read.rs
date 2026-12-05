@@ -1593,15 +1593,24 @@ pub async fn produce_cairn_resource(
             } else {
                 off_frame(|| render_resource_body(orch, request, &resource, body_params)).await
             };
-            let window = match cairn_core::internal::mcp::handlers::search::grep_materialized_body(
-                &rendered_body,
-                &payload,
-            ) {
-                Ok(result) => result,
-                // A failed search is not a grep result: rendering it as one
-                // would head an error with a match count.
-                Err(error) => return RenderedResource::line(error, affordance, None, None),
-            };
+            let mut window =
+                match cairn_core::internal::mcp::handlers::search::grep_materialized_body(
+                    &rendered_body,
+                    &payload,
+                ) {
+                    Ok(result) => result,
+                    // A failed search is not a grep result: rendering it as one
+                    // would head an error with a match count.
+                    Err(error) => return RenderedResource::line(error, affordance, None, None),
+                };
+            // An index that names other resources says where a miss belongs;
+            // the counts stay the zero the search found.
+            if window.total_units == 0 && matches!(resource, CairnResource::Models) {
+                window.body.push('\n');
+                window
+                    .body
+                    .push_str(&crate::models::index_grep_miss(&payload.pattern));
+            }
             return RenderedResource::grep(window, affordance);
         }
         Ok(None) => {}

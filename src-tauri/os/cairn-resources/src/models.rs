@@ -11,6 +11,8 @@
 //! no credential value can reach a page: it was never in the projection.
 
 use cairn_common::query::QueryParam;
+use cairn_config::allotment::model_ref;
+use cairn_config::models::{Model, ModelSelection};
 use cairn_models::interface::{
     Catalog, CatalogListing, CatalogProvider, ListedProvider, ModelScope, Models, SessionState,
     SessionView,
@@ -337,15 +339,34 @@ fn heading(descriptor: &ProviderDescriptor) -> String {
     format!("{} (`{}`)", descriptor.display_name, descriptor.key)
 }
 
+/// The pair a caller passes to run `model` on `provider`: `provider/model`,
+/// split at the first `/`. It is the allotment entry a task's or call's
+/// `models` parses and the provider-qualified native id a thread's `model`
+/// resolves, so a catalog line found by grep can be copied into either door
+/// without reading its section heading.
+fn runnable(provider: &str, model: &str) -> String {
+    model_ref(&ModelSelection::new(provider, Model::new(model)))
+}
+
+/// What a grep of the `cairn://models` index that matched nothing says: the
+/// index names the facet's resources, not models, so a reader hunting a model
+/// is sent to the catalog with the same pattern.
+pub(crate) fn index_grep_miss(pattern: &str) -> String {
+    format!(
+        "cairn://models indexes the facet's resources, not models. Models and the provider/model pair that runs each are listed at cairn://models/catalog?grep={pattern}"
+    )
+}
+
 /// One listed model. Its `serves` is the listing's resolved answer; its maker
 /// and effort scale are what `provider` (the catalog's record of the same
 /// provider) answers, which is what selection reads.
 fn model_line(
+    key: &str,
     model: &DiscoveredModel,
     provider: Option<&CatalogProvider>,
     serving: Option<VerbKind>,
 ) -> String {
-    let mut line = format!("- `{}`", model.model);
+    let mut line = format!("- `{}`", runnable(key, &model.model));
     if model.display_name != model.model {
         let _ = write!(line, " {}", model.display_name);
     }
@@ -1041,7 +1062,7 @@ fn render_providers(
     let mut out = String::from("# Model catalog\n\n");
     let _ = writeln!(
         out,
-        "{} installed provider{}, in Settings → Providers order. Name a model to any verb as `provider/model`; the pools an allotment selects within are at cairn://models/ladder.",
+        "{} installed provider{}, in Settings → Providers order. Each model line leads with the `provider/model` pair that runs it, as a task's `models` entry or a thread's `model`; the pools an allotment selects within are at cairn://models/ladder.",
         installed.len(),
         if installed.len() == 1 { "" } else { "s" }
     );
@@ -1116,7 +1137,7 @@ fn render_providers(
                         .find(|known| known.descriptor.key == descriptor.key)
                 });
                 for model in &models.models {
-                    out.push_str(&model_line(model, record, serving));
+                    out.push_str(&model_line(&descriptor.key, model, record, serving));
                     out.push('\n');
                 }
             }
@@ -1169,7 +1190,7 @@ fn render_models(
     let mut out = String::from("# Model catalog — models\n\n");
     let _ = writeln!(
         out,
-        "{} model{} across the installed providers, each under its canonical model id when known, otherwise `provider/model`. Offers merge only when identity resolves them to the same model, the one benchmark results and the ladder share. Aliases list provider spellings; names resolve by provider-qualified native id, then provider spelling, then canonical id.{}\n",
+        "{} model{} across the installed providers, each under its canonical model id when known, otherwise `provider/model`. Offers merge only when identity resolves them to the same model, the one benchmark results and the ladder share. Each offer leads with the `provider/model` pair that runs it. Aliases list provider spellings; names resolve by provider-qualified native id, then provider spelling, then canonical id.{}\n",
         models.len(),
         if models.len() == 1 { "" } else { "s" },
         serving
@@ -1201,7 +1222,7 @@ fn render_models(
                 &offer.availability_by_verb,
                 serving,
             ));
-            let _ = write!(out, "  - {} `{}`", offer.provider, offer.model);
+            let _ = write!(out, "  - `{}`", runnable(&offer.provider, &offer.model));
             if !facts.is_empty() {
                 let _ = write!(out, " ({})", facts.join(", "));
             }
@@ -2462,6 +2483,111 @@ mod tests {
             super::decide_offer_line("qwen3-8b", &offer("qwen3-8b", MeasuredBy::Logprobs)),
             "- `qwen3-8b` on `custom:acc_omlx` — measured by logprobs, over `systemone`"
         );
+    }
+
+    /// A catalog line a grep finds must carry the pair that runs its model,
+    /// for every kind of provider key, in both views: one the task door
+    /// parses as that selection and the thread door resolves to that offer.
+    #[test]
+    fn every_catalog_model_line_leads_with_the_pair_both_doors_run() {
+        use cairn_config::allotment::{parse_model_ref, AllotmentEntry};
+        use cairn_models::interface::{Catalog, CatalogProvider, OfferQuery};
+        use cairn_models::types::catalog::{
+            claude_models, custom_descriptor, custom_key, descriptor, CustomProvider,
+            ProviderModelCatalog, ServedVerb, VerbKind, Wire,
+        };
+        let custom = custom_key("acc_local");
+        let pairs = [
+            ("claude", "opus"),
+            ("codex", "gpt-5.6-luna"),
+            ("agy", "gemini-4-neon"),
+            ("openrouter", "anthropic/claude-sonnet-4.5"),
+            (custom.as_str(), "qwen3-8b"),
+            ("inference", "qwen3-32b"),
+        ];
+        let catalog = Catalog {
+            providers: pairs
+                .iter()
+                .map(|&(key, id)| {
+                    let mut model = claude_models().remove(0);
+                    model.id = id.into();
+                    model.model = id.into();
+                    model.display_name = id.into();
+                    CatalogProvider {
+                        descriptor: match key.strip_prefix("custom:") {
+                            Some(account) => custom_descriptor(&CustomProvider {
+                                account_id: account.into(),
+                                display_name: "Local".into(),
+                            }),
+                            None => descriptor(key).expect("shipped").clone(),
+                        },
+                        installed: true,
+                        models: Some(ProviderModelCatalog {
+                            backend: key.into(),
+                            models: vec![model],
+                            options: Vec::new(),
+                            refreshed_at: Some(1),
+                            error: None,
+                        }),
+                        serves: ServedVerb::conversation(Wire::OpenAiChatCompletions),
+                        unable: Vec::new(),
+                        alias_resolutions: Vec::new(),
+                    }
+                })
+                .collect(),
+        };
+        let leading = |text: &str, prefix: &str| -> Vec<String> {
+            text.lines()
+                .filter_map(|line| line.strip_prefix(prefix))
+                .filter_map(|rest| rest.split('`').next())
+                .map(str::to_string)
+                .collect()
+        };
+        let providers_view =
+            super::render_providers(&catalog.listing(None), Some(&catalog), &[], None, false);
+        let models_view = super::render_models(&catalog, None, None, false);
+        for listed in [
+            leading(&providers_view, "- `"),
+            leading(&models_view, "  - `"),
+        ] {
+            assert_eq!(
+                listed,
+                pairs
+                    .iter()
+                    .map(|(key, id)| format!("{key}/{id}"))
+                    .collect::<Vec<_>>()
+            );
+            for (pair, &(key, id)) in listed.iter().zip(&pairs) {
+                let selection = parse_model_ref(pair).unwrap();
+                assert_eq!(
+                    (selection.backend.as_str(), selection.model.as_str()),
+                    (key, id)
+                );
+                assert!(matches!(
+                    AllotmentEntry::parse(pair),
+                    Ok(AllotmentEntry::Model(_))
+                ));
+                let offer = catalog
+                    .pinned_offer(OfferQuery {
+                        requested: Some(pair),
+                        ..OfferQuery::new(VerbKind::Session)
+                    })
+                    .unwrap_or_else(|refusal| panic!("{pair}: {refusal}"));
+                assert_eq!((offer.provider.as_str(), offer.model.as_str()), (key, id));
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_grep_of_the_models_index_that_misses_points_at_the_catalog() {
+        let orch = seeded_orchestrator().await;
+        let missed = read(&orch, "cairn://models?grep=neon").await;
+        assert!(
+            missed.contains("cairn://models/catalog?grep=neon"),
+            "{missed}"
+        );
+        let found = read(&orch, "cairn://models?grep=ladder").await;
+        assert!(!found.contains("cairn://models/catalog?grep="), "{found}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
