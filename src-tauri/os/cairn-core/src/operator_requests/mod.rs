@@ -168,11 +168,20 @@ async fn headline_index(orch: &Orchestrator, key: &str) -> Option<HeadlineIndex>
     None
 }
 
-pub async fn get(orch: &Orchestrator, id: &str) -> Result<Option<OperatorRequest>, String> {
-    match store::get_request(&orch.db.local, id)
+async fn lookup(orch: &Orchestrator, segment: &str) -> Result<Option<OperatorRequest>, String> {
+    use cairn_db::storage::address_numbers::{resolve, Numbered};
+
+    let Some(resolved) = resolve(&orch.db.local, Numbered::OperatorRequest, None, segment).await?
+    else {
+        return Ok(None);
+    };
+    store::get_request(&orch.db.local, &resolved.id)
         .await
-        .map_err(|error| error.to_string())?
-    {
+        .map_err(|error| error.to_string())
+}
+
+pub async fn get(orch: &Orchestrator, id: &str) -> Result<Option<OperatorRequest>, String> {
+    match lookup(orch, id).await? {
         Some(request) => {
             let mut one = [decorate(orch, request).await];
             attach_headlines(orch, &mut one).await;
@@ -187,10 +196,7 @@ pub async fn get(orch: &Orchestrator, id: &str) -> Result<Option<OperatorRequest
 /// facts document from the caller, and ordinary reads do not continuously
 /// publish new facts versions in response to their own invalidation events.
 pub async fn refresh(orch: &Orchestrator, id: &str) -> Result<Option<OperatorRequest>, String> {
-    if let Some(request) = store::get_request(&orch.db.local, id)
-        .await
-        .map_err(|error| error.to_string())?
-    {
+    if let Some(request) = lookup(orch, id).await? {
         if request.state == RequestState::Open {
             let adapter = consumer(orch, request.kind).await?;
             refresh_facts_for(orch, &request, adapter.as_ref()).await?;

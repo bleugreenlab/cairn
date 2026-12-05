@@ -330,6 +330,31 @@ async fn file_rebuild(orch: &Orchestrator, run: &str, rationale: &str) -> Operat
 }
 
 #[tokio::test]
+async fn lookup_accepts_numbered_and_storage_id_references() {
+    let orch = fixture().await;
+    register(&orch, RequestKind::Rebuild);
+    let filed = file_rebuild(&orch, "run", "ship it").await;
+    let segment = filed.uri.rsplit('/').next().unwrap();
+    assert!(segment.parse::<i64>().is_ok());
+    let by_number = get(&orch, segment).await.unwrap().unwrap();
+    let by_id = get(&orch, &filed.id).await.unwrap().unwrap();
+    assert_eq!(
+        serde_json::to_value(&by_number).unwrap(),
+        serde_json::to_value(&by_id).unwrap()
+    );
+    assert_eq!(by_number.id, filed.id);
+    assert_eq!(refresh(&orch, segment).await.unwrap().unwrap().id, filed.id);
+    assert_eq!(
+        refresh(&orch, &filed.id).await.unwrap().unwrap().id,
+        filed.id
+    );
+    assert!(get(&orch, "9223372036854775807").await.unwrap().is_none());
+    assert!(get(&orch, "missing-request").await.unwrap().is_none());
+    let current = get(&orch, segment).await.unwrap().unwrap();
+    accept_card(&orch, &current).await.unwrap();
+}
+
+#[tokio::test]
 async fn production_unavailable_refuses_filing_and_acceptance_without_authorizing() {
     let mut orch = fixture().await;
     for kind in [RequestKind::Rebuild, RequestKind::LiftDrain] {
