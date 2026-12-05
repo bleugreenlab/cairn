@@ -5419,8 +5419,16 @@ mod history_parity_tests {
     #[tokio::test]
     async fn every_transcript_resource_reads_the_same_through_a_pack() {
         let db = crate::storage::migrated_test_db("resource-parity.db").await;
-        seed_fixture_execution(&db, "resource-parity").await;
+        let events = seed_fixture_execution(&db, "resource-parity").await;
         seed_node_and_task(&db).await;
+        // Compare storage paths, not wall-clock readings that can cross a minute.
+        // Keep the change status, but omit its relative applied age in this fixture.
+        db.execute(
+            "UPDATE events SET change_applied_at = NULL WHERE id = ?1",
+            (events.restored.as_str(),),
+        )
+        .await
+        .unwrap();
         publish_for_test(&db, "exec-1").await;
 
         let (hot, forced) = read_both(&db, || every_resource(&db)).await;
@@ -5435,6 +5443,13 @@ mod history_parity_tests {
             body("chat/raw")
         );
         assert!(body("chat/1/2 assistant").contains("the restored body"));
+        assert!(body("chat/1/2 assistant").contains("- Status: `applied`"));
+        for (name, rendered) in &hot {
+            assert!(
+                !rendered.contains("- Applied:") && !rendered.contains(" ago"),
+                "{name} must not compare a wall-clock age: {rendered}"
+            );
+        }
         assert!(
             body("chat/1/4 tool result").contains("**Tool Result (mcp__cairn__read):**"),
             "{}",
