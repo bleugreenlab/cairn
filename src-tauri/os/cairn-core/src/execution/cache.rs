@@ -148,7 +148,7 @@ fn passing_row_sql() -> String {
                 executor_connection_generation, executor_slot_id, executor_lease_epoch,
                 executor_started_at_unix_ms, executor_finished_at_unix_ms,
                 toolchain_fingerprint, infra_failure_streak,
-                defined_by_commit_sha, source_observation_id
+                defined_by_commit_sha, source_observation_id, source_observation_evicted
            FROM check_result_cache INDEXED BY {CHECK_RESULT_CACHE_KEY_INDEX}
           WHERE project_id = ?1 AND check_name = ?2 AND input_hash = ?3
             AND {} AND passed = 1 AND failure_kind IS NULL",
@@ -219,7 +219,7 @@ fn infra_rows_sql(scopes: usize) -> String {
                 executor_connection_generation, executor_slot_id, executor_lease_epoch,
                 executor_started_at_unix_ms, executor_finished_at_unix_ms,
                 toolchain_fingerprint, infra_failure_streak, defined_by_commit_sha,
-                source_observation_id, environment_fingerprint
+                source_observation_id, source_observation_evicted, environment_fingerprint
            FROM check_result_cache INDEXED BY {CHECK_RESULT_CACHE_KEY_INDEX}
           WHERE project_id = ?1 AND check_name = ?2 AND input_hash = ?3
             AND {} AND environment_fingerprint IN ({})",
@@ -277,7 +277,7 @@ fn head_rows_sql() -> String {
                 r.job_id, r.cached, r.failure_kind, r.executor_id, r.executor_device_id,
                 r.executor_connection_generation, r.executor_slot_id, r.executor_lease_epoch,
                 r.executor_started_at_unix_ms, r.executor_finished_at_unix_ms,
-                r.toolchain_fingerprint, r.infra_failure_streak, r.defined_by_commit_sha, r.source_observation_id
+                r.toolchain_fingerprint, r.infra_failure_streak, r.defined_by_commit_sha, r.source_observation_id, r.source_observation_evicted
            FROM check_result_cache r INDEXED BY {CHECK_RESULT_CACHE_KEY_INDEX}
           WHERE r.project_id = ?1 AND r.check_name = ?2 AND r.input_hash = ?3
             AND (({} AND r.tree_hash = ?4)
@@ -409,6 +409,7 @@ fn row_to_check_result(
         executor_finished_at_unix_ms: row.opt_i64(19)?,
         toolchain_fingerprint: row.opt_text(20)?,
         source_observation_id: row.opt_text(23)?,
+        source_observation_evicted: row.i64(24)? != 0,
     })
 }
 
@@ -575,7 +576,7 @@ fn reusable_check_result_sql(platforms: usize, executors: Option<usize>) -> Stri
                 c.executor_connection_generation,c.executor_slot_id,c.executor_lease_epoch,
                 c.executor_started_at_unix_ms,c.executor_finished_at_unix_ms,
                 c.toolchain_fingerprint,c.infra_failure_streak,c.defined_by_commit_sha,
-                c.source_observation_id,o.environment_fingerprint
+                c.source_observation_id,c.source_observation_evicted,o.environment_fingerprint
            FROM check_result_cache c INDEXED BY {CHECK_RESULT_CACHE_KEY_INDEX}
            JOIN check_result_observations o ON o.id=c.source_observation_id
           WHERE c.project_id=?1 AND c.check_name=?2 AND c.input_hash=?3
@@ -633,7 +634,7 @@ pub(crate) async fn get_reusable_check_result_conn(
     Ok(Some(ReusableCheckResult {
         entry: row_to_check_result(&row)?,
         source_observation_id: row.text(23)?,
-        environment_fingerprint: row.text(24)?,
+        environment_fingerprint: row.text(25)?,
     }))
 }
 
@@ -1014,7 +1015,7 @@ async fn read_infra_scope_rows(
     let mut rows = conn.query(&sql, values).await?;
     let mut out = Vec::new();
     while let Some(row) = rows.next().await? {
-        out.push((row.text(24)?, row_to_check_result(&row)?));
+        out.push((row.text(25)?, row_to_check_result(&row)?));
     }
     Ok(out)
 }
@@ -1504,6 +1505,10 @@ pub fn store_check_result(
                         target_results_json = excluded.target_results_json,
                         job_id = excluded.job_id,
                         cached = excluded.cached,
+                        source_observation_evicted = CASE
+                            WHEN excluded.cached = 1 THEN check_result_cache.source_observation_evicted
+                            ELSE 0
+                        END,
                         failure_kind = excluded.failure_kind,
                         executor_id = excluded.executor_id,
                         executor_device_id = excluded.executor_device_id,
@@ -1606,7 +1611,7 @@ pub(crate) fn list_check_results(
                                executor_connection_generation, executor_slot_id, executor_lease_epoch,
                                executor_started_at_unix_ms, executor_finished_at_unix_ms,
                                toolchain_fingerprint, infra_failure_streak,
-                               defined_by_commit_sha, source_observation_id
+                               defined_by_commit_sha, source_observation_id, source_observation_evicted
                         FROM check_result_cache
                         WHERE project_id = ?1 AND tree_hash = ?2
                         ORDER BY check_name ASC
@@ -1671,7 +1676,7 @@ pub fn list_latest_check_results_for_project(
                                c.executor_slot_id, c.executor_lease_epoch,
                                c.executor_started_at_unix_ms, c.executor_finished_at_unix_ms,
                                c.toolchain_fingerprint, c.infra_failure_streak,
-                               c.defined_by_commit_sha, c.source_observation_id
+                               c.defined_by_commit_sha, c.source_observation_id, c.source_observation_evicted
                         FROM (
                             SELECT r.*,
                                    ROW_NUMBER() OVER (
@@ -1740,7 +1745,7 @@ pub(crate) fn list_latest_passing_check_results_for_job(
                                c.executor_slot_id, c.executor_lease_epoch,
                                c.executor_started_at_unix_ms, c.executor_finished_at_unix_ms,
                                c.toolchain_fingerprint, c.infra_failure_streak,
-                               c.defined_by_commit_sha, c.source_observation_id
+                               c.defined_by_commit_sha, c.source_observation_id, c.source_observation_evicted
                         FROM (
                             SELECT r.*,
                                    ROW_NUMBER() OVER (
@@ -1795,7 +1800,7 @@ pub(crate) async fn latest_check_results_for_job(
                            c.executor_slot_id, c.executor_lease_epoch,
                            c.executor_started_at_unix_ms, c.executor_finished_at_unix_ms,
                            c.toolchain_fingerprint, c.infra_failure_streak,
-                           c.defined_by_commit_sha, c.source_observation_id
+                           c.defined_by_commit_sha, c.source_observation_id, c.source_observation_evicted
                     FROM check_result_cache l
                     JOIN check_result_cache c
                       ON c.job_id = l.job_id
@@ -1863,7 +1868,7 @@ pub fn list_check_results_for_executor_generation(
                                 executor_connection_generation, executor_slot_id, executor_lease_epoch,
                                 executor_started_at_unix_ms, executor_finished_at_unix_ms,
                                 toolchain_fingerprint, infra_failure_streak,
-                                defined_by_commit_sha, source_observation_id
+                                defined_by_commit_sha, source_observation_id, source_observation_evicted
                          FROM check_result_cache
                          WHERE project_id = ?1 AND executor_id = ?2
                            AND executor_connection_generation = ?3
@@ -1926,6 +1931,8 @@ pub struct CheckResultCacheEntry {
     /// The immutable observation a verdict row projects. `None` for an
     /// infrastructure row and for rows written before observations existed.
     pub(crate) source_observation_id: Option<String>,
+    /// The source was unlinked by retention, not absent from legacy evidence.
+    pub(crate) source_observation_evicted: bool,
 }
 
 /// A reusable hot-cache result and the immutable observation that produced it.
@@ -3214,6 +3221,7 @@ async fn write_fresh_check_observation(
                          ON CONFLICT(project_id, check_name, input_hash, environment_fingerprint,
                                      result_schema_version) DO UPDATE SET
                             tree_hash=excluded.tree_hash, source_observation_id=excluded.source_observation_id,
+                            source_observation_evicted=0,
                             exit_code=excluded.exit_code, passed=excluded.passed, output_tail=excluded.output_tail,
                             duration_ms=excluded.duration_ms, ran_at=excluded.ran_at, job_id=excluded.job_id,
                             cached=0, failure_kind=excluded.failure_kind, executor_id=excluded.executor_id,
@@ -3244,7 +3252,7 @@ async fn write_fresh_check_observation(
                             observation.verdict_environment_hash.as_deref(), RowFamily::Verdict.as_str()],
                     ).await?;
                     let target_sql = format!(
-                        "UPDATE check_result_cache SET target_results_json=?1
+                        "UPDATE check_result_cache SET source_observation_evicted=0, target_results_json=?1
                           WHERE project_id=?2 AND check_name=?3 AND input_hash=?4
                             AND environment_fingerprint=?5 AND result_schema_version=?6
                             AND source_observation_id=?7 AND {}",
@@ -6749,10 +6757,17 @@ pub(crate) mod tests {
         )
         .unwrap());
 
+        db.execute_script("UPDATE check_result_cache SET source_observation_evicted = 1;")
+            .await
+            .unwrap();
         let mut restamp = failing_result("project-a", "tree-later", "rust", Some("infrastructure"));
         restamp.input_hash = "ih-rust".to_string();
         restamp.cached = Some(true);
-        store_check_result(db.clone(), restamp).unwrap();
+        store_check_result(db.clone(), restamp.clone()).unwrap();
+        assert!(
+            list_check_results(db.clone(), "project-a", "tree-later").unwrap()[0]
+                .source_observation_evicted
+        );
 
         assert_eq!(
             streak_of(&db, "tree-later", "rust").await,
@@ -6770,6 +6785,12 @@ pub(crate) mod tests {
             )
             .unwrap(),
             "a re-stamp must not reopen the escalation"
+        );
+        restamp.cached = Some(false);
+        store_check_result(db.clone(), restamp).unwrap();
+        assert!(
+            !list_check_results(db, "project-a", "tree-later").unwrap()[0]
+                .source_observation_evicted
         );
     }
 
@@ -8179,6 +8200,18 @@ pub(crate) mod tests {
         let db = cache_db().await;
         record_fresh_check_observation(db.clone(), observation("obs-1", "commit-1", "env-a"))
             .unwrap();
+        db.execute(
+            "UPDATE check_result_cache SET source_observation_id=NULL, source_observation_evicted=1
+              WHERE source_observation_id='obs-1'",
+            (),
+        )
+        .await
+        .unwrap();
+        let retained = get_check_result(db.clone(), "project-a", "rust", "input-rust")
+            .unwrap()
+            .unwrap();
+        assert!(retained.source_observation_evicted);
+        assert!(retained.passed);
         let mut retry = observation("obs-2", "commit-1", "env-a");
         retry.ran_at = 200;
         retry.exit_code = 1;
@@ -8216,6 +8249,9 @@ pub(crate) mod tests {
         assert_eq!(observation_count, 2, "both immutable observations remain");
         assert_eq!(alias_source, "obs-2");
         assert_eq!(hot_source, "obs-2");
+        let refreshed = latest_check_results_for_job(&db, "job-1").await.unwrap();
+        assert!(!refreshed[0].row.source_observation_evicted);
+        assert!(!refreshed[0].row.passed);
     }
 
     #[tokio::test]
@@ -8827,8 +8863,12 @@ pub(crate) mod tests {
     /// The order they were recorded in does not change the answer.
     #[tokio::test]
     async fn historical_job_listing_keeps_the_verdict_over_a_newer_attempt_that_produced_none() {
+        use cairn_db::storage::retention::{run_rules, Eviction, EvictorBudget, EvictorState};
         for (pass_at, infra_at) in [(100, 200), (200, 100)] {
             let db = cache_db().await;
+            db.execute_script("INSERT INTO jobs (id,project_id,status,uri_segment,node_name,created_at,updated_at)
+                VALUES ('job-1','project-a','running','b','b',1,1);")
+                .await.unwrap();
             db.execute_script(format!(
                 "
                 INSERT INTO check_result_cache
@@ -8846,6 +8886,15 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
+            let report = run_rules(
+                &db,
+                chrono::Utc::now().timestamp(),
+                EvictorBudget::PRODUCTION,
+                &mut EvictorState::default(),
+                &[Eviction::OldCheckCache],
+            )
+            .await;
+            assert!(report.rules[0].error.is_none(), "{report}");
             let lanes = latest_check_results_for_job(&db, "job-1").await.unwrap();
             assert_eq!(lanes.len(), 1);
             assert!(lanes[0].row.passed, "the pass answers the lane");
@@ -8858,6 +8907,22 @@ pub(crate) mod tests {
                 (infra_at > pass_at).then_some(infra_at),
                 "only an attempt newer than the verdict is noted"
             );
+            db.execute_script("UPDATE jobs SET status='complete' WHERE id='job-1';")
+                .await
+                .unwrap();
+            let report = run_rules(
+                &db,
+                chrono::Utc::now().timestamp(),
+                EvictorBudget::PRODUCTION,
+                &mut EvictorState::default(),
+                &[Eviction::OldCheckCache],
+            )
+            .await;
+            assert!(report.rules[0].error.is_none(), "{report}");
+            assert!(latest_check_results_for_job(&db, "job-1")
+                .await
+                .unwrap()
+                .is_empty());
         }
     }
 

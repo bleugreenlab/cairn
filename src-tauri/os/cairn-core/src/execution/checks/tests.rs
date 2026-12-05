@@ -2912,6 +2912,7 @@ fn check(command: &str, impact: Option<&[&str]>, when: CheckWhen) -> CheckComman
 fn cache_entry(check_name: &str, tree_hash: &str, passed: bool) -> CheckResultCacheEntry {
     CheckResultCacheEntry {
         source_observation_id: None,
+        source_observation_evicted: false,
         project_id: "project-a".to_string(),
         tree_hash: tree_hash.to_string(),
         input_hash: format!("input-{tree_hash}"),

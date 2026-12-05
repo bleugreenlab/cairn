@@ -2458,6 +2458,14 @@ async fn seed_past_age(db: &LocalDb, eviction: Eviction) {
             .unwrap();
             insert_regeneration(db, 1, "merged", "wasm/*", "failed", days(8)).await;
         }
+        Eviction::OldCheckCache => {
+            seed_owners(db).await;
+            insert_retention_cache(db, "old", NOW_MS - 31 * DAY_MS, None, None).await;
+        }
+        Eviction::OldCheckObservations => {
+            seed_owners(db).await;
+            insert_retention_observation(db, "old", "write", 31, "failed").await;
+        }
         Eviction::SettledCheckRequests => {
             seed_owners(db).await;
             insert_check_request(
@@ -2581,4 +2589,493 @@ async fn every_eviction_removes_rows_past_its_age() {
         "these rules removed nothing past their age:\n{}",
         paper.join("\n")
     );
+}
+
+// Fixed before the wall-clock immutability guard's seven-day threshold, while
+// run_rules still receives an explicit clock for exact boundary assertions.
+const OBS_NOW: i64 = 1_770_000_000;
+
+async fn insert_retention_observation(
+    db: &LocalDb,
+    id: &str,
+    cadence: &str,
+    age_days: i64,
+    verdict: &str,
+) {
+    insert_retention_observations(
+        db,
+        vec![(id.into(), cadence.into(), age_days, verdict.into())],
+    )
+    .await;
+}
+
+async fn insert_retention_observations(
+    db: &LocalDb,
+    observations: Vec<(String, String, i64, String)>,
+) {
+    db.write(move |conn| {
+        let observations = observations.clone();
+        Box::pin(async move {
+            for (id, cadence, age_days, verdict) in observations {
+                conn.execute(
+                    "INSERT INTO check_result_observations
+                        (id, project_id, commit_sha, tree_hash, check_name, input_hash,
+                         environment_fingerprint, exit_code, verdict, complete, reusable,
+                         parser_version, result_schema_version, ran_at, duration_ms, cadence, output_tail)
+                     VALUES (?1, 'p', 'c', 't', 'suite', ?1, 'env', 0, ?2, 1, 1, 1, 1, ?3, 1, ?4, 'retained output')",
+                    (id, verdict, (OBS_NOW - age_days * DAY_S) * 1_000, cadence),
+                ).await?;
+            }
+            Ok(())
+        })
+    })
+    .await
+    .unwrap();
+}
+
+async fn insert_retention_cache(
+    db: &LocalDb,
+    id: &str,
+    ran_at: i64,
+    job: Option<&str>,
+    source: Option<&str>,
+) {
+    db.execute(
+        "INSERT INTO check_result_cache
+            (project_id, tree_hash, input_hash, check_name, exit_code, passed,
+             output_tail, duration_ms, ran_at, job_id, source_observation_id)
+         VALUES ('p', ?1, ?1, 'suite', 0, 1, 'cached output', 1, ?2, ?3, ?4)",
+        (
+            id.to_string(),
+            ran_at,
+            job.map(str::to_string),
+            source.map(str::to_string),
+        ),
+    )
+    .await
+    .unwrap();
+}
+
+async fn run_observation_retention(db: &LocalDb) -> PassReport {
+    run_rules(
+        db,
+        OBS_NOW,
+        UNBOUNDED,
+        &mut EvictorState::default(),
+        &[Eviction::OldCheckObservations],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn cache_retention_pins_only_the_newest_per_live_job_and_check() {
+    let (_temp, db) = private_db().await;
+    seed_owners(&db).await;
+    for (id, days, job) in [
+        ("old", 45, Some("j")),
+        ("tie-a", 40, Some("j")),
+        ("tie-z", 40, Some("j")),
+        ("other-job", 60, Some("consumer")),
+        ("other-check", 60, Some("j")),
+        ("unowned", 31, None),
+        ("boundary", 30, None),
+        ("recent", 29, None),
+    ] {
+        insert_retention_cache(&db, id, NOW_MS - days * DAY_MS, job, None).await;
+    }
+    db.execute_script(
+        "UPDATE check_result_cache SET check_name = 'other' WHERE input_hash = 'other-check';",
+    )
+    .await
+    .unwrap();
+    let report = run(&db, UNBOUNDED, &[Eviction::OldCheckCache]).await;
+    assert!(report.rules[0].error.is_none(), "{report}");
+    assert_eq!(
+        ids(
+            &db,
+            "SELECT input_hash FROM check_result_cache ORDER BY input_hash"
+        )
+        .await,
+        vec!["boundary", "other-check", "other-job", "recent", "tie-z"]
+    );
+    // A completed job with an unresolved PR is still live under the canonical
+    // predicate, until the PR or its issue resolves.
+    db.execute_script("UPDATE jobs SET status = 'complete', branch = 'pr-branch' WHERE id = 'j';
+        INSERT INTO merge_requests (id,job_id,project_id,source_branch,target_branch,title,status,opened_at,updated_at)
+            VALUES ('pr','j','p','pr-branch','main','PR','open',1,1);").await.unwrap();
+    run(&db, UNBOUNDED, &[Eviction::OldCheckCache]).await;
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM check_result_cache WHERE job_id = 'j'"
+        )
+        .await,
+        2
+    );
+    db.execute_script("UPDATE issues SET status = 'merged' WHERE id = 'i';")
+        .await
+        .unwrap();
+    let report = run(&db, UNBOUNDED, &[Eviction::OldCheckCache]).await;
+    assert!(report.rules[0].error.is_none(), "{report}");
+    assert_eq!(
+        ids(
+            &db,
+            "SELECT input_hash FROM check_result_cache ORDER BY input_hash"
+        )
+        .await,
+        vec!["boundary", "recent"]
+    );
+}
+
+#[tokio::test]
+async fn observation_windows_cascade_but_do_not_delete_independent_receipts_or_pinned_cache() {
+    let (_temp, db) = private_db().await;
+    seed_owners(&db).await;
+    let mut observations = Vec::new();
+    for (cadence, window) in [
+        ("main", 365),
+        ("review", 90),
+        ("manual", 90),
+        ("write", 30),
+        ("future-cadence", 30),
+        ("", 30),
+    ] {
+        for (suffix, age) in [
+            ("old", window + 1),
+            ("boundary", window),
+            ("young", window - 1),
+        ] {
+            observations.push((
+                format!("{cadence}-{suffix}"),
+                cadence.into(),
+                age,
+                "failed".into(),
+            ));
+        }
+    }
+    insert_retention_observations(&db, observations).await;
+    db.execute_script("UPDATE main_incident_sources SET processed_at = 1;
+        INSERT INTO check_test_results (observation_id,test_id,status) VALUES ('write-old','test','failed');
+        INSERT INTO check_observation_passes (observation_id,passed,bitmap,durations) VALUES ('write-old',1,X'01',X'01');
+        INSERT INTO check_deferred_tests (observation_id,test_id) VALUES ('write-old','deferred');
+        INSERT INTO check_audit_findings (observation_id,finding_id,status,rule,table_name,file,statement)
+            VALUES ('write-old','f','failed','rule','t','f.rs','s');
+        INSERT INTO check_result_commit_aliases
+            (project_id,commit_sha,check_name,environment_fingerprint,result_schema_version,source_observation_id,tree_hash,input_hash,disposition,evaluated_at)
+            VALUES ('p','c','suite','env',1,'write-old','t','i','fresh',1);
+        INSERT INTO check_observation_relabels (observation_id,project_id,executor_id,corrected_platform,corrected_arch,reason,corrected_at)
+            VALUES ('write-old','p','e','linux','x86_64','corrected',1);").await.unwrap();
+    insert_retention_cache(
+        &db,
+        "pin",
+        (OBS_NOW - 31 * DAY_S) * 1_000,
+        Some("j"),
+        Some("write-old"),
+    )
+    .await;
+    insert_check_request(
+        &db,
+        "receipt",
+        "requested",
+        "recorded",
+        (OBS_NOW, OBS_NOW),
+        "j",
+        16,
+    )
+    .await;
+    db.execute_script(
+        "UPDATE check_requests SET observation_id = 'write-old' WHERE id = 'receipt';",
+    )
+    .await
+    .unwrap();
+    // An open request citing the observation is counted in its requester's
+    // stored `open_check_requests`; eviction must neither delete it by
+    // cascade nor leave that count wrong.
+    insert_check_request(
+        &db,
+        "open",
+        "requested",
+        "running",
+        (OBS_NOW, OBS_NOW),
+        "j",
+        16,
+    )
+    .await;
+    db.execute_script(
+        "UPDATE check_requests SET observation_id = 'write-old', open_key = 'open',
+             requester_job_id = 'j' WHERE id = 'open';",
+    )
+    .await
+    .unwrap();
+    db.write(|conn| {
+        Box::pin(async move {
+            let _ = crate::stored_status::jobs::add_open_check_requests(conn, "j", 1).await?;
+            Ok(())
+        })
+    })
+    .await
+    .unwrap();
+    let report = run_observation_retention(&db).await;
+    assert!(report.rules[0].error.is_none(), "{report}");
+    assert_eq!(report.rules[0].rows, 6, "{report}");
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM check_result_observations").await,
+        12
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM check_result_observations WHERE id LIKE '%-old'"
+        )
+        .await,
+        0
+    );
+    for table in [
+        "check_test_results",
+        "check_observation_passes",
+        "check_deferred_tests",
+        "check_audit_findings",
+        "check_result_commit_aliases",
+        "check_observation_relabels",
+    ] {
+        let remaining = db
+            .query_one(format!("SELECT COUNT(*) FROM {table}"), (), |row| {
+                row.i64(0)
+            })
+            .await
+            .unwrap();
+        assert_eq!(remaining, 0, "{table}");
+    }
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM check_result_cache WHERE source_observation_id IS NULL AND source_observation_evicted = 1 AND job_id = 'j'").await, 1);
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM check_requests WHERE id = 'receipt' AND observation_id IS NULL"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM check_requests WHERE id = 'open' AND open_key = 'open'
+             AND state = 'running' AND observation_id IS NULL"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(&db, "SELECT open_check_requests FROM jobs WHERE id = 'j'").await,
+        1
+    );
+    assert!(db
+        .query_all("PRAGMA foreign_key_check", (), |row| row.text(0))
+        .await
+        .unwrap()
+        .is_empty());
+    // Reverse rule order cannot make the pin disappear either.
+    let report = run_rules(
+        &db,
+        OBS_NOW,
+        UNBOUNDED,
+        &mut EvictorState::default(),
+        &[Eviction::OldCheckCache],
+    )
+    .await;
+    assert!(report.rules[0].error.is_none(), "{report}");
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM check_result_cache").await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn passed_tails_clear_after_seven_days_in_budgeted_pages_without_losing_tests_or_verdicts() {
+    let (_temp, db) = private_db().await;
+    seed_owners(&db).await;
+    let mut observations: Vec<_> = (0..CHECK_RETENTION_ROWS + 3)
+        .map(|n| (format!("pass-{n}"), "review".into(), 8, "passed".into()))
+        .collect();
+    for (id, age, verdict) in [
+        ("boundary", 7, "passed"),
+        ("young", 6, "passed"),
+        ("red", 8, "failed"),
+    ] {
+        observations.push((id.into(), "review".into(), age, verdict.into()));
+    }
+    insert_retention_observations(&db, observations).await;
+    db.execute_script("INSERT INTO check_test_results (observation_id,test_id,status) VALUES ('pass-0','test','passed');
+        INSERT INTO check_observation_passes (observation_id,passed,bitmap,durations) VALUES ('pass-0',1,X'01',X'01');").await.unwrap();
+    let budget = EvictorBudget {
+        pass_rows: 1,
+        ..UNBOUNDED
+    };
+    let report = run_rules(
+        &db,
+        OBS_NOW,
+        budget,
+        &mut EvictorState::default(),
+        &[Eviction::OldCheckObservations],
+    )
+    .await;
+    assert_eq!(report.end, PassEnd::RowBudget, "{report}");
+    assert_eq!(report.rules[0].rows, CHECK_RETENTION_ROWS, "{report}");
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM check_result_observations WHERE output_tail = ''"
+        )
+        .await,
+        CHECK_RETENTION_ROWS as i64
+    );
+    let report = run_observation_retention(&db).await;
+    assert!(report.rules[0].error.is_none(), "{report}");
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM check_result_observations WHERE output_tail <> ''"
+        )
+        .await,
+        3
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM check_result_observations WHERE verdict = 'passed'"
+        )
+        .await,
+        CHECK_RETENTION_ROWS as i64 + 5
+    );
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM check_test_results").await,
+        1
+    );
+    assert_eq!(
+        count(&db, "SELECT passed FROM check_observation_passes").await,
+        1
+    );
+    db.execute_script("INSERT INTO check_result_observations
+        (id,project_id,commit_sha,tree_hash,check_name,input_hash,environment_fingerprint,
+         exit_code,verdict,complete,reusable,parser_version,result_schema_version,ran_at,duration_ms,cadence,output_tail)
+        VALUES ('wall-clock-pass','p','c','t','suite','fresh','env',0,'passed',1,1,1,1,unixepoch()*1000,1,'write','fresh output');")
+        .await.unwrap();
+    // Clearing a tail never grants permission to rewrite a verdict or identity.
+    for sql in [
+        "UPDATE check_result_observations SET output_tail = '' WHERE id = 'wall-clock-pass'",
+        "UPDATE check_result_observations SET output_tail = '', complete = 0 WHERE id = 'pass-0'",
+        "UPDATE check_result_observations SET output_tail = '' WHERE id = 'red'",
+        "UPDATE check_result_observations SET output_tail = 'replacement' WHERE id = 'pass-0'",
+        "UPDATE check_result_observations SET output_tail = '', cell_class_age_ms = 1 WHERE id = 'pass-0'",
+    ] {
+        assert!(db.execute_script(sql).await.is_err(), "accepted {sql}");
+    }
+    let trigger = db
+        .query_one(
+            "SELECT sql FROM sqlite_master WHERE name = 'check_result_observations_immutable'",
+            (),
+            |row| row.text(0),
+        )
+        .await
+        .unwrap();
+    let columns = db
+        .query_all("PRAGMA table_info(check_result_observations)", (), |row| {
+            row.text(1)
+        })
+        .await
+        .unwrap();
+    for column in columns
+        .into_iter()
+        .filter(|column| !matches!(column.as_str(), "output_tail" | "cell_class_age_ms"))
+    {
+        assert!(
+            trigger.contains(&format!("NEW.{column} IS OLD.{column}")),
+            "immutable guard does not protect {column}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn pending_incident_evidence_survives_retention_until_acknowledged() {
+    let (_temp, db) = private_db().await;
+    seed_owners(&db).await;
+    insert_retention_observation(&db, "pending", "main", 366, "failed").await;
+    insert_retention_cache(&db, "source", 1, Some("j"), Some("pending")).await;
+    let report = run_observation_retention(&db).await;
+    assert!(report.rules[0].error.is_none(), "{report}");
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM check_result_observations").await,
+        1
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM check_result_cache WHERE source_observation_id IS NOT NULL"
+        )
+        .await,
+        1
+    );
+    db.execute_script("UPDATE main_incident_sources SET processed_at = 1;")
+        .await
+        .unwrap();
+    db.execute_script(
+        "INSERT INTO main_incident_evidence
+        (project_id,fingerprint,event_key,draft_json,body,observation_id,
+         author_principal_json,appearance_snapshot_json,created_at,
+         issue_id,issue_uri,generation,comment_id,filed_at)
+        VALUES ('p','fp','event','{}','main failure evidence','pending','{}','{}',1,
+                'i','cairn://p/prj/1',1,'comment',1);",
+    )
+    .await
+    .unwrap();
+    let report = run_observation_retention(&db).await;
+    assert!(report.rules[0].error.is_none(), "{report}");
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM check_result_observations").await,
+        1
+    );
+    // The database guard agrees with the evictor; no other deleter can remove
+    // the open incident's canonical evidence either.
+    db.execute_script("DELETE FROM check_result_observations WHERE id = 'pending';")
+        .await
+        .unwrap();
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM check_result_observations").await,
+        1
+    );
+    db.execute_script("UPDATE issues SET status = 'closed' WHERE id = 'i';")
+        .await
+        .unwrap();
+    let report = run_observation_retention(&db).await;
+    assert!(report.rules[0].error.is_none(), "{report}");
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM check_result_observations").await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn check_retention_age_and_tie_pages_seek_their_indexes() {
+    let (_temp, db) = private_db().await;
+    for (cache, tails, index) in [
+        (true, false, "idx_check_result_cache_project_ran_at"),
+        (false, false, "idx_check_observations_retention"),
+        (false, true, "idx_check_observations_passed_tails"),
+    ] {
+        for same_time in [false, true] {
+            assert_seeks(
+                &db,
+                &check_retention_walk_sql(cache, tails, same_time),
+                if same_time { 4 } else { 3 },
+                index,
+            )
+            .await;
+        }
+    }
+    assert_seeks(
+        &db,
+        &cache_pin_sql(),
+        2,
+        "idx_check_result_cache_job_check_recency",
+    )
+    .await;
 }

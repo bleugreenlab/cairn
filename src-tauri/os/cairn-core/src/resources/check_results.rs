@@ -61,12 +61,22 @@ pub(super) async fn read_project_check_observation(
         let id =
             match id_for_number(&db, Numbered::CheckObservation, Some(&project_id), number).await {
                 Ok(Some(id)) => id,
-                Ok(None) => return "Check observation not found".to_string(),
+                Ok(None) => {
+                    return cairn_platform::stack::off_frame(|| {
+                        missing_numbered_observation(&db, project, &project_id, number)
+                    })
+                    .await
+                }
                 Err(error) => return format!("Unable to read check observation: {error}"),
             };
-        return match get_check_result_observation_by_id(db, &project_id, &id) {
+        return match get_check_result_observation_by_id(db.clone(), &project_id, &id) {
             Ok(Some(observation)) => render_ledger_row(orch, project, &observation),
-            Ok(None) => "Check observation not found".to_string(),
+            Ok(None) => {
+                cairn_platform::stack::off_frame(|| {
+                    missing_numbered_observation(&db, project, &project_id, number)
+                })
+                .await
+            }
             Err(error) => format!("Unable to read check observation: {error}"),
         };
     }
@@ -109,6 +119,23 @@ pub(super) async fn read_project_check_observation(
         ),
         Ok(None) => "Check observation not found".to_string(),
         Err(error) => error,
+    }
+}
+
+async fn missing_numbered_observation(
+    db: &cairn_db::storage::LocalDb,
+    project: &str,
+    project_id: &str,
+    number: u64,
+) -> String {
+    use cairn_db::storage::address_numbers::{allocated_max, Numbered};
+    match allocated_max(db, Numbered::CheckObservation, project_id).await {
+        Ok(max) if number <= max => format!(
+            "Check observation {} was evicted by retention (windows: main 365d, review/manual 90d, write/other 30d).",
+            cairn_uri::build_project_check_observation_uri(project, number)
+        ),
+        Ok(_) => "Check observation not found".to_string(),
+        Err(error) => format!("Unable to read check observation: {error}"),
     }
 }
 
@@ -997,6 +1024,13 @@ fn render_observation_page(
             output.to_string(),
             fence,
         ]);
+    } else if observation.verdict == "passed" {
+        body.extend([
+            String::new(),
+            "## Output (tail)".to_string(),
+            String::new(),
+            "No output tail retained. Retention clears passed output tails older than 7 days; an empty tail may also mean no output was recorded.".to_string(),
+        ]);
     }
     RecordPage {
         body: body.join("\n"),
@@ -1379,6 +1413,86 @@ mod tests {
             page,
             "Invalid check observation address: expected its number"
         );
+    }
+
+    #[tokio::test]
+    async fn missing_allocated_observations_report_retention_with_project_scoping() {
+        use cairn_db::storage::address_numbers::{reserve, Numbered};
+        let (_root, orch) = request_fixture().await;
+        seed_held_observation(&orch).await;
+        let db = orch.db.for_project("proj").await;
+        db.execute_script(
+            "UPDATE main_incident_sources SET processed_at = 1 WHERE observation_id IS NOT NULL;",
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "DELETE FROM check_result_observations WHERE id = ?1",
+            (HELD_OBSERVATION.to_string(),),
+        )
+        .await
+        .unwrap();
+        // Reservations may leave gaps; the allocated range is intentionally
+        // treated as previously issued without retaining per-row tombstones.
+        assert_eq!(
+            reserve(&db, Numbered::CheckObservation, "p").await.unwrap(),
+            2
+        );
+        for number in ["1", "2"] {
+            let page = read_project_check_observation(&orch, "proj", number).await;
+            assert!(
+                page.contains(&format!(
+                    "cairn://p/proj/check-observations/{number} was evicted by retention"
+                )),
+                "{page}"
+            );
+            for window in ["main 365d", "review/manual 90d", "write/other 30d"] {
+                assert!(page.contains(window), "{page}");
+            }
+        }
+        for (project, number) in [("proj", "3"), ("other", "1")] {
+            assert_eq!(
+                read_project_check_observation(&orch, project, number).await,
+                "Check observation not found"
+            );
+        }
+        assert!(read_project_check_observation(&orch, "proj", "0")
+            .await
+            .starts_with("Invalid"));
+    }
+
+    #[test]
+    fn empty_passed_tail_explains_policy_without_claiming_it_was_scrubbed() {
+        let mut observation = cached_observation();
+        observation.output_tail.clear();
+        let query =
+            parse_query_paged(&[param("suite", "rust-tests"), param("environment", "env-1")])
+                .unwrap();
+        for verdict in ["passed", "failed"] {
+            observation.verdict = verdict.into();
+            let body = render_observation(
+                "cairn",
+                "main",
+                "target-commit",
+                &query,
+                &observation,
+                None,
+                None,
+            );
+            if verdict == "passed" {
+                assert!(
+                    body.contains("Retention clears passed output tails older than 7 days"),
+                    "{body}"
+                );
+                assert!(
+                    body.contains("an empty tail may also mean no output was recorded"),
+                    "{body}"
+                );
+                assert!(!body.contains("```text"), "{body}");
+            } else {
+                assert!(!body.contains("## Output (tail)"), "{body}");
+            }
+        }
     }
 
     const HELD_OBSERVATION: &str = "1f17d0d7-4fc7-46e6-b789-40b81e7866bf";

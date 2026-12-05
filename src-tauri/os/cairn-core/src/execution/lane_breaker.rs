@@ -244,6 +244,7 @@ pub(crate) async fn lane_trip_conn(
     // suppression is rendered or re-stamped, and its streak is the group's size.
     let entry = CheckResultCacheEntry {
         source_observation_id: None,
+        source_observation_evicted: false,
         project_id: row.text(0)?,
         tree_hash: row.text(1)?,
         input_hash: row.text(2)?,

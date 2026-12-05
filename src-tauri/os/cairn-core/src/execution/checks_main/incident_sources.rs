@@ -640,6 +640,9 @@ mod tests {
         )
         .await
         .unwrap();
+        assert_eq!(count(&db, "check_result_observations").await, 1);
+        db.execute_script("UPDATE issues SET status = 'closed'; DELETE FROM check_result_observations WHERE id='ambiguous';")
+            .await.unwrap();
         assert_eq!(count(&db, "check_result_observations").await, 0);
     }
 
@@ -682,6 +685,9 @@ mod tests {
         db.execute("DELETE FROM check_result_observations WHERE id='held'", ())
             .await
             .unwrap();
+        assert_eq!(count(&db, "check_result_observations").await, 1);
+        db.execute_script("UPDATE issues SET status = 'closed'; DELETE FROM check_result_observations WHERE id='held';")
+            .await.unwrap();
         assert_eq!(count(&db, "check_result_observations").await, 0);
         assert_eq!(count(&db, "main_incident_evidence").await, 1);
     }
@@ -840,9 +846,12 @@ mod tests {
         .unwrap();
         assert_eq!(
             count(&db, "check_result_observations").await,
-            1,
-            "acknowledgement released the held observation"
+            2,
+            "acknowledgement keeps the open incident's evidence"
         );
+        db.execute_script("UPDATE issues SET status = 'closed'; DELETE FROM check_result_observations WHERE id='fedora-row';")
+            .await.unwrap();
+        assert_eq!(count(&db, "check_result_observations").await, 1);
     }
 
     #[tokio::test]

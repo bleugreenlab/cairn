@@ -2469,10 +2469,16 @@ fn status_from_row(
             .then_some(row.infra_failure_streak),
         executor,
         verified_on: None,
-        notice: parsed
-            .as_ref()
-            .and_then(ParsedCheckResult::transfer_notice)
-            .map(str::to_string),
+        notice: {
+            let mut notices = Vec::new();
+            if row.source_observation_evicted {
+                notices.push("source observation evicted by retention".to_string());
+            }
+            if let Some(notice) = parsed.as_ref().and_then(ParsedCheckResult::transfer_notice) {
+                notices.push(notice.to_string());
+            }
+            (!notices.is_empty()).then(|| notices.join(", "))
+        },
         plan_audit_note: parsed
             .as_ref()
             .and_then(ParsedCheckResult::plan_audit_not_evaluated),
@@ -3684,11 +3690,41 @@ mod tests {
             None,
         );
         assert_eq!(status.observation_id, None);
+        assert!(!format_status_annotation(&status)
+            .unwrap_or_default()
+            .contains("evicted"));
+
+        for passed in [false, true] {
+            let mut retained = rust_lint_row(passed, true, &[]);
+            retained.source_observation_evicted = true;
+            let status = status_from_row(
+                "job",
+                None,
+                None,
+                CheckPolicy::Advisory,
+                CheckWhen::Review,
+                &retained,
+                None,
+            );
+            assert_eq!(status.observation_id, None);
+            assert_eq!(
+                status.state,
+                if passed {
+                    NodeCheckState::Passed
+                } else {
+                    NodeCheckState::Failed
+                }
+            );
+            assert!(format_status_annotation(&status)
+                .unwrap()
+                .contains("source observation evicted by retention"));
+        }
     }
 
     fn verdict_row(name: &str, passed: bool) -> CheckResultCacheEntry {
         CheckResultCacheEntry {
             source_observation_id: None,
+            source_observation_evicted: false,
             project_id: "project-a".to_string(),
             tree_hash: "tree".to_string(),
             input_hash: format!("ih-{name}"),
@@ -3756,6 +3792,7 @@ mod tests {
     fn died_row(name: &str, kind: CheckFailureKind, ran_at: i64) -> CheckResultCacheEntry {
         CheckResultCacheEntry {
             source_observation_id: None,
+            source_observation_evicted: false,
             exit_code: 143,
             failure_kind: Some(kind.as_str().to_string()),
             output_tail: "Cairn: check process was terminated by SIGTERM (exit 143)".to_string(),
@@ -3771,6 +3808,7 @@ mod tests {
     fn a_verdict_outranks_a_newer_attempt_without_one_in_either_order() {
         let pass = CheckResultCacheEntry {
             source_observation_id: None,
+            source_observation_evicted: false,
             ran_at: 100,
             ..verdict_row("frontend-tests", true)
         };
@@ -3782,6 +3820,7 @@ mod tests {
 
         let earlier_attempt = CheckResultCacheEntry {
             source_observation_id: None,
+            source_observation_evicted: false,
             ran_at: 50,
             ..attempt.clone()
         };
@@ -3791,6 +3830,7 @@ mod tests {
 
         let red = CheckResultCacheEntry {
             source_observation_id: None,
+            source_observation_evicted: false,
             ran_at: 100,
             ..verdict_row("frontend-tests", false)
         };
@@ -3806,6 +3846,7 @@ mod tests {
 
         let newer_pass = CheckResultCacheEntry {
             source_observation_id: None,
+            source_observation_evicted: false,
             ran_at: 300,
             ..verdict_row("frontend-tests", true)
         };
@@ -3821,6 +3862,7 @@ mod tests {
     fn ties_go_to_the_first_arrival_and_only_a_strictly_newer_attempt_is_kept() {
         let at = |row: CheckResultCacheEntry, ran_at: i64| CheckResultCacheEntry {
             source_observation_id: None,
+            source_observation_evicted: false,
             ran_at,
             ..row
         };
@@ -4289,6 +4331,7 @@ mod tests {
     fn a_row_becomes_suppressed_only_at_the_bound() {
         let mut row = CheckResultCacheEntry {
             source_observation_id: None,
+            source_observation_evicted: false,
             project_id: "project-a".to_string(),
             tree_hash: "tree".to_string(),
             input_hash: "ih".to_string(),

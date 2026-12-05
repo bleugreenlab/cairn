@@ -3437,9 +3437,11 @@ async fn render_resource_body(
             if let Some(error) = reject_query_params("check observation", &params) {
                 error
             } else {
-                crate::resources::check_results::read_project_check_observation(
-                    orch, &project, &handle,
-                )
+                off_frame(|| {
+                    crate::resources::check_results::read_project_check_observation(
+                        orch, &project, &handle,
+                    )
+                })
                 .await
             }
         }

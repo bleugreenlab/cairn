@@ -239,6 +239,11 @@ pub const AUDITED_TRIGGERS: &[AuditedTrigger] = &[
         IMMUTABLE,
     ),
     trigger(
+        "check_result_observations_private_immutable",
+        "check_result_observations",
+        IMMUTABLE,
+    ),
+    trigger(
         "check_deferred_tests_immutable",
         "check_deferred_tests",
         IMMUTABLE,

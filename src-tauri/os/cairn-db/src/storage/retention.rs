@@ -186,10 +186,6 @@ const AUTHORED: &str = "authored content, deleted only by its author or with its
 const ROLLUP: &str = "rollup: the long-term record history rolls up into";
 const SECURITY: &str = "security record, kept for audit";
 
-/// Who decides the check-verdict history tables (verdict reuse is the testing
-/// thread's).
-const TESTING: &str = "cairn://p/cairn/testing";
-
 /// Every table either lineage creates, with its rule. Proven exhaustive and
 /// free of stale entries by `every_table_has_a_retention_rule`.
 pub const TABLE_RETENTION: &[TableRetention] = &[
@@ -430,18 +426,8 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
          proves unreferenced may go",
     )
     .budget(1_024),
-    undecided(
-        "check_result_cache",
-        TESTING,
-        "keep the newest row per check and input plus 90 days",
-    )
-    .budget(1_400),
-    undecided(
-        "check_result_observations",
-        TESTING,
-        "window observations (newest per check and input plus 90 days); children cascade",
-    )
-    .budget(256),
+    evict("check_result_cache", Eviction::OldCheckCache).budget(1_400),
+    evict("check_result_observations", Eviction::OldCheckObservations).budget(256),
     // About 3 KB a settled write request once its waves deliver, and a few
     // thousand a day; before cairn/7747 each carried 1.7-2.8 MB of launch
     // transport and the table reached 10.7 GB in 42 hours.
@@ -1209,6 +1195,12 @@ pub enum Eviction {
     /// of the job is still pending. An open request and a pending wave are
     /// never deleted.
     SettledCheckRequests,
+    /// Cache results older than 30 days, except rows at the newest input per
+    /// job/check while the canonical live-job predicate still holds. A lane
+    /// can combine a verdict and a newer no-verdict attempt across environments.
+    OldCheckCache,
+    /// Cadence-windowed observations and seven-day passed output tails.
+    OldCheckObservations,
     /// `events` of a resolved execution packed into the content store, with
     /// their `event_vibes` and `event_read_tokens`, once every row is proven
     /// present in the verified pack. Reads go to the pack
@@ -1221,7 +1213,7 @@ pub enum Eviction {
 impl Eviction {
     /// The initial order before budget-driven rotation. Watchdog evidence gets
     /// the first runtime turn rather than waiting behind payload-heavy journals.
-    pub const ALL: [Eviction; 17] = [
+    pub const ALL: [Eviction; 19] = [
         Eviction::WatchdogLifecycle,
         Eviction::DoneOutbox,
         Eviction::TerminalStreams,
@@ -1238,6 +1230,8 @@ impl Eviction {
         Eviction::EndedPinMoves,
         Eviction::PlainPassTestResults,
         Eviction::SettledCheckRequests,
+        Eviction::OldCheckCache,
+        Eviction::OldCheckObservations,
         Eviction::PackedHistory,
     ];
 
@@ -1259,6 +1253,8 @@ impl Eviction {
             Eviction::EndedPinMoves => "ended_pin_moves",
             Eviction::PlainPassTestResults => "plain_pass_test_results",
             Eviction::SettledCheckRequests => "settled_check_requests",
+            Eviction::OldCheckCache => "old_check_cache",
+            Eviction::OldCheckObservations => "old_check_observations",
             Eviction::PackedHistory => "packed_history",
         }
     }
@@ -1286,6 +1282,8 @@ impl Eviction {
             Eviction::EndedPinMoves => &["inference_pin_moves"],
             Eviction::PlainPassTestResults => &["check_test_results"],
             Eviction::SettledCheckRequests => &["check_requests", "write_check_waves"],
+            Eviction::OldCheckCache => &["check_result_cache"],
+            Eviction::OldCheckObservations => &["check_result_observations"],
             Eviction::PackedHistory => &["events", "event_vibes", "event_read_tokens"],
         }
     }
@@ -1299,6 +1297,12 @@ impl Eviction {
     }
 
     async fn page(self, db: &LocalDb, now: i64, cursor: &mut Cursor) -> DbResult<Page> {
+        if matches!(
+            self,
+            Eviction::OldCheckCache | Eviction::OldCheckObservations
+        ) {
+            return check_retention_page(db, self, now, &mut cursor.check_retention).await;
+        }
         if self == Eviction::PackedHistory {
             let cutoff = now.saturating_sub(cursor.history_window_secs);
             let page = history_pack::evict::page(db, now, cutoff, &mut cursor.packed).await?;
@@ -1345,6 +1349,9 @@ impl Eviction {
             Eviction::PlainPassTestResults => select_plain_passes(db, cursor).await?,
             Eviction::SettledCheckRequests => {
                 select_settled_check_requests(db, now, cursor).await?
+            }
+            Eviction::OldCheckCache | Eviction::OldCheckObservations => {
+                unreachable!("paged by check_retention_page")
             }
             Eviction::PackedHistory => unreachable!("paged by history_pack::evict"),
         };
@@ -1400,9 +1407,242 @@ impl Eviction {
     }
 }
 
+// Payload-heavy verdicts and their cascading children get much smaller writes
+// than the journals. Both age walks seek existing indexes, never assume that
+// ran_at is monotone in insertion order (late/cached evidence is not).
+const CHECK_RETENTION_ROWS: usize = 16;
+
+#[derive(Debug)]
+struct CheckRetentionWalk {
+    scope: Option<String>,
+    after_scope: Option<String>,
+    ran_at: i64,
+    rowid: i64,
+    tails: bool,
+}
+
+impl Default for CheckRetentionWalk {
+    fn default() -> Self {
+        Self {
+            scope: None,
+            after_scope: None,
+            ran_at: i64::MAX,
+            rowid: 0,
+            tails: false,
+        }
+    }
+}
+
+fn observation_window_days(cadence: &str) -> i64 {
+    match cadence {
+        "main" => 365,
+        "review" | "manual" => 90,
+        _ => 30,
+    }
+}
+
+fn cache_pin_sql() -> String {
+    format!(
+        "SELECT 1 FROM check_result_cache c JOIN jobs j ON j.id = c.job_id
+          WHERE c.rowid = ?1 AND c.ran_at < ?2 AND {}
+            AND c.input_hash = (SELECT n.input_hash FROM check_result_cache n
+                WHERE n.job_id = c.job_id AND n.check_name = c.check_name
+                ORDER BY n.ran_at DESC, n.tree_hash DESC, n.input_hash DESC, n.rowid LIMIT 1) LIMIT 1",
+        crate::db_records::LIVE_JOB_PREDICATE
+    )
+}
+
+fn check_retention_walk_sql(cache: bool, tails: bool, same_time: bool) -> String {
+    let (table, index, scope) = if cache {
+        (
+            "check_result_cache",
+            "idx_check_result_cache_project_ran_at",
+            "project_id = ?1",
+        )
+    } else if tails {
+        (
+            "check_result_observations",
+            "idx_check_observations_passed_tails",
+            "verdict = 'passed' AND output_tail <> '' AND ?1 = ''",
+        )
+    } else {
+        (
+            "check_result_observations",
+            "idx_check_observations_retention",
+            "cadence = ?1",
+        )
+    };
+    let range = if same_time {
+        "ran_at = ?2 AND rowid > ?3"
+    } else {
+        "ran_at < ?2"
+    };
+    let limit = if same_time { "?4" } else { "?3" };
+    format!(
+        "SELECT rowid, ran_at FROM {table} INDEXED BY {index}
+             WHERE {scope} AND {range} ORDER BY ran_at DESC, rowid LIMIT {limit}"
+    )
+}
+
+/// One bounded index page, followed by one short write. Unlink independent
+/// records before observation cascades: in particular an old observation must
+/// not take an unresolved PR's pinned cache verdict with it.
+async fn check_retention_page(
+    db: &LocalDb,
+    rule: Eviction,
+    now: i64,
+    walk: &mut CheckRetentionWalk,
+) -> DbResult<Page> {
+    let started = Instant::now();
+    let cache = rule == Eviction::OldCheckCache;
+    if walk.scope.is_none() && !walk.tails {
+        let after = walk.after_scope.clone().unwrap_or_default();
+        let sql = if cache {
+            "SELECT id FROM projects WHERE id > ?1 ORDER BY id LIMIT 1"
+        } else {
+            "SELECT cadence FROM check_result_observations INDEXED BY idx_check_observations_retention
+             WHERE cadence > ?1 ORDER BY cadence LIMIT 1"
+        };
+        let sql = if walk.after_scope.is_none() {
+            sql.replace(" > ?1", " >= ?1")
+        } else {
+            sql.to_string()
+        };
+        walk.scope = db
+            .query_all(sql, (after,), |row| row.text(0))
+            .await?
+            .into_iter()
+            .next();
+        if walk.scope.is_none() && !cache {
+            walk.tails = true;
+        }
+        walk.ran_at = i64::MAX;
+        walk.rowid = 0;
+    }
+    let done = cache && walk.scope.is_none();
+    let days = if walk.tails {
+        7
+    } else if cache {
+        30
+    } else {
+        observation_window_days(walk.scope.as_deref().unwrap_or_default())
+    };
+    // Both tables use Unix milliseconds (cache normalized by migration 0165).
+    let cutoff = now.saturating_sub(days * DAY_S).saturating_mul(1_000);
+    let scope = walk.scope.clone().unwrap_or_default();
+    let write_scope = scope.clone();
+    let through = walk.ran_at.min(cutoff.saturating_sub(1));
+    let mut rows = Vec::new();
+    if !done {
+        // First finish the timestamp's rowid range. A single OR keyset query
+        // re-scans retained ties on some engines; two seeks bound both reads.
+        rows = db
+            .query_all(
+                check_retention_walk_sql(cache, walk.tails, true),
+                (
+                    scope.clone(),
+                    through,
+                    walk.rowid,
+                    CHECK_RETENTION_ROWS as i64,
+                ),
+                |row| Ok((row.i64(0)?, row.i64(1)?)),
+            )
+            .await?;
+        if rows.is_empty() {
+            rows = db
+                .query_all(
+                    check_retention_walk_sql(cache, walk.tails, false),
+                    (scope, through, CHECK_RETENTION_ROWS as i64),
+                    |row| Ok((row.i64(0)?, row.i64(1)?)),
+                )
+                .await?;
+        }
+    }
+    if let Some(&(rowid, ran_at)) = rows.last() {
+        walk.rowid = rowid;
+        walk.ran_at = ran_at;
+    }
+    let finished = done || (walk.tails && rows.is_empty());
+    if rows.is_empty() && !walk.tails {
+        walk.after_scope = walk.scope.take();
+    }
+    let select = started.elapsed();
+    let started = Instant::now();
+    let tails = walk.tails;
+    let changed = if rows.is_empty() {
+        0
+    } else {
+        db.write(move |conn| {
+            let rows = rows.clone();
+            let scope = write_scope.clone();
+            Box::pin(async move {
+                let mut changed = 0;
+                for (rowid, _) in rows {
+                    if cache {
+                        let mut pin = conn.query(&cache_pin_sql(), (rowid, cutoff)).await?;
+                        let pinned = match pin.next().await? { Some(row) => row.i64(0)? != 0, None => false };
+                        drop(pin);
+                        if !pinned {
+                            changed += conn.execute("DELETE FROM check_result_cache WHERE rowid = ?1 AND ran_at < ?2", (rowid, cutoff)).await?;
+                        }
+                    } else if tails {
+                        changed += conn.execute(
+                            "UPDATE check_result_observations SET output_tail = '' WHERE rowid = ?1
+                             AND ran_at < ?2 AND verdict = 'passed' AND output_tail <> ''", (rowid, cutoff)).await?;
+                    } else {
+                        let mut found = conn.query(
+                            "SELECT id FROM check_result_observations o WHERE rowid = ?1 AND ran_at < ?2 AND cadence = ?3
+                             AND NOT EXISTS (SELECT 1 FROM main_incident_sources s
+                                 WHERE s.observation_id = o.id AND s.observation_id IS NOT NULL AND s.processed_at IS NULL)
+                             AND NOT EXISTS (SELECT 1 FROM main_incident_evidence e JOIN issues i ON i.id = e.issue_id
+                                 WHERE e.observation_id = o.id AND e.observation_id IS NOT NULL
+                                   AND e.project_id = o.project_id AND i.status NOT IN ('merged', 'closed'))",
+                            (rowid, cutoff, scope.clone())).await?;
+                        let id = match found.next().await? { Some(row) => Some(row.text(0)?), None => None };
+                        drop(found);
+                        if let Some(id) = id {
+                            changed += evict_observation(conn, rowid, &id).await?;
+                        }
+                    }
+                }
+                Ok(changed as usize)
+            })
+        }).await?
+    };
+    Ok(Page {
+        rows: changed,
+        bytes: 0,
+        select,
+        write: started.elapsed(),
+        done: finished,
+    })
+}
+
+/// Delete one selected observation, detaching the records that outlive it
+/// first. Its cascades take only its own detail rows: a cache verdict keeps
+/// its result and is marked evicted, and a check request keeps its row with
+/// no observation. Because no request is deleted, no job's
+/// `open_check_requests` (`stored_status::jobs`) moves, so the eviction owes
+/// that fact no write.
+async fn evict_observation(conn: &TrackedConnection, rowid: i64, id: &str) -> DbResult<u64> {
+    conn.execute(
+        "UPDATE check_result_cache SET source_observation_id = NULL, \
+         source_observation_evicted = 1 WHERE source_observation_id = ?1",
+        (id.to_string(),),
+    )
+    .await?;
+    conn.execute(
+        "UPDATE check_requests SET observation_id = NULL WHERE observation_id = ?1",
+        (id.to_string(),),
+    )
+    .await?;
+    delete_rowids(conn, "check_result_observations", &[rowid]).await
+}
+
 /// Where a rule's walk stands within one pass.
 #[derive(Debug, Default)]
 struct Cursor {
+    check_retention: CheckRetentionWalk,
     rowid: i64,
     /// Arc chains: the job being trimmed, its newest version, and the last
     /// version examined in it.

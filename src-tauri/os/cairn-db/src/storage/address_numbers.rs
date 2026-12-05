@@ -223,6 +223,21 @@ pub async fn reserve(db: &LocalDb, kind: Numbered, scope: &str) -> super::DbResu
         .map_err(|error| super::DbError::Row(format!("{} counter {last}: {error}", kind.noun())))
 }
 
+/// The highest allocated number in this counter's scope, even after rows are
+/// deleted. Reservations can leave gaps, so this is not proof a row existed.
+pub async fn allocated_max(db: &LocalDb, kind: Numbered, scope: &str) -> Result<u64, String> {
+    let last = db
+        .query_opt(
+            "SELECT last FROM address_counters WHERE kind = ?1 AND scope = ?2",
+            (kind.counter_kind().to_string(), scope.to_string()),
+            |row| row.i64(0),
+        )
+        .await
+        .map_err(|error| format!("read {} allocated counter: {error}", kind.noun()))?
+        .unwrap_or(0);
+    u64::try_from(last).map_err(|error| format!("{} counter {last}: {error}", kind.noun()))
+}
+
 /// The number a stored row took, or `None` when no row has that id (in
 /// `scope`, for a scoped kind).
 pub async fn number_of(
@@ -335,6 +350,43 @@ mod tests {
         ] {
             assert_eq!(parse_number(not), None, "{not}");
         }
+    }
+
+    #[tokio::test]
+    async fn allocated_max_survives_gaps_and_keeps_scopes_and_kinds_separate() {
+        let db = crate::storage::migrated_test_db("address-allocated-max").await;
+        assert_eq!(
+            allocated_max(&db, Numbered::CheckObservation, "p")
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            reserve(&db, Numbered::CheckObservation, "p").await.unwrap(),
+            1
+        );
+        assert_eq!(
+            reserve(&db, Numbered::CheckObservation, "p").await.unwrap(),
+            2
+        );
+        assert_eq!(
+            allocated_max(&db, Numbered::CheckObservation, "p")
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            allocated_max(&db, Numbered::CheckObservation, "q")
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            allocated_max(&db, Numbered::CheckRequest, "p")
+                .await
+                .unwrap(),
+            0
+        );
     }
 
     #[tokio::test]
