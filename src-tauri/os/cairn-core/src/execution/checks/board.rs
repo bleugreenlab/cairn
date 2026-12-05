@@ -216,12 +216,47 @@ impl CheckStatusBoard {
     }
 
     /// The handle one lane's own request reports through: its dispatch phases
-    /// are that lane's alone, while entries stay shared with the whole board.
+    /// and the fleet request it is submitted as are that lane's alone, while
+    /// entries stay shared with the whole board.
     pub(crate) fn for_lane(&self, index: usize) -> Self {
         self.lanes.lock().unwrap().entry(index).or_default();
         Self {
             lane: Some(index),
+            request: Arc::default(),
             ..self.clone()
+        }
+    }
+
+    /// Narrows a snapshot this handle emits to what its own request reports.
+    ///
+    /// [`Self::emit`] hands `notify` every entry and the whole board's
+    /// [`Self::wave_phase`], which is `running` as soon as any sibling lane is.
+    /// A sink that records one lane's request (a check request row) must read
+    /// that lane's entry and phase alone, or a lane still queued reads as
+    /// running on its sibling's machine. A handle that is not a lane reports
+    /// the snapshot unchanged.
+    pub(super) fn own_report(
+        &self,
+    ) -> impl Fn(Vec<CheckStatusEntry>, CheckPhaseStatus) -> (Vec<CheckStatusEntry>, CheckPhaseStatus)
+           + Send
+           + Sync
+           + 'static {
+        let lanes = self.lanes.clone();
+        let lane = self.lane;
+        move |entries, phase| match lane {
+            None => (entries, phase),
+            Some(index) => (
+                entries
+                    .into_iter()
+                    .filter(|entry| entry.index == index)
+                    .collect(),
+                lanes
+                    .lock()
+                    .unwrap()
+                    .get(&index)
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
         }
     }
 

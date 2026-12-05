@@ -479,20 +479,27 @@ async fn the_boot_sweep_strips_settled_rows_and_leaves_open_ones_whole() {
     );
 }
 
+/// A row that reads granted with no grant of its own has nothing left to
+/// learn: its driver settles it lost in one pass, naming that, and places no
+/// replacement for a lane that may have returned a delta.
 #[tokio::test]
-async fn granted_write_without_grant_evidence_is_not_replaced_or_declared_lost() {
+async fn granted_write_without_grant_evidence_settles_lost_and_is_not_replaced() {
     let (_root, orch) = super::super::tests::row_fixture().await;
     let id = accepted(&orch, "missing-grant", WriteLanePhase::Fixer).await;
     orch.db.local.execute("UPDATE check_requests SET state='running',request_id='missing-physical',executor='offline-host' WHERE id=?1",
         (id.clone(),)).await.unwrap();
-    drive_inner(&orch, orch.db.local.clone(), &id, None)
-        .await
-        .unwrap_err();
+    drive_to_completion(&orch, &id).await;
+    assert_eq!(drive_passes_for_test(&id), 1);
     let row = load_request_by_id(&orch.db.local, &id)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(row.state, "running");
+    assert_eq!(row.state, "lost");
+    let evidence = row.evidence.unwrap();
+    assert!(
+        evidence.contains("no grant was recorded") && evidence.contains("missing-physical"),
+        "{evidence}"
+    );
     assert!(context(&orch.db.local, &id)
         .await
         .unwrap()
@@ -512,6 +519,98 @@ async fn granted_write_without_grant_evidence_is_not_replaced_or_declared_lost()
             .unwrap(),
         1
     );
+}
+
+/// A row bound to a lane that does not run its suite (a sibling's) holds no
+/// grant of its own. It settles lost naming the lane it was bound to, rather
+/// than answering with that lane's fate or retrying a lookup that cannot
+/// find its suite.
+#[tokio::test]
+async fn a_write_row_bound_to_another_suites_lane_settles_lost() {
+    let (_root, orch) = super::super::tests::row_fixture().await;
+    let id = accepted(&orch, "cross-wired", WriteLanePhase::Verifier).await;
+    let sibling = crate::storage::check_lane_adoptions::Claim {
+        request_id: "sibling-physical".into(),
+        check_names: vec!["git-init-branch".into()],
+        consumer: "write".into(),
+        consumer_ref: "sibling-request".into(),
+        state: "cancelled".into(),
+        evidence: Some("cancelled by restart".into()),
+        ..lane()
+    };
+    crate::storage::check_lane_adoptions::insert(&orch.db.local, &sibling)
+        .await
+        .unwrap();
+    orch.db
+        .local
+        .execute(
+            "UPDATE check_requests SET state='running',request_id='sibling-physical',executor='host' WHERE id=?1",
+            (id.clone(),),
+        )
+        .await
+        .unwrap();
+    drive_to_completion(&orch, &id).await;
+    assert_eq!(drive_passes_for_test(&id), 1);
+    let row = load_request_by_id(&orch.db.local, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.state, "lost");
+    let evidence = row.evidence.unwrap();
+    assert!(
+        evidence.contains("sibling-physical")
+            && evidence.contains("git-init-branch")
+            && evidence.contains("not fix"),
+        "{evidence}"
+    );
+}
+
+/// A write wave's lanes share one status board. A lane still queued must
+/// record its own phase and its own fleet request on its row, never the
+/// `running` phase, machine or request of a sibling lane that a machine has
+/// claimed: that is how a row came to read granted with no grant of its own.
+#[tokio::test]
+async fn a_queued_lane_records_its_own_progress_not_a_running_siblings() {
+    use crate::execution::checks::{CheckPhaseStatus, CheckStatusBoard};
+    let (_root, orch) = super::super::tests::row_fixture().await;
+    let id = accepted(&orch, "own-lane", WriteLanePhase::Verifier).await;
+    let plan = request().item.recording_plan.unwrap().plan;
+    let sibling_plan = crate::execution::selection::CheckPlan {
+        name: "git-init-branch".into(),
+        ..plan.clone()
+    };
+    let board = CheckStatusBoard::for_write_wave(
+        &[(sibling_plan, "input".into()), (plan, "input".into())],
+        Arc::new(|_, _| {}),
+    );
+    let sibling = board.for_lane(0);
+    let mut own = board.for_lane(1);
+    let (progress, writer) = progress_writer(orch.db.local.clone(), id.clone());
+    report_progress(&mut own, progress);
+
+    own.note_request("own-physical");
+    sibling.note_request("sibling-physical");
+    sibling.show_phase(CheckPhaseStatus {
+        phase: Some("running".into()),
+        executor: Some("bbs".into()),
+        ..Default::default()
+    });
+    sibling.transition(0, "running", None);
+    own.set_phase(
+        Some("queued"),
+        Some("queued"),
+        Some("waiting for check capacity".into()),
+    );
+    drop(own);
+    writer.await.unwrap();
+
+    let row = load_request_by_id(&orch.db.local, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.state, "queued");
+    assert_eq!(row.request_id.as_deref(), Some("own-physical"));
+    assert_eq!(row.executor, None);
 }
 
 #[tokio::test]
@@ -733,17 +832,27 @@ async fn a_refused_delivery_ends_the_request_instead_of_retrying_it() {
     assert_eq!(drive_passes_for_test(&id), 2);
 }
 
-/// An error a later pass may outlive (here, a granted row whose grant
-/// evidence is not yet known) is retried, and the driver finishes on the pass
-/// that succeeds.
+/// An error a later pass may outlive (here, a context the store cannot read
+/// yet) is retried, its reason stored once, and the driver finishes on the
+/// pass that succeeds.
 #[tokio::test]
 async fn a_transient_error_is_retried_until_a_pass_succeeds() {
     let (_root, orch) = super::super::tests::row_fixture().await;
     let id = accepted(&orch, "transient-driver", WriteLanePhase::Fixer).await;
+    let readable = orch
+        .db
+        .local
+        .query_text(
+            "SELECT context_json FROM check_requests WHERE id=?1",
+            (id.clone(),),
+        )
+        .await
+        .unwrap()
+        .unwrap();
     orch.db
         .local
         .execute(
-            "UPDATE check_requests SET state='running',request_id='unlearned-physical' WHERE id=?1",
+            "UPDATE check_requests SET context_json='{\"write_lane\":0}' WHERE id=?1",
             (id.clone(),),
         )
         .await
@@ -758,12 +867,19 @@ async fn a_transient_error_is_retried_until_a_pass_succeeds() {
         settled.changed().await.unwrap();
     }
     assert!(!driver.is_finished(), "a transient error ended the driver");
-    // What it waited to learn arrives: no grant, and a cancel.
+    let waiting = load_request_by_id(&orch.db.local, &id)
+        .await
+        .unwrap()
+        .unwrap()
+        .waiting_to_learn
+        .unwrap();
+    assert!(waiting.contains("invalid durable write lane"), "{waiting}");
+    // The store reads again, and the request was cancelled meanwhile.
     orch.db
         .local
         .execute(
-            "UPDATE check_requests SET state='accepted',cancel_requested_by='operator' WHERE id=?1",
-            (id.clone(),),
+            "UPDATE check_requests SET context_json=?2,cancel_requested_by='operator' WHERE id=?1",
+            (id.clone(), readable),
         )
         .await
         .unwrap();

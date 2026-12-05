@@ -637,6 +637,28 @@ pub(super) async fn rearm(orch: &Orchestrator, db: &Arc<LocalDb>, row: &CheckReq
     }
 }
 
+/// Why a row that reads granted can never hear from a lane of its own.
+fn unbacked_grant_evidence(
+    row: &CheckRequestRow,
+    foreign: Option<&crate::storage::check_lane_adoptions::Claim>,
+) -> String {
+    match foreign {
+        Some(claim) => format!(
+            "the request was bound to lane {} attempt {} on {}, which runs {} and not {}; no lane of this request recorded a grant, so none will report its verdict",
+            claim.request_id,
+            claim.attempt_id,
+            claim.machine,
+            claim.check_names.join(", "),
+            row.suite,
+        ),
+        None => format!(
+            "the row reads {} but no grant was recorded for it (fleet request {}); no lane will report its verdict, and none is placed in its stead",
+            row.state,
+            row.request_id.as_deref().unwrap_or("never named"),
+        ),
+    }
+}
+
 async fn claim_for(
     orch: &Orchestrator,
     row: &CheckRequestRow,
@@ -676,16 +698,20 @@ pub(crate) fn drive_passes_for_test(id: &str) -> usize {
 
 /// Drives one write request until a pass finishes. A pass that ends in an
 /// error is retried: every error it returns is one the same pass may outlive
-/// (a store that did not commit, a lane still running, evidence not yet
-/// learned). A delivery the fleet refuses is not such an error: it is kept on
-/// the request as its terminal delivery outcome and the pass finishes
-/// ([`deliver_checkpointed`]).
+/// (a store that did not commit, a lane still running). A condition no retry
+/// changes is not such an error: a delivery the fleet refuses is kept on the
+/// request as its terminal delivery outcome ([`deliver_checkpointed`]), and a
+/// row that reads granted with no grant of its own settles lost.
+///
+/// A retained reason is logged and stored once, when it first appears or
+/// changes, not on every pass.
 pub(super) async fn drive(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
     id: &str,
     live: Option<Box<PlannedCheckRequest>>,
 ) {
+    let mut retained: Option<String> = None;
     loop {
         #[cfg(test)]
         {
@@ -698,9 +724,14 @@ pub(super) async fn drive(
         match drive_inner(orch, db.clone(), id, live.clone()).await {
             Ok(()) => return,
             Err(error) => {
-                log::error!("write request {id}: {error}; durable custody retained for retry");
-                let _=db.execute("UPDATE check_requests SET waiting_to_learn=?2 WHERE id=?1 AND state IN ('accepted','queued','granted','running')",
-                    (id.to_string(),error)).await;
+                if retained.as_deref() == Some(error.as_str()) {
+                    log::debug!("write request {id}: still retained for retry: {error}");
+                } else {
+                    log::warn!("write request {id}: {error}; durable custody retained for retry every {:?}", crate::fleet::RETAINED_RESULT_RETRY);
+                    let _=db.execute("UPDATE check_requests SET waiting_to_learn=?2 WHERE id=?1 AND state IN ('accepted','queued','granted','running')",
+                        (id.to_string(),error.clone())).await;
+                    retained = Some(error);
+                }
                 SETTLED.send_modify(|g| *g += 1);
                 if orch.fleet.runner_stopping_since().is_some() {
                     return;
@@ -760,7 +791,13 @@ async fn drive_inner(
     request.owner.project_id = row.project_id.clone();
     request.owner.job_id = row.subject_job_id.clone();
     if c.returned.is_none() {
-        let outcome = match claim_for(orch, &row).await? {
+        // A claim whose lane does not run this suite is a sibling's lane the
+        // row was mistakenly bound to: it is no grant of this request's.
+        let (claim, foreign) = match claim_for(orch, &row).await? {
+            Some(claim) if !claim.check_names.contains(&row.suite) => (None, Some(claim)),
+            claim => (claim, None),
+        };
+        let outcome = match claim {
             Some(claim) if claim.state == "lost" || claim.state == "cancelled" => {
                 let evidence = claim
                     .evidence
@@ -846,8 +883,14 @@ async fn drive_inner(
                 }
             }
             None => {
+                // A grant and its waiter are written together, so a row that
+                // reads granted with neither has nothing left to learn: no lane
+                // of its own will report. It is not replaced either, because a
+                // lane it did start could have returned a delta.
                 if matches!(row.state.as_str(), "running" | "granted") {
-                    return Err("the row reports a granted write execution but its grant evidence is unavailable; waiting to learn, not placing a replacement".into());
+                    let evidence = unbacked_grant_evidence(&row, foreign.as_ref());
+                    settle(orch, &db, &row, CheckRequestAnswer::Lost { evidence }).await;
+                    return Ok(());
                 }
                 // Only absence of any durable grant permits execution again.
                 if let Some(by) = &row.cancel_requested_by {
@@ -1191,16 +1234,7 @@ async fn submit_with_progress(
             Arc::new(|_, _| {}),
         )
     });
-    let previous = board.notify.clone();
-    let request_cell = board.request.clone();
-    board.notify = Arc::new(move |checks, phase| {
-        progress(super::super::manual::manual_progress_update(
-            &checks,
-            phase.clone(),
-            request_cell.lock().unwrap().clone(),
-        ));
-        previous(checks, phase);
-    });
+    report_progress(&mut board, progress);
     request.status_board = Some(board);
     let result = match phase {
         WriteLanePhase::Verifier => super::super::submit_planned_check(orch, request).await,
@@ -1208,6 +1242,28 @@ async fn submit_with_progress(
     };
     let _ = writer.await;
     result
+}
+
+/// Route `board`'s snapshots to this request's row as well as to the sink it
+/// already had. The row hears its own lane only: the phase and fleet request
+/// a write wave's sibling lanes report are theirs, and a row that took them
+/// would read `running` with no grant of its own, or name a sibling's lane.
+fn report_progress(
+    board: &mut super::super::CheckStatusBoard,
+    progress: super::super::manual::ManualCheckProgress,
+) {
+    let previous = board.notify.clone();
+    let request_cell = board.request.clone();
+    let own = board.own_report();
+    board.notify = Arc::new(move |checks, phase| {
+        let (own_checks, own_phase) = own(checks.clone(), phase.clone());
+        progress(super::super::manual::manual_progress_update(
+            &own_checks,
+            own_phase,
+            request_cell.lock().unwrap().clone(),
+        ));
+        previous(checks, phase);
+    });
 }
 
 #[cfg(test)]
