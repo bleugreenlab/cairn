@@ -10621,6 +10621,13 @@ pub struct LearnedResourceEstimate {
 /// checked, so both peers still admit exactly the same work; the runner's
 /// refusal text names the figure that was short. No wire shape changes.
 ///
+/// cairn/8310 does not move the number. It only makes cairn/8261's engine
+/// sampling compile on Windows: the unsupported-platform sample builds its two
+/// unavailable measurements separately, and container discovery's refresh is
+/// gated off Windows like the spawn-program resolver it calls, and the
+/// Windows operator-environment overlay names its element type. No frame,
+/// variant, field or serialized value changes.
+///
 /// Version 190 (cairn/8244) gives a [`ProcessBatchItem`] a defaulted
 /// `environment` ([`ProcessEnvironment`]) and its outcome an
 /// `operatorEnvironment` naming the variables passed. The runner sets
