@@ -170,6 +170,7 @@ fn push(key: &str, content_ref: &str) -> Push {
         key: key.into(),
         created_at: 1,
         delivered_event_id: None,
+        generation: 1,
     }
 }
 

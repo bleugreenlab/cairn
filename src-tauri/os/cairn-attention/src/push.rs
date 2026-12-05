@@ -8,10 +8,12 @@
 //! `boundary` (`event`/`turn`), and a `key` for supersession.
 //!
 //! Supersession is by `(recipient, key)` among *undelivered* rows: a newer push
-//! with the same key replaces an older undelivered one in place ([`push`]). A
-//! push is **delivered** the instant a durable event carries it, recorded by
-//! stamping `delivered_event_id` ([`stamp_delivered`], first-writer-wins under
-//! the NULL guard). A delivered row leaves the partial unique index, so a later
+//! with the same key replaces an older undelivered one in place ([`push`]),
+//! keeping its id and incrementing its `generation`. A push is **delivered**
+//! the instant a durable event carries it, recorded by stamping
+//! `delivered_event_id` ([`stamp_delivered_conn`], first-writer-wins under the
+//! NULL guard, and only at the generation that was rendered: see
+//! [`PushReceipt`]). A delivered row leaves the partial unique index, so a later
 //! same-key push starts a fresh row.
 //!
 //! At drain a push is skipped if its referent already resolved
@@ -267,6 +269,34 @@ pub struct Push {
     pub created_at: i64,
     /// `None` = undelivered. When set, the durable event that sealed delivery.
     pub delivered_event_id: Option<String>,
+    /// 1 on insert, incremented by every in-place supersession. The content a
+    /// reader rendered is the content of this generation; see [`PushReceipt`].
+    pub generation: i64,
+}
+
+/// What a delivery rendered: a push row, and the generation of it that was read.
+///
+/// A same-key push supersedes an undelivered row in place, keeping its id and
+/// bumping `generation`, so an id alone cannot say whether the row still holds
+/// what a drainer showed the agent. The delivery stamp is guarded on the pair:
+/// a row that moved on after it was read is left pending, carrying the newer
+/// content to the next drain, rather than sealed as delivered with text no
+/// agent saw. The id stays stable because callers hold it and because it is
+/// the coalescing identity; the generation answers the separate receipt
+/// question.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PushReceipt {
+    pub id: String,
+    pub generation: i64,
+}
+
+impl From<&Push> for PushReceipt {
+    fn from(push: &Push) -> Self {
+        Self {
+            id: push.id.clone(),
+            generation: push.generation,
+        }
+    }
 }
 
 pub fn now_ts() -> i64 {
@@ -277,7 +307,7 @@ fn push_from_row(row: &cairn_db::turso::Row) -> DbResult<Push> {
     push_from_row_offset(row, 0)
 }
 
-/// [`push_from_row`] for a query that selects the push's eight columns starting
+/// [`push_from_row`] for a query that selects the push's nine columns starting
 /// at `base` rather than at zero — the retirement backfill selects `rowid`
 /// first, because its keyset walk needs it.
 pub fn push_from_row_offset(row: &cairn_db::turso::Row, base: usize) -> DbResult<Push> {
@@ -294,6 +324,7 @@ pub fn push_from_row_offset(row: &cairn_db::turso::Row, base: usize) -> DbResult
         key: row.text(base + 5)?,
         created_at: row.i64(base + 6)?,
         delivered_event_id: row.opt_text(base + 7)?,
+        generation: row.i64(base + 8)?,
     })
 }
 
@@ -692,11 +723,14 @@ pub async fn push_fingerprinted_conn(
     // transaction so the update-then-insert is atomic; the partial unique
     // index on (recipient, key) WHERE delivered_event_id IS NULL guards
     // against a concurrent double-insert. (An ON CONFLICT upsert keyed on
-    // that partial index isn't accepted by the Turso SQL parser.)
+    // that partial index isn't accepted by the Turso SQL parser.) The bumped
+    // generation is what tells a drainer that rendered the old content not to
+    // stamp this row (see `PushReceipt`).
     let updated = conn
         .execute(
             "UPDATE attention_pushes
-                     SET content_ref=?1, wake=?2, boundary=?3, created_at=?4, fingerprint=?5
+                     SET content_ref=?1, wake=?2, boundary=?3, created_at=?4, fingerprint=?5,
+                         generation=generation + 1
                      WHERE recipient=?6 AND key=?7
                        AND delivered_event_id IS NULL AND retired_at IS NULL",
             params![
@@ -805,7 +839,7 @@ pub async fn list_pending(db: &LocalDb, recipient: &str) -> DbResult<Vec<Push>> 
             let mut rows = conn
                 .query(
                     format!(
-                        "SELECT p.id, p.recipient, p.content_ref, p.wake, p.boundary, p.key, p.created_at, p.delivered_event_id
+                        "SELECT p.id, p.recipient, p.content_ref, p.wake, p.boundary, p.key, p.created_at, p.delivered_event_id, p.generation
                      FROM attention_pushes p
                      WHERE p.recipient=?1 AND p.delivered_event_id IS NULL AND p.retired_at IS NULL
                      {PENDING_DRAIN_ORDER}"
@@ -839,7 +873,7 @@ pub async fn pending_at_boundary(
             let mut rows = conn
                 .query(
                     format!(
-                        "SELECT p.id, p.recipient, p.content_ref, p.wake, p.boundary, p.key, p.created_at, p.delivered_event_id
+                        "SELECT p.id, p.recipient, p.content_ref, p.wake, p.boundary, p.key, p.created_at, p.delivered_event_id, p.generation
                      FROM attention_pushes p
                      WHERE p.recipient=?1 AND p.delivered_event_id IS NULL AND p.retired_at IS NULL
                        AND p.boundary=?2
@@ -894,18 +928,11 @@ async fn retain_live(db: &LocalDb, pushes: Vec<Push>) -> DbResult<Vec<Push>> {
 /// **Losing is correct.** Classification happens outside the write transaction,
 /// so between deciding and writing, the row may have been delivered or
 /// superseded in place by a fresh push carrying new content. Each update is
-/// therefore guarded on the row still being pending AND still being the row that
-/// was classified: `content_ref` is the resolver's actual input, and `created_at`
-/// is rewritten by every supersession. If either moved, this update matches
-/// nothing, the row stays pending, and the next drain reclassifies whatever is
-/// there now. A delivery or a supersession always wins over a retirement.
-///
-/// (`created_at` has second precision, so a supersession landing in the same
-/// second with an identical `content_ref` can slip past the guard. That case
-/// retires a row naming the same referent with the same content as the one that
-/// was classified terminal, which is the conclusion the resolver would reach
-/// again anyway; a genuinely changed source state changes the fingerprint and
-/// inserts a fresh row rather than superseding.)
+/// therefore guarded on the row still being pending AND still being the
+/// generation that was classified, the same guard the delivery stamp uses
+/// ([`PushReceipt`]). If it moved, this update matches nothing, the row stays
+/// pending, and the next drain reclassifies whatever is there now. A delivery or
+/// a supersession always wins over a retirement.
 pub async fn retire_terminal(
     db: &LocalDb,
     pushes: &[Push],
@@ -939,18 +966,13 @@ pub async fn retire_resolved(
         RetirementScope::PendingOnly => "AND delivered_event_id IS NULL",
         RetirementScope::IncludingDelivered => "",
     };
-    let doomed: Vec<(String, String, i64, &'static str)> = pushes
+    let doomed: Vec<(String, i64, &'static str)> = pushes
         .iter()
         .zip(verdicts)
         .filter_map(|(push, verdict)| {
-            verdict.retirement_reason().map(|reason| {
-                (
-                    push.id.clone(),
-                    push.content_ref.clone(),
-                    push.created_at,
-                    reason.as_str(),
-                )
-            })
+            verdict
+                .retirement_reason()
+                .map(|reason| (push.id.clone(), push.generation, reason.as_str()))
         })
         .collect();
     if doomed.is_empty() {
@@ -965,15 +987,12 @@ pub async fn retire_resolved(
                 "UPDATE attention_pushes
                     SET retired_at=?1, retirement_reason=?2
                   WHERE id=?3 {delivered_guard} AND retired_at IS NULL
-                    AND content_ref=?4 AND created_at=?5"
+                    AND generation=?4"
             );
             let mut retired = 0usize;
-            for (id, content_ref, created_at, reason) in &doomed {
+            for (id, generation, reason) in &doomed {
                 let affected = conn
-                    .execute(
-                        &sql,
-                        params![now, *reason, id.as_str(), content_ref.as_str(), *created_at],
-                    )
+                    .execute(&sql, params![now, *reason, id.as_str(), *generation])
                     .await?;
                 retired += affected as usize;
             }
@@ -1091,11 +1110,13 @@ pub async fn delete_pending_by_id(db: &LocalDb, id: &str) -> DbResult<()> {
     .await
 }
 
-/// Stamp each push as delivered by `event_id`, first-writer-wins: the
-/// `delivered_event_id IS NULL` guard makes a duplicate stamp a no-op. Returns
-/// the number of rows newly stamped. This is the standalone form; delivery sites
-/// call [`stamp_delivered_conn`] inside the carrying event's own transaction so
-/// event and stamp commit together.
+/// Stamp each push's **current** generation delivered by `event_id`,
+/// first-writer-wins. Returns the number of rows newly stamped.
+///
+/// This is the standalone form for a caller that rendered nothing it must hold
+/// the row to, so there is no read generation to guard on. A delivery site that
+/// rendered a push calls [`stamp_delivered_conn`] with the [`PushReceipt`] it
+/// rendered, inside the carrying event's own transaction.
 pub async fn stamp_delivered(db: &LocalDb, push_ids: &[String], event_id: &str) -> DbResult<usize> {
     if push_ids.is_empty() {
         return Ok(0);
@@ -1105,9 +1126,36 @@ pub async fn stamp_delivered(db: &LocalDb, push_ids: &[String], event_id: &str) 
     db.write(|conn| {
         let push_ids = push_ids.clone();
         let event_id = event_id.clone();
-        Box::pin(async move { stamp_delivered_conn(conn, &push_ids, &event_id).await })
+        Box::pin(async move {
+            let receipts = current_receipts_conn(conn, &push_ids).await?;
+            stamp_delivered_conn(conn, &receipts, &event_id).await
+        })
     })
     .await
+}
+
+/// The receipt for each push's current generation, skipping ids with no row.
+/// For a caller that holds only ids and renders nothing from them.
+pub async fn current_receipts_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    push_ids: &[String],
+) -> DbResult<Vec<PushReceipt>> {
+    let mut receipts = Vec::with_capacity(push_ids.len());
+    for id in push_ids {
+        let mut rows = conn
+            .query(
+                "SELECT generation FROM attention_pushes WHERE id=?1",
+                params![id.as_str()],
+            )
+            .await?;
+        if let Some(row) = rows.next().await? {
+            receipts.push(PushReceipt {
+                id: id.clone(),
+                generation: row.i64(0)?,
+            });
+        }
+    }
+    Ok(receipts)
 }
 
 /// Stamp pushes delivered **inside an existing transaction** — the load-bearing
@@ -1117,18 +1165,25 @@ pub async fn stamp_delivered(db: &LocalDb, push_ids: &[String], event_id: &str) 
 /// push redelivers. First-writer-wins under the `delivered_event_id IS NULL`
 /// guard makes a duplicate stamp a no-op. Returns the number of rows newly
 /// stamped.
+///
+/// Each stamp is also guarded on the generation the caller rendered. A row
+/// superseded since it was read is not stamped: the agent received the older
+/// text, and the newer generation stays pending to ride the next drain. Sealing
+/// it would spend a fact no agent saw, the silent never-wakes failure
+/// (CAIRN-2410) arriving through supersession.
 pub async fn stamp_delivered_conn(
     conn: &cairn_db::storage::TrackedConnection,
-    push_ids: &[String],
+    receipts: &[PushReceipt],
     event_id: &str,
 ) -> DbResult<usize> {
     let mut stamped = 0usize;
-    for id in push_ids {
+    for receipt in receipts {
         let affected = conn
             .execute(
                 "UPDATE attention_pushes SET delivered_event_id=?1
-                 WHERE id=?2 AND delivered_event_id IS NULL AND retired_at IS NULL",
-                params![event_id, id.as_str()],
+                 WHERE id=?2 AND generation=?3
+                   AND delivered_event_id IS NULL AND retired_at IS NULL",
+                params![event_id, receipt.id.as_str(), receipt.generation],
             )
             .await?;
         stamped += affected as usize;
@@ -1168,13 +1223,8 @@ pub async fn revert_delivery(db: &LocalDb, carrying_event_id: &str) -> DbResult<
     db.write(|conn| {
         let event_id = event_id.clone();
         Box::pin(async move {
-            let restored = conn
-                .execute(
-                    "UPDATE attention_pushes SET delivered_event_id=NULL
-                     WHERE delivered_event_id=?1",
-                    params![event_id.as_str()],
-                )
-                .await? as usize;
+            let restored =
+                return_to_pending_conn(conn, "delivered_event_id = ?1", event_id.as_str()).await?;
             let previous =
                 cairn_db::storage::skyline_watermarks::snapshot_event(conn, &event_id).await?;
             let _ =
@@ -1238,15 +1288,14 @@ pub async fn revert_turn_deliveries_conn(
     if delivery == TurnDelivery::Unknown && turn_run_went_live(conn, turn_id).await? {
         return Ok(0);
     }
-    let restored = conn
-        .execute(
-            "UPDATE attention_pushes SET delivered_event_id = NULL
-             WHERE delivered_event_id IN (
-               SELECT id FROM events WHERE turn_id = ?1 AND event_type = 'attention:briefing'
-             )",
-            params![turn_id],
-        )
-        .await? as usize;
+    let restored = return_to_pending_conn(
+        conn,
+        "delivered_event_id IN (
+           SELECT id FROM events WHERE turn_id = ?1 AND event_type = 'attention:briefing'
+         )",
+        turn_id,
+    )
+    .await?;
     let mut snapshots = Vec::new();
     {
         let mut rows = conn
@@ -1276,6 +1325,73 @@ pub async fn revert_turn_deliveries_conn(
     .await?;
     for snapshot in snapshots {
         cairn_db::storage::skyline_watermarks::record_event_delete(conn, &snapshot).await?;
+    }
+    Ok(restored)
+}
+
+/// Put back on the pending queue every push whose stamp `stamped_by` (a
+/// predicate over `?1`) selects, inside the reverting write. Returns how many
+/// went back to pending.
+///
+/// A delivered row has left the supersede index, so a newer push for the same
+/// key may have started a fresh pending row since the stamp. Clearing this
+/// row's stamp would then put two pending rows on one `(recipient, key)`, the
+/// index would refuse it, and the whole revert would fail, leaving every other
+/// push in the briefing stamped and unseen. Instead the reverted row is
+/// deleted: the newer pending row already carries the current fact for that
+/// key, which is the state an in-place supersession of the never-seen row
+/// would have produced, content and fingerprint alike. It is not retired,
+/// because retirement records a referent resolved for good, and this one is
+/// not. Rows are taken newest first, so when one turn carried two briefings
+/// for the same key, the newer row is the one that survives.
+async fn return_to_pending_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    stamped_by: &str,
+    bind: &str,
+) -> DbResult<usize> {
+    let mut stamped = Vec::new();
+    {
+        let mut rows = conn
+            .query(
+                &format!(
+                    "SELECT id, recipient, \"key\", retired_at IS NOT NULL FROM attention_pushes
+                      WHERE {stamped_by} ORDER BY rowid DESC"
+                ),
+                params![bind],
+            )
+            .await?;
+        while let Some(row) = rows.next().await? {
+            stamped.push((row.text(0)?, row.text(1)?, row.text(2)?, row.i64(3)? != 0));
+        }
+    }
+    let mut restored = 0usize;
+    for (id, recipient, key, retired) in stamped {
+        let superseded = !retired && {
+            let mut pending = conn
+                .query(
+                    "SELECT 1 FROM attention_pushes
+                      WHERE recipient = ?1 AND \"key\" = ?2
+                        AND delivered_event_id IS NULL AND retired_at IS NULL
+                      LIMIT 1",
+                    params![recipient.as_str(), key.as_str()],
+                )
+                .await?;
+            pending.next().await?.is_some()
+        };
+        if superseded {
+            conn.execute(
+                "DELETE FROM attention_pushes WHERE id = ?1",
+                params![id.as_str()],
+            )
+            .await?;
+        } else {
+            restored += conn
+                .execute(
+                    "UPDATE attention_pushes SET delivered_event_id = NULL WHERE id = ?1",
+                    params![id.as_str()],
+                )
+                .await? as usize;
+        }
     }
     Ok(restored)
 }
@@ -2919,6 +3035,7 @@ mod tests {
             key: key.into(),
             created_at: 1,
             delivered_event_id: None,
+            generation: 1,
         }
     }
 
@@ -3526,6 +3643,98 @@ mod tests {
         );
 
         assert_eq!(delivered_event(&db, &id).await, None);
+        assert!(!event_exists(&db, "brief-q").await);
+    }
+
+    /// A resume stamped P and Q; a newer push for P's key then started a fresh
+    /// pending row P2; the launch failed. The revert must not collide with the
+    /// supersede index: P gives way to P2, Q returns to pending, the briefing
+    /// is removed, and nothing errors.
+    #[tokio::test]
+    async fn a_revert_gives_way_to_a_newer_pending_push_on_the_same_key() {
+        let db = migrated_db().await;
+        seed(&db).await;
+        async fn push_on(db: &LocalDb, key: &str, content_ref: &str) -> String {
+            push(db, "watcher", content_ref, Wake::Wake, Boundary::Event, key)
+                .await
+                .unwrap()
+                .0
+        }
+        let p = push_on(&db, "resolved:cairn://p/proj/2", "old").await;
+        let q = push_on(&db, "resolved:cairn://p/proj/3", "other").await;
+        db.execute(
+            "INSERT INTO events(id, run_id, sequence, timestamp, event_type, data, created_at)
+             VALUES('brief-x','run-1',1,1,'attention:briefing','{}',1)",
+            (),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            stamp_delivered(&db, &[p.clone(), q.clone()], "brief-x")
+                .await
+                .unwrap(),
+            2
+        );
+        let p2 = push_on(&db, "resolved:cairn://p/proj/2", "new").await;
+        assert_ne!(p2, p, "a delivered row is not superseded in place");
+
+        assert_eq!(revert_delivery(&db, "brief-x").await.unwrap(), 1);
+
+        let pending: Vec<(String, String)> = list_pending(&db, "watcher")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|push| (push.id, push.content_ref))
+            .collect();
+        assert_eq!(pending.len(), 2);
+        assert!(pending.contains(&(q, "other".into())));
+        assert!(pending.contains(&(p2, "new".into())));
+        assert!(
+            db.query_opt_text("SELECT id FROM attention_pushes WHERE id=?1", (p,))
+                .await
+                .unwrap()
+                .is_none(),
+            "the never-seen older row gives way to the newer one"
+        );
+        assert!(!event_exists(&db, "brief-x").await);
+    }
+
+    /// The turn-keyed revert shares the rule.
+    #[tokio::test]
+    async fn a_turn_revert_gives_way_to_a_newer_pending_push_on_the_same_key() {
+        let db = migrated_db().await;
+        seed(&db).await;
+        let id = deliver_on_queued_turn(&db).await;
+        let (content_ref, key) = db
+            .query_one(
+                "SELECT content_ref, key FROM attention_pushes WHERE id=?1",
+                (id.clone(),),
+                |row| Ok((row.text(0)?, row.text(1)?)),
+            )
+            .await
+            .unwrap();
+        let (newer, _) = push(
+            &db,
+            "watcher",
+            &content_ref,
+            Wake::Wake,
+            Boundary::Event,
+            &key,
+        )
+        .await
+        .unwrap();
+        assert_ne!(newer, id);
+
+        assert_eq!(
+            revert_turn_deliveries(&db, "turn-q", TurnDelivery::NeverSent)
+                .await
+                .unwrap(),
+            0
+        );
+
+        let pending = list_pending(&db, "watcher").await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, newer);
         assert!(!event_exists(&db, "brief-q").await);
     }
 
@@ -4704,7 +4913,8 @@ mod tests {
                     (),
                 )
                 .await?;
-                let n = stamp_delivered_conn(conn, std::slice::from_ref(&pid), "carry-direct").await?;
+                let receipt = PushReceipt { id: pid, generation: 1 };
+                let n = stamp_delivered_conn(conn, &[receipt], "carry-direct").await?;
                 assert_eq!(n, 1);
                 Ok::<(), DbError>(())
             })
@@ -4754,7 +4964,8 @@ mod tests {
                     (),
                 )
                 .await?;
-                let n = stamp_delivered_conn(conn, std::slice::from_ref(&pid), "carry-1").await?;
+                let receipt = PushReceipt { id: pid, generation: 1 };
+                let n = stamp_delivered_conn(conn, &[receipt], "carry-1").await?;
                 assert_eq!(n, 1);
                 Ok::<(), DbError>(())
             })
@@ -4798,7 +5009,8 @@ mod tests {
                         (),
                     )
                     .await?;
-                    stamp_delivered_conn(conn, std::slice::from_ref(&pid), "carry-x").await?;
+                    let receipt = PushReceipt { id: pid, generation: 1 };
+                    stamp_delivered_conn(conn, &[receipt], "carry-x").await?;
                     Err::<(), DbError>(DbError::Row("forced rollback".into()))
                 })
             })
@@ -4885,7 +5097,8 @@ mod tests {
                     params![event_id.as_str(), seq],
                 )
                 .await?;
-                stamp_delivered_conn(conn, &push_ids, &event_id).await?;
+                let receipts = current_receipts_conn(conn, &push_ids).await?;
+                stamp_delivered_conn(conn, &receipts, &event_id).await?;
                 advance_read_cursors_conn(conn, &push_ids).await?;
                 Ok::<(), DbError>(())
             })

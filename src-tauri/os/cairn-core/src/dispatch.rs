@@ -2074,9 +2074,12 @@ async fn claim_pushes(
                 }
                 return;
             }
-            // Another delivery stamped one of them first and nothing was
-            // written: carry the ones still pending.
-            PushCarry::Lost => {
+            // Nothing was written: another delivery stamped one of them first,
+            // or one was superseded in place after it was rendered. Carry the
+            // ones still pending at the generation rendered here; a superseded
+            // push drops out of this claim, and its newer content rides the
+            // next drain.
+            PushCarry::Lost | PushCarry::Superseded => {
                 let Ok(still) = crate::orchestrator::attention_push::pending_deliverable_live(
                     &orch.db.local,
                     job_id,
@@ -2087,7 +2090,11 @@ async fn claim_pushes(
                     return;
                 };
                 let before = claim.len();
-                claim.retain(|(push, _, _)| still.iter().any(|live| live.id == push.id));
+                claim.retain(|(push, _, _)| {
+                    still
+                        .iter()
+                        .any(|live| live.id == push.id && live.generation == push.generation)
+                });
                 if claim.len() == before {
                     return;
                 }

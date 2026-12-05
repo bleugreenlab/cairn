@@ -470,7 +470,8 @@ pub async fn insert_system_direct_push_with_message_id_conn(
     let updated = if push_key.is_some() {
         conn.execute(
             "UPDATE attention_pushes
-                SET content_ref=?1, wake=?2, boundary=?3, created_at=?4, fingerprint=?5
+                SET content_ref=?1, wake=?2, boundary=?3, created_at=?4, fingerprint=?5,
+                    generation=generation + 1
               WHERE recipient=?6 AND key=?7
                 AND delivered_event_id IS NULL AND retired_at IS NULL",
             params![

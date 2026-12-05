@@ -285,6 +285,13 @@ async fn failed_push_insert_rolls_back_host_session_work_message_and_schedule_cu
     assert_eq!(*host.nudges.lock().unwrap(), 0);
 }
 
+fn receipt() -> push::PushReceipt {
+    push::PushReceipt {
+        id: "push".into(),
+        generation: 1,
+    }
+}
+
 #[tokio::test]
 async fn delivery_stamp_and_read_cursor_roll_back_together() {
     let db = migrated_test_db("attention-cursor.db").await;
@@ -298,7 +305,7 @@ async fn delivery_stamp_and_read_cursor_roll_back_together() {
     let result: DbResult<()> = db
         .write(|conn| {
             Box::pin(async move {
-                push::stamp_delivered_conn(conn, &["push".into()], "turn").await?;
+                push::stamp_delivered_conn(conn, &[receipt()], "turn").await?;
                 push::advance_read_cursors_conn(conn, &["push".into()]).await?;
                 Err(DbError::Internal("carrying event aborted".into()))
             })
@@ -312,7 +319,7 @@ async fn delivery_stamp_and_read_cursor_roll_back_together() {
     );
     db.write(|conn| {
         Box::pin(async move {
-            push::stamp_delivered_conn(conn, &["push".into()], "turn").await?;
+            push::stamp_delivered_conn(conn, &[receipt()], "turn").await?;
             push::advance_read_cursors_conn(conn, &["push".into()]).await
         })
     })

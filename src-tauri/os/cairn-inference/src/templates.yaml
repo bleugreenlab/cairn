@@ -99,46 +99,10 @@
     load stalls there, add --enforce-eager. On Strix Halo llama.cpp is usually
     the faster engine for one stream.
 
-# llama.cpp's server on Apple silicon through Metal, for GGUF weights, run
-# natively: upstream's macOS arm64 release build, which carries its Metal
-# library beside the binary.
-- id: llamacpp-metal
-  server: llamaCpp
-  family: apple
-  runtime: metal
-  arch: aarch64
-  formats: [gguf]
-  args: [-m, "{weights}", --alias, "{servedName}", --host, 0.0.0.0, --port, "{port}", -ngl, "999"]
-  notes: >-
-    Metal lets the GPU wire about 84% of the machine's memory on macOS 26 (a
-    128 GiB M4 Max reports 110100 MiB to `llama-server --list-devices`); a
-    model past that fails to load rather than paging. The server listens on
-    every interface as the executor's account, so if macOS's application
-    firewall is on it must allow llama-server once. This is the engine for an
-    embedding model on Apple, and for a vision model's image input (with its
-    projector), since MLX's server serves neither.
-
-# MLX on Apple silicon: mlx-lm's server, for the MLX quantizations
-# mlx-community publishes. The mlx-lm wheel from PyPI, installed by Cairn's uv
-# with its dependencies (mlx among them) resolved as PyPI stood on the pin's
-# resolvedBefore.
-- id: mlxlm-metal
-  server: mlxLm
-  family: apple
-  runtime: metal
-  arch: aarch64
-  formats: [mlx]
-  args: [--model, "{snapshot}", --host, 0.0.0.0, --port, "{port}"]
-  notes: >-
-    mlx_lm.server serves chat and text completions only: no embeddings and no
-    image input, which on Apple are llama.cpp's. It takes no context limit
-    and sizes its KV cache by each request; its default answer length is 512
-    tokens unless a request asks for more (--max-tokens changes it). Cairn
-    starts it through a launcher that loads the model before it listens and
-    answers to the served name, both of which the bare server does not do.
-    It has no API key or any other authentication: Cairn sends its
-    deployment key, and the server ignores it, so anyone who can reach its
-    port can use it.
+# Apple silicon runs local models on oMLX unless oMLX cannot serve the model
+# (tenet 1480), so omlx-metal leads the Apple templates: every list of the
+# templates serving a pool, and the source Cairn prefers on one, follows this
+# file's order.
 
 # oMLX on Apple silicon: a batching MLX server (continuous batching, paged
 # and SSD KV caches, Lightning MTP drafting) for the MLX and oQ
@@ -156,7 +120,14 @@
   formats: [mlx]
   args: [serve, --host, 0.0.0.0, --port, "{port}", --headless]
   notes: >-
-    Cairn starts it on a model folder whose one entry is the served name
+    The default engine on Apple silicon (tenet 1480): draft on it unless it
+    cannot serve the model. Beside chat and text completions it serves
+    vision-language models' image input, embeddings (/v1/embeddings),
+    reranking (/v1/rerank), speech-to-text (/v1/audio/transcriptions) and
+    typed decisions (/v1/systemone), where a chat model's answer is read out
+    as option-letter probabilities (PR #4552); see the endpoint and
+    supported-model tables at github.com/jundot/omlx. This template reads
+    MLX weights (mlx-community and oQ builds). Cairn starts it on a model folder whose one entry is the served name
     linked to the pinned snapshot, so the served name is one folder name
     (the repository's name without its owner), and on a base path of the
     deployment's own, never the account's ~/.omlx, whose settings pin that
@@ -198,3 +169,48 @@
     none of them: draft depth defaults to the DSpark block size (5), and
     there is no output-head quantization, so nothing here changes the
     shipped weights' output.
+
+# llama.cpp's server on Apple silicon through Metal, for GGUF weights, run
+# natively: upstream's macOS arm64 release build, which carries its Metal
+# library beside the binary.
+- id: llamacpp-metal
+  server: llamaCpp
+  family: apple
+  runtime: metal
+  arch: aarch64
+  formats: [gguf]
+  args: [-m, "{weights}", --alias, "{servedName}", --host, 0.0.0.0, --port, "{port}", -ngl, "999"]
+  notes: >-
+    On Apple silicon this is for a model oMLX cannot serve, such as one
+    published only as GGUF; oMLX (omlx-metal) is the default there, images
+    and embeddings included (tenet 1480). A vision model's image input needs
+    its projector, which the template wires as --mmproj. Metal lets the GPU
+    wire about 84% of the machine's memory on macOS 26 (a 128 GiB M4 Max
+    reports 110100 MiB to `llama-server --list-devices`); a model past that
+    fails to load rather than paging. The server listens on every interface
+    as the executor's account, so if macOS's application firewall is on it
+    must allow llama-server once.
+
+# MLX on Apple silicon: mlx-lm's server, for the MLX quantizations
+# mlx-community publishes. The mlx-lm wheel from PyPI, installed by Cairn's uv
+# with its dependencies (mlx among them) resolved as PyPI stood on the pin's
+# resolvedBefore.
+- id: mlxlm-metal
+  server: mlxLm
+  family: apple
+  runtime: metal
+  arch: aarch64
+  formats: [mlx]
+  args: [--model, "{snapshot}", --host, 0.0.0.0, --port, "{port}"]
+  notes: >-
+    On Apple silicon this is for an MLX model oMLX cannot serve; oMLX
+    (omlx-metal) reads the same weights and is the default (tenet 1480).
+    mlx_lm.server itself serves chat and text completions only, with no
+    embeddings and no image input. It takes no context limit
+    and sizes its KV cache by each request; its default answer length is 512
+    tokens unless a request asks for more (--max-tokens changes it). Cairn
+    starts it through a launcher that loads the model before it listens and
+    answers to the served name, both of which the bare server does not do.
+    It has no API key or any other authentication: Cairn sends its
+    deployment key, and the server ignores it, so anyone who can reach its
+    port can use it.

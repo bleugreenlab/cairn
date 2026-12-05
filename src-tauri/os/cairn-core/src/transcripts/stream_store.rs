@@ -86,23 +86,36 @@ pub fn finalize_stream_emit(
 /// or roll back together, so a crashed turn whose carrying event never landed
 /// redelivers its pushes. Used by the resume-path push drain in
 /// `continue_job_impl`; mirrors [`insert_event`] but threads the stamp.
+///
+/// The resume prompt is already built, so the event lands either way. A push
+/// superseded since it was rendered is simply not stamped: the agent read its
+/// older text, and the newer generation stays pending for the next drain.
 pub fn insert_event_stamping_pushes(
     db: Arc<LocalDb>,
     event: EventInsert,
-    push_ids: Vec<String>,
+    pushes: Vec<crate::orchestrator::attention_push::PushReceipt>,
 ) -> Result<bool, String> {
+    let push_ids: Vec<String> = pushes.iter().map(|push| push.id.clone()).collect();
     block_on_stream_db(async move {
         db.write(|conn| {
             let event = event.clone();
+            let pushes = pushes.clone();
             let push_ids = push_ids.clone();
             Box::pin(async move {
                 let count = insert_event_conn(conn, &event).await?;
                 if count > 0 {
                     record_read_tokens_if_applicable(conn, &event).await?;
-                    crate::orchestrator::attention_push::stamp_delivered_conn(
-                        conn, &push_ids, &event.id,
+                    let stamped = crate::orchestrator::attention_push::stamp_delivered_conn(
+                        conn, &pushes, &event.id,
                     )
                     .await?;
+                    if stamped < pushes.len() {
+                        log::info!(
+                            "resume briefing {} stamped {stamped} of {} pushes; the rest were superseded while rendering or already delivered",
+                            event.id,
+                            pushes.len()
+                        );
+                    }
                     // CAIRN-1894: advance each delivered catch-up push's read
                     // cursor in the same transaction, so the cursor and the
                     // delivery stamp commit or roll back together.

@@ -4464,14 +4464,15 @@ fn continue_job_launch_locked_inner(
         carrying_event_id: None,
     };
     if let Some(text) = &push_summary {
-        let push_ids: Vec<String> = drained_pushes.iter().map(|p| p.id.clone()).collect();
+        let receipts: Vec<crate::orchestrator::attention_push::PushReceipt> =
+            drained_pushes.iter().map(Into::into).collect();
         stamped_pushes.carrying_event_id = Some(
             crate::execution::jobs::snapshots::store_attention_push_event(
                 orch,
                 &run_id,
                 &session_id,
                 text,
-                &push_ids,
+                &receipts,
                 now,
                 Some(&turn_id),
             )?,

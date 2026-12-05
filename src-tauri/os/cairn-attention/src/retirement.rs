@@ -151,7 +151,7 @@ async fn next_batch(db: &LocalDb, cursor: i64, upper: i64) -> DbResult<Vec<(i64,
             let mut rows = conn
                 .query(
                     "SELECT rowid, id, recipient, content_ref, wake, boundary, key,
-                            created_at, delivered_event_id
+                            created_at, delivered_event_id, generation
                        FROM attention_pushes
                       WHERE rowid > ?1 AND rowid <= ?2
                         AND delivered_event_id IS NULL AND retired_at IS NULL

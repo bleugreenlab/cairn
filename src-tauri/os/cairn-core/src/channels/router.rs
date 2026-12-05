@@ -5106,7 +5106,8 @@ fn permission_ask_body(tool: &str, tool_input: &str, permission_uri: Option<&str
 /// The `ORDER BY` stays: newest-first is what keeps one gate per key, and the
 /// sorter now sees only review rows.
 const REVIEW_BACKLOG_SQL: &str = "SELECT ap.id, ap.recipient, ap.content_ref, ap.\"key\",
-                      ap.wake, ap.boundary, ap.created_at, ap.delivered_event_id
+                      ap.wake, ap.boundary, ap.created_at, ap.delivered_event_id,
+                      ap.generation
                FROM attention_pushes ap
               WHERE ap.retired_at IS NULL
                 AND ap.\"key\" >= 'review:' AND ap.\"key\" < 'review;'
@@ -5215,6 +5216,7 @@ async fn load_reviews(db: &LocalDb) -> Result<ReviewGates, String> {
                         boundary: Boundary::from_db(&row.text(5)?).unwrap_or(Boundary::Event),
                         created_at: row.i64(6)?,
                         delivered_event_id: row.opt_text(7)?,
+                        generation: row.i64(8)?,
                     });
                 }
                 Ok(out)

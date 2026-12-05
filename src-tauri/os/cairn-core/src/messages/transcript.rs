@@ -35,6 +35,11 @@ pub(crate) enum PushCarry {
     /// Another delivery stamped at least one of the pushes first, so nothing
     /// was written and the rest stay pending.
     Lost,
+    /// At least one push was superseded in place after it was rendered, so
+    /// nothing was written: the rendered text is no longer the row's content,
+    /// and stamping it would spend the newer generation unseen. Every push
+    /// stays pending, the superseded one at its newer generation.
+    Superseded,
     /// The write failed (logged) and every push stays pending.
     Failed,
 }
@@ -76,6 +81,8 @@ pub(crate) async fn insert_attention_push_events(
         crate::orchestrator::attention_push::push_event_content_json(pushes, resolved)
     });
     let push_ids: Vec<String> = pushes.iter().map(|p| p.id.clone()).collect();
+    let receipts: Vec<crate::orchestrator::attention_push::PushReceipt> =
+        pushes.iter().map(Into::into).collect();
     let transcript_event = TranscriptEvent {
         event_type: "attention:briefing".to_string(),
         session_id: session_id.map(|s| s.to_string()),
@@ -110,18 +117,24 @@ pub(crate) async fn insert_attention_push_events(
         "system:message",
         &data,
         now,
-        &push_ids,
+        &receipts,
     )
     .await
     {
-        Ok(Some(sequence)) => {
+        Ok(SystemEventInsert::Inserted(sequence)) => {
             crate::orchestrator::conflict_wake::consumed(orch, &db, &push_ids, &event_id).await;
             PushCarry::Carried(RecordedEvent {
                 id: event_id,
                 sequence,
             })
         }
-        Ok(None) => PushCarry::Lost,
+        Ok(SystemEventInsert::Spent) => PushCarry::Lost,
+        Ok(SystemEventInsert::Superseded) => {
+            log::info!(
+                "attention push superseded while rendering for run {run_id}; nothing stamped, the newer generation stays pending"
+            );
+            PushCarry::Superseded
+        }
         Err(error) => {
             log::warn!("Failed to insert attention push event: {}", error);
             PushCarry::Failed
@@ -559,7 +572,7 @@ pub(crate) async fn insert_queued_user_event(
     )
     .await
     {
-        Ok(sequence) => sequence.map(|sequence| RecordedEvent {
+        Ok(outcome) => outcome.sequence().map(|sequence| RecordedEvent {
             id: event_id,
             sequence,
         }),
@@ -634,7 +647,7 @@ pub(crate) async fn insert_side_channel_event(
     )
     .await
     {
-        Ok(sequence) => sequence.map(|sequence| RecordedEvent {
+        Ok(outcome) => outcome.sequence().map(|sequence| RecordedEvent {
             id: event_id,
             sequence,
         }),
@@ -759,10 +772,30 @@ fn insert_system_event_sync(
     Ok(())
 }
 
+/// What became of one [`insert_system_event`].
+enum SystemEventInsert {
+    /// The event landed at this sequence, and every carried push is stamped.
+    Inserted(i32),
+    /// A carried push was already delivered or retired by someone else.
+    Spent,
+    /// A carried push was superseded in place after it was rendered.
+    Superseded,
+}
+
+impl SystemEventInsert {
+    fn sequence(self) -> Option<i32> {
+        match self {
+            Self::Inserted(sequence) => Some(sequence),
+            Self::Spent | Self::Superseded => None,
+        }
+    }
+}
+
 /// Insert one event and return its sequence in the run. When it carries
-/// `push_ids`, each is stamped delivered by it in the same transaction, and
-/// `Ok(None)` means one of them was already delivered or retired by someone
-/// else, so nothing was written.
+/// pushes, each is stamped delivered by it in the same transaction, at the
+/// generation that was rendered. If any is already spent, or has moved on to a
+/// newer generation, nothing is written: the event exists to carry exactly what
+/// the agent is shown.
 #[allow(clippy::too_many_arguments)]
 async fn insert_system_event(
     db: &Arc<LocalDb>,
@@ -773,8 +806,8 @@ async fn insert_system_event(
     event_type: &str,
     data: &str,
     now: i32,
-    push_ids: &[String],
-) -> DbResult<Option<i32>> {
+    pushes: &[crate::orchestrator::attention_push::PushReceipt],
+) -> DbResult<SystemEventInsert> {
     let db_for_emit = db.clone();
     let run_id_for_emit = run_id.to_string();
     let session_id_for_emit = session_id.map(str::to_string);
@@ -788,34 +821,39 @@ async fn insert_system_event(
         now,
         None,
     );
-    let push_ids = push_ids.to_vec();
+    let pushes = pushes.to_vec();
 
-    let sequence = db
+    let outcome = db
         .write(|conn| {
             let event = event.clone();
-            let push_ids = push_ids.clone();
+            let pushes = pushes.clone();
             Box::pin(async move {
-                for id in &push_ids {
-                    let mut spent = conn
+                let mut superseded = false;
+                for push in &pushes {
+                    let mut rows = conn
                         .query(
-                            "SELECT 1 FROM attention_pushes
-                             WHERE id = ?1
-                               AND (delivered_event_id IS NOT NULL OR retired_at IS NOT NULL)",
-                            params![id.as_str()],
+                            "SELECT delivered_event_id IS NOT NULL OR retired_at IS NOT NULL,
+                                    generation
+                               FROM attention_pushes WHERE id = ?1",
+                            params![push.id.as_str()],
                         )
                         .await?;
-                    if spent.next().await?.is_some() {
-                        return Ok(None);
+                    if let Some(row) = rows.next().await? {
+                        if crate::storage::RowExt::i64(&row, 0)? != 0 {
+                            return Ok(SystemEventInsert::Spent);
+                        }
+                        superseded |= crate::storage::RowExt::i64(&row, 1)? != push.generation;
                     }
+                }
+                if superseded {
+                    return Ok(SystemEventInsert::Superseded);
                 }
                 insert_event_conn(conn, &event).await?;
                 // CAIRN-1881: when this event carries attention pushes, stamp each
                 // delivered by it inside the same transaction as the INSERT. Roll
                 // back together → the push redelivers.
-                crate::orchestrator::attention_push::stamp_delivered_conn(
-                    conn, &push_ids, &event.id,
-                )
-                .await?;
+                crate::orchestrator::attention_push::stamp_delivered_conn(conn, &pushes, &event.id)
+                    .await?;
                 let mut rows = conn
                     .query(
                         "SELECT sequence FROM events WHERE id = ?1",
@@ -826,12 +864,12 @@ async fn insert_system_event(
                     Some(row) => crate::storage::RowExt::i64(&row, 0)?,
                     None => 0,
                 };
-                Ok(Some(sequence as i32))
+                Ok(SystemEventInsert::Inserted(sequence as i32))
             })
         })
         .await?;
-    let Some(sequence) = sequence else {
-        return Ok(None);
+    let SystemEventInsert::Inserted(sequence) = outcome else {
+        return Ok(outcome);
     };
 
     // Emit the scoped `events` db-change AFTER the write transaction commits
@@ -848,7 +886,7 @@ async fn insert_system_event(
             "insert",
         ),
     );
-    Ok(Some(sequence))
+    Ok(SystemEventInsert::Inserted(sequence))
 }
 
 /// Look up `(session_id, run_id)` for the calling run. Useful for the dispatch
@@ -1042,6 +1080,7 @@ mod tests {
             key: "k".to_string(),
             created_at: 1,
             delivered_event_id: None,
+            generation: 1,
         };
         insert_attention_push_events(
             &orch,
@@ -1056,6 +1095,165 @@ mod tests {
         let changes = events_changes(&events);
         assert_eq!(changes.len(), 1);
         assert_scoped_events_insert(&changes[0]);
+    }
+
+    /// Content and delivery state of the one row for `key`, newest first.
+    async fn push_rows(db: &LocalDb, key: &str) -> Vec<(String, String, i64, Option<String>)> {
+        let key = key.to_string();
+        db.read(|conn| {
+            let key = key.clone();
+            Box::pin(async move {
+                use crate::storage::RowExt;
+                let mut rows = conn
+                    .query(
+                        "SELECT id, content_ref, generation, delivered_event_id
+                           FROM attention_pushes WHERE key = ?1 ORDER BY rowid DESC",
+                        params![key.as_str()],
+                    )
+                    .await?;
+                let mut out = Vec::new();
+                while let Some(row) = rows.next().await? {
+                    out.push((row.text(0)?, row.text(1)?, row.i64(2)?, row.opt_text(3)?));
+                }
+                Ok(out)
+            })
+        })
+        .await
+        .unwrap()
+    }
+
+    /// The boundary drain reads a push, renders it (an await that a resolved PR
+    /// or diff makes long), and only then carries it. A same-key supersession
+    /// landing inside that window rewrites the row in place. The carry must not
+    /// seal the newer generation with the older text: nothing is written, the
+    /// newer content stays pending, and the next drain delivers it.
+    #[tokio::test]
+    async fn a_push_superseded_while_rendering_is_not_stamped_and_rides_the_next_drain() {
+        use crate::orchestrator::attention_push::{list_pending, push};
+        let (orch, _) = orch_with_recorder().await;
+        let db = orch.db.local.clone();
+        seed_run(&db, "run-1").await;
+        let key = "resolved:cairn://p/proj/42";
+        let (id, _) = push(
+            &db,
+            "job-1",
+            "cairn://p/proj/42?first",
+            Wake::Wake,
+            Boundary::Event,
+            key,
+        )
+        .await
+        .unwrap();
+
+        // The drainer reads generation 1 and suspends at its render.
+        let rendered = list_pending(&db, "job-1").await.unwrap();
+        assert_eq!(rendered.len(), 1);
+        assert_eq!(rendered[0].generation, 1);
+
+        // The supersession lands meanwhile: same row, generation 2.
+        let (superseding_id, _) = push(
+            &db,
+            "job-1",
+            "cairn://p/proj/42?second",
+            Wake::Wake,
+            Boundary::Event,
+            key,
+        )
+        .await
+        .unwrap();
+        assert_eq!(superseding_id, id, "supersession keeps the coalescing row");
+
+        let carry = insert_attention_push_events(
+            &orch,
+            "run-1",
+            Some("session-1"),
+            &rendered,
+            "the first text",
+            &[],
+        )
+        .await;
+        assert_eq!(carry, PushCarry::Superseded);
+        assert_eq!(
+            push_rows(&db, key).await,
+            vec![(id.clone(), "cairn://p/proj/42?second".into(), 2, None)],
+            "generation 2 is still pending, not spent by the stale render"
+        );
+
+        // The next drain reads generation 2 and delivers its content.
+        let next = list_pending(&db, "job-1").await.unwrap();
+        assert_eq!(next[0].content_ref, "cairn://p/proj/42?second");
+        let PushCarry::Carried(event) = insert_attention_push_events(
+            &orch,
+            "run-1",
+            Some("session-1"),
+            &next,
+            "the second text",
+            &[],
+        )
+        .await
+        else {
+            panic!("the current generation carries");
+        };
+        assert_eq!(
+            push_rows(&db, key).await,
+            vec![(id, "cairn://p/proj/42?second".into(), 2, Some(event.id))]
+        );
+        assert!(list_pending(&db, "job-1").await.unwrap().is_empty());
+    }
+
+    /// The other ordering: the stamp lands before the supersession. Generation 1
+    /// is delivered with the text that was rendered, and the newer push, finding
+    /// no pending row to supersede, starts a fresh one.
+    #[tokio::test]
+    async fn a_supersession_after_the_stamp_starts_a_fresh_pending_row() {
+        use crate::orchestrator::attention_push::{list_pending, push};
+        let (orch, _) = orch_with_recorder().await;
+        let db = orch.db.local.clone();
+        seed_run(&db, "run-1").await;
+        let key = "resolved:cairn://p/proj/42";
+        let (id, _) = push(
+            &db,
+            "job-1",
+            "cairn://p/proj/42?first",
+            Wake::Wake,
+            Boundary::Event,
+            key,
+        )
+        .await
+        .unwrap();
+
+        let rendered = list_pending(&db, "job-1").await.unwrap();
+        let PushCarry::Carried(event) = insert_attention_push_events(
+            &orch,
+            "run-1",
+            Some("session-1"),
+            &rendered,
+            "the first text",
+            &[],
+        )
+        .await
+        else {
+            panic!("an unsuperseded render carries");
+        };
+
+        let (fresh, _) = push(
+            &db,
+            "job-1",
+            "cairn://p/proj/42?second",
+            Wake::Wake,
+            Boundary::Event,
+            key,
+        )
+        .await
+        .unwrap();
+        assert_ne!(fresh, id);
+        assert_eq!(
+            push_rows(&db, key).await,
+            vec![
+                (fresh, "cairn://p/proj/42?second".into(), 1, None),
+                (id, "cairn://p/proj/42?first".into(), 1, Some(event.id)),
+            ]
+        );
     }
 
     #[tokio::test]

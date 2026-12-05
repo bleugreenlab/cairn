@@ -736,7 +736,7 @@ fn store_transcript_event_with_turn(
     now: i32,
     turn_id: Option<&str>,
     transcript_event: TranscriptEvent,
-    push_ids: &[String],
+    pushes: &[crate::orchestrator::attention_push::PushReceipt],
 ) -> Result<String, String> {
     let event_id = ids::mint_child(run_id);
     let event_type = transcript_event.event_type.clone();
@@ -774,10 +774,10 @@ fn store_transcript_event_with_turn(
     })?;
     // CAIRN-1881: when this event carries attention pushes, stamp them delivered
     // in the same transaction as the event INSERT (atomic delivery seam).
-    if push_ids.is_empty() {
+    if pushes.is_empty() {
         insert_event(owning, event)?;
     } else {
-        insert_event_stamping_pushes(owning, event, push_ids.to_vec())?;
+        insert_event_stamping_pushes(owning, event, pushes.to_vec())?;
     }
 
     let _ = orch.services.emitter.emit(
@@ -790,10 +790,10 @@ fn store_transcript_event_with_turn(
         ),
     );
 
-    if !push_ids.is_empty() {
+    if !pushes.is_empty() {
         if let Err(error) = crate::storage::run_db_blocking({
             let db = orch.db.local.clone();
-            let ids = push_ids.to_vec();
+            let ids: Vec<String> = pushes.iter().map(|push| push.id.clone()).collect();
             let event_id = event_id.clone();
             move || async move {
                 crate::orchestrator::conflict_wake::consumed(orch, &db, &ids, &event_id).await;
@@ -1087,7 +1087,7 @@ pub(crate) fn store_attention_push_event(
     run_id: &str,
     session_id: &str,
     content: &str,
-    push_ids: &[String],
+    pushes: &[crate::orchestrator::attention_push::PushReceipt],
     now: i32,
     turn_id: Option<&str>,
 ) -> Result<String, String> {
@@ -1116,7 +1116,7 @@ pub(crate) fn store_attention_push_event(
         now,
         turn_id,
         transcript_event,
-        push_ids,
+        pushes,
     )
 }
 

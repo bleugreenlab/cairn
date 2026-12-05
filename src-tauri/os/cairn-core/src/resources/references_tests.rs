@@ -326,6 +326,7 @@ fn push(key: &str, content_ref: &str) -> crate::orchestrator::attention_push::Pu
         key: key.into(),
         created_at: 1,
         delivered_event_id: None,
+        generation: 1,
     }
 }
 

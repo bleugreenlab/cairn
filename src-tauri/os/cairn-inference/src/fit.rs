@@ -513,8 +513,8 @@ fn embeds(model: &Model) -> bool {
 /// `template` made into a whole profile for `source` on `pool` as `fit`
 /// predicted it. On llama.cpp a `projector` is pinned beside the weights and
 /// passed as `--mmproj`; without one the profile takes text alone, so it
-/// never claims an image input it cannot serve. MLX's server takes text
-/// alone. Every shard of a split source is pinned and `-m` names the first,
+/// never claims an image input it cannot serve. mlx_lm.server takes text
+/// alone; oMLX keeps the model's own inputs. Every shard of a split source is pinned and `-m` names the first,
 /// which llama.cpp loads the rest beside. A native template makes a native
 /// profile, which reads the pinned files from the machine's own Hugging Face
 /// cache (`{cache}`); a container template mounts them. Refused only where
@@ -1300,9 +1300,11 @@ mod tests {
 
     #[test]
     fn an_apple_pool_is_served_natively_within_metal_s_working_set() {
+        // oMLX first: on Apple silicon it is the engine unless it cannot
+        // serve the model (tenet 1480).
         assert_eq!(
             ids(&studio()),
-            vec!["llamacpp-metal", "mlxlm-metal", "omlx-metal"]
+            vec!["omlx-metal", "llamacpp-metal", "mlxlm-metal"]
         );
         assert_eq!(
             template("llamacpp-cuda").serves(&studio()).unwrap_err(),
@@ -1512,6 +1514,41 @@ mod tests {
             mmproj.starts_with("{cache}/hub/models--ggml-org--Qwen3.6-35B-A3B-GGUF/snapshots/"),
             "{mmproj}"
         );
+    }
+
+    /// oMLX serves images and embeddings on Apple, so no Apple template's
+    /// notes may hand either to llama.cpp, and oMLX's own notes say it
+    /// serves them.
+    #[test]
+    fn no_apple_template_note_gives_images_or_embeddings_to_llama_cpp() {
+        let apple: Vec<&Template> = EnginePins::embedded()
+            .templates()
+            .iter()
+            .filter(|t| t.family == AcceleratorFamily::Apple)
+            .collect();
+        assert_eq!(apple.len(), 3);
+        for template in &apple {
+            let notes = template.notes.as_deref().unwrap_or_default();
+            for sentence in notes.split(". ") {
+                let sentence = sentence.to_lowercase();
+                assert!(
+                    !(sentence.contains("llama.cpp")
+                        && (sentence.contains("image") || sentence.contains("embedding"))),
+                    "{}'s notes give images or embeddings to llama.cpp: {sentence}",
+                    template.id
+                );
+            }
+            assert!(notes.contains("tenet 1480"), "{}: {notes}", template.id);
+        }
+        let omlx = template("omlx-metal").notes.as_deref().unwrap();
+        for serves in [
+            "image input",
+            "/v1/embeddings",
+            "/v1/rerank",
+            "/v1/systemone",
+        ] {
+            assert!(omlx.contains(serves), "oMLX's notes omit {serves}");
+        }
     }
 
     fn ids(pool: &PoolHw) -> Vec<&'static str> {

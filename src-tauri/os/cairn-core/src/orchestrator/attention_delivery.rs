@@ -224,6 +224,7 @@ mod tests {
             key: format!("post:{uri}"),
             created_at: 1,
             delivered_event_id: None,
+            generation: 1,
         };
 
         for key in [
@@ -267,6 +268,7 @@ mod tests {
             key: "review:child-job".into(),
             created_at: 1,
             delivered_event_id: None,
+            generation: 1,
         };
 
         let rendered = render_push_resolved(&orch, &push).await;
@@ -309,6 +311,7 @@ mod tests {
             key: format!("turn-checks:{uri}"),
             created_at: 1,
             delivered_event_id: None,
+            generation: 1,
         };
 
         let rendered = render_push_resolved(&orch, &push).await;
@@ -387,6 +390,7 @@ mod tests {
             key: format!("turn-checks:{uri}"),
             created_at: 4,
             delivered_event_id: None,
+            generation: 1,
         };
 
         let rendered = render_push_resolved(&orch, &push).await;
@@ -415,6 +419,7 @@ mod tests {
             key: format!("review:{id}"),
             created_at: 1,
             delivered_event_id: None,
+            generation: 1,
         };
         let pushes = vec![
             make_push("first", "cairn://p/proj/1/1/first/create-pr"),
@@ -453,6 +458,7 @@ mod tests {
             key: "direct:direct-message".into(),
             created_at: 1,
             delivered_event_id: None,
+            generation: 1,
         };
 
         let rendered = render_push_resolved(&orch, &push).await;
@@ -598,6 +604,7 @@ mod tests {
             key: format!("resolved:{CHILD_URI}"),
             created_at: 1,
             delivered_event_id: None,
+            generation: 1,
         };
 
         let rendered = render_push_resolved(&orch, &push).await;
@@ -1275,8 +1282,11 @@ mod tests {
                     params![event_id.as_str(), seq],
                 )
                 .await?;
+                let receipts =
+                    crate::orchestrator::attention_push::current_receipts_conn(conn, &push_ids)
+                        .await?;
                 crate::orchestrator::attention_push::stamp_delivered_conn(
-                    conn, &push_ids, &event_id,
+                    conn, &receipts, &event_id,
                 )
                 .await?;
                 crate::orchestrator::attention_push::advance_read_cursors_conn(conn, &push_ids)
@@ -1447,10 +1457,13 @@ mod tests {
                         (),
                     )
                     .await?;
-                    crate::orchestrator::attention_push::stamp_delivered_conn(
+                    let receipts = crate::orchestrator::attention_push::current_receipts_conn(
                         conn,
                         std::slice::from_ref(&id),
-                        "carry-x",
+                    )
+                    .await?;
+                    crate::orchestrator::attention_push::stamp_delivered_conn(
+                        conn, &receipts, "carry-x",
                     )
                     .await?;
                     crate::orchestrator::attention_push::advance_read_cursors_conn(
@@ -1989,6 +2002,7 @@ mod tests {
             key: "catchup:child-job".into(),
             created_at: 1,
             delivered_event_id: None,
+            generation: 1,
         };
 
         let rendered = render_push_resolved(&orch, &push).await;
@@ -2179,6 +2193,7 @@ mod tests {
             key: "catchup:child-job".into(),
             created_at: 1,
             delivered_event_id: None,
+            generation: 1,
         };
 
         let rendered = render_push_resolved(&orch, &push).await;

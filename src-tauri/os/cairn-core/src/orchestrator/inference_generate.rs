@@ -516,7 +516,7 @@ pub fn starting_profile(
         .is_some_and(|verbs| verbs.contains(&cairn_models::types::catalog::VerbKind::Embed));
     if template.server == cairn_inference::Server::MlxLm && embeds {
         return Err(format!(
-            "{} embeds, and MLX's server serves no embeddings; on Apple an embedding model runs on llama.cpp (llamacpp-metal) from GGUF weights",
+            "{} embeds, and mlx_lm.server serves no embeddings; on Apple an embedding model runs on oMLX (omlx-metal)",
             model.name
         ));
     }

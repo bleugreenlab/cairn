@@ -170,6 +170,12 @@ fn filing(model: &str, pool: &str) -> (String, String) {
     )
 }
 
+/// Tenet 1480: on Apple silicon Cairn runs local models on oMLX unless oMLX
+/// cannot serve the model.
+const APPLE_ENGINE_RULE: &str = "On Apple silicon, draft on oMLX (omlx-metal); choose another \
+     engine only when oMLX cannot serve the model, and say why with a citation. oMLX serves \
+     image input, embeddings, reranking and decisions as well as chat.";
+
 /// Private launch context; regeneration also preserves this on the issue.
 fn launch_prompt(
     id: &str,
@@ -180,9 +186,9 @@ fn launch_prompt(
 ) -> String {
     let mut description = format!(
         "Work out how to run {model} on {pool}. Generation: {id} \
-         (cairn://inference/generations/{id}). Choose the engine yourself: oMLX on Apple \
-         silicon, vLLM on CUDA, llama.cpp where those do not serve the model, including its \
-         required modalities. Choose the best-quality quantisation that fits comfortably, \
+         (cairn://inference/generations/{id}). Choose the engine yourself. {APPLE_ENGINE_RULE} \
+         On CUDA, draft on vLLM, and on llama.cpp where vLLM does not serve the model, \
+         including its required modalities. Choose the best-quality quantisation that fits comfortably, \
          preferring engine-native builds (mlx-community / oQ for oMLX). Never ask the \
          operator to choose engines or quantisations. Ask only real trade-offs, in plain \
          words with each option's cost and a suggested default, only when the default is \
@@ -1152,6 +1158,23 @@ mod tests {
         assert!(crate::execution::jobs::is_long_running_node(
             &snapshot, &agent.id, false
         ));
+    }
+
+    /// Both the launch prompt and the profiler's own instructions put an
+    /// Apple pool on oMLX unless oMLX cannot serve the model (tenet 1480).
+    #[test]
+    fn the_profiler_is_told_to_draft_on_omlx_on_apple_silicon() {
+        let prompt = launch_prompt("g1", "org/M", "studio", None, None);
+        assert!(prompt.contains(APPLE_ENGINE_RULE), "{prompt}");
+        let agent = include_str!("../../../../../packs/core/agents/inference-profiler.md");
+        for rule in [
+            "On Apple silicon, draft on oMLX",
+            "choose another engine only when oMLX cannot serve the model",
+            "with a citation",
+        ] {
+            assert!(prompt.contains(rule), "launch prompt: {rule}");
+            assert!(agent.contains(rule), "inference-profiler.md: {rule}");
+        }
     }
 
     #[test]
