@@ -3305,6 +3305,8 @@ async fn load_primary_session_turn_sequences(
 /// The digest options a node or task `/chat` read takes, or the rejection of a
 /// param it does not.
 ///
+/// `since`/`until` keep the turns that started in range, in the time forms
+/// search accepts, before anything below orders or pages them.
 /// `latest=true` flips turn order (newest turn first; events within a turn stay
 /// chronological). `offset`/`limit` page whole turns rather than rendered lines,
 /// so they are consumed here instead of letting the shared line view slice
@@ -3318,7 +3320,7 @@ fn chat_digest_options(resource: &str, params: &[QueryParam]) -> Result<DigestOp
         .filter(|param| {
             !matches!(
                 param.key.as_str(),
-                "latest" | "offset" | "limit" | "messages" | "diffs"
+                "since" | "until" | "latest" | "offset" | "limit" | "messages" | "diffs"
             )
         })
         .cloned()
@@ -3326,13 +3328,62 @@ fn chat_digest_options(resource: &str, params: &[QueryParam]) -> Result<DigestOp
     if let Some(error) = reject_query_params(resource, &leftover) {
         return Err(error);
     }
+    let bound = |key: &str, end_of_day: bool| {
+        find_query_value(params, key)
+            .map(|raw| crate::clock::parse_time_bound(key, raw.trim(), end_of_day))
+            .transpose()
+    };
     Ok(DigestOptions {
+        since: bound("since", false)?,
+        until: bound("until", true)?,
         latest: matches!(find_query_value(params, "latest"), Some("true") | Some("1")),
         turn_offset: find_query_value(params, "offset").and_then(|value| value.parse().ok()),
         turn_limit: find_query_value(params, "limit").and_then(|value| value.parse().ok()),
         unabridged: matches!(find_query_value(params, "messages"), Some("full")),
         inline_diffs: matches!(find_query_value(params, "diffs"), Some("true") | Some("1")),
     })
+}
+
+#[cfg(test)]
+mod chat_digest_options_tests {
+    use super::*;
+
+    fn param(key: &str, value: &str) -> QueryParam {
+        QueryParam {
+            key: key.into(),
+            value: value.into(),
+        }
+    }
+
+    #[test]
+    fn chat_takes_since_and_until_in_each_time_form_and_refuses_others() {
+        // 2026-12-02T00:00:00Z
+        const DAY: i64 = 1_796_169_600;
+        for (since, until, expected) in [
+            ("2026-12-02", "2026-12-02", (DAY, DAY + 86_399)),
+            ("1796169600", "1796169601000", (DAY, DAY + 1)),
+            (
+                "2026-12-01T16:00:00-08:00",
+                "2026-12-02T00:00:09Z",
+                (DAY, DAY + 9),
+            ),
+        ] {
+            let opts =
+                chat_digest_options("node chat", &[param("since", since), param("until", until)])
+                    .unwrap();
+            assert_eq!(
+                (opts.since, opts.until),
+                (Some(expected.0), Some(expected.1))
+            );
+        }
+
+        let refusal =
+            chat_digest_options("node chat", &[param("since", "last tuesday")]).unwrap_err();
+        assert_eq!(
+            refusal,
+            "Invalid since 'last tuesday': give epoch seconds, a YYYY-MM-DD date, or an RFC 3339 time"
+        );
+    }
 }
 
 /// A node's or task's whole transcript, loaded for one `/chat` read, with what

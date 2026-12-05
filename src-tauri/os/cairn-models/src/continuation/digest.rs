@@ -32,11 +32,16 @@ pub const ERROR_LINE_PREVIEW: usize = 200;
 /// The width of a tool row's label.
 pub const ROW_LABEL_PREVIEW: usize = 120;
 
-/// Rendering options for a digest. `latest`, `turn_offset`, and `turn_limit`
-/// page whole turns; `unabridged` and `inline_diffs` are the reseed-fidelity
-/// knobs, whose defaults keep the output the lean digest.
+/// Rendering options for a digest. `since` and `until` select turns by when
+/// they started; `latest`, `turn_offset`, and `turn_limit` then order and page
+/// the selected turns whole; `unabridged` and `inline_diffs` are the
+/// reseed-fidelity knobs, whose defaults keep the output the lean digest.
 #[derive(Debug, Clone, Default)]
 pub struct DigestOptions {
+    /// Keep only turns that started at or after this epoch second.
+    pub since: Option<i64>,
+    /// Keep only turns that started at or before this epoch second.
+    pub until: Option<i64>,
     /// Render newest turn first.
     pub latest: bool,
     /// The first rendered turn, in render order. Negative counts from the end.
@@ -48,6 +53,25 @@ pub struct DigestOptions {
     pub unabridged: bool,
     /// Let tool renderers inline change bodies beneath their rows.
     pub inline_diffs: bool,
+}
+
+impl DigestOptions {
+    /// Whether `since` or `until` bounds which turns are kept.
+    pub fn is_time_bounded(&self) -> bool {
+        self.since.is_some() || self.until.is_some()
+    }
+
+    /// Whether a turn that started at `started_at` falls in the `since`/`until`
+    /// range. A turn with no start time is outside any bounded range, since
+    /// nothing places it inside.
+    fn admits(&self, started_at: Option<i64>) -> bool {
+        if !self.is_time_bounded() {
+            return true;
+        }
+        started_at.is_some_and(|at| {
+            self.since.is_none_or(|since| at >= since) && self.until.is_none_or(|until| at <= until)
+        })
+    }
 }
 
 /// What a tool renderer may consult besides the call.
@@ -207,7 +231,7 @@ pub fn render_digest(
     let mut out = String::new();
     let mut previous_local_date = first_local_date(transcript, clock);
     let numbered = host_numbers_turns(transcript);
-    for index in turn_window(transcript.turns.len(), opts) {
+    for index in turn_window(&transcript.turns, opts) {
         let turn = &transcript.turns[index];
         out.push_str(&turn_heading(
             turn,
@@ -221,13 +245,18 @@ pub fn render_digest(
     out
 }
 
-/// The turn indices a digest renders, in render order: `latest` reverses the
-/// turns, then `turn_offset`/`turn_limit` page whole turns of that order.
-fn turn_window(len: usize, opts: &DigestOptions) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..len).collect();
+/// The turn indices a digest renders, in render order: `since`/`until` keep
+/// the turns that started in range, `latest` reverses them, then
+/// `turn_offset`/`turn_limit` page whole turns of that order. An index stays
+/// the turn's position in the whole transcript, so its heading does not move.
+fn turn_window(turns: &[Turn], opts: &DigestOptions) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..turns.len())
+        .filter(|&index| opts.admits(turns[index].started_at))
+        .collect();
     if opts.latest {
         order.reverse();
     }
+    let len = order.len();
     let start = match opts.turn_offset.unwrap_or(0) {
         raw if raw < 0 => len.saturating_sub(raw.unsigned_abs() as usize),
         raw => (raw as usize).min(len),
@@ -342,7 +371,7 @@ pub fn render_digest_matches<E>(
     let mut result = DigestMatches::default();
     let mut previous_local_date = first_local_date(transcript, clock);
     let numbered = host_numbers_turns(transcript);
-    for index in turn_window(transcript.turns.len(), opts) {
+    for index in turn_window(&transcript.turns, opts) {
         let turn = &transcript.turns[index];
         let mut section = String::new();
         let mut section_ends: Vec<usize> = Vec::new();

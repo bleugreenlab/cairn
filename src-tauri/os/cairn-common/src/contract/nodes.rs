@@ -102,6 +102,14 @@ pub(crate) const NODE_CHAT_CONTRACT: ResourceContract = ResourceContract {
     description: "Turn-structured digest of the agent conversation",
     read_projections: &[
         ProjectionSpec {
+            key: "since",
+            values: "epoch seconds, YYYY-MM-DD or RFC 3339 (inclusive; keeps turns that started then or later, before grep, offset and limit)",
+        },
+        ProjectionSpec {
+            key: "until",
+            values: "epoch seconds, YYYY-MM-DD (the whole day) or RFC 3339 (inclusive; keeps turns that started then or earlier)",
+        },
+        ProjectionSpec {
             key: "latest",
             values: "true|false (newest turn first; events within a turn stay chronological)",
         },

@@ -1373,6 +1373,7 @@ fn format_transcript_digest(
             turn_limit,
             unabridged: false,
             inline_diffs: false,
+            ..DigestOptions::default()
         },
     )
 }
@@ -1469,12 +1470,16 @@ pub(super) fn format_transcript_digest_with(
         "Full turn: {base}/turn/N · raw stream: {base}/raw\n",
         base = base_uri
     ));
-    out.push_str(&continuation::render_digest(
-        &transcript,
-        cairn_tool_renderers(),
-        clock,
-        opts,
-    ));
+    let body = continuation::render_digest(&transcript, cairn_tool_renderers(), clock, opts);
+    if body.is_empty() && opts.is_time_bounded() {
+        let span = |at: i64| clock.stamp(at).unwrap_or_else(|| at.to_string());
+        out.push_str(&format!(
+            "\nNo turn started within the since/until range; this transcript's turns run from {} to {}.\n",
+            span(events[0].created_at),
+            span(events[events.len() - 1].created_at),
+        ));
+    }
+    out.push_str(&body);
     out
 }
 
@@ -2700,6 +2705,7 @@ mod tests {
                     turn_limit: None,
                     unabridged,
                     inline_diffs: false,
+                    ..DigestOptions::default()
                 },
             );
             assert!(
@@ -2754,6 +2760,7 @@ mod tests {
                 turn_limit: None,
                 unabridged: false,
                 inline_diffs: false,
+                ..DigestOptions::default()
             },
         );
         assert!(
@@ -2780,6 +2787,7 @@ mod tests {
                 turn_limit: None,
                 unabridged: true,
                 inline_diffs: false,
+                ..DigestOptions::default()
             },
         );
         assert!(
@@ -2828,6 +2836,7 @@ mod tests {
                     turn_limit: None,
                     unabridged,
                     inline_diffs: false,
+                    ..DigestOptions::default()
                 },
             );
             assert!(
@@ -2877,6 +2886,7 @@ mod tests {
             turn_limit: None,
             unabridged,
             inline_diffs,
+            ..DigestOptions::default()
         }
     }
 
@@ -3042,6 +3052,7 @@ mod tests {
             turn_limit: Some(1),
             unabridged: true,
             inline_diffs: false,
+            ..DigestOptions::default()
         };
         let out = format_transcript_digest_with(
             &events,
@@ -3055,5 +3066,139 @@ mod tests {
         assert!(!out.contains("## Turn 1"));
         assert!(out.contains("turn two line 300"));
         assert!(!out.contains("turn one line"));
+    }
+
+    /// Three turns on 2026-12-01, -02 and -03 (UTC), each saying `needle`.
+    fn dated_turns() -> (Vec<EventRow>, HashMap<String, i32>) {
+        // 2026-12-02T00:00:00Z
+        const DAY: i64 = 1_796_169_600;
+        let events = [
+            ("t1", DAY - 43_200),
+            ("t2", DAY + 32_400),
+            ("t3", DAY + 86_400 + 32_400),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (turn, at))| EventRow {
+            created_at: at,
+            ..digest_ev(
+                index as i32,
+                turn,
+                "user",
+                serde_json::json!({ "content": format!("needle in {turn}") }),
+            )
+        })
+        .collect();
+        let turns = HashMap::from([
+            ("t1".to_string(), 1i32),
+            ("t2".to_string(), 2i32),
+            ("t3".to_string(), 3i32),
+        ]);
+        (events, turns)
+    }
+
+    fn time_bounds(since: Option<&str>, until: Option<&str>) -> DigestOptions {
+        DigestOptions {
+            since: since.map(|raw| crate::clock::parse_time_bound("since", raw, false).unwrap()),
+            until: until.map(|raw| crate::clock::parse_time_bound("until", raw, true).unwrap()),
+            ..DigestOptions::default()
+        }
+    }
+
+    fn rendered_turns(opts: &DigestOptions) -> Vec<String> {
+        let (events, turns) = dated_turns();
+        let out = format_transcript_digest_with(
+            &events,
+            "base",
+            &digest_meta(),
+            &turns,
+            crate::clock::host(),
+            opts,
+        );
+        out.lines()
+            .filter_map(|line| line.strip_prefix("## "))
+            .map(|heading| heading.split(" · ").next().unwrap_or(heading).to_string())
+            .collect()
+    }
+
+    #[test]
+    fn since_and_until_select_turns_by_start_before_latest_and_paging() {
+        assert_eq!(
+            rendered_turns(&time_bounds(Some("2026-12-02"), None)),
+            ["Turn 2", "Turn 3"]
+        );
+        assert_eq!(
+            rendered_turns(&time_bounds(None, Some("2026-12-02"))),
+            ["Turn 1", "Turn 2"]
+        );
+        assert_eq!(
+            rendered_turns(&time_bounds(Some("2026-12-02"), Some("2026-12-02"))),
+            ["Turn 2"]
+        );
+        // latest reverses the selected turns, and offset/limit page them.
+        assert_eq!(
+            rendered_turns(&DigestOptions {
+                latest: true,
+                ..time_bounds(Some("2026-12-02"), None)
+            }),
+            ["Turn 3", "Turn 2"]
+        );
+        assert_eq!(
+            rendered_turns(&DigestOptions {
+                latest: true,
+                turn_offset: Some(1),
+                turn_limit: Some(1),
+                ..time_bounds(None, Some("2026-12-02"))
+            }),
+            ["Turn 1"]
+        );
+
+        let (events, turns) = dated_turns();
+        let empty = format_transcript_digest_with(
+            &events,
+            "base",
+            &digest_meta(),
+            &turns,
+            crate::clock::host(),
+            &time_bounds(Some("2026-12-05"), None),
+        );
+        assert!(
+            empty.contains("No turn started within the since/until range")
+                && !empty.contains("## Turn"),
+            "{empty}"
+        );
+    }
+
+    #[test]
+    fn grep_searches_only_the_turns_since_and_until_select() {
+        let (events, turns) = dated_turns();
+        let payload: crate::mcp::handlers::search::GrepPayload =
+            serde_json::from_value(serde_json::json!({ "pattern": "needle" })).unwrap();
+        let grep = |opts: &DigestOptions| {
+            grep_transcript_content(
+                &events,
+                &turns,
+                crate::clock::host(),
+                opts,
+                &payload,
+                "base/raw",
+            )
+            .unwrap()
+        };
+
+        let all = grep(&DigestOptions::default());
+        assert_eq!(all.match_count, Some(3));
+
+        let since = grep(&time_bounds(Some("2026-12-02"), None));
+        assert_eq!(since.match_count, Some(2), "{}", since.body);
+        assert!(!since.body.contains("needle in t1"), "{}", since.body);
+
+        let newest = grep(&DigestOptions {
+            latest: true,
+            turn_limit: Some(1),
+            ..time_bounds(None, Some("2026-12-02"))
+        });
+        assert_eq!(newest.match_count, Some(1), "{}", newest.body);
+        assert!(newest.body.contains("needle in t2"), "{}", newest.body);
     }
 }

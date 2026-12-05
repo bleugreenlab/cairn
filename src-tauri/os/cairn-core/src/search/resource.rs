@@ -442,8 +442,10 @@ impl FilterArgs {
                     }
                     args.kinds = Some(kinds);
                 }
-                "since" => args.since = Some(parse_time("since", value, false)?),
-                "until" => args.until = Some(parse_time("until", value, true)?),
+                "since" => {
+                    args.since = Some(crate::clock::parse_time_bound("since", value, false)?)
+                }
+                "until" => args.until = Some(crate::clock::parse_time_bound("until", value, true)?),
                 "issue" => args.issue = Some(value.to_string()),
                 "thread" => args.thread = Some(value.to_string()),
                 "role" => args.role = Some(value.to_string()),
@@ -472,34 +474,6 @@ impl FilterArgs {
             .as_ref()
             .is_some_and(|kinds| kinds.iter().any(|kind| kind == grant::THREAD_ROW_KIND))
     }
-}
-
-/// `since`/`until` as epoch seconds: epoch seconds (or milliseconds), a
-/// `YYYY-MM-DD` date (its start, or its end for `until`), or RFC 3339.
-fn parse_time(key: &str, raw: &str, end_of_day: bool) -> Result<i64, String> {
-    if let Ok(value) = raw.parse::<i64>() {
-        return Ok(if value > 1_000_000_000_000 {
-            value / 1000
-        } else {
-            value
-        });
-    }
-    if let Ok(time) = chrono::DateTime::parse_from_rfc3339(raw) {
-        return Ok(time.timestamp());
-    }
-    if let Ok(date) = chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
-        let time = if end_of_day {
-            date.and_hms_opt(23, 59, 59)
-        } else {
-            date.and_hms_opt(0, 0, 0)
-        };
-        if let Some(time) = time {
-            return Ok(time.and_utc().timestamp());
-        }
-    }
-    Err(format!(
-        "Invalid {key} '{raw}': give epoch seconds, a YYYY-MM-DD date, or an RFC 3339 time"
-    ))
 }
 
 /// The index filters for `args` inside `scope`, under `grant`.

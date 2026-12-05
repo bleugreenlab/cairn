@@ -339,9 +339,62 @@ pub fn format_elapsed(seconds: i64) -> String {
     parts.join(" ")
 }
 
+/// A `since`/`until` query value as epoch seconds, in the forms every
+/// time-filtered read accepts: epoch seconds (or milliseconds), a `YYYY-MM-DD`
+/// date, or RFC 3339. A bare date is a UTC day: its first second, or its last
+/// when `end_of_day` (an `until` bound covers the whole day it names). A
+/// refusal names `key` and the accepted forms.
+pub fn parse_time_bound(key: &str, raw: &str, end_of_day: bool) -> Result<i64, String> {
+    if let Ok(value) = raw.parse::<i64>() {
+        return Ok(if value > 1_000_000_000_000 {
+            value / 1000
+        } else {
+            value
+        });
+    }
+    if let Ok(time) = DateTime::parse_from_rfc3339(raw) {
+        return Ok(time.timestamp());
+    }
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
+        let time = if end_of_day {
+            date.and_hms_opt(23, 59, 59)
+        } else {
+            date.and_hms_opt(0, 0, 0)
+        };
+        if let Some(time) = time {
+            return Ok(time.and_utc().timestamp());
+        }
+    }
+    Err(format!(
+        "Invalid {key} '{raw}': give epoch seconds, a YYYY-MM-DD date, or an RFC 3339 time"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_time_bound_parses_each_accepted_form() {
+        // 2026-12-02T00:00:00Z
+        const DAY: i64 = 1_796_169_600;
+        assert_eq!(parse_time_bound("since", "1796169600", false), Ok(DAY));
+        assert_eq!(parse_time_bound("since", "1796169600000", false), Ok(DAY));
+        assert_eq!(parse_time_bound("since", "2026-12-02", false), Ok(DAY));
+        assert_eq!(
+            parse_time_bound("until", "2026-12-02", true),
+            Ok(DAY + 86_399)
+        );
+        assert_eq!(
+            parse_time_bound("since", "2026-12-01T16:00:00-08:00", false),
+            Ok(DAY)
+        );
+        let refusal = parse_time_bound("until", "yesterday", true).unwrap_err();
+        assert_eq!(
+            refusal,
+            "Invalid until 'yesterday': give epoch seconds, a YYYY-MM-DD date, or an RFC 3339 time"
+        );
+    }
 
     fn utc(timestamp: i64) -> DateTime<Utc> {
         DateTime::from_timestamp(timestamp, 0).unwrap()

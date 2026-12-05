@@ -839,6 +839,7 @@ fn render_blocks(
             turn_limit: None,
             unabridged: true,
             inline_diffs: true,
+            ..DigestOptions::default()
         },
     )
 }
