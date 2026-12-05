@@ -55,6 +55,18 @@ pub(crate) struct Moving {
     pub(crate) awaiting: Vec<String>,
     /// One sentence naming what is still to happen.
     pub(crate) reason: String,
+    /// The node's own turn is unfinished, so its lanes are not the only thing
+    /// holding the reading open.
+    pub(crate) waiting_on_turn: bool,
+}
+
+impl Moving {
+    /// Nothing holds these lanes open but placement: no lane is executing,
+    /// the node is not working, and the lanes still owed have not been taken
+    /// by any machine. A wait parked on this reading is waiting on capacity.
+    pub(crate) fn only_awaiting_placement(&self) -> bool {
+        self.running.is_empty() && !self.waiting_on_turn && !self.awaiting.is_empty()
+    }
 }
 
 impl Settlement {
@@ -100,6 +112,7 @@ pub(crate) fn classify(
             running,
             awaiting: pending,
             reason,
+            waiting_on_turn: turn.mid_work_reason().is_some(),
         });
     }
     if let Some(mid_work) = turn.mid_work_reason() {
@@ -107,6 +120,7 @@ pub(crate) fn classify(
             running,
             awaiting: pending,
             reason: format!("the node has not finished its turn: {mid_work}"),
+            waiting_on_turn: true,
         });
     }
     // A wave in flight holds open only the lanes it might still produce, which
@@ -120,6 +134,7 @@ pub(crate) fn classify(
             running,
             awaiting: pending,
             reason: "a check wave is in flight and has not selected these lanes yet".to_string(),
+            waiting_on_turn: false,
         });
     }
     Settlement::Settled {
@@ -732,6 +747,24 @@ mod tests {
         let statuses = [lane("rust-tests", NodeCheckState::Pending)];
         let settlement = classify(&statuses, HeadTurn::Idle, true);
         assert_eq!(moving(&settlement).awaiting, vec!["rust-tests".to_string()]);
+        assert!(
+            moving(&settlement).only_awaiting_placement(),
+            "an idle node whose only owed lanes are unstarted waits on placement alone"
+        );
+    }
+
+    /// A wait is told its lanes are unplaced only when placement is the one
+    /// thing holding it: a lane executing, or the node's own unfinished turn,
+    /// is an answer still coming, however long it takes.
+    #[test]
+    fn only_unstarted_lanes_on_an_idle_node_read_as_awaiting_placement() {
+        let executing = [
+            lane("rust-tests", NodeCheckState::Running),
+            lane("rust-lint", NodeCheckState::Pending),
+        ];
+        assert!(!moving(&classify(&executing, HeadTurn::Idle, true)).only_awaiting_placement());
+        let pending = [lane("rust-tests", NodeCheckState::Pending)];
+        assert!(!moving(&classify(&pending, HeadTurn::Live, true)).only_awaiting_placement());
     }
 
     /// The per-suite form IS the whole-node predicate over a one-member lane

@@ -5835,6 +5835,7 @@ mod tests {
                     running: vec!["rust".into()],
                     awaiting: vec![],
                     reason: "executing".into(),
+                    waiting_on_turn: false,
                 }),
                 terminal_reason: None,
                 retired: None,

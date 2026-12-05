@@ -951,23 +951,7 @@ impl LaneProgress {
             ),
             None => label.to_string(),
         };
-        let reasons: Vec<&str> = diagnostic
-            .as_deref()
-            .unwrap_or_default()
-            .split("; ")
-            .map(|clause| match clause.split_once("): ") {
-                Some((account, rest)) if account.starts_with("placement of request ") => rest,
-                _ => clause,
-            })
-            .map(str::trim)
-            .filter(|clause| {
-                !clause.is_empty()
-                    && !clause.starts_with("placement of request ")
-                    && !clause.starts_with("parked since ")
-                    && !clause.starts_with("superseded refusals: ")
-                    && !clause.starts_with("earlier declined by ")
-            })
-            .collect();
+        let reasons = placement_reason_clauses(diagnostic.as_deref().unwrap_or_default());
         if reasons.is_empty() {
             return clip_summary(&head, LANE_SUMMARY_CHARS);
         }
@@ -994,6 +978,30 @@ impl LaneProgress {
         // A head too long to leave the reason any room still keeps the bound.
         clip_summary(&format!("{head}: {reason}"), LANE_SUMMARY_CHARS)
     }
+}
+
+/// The current reasons in a placement account (the sentence the check
+/// board's `describe_queued_hold` writes for a queued request), one clause
+/// each, in the account's order: who declined and why, who was not offered it
+/// and why, who is away. The request and attempt ids, the parked-since clock,
+/// and refusals the fleet has since superseded are left out, since none of
+/// them is a reason the request is waiting now.
+pub(crate) fn placement_reason_clauses(account: &str) -> Vec<&str> {
+    account
+        .split("; ")
+        .map(|clause| match clause.split_once("): ") {
+            Some((account, rest)) if account.starts_with("placement of request ") => rest,
+            _ => clause,
+        })
+        .map(str::trim)
+        .filter(|clause| {
+            !clause.is_empty()
+                && !clause.starts_with("placement of request ")
+                && !clause.starts_with("parked since ")
+                && !clause.starts_with("superseded refusals: ")
+                && !clause.starts_with("earlier declined by ")
+        })
+        .collect()
 }
 
 /// The most characters [`LaneProgress::summary`] spends on one lane.

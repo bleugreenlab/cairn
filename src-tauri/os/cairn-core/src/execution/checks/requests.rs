@@ -155,6 +155,30 @@ impl CheckRequestRow {
         )
     }
 
+    /// Since when no machine has held this request, or `None` while one
+    /// does (or it has settled). `state_since_ms` moves on every state change,
+    /// so a lane that ran and returned the request to the queue restarts this
+    /// clock: only time with no lane running counts. Time spent resolving the
+    /// revision before the request first queued is not counted once it queues.
+    pub(crate) fn unplaced_since_ms(&self) -> Option<i64> {
+        matches!(self.state.as_str(), "accepted" | "queued").then_some(self.state_since_ms)
+    }
+
+    /// Why the request is waiting, one clause per machine or reason, in the
+    /// words of its own record: the latest refusal account its placement
+    /// wrote, or its progress diagnostic before any machine refused it.
+    pub(crate) fn placement_reasons(&self) -> Vec<String> {
+        let account = self
+            .held_by
+            .as_deref()
+            .or(self.diagnostic.as_deref())
+            .unwrap_or_default();
+        crate::execution::checks_status::placement_reason_clauses(account)
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    }
+
     /// The placement the request asked for, if any.
     pub(crate) fn placement(&self) -> Option<CheckPlacementOverride> {
         let stored: StoredPlacement = serde_json::from_str(self.selector_json.as_deref()?).ok()?;
@@ -395,6 +419,22 @@ pub async fn load_request_by_segment(
     Ok(load_request(db, project_id, &resolved.id)
         .await?
         .map(|row| (row, resolved.legacy)))
+}
+
+/// The open request whose lane the fleet knows by `fleet_request`, if one is.
+pub(crate) async fn open_request_for_fleet_request(
+    db: &LocalDb,
+    fleet_request: &str,
+) -> Result<Option<CheckRequestRow>, String> {
+    db.query_opt(
+        format!(
+            "SELECT {ROW_COLUMNS} FROM check_requests WHERE request_id=?1 AND state IN {OPEN_STATES} LIMIT 1"
+        ),
+        (fleet_request.to_string(),),
+        CheckRequestRow::from_row,
+    )
+    .await
+    .map_err(|error| error.to_string())
 }
 
 async fn load_request_by_id(db: &LocalDb, id: &str) -> Result<Option<CheckRequestRow>, String> {
@@ -1448,6 +1488,30 @@ pub async fn settle(
     }
     SETTLED.send_modify(|generation| *generation += 1);
     super::handoff::on_settled(orch, row, &answer).await;
+    // A waiter told the request was not placed was promised its verdict as a
+    // wake; a wait armed on it since took that delivery back.
+    match db
+        .query_opt_text(
+            "SELECT key FROM projects WHERE id=?1",
+            (row.project_id.clone(),),
+        )
+        .await
+    {
+        Ok(Some(project_key)) => {
+            crate::orchestrator::wakes::route_check_request_settled(
+                orch,
+                &row.uri(&project_key),
+                &row.suite,
+                &verdict_words(&answer),
+            )
+            .await
+        }
+        Ok(None) => {}
+        Err(error) => log::warn!(
+            "check request {} settled: project key unreadable, no settle wake routed ({error})",
+            row.id
+        ),
+    }
 }
 
 fn cancelled_answer(row: &CheckRequestRow, by: &str) -> CheckRequestAnswer {

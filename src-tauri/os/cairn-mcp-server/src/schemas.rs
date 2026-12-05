@@ -437,7 +437,10 @@ pub struct RunItemInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<bool>,
     /// Suspend this turn without polling until a duration elapses, a terminal
-    /// exits/prints a phrase, or another node's project check lanes settle. Must
+    /// exits/prints a phrase, or another node's project check lanes settle. A
+    /// checks wait whose work no machine has taken for 20 minutes resumes with
+    /// `outcome:"not_placed"` and the reasons, leaving the work queued; its
+    /// verdict then arrives as a wake. Must
     /// be the sole item in the batch. Examples: `{waitFor:{duration:"3m"}}`,
     /// `{waitFor:{kind:"terminal",ref:"cairn:~/terminal/dev",on:"output",phrase:"ready"}}`,
     /// `{waitFor:{kind:"checks",ref:"cairn://p/CAIRN/123/1/builder/checks",on:"settled"}}`.

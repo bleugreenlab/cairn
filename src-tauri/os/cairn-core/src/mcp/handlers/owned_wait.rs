@@ -9,6 +9,7 @@ use super::terminal_ref::{
     project_key_of_home, resolve_terminal_ref, terminal_not_found, TerminalCaller, TerminalOwner,
 };
 use super::tool_use_correlation::{claim_tool_use_id, Claim};
+use crate::execution::checks::requests::CheckRequestRow;
 use crate::execution::checks_settlement::{
     node_checks_settlement, resolve_checks_target, ChecksSnapshot, Settlement, VERDICTLESS_DWELL_MS,
 };
@@ -638,7 +639,7 @@ fn parse_duration(v: &WaitDuration) -> Result<u64, String> {
 
 /// Await one waitFor condition. Level-triggered by design, so a host restart can
 /// simply re-arm it -- which is exactly what startup reconciliation does.
-pub(super) async fn trigger(
+pub(crate) async fn trigger(
     orch: Orchestrator,
     db: Arc<LocalDb>,
     r: Record,
@@ -673,13 +674,13 @@ pub(super) async fn trigger(
             }
         }
         Condition::Checks { uri, job_id, suite } => {
-            checks(&orch, &db, &r.id, uri, job_id, suite.as_deref(), r.created).await
+            checks(&orch, &db, &r, uri, job_id, suite.as_deref()).await
         }
         Condition::CheckRequests {
             uri,
             project_id,
             ids,
-        } => check_requests(&orch, &db, &r.id, uri, project_id, ids, r.created).await,
+        } => check_requests(&orch, &db, &r, uri, project_id, ids).await,
         // A run batch has no pollable condition: its trigger is the awaited
         // executor result, which only the suspending host holds.
         Condition::RunBatch { .. }
@@ -718,12 +719,12 @@ async fn stand_down_if_settled(db: &LocalDb, wait_id: &str) -> Result<(), String
 async fn checks(
     orch: &Orchestrator,
     db: &LocalDb,
-    wait_id: &str,
+    wait: &Record,
     uri: &str,
     job_id: &str,
     suite: Option<&str>,
-    created: i64,
 ) -> Result<String, String> {
+    let (wait_id, created) = (wait.id.as_str(), wait.created);
     const IN_FLIGHT_POLL: Duration = Duration::from_secs(2);
     const QUIET_POLL: Duration = Duration::from_secs(10);
     /// How long the target may stay unreadable before the wait gives up on it.
@@ -739,6 +740,11 @@ async fn checks(
     // every time the reading is contradicted.
     let mut verdictless_since: Option<i64> = None;
     let mut unavailable_since: Option<i64> = None;
+    // When this wait first read its lanes as held open by placement alone.
+    // `None` whenever a lane runs, the node works, or the lanes settle, so the
+    // bound counts only an unbroken stretch with nothing running.
+    let mut unplaced_since: Option<i64> = None;
+    crate::orchestrator::wakes::take_settle_wake_back(orch, &wait.job_id, uri).await;
     loop {
         stand_down_if_settled(db, wait_id).await?;
         let snapshot = match node_checks_settlement(orch, job_id, suite).await {
@@ -784,7 +790,26 @@ async fn checks(
                         .await;
                 }
             }
-            Settlement::Moving(_) => verdictless_since = None,
+            Settlement::Moving(moving) => {
+                verdictless_since = None;
+                if moving.only_awaiting_placement() {
+                    let since = *unplaced_since.get_or_insert(now);
+                    if now - since >= NOT_PLACED_BOUND_MS {
+                        crate::orchestrator::wakes::hand_settle_wake_to(orch, &wait.job_id, uri)
+                            .await?;
+                        let lanes = unplaced_lanes(orch, job_id, &snapshot, now).await;
+                        return Ok(not_placed_lanes_result(
+                            uri,
+                            suite,
+                            lanes,
+                            now - since,
+                            now - created,
+                        ));
+                    }
+                } else {
+                    unplaced_since = None;
+                }
+            }
         }
         let in_flight =
             orch.turn_end_checks_in_flight(job_id) || orch.write_checks_in_flight(job_id);
@@ -806,14 +831,14 @@ async fn checks(
 async fn check_requests(
     orch: &Orchestrator,
     db: &LocalDb,
-    wait_id: &str,
+    wait: &Record,
     uri: &str,
     project_id: &str,
     ids: &[String],
-    created: i64,
 ) -> Result<String, String> {
     use crate::execution::checks::requests;
     const HEARTBEAT: Duration = Duration::from_secs(60);
+    let (wait_id, created) = (wait.id.as_str(), wait.created);
     let request_db = requests::request_db(orch, project_id).await?;
     let project_key = request_db
         .query_opt_text(
@@ -823,6 +848,16 @@ async fn check_requests(
         .await
         .map_err(|error| error.to_string())?
         .unwrap_or_default();
+    for id in ids {
+        if let Some(row) = requests::load_request(&request_db, project_id, id).await? {
+            crate::orchestrator::wakes::take_settle_wake_back(
+                orch,
+                &wait.job_id,
+                &row.uri(&project_key),
+            )
+            .await;
+        }
+    }
     loop {
         stand_down_if_settled(db, wait_id).await?;
         // Subscribed before reading, so a settlement between the read and the
@@ -870,8 +905,245 @@ async fn check_requests(
             })
             .to_string());
         }
-        let _ = tokio::time::timeout(HEARTBEAT, settled.changed()).await;
+        let open: Vec<&requests::CheckRequestRow> =
+            rows.iter().filter(|row| row.is_open()).collect();
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut patience = HEARTBEAT;
+        if let Some(due) = unplaced_deadline(&open, created) {
+            if now >= due {
+                for row in &open {
+                    crate::orchestrator::wakes::hand_settle_wake_to(
+                        orch,
+                        &wait.job_id,
+                        &row.uri(&project_key),
+                    )
+                    .await?;
+                }
+                return Ok(not_placed_requests_result(
+                    uri,
+                    &project_key,
+                    &open,
+                    created,
+                    now,
+                ));
+            }
+            patience = patience.min(Duration::from_millis((due - now) as u64));
+        }
+        let _ = tokio::time::timeout(patience, settled.changed()).await;
     }
+}
+
+/// How long a checks wait stays parked on work no machine has taken before it
+/// resumes its agent with why (`outcome: "not_placed"`). Counted per wait, and
+/// only over time with no lane running, so a suite that runs for hours is never
+/// cut short and an agent that waits again is told again after the same bound.
+/// Nothing about the work changes when it fires: the check stays queued.
+pub(crate) const NOT_PLACED_BOUND_MS: i64 = 20 * 60 * 1000;
+
+/// When every open request a wait depends on will have gone
+/// [`NOT_PLACED_BOUND_MS`] without a machine during this wait, or `None`
+/// while any of them is placed. A request queued long before the wait armed
+/// still gets the whole bound, so waiting again is never answered at once.
+fn unplaced_deadline(open: &[&CheckRequestRow], created: i64) -> Option<i64> {
+    if open.is_empty() {
+        return None;
+    }
+    open.iter()
+        .map(|row| {
+            row.unplaced_since_ms()
+                .map(|since| since.max(created) + NOT_PLACED_BOUND_MS)
+        })
+        .collect::<Option<Vec<_>>>()?
+        .into_iter()
+        .max()
+}
+
+fn not_placed_next(cancel_targets: &[String]) -> String {
+    let cancel = cancel_targets
+        .iter()
+        .map(|uri| {
+            format!("write({{changes:[{{target:\"{uri}\",mode:\"patch\",payload:{{action:\"cancel\"}}}}]}})")
+        })
+        .collect::<Vec<_>>();
+    let mut next = "Nothing was cancelled and this is not a failure: the work is still queued, and its verdict reaches you as a wake when it settles, so you may end your turn. To keep waiting, run the same waitFor again; it answers again with fresh reasons if nothing has taken the work after another bound.".to_string();
+    if !cancel.is_empty() {
+        next.push_str(&format!(
+            " To withdraw it instead: {}.",
+            cancel.join(" or ")
+        ));
+    }
+    next
+}
+
+/// The `not_placed` answer of a wait on check requests: each request still
+/// without a machine, how long it has queued, how often it was refused, and
+/// why, in the words of its own record.
+fn not_placed_requests_result(
+    uri: &str,
+    project_key: &str,
+    open: &[&CheckRequestRow],
+    created: i64,
+    now: i64,
+) -> String {
+    use crate::execution::checks_status::human_duration;
+    let mut unplaced = Vec::new();
+    let mut targets = Vec::new();
+    for row in open {
+        let request = row.uri(project_key);
+        let queued_since = row.queued_at_ms.unwrap_or(row.accepted_at_ms);
+        let mut entry = serde_json::json!({
+            "uri": request,
+            "suite": row.suite,
+            "state": row.state,
+            "queuedFor": human_duration(now.saturating_sub(queued_since).max(0) as u64),
+            "refusals": row.held_count,
+            "reasons": row.placement_reasons(),
+        });
+        if let Some(machine) = &row.pinned_executor {
+            entry["pinnedTo"] = serde_json::json!(machine);
+        }
+        if let Some(at) = row.held_at_ms {
+            entry["latestRefusalAgo"] =
+                serde_json::json!(human_duration(now.saturating_sub(at).max(0) as u64));
+        }
+        unplaced.push(entry);
+        targets.push(request);
+    }
+    serde_json::json!({
+        "outcome": "not_placed",
+        "checks": uri,
+        "summary": format!(
+            "No machine has taken {} in the last {}; {} still queued.",
+            if open.len() == 1 { "this check request".to_string() } else { format!("these {} check requests", open.len()) },
+            human_duration(NOT_PLACED_BOUND_MS as u64),
+            if open.len() == 1 { "it is" } else { "they are" },
+        ),
+        "unplaced": unplaced,
+        "next": not_placed_next(&targets),
+        "elapsedMs": now - created,
+    })
+    .to_string()
+}
+
+/// One lane a node's checks wait is held on that no machine has taken.
+struct UnplacedLane {
+    name: String,
+    standing: String,
+    reasons: Vec<String>,
+    refusals: Option<i64>,
+    request: Option<String>,
+}
+
+/// The watched lanes still owed, each with where its placement stands: the
+/// lane's own placement account, and its refusal count when a check request
+/// carries the lane (write lanes do; turn-end review lanes have no row).
+async fn unplaced_lanes(
+    orch: &Orchestrator,
+    job_id: &str,
+    snapshot: &ChecksSnapshot,
+    now: i64,
+) -> Vec<UnplacedLane> {
+    use crate::execution::checks::requests;
+    use crate::execution::checks_status::{placement_reason_clauses, LaneProgress, NodeCheckState};
+    let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
+        .await
+        .ok();
+    let mut lanes = Vec::new();
+    for status in snapshot
+        .statuses
+        .iter()
+        .filter(|status| status.state == NodeCheckState::Pending)
+    {
+        let standing = status.progress.as_ref().map_or_else(
+            || "selected; not yet offered to any machine".to_string(),
+            |progress| progress.summary(now.max(0) as u64),
+        );
+        let mut reasons: Vec<String> = match &status.progress {
+            Some(LaneProgress::Dispatching {
+                diagnostic: Some(diagnostic),
+                ..
+            }) => placement_reason_clauses(diagnostic)
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            _ => Vec::new(),
+        };
+        let mut refusals = None;
+        let mut request = None;
+        if let (Some(db), Some(fleet_request)) = (&db, &status.request_id) {
+            if let Ok(Some(row)) = requests::open_request_for_fleet_request(db, fleet_request).await
+            {
+                refusals = Some(row.held_count);
+                if row.held_by.is_some() {
+                    reasons = row.placement_reasons();
+                }
+                request = db
+                    .query_opt_text(
+                        "SELECT key FROM projects WHERE id=?1",
+                        (row.project_id.clone(),),
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|key| row.uri(&key));
+            }
+        }
+        lanes.push(UnplacedLane {
+            name: status.name.clone(),
+            standing,
+            reasons,
+            refusals,
+            request,
+        });
+    }
+    lanes
+}
+
+/// The `not_placed` answer of a wait on a node's lanes.
+fn not_placed_lanes_result(
+    uri: &str,
+    suite: Option<&str>,
+    lanes: Vec<UnplacedLane>,
+    unplaced_ms: i64,
+    elapsed_ms: i64,
+) -> String {
+    use crate::execution::checks_status::human_duration;
+    let targets: Vec<String> = lanes
+        .iter()
+        .filter_map(|lane| lane.request.clone())
+        .collect();
+    let unplaced: Vec<serde_json::Value> = lanes
+        .into_iter()
+        .map(|lane| {
+            let mut entry = serde_json::json!({
+                "lane": lane.name,
+                "standing": lane.standing,
+                "reasons": lane.reasons,
+            });
+            if let Some(refusals) = lane.refusals {
+                entry["refusals"] = serde_json::json!(refusals);
+            }
+            if let Some(request) = lane.request {
+                entry["request"] = serde_json::json!(request);
+            }
+            entry
+        })
+        .collect();
+    let mut value = serde_json::json!({
+        "outcome": "not_placed",
+        "checks": uri,
+        "summary": format!(
+            "No machine has taken the remaining lanes in the last {}; nothing else holds them, and they are still queued.",
+            human_duration(unplaced_ms.max(0) as u64)
+        ),
+        "unplaced": unplaced,
+        "next": not_placed_next(&targets),
+        "elapsedMs": elapsed_ms,
+    });
+    if let Some(suite) = suite {
+        value["suite"] = serde_json::json!(suite);
+    }
+    value.to_string()
 }
 
 /// Request absence is durable, head-scoped evidence, not an inference from a

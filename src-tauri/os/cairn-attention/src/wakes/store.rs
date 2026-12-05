@@ -696,6 +696,52 @@ pub async fn unsubscribe_matching(
     Ok(1)
 }
 
+/// Remove the one-shot subscriptions that `created_by` placed on one source
+/// for one job, and none the job made for itself. Returns how many it removed.
+/// The inverse of a [`subscribe_one_shot`] a system component made on a job's
+/// behalf, for when that component takes the delivery back.
+pub async fn release_one_shot_created_by(
+    db: &LocalDb,
+    job_id: &str,
+    source_kind: &str,
+    source_ref: &str,
+    created_by: &str,
+) -> Result<usize, String> {
+    let source = WakeSource::from_parts(source_kind, Some(source_ref))?;
+    let (job_id, source_kind, created_by) = (
+        job_id.to_string(),
+        source.kind().to_string(),
+        created_by.to_string(),
+    );
+    let source_ref = source.reference().map(cairn_uri::canonicalize_uri_identity);
+    db.write(|conn| {
+        let (job_id, source_kind, source_ref, created_by) = (
+            job_id.clone(),
+            source_kind.clone(),
+            source_ref.clone(),
+            created_by.clone(),
+        );
+        Box::pin(async move {
+            let removed = conn
+                .execute(
+                    "DELETE FROM wake_subscriptions
+                     WHERE job_id = ?1 AND source_kind = ?2 AND source_ref = ?3
+                       AND created_by = ?4 AND one_shot = 1",
+                    params![
+                        job_id.as_str(),
+                        source_kind.as_str(),
+                        source_ref.as_deref(),
+                        created_by.as_str()
+                    ],
+                )
+                .await?;
+            Ok(removed as usize)
+        })
+    })
+    .await
+    .map_err(|error| format!("Failed to release wake subscriptions: {error}"))
+}
+
 async fn update_state_matching(
     db: &LocalDb,
     job_id: &str,

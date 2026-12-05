@@ -1019,3 +1019,191 @@ async fn issue_resolution_only_selects_handoff_and_carried_requests() {
     cadences.sort();
     assert_eq!(cadences, ["carried", "handoff"]);
 }
+
+/// The requester node of `row_fixture`'s requests, with a run a wake can reach.
+async fn seed_waiting_node(orch: &Orchestrator) {
+    orch.db
+        .local
+        .execute_script(
+            "INSERT INTO issues(id,project_id,number,title,status,progress,attention,created_at,updated_at)
+               VALUES('i','p',7,'I','active','active','none',1,1);
+             INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq)
+               VALUES('e','r','i','p','running',1,1);
+             UPDATE jobs SET issue_id='i',execution_id='e',node_name='builder',uri_segment='builder' WHERE id='j';
+             INSERT INTO runs(id,project_id,job_id,issue_id,created_at,updated_at) VALUES('j-run','p','j','i',1,1);",
+        )
+        .await
+        .unwrap();
+}
+
+/// Run job `j`'s checks wait on `ids`, armed `armed_ago_ms` ago, for at most
+/// `patience`: its answer, or `None` while it is still waiting.
+async fn wait_on_requests(
+    orch: &Orchestrator,
+    uri: &str,
+    ids: &[String],
+    armed_ago_ms: i64,
+    patience: std::time::Duration,
+) -> Option<serde_json::Value> {
+    use crate::mcp::handlers::durable_suspend::{Condition, Record};
+    let record = Record {
+        id: "wait-1".into(),
+        job_id: "j".into(),
+        run_id: "j-run".into(),
+        session_id: "s".into(),
+        turn_id: "t".into(),
+        tool_use_id: "tool".into(),
+        condition: Condition::CheckRequests {
+            uri: uri.into(),
+            project_id: "p".into(),
+            ids: ids.to_vec(),
+        },
+        deadline: None,
+        created: now_ms() - armed_ago_ms,
+    };
+    let answer = tokio::time::timeout(
+        patience,
+        crate::mcp::handlers::owned_wait::trigger(orch.clone(), orch.db.local.clone(), record),
+    )
+    .await
+    .ok()?;
+    Some(serde_json::from_str(&answer.unwrap()).unwrap())
+}
+
+async fn settle_wakes_told(orch: &Orchestrator) -> i64 {
+    orch.db
+        .local
+        .query_one(
+            "SELECT COUNT(*) FROM messages WHERE content LIKE '[Check request settled]%'",
+            (),
+            |row| row.i64(0),
+        )
+        .await
+        .unwrap()
+}
+
+/// cairn/8286, from the 12-05 specimen (check-requests/49219: 827 refusals,
+/// its builder parked six and a half hours). A wait on a request no machine
+/// takes answers `not_placed` once the bound passes, with the request's own
+/// refusal count and per-machine reasons, and leaves the request queued. A
+/// fresh wait on it is not answered at once however long it has queued, and
+/// answers again after the bound with the reasons as they stand then. The
+/// verdict that finally comes wakes the agent exactly once.
+#[tokio::test]
+async fn an_unplaced_request_resumes_its_waiter_and_its_verdict_still_wakes_it_once() {
+    use crate::mcp::handlers::owned_wait::NOT_PLACED_BOUND_MS;
+    let (_root, orch) = row_fixture().await;
+    seed_waiting_node(&orch).await;
+    let id = insert_request(
+        &orch,
+        "queued",
+        "held_by='placement of request r1 (attempt a1): declined by bgsrv-ub (full: 3 cells running), fedora (low disk); not offered to bgsrv-win (wrong platform)',
+         held_count=827, held_at_ms=1, queued_at_ms=1",
+    )
+    .await;
+    let uri = row(&orch, &id).await.uri("proj");
+    let ids = [id.clone()];
+    let past_the_bound = NOT_PLACED_BOUND_MS + 1_000;
+    let patience = std::time::Duration::from_secs(10);
+
+    let told = wait_on_requests(&orch, &uri, &ids, past_the_bound, patience)
+        .await
+        .expect("a wait past the bound on an unplaced request answers");
+    assert_eq!(told["outcome"], "not_placed", "{told}");
+    let unplaced = &told["unplaced"][0];
+    assert_eq!(unplaced["uri"], uri.as_str(), "{told}");
+    assert_eq!(unplaced["refusals"], 827, "{told}");
+    assert_eq!(
+        unplaced["reasons"],
+        serde_json::json!([
+            "declined by bgsrv-ub (full: 3 cells running), fedora (low disk)",
+            "not offered to bgsrv-win (wrong platform)"
+        ]),
+        "{told}"
+    );
+    let next = told["next"].as_str().unwrap();
+    assert!(
+        next.contains("still queued") && next.contains("wake"),
+        "{next}"
+    );
+    assert!(
+        next.contains(&format!("target:\"{uri}\"")) && next.contains("cancel"),
+        "{next}"
+    );
+    assert_eq!(
+        row(&orch, &id).await.state,
+        "queued",
+        "nothing was withdrawn"
+    );
+
+    // Waiting again restarts the bound: queued for hours, still not answered now.
+    assert!(
+        wait_on_requests(
+            &orch,
+            &uri,
+            &ids,
+            0,
+            std::time::Duration::from_millis(1_500)
+        )
+        .await
+        .is_none(),
+        "a fresh wait gets the whole bound before it is told again"
+    );
+    orch.db
+        .local
+        .execute(
+            "UPDATE check_requests SET held_by='declined by bgsrv-ub2 (host pressure: cpu 97%)', held_count=828 WHERE id=?1",
+            (id.clone(),),
+        )
+        .await
+        .unwrap();
+    let again = wait_on_requests(&orch, &uri, &ids, past_the_bound, patience)
+        .await
+        .expect("a second wait past its bound answers again");
+    assert_eq!(again["outcome"], "not_placed", "{again}");
+    assert_eq!(again["unplaced"][0]["refusals"], 828, "{again}");
+    assert_eq!(
+        again["unplaced"][0]["reasons"],
+        serde_json::json!(["declined by bgsrv-ub2 (host pressure: cpu 97%)"]),
+        "fresh reasons, from the record as it stands now: {again}"
+    );
+
+    let settled = CheckRequestAnswer::Failed {
+        error: "done".into(),
+    };
+    settle(
+        &orch,
+        &orch.db.local,
+        &row(&orch, &id).await,
+        settled.clone(),
+    )
+    .await;
+    assert_eq!(
+        settle_wakes_told(&orch).await,
+        1,
+        "the verdict wakes the waiter"
+    );
+    settle(&orch, &orch.db.local, &row(&orch, &id).await, settled).await;
+    assert_eq!(settle_wakes_told(&orch).await, 1, "and only once");
+}
+
+/// A request a machine is running is never answered `not_placed`, however
+/// long its suite takes.
+#[tokio::test]
+async fn a_running_request_never_resumes_its_waiter_early() {
+    use crate::mcp::handlers::owned_wait::NOT_PLACED_BOUND_MS;
+    let (_root, orch) = row_fixture().await;
+    seed_waiting_node(&orch).await;
+    let id = insert_request(&orch, "running", "executor='bgsrv-ub', held_count=3").await;
+    let uri = row(&orch, &id).await.uri("proj");
+    assert!(wait_on_requests(
+        &orch,
+        &uri,
+        &[id],
+        10 * NOT_PLACED_BOUND_MS,
+        std::time::Duration::from_millis(1_500)
+    )
+    .await
+    .is_none());
+    assert_eq!(settle_wakes_told(&orch).await, 0);
+}
