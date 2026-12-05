@@ -34,7 +34,7 @@ pub async fn update_execution_agent(
     orch: &Orchestrator,
     execution_id: &str,
     agent_id: &str,
-    agent_snapshot: AgentSnapshot,
+    agent_patch: serde_json::Value,
     actor: Option<&str>,
 ) -> Result<(), String> {
     let owning = crate::execution::routing::owning_db_for_execution(&orch.db, execution_id).await?;
@@ -47,17 +47,18 @@ pub async fn update_execution_agent(
     let snapshot_lock = orch.execution_lock(execution_id);
     let snapshot_guard = snapshot_lock.lock().await;
 
-    let snapshot_json = load_execution_snapshot_json(db, execution_id)
+    let mut snapshot = load_execution_snapshot(db, execution_id)
         .await?
         .ok_or("Execution has no snapshot")?;
-
-    let mut snapshot = crate::config::snapshot_migrate::load(&snapshot_json)
-        .map_err(|e| format!("Failed to parse snapshot: {e}"))?;
 
     // The edit is stored as made: a pin runs verbatim on the agent's jobs, and
     // an allotment is what a node that has not launched yet will select
     // within. A job that already launched keeps the selection it stored.
-    let mut normalized_snapshot = agent_snapshot;
+    let patch = agent_patch
+        .as_object()
+        .ok_or("Agent patch must be an object")?;
+    let mut normalized_snapshot =
+        crate::models::merge_agent_patch(snapshot.agents.get(agent_id), patch)?;
 
     // A pin the edit changes is stored as the catalog spells it, which is what
     // its jobs will be launched with. One the edit keeps is not a model edit,
@@ -81,13 +82,10 @@ pub async fn update_execution_agent(
         normalized_snapshot.selection = Some(resolved);
     }
 
-    // This is the one door an agent snapshot is edited through, so it is the one
-    // place that can honestly say an edit happened. The stamp is what tells a
-    // long-lived host (a thread session) that this snapshot is now customized
-    // and must stop being re-resolved from its authored definition each turn.
-    // Set server-side from the edit itself, never from the incoming payload:
-    // `merge_agent_patch` strips the field so a caller cannot assert it.
-    normalized_snapshot.edited_at = Some(chrono::Utc::now().timestamp());
+    // Only actual value changes customize the snapshot. Keep earlier overrides,
+    // and derive metadata server-side rather than trusting caller assertions.
+    let changed = changed_keys(snapshot.agents.get(agent_id), &normalized_snapshot);
+    normalized_snapshot.edited_keys.extend(changed);
 
     let edit = AgentEdit::between(
         execution_id,
@@ -274,14 +272,31 @@ async fn propagate_agent_changes_to_processes(
     }
 }
 
-async fn load_execution_snapshot_json(
+pub(crate) async fn load_execution_snapshot(
     db: &LocalDb,
     execution_id: &str,
-) -> Result<Option<String>, String> {
-    db.query_opt_text(
-        "SELECT snapshot FROM executions WHERE id = ?1",
-        params![execution_id],
-    )
+) -> Result<Option<crate::models::ExecutionSnapshot>, String> {
+    let execution_id = execution_id.to_string();
+    db.read(|conn| {
+        let execution_id = execution_id.clone();
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    "SELECT snapshot FROM executions WHERE id = ?1",
+                    params![execution_id.as_str()],
+                )
+                .await?;
+            let Some(row) = rows.next().await? else {
+                return Ok(None);
+            };
+            let Some(json) = row.opt_text(0)? else {
+                return Ok(None);
+            };
+            crate::config::snapshot_migrate::load_conn(conn, &execution_id, &json)
+                .await
+                .map(Some)
+        })
+    })
     .await
     .map_err(|e| format!("Failed to load execution: {e}"))
 }
@@ -342,7 +357,10 @@ fn changed_keys(before: Option<&AgentSnapshot>, after: &AgentSnapshot) -> Vec<St
     let (before, after) = (object(before), object(Some(after)));
     let keys: std::collections::BTreeSet<&String> = before.keys().chain(after.keys()).collect();
     keys.into_iter()
-        .filter(|key| key.as_str() != "editedAt" && before.get(*key) != after.get(*key))
+        .filter(|key| {
+            !matches!(key.as_str(), "editedAt" | "editedKeys")
+                && before.get(*key) != after.get(*key)
+        })
         .cloned()
         .collect()
 }
@@ -439,4 +457,33 @@ async fn load_agent_job_sessions(
     })
     .await
     .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_patch_preserves_latest_prompt_and_previous_overrides() {
+        let latest: AgentSnapshot = serde_json::from_value(serde_json::json!({
+            "id": "thread", "name": "Thread", "description": "", "prompt": "Latest definition",
+            "editedKeys": ["selection"]
+        }))
+        .unwrap();
+        let patch = serde_json::json!({
+            "providerAccount": {"account": "work"},
+            "editedKeys": ["prompt"], "editedAt": 42
+        });
+        let mut after =
+            crate::models::merge_agent_patch(Some(&latest), patch.as_object().unwrap()).unwrap();
+        let changed = changed_keys(Some(&latest), &after);
+        assert_eq!(changed, vec!["providerAccount"]);
+        after.edited_keys.extend(changed);
+        assert_eq!(after.prompt, "Latest definition");
+        assert_eq!(
+            after.edited_keys,
+            ["providerAccount".to_string(), "selection".to_string()].into()
+        );
+        assert!(changed_keys(Some(&after), &after).is_empty());
+    }
 }

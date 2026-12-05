@@ -471,7 +471,7 @@ pub async fn launch(
         .ok_or("generation agent has no snapshot")?;
     agent_snapshot.prompt.push_str(&format!("\n\n{prompt}"));
     // Tracking refreshes must not discard this generation-specific launch context.
-    agent_snapshot.edited_at = Some(orch.services.clock.now());
+    agent_snapshot.edited_keys.insert("prompt".to_string());
     let customization =
         crate::models::LaunchCustomization::Snapshot(crate::models::SnapshotOverrides {
             recipe: Some(snapshot.recipe.clone()),

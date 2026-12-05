@@ -585,7 +585,7 @@ mod tests {
 
     fn agent_snapshot(id: &str, model: &str) -> AgentSnapshot {
         AgentSnapshot {
-            edited_at: None,
+            edited_keys: Default::default(),
             id: id.to_string(),
             name: id.to_string(),
             description: String::new(),

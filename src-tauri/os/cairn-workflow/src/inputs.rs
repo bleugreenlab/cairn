@@ -26,12 +26,12 @@ pub async fn load_execution_snapshot_conn(
         .map(|row| row.opt_text(0))
         .transpose()?
         .flatten();
-    snapshot_json
-        .map(|json| {
-            crate::snapshot_migrate::load(&json)
-                .map_err(|e| DbError::Row(format!("Failed to parse execution snapshot: {e}")))
-        })
-        .transpose()
+    match snapshot_json {
+        Some(json) => crate::snapshot_migrate::load_conn(conn, execution_id, &json)
+            .await
+            .map(Some),
+        None => Ok(None),
+    }
 }
 
 async fn require_execution_snapshot_conn(

@@ -4187,8 +4187,7 @@ async fn load_execution_snapshot_conn(
     let Some(snapshot_json) = row.opt_text(0)? else {
         return Err(DbError::Row("execution has no snapshot".to_string()));
     };
-    crate::config::snapshot_migrate::load(&snapshot_json)
-        .map_err(|error| DbError::Row(error.to_string()))
+    crate::config::snapshot_migrate::load_conn(conn, execution_id, &snapshot_json).await
 }
 
 /// Joins `delegator` to job `j` when `j` works on the branch of the job that

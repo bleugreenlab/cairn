@@ -145,7 +145,7 @@ impl FileAgent {
     /// launch; only an operator's pin sets `selection`.
     pub fn snapshot(&self) -> crate::models::AgentSnapshot {
         crate::models::AgentSnapshot {
-            edited_at: None,
+            edited_keys: Default::default(),
             id: self.id.clone(),
             name: self.name.clone(),
             description: self.description.clone(),

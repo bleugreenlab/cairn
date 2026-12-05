@@ -138,11 +138,9 @@ pub(super) async fn load_agent_snapshot_data(
 /// it was resolved from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SnapshotFreshness {
-    /// Re-resolve an unedited snapshot from the agent files. A thread session is
-    /// a single job that lives for months, so freezing its agent at creation
-    /// would mean an edit to `thread.md` never reaches any thread that already
-    /// exists — which is exactly the reach a Thread prompt change ships for. An
-    /// explicit edit (`AgentSnapshot::edited_at`) ends the tracking.
+    /// Re-resolve from the agent files, retaining explicitly edited fields.
+    /// A thread session lives for months, so definition changes must continue
+    /// reaching it even after an operator pins its model or account.
     Tracking,
     /// Never re-resolve. An execution's snapshot IS its reproducibility
     /// guarantee: what ran is what was captured when it started.
@@ -179,9 +177,8 @@ impl SnapshotFreshness {
 ///
 /// Four cases, in order: no execution at all (create one); an execution whose
 /// snapshot lacks this agent (repair it IN PLACE, so a thread that has already
-/// delegated keeps its `delegated_packets`); an unedited snapshot on a tracking
-/// host (re-resolve); an edited snapshot (leave alone). Idempotent, and a no-op
-/// for a job whose execution already snapshots it.
+/// delegated keeps its `delegated_packets`); a tracking host (re-resolve with
+/// edited fields retained); a frozen host (leave alone). Idempotent.
 pub(crate) async fn ensure_host_agent_snapshot(
     orch: &Orchestrator,
     job: &DbJob,
@@ -254,7 +251,7 @@ pub(crate) async fn ensure_execution_agent_snapshot(
     let stored = snapshot.agents.get(agent_config_id).cloned();
     let refresh = match &stored {
         None => true,
-        Some(agent) => freshness == SnapshotFreshness::Tracking && agent.edited_at.is_none(),
+        Some(_) => freshness == SnapshotFreshness::Tracking,
     };
     if !refresh {
         return Ok(());
@@ -278,7 +275,7 @@ pub(crate) async fn ensure_execution_agent_snapshot(
     // root not mounted — must not brick the turn. It just stops tracking until
     // the definition resolves again. A snapshot that does not exist yet has no
     // such fallback, and that case propagates below.
-    let resolved = match resolve_host_agent(
+    let mut resolved = match resolve_host_agent(
         &orch.config_dir,
         agent_config_id,
         job_model,
@@ -294,6 +291,9 @@ pub(crate) async fn ensure_execution_agent_snapshot(
         }
         Err(error) => return Err(error),
     };
+    if let Some(stored) = &stored {
+        carry_edited_fields(stored, &mut resolved)?;
+    }
     if stored
         .as_ref()
         .is_some_and(|stored| agent_snapshots_match(stored, &resolved))
@@ -341,11 +341,10 @@ pub async fn ensure_job_agent_snapshot(
 /// host if needed. Existing agent customizations and tracking status survive.
 /// The job model and existing host pin are written in one transaction.
 ///
-/// `jobs.model` stores only the name, and every turn re-resolves an unedited
+/// `jobs.model` stores only the name, and every launch re-resolves a tracking
 /// host from the agent files and that name; the pin seated here is the
 /// selection that re-resolution keeps the provider from
-/// ([`resolve_host_agent`]). The snapshot is not marked edited, so the thread
-/// still tracks its agent definition.
+/// ([`resolve_host_agent`]). Seating the pin does not customize other fields.
 pub(crate) async fn seat_job_selection(
     orch: &Orchestrator,
     job_id: &str,
@@ -535,7 +534,7 @@ async fn create_host_execution(
 /// deliberately prefers it over the config's selection (CAIRN-3798) — so when it
 /// is set the snapshot's `selection` is DERIVED from it. That is what makes the
 /// two agree instead of compete, and it is what a per-thread agent editor
-/// displays. Because an unedited host snapshot re-reads its agent every turn, a
+/// displays. Because a tracking host snapshot re-reads its agent every launch, a
 /// model change on the job flows into the snapshot on the next turn with no
 /// second write path.
 ///
@@ -612,6 +611,29 @@ fn host_skill_snapshots(
             });
     }
     out
+}
+
+/// Overlay customized fields on a fresh definition. Missing serialized values
+/// are overrides too: clearing an optional field must not restore its default.
+fn carry_edited_fields(stored: &AgentSnapshot, resolved: &mut AgentSnapshot) -> Result<(), String> {
+    let stored_fields = serde_json::to_value(stored).map_err(|e| e.to_string())?;
+    let mut fresh = serde_json::to_value(&*resolved).map_err(|e| e.to_string())?;
+    let fields = fresh
+        .as_object_mut()
+        .ok_or("Agent snapshot is not an object")?;
+    for key in &stored.edited_keys {
+        match stored_fields.get(key) {
+            Some(value) => {
+                fields.insert(key.clone(), value.clone());
+            }
+            None => {
+                fields.remove(key);
+            }
+        }
+    }
+    *resolved = serde_json::from_value(fresh).map_err(|e| e.to_string())?;
+    resolved.edited_keys = stored.edited_keys.clone();
+    Ok(())
 }
 
 /// Whether a stored agent snapshot already says what a fresh resolution says.
@@ -1465,7 +1487,7 @@ mod host_snapshot_tests {
             repaired.agents["thread"].selection.as_ref(),
             Some(&selection)
         );
-        assert_eq!(repaired.agents["thread"].edited_at, None);
+        assert!(repaired.agents["thread"].edited_keys.is_empty());
         assert!(repaired.agents["thread"]
             .prompt
             .contains("Revised while tracking."));
@@ -1485,21 +1507,102 @@ mod host_snapshot_tests {
     }
 
     #[tokio::test]
-    async fn an_unedited_tracking_snapshot_follows_its_agent_definition() {
+    async fn edited_model_and_account_keep_tracking_the_prompt() {
+        use super::super::node_selection::tests as selection;
         let fx = fixture("host-snapshot-tracking-refresh.db").await;
         seed_thread_session(&fx, None).await;
+        selection::serve_claude_and_codex(&fx.orch, selection::codex_on_top());
         let execution_id = fx.ensure("j", SnapshotFreshness::Tracking).await;
-
+        let pin = crate::models::ModelSelection::new("claude", Model::new("sonnet"));
+        let account = serde_json::json!({"account": "chosen-account"});
+        crate::execution::snapshot_edit::update_execution_agent(
+            &fx.orch,
+            &execution_id,
+            "thread",
+            serde_json::json!({ "selection": pin, "providerAccount": account }),
+            None,
+        )
+        .await
+        .unwrap();
         fx.write_agent("thread", &thread_agent("Hold the topic, revised."));
         fx.ensure("j", SnapshotFreshness::Tracking).await;
-
-        assert!(fx.snapshot(&execution_id).await.agents["thread"]
-            .prompt
-            .contains("revised"));
+        let snapshot = fx.snapshot(&execution_id).await;
+        let agent = &snapshot.agents["thread"];
+        assert!(agent.prompt.contains("revised"));
+        assert_eq!(agent.selection.as_ref(), Some(&pin));
+        assert_eq!(
+            serde_json::to_value(&agent.provider_account).unwrap(),
+            account
+        );
+        assert_eq!(
+            agent.edited_keys,
+            std::collections::BTreeSet::from([
+                "selection".to_string(),
+                "providerAccount".to_string(),
+            ])
+        );
     }
 
     #[tokio::test]
-    async fn an_edited_snapshot_stops_following_its_agent_definition() {
+    async fn legacy_customization_metadata_does_not_freeze_the_prompt() {
+        for (stamped, audited, name) in [
+            (true, false, "legacy-unaudited.db"),
+            (true, true, "legacy-audited.db"),
+            (false, false, "legacy-unstamped.db"),
+        ] {
+            let fx = fixture(name).await;
+            seed_thread_session(&fx, Some("sonnet")).await;
+            let execution_id = fx.ensure("j", SnapshotFreshness::Tracking).await;
+            let mut raw = serde_json::to_value(fx.snapshot(&execution_id).await).unwrap();
+            let agent = raw["agents"]["thread"].as_object_mut().unwrap();
+            agent.remove("editedKeys");
+            agent.remove("editedAt");
+            if stamped {
+                agent.insert("editedAt".into(), 1.into());
+            }
+            agent.insert(
+                "extras".into(),
+                serde_json::json!({"reasoningEffort": "high"}),
+            );
+            agent.insert(
+                "providerAccount".into(),
+                serde_json::json!({"account": "chosen-account"}),
+            );
+            let json = raw.to_string();
+            fx.db
+                .execute(
+                    "UPDATE executions SET snapshot = ?1 WHERE id = ?2",
+                    params![json.as_str(), execution_id.as_str()],
+                )
+                .await
+                .unwrap();
+            if audited {
+                fx.db.execute(
+                    "INSERT INTO execution_agent_edits (id, execution_id, agent_id, created_at, changed, before, after) VALUES ('edit', ?1, 'thread', 1, ?2, '{}', '{}')",
+                    params![execution_id.as_str(), r#"["selection","providerAccount"]"#],
+                ).await.unwrap();
+            }
+            fx.write_agent("thread", &thread_agent("Current definition prompt."));
+            fx.ensure("j", SnapshotFreshness::Tracking).await;
+            let snapshot = fx.snapshot(&execution_id).await;
+            let agent = &snapshot.agents["thread"];
+            assert!(agent.prompt.contains("Current definition prompt."));
+            assert_eq!(agent.selection.as_ref().unwrap().model.as_str(), "sonnet");
+            assert_eq!(
+                serde_json::to_value(&agent.provider_account).unwrap(),
+                serde_json::json!({"account": "chosen-account"})
+            );
+            assert!(!agent.edited_keys.contains("prompt"));
+            assert!(agent.edited_keys.contains("extras"));
+            assert_eq!(
+                agent.extras.as_ref().unwrap().reasoning_effort.as_deref(),
+                Some("high")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_edited_prompt_stays_while_other_fields_follow_the_definition() {
         let fx = fixture("host-snapshot-edit-freezes.db").await;
         seed_thread_session(&fx, None).await;
         let execution_id = fx.ensure("j", SnapshotFreshness::Tracking).await;
@@ -1510,15 +1613,22 @@ mod host_snapshot_tests {
             &fx.orch,
             &execution_id,
             "thread",
-            edited,
+            serde_json::json!({ "prompt": edited.prompt }),
             None,
         )
         .await
         .unwrap();
 
-        fx.write_agent("thread", &thread_agent("Hold the topic, revised."));
+        fx.write_agent(
+            "thread",
+            &thread_agent("Hold the topic, revised.").replace("fence: allow", "fence: ask"),
+        );
         fx.ensure("j", SnapshotFreshness::Tracking).await;
 
+        assert_eq!(
+            fx.snapshot(&execution_id).await.agents["thread"].fence,
+            Some(Fence::Ask)
+        );
         assert_eq!(
             fx.snapshot(&execution_id).await.agents["thread"].prompt,
             "Customized for this thread.",

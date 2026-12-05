@@ -250,17 +250,14 @@ pub async fn get_execution_snapshot_async(
     execution_id: &str,
 ) -> Result<Option<ExecutionSnapshot>, String> {
     let execution_id = execution_id.to_string();
-    let snapshot_json = db
-        .query_opt_text(
-            "SELECT snapshot FROM executions WHERE id = ?1",
-            params![execution_id.as_str()],
+    db.read(|conn| {
+        let execution_id = execution_id.clone();
+        Box::pin(
+            async move { crate::inputs::load_execution_snapshot_conn(conn, &execution_id).await },
         )
-        .await
-        .map_err(|e| format!("Failed to load execution: {e}"))?;
-
-    snapshot_json
-        .map(|json| crate::snapshot_migrate::load(&json))
-        .transpose()
+    })
+    .await
+    .map_err(|error| format!("Failed to load execution: {error}"))
 }
 
 async fn list_all_executions_async(

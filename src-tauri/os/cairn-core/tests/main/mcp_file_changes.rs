@@ -738,7 +738,7 @@ async fn seed_change_run(
     agents.insert(
         "agent-1".to_string(),
         AgentSnapshot {
-            edited_at: None,
+            edited_keys: Default::default(),
             id: "agent-1".to_string(),
             name: "Builder".to_string(),
             description: String::new(),

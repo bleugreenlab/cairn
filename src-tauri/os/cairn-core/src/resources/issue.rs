@@ -1351,7 +1351,7 @@ mod execution_snapshot_read_tests {
             edges: vec![],
         };
         let agent = AgentSnapshot {
-            edited_at: None,
+            edited_keys: Default::default(),
             id: "builder".to_string(),
             name: "Builder".to_string(),
             description: String::new(),

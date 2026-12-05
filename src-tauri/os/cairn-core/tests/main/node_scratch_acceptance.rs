@@ -374,7 +374,7 @@ async fn upload_delta(
 
 fn agent_snapshot() -> AgentSnapshot {
     AgentSnapshot {
-        edited_at: None,
+        edited_keys: Default::default(),
         id: "agent-1".to_string(),
         name: "Builder".to_string(),
         description: String::new(),

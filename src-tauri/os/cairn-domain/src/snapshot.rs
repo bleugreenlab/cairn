@@ -232,23 +232,12 @@ pub struct AgentSnapshot {
     /// Legacy flat resolved backend — deserialize-only, see `model`.
     #[serde(default, skip_serializing)]
     pub resolved_backend: Option<String>,
-    /// When this agent snapshot was last explicitly edited, in epoch seconds.
-    ///
-    /// `None` means the snapshot still tracks the agent definition it was
-    /// resolved from. A long-lived host — a thread session, which can run for
-    /// months — re-resolves an unedited snapshot from files on each turn so an
-    /// authored prompt change still reaches it, and leaves an edited one alone
-    /// so a per-thread customization is not silently reverted. An execution's
-    /// snapshot is frozen either way; its reproducibility guarantee does not
-    /// depend on this field.
-    ///
-    /// Stamped server-side by the one canonical edit door
-    /// (`execution::snapshot_edit::update_execution_agent`); a caller-supplied
-    /// patch cannot write it, because [`merge_agent_patch`] strips it.
-    /// `#[serde(default)]` reads every pre-existing snapshot as unedited, which
-    /// is the correct reading for all of them.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub edited_at: Option<i64>,
+    /// Serialized field names explicitly customized through the snapshot editor.
+    /// Tracking hosts re-resolve their definition and retain only these fields;
+    /// execution-owned snapshots remain frozen regardless of this set.
+    /// An empty set must serialize: absence identifies legacy picker metadata.
+    #[serde(default)]
+    pub edited_keys: std::collections::BTreeSet<String>,
 }
 
 /// Snapshot of a skill configuration at execution time
@@ -379,8 +368,8 @@ pub struct SnapshotOverrides {
 /// reporting a problem. Dropping the pin hands the node back to selection.
 const SELECTION_INPUTS: &[&str] = &["models"];
 
-/// Serialized name of [`AgentSnapshot::edited_at`], which no patch may set.
-const EDITED_AT_FIELD: &str = "editedAt";
+/// Server-owned customization metadata, which no patch may set.
+const EDITED_KEYS_FIELD: &str = "editedKeys";
 
 /// Shallow-merge a partial agent-snapshot patch over a stored snapshot and
 /// validate the result as a complete [`AgentSnapshot`].
@@ -396,14 +385,10 @@ pub fn merge_agent_patch(
     base: Option<&AgentSnapshot>,
     patch: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<AgentSnapshot, String> {
-    // `editedAt` is a server-stamped fact about when an edit happened, not a
-    // field an edit gets to assert. Dropping it here means a patch can neither
-    // forge an edit (freezing a snapshot that was never customized) nor erase
-    // one (handing a customized snapshot back to file re-resolution); a base
-    // that already carries the stamp keeps it.
+    // Customization metadata is derived from the edit, never supplied by it.
     let patch = &patch
         .iter()
-        .filter(|(key, _)| key.as_str() != EDITED_AT_FIELD)
+        .filter(|(key, _)| key.as_str() != EDITED_KEYS_FIELD && key.as_str() != "editedAt")
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect::<serde_json::Map<String, serde_json::Value>>();
     let merged = match base {
@@ -474,7 +459,7 @@ mod tests {
             agents: HashMap::from([(
                 "build".to_string(),
                 AgentSnapshot {
-                    edited_at: None,
+                    edited_keys: Default::default(),
                     id: "build".to_string(),
                     name: "Build Agent".to_string(),
                     description: "Builds things".to_string(),

@@ -29,7 +29,7 @@ fn settings_path(temp: &TempDir) -> std::path::PathBuf {
 /// minimal filler.
 fn agent_snapshot(sandbox: LegacySandbox, on_escape: LegacyOnEscape) -> AgentSnapshot {
     AgentSnapshot {
-        edited_at: None,
+        edited_keys: Default::default(),
         id: "agent-1".to_string(),
         name: "Builder".to_string(),
         description: String::new(),

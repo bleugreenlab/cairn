@@ -1392,7 +1392,7 @@ mod tests {
                         params![status],
                     )
                     .await?;
-                    cairn_db::stored_status::notifications::job_status_written(
+                    let _ = cairn_db::stored_status::notifications::job_status_written(
                         conn,
                         "j-running",
                         status,

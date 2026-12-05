@@ -758,11 +758,15 @@ pub(crate) async fn edit_execution_agent(
 ) -> Result<String, String> {
     let execution_id = resolve_execution_id(&orch.db.local, project_key, number, exec_seq).await?;
 
-    // Merge the patch over the stored agent snapshot so callers can send only the
-    // fields they want to change. A full snapshot is just a merge that touches
-    // every field, so full-replace callers (the UI command) are unaffected.
-    let agent_snapshot =
-        merge_agent_snapshot(&orch.db.local, &execution_id, agent_id, snapshot_patch).await?;
+    // Preview for authorization only; persistence merges the original partial
+    // patch again under the execution lock, never this potentially stale copy.
+    let agent_snapshot = merge_agent_snapshot(
+        &orch.db.local,
+        &execution_id,
+        agent_id,
+        snapshot_patch.clone(),
+    )
+    .await?;
 
     // Guard against the merged/effective snapshot: an omitted `fence` keeps the
     // stored value (no delta), so a non-fence sibling edit stays allowed.
@@ -781,7 +785,7 @@ pub(crate) async fn edit_execution_agent(
         orch,
         &execution_id,
         agent_id,
-        agent_snapshot,
+        snapshot_patch,
         actor.as_deref(),
     )
     .await?;
@@ -861,18 +865,9 @@ async fn load_agent_snapshot(
     execution_id: &str,
     agent_id: &str,
 ) -> Result<Option<AgentSnapshot>, String> {
-    let json = db
-        .query_opt_text(
-            "SELECT snapshot FROM executions WHERE id = ?1",
-            params![execution_id],
-        )
-        .await
-        .map_err(|e| format!("Failed to load execution snapshot: {e}"))?;
-    let Some(json) = json else {
-        return Ok(None);
-    };
-    let snapshot = crate::config::snapshot_migrate::load(&json)?;
-    Ok(snapshot.agents.get(agent_id).cloned())
+    let snapshot =
+        crate::execution::snapshot_edit::load_execution_snapshot(db, execution_id).await?;
+    Ok(snapshot.and_then(|snapshot| snapshot.agents.get(agent_id).cloned()))
 }
 
 /// Resolve `execution_id` for `(project_key, number, exec_seq)`.
@@ -1064,7 +1059,7 @@ mod snapshot_edit_guard_tests {
 
     fn agent_struct(id: &str, prompt: &str, fence: Fence) -> AgentSnapshot {
         AgentSnapshot {
-            edited_at: None,
+            edited_keys: Default::default(),
             id: id.to_string(),
             name: id.to_string(),
             description: String::new(),

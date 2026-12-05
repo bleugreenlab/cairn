@@ -19,6 +19,11 @@ use serde_json::Value;
 pub fn load(json: &str) -> Result<ExecutionSnapshot, String> {
     let mut value: serde_json::Value =
         serde_json::from_str(json).map_err(|e| format!("Failed to deserialize snapshot: {}", e))?;
+    migrate_edited_keys(&mut value, &std::collections::BTreeMap::new());
+    load_value(value)
+}
+
+fn load_value(mut value: Value) -> Result<ExecutionSnapshot, String> {
     migrate_ai_conditions(&mut value);
     migrate_frozen_presets(&mut value);
     let mut snapshot: ExecutionSnapshot = serde_json::from_value(value)
@@ -31,6 +36,78 @@ pub fn load(json: &str) -> Result<ExecutionSnapshot, String> {
         &mut snapshot.recipe.edges,
     );
     Ok(snapshot)
+}
+
+/// Load with the edit audit belonging to this execution, without rewriting its
+/// frozen content. Audit rows are consulted only for legacy edit metadata.
+pub async fn load_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    execution_id: &str,
+    json: &str,
+) -> crate::storage::DbResult<ExecutionSnapshot> {
+    use crate::storage::{DbError, RowExt};
+    let mut value: Value =
+        serde_json::from_str(json).map_err(|error| DbError::Row(error.to_string()))?;
+    let needs_audit = value
+        .get("agents")
+        .and_then(Value::as_object)
+        .is_some_and(|agents| agents.values().any(legacy_edited));
+    let mut edits = std::collections::BTreeMap::<String, std::collections::BTreeSet<String>>::new();
+    if needs_audit {
+        let mut rows = conn
+            .query(
+                "SELECT agent_id, changed FROM execution_agent_edits WHERE execution_id = ?1",
+                (execution_id,),
+            )
+            .await?;
+        while let Some(row) = rows.next().await? {
+            let agent_id = row.text(0)?;
+            let changed: Vec<String> = serde_json::from_str(&row.text(1)?)
+                .map_err(|error| DbError::Row(format!("Invalid agent edit audit: {error}")))?;
+            edits.entry(agent_id).or_default().extend(changed);
+        }
+    }
+    migrate_edited_keys(&mut value, &edits);
+    load_value(value).map_err(DbError::Row)
+}
+
+fn legacy_edited(agent: &Value) -> bool {
+    !agent.get("editedAt").is_none_or(Value::is_null) && agent.get("editedKeys").is_none()
+}
+
+fn migrate_edited_keys(
+    snapshot: &mut Value,
+    edits: &std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+) {
+    let Some(agents) = snapshot.get_mut("agents").and_then(Value::as_object_mut) else {
+        return;
+    };
+    for (id, agent) in agents {
+        if agent.get("editedKeys").is_none() {
+            // Later audit rows cannot recover earlier picker edits. Retain the
+            // picker fields even when a subsequent edit has an audit record,
+            // or when the snapshot predates edit timestamps entirely.
+            // A timestamp alone is not evidence of a prompt edit: historical
+            // definitions and prompts shared across threads are not per-thread
+            // customizations. Non-picker overrides require audit evidence.
+            let mut keys: std::collections::BTreeSet<String> =
+                ["selection", "providerAccount", "extras"]
+                    .into_iter()
+                    .filter(|key| legacy_edited(agent) || agent.get(*key).is_some())
+                    .map(str::to_string)
+                    .collect();
+            if let Some(changed) = edits.get(id) {
+                keys.extend(changed.iter().cloned());
+            }
+            agent.as_object_mut().unwrap().insert(
+                "editedKeys".into(),
+                serde_json::to_value(keys).expect("string set serializes"),
+            );
+        }
+        if let Some(agent) = agent.as_object_mut() {
+            agent.remove("editedAt");
+        }
+    }
 }
 
 /// Rewrite a frozen `ai` condition node into the decision node it always
@@ -199,6 +276,92 @@ fn migrate_on_read(snapshot: &mut ExecutionSnapshot) {
 #[cfg(test)]
 mod tests {
     use super::load;
+
+    #[test]
+    fn legacy_edit_metadata_retains_picker_fields_and_audit_union() {
+        use super::migrate_edited_keys;
+        use serde_json::json;
+        use std::collections::{BTreeMap, BTreeSet};
+        let mut value = json!({"agents": {
+            "audited": {"editedAt": 1, "prompt": "frozen"},
+            "old": {"editedAt": 2, "prompt": "also frozen"},
+            "explicit": {"editedAt": 3, "editedKeys": [], "prompt": "untouched"},
+            "clean": {"prompt": "clean"}
+        }});
+        let audit = BTreeMap::from([(
+            "audited".into(),
+            BTreeSet::from(["selection".into(), "prompt".into()]),
+        )]);
+        migrate_edited_keys(&mut value, &audit);
+        assert_eq!(
+            value["agents"]["audited"]["editedKeys"],
+            json!(["extras", "prompt", "providerAccount", "selection"])
+        );
+        assert_eq!(
+            value["agents"]["old"]["editedKeys"],
+            json!(["extras", "providerAccount", "selection"])
+        );
+        assert_eq!(value["agents"]["explicit"]["editedKeys"], json!([]));
+        assert_eq!(value["agents"]["clean"]["editedKeys"], json!([]));
+        assert_eq!(value["agents"]["audited"]["prompt"], "frozen");
+        assert!(value["agents"]["audited"].get("editedAt").is_none());
+        let once = value.clone();
+        migrate_edited_keys(&mut value, &BTreeMap::new());
+        assert_eq!(value, once);
+    }
+
+    #[tokio::test]
+    async fn storage_load_unions_only_the_matching_execution_and_agent_audit() {
+        use crate::storage::LocalDb;
+        let dir = tempfile::tempdir().unwrap();
+        let db = LocalDb::open(dir.path().join("snapshot.db")).await.unwrap();
+        db.execute(
+            "CREATE TABLE execution_agent_edits (id TEXT PRIMARY KEY, execution_id TEXT, agent_id TEXT, created_at INTEGER, changed TEXT, before TEXT, after TEXT)", ()
+        ).await.unwrap();
+        for (id, execution, agent, changed) in [
+            ("a", "e", "build", r#"["selection"]"#),
+            ("b", "e", "build", r#"["extras","prompt"]"#),
+            ("c", "other", "old", r#"["prompt"]"#),
+        ] {
+            db.execute("INSERT INTO execution_agent_edits(id, execution_id, agent_id, created_at, changed, before, after) VALUES (?1,?2,?3,1,?4,'{}','{}')",
+                cairn_db::turso::params![id, execution, agent, changed]).await.unwrap();
+        }
+        let json = serde_json::json!({
+            "recipe": {"id":"r", "name":"R", "trigger":"manual", "nodes":[], "edges":[]},
+            "agents": {
+                "build": {"id":"build", "name":"Build", "description":"", "prompt":"frozen", "editedAt":1},
+                "old": {"id":"old", "name":"Old", "description":"", "prompt":"old frozen", "editedAt":1}
+            },
+            "skills": {},
+            "triggerContext":{"projectId":"p", "triggerType":"manual"},
+            "createdAt":1
+        }).to_string();
+        let snapshot = db
+            .read(|conn| {
+                let json = json.clone();
+                Box::pin(async move { super::load_conn(conn, "e", &json).await })
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            snapshot.agents["build"]
+                .edited_keys
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["extras", "prompt", "providerAccount", "selection"]
+        );
+        assert_eq!(
+            snapshot.agents["old"]
+                .edited_keys
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["extras", "providerAccount", "selection"]
+        );
+        assert_eq!(snapshot.agents["build"].prompt, "frozen");
+        assert_eq!(snapshot.agents["old"].prompt, "old frozen");
+    }
 
     /// Pre-resolve-early snapshot (flat model/resolvedBackend + frozen presets,
     /// no `selection`) migrates on read into a concrete atomic selection,

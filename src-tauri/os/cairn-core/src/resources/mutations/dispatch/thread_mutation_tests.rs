@@ -262,7 +262,10 @@ async fn thread_creation_resource_seats_an_antigravity_selection() {
             .expect("creation seats the thread's host");
         let snapshot = crate::config::snapshot_migrate::load(&snapshot).unwrap();
         let agent = &snapshot.agents["thread"];
-        assert_eq!(agent.edited_at, None, "the thread still tracks its agent");
+        assert!(
+            agent.edited_keys.is_empty(),
+            "the thread still tracks its agent"
+        );
         assert_eq!(
             crate::backends::effective_backend_name(agent.selection.as_ref(), job_model.as_deref())
                 .as_deref(),
@@ -501,7 +504,7 @@ async fn cross_provider_thread_model_edits_rotate_at_edit_time() {
                 &orch,
                 &execution_id,
                 "thread",
-                agent,
+                serde_json::json!({"selection": agent.selection}),
                 None,
             )
             .await

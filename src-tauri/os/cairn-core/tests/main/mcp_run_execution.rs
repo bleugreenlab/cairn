@@ -293,7 +293,7 @@ fn init_git_repo(repo: &Path) {
 
 fn agent_snapshot() -> AgentSnapshot {
     AgentSnapshot {
-        edited_at: None,
+        edited_keys: Default::default(),
         id: "agent-1".to_string(),
         name: "Builder".to_string(),
         description: String::new(),
