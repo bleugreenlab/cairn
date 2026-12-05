@@ -7276,6 +7276,14 @@ pub struct LearnedResourceEstimate {
 /// `None` as it always has. The number moves as a rollout trigger, as 137 and
 /// 151 did: without it no attached machine would run the corrected forecast.
 ///
+/// cairn/8224 does not move the number. On macOS `volume::space` now reads the
+/// 64-bit `statfs` instead of `statvfs`, whose 32-bit counts wrapped APFS's
+/// synthesized free-inode figure to near zero and tripped false
+/// `RuntimeInodes` stops on volumes with a terabyte free. APFS keeps no inode
+/// table, so it now reports no inode pair, as btrfs and ZFS do. A runtime inode
+/// stop's diagnostic text also names the free and total inodes and the line.
+/// No frame, field or variant changes.
+///
 /// cairn/8194 does not move the number. A runner now withdraws a check
 /// request's waiter on an adopted lane when that request settles without
 /// delivering, or is found settled or deleted at boot, so the result the

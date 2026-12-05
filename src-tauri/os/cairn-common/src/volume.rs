@@ -35,12 +35,59 @@ pub fn space(path: &Path) -> io::Result<VolumeSpace> {
     platform_space(existing)
 }
 
-#[cfg(unix)]
+#[cfg(any(all(unix, not(target_os = "macos")), all(target_os = "macos", test)))]
 fn statvfs_value<T: Into<u64>>(value: T) -> u64 {
     value.into()
 }
 
-#[cfg(unix)]
+/// The inode pair a 64-bit `statfs` reading stands for. APFS keeps no inode
+/// table: XNU synthesizes its counts from free bytes, so they are no limit.
+#[cfg(any(target_os = "macos", test))]
+fn statfs_inodes(kind: &str, files: u64, free: u64) -> (Option<u64>, Option<u64>) {
+    if files == 0 || kind == "apfs" {
+        (None, None)
+    } else {
+        (Some(files), Some(free.min(files)))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_statfs(path: &Path) -> io::Result<libc::statfs> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let value = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "storage path contains NUL"))?;
+    let mut stats = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    if unsafe { libc::statfs(value.as_ptr(), stats.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { stats.assume_init() })
+}
+
+#[cfg(target_os = "macos")]
+fn macos_fstypename(stats: &libc::statfs) -> String {
+    let name = unsafe { std::ffi::CStr::from_ptr(stats.f_fstypename.as_ptr()) };
+    name.to_string_lossy().trim().to_owned()
+}
+
+/// macOS reads `statfs`, not `statvfs`: Darwin's `statvfs` narrows its block
+/// and inode counts to 32 bits, and APFS's synthesized inode count wraps there
+/// to near zero once every 400 GiB or so of free space.
+#[cfg(target_os = "macos")]
+fn platform_space(path: &Path) -> io::Result<VolumeSpace> {
+    let stats = macos_statfs(path)?;
+    let block = u64::from(stats.f_bsize);
+    let (total_inodes, free_inodes) =
+        statfs_inodes(&macos_fstypename(&stats), stats.f_files, stats.f_ffree);
+    Ok(VolumeSpace {
+        total_bytes: stats.f_blocks.saturating_mul(block),
+        free_bytes: stats.f_bavail.saturating_mul(block),
+        total_inodes,
+        free_inodes,
+    })
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 fn platform_space(path: &Path) -> io::Result<VolumeSpace> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -150,16 +197,7 @@ fn platform_filesystem_kind(path: &Path) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn platform_filesystem_kind(path: &Path) -> Option<String> {
-    use std::ffi::{CStr, CString};
-    use std::os::unix::ffi::OsStrExt;
-    let value = CString::new(path.as_os_str().as_bytes()).ok()?;
-    let mut stats = std::mem::MaybeUninit::<libc::statfs>::uninit();
-    if unsafe { libc::statfs(value.as_ptr(), stats.as_mut_ptr()) } != 0 {
-        return None;
-    }
-    let stats = unsafe { stats.assume_init() };
-    let name = unsafe { CStr::from_ptr(stats.f_fstypename.as_ptr()) };
-    let name = name.to_string_lossy().trim().to_owned();
+    let name = macos_fstypename(&macos_statfs(path).ok()?);
     (!name.is_empty()).then_some(name)
 }
 
@@ -377,6 +415,40 @@ mod tests {
             (Some(total), Some(free)) => assert!(free <= total && total > 0, "{space:?}"),
             (None, None) => {}
             partial => panic!("inode reading is half present: {partial:?}"),
+        }
+    }
+
+    #[test]
+    fn a_statfs_inode_count_past_32_bits_is_kept_whole() {
+        assert_eq!(
+            statfs_inodes("hfs", 14_000_000_000, 13_729_927_240),
+            (Some(14_000_000_000), Some(13_729_927_240))
+        );
+        assert_eq!(statfs_inodes("hfs", 10, 20), (Some(10), Some(10)));
+        assert_eq!(statfs_inodes("msdos", 0, 0), (None, None));
+        assert_eq!(statfs_inodes("apfs", 14_000_000_000, 12_832), (None, None));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_bytes_match_statvfs_and_apfs_reports_no_inode_table() {
+        use std::os::unix::ffi::OsStrExt;
+        let temp = tempfile::tempdir().unwrap();
+        let space = space(temp.path()).unwrap();
+        let path = std::ffi::CString::new(temp.path().as_os_str().as_bytes()).unwrap();
+        let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        assert_eq!(
+            unsafe { libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) },
+            0
+        );
+        let stats = unsafe { stats.assume_init() };
+        assert_eq!(
+            space.total_bytes,
+            statvfs_value(stats.f_blocks) * statvfs_value(stats.f_frsize),
+            "{space:?}"
+        );
+        if filesystem_kind(temp.path()).as_deref() == Some("apfs") {
+            assert_eq!((space.total_inodes, space.free_inodes), (None, None));
         }
     }
 }
