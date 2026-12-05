@@ -2279,7 +2279,7 @@ mod project_issues_query_tests {
                 "{}",
                 page.body
             );
-            let issue = super::issue::read_issue(&db, &db, "lbl", number).await;
+            let issue = crate::issue::read_issue(&db, &db, "lbl", number).await;
             assert!(issue.contains(&format!("Status: {status} |")), "{issue}");
             assert_eq!(
                 status
