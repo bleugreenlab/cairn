@@ -78,11 +78,10 @@ checks:
     verdictPlatforms:
     - linux
     - macos
-    impact:
-    - field-guide/**
-    - scripts/field-guide.ts
-    - scripts/field-guide.test.ts
-    - package.json
+    # No `impact`: besides its own corpus, the check probes the existence of
+    # every repository path a page cites as a source or links to (AGENTS.md,
+    # docs/, Rust sources, the human docs under web/), so deleting or moving any
+    # of them changes its verdict. It takes milliseconds.
   # Both codex lanes compile cairn-models (the pin tests, the contract target)
   # and run a script, so each declares the crate's closure as `scope` and the
   # script and what it imports as `impact`; the key is their union. A key of pin
@@ -240,13 +239,20 @@ checks:
     - macos
     impact:
     - src-tauri/**/*.rs
-    - src-tauri/rustfmt.toml
-    - src-tauri/**/rustfmt.toml
-    - src-tauri/**/.rustfmt.toml
+    # Which workspace member owns a file, and the edition rustfmt formats it under.
+    - src-tauri/Cargo.toml
+    - src-tauri/**/Cargo.toml
+    # A changed rustfmt config anywhere checks the whole workspace, and rustfmt
+    # reads one from any directory above the file it formats.
+    - "**/rustfmt.toml"
+    - "**/.rustfmt.toml"
     - src-tauri/rust-toolchain*
     - rust-toolchain*
     - scripts/check-fmt.ts
     - scripts/lib/check-base.ts
+    - scripts/lib/findings.ts
+    - scripts/lib/rust-process-outcome.ts
+    - package.json
   # Regenerates the tracked third-party notices and the docs inventory when an
   # input moves, so a dependency bump folds its regenerated notices into the
   # same commit; it also fails when the Acknowledgments page credits a package
@@ -270,7 +276,11 @@ checks:
     - src-tauri/**/Cargo.toml
     - bun.lock
     - scripts/lib/pinned-tools.ts
+    - scripts/lib/pinned-download.ts
+    - scripts/lib/cache-home.ts
+    - scripts/lib/deterministic-tar.ts
     - scripts/third-party-notices.ts
+    - package.json
     - scripts/third-party-texts/**
     - src-tauri/os/cairn-toks/build.rs
     - src-tauri/os/cairn-models-types/data/benchmarks/**
@@ -290,6 +300,14 @@ checks:
     - src-tauri/Cargo.toml
     - src-tauri/**/Cargo.toml
     - src-tauri/Cargo.lock
+    # cargo's configuration and version, which decide what `cargo metadata`
+    # accepts as locked.
+    - src-tauri/.cargo/**
+    - src-tauri/rust-toolchain*
+    - rust-toolchain*
+    - scripts/check-lockfile.ts
+    - scripts/lib/lockfile-check.ts
+    - package.json
   # Off the main cadence: a license finding belongs to one crate version, and a
   # version enters the lockfile only through a PR whose own review lane audits
   # that lockfile, so merging two audited graphs adds no crate neither audited.
@@ -390,10 +408,27 @@ checks:
     - src-tauri/os/cairn-common/src/executor_protocol.rs
     - src-tauri/os/cairn-common/src/wire_vocabulary.rs
     - src-tauri/cairn-transport/src/routes/executor.rs
+    - src-tauri/cairn-transport/src/routes/executor_artifact.rs
     - src-tauri/cairn-transport/src/server.rs
+    # Read on every run: the provisioning carve-out and the runtime policy's
+    # three declarations, and the running-panel fixture the check reminds about.
+    - src-tauri/cairn-orch/src/remote_provision.rs
+    - src-tauri/cairn-transport/src/routes/invoke/runtime_policy.rs
+    - packages/ui/src/api/substrateHealth.ts
+    - fixtures/substrate-health-snapshot.json
+    # The Cargo path-dependency graph that classifies each wire file's side.
+    - src-tauri/Cargo.toml
+    - src-tauri/**/Cargo.toml
     - scripts/check-executor-protocol*
     - scripts/executor-wire-paths.json
     - scripts/lib/executor-protocol-headings.ts
+    - scripts/lib/executor-contract-side.ts
+    - scripts/lib/policy-contract-parity.ts
+    - scripts/lib/rust-cfg-test.ts
+    - scripts/lib/check-base.ts
+    - scripts/lib/findings.ts
+    - scripts/lib/rust-process-outcome.ts
+    - package.json
     - src-tauri/os/cairn-common/src/executor_protocol_ledger.rs
     - fixtures/executor-protocol-ledger-cases.json
   approvals-contract:
@@ -405,13 +440,29 @@ checks:
     - linux
     - macos
     impact:
+    # The api modules the check imports, and what they import.
     - api/src/lib/approvals.ts
     - api/src/lib/approvals-companion.ts
+    - api/src/lib/approvals-display-ranges.ts
     - api/src/lib/app-attest.ts
+    - api/src/lib/app-attest-root.ts
+    - api/src/lib/jwt.ts
+    - api/src/lib/jwt-issuer.ts
+    - api/src/lib/org-claims.ts
+    - api/src/db/index.ts
+    - api/src/db/schema.ts
+    # api is its own Bun project: its dependencies and compiler settings.
+    - api/package.json
+    - api/bun.lock
+    - api/tsconfig.json
     - src-tauri/os/cairn-common/src/approvals.rs
+    - src-tauri/os/cairn-common/src/approvals_display_ranges.rs
     - fixtures/approvals/**
     - contracts/**
     - scripts/approvals-*
+    - scripts/lib/pinned-download.ts
+    - scripts/lib/cache-home.ts
+    - package.json
   containment-inventory:
     command: bun run containment:inventory:check
     executor:
@@ -425,13 +476,16 @@ checks:
     impact:
     - src-tauri/os/cairn-common/src/executor_protocol.rs
     - docs/security/executor-containment.md
-    - scripts/containment-inventory-*
+    - scripts/containment-*
     - package.json
   # An unnamed `git init` takes the host's init.defaultBranch (`master` on the
   # Linux executors, `main` on the Macs), so a fixture built that way can pass
   # vacuously on one platform and fail on the other (cairn/5478). Its own lane
   # because the scan covers every tracked source file, which no crate-scoped
-  # rust-tests selection would rerun for a diff in another crate.
+  # rust-tests selection would rerun for a diff in another crate. The impact is
+  # exactly what the scan lists (`git ls-files '*.rs' '*.ts' '*.tsx'`, the
+  # script among them): keyed on a handful of directories, a fix under bench/
+  # reused its parent's red (cairn/8225).
   git-init-branch:
     command: bun run check:git-init-branch
     executor:
@@ -442,12 +496,9 @@ checks:
     policy: advisory
     when: write
     impact:
-    - src-tauri/**/*.rs
-    - scripts/**
-    - src/**
-    - packages/**
-    - api/**
-    - web/**
+    - "**/*.rs"
+    - "**/*.ts"
+    - "**/*.tsx"
     - package.json
   # NTFS cannot hold a `:` (or the rest of the set the script names) in a file
   # name, so git for Windows refuses the checkout and the executor quarantines
@@ -704,8 +755,9 @@ checks:
   # instead of stopping publication from main's external-host after the merge
   # (cairn/7394). Removed with the allowlist and content guard once the
   # release-time cutover lands (cairn/6109). The impact is what the guard reads:
-  # the published crates, MIRROR_ASSETS (scripts/mirror-os.ts), and the
-  # allowlist.
+  # the published crates, MIRROR_ASSETS (scripts/mirror-os.ts), the allowlist,
+  # the workspace root manifest, and the manifest of each crate beside os/,
+  # which decides what is private. scripts/mirror-os.test.ts holds it to that.
   mirror-guard:
     command: bun run check:mirror-guard
     executor:
@@ -744,6 +796,14 @@ checks:
     - src-tauri/packs/core/responses/conveyor.md
     - src-tauri/packs/matlab/services/matlab-mcp-server/service.yaml
     - src-tauri/search_migrations/**
+    - packages/runtime-files.json
+    - packages/ui/src/generated/query-keys.json
+    - src-tauri/packs/core/skills/recipe-authoring/SKILL.md
+    - src-tauri/Cargo.toml
+    - src-tauri/*/Cargo.toml
+    # The script's package entry, and the TOML and YAML parsers it loads.
+    - package.json
+    - bun.lock
   # Main-only: no other lane builds the public mirror or the external host
   # against it, so a mirror that no longer builds (a published crate an outside
   # host can no longer use) has no other main row (cairn/5984). It runs the
@@ -1118,6 +1178,10 @@ checks:
     - vitest.config.ts
     - src/test/setup.ts
     - src/test/browserPolyfills.ts
+    # setup.ts imports @cairn/ui/transport; vite reads the test's tsconfig chain.
+    - packages/ui/src/transport/**
+    - tsconfig.json
+    - scripts/tsconfig.json
     - package.json
     - bun.lock
     mainCadence:
@@ -1203,10 +1267,14 @@ checks:
     impact:
     - .cairn/services/**
     - docs/examples/services/**
-    # What a service imports: the SDK, and the Bun pin and lockfile.
+    # What a service imports: the SDK (resolved through its package.json
+    # exports), and the Bun pin, lockfile, and the config `bun test` reads.
     - packages/sdk/src/**
+    - packages/sdk/package.json
     - package.json
     - bun.lock
+    - bunfig.toml
+    - tsconfig.json
   frontend-build:
     command: bunx --bun vite build
     executor:
