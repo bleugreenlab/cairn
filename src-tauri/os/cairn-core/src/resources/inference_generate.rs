@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+use cairn_common::executor_protocol::StartTiming;
 use cairn_common::query::QueryParam;
 use cairn_inference::fit::{templates_for, Template};
 use cairn_inference::hf::{AuxiliaryFile, RepoFiles};
@@ -14,6 +15,7 @@ use cairn_inference::{control::gib, Model};
 use serde::Serialize;
 
 use super::common::find_query_value;
+use super::inference::startup_phrase;
 use crate::orchestrator::inference::load_inventory;
 use crate::orchestrator::inference_generate::{
     self as generate, FitAnswer, GenerationView, PoolFacts, StatedHardware,
@@ -540,6 +542,16 @@ fn generation_section(out: &mut String, view: &GenerationView) {
     if let Some(outcome) = &row.outcome {
         if let Some(why) = outcome.get("why").and_then(serde_json::Value::as_str) {
             let _ = writeln!(out, "- why: {why}");
+        }
+        if let Some(startup) = outcome
+            .get("startup")
+            .and_then(|startup| serde_json::from_value::<StartTiming>(startup.clone()).ok())
+        {
+            let _ = writeln!(
+                out,
+                "- verified start: {}",
+                startup_phrase(startup.total_ms, Some(&startup))
+            );
         }
         if let Some(attempts) = outcome
             .get("attempts")

@@ -30,6 +30,7 @@ use crate::orchestrator::wakes::{
     FACT_KIND_MESSAGE, NOTICE_DELIVERY_HORIZON_SECS, SOURCE_KIND_INFERENCE_VERIFICATION,
 };
 use crate::orchestrator::Orchestrator;
+use crate::resources::inference::startup_phrase;
 use crate::storage::LocalDb;
 
 /// The notice row verification `id`'s result is queued under.
@@ -214,8 +215,8 @@ fn gib(bytes: u64) -> String {
 
 /// Cairn's sentence about how verification `row` of `generation`'s draft
 /// ended, what it recorded, and where the generation and its run now stand.
-/// Measurements are named for what they are as recorded today: the load time
-/// runs from start to healthy, so a first load includes downloading weights.
+/// Measurements are named for what they are: the engine load is the load time,
+/// and a first start's weight download is a separate, one-time figure.
 pub(crate) fn notice(
     row: &VerificationRow,
     generation: &GenerationRow,
@@ -235,10 +236,7 @@ pub(crate) fn notice(
     );
     let mut measured = Vec::new();
     if let Some(ms) = row.load_ms {
-        measured.push(format!(
-            "load {:.0}s from start to healthy (it includes downloading the weights when they were not cached)",
-            ms as f64 / 1000.0
-        ));
+        measured.push(startup_phrase(ms.max(0) as u64, row.timing.as_ref()));
     }
     if let Some(footprint) = &row.footprint {
         let per_machine = footprint
@@ -386,8 +384,8 @@ mod tests {
         );
         assert!(said.contains("cairn://inference/verifications/v"), "{said}");
         assert!(
-            said.contains("load 524s from start to healthy (it includes downloading the weights when they were not cached)"),
-            "the recorded load time is named for what it measures: {said}"
+            said.contains("8m 44s from start to healthy, not split into weight download and engine load, so not a load time"),
+            "an unsplit start is never passed off as a load time: {said}"
         );
         assert!(
             said.contains("memory as the executor reported it: box 16.0 GiB"),
@@ -402,6 +400,37 @@ mod tests {
             "{said}"
         );
         assert!(said.contains("- run: cairn://inference/runs/3"), "{said}");
+    }
+
+    #[test]
+    fn a_split_start_reports_engine_load_as_the_load_time_and_the_download_apart() {
+        let mut row = verification("passed", None);
+        row.load_ms = Some(162_000);
+        row.timing = Some(cairn_common::executor_protocol::StartTiming {
+            total_ms: 162_000,
+            download_ms: 140_000,
+            prepare_ms: 9_000,
+            engine_load_ms: Some(13_000),
+            weights: cairn_common::executor_protocol::WeightTotals {
+                transferred: 5_136_696_107,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let said = notice(&row, &generation("verified", 1), None);
+        assert!(
+            said.contains("engine load 13s (the load time: start to healthy with the weights already on the machines)"),
+            "{said}"
+        );
+        assert!(
+            said.contains("weight download 5.1 GB in 2m 20s, one-time: a first download onto the machines, not part of a load"),
+            "{said}"
+        );
+        assert!(
+            said.contains("2m 42s from start to healthy in all"),
+            "{said}"
+        );
+        assert!(!said.contains("load 162s"), "{said}");
     }
 
     #[test]

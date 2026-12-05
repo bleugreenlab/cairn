@@ -201,6 +201,11 @@ async fn finalize(
     let id_owned = id.to_string();
     let ended = match &kept {
         Some(verification) => {
+            let startup = load_verifications(db)
+                .await?
+                .into_iter()
+                .find(|row| row.id == *verification)
+                .and_then(|row| row.timing);
             let mut recorded = match outcome.cloned() {
                 Some(Value::Object(map)) => Value::Object(map),
                 Some(other) => json!({ "detail": other }),
@@ -208,6 +213,13 @@ async fn finalize(
             };
             recorded["outcome"] = json!(VERIFIED);
             recorded["verification"] = json!(verification);
+            // Cairn's own split of the passing start, so the record carries
+            // the engine load and the one-time weight download as separate
+            // figures rather than leaving either to be inferred.
+            if let Some(startup) = startup {
+                recorded["startup"] =
+                    serde_json::to_value(startup).expect("start timings serialize");
+            }
             if requested != VERIFIED {
                 recorded["endedAs"] = json!(requested);
             }
@@ -1233,6 +1245,10 @@ requirements:
         .unwrap();
     }
 
+    /// A first start's split: 2m 20s of weight download, 9s of other
+    /// preparation, a 13s engine load.
+    const FIRST_START: &str = r#"{"totalMs":162000,"downloadMs":140000,"prepareMs":9000,"engineLoadMs":13000,"weights":{"transferred":5136696107,"cached":0,"filesFetched":2,"filesCached":0}}"#;
+
     #[tokio::test]
     async fn verified_needs_the_databases_pass_of_the_draft_as_it_stands() {
         let db = migrated_test_db("generation-finalize-verified").await;
@@ -1274,6 +1290,12 @@ requirements:
 
         claim(&db, "g1", "v2").await;
         conclude(&db, "v2", "passed").await;
+        db.execute(
+            "UPDATE inference_verifications SET load_ms = 162000, timing_json = ?2 WHERE id = ?1",
+            params!["v2", FIRST_START],
+        )
+        .await
+        .unwrap();
         let (said, ended) = record_outcome(&db, "j1", "g1", &verified).await.unwrap();
         assert_eq!(ended.state, VERIFIED);
         assert!(said.contains("verified profile a"), "{said}");
@@ -1281,6 +1303,15 @@ requirements:
         assert_eq!(
             outcome["verification"], "v2",
             "the database's pass, not the payload's"
+        );
+        assert_eq!(
+            (
+                &outcome["startup"]["engineLoadMs"],
+                &outcome["startup"]["downloadMs"],
+                &outcome["startup"]["totalMs"],
+            ),
+            (&json!(13_000), &json!(140_000), &json!(162_000)),
+            "the outcome records the pass's engine load and weight download apart"
         );
         assert!(in_inventory(&db, "a").await);
         assert_eq!(receipt(&db, "a").await, (true, Some("v2".into())));

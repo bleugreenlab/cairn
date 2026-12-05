@@ -8,6 +8,7 @@
 
 use std::fmt::Write as _;
 
+use cairn_common::executor_protocol::StartTiming;
 use cairn_common::query::QueryParam;
 use cairn_inference::{Engine, InferenceProfile, MachineName, MemoryPerMachine, Requirements};
 
@@ -606,21 +607,49 @@ fn bytes(count: u64) -> String {
     }
 }
 
-/// How a load's time to health divides, as its head clocked its start, or
-/// that it was not split.
-fn split_note(load: &LoadRow) -> String {
-    let Some(timing) = &load.timing else {
-        return " (startup, not split into download and load)".to_string();
+/// How a start that took `total_ms` from start to healthy divided, as its head
+/// clocked it: the engine load first, since that alone is the load time, then
+/// any weight download, named as the one-time cost it is, then the rest. A
+/// start that was not split says so rather than passing its total off as a
+/// load time. The one wording for a start's timing wherever Cairn shows one.
+pub(crate) fn startup_phrase(total_ms: u64, timing: Option<&StartTiming>) -> String {
+    let total = duration(total_ms);
+    let Some(timing) = timing else {
+        return format!(
+            "{total} from start to healthy, not split into weight download and engine load, so not a load time"
+        );
     };
     let engine = timing.engine_load_ms.map_or_else(
         || "engine load not reported".to_string(),
-        |ms| format!("engine load {}", duration(ms)),
+        |ms| {
+            format!(
+                "engine load {} (the load time: start to healthy with the weights already on the machines)",
+                duration(ms)
+            )
+        },
     );
+    let cached = timing.weights.cached;
+    let weights = if timing.weights.transferred > 0 || timing.download_ms > 0 {
+        let also = if cached > 0 {
+            format!("; {} were already there", bytes(cached))
+        } else {
+            String::new()
+        };
+        format!(
+            "weight download {} in {}, one-time: a first download onto the machines, not part of a load{also}",
+            bytes(timing.weights.transferred),
+            duration(timing.download_ms),
+        )
+    } else if cached > 0 {
+        format!(
+            "no weight download ({} already on the machines)",
+            bytes(cached)
+        )
+    } else {
+        "no weight download".to_string()
+    };
     format!(
-        ": weights {} downloaded in {} ({} cached), other preparation {}, {engine}",
-        bytes(timing.weights.transferred),
-        duration(timing.download_ms),
-        bytes(timing.weights.cached),
+        "{engine}; {weights}; other preparation {}; {total} from start to healthy in all",
         duration(timing.prepare_ms),
     )
 }
@@ -650,10 +679,9 @@ fn load_line(view: &InferenceView, load: &LoadRow) -> String {
         .unwrap_or_default();
     match (load.healthy, load.load_ms) {
         (true, Some(ms)) => format!(
-            "- {}: healthy after {}{}{waited}; settled footprint {}{}",
+            "- {}: healthy: {}{waited}; settled footprint {}{}",
             at(view, load.finished_at),
-            duration(ms),
-            split_note(load),
+            startup_phrase(ms, load.timing.as_ref()),
             load_footprint(load),
             load.reason
                 .as_deref()
@@ -762,9 +790,8 @@ pub(crate) fn render_deployment(view: &InferenceView, id: &str, params: &[QueryP
         Some(load) => {
             let _ = write!(
                 out,
-                "- last measured load: {} to health{}, finished {}",
-                duration(load.load_ms.unwrap_or_default()),
-                split_note(load),
+                "- latest start: {}, finished {}",
+                startup_phrase(load.load_ms.unwrap_or_default(), load.timing.as_ref()),
                 at(view, load.finished_at)
             );
             let reference = loads.and_then(|loads| inference_control::reference_load(loads));
@@ -789,7 +816,7 @@ pub(crate) fn render_deployment(view: &InferenceView, id: &str, params: &[QueryP
                 ),
             }
         }
-        None => out.push_str("- last measured load: none yet\n"),
+        None => out.push_str("- latest start: none measured yet\n"),
     }
     out.push_str(&need_line(view, deployment, loads));
     if let Some(loads) = loads.filter(|loads| !loads.is_empty()) {
@@ -1046,14 +1073,7 @@ fn verification_line(view: &InferenceView, row: &VerificationRow) -> String {
         parts.push(format!("stage {}", row.stage));
     }
     if let Some(ms) = row.load_ms {
-        let engine = match row.timing.as_ref().and_then(|timing| timing.engine_load_ms) {
-            Some(engine) => format!(" (engine load {})", duration(engine)),
-            None => " (startup, not split into download and load)".to_string(),
-        };
-        parts.push(format!(
-            "healthy after {}{engine}",
-            duration(ms.max(0) as u64)
-        ));
+        parts.push(startup_phrase(ms.max(0) as u64, row.timing.as_ref()));
     }
     let profile = view
         .inventory
@@ -1386,6 +1406,48 @@ machines:
             verifications: Vec::new(),
             now_ms: NOW,
         }
+    }
+
+    #[test]
+    fn a_start_names_its_engine_load_as_the_load_time_and_its_download_as_one_time() {
+        let first = StartTiming {
+            total_ms: 162_000,
+            download_ms: 140_000,
+            prepare_ms: 9_000,
+            engine_load_ms: Some(13_000),
+            weights: cairn_common::executor_protocol::WeightTotals {
+                transferred: 5_136_696_107,
+                ..Default::default()
+            },
+            ..StartTiming::default()
+        };
+        assert_eq!(
+            startup_phrase(162_000, Some(&first)),
+            "engine load 13s (the load time: start to healthy with the weights already on the machines); \
+             weight download 5.1 GB in 2m 20s, one-time: a first download onto the machines, not part of a load; \
+             other preparation 9s; 2m 42s from start to healthy in all"
+        );
+
+        let reload = StartTiming {
+            total_ms: 14_000,
+            prepare_ms: 1_000,
+            engine_load_ms: Some(13_000),
+            weights: cairn_common::executor_protocol::WeightTotals {
+                cached: 5_136_696_107,
+                ..Default::default()
+            },
+            ..StartTiming::default()
+        };
+        assert_eq!(
+            startup_phrase(14_000, Some(&reload)),
+            "engine load 13s (the load time: start to healthy with the weights already on the machines); \
+             no weight download (5.1 GB already on the machines); other preparation 1s; 14s from start to healthy in all"
+        );
+
+        assert_eq!(
+            startup_phrase(524_000, None),
+            "8m 44s from start to healthy, not split into weight download and engine load, so not a load time"
+        );
     }
 
     #[test]
