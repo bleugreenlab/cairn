@@ -10557,7 +10557,20 @@ pub struct LearnedResourceEstimate {
 /// own defaults, so a newer runner simply stops naming host temp in it, and an
 /// older executor still adds its own temp grants: that machine stays as
 /// contained as it was until it updates, and nothing is misread either way.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 188;
+///
+/// Version 189 (cairn/7950) adds [`ExecutorMessage::HealthUpdated`] for health
+/// publications whose snapshot equals the last one delivered on this session.
+/// The opening publication and every changed snapshot still use
+/// [`ExecutorMessage::SnapshotUpdated`]. The runner reconciles health-only
+/// publications against that session's stored snapshot without treating them
+/// as snapshot progress, and ignores them until an opening snapshot arrives.
+/// What a mismatched pair gets wrong: an older runner cannot decode the new
+/// frame and would lose health and reconciliation updates, so the executor
+/// refuses its Ready. A newer runner accepts older executors' full snapshot
+/// publications unchanged; no placement gate is needed. Roll out the runner
+/// first, then executors.
+/// Older executors: gated by [`PeerFeature::HealthOnlyUpdate`].
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 189;
 
 /// The version `build.rs` derived from the paragraphs above
 /// [`EXECUTOR_PROTOCOL_VERSION`].
@@ -10677,14 +10690,18 @@ pub enum PeerFeature {
     /// Agent batches charge preparation to their grant schedule and can
     /// cancel preparation. An older executor cannot uphold that bound.
     BoundedBatchPreparation,
+    /// Health-only publications reuse the session's last delivered snapshot.
+    /// Older executors keep publishing full snapshots and need no placement gate.
+    HealthOnlyUpdate,
 }
 
 impl PeerFeature {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::WholeMemoryCharge,
         Self::ItemSandboxMode,
         Self::LiveStorageGuard,
         Self::BoundedBatchPreparation,
+        Self::HealthOnlyUpdate,
     ];
 
     /// The ledger's version, including the number assigned to NEXT at landing.
@@ -10699,6 +10716,7 @@ impl PeerFeature {
             Self::ItemSandboxMode => "ItemSandboxMode",
             Self::LiveStorageGuard => "LiveStorageGuard",
             Self::BoundedBatchPreparation => "BoundedBatchPreparation",
+            Self::HealthOnlyUpdate => "HealthOnlyUpdate",
         }
     }
 
@@ -10711,6 +10729,7 @@ impl PeerFeature {
             Self::BoundedBatchPreparation => {
                 "cancellable preparation charged to an agent batch's timeout"
             }
+            Self::HealthOnlyUpdate => "health updates without resending unchanged snapshots",
         }
     }
 }
@@ -29764,6 +29783,11 @@ pub enum ExecutorMessage {
         snapshot: FleetSnapshot,
         health: ExecutorSubstrateReport,
     },
+    /// Health for an unchanged snapshot already delivered on this session.
+    /// Invalid before the session's opening snapshot publication.
+    HealthUpdated {
+        health: ExecutorSubstrateReport,
+    },
     /// The runner is ending this link on purpose, and says why.
     ///
     /// The reason is the whole point of the frame. Without it a bounce the
@@ -29980,6 +30004,11 @@ struct SnapshotUpdatedFrame {
 }
 
 #[derive(Deserialize)]
+struct HealthUpdatedFrame {
+    health: ExecutorSubstrateReport,
+}
+
+#[derive(Deserialize)]
 struct SnapshotResponseFrame {
     correlation_id: String,
     snapshot: FleetSnapshot,
@@ -29998,7 +30027,7 @@ pub fn executor_message_type(text: &str) -> Result<String, serde_json::Error> {
 /// `Content` tree for the complete frame before it can choose the enum variant.
 /// Fleet snapshots can contain every physical process identity on a busy host,
 /// so that temporary tree multiplies both allocations and peak RSS. Reading the
-/// small tag first and decoding the two large variants directly keeps memory
+/// small tag first and decoding snapshot and health variants directly keeps memory
 /// proportional to the final snapshot while preserving the established wire
 /// shape for every message.
 #[inline(never)]
@@ -30018,6 +30047,12 @@ pub fn decode_executor_message_tagged(
             let frame = serde_json::from_str::<SnapshotUpdatedFrame>(text)?;
             Ok(ExecutorMessage::SnapshotUpdated {
                 snapshot: frame.snapshot,
+                health: frame.health,
+            })
+        }
+        "healthUpdated" => {
+            let frame = serde_json::from_str::<HealthUpdatedFrame>(text)?;
+            Ok(ExecutorMessage::HealthUpdated {
                 health: frame.health,
             })
         }
@@ -31196,6 +31231,9 @@ mod tests {
                 snapshot,
                 health: ExecutorSubstrateReport::default(),
             },
+            ExecutorMessage::HealthUpdated {
+                health: ExecutorSubstrateReport::default(),
+            },
             ExecutorMessage::Shutdown {
                 reason: "the runner is recycling this link".into(),
             },
@@ -31362,7 +31400,7 @@ mod tests {
     /// Every variant, by position. No wildcard arm, so a new variant does not
     /// compile here until it is counted, and `every_message_variant` is held
     /// to it by the tests below.
-    const MESSAGE_VARIANTS: usize = 59;
+    const MESSAGE_VARIANTS: usize = 60;
     fn message_variant_ordinal(message: &ExecutorMessage) -> usize {
         use ExecutorMessage::*;
         match message {
@@ -31425,6 +31463,7 @@ mod tests {
             ReleaseHeadroom { .. } => 56,
             HeadroomReleased { .. } => 57,
             Room { .. } => 58,
+            HealthUpdated { .. } => 59,
         }
     }
 
@@ -31492,13 +31531,19 @@ mod tests {
     }
 
     /// The link codec writes exactly what the derive writes and reads every
-    /// variant exactly as the derived decoder does, including the two snapshot
-    /// frames it decodes directly.
+    /// variant exactly as the derived decoder does, including the snapshot and
+    /// health frames it decodes directly.
     #[test]
     fn link_codec_decodes_every_frame_as_the_derived_decoder_does() {
         for message in every_message_variant() {
             let wire = encode_executor_message(&message).unwrap();
             assert_eq!(wire, serde_json::to_string(&message).unwrap());
+            if matches!(&message, ExecutorMessage::HealthUpdated { .. }) {
+                let value: serde_json::Value = serde_json::from_str(&wire).unwrap();
+                assert_eq!(value["type"], "healthUpdated");
+                assert!(value.get("health").is_some());
+                assert!(value.get("snapshot").is_none());
+            }
             let plain = serde_json::from_str::<ExecutorMessage>(&wire).unwrap();
             assert_eq!(decode_executor_message(&wire).unwrap(), plain);
             assert_eq!(
@@ -31536,6 +31581,8 @@ mod tests {
             r#"{"correlation_id":"x"}"#.to_string(),
             r#"{"type":5}"#.to_string(),
             r#"{"type":"snapshotUpdated","snapshot":5}"#.to_string(),
+            r#"{"type":"healthUpdated"}"#.to_string(),
+            r#"{"type":"healthUpdated","health":5}"#.to_string(),
             r#"{"type":"snapshotResponse","snapshot":{},"health":{}}"#.to_string(),
             snapshot[..snapshot.len() / 2].to_string(),
             response[..response.len() - 1].to_string(),

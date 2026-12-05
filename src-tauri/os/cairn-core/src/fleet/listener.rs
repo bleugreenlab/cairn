@@ -432,6 +432,7 @@ impl Fleet {
             generation,
             sender,
             snapshot: Arc::default(),
+            posted_account: None,
             snapshots_received: 0,
             witnessed_grants: HashSet::new(),
             last_progress_unix_ms: unix_time_ms(),

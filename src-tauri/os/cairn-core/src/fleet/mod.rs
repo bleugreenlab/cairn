@@ -1879,7 +1879,10 @@ struct ExecutorConnectionState {
     /// table under its lock by bumping refcounts. A snapshot runs to hundreds
     /// of KB, and the transport's ingest path waits on that same lock.
     snapshot: Arc<FleetSnapshot>,
-    /// Snapshots this link has delivered. An executor holds at most one
+    /// Exact session account, before runner-facing identity normalization.
+    posted_account: Option<Arc<FleetSnapshot>>,
+    /// Account publications this link has delivered, including health-only
+    /// repetitions of the exact session account. An executor holds at most one
     /// outbound snapshot, superseded rather than queued, so the second one
     /// received after any moment was built after that moment: this count is
     /// how a reader proves an advertisement is causally fresh.

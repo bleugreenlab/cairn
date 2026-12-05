@@ -841,6 +841,10 @@ impl Fleet {
             // publisher and can arrive after a newer account. They cannot
             // replace posted state or establish disappearance.
             ExecutorMessage::SnapshotResponse { .. } => false,
+            ExecutorMessage::HealthUpdated { health } => {
+                self.apply_executor_health(executor_id, generation, health);
+                false
+            }
             ExecutorMessage::SnapshotUpdated { snapshot, health } => {
                 self.apply_executor_snapshot(executor_id, generation, snapshot, health)
             }

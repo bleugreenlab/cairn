@@ -336,6 +336,33 @@ impl Fleet {
         self.set_executor_snapshot(executor_id, generation, snapshot, health)
     }
 
+    /// Reconcile a repeated session account without treating telemetry as progress.
+    pub fn apply_executor_health(
+        &self,
+        executor_id: &str,
+        generation: u64,
+        health: ExecutorSubstrateReport,
+    ) {
+        let Some((account, witnessed)) = self
+            .lock_connections()
+            .get(executor_id)
+            .filter(|entry| entry.generation == generation)
+            .map(|entry| (entry.posted_account.clone(), entry.witnessed_grants.clone()))
+        else {
+            return;
+        };
+        let Some(account) = account else {
+            log::warn!(
+                "executor_id={executor_id} generation={generation} sent health before its opening snapshot; ignored"
+            );
+            return;
+        };
+        self.reconcile_held_executions(executor_id, generation, &account);
+        self.reconcile_witnessed_attempts(executor_id, generation, &witnessed, &account);
+        self.settle_purpose_debts_from_account(executor_id, generation, false, &account);
+        self.store_executor_snapshot(executor_id, generation, (*account).clone(), health, false);
+    }
+
     /// Store a snapshot as this connection's posted state, and nothing else.
     ///
     /// Crate-private so ingest cannot skip the accounting in
@@ -344,8 +371,19 @@ impl Fleet {
         &self,
         executor_id: &str,
         generation: u64,
+        snapshot: FleetSnapshot,
+        health: ExecutorSubstrateReport,
+    ) -> bool {
+        self.store_executor_snapshot(executor_id, generation, snapshot, health, true)
+    }
+
+    fn store_executor_snapshot(
+        &self,
+        executor_id: &str,
+        generation: u64,
         mut snapshot: FleetSnapshot,
         health: ExecutorSubstrateReport,
+        advances_progress: bool,
     ) -> bool {
         // Before the connection lock, so this path never holds two locks at
         // once, and so a snapshot is as good a source of the final reading as a
@@ -362,6 +400,9 @@ impl Fleet {
         };
         if entry.generation != generation {
             return false;
+        }
+        if advances_progress {
+            entry.posted_account = Some(Arc::new(snapshot.clone()));
         }
         for cell in &mut snapshot.cells {
             cell.executor_id = executor_id.to_string();
@@ -458,7 +499,7 @@ impl Fleet {
         // Progress and the snapshot it reports are written together, with
         // nothing that can fail between them, so no reader sees this link's
         // progress advanced past the snapshot that justified it.
-        if snapshot_changed {
+        if snapshot_changed && advances_progress {
             entry.last_progress_unix_ms = unix_time_ms();
         }
         let health = entry.carry_sampled_readings(health);

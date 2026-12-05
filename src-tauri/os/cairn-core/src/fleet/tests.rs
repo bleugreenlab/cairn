@@ -6747,6 +6747,7 @@ pub(super) fn fleet_entry_at(
             generation: 1,
             sender,
             snapshot: Arc::default(),
+            posted_account: None,
             snapshots_received: 0,
             witnessed_grants: HashSet::new(),
             last_progress_unix_ms: observed_at_unix_ms,
@@ -20375,5 +20376,139 @@ fn a_job_residency_is_observed_when_it_appears_not_on_every_report() {
         *seen.lock().unwrap(),
         ["j1", "j2", "j1", "j2"],
         "once per appearance on an executor: not per heartbeat, again after it went away"
+    );
+}
+
+#[test]
+fn health_only_requires_an_opening_account_for_the_current_generation() {
+    let pool = Fleet::default();
+    let (sender, _executor) = mpsc::unbounded_channel();
+    let generation = pool.attach_executor(sender);
+    let health = ExecutorSubstrateReport {
+        drain_mode: true,
+        ..Default::default()
+    };
+    pool.apply_executor_health(COLOCATED_EXECUTOR_ID, generation, health.clone());
+    {
+        let connections = pool.lock_connections();
+        let entry = &connections[COLOCATED_EXECUTOR_ID];
+        assert!(!entry.health.drain_mode);
+        assert_eq!(entry.snapshots_received, 0);
+        assert!(entry.posted_account.is_none());
+    }
+    pool.apply_executor_snapshot(
+        COLOCATED_EXECUTOR_ID,
+        generation,
+        FleetSnapshot::default(),
+        ExecutorSubstrateReport::default(),
+    );
+    pool.apply_executor_health(COLOCATED_EXECUTOR_ID, generation + 1, health);
+    assert!(
+        !pool.lock_connections()[COLOCATED_EXECUTOR_ID]
+            .health
+            .drain_mode
+    );
+}
+
+#[tokio::test]
+async fn health_only_reconciles_new_runner_holds_without_advancing_progress() {
+    let pool = Fleet::default();
+    let (sender, _executor) = mpsc::unbounded_channel();
+    let generation = pool.attach_executor(sender);
+    let mut cell = materialization_read_cell("health-cell", "health-job");
+    cell.executor_id = "executor-wire-name".into();
+    let account = FleetSnapshot {
+        cells: vec![cell],
+        ..FleetSnapshot::default()
+    };
+    pool.handle_executor_message(
+        COLOCATED_EXECUTOR_ID,
+        generation,
+        ExecutorMessage::SnapshotUpdated {
+            snapshot: account.clone(),
+            health: ExecutorSubstrateReport::default(),
+        },
+    );
+    let normalized = pool.lock_connections()[COLOCATED_EXECUTOR_ID]
+        .snapshot
+        .clone();
+    assert_ne!(*normalized, account);
+    let key = ("health-request".to_string(), "health-attempt".to_string());
+    let result = claim_entry(&pool, &key, COLOCATED_EXECUTOR_ID, generation, None);
+    {
+        let mut connections = pool.lock_connections();
+        let entry = connections.get_mut(COLOCATED_EXECUTOR_ID).unwrap();
+        entry.last_progress_unix_ms = 7;
+        entry.witnessed_grants.insert(key.clone());
+    }
+    let health = ExecutorSubstrateReport {
+        drain_mode: true,
+        ..Default::default()
+    };
+    assert!(!pool.handle_executor_message(
+        COLOCATED_EXECUTOR_ID,
+        generation,
+        ExecutorMessage::HealthUpdated { health }
+    ));
+    assert!(matches!(
+        result.await.unwrap(),
+        CellOutcome::Unavailable { .. }
+    ));
+    assert!(!pool.queue.holds(&key));
+    let connections = pool.lock_connections();
+    let entry = &connections[COLOCATED_EXECUTOR_ID];
+    assert_eq!(entry.last_progress_unix_ms, 7);
+    assert_eq!(entry.snapshot, normalized);
+    assert_eq!(entry.posted_account.as_deref(), Some(&account));
+    assert!(entry.health.drain_mode);
+    assert_eq!(entry.snapshots_received, 2);
+}
+
+#[test]
+fn health_only_records_process_telemetry_and_legacy_snapshots_still_refresh_health() {
+    let fleet = Fleet::default();
+    fleet.declare_enrolled_remote("health-remote", "health-remote", "linux", "x86_64");
+    use cairn_common::executor_protocol::{PeerFeature, PeerProtocol};
+    let (id, mut remote) = fleet_entry("health-remote", "linux", 0, &[]);
+    remote.peer_protocol = PeerProtocol::accept(PeerFeature::HealthOnlyUpdate.since() - 1).unwrap();
+    fleet.lock_connections().insert(id, remote);
+    for bytes in [100, 200] {
+        let mut health = ExecutorSubstrateReport::default();
+        health.machine.process.resident_bytes = Measurement::measured(bytes, bytes);
+        fleet.handle_executor_message(
+            "health-remote",
+            1,
+            ExecutorMessage::SnapshotUpdated {
+                snapshot: FleetSnapshot::default(),
+                health,
+            },
+        );
+    }
+    {
+        let mut connections = fleet.lock_connections();
+        let entry = connections.get_mut("health-remote").unwrap();
+        assert_eq!(
+            entry.health.machine.process.resident_bytes.value().copied(),
+            Some(200)
+        );
+        assert_eq!(entry.snapshots_received, 2);
+        entry.peer_protocol = PeerProtocol::CURRENT;
+    }
+    let mut health = ExecutorSubstrateReport::default();
+    health.machine.process.resident_bytes = Measurement::measured(300, 300);
+    fleet.handle_executor_message(
+        "health-remote",
+        1,
+        ExecutorMessage::HealthUpdated { health },
+    );
+    let enrolled = fleet.enrolled_remotes.lock().unwrap();
+    let report = enrolled["health-remote"]
+        .last_process_report
+        .as_ref()
+        .unwrap();
+    assert_eq!(report.process.resident_bytes.value().copied(), Some(300));
+    assert_eq!(
+        fleet.lock_connections()["health-remote"].snapshots_received,
+        3
     );
 }
