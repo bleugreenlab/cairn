@@ -16,10 +16,11 @@
 //! each records a declared skip there (skip-manifest.toml).
 
 use crate::common;
-use crate::node_scratch_acceptance_fixtures::{eventually, node, Node, MACHINE_A, MACHINE_B};
+use crate::node_scratch_acceptance_fixtures::{node, Node, MACHINE_A, MACHINE_B};
 
 use cairn_common::auth::launch_canary;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Where the lineage callback socket the test executors serve listens.
 fn socket() -> String {
@@ -46,10 +47,20 @@ fn write_env(path: &Path) -> String {
     )
 }
 
-/// The environment the process at `path` wrote, and every credential found in
+/// Until the process has written `path`. This has no deadline of its own:
+/// [`shell_env`] races it against the item's reply, the only other way the item
+/// can go, and nextest's slow-timeout bounds a hang. A fixed budget here failed
+/// the test on Linux machines whose saturated build volume made provisioning
+/// the item's cell take longer than the budget.
+async fn written(path: &Path) {
+    while !path.is_file() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The environment the process wrote to `path`, and every credential found in
 /// it while the process still lives, after which it is let go.
 async fn observed(path: &Path) -> (String, Vec<String>) {
-    eventually("the process's environment", || path.is_file()).await;
     let env = std::fs::read_to_string(path).unwrap();
     let leaks = launch_canary::leaks(&env, &[]);
     std::fs::write(format!("{}.release", path.display()), "").unwrap();
@@ -57,10 +68,7 @@ async fn observed(path: &Path) -> (String, Vec<String>) {
 }
 
 fn assert_clean(class: &str, (env, leaks): &(String, Vec<String>)) {
-    assert!(
-        leaks.is_empty(),
-        "{class}'s launch environment carries a credential: {leaks:?}\n{env}"
-    );
+    launch_canary::assert_none_found(class, env, leaks);
     launch_canary::assert_names_socket(class, env, &socket());
 }
 
@@ -82,7 +90,7 @@ async fn shell_env(node: &Node, machine: Option<&str>, name: &str) -> (String, V
     // the only account of why.
     tokio::select! {
         reply = &mut shell => panic!("the item ended without writing its environment: {reply}"),
-        () = eventually("the process's environment", || path.is_file()) => {}
+        () = written(&path) => {}
     }
     let (_reply, observed) = tokio::join!(shell, observed(&path));
     observed

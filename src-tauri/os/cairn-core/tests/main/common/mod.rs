@@ -100,10 +100,17 @@ fn pinned_jj_bin() -> &'static Path {
             // busy"), so leaving this handle in scope failed the probe — and with
             // it every jj-backed test in the binary — on Linux executors.
             drop(pinned_file);
-            let probe = Command::new(&bin)
-                .arg("--version")
-                .output()
-                .expect("run pinned jj executable");
+            // Closing it is not enough: a thread that forks while the handle is
+            // open gives its child a copy, which holds the file open for writing
+            // until that child execs. The busy error ends when it does.
+            let probe = loop {
+                match Command::new(&bin).arg("--version").output() {
+                    Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    result => break result.expect("run pinned jj executable"),
+                }
+            };
             assert!(probe.status.success(), "pinned jj --version must succeed");
 
             // Production paths exercised after fixture setup resolve jj again.
