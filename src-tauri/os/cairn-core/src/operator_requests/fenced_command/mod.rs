@@ -8,14 +8,14 @@
 //! directory is resolved inside the checkout. The act is offered only on an
 //! executor whose measured `OperatorCredentialRead` edge is `Refused` and
 //! current, and the acceptance binds that exact measurement and connection,
-//! because containment is measured at executor start and replayed rather than
-//! re-probed.
+//! because the executor re-probes an edge whose inputs moved, and a floor
+//! measured after acceptance is not the one the operator accepted.
 
 use cairn_common::adjustment::Adjustment;
 use cairn_common::executor_protocol::{
-    EdgeDisposition, EdgeId, EdgeRequirement, ExecutorHealthStatus, ExecutorInspection,
-    MaximumDisposition, MutationPolicy, NodeScratchGrant, PeerFeature, ProcessClass,
-    WorkloadEnvelope,
+    ContainmentDeficiency, EdgeDisposition, EdgeId, EdgeRequirement, ExecutorHealthStatus,
+    ExecutorInspection, MaximumDisposition, MutationPolicy, NodeScratchGrant, PeerFeature,
+    ProcessClass, WorkloadEnvelope,
 };
 use cairn_common::protocol::CallbackRequest;
 use cairn_common::requests::{
@@ -131,7 +131,13 @@ pub(crate) struct ExecutorFloor {
 }
 
 /// Why an executor cannot take the act, phrased for the agent and the card.
-fn floor_refusal(name: &str, os: &str, disposition: Option<&EdgeDisposition>) -> String {
+/// `deficiency` is what placement refused the floor for, when it got that far.
+fn floor_refusal(
+    name: &str,
+    os: &str,
+    disposition: Option<&EdgeDisposition>,
+    deficiency: Option<&ContainmentDeficiency>,
+) -> String {
     let measured = match disposition {
         None => "not measured".to_string(),
         Some(EdgeDisposition::Ambient { .. }) => {
@@ -139,10 +145,16 @@ fn floor_refusal(name: &str, os: &str, disposition: Option<&EdgeDisposition>) ->
         }
         Some(EdgeDisposition::Constrained { .. }) => "constrained, not refused".into(),
         Some(EdgeDisposition::Unmeasured { reason }) => format!("unmeasured ({reason})"),
-        Some(EdgeDisposition::Refused { .. }) => {
-            "refused, but the measurement is not current for this executor's build, boot or inputs"
-                .into()
-        }
+        Some(EdgeDisposition::Refused { .. }) => match deficiency {
+            Some(ContainmentDeficiency::FingerprintChanged) => format!(
+                "refused, but an input that could widen it (its sandbox profile or mount table) changed since that measurement, so it no longer stands. {name}'s executor re-measures it on its own about a minute after the change settles; file again shortly"
+            ),
+            Some(deficiency) => format!(
+                "refused, but that measurement is not current: {}",
+                deficiency.describe()
+            ),
+            None => "refused, but that measurement is not current for this executor".into(),
+        },
     };
     format!(
         "fenced_command is unavailable on {name} ({os}): its operator-credential floor is {measured}. \
@@ -177,7 +189,7 @@ pub(crate) fn floor_of(inspection: &ExecutorInspection) -> Result<ExecutorFloor,
     let containment = capabilities
         .containment
         .as_ref()
-        .ok_or_else(|| floor_refusal(&name, &os, None))?;
+        .ok_or_else(|| floor_refusal(&name, &os, None, None))?;
     let observation = containment
         .observations
         .iter()
@@ -185,12 +197,12 @@ pub(crate) fn floor_of(inspection: &ExecutorInspection) -> Result<ExecutorFloor,
     let disposition = observation.map(|observation| &observation.disposition);
     containment
         .satisfies(&credential_floor_envelope())
-        .map_err(|_| floor_refusal(&name, &os, disposition))?;
-    let observation = observation.ok_or_else(|| floor_refusal(&name, &os, None))?;
+        .map_err(|refusal| floor_refusal(&name, &os, disposition, Some(&refusal.deficiency)))?;
+    let observation = observation.ok_or_else(|| floor_refusal(&name, &os, None, None))?;
     let scope = observation
         .disposition
         .positive_scope()
-        .ok_or_else(|| floor_refusal(&name, &os, disposition))?;
+        .ok_or_else(|| floor_refusal(&name, &os, disposition, None))?;
     Ok(ExecutorFloor {
         executor_id: health.identity.executor_id.clone(),
         device_id: health.identity.device_id.clone(),
@@ -1016,6 +1028,71 @@ mod tests {
         assert!(!floor.contains("login shell"), "{floor}");
         let desktop = crate::resource_support::executors::testing::inspection("local", true);
         assert!(!floor_of(&desktop).unwrap_err().contains("login shell"));
+    }
+
+    /// A floor whose inputs moved under it is refused saying so and what to
+    /// do, and the same machine is accepted again once its executor has
+    /// re-measured, bound to the new measurement.
+    #[test]
+    fn a_drifted_floor_is_refused_until_the_executor_re_measures_it() {
+        use cairn_common::executor_protocol::{
+            ContainmentObservations, EdgeFingerprint, EdgeObservation, EffectClass, Fingerprint,
+            FingerprintAlgorithm, ObservedEffect, PositiveScope, ProbeVersion, RemotePlatform,
+        };
+        let edge = EdgeId::OperatorCredentialRead;
+        let definition = edge.definition();
+        let fingerprint = |digest: &str| Fingerprint {
+            algorithm: FingerprintAlgorithm::Sha256,
+            digest: digest.into(),
+            inputs: definition.invalidation_inputs.to_vec(),
+        };
+        let floor = |probed: &str, current: &str| ContainmentObservations {
+            executor_build_id: "b".into(),
+            boot_generation: "g".into(),
+            platform: Some(RemotePlatform::DarwinArm64),
+            current_fingerprints: vec![EdgeFingerprint {
+                edge,
+                fingerprint: Some(fingerprint(current)),
+            }],
+            observations: vec![EdgeObservation {
+                edge,
+                disposition: EdgeDisposition::Refused {
+                    scope: PositiveScope {
+                        executor_build_id: "b".into(),
+                        boot_generation: "g".into(),
+                        platform: RemotePlatform::DarwinArm64,
+                        process_class: definition.key.process_class,
+                        carrier: definition.key.carrier,
+                        policy_mode: definition.key.policy_mode,
+                        probe_version: ProbeVersion::V1,
+                        claim_revision: definition.claim_revision,
+                        invalidation_fingerprint: fingerprint(probed),
+                    },
+                    observed: ObservedEffect {
+                        effect: EffectClass::Read,
+                        positive_control_passed: true,
+                        detail: "refused".into(),
+                    },
+                },
+                observed_at_unix_ms: 1,
+            }],
+        };
+        let mut desktop = crate::resource_support::executors::testing::inspection("local", true);
+        desktop.health.advertisement.capabilities.os = "macos".into();
+
+        desktop.health.advertisement.capabilities.containment =
+            Some(floor("before the mount", "after the mount"));
+        let refused = floor_of(&desktop).unwrap_err();
+        assert!(
+            refused.contains("changed since that measurement")
+                && refused.contains("re-measures it on its own"),
+            "{refused}"
+        );
+
+        desktop.health.advertisement.capabilities.containment =
+            Some(floor("after the mount", "after the mount"));
+        let accepted = floor_of(&desktop).unwrap();
+        assert_eq!(accepted.witness.floor_fingerprint, "after the mount");
     }
 
     /// The rewritten command, run by bash as the act runs it: a `cd` that fails

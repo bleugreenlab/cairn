@@ -1931,7 +1931,12 @@ pub(crate) fn render_executor_with_kills(
         &executor.project_eligibility,
         executor.captured_at_unix_ms,
     ));
-    out.push_str(&render_containment(capabilities, executor.colocated));
+    out.push_str(&render_containment(
+        capabilities,
+        executor.colocated,
+        health.advertisement.observed_at_unix_ms,
+        health.heartbeat_age_ms,
+    ));
     out.push_str(&render_macos_fence(
         capabilities,
         health.advertisement.observed_at_unix_ms,
@@ -8287,7 +8292,18 @@ fn one_line(detail: &str) -> String {
 /// A colocated machine's probe ran in the process tree that will spawn the
 /// batch; an enrolled machine's row is that machine's own authenticated claim,
 /// which binding cannot upgrade into proof.
-fn render_containment(capabilities: &ExecutorCapabilities, colocated: bool) -> String {
+///
+/// A positive row that is no longer current says so and why, by the same
+/// currency rule placement applies, and every row carries its age, so a
+/// re-probe after an input moved is visible. Ages are reckoned on the
+/// executor's clock, from the beat that carried the matrix.
+fn render_containment(
+    capabilities: &ExecutorCapabilities,
+    colocated: bool,
+    beat_observed_at_unix_ms: u64,
+    heartbeat_age_ms: u64,
+) -> String {
+    use cairn_common::executor_protocol::{ContainmentDeficiency, EdgeDisposition};
     let Some(containment) = &capabilities.containment else {
         return "- Containment: not reported by this executor (it predates containment reporting, so every envelope is refused)\n"
             .to_string();
@@ -8315,16 +8331,27 @@ fn render_containment(capabilities: &ExecutorCapabilities, colocated: bool) -> S
         return out;
     }
     for observation in &containment.observations {
-        let fingerprint = containment
-            .current_fingerprints
-            .iter()
-            .find(|entry| entry.edge == observation.edge);
-        let currency = match fingerprint {
-            Some(entry) if entry.fingerprint.is_some() => "",
-            _ => " [no current fingerprint: an input that could widen this edge cannot be read, so no positive evidence stands]",
+        let measured = age(beat_observed_at_unix_ms
+            .saturating_sub(observation.observed_at_unix_ms)
+            .saturating_add(heartbeat_age_ms));
+        let currency = match (
+            &observation.disposition,
+            containment.edge_currency(observation.edge),
+        ) {
+            (EdgeDisposition::Unmeasured { .. }, _) | (_, Ok(())) => String::new(),
+            (_, Err(ContainmentDeficiency::FingerprintChanged)) => format!(
+                " [STALE: a declared invalidation input changed since the probe {measured}; it satisfies no envelope until the executor re-probes]"
+            ),
+            (_, Err(ContainmentDeficiency::FingerprintUncomputable)) => {
+                " [no current fingerprint: an input that could widen this edge cannot be read, so no positive evidence stands]".to_string()
+            }
+            (_, Err(deficiency)) => format!(
+                " [NOT CURRENT: {}; it satisfies no envelope]",
+                deficiency.describe()
+            ),
         };
         out.push_str(&format!(
-            "  - {:?}: {}{currency}\n",
+            "  - {:?}: {} (measured {measured}){currency}\n",
             observation.edge,
             describe_disposition(&observation.disposition)
         ));
@@ -9978,6 +10005,75 @@ pub(crate) mod tests {
         assert!(
             unmeasured.contains("host sockets unmeasured (no probe)"),
             "{unmeasured}"
+        );
+    }
+
+    /// A refusal whose inputs moved under it is marked stale on the page, by
+    /// the same rule placement refuses it with, and a current one is not.
+    #[test]
+    fn a_containment_row_whose_fingerprint_moved_is_marked_stale() {
+        use cairn_common::executor_protocol::{
+            ContainmentObservations, EdgeDisposition, EdgeFingerprint, EdgeId, EdgeObservation,
+            EffectClass, Fingerprint, FingerprintAlgorithm, ObservedEffect, PositiveScope,
+            ProbeVersion, RemotePlatform,
+        };
+        let edge = EdgeId::OperatorCredentialRead;
+        let definition = edge.definition();
+        let fingerprint = |digest: &str| Fingerprint {
+            algorithm: FingerprintAlgorithm::Sha256,
+            digest: digest.into(),
+            inputs: definition.invalidation_inputs.to_vec(),
+        };
+        let matrix = |current: &str| ContainmentObservations {
+            executor_build_id: "b".into(),
+            boot_generation: "g".into(),
+            platform: Some(RemotePlatform::DarwinArm64),
+            current_fingerprints: vec![EdgeFingerprint {
+                edge,
+                fingerprint: Some(fingerprint(current)),
+            }],
+            observations: vec![EdgeObservation {
+                edge,
+                disposition: EdgeDisposition::Refused {
+                    scope: PositiveScope {
+                        executor_build_id: "b".into(),
+                        boot_generation: "g".into(),
+                        platform: RemotePlatform::DarwinArm64,
+                        process_class: definition.key.process_class,
+                        carrier: definition.key.carrier,
+                        policy_mode: definition.key.policy_mode,
+                        probe_version: ProbeVersion::V1,
+                        claim_revision: definition.claim_revision,
+                        invalidation_fingerprint: fingerprint("probed"),
+                    },
+                    observed: ObservedEffect {
+                        effect: EffectClass::Read,
+                        positive_control_passed: true,
+                        detail: "refused the credential".into(),
+                    },
+                },
+                observed_at_unix_ms: 10_000_000 - 37 * 60_000,
+            }],
+        };
+        let mut executor = inspection("studio", false);
+        executor.health.advertisement.observed_at_unix_ms = 10_000_000;
+
+        executor.health.advertisement.capabilities.containment = Some(matrix("probed"));
+        let rendered = render_executor(&executor);
+        assert!(
+            rendered.contains(
+                "  - OperatorCredentialRead: Refused — refused the credential (measured 37m ago)\n"
+            ),
+            "{rendered}"
+        );
+
+        executor.health.advertisement.capabilities.containment = Some(matrix("a volume mounted"));
+        let rendered = render_executor(&executor);
+        assert!(
+            rendered.contains(
+                "  - OperatorCredentialRead: Refused — refused the credential (measured 37m ago) [STALE: a declared invalidation input changed since the probe 37m ago; it satisfies no envelope until the executor re-probes]\n"
+            ),
+            "{rendered}"
         );
     }
 

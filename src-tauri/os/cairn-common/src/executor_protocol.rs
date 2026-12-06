@@ -3519,7 +3519,42 @@ impl ContainmentObservations {
     }
 
     fn satisfies_edge(&self, requirement: &EdgeRequirement) -> Result<(), ContainmentDeficiency> {
-        let edge = requirement.edge;
+        self.edge_currency(requirement.edge)?;
+        let observed_bound = match self
+            .observations
+            .iter()
+            .find(|observation| observation.edge == requirement.edge)
+            .map(|observation| &observation.disposition)
+        {
+            Some(EdgeDisposition::Refused { .. }) => MaximumDisposition::Refused,
+            Some(EdgeDisposition::Constrained { envelope, .. }) => {
+                MaximumDisposition::Constrained {
+                    envelope: *envelope,
+                }
+            }
+            Some(EdgeDisposition::Ambient { .. }) => MaximumDisposition::Ambient,
+            // Currency already refused both of these.
+            Some(EdgeDisposition::Unmeasured { .. }) | None => {
+                return Err(ContainmentDeficiency::NotObserved)
+            }
+        };
+        if maximum_disposition_permits(&observed_bound, &requirement.maximum_disposition) {
+            Ok(())
+        } else {
+            Err(ContainmentDeficiency::TooPermissive(format!(
+                "{observed_bound:?}"
+            )))
+        }
+    }
+
+    /// Whether this edge's observation is still evidence about this machine,
+    /// before any bound is weighed against it.
+    ///
+    /// The one definition of currency: placement applies it through
+    /// [`Self::satisfies`], the executor applies it to decide which edges it
+    /// may re-probe on its own, and the executors page applies it to mark
+    /// evidence that no longer stands.
+    pub fn edge_currency(&self, edge: EdgeId) -> Result<(), ContainmentDeficiency> {
         let definition = edge.definition();
         let Some(observation) = self
             .observations
@@ -3529,16 +3564,9 @@ impl ContainmentObservations {
             return Err(ContainmentDeficiency::NotObserved);
         };
 
-        let observed_bound = match &observation.disposition {
-            EdgeDisposition::Unmeasured { reason } => {
-                return Err(ContainmentDeficiency::Unmeasured(reason.clone()))
-            }
-            EdgeDisposition::Refused { .. } => MaximumDisposition::Refused,
-            EdgeDisposition::Constrained { envelope, .. } => MaximumDisposition::Constrained {
-                envelope: *envelope,
-            },
-            EdgeDisposition::Ambient { .. } => MaximumDisposition::Ambient,
-        };
+        if let EdgeDisposition::Unmeasured { reason } = &observation.disposition {
+            return Err(ContainmentDeficiency::Unmeasured(reason.clone()));
+        }
 
         // Ambient is the weakest claim there is, so it needs no scope to be
         // believed. It still has to be permitted by the request.
@@ -3580,14 +3608,7 @@ impl ContainmentObservations {
                 return Err(ContainmentDeficiency::PositiveControlFailed);
             }
         }
-
-        if maximum_disposition_permits(&observed_bound, &requirement.maximum_disposition) {
-            Ok(())
-        } else {
-            Err(ContainmentDeficiency::TooPermissive(format!(
-                "{observed_bound:?}"
-            )))
-        }
+        Ok(())
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -3697,7 +3718,8 @@ pub enum ContainmentDeficiency {
     /// The machine can no longer compute this edge's invalidation fingerprint,
     /// naming the inputs it could not read.
     FingerprintUncomputable,
-    /// A declared invalidation input changed since the probe.
+    /// A declared invalidation input changed since the probe. The executor
+    /// re-probes such an edge on its own once the input settles.
     FingerprintChanged,
     /// The probe's in-bounds control crossing did not succeed, so its refusal
     /// is not evidence of containment.
@@ -3726,7 +3748,7 @@ impl ContainmentDeficiency {
                 "this machine cannot currently read every input that could widen this edge".into()
             }
             Self::FingerprintChanged => {
-                "a declared invalidation input changed since the probe, so the result is history"
+                "a declared invalidation input changed since the probe, so the result is history until the executor re-probes it, which it does on its own once the input settles"
                     .into()
             }
             Self::PositiveControlFailed => {
@@ -10477,6 +10499,14 @@ pub struct LearnedResourceEstimate {
 /// to executor-local threads. No frame, field, or interpretation changes; an
 /// older peer exchanges the same requests and outcomes, only at a different
 /// local scheduling priority.
+///
+/// cairn/8299 does not move the number. An executor now re-probes a
+/// containment edge whose only deficiency is a moved invalidation fingerprint,
+/// once the input settles, and advertises the fresh observation in the same
+/// `ContainmentObservations` shape with its own `observedAtUnixMs`.
+/// `edge_currency` is `satisfies` split in two with the same checks in the
+/// same order. An older executor never re-probes, which is exactly what a
+/// runner already handles today.
 ///
 /// cairn/8119 does not move the number. The runner's resource surface moves
 /// out of cairn-core into its own crate behind a port, and the executors
@@ -37456,7 +37486,15 @@ mod tests {
         let deficiency = |mutate: &dyn Fn(&mut ContainmentObservations)| {
             let mut observations = matrix(vec![refused(edge)]);
             mutate(&mut observations);
-            observations.satisfies(&wanted).unwrap_err().deficiency
+            let deficiency = observations.satisfies(&wanted).unwrap_err().deficiency;
+            // Every property here is currency, so the standalone currency
+            // check the executor and the page use must name the same one.
+            assert_eq!(
+                observations.edge_currency(edge),
+                Err(deficiency.clone()),
+                "edge_currency and satisfies disagree"
+            );
+            deficiency
         };
 
         assert_eq!(
