@@ -597,8 +597,9 @@ pub async fn requests_pinned_to(
 ///
 /// The revision is fixed first ([`accepted_revision`]), so a name that
 /// resolves to nothing is refused before any row exists, and the commit an
-/// own-head or exact request judges is on the row from the start. A named
-/// managed branch is prepared once, by the driver. An open request from the
+/// exact request judges is on the row from the start. A managed revision (a
+/// named managed branch, or the job's own managed branch) is prepared once, by
+/// the driver, which then writes the commit that preparation produced. An open request from the
 /// same requester for the same suite, revision, placement and commit is
 /// returned instead of a second one.
 pub async fn file_check_request(
@@ -617,11 +618,8 @@ pub async fn file_check_request(
     if suite.is_empty() {
         return Err("configured suite name must not be empty".into());
     }
-    let revision = accepted_revision(orch, &spec.subject_job_id, spec.revision.as_deref()).await?;
-    let coordinate = match &revision {
-        ManualCheckRevision::Captured(captured) => Coordinate::Commit(captured.commit_id.clone()),
-        _ => Coordinate::Unresolved,
-    };
+    let (revision, coordinate) =
+        accepted_revision(orch, &spec.subject_job_id, spec.revision.as_deref()).await?;
     let db = request_db(orch, &spec.project_id).await?;
     let accepted = accept(&db, &spec, &suite, &coordinate).await?;
     let uri = request_uri(&spec.project_key, accepted.number);
@@ -637,11 +635,17 @@ pub async fn file_check_request(
     })
 }
 
-/// The revision a request judges, fixed when it is accepted: what `--branch`
-/// names, or for the subject job's own head the commit that head is at now,
-/// captured exactly. A request on its own head is about the head it was filed
-/// at, so neither its first driver nor a re-drive after a restart judges a
-/// head that moved on since.
+/// The revision a request judges, as acceptance fixes it, and the coordinate
+/// its row is keyed by: what `--branch` names, or the subject job's own head.
+///
+/// A job that owns a managed branch has its own head judged as that managed
+/// revision: the driver's one capture carries the branch onto its declared
+/// base, and the commit that capture produced is written to the row, so a
+/// re-drive after a restart judges exactly that commit (see
+/// [`revision_for_redrive`]). The head the request was filed at only keys it:
+/// a filing at a later head is a request of its own. A job with no branch of
+/// its own works directly on its base, which it does not manage, so its head
+/// is captured exactly as it stands now.
 ///
 /// A thread's jobs own no branch, so a request on one of them that names no
 /// revision names nothing to judge. That is refused here, before any row
@@ -650,21 +654,41 @@ pub(crate) async fn accepted_revision(
     orch: &Orchestrator,
     subject_job_id: &str,
     revision: Option<&str>,
-) -> Result<ManualCheckRevision, String> {
+) -> Result<(ManualCheckRevision, Coordinate), String> {
     use crate::execution::cache::JobLogicalHeadError;
-    match revision {
-        Some(branch) => super::classify_manual_check_revision(orch, subject_job_id, branch).await,
+    let revision = match revision {
+        Some(branch) => super::classify_manual_check_revision(orch, subject_job_id, branch).await?,
         None => match crate::execution::cache::resolve_job_logical_head(orch, subject_job_id).await
         {
-            Ok(head) => super::classify_manual_check_revision(orch, subject_job_id, &head).await,
+            Ok(head) if owns_managed_branch(orch, subject_job_id).await? => {
+                return Ok((ManualCheckRevision::OwnHead, Coordinate::FiledAt(head)));
+            }
+            Ok(head) => super::classify_manual_check_revision(orch, subject_job_id, &head).await?,
             Err(JobLogicalHeadError::Branchless {
                 thread_owned: true, ..
-            }) => Err(THREAD_REQUEST_NEEDS_A_REVISION.to_string()),
+            }) => return Err(THREAD_REQUEST_NEEDS_A_REVISION.to_string()),
             // Any other unreadable head is the driver's to report, which it
             // does against the head it then finds.
-            Err(_) => Ok(ManualCheckRevision::OwnHead),
+            Err(_) => ManualCheckRevision::OwnHead,
         },
-    }
+    };
+    let coordinate = match &revision {
+        ManualCheckRevision::Captured(captured) => Coordinate::Commit(captured.commit_id.clone()),
+        _ => Coordinate::Unresolved,
+    };
+    Ok((revision, coordinate))
+}
+
+/// Whether a job's own head is a branch it manages, by the same reading the
+/// driver's capture of [`ManualCheckRevision::OwnHead`] decides it with.
+async fn owns_managed_branch(orch: &Orchestrator, job_id: &str) -> Result<bool, String> {
+    let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(super::manual::load_manual_job_row(&db, job_id)
+        .await?
+        .branch
+        .is_some())
 }
 
 /// Why a check request from a thread that names no revision is refused: only
@@ -682,6 +706,9 @@ pub const THREAD_REQUEST_NEEDS_A_REVISION: &str = "Nothing was filed: a thread h
 pub enum Coordinate {
     /// The commit it judges, captured at acceptance.
     Commit(String),
+    /// The job's own managed head it was filed at. It keys the request; the
+    /// commit it judges is the one the driver's preparation produces.
+    FiledAt(String),
     /// A named managed branch, resolved when the driver prepares it.
     Unresolved,
 }
@@ -706,7 +733,7 @@ async fn accepted(db: &LocalDb, id: String, joined: bool) -> Result<Accepted, St
 /// part of it, including the commit they are about, are two requests.
 pub(crate) fn open_key(spec: &CheckRequestSpec, suite: &str, coordinate: &Coordinate) -> String {
     let coordinate = match coordinate {
-        Coordinate::Commit(commit) => Some(commit.as_str()),
+        Coordinate::Commit(commit) | Coordinate::FiledAt(commit) => Some(commit.as_str()),
         Coordinate::Unresolved => None,
     };
     serde_json::json!([
@@ -760,7 +787,7 @@ async fn accept_with_context(
         .and_then(|placement| placement.selector().name.clone());
     let commit = match coordinate {
         Coordinate::Commit(commit) => Some(commit.clone()),
-        Coordinate::Unresolved => None,
+        Coordinate::FiledAt(_) | Coordinate::Unresolved => None,
     };
     // The open row can settle between a refused insert and the read of its
     // id, which frees the key; the next insert then takes it.
@@ -939,8 +966,10 @@ async fn load_for_drive(db: &LocalDb, id: &str) -> Option<CheckRequestRow> {
 }
 
 /// The revision a re-driven request judges: the commit it was accepted at or
-/// already resolved to, so a head that moved on while the runner was down is
-/// never judged in its place.
+/// already resolved to (for a managed revision, the commit its preparation
+/// produced), so a head that moved on while the runner was down is never judged
+/// in its place. Only a request whose driver never reached its capture
+/// captures again.
 async fn revision_for_redrive(
     orch: &Orchestrator,
     row: &CheckRequestRow,
@@ -1061,7 +1090,10 @@ async fn drive_fresh(
             revision,
             placement: row.placement(),
             retry: row.retry,
-            check_request: Some(id),
+            check_request: Some(super::ManualCheckRequestRow {
+                id,
+                number: row.number,
+            }),
         },
         progress,
     )
@@ -2116,6 +2148,7 @@ pub async fn request_value(
     project_key: &str,
     row: &CheckRequestRow,
 ) -> Result<serde_json::Value, String> {
+    let capture = super::manual::recorded_request_capture(&db, &row.project_id, &row.id).await;
     let answer = request_answer(orch, db, row).await?;
     let uri = row.uri(project_key);
     Ok(serde_json::json!({
@@ -2128,6 +2161,7 @@ pub async fn request_value(
         "requester": row.requester_ref,
         "revision": row.revision_spec,
         "commit": row.commit_sha,
+        "capture": capture,
         "pinnedTo": row.pinned_executor,
         "waitFor": wait_line(&uri),
         "observation": answer,

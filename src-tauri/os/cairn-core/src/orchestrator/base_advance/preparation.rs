@@ -152,6 +152,26 @@ impl PreparationPurpose {
     }
 }
 
+impl PreparationRequest {
+    /// What asked for this preparation, specifically enough that the owner can
+    /// tell its own check request from its turn-end wave or a commit.
+    fn trigger(&self) -> String {
+        if let Some(uri) = &self.check_request {
+            return format!("check request {uri}");
+        }
+        if self.capturing_review_of.is_some() {
+            return "your turn-end checks".to_string();
+        }
+        match self.purpose {
+            PreparationPurpose::OwnerCommit => "a commit",
+            PreparationPurpose::OwnerMerge => "a merge",
+            PreparationPurpose::Check => "a check",
+            PreparationPurpose::Run => "a `run branch:`",
+        }
+        .to_string()
+    }
+}
+
 /// One demand for a managed branch's current base.
 #[derive(Clone)]
 pub(crate) struct PreparationRequest {
@@ -181,6 +201,9 @@ pub(crate) struct PreparationRequest {
     /// install keeps that wave (it is the one judging the prepared head);
     /// every other wave on the branch follows the patch rule.
     pub(crate) capturing_review_of: Option<String>,
+    /// The check request (its `cairn://p/.../check-requests/N` address) whose
+    /// capture asks for this preparation, so the owner's note names it.
+    pub(crate) check_request: Option<String>,
     /// The owner explicitly requested this replay (cairn/6197). An automatic
     /// timeout cooldown never blocks it, and its own timeout is reported to
     /// the requester instead of cooling the branch down. The caller sizes
@@ -250,6 +273,7 @@ impl PreparationRequest {
             lock_wait: DEFAULT_LOCK_WAIT,
             carry: None,
             capturing_review_of: None,
+            check_request: None,
             explicit_replay: false,
             carry_base: None,
             exact_destination: None,
@@ -5746,7 +5770,7 @@ impl Context<'_> {
             &installed.coordinate.base,
             &installed.coordinate.head,
             &installed.head,
-            request.purpose,
+            &request.trigger(),
         );
         for job in branch_owners(jobs) {
             let Some(run_id) = latest_run_for_job(self.db, &job.id) else {
@@ -6435,15 +6459,14 @@ fn build_preparation_clean_note(
     base_commit: &str,
     head_before: &str,
     head_after: &str,
-    purpose: PreparationPurpose,
+    trigger: &str,
 ) -> String {
     format!(
         "[Base branch update] Your branch `{branch}` was carried onto base `{base_branch}` at {} \
-         when a {} needed the current base (head {} -> {}). Nothing to resolve, and no manual \
+         when {trigger} needed the current base (head {} -> {}). Nothing to resolve, and no manual \
          rebase or force-push is needed. A clean advance is not a green build: rebuild and \
          re-run the checks that cover what the base changed.",
         short(base_commit),
-        purpose.label(),
         short(head_before),
         short(head_after),
     )

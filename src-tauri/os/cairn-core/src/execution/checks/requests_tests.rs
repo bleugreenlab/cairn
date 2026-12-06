@@ -328,68 +328,155 @@ async fn identical_filings_racing_each_other_get_one_request() {
     assert!(!again.joined, "a settled request is never joined");
     assert_ne!(again.id, id);
 }
-/// A request on its own head is about the head it was filed at, captured as
-/// that exact commit. With S open for an earlier head, filing S at the current
-/// head is a request of its own. Once the head moves on after filing, the
-/// request still judges the commit it was filed at, on its first drive and on
-/// a re-drive after a restart alike.
+/// A request on a builder's own head, filed while its branch is behind its
+/// base, judges that branch carried onto its base: acceptance pins nothing,
+/// the driver's one capture carries the branch, and the row records the
+/// carried commit, its tree and the capture. A re-drive after a restart judges
+/// that carried commit, without preparing again, even once the head moved on.
 #[tokio::test]
-async fn an_own_head_request_judges_the_head_it_was_filed_at() {
-    use crate::jj::testing::{git, git_stdout};
+async fn an_own_head_request_behind_its_base_judges_the_carried_head() {
+    use crate::jj::testing::git;
+    let Some(bin) = crate::jj::testing::jj_bin() else {
+        return;
+    };
+    let fixture = branch_fixture_with(
+        &bin,
+        |repo| {
+            std::fs::create_dir_all(repo.join(".cairn")).unwrap();
+            std::fs::write(
+                repo.join(".cairn/config.yaml"),
+                "checks:\n  unit:\n    command: echo ok\n    when: review\n",
+            )
+            .unwrap();
+            git(repo, &["add", "."]);
+            git(repo, &["commit", "-q", "-m", "declare unit on the base"]);
+        },
+        "",
+    )
+    .await;
+    let orch = &fixture.orch;
+
+    let (revision, coordinate) = accepted_revision(orch, SUBJECT_JOB, None).await.unwrap();
+    assert!(
+        matches!(revision, ManualCheckRevision::OwnHead),
+        "an own managed head is not a snapshot: {revision:?}"
+    );
+    assert_eq!(coordinate, Coordinate::FiledAt(fixture.agent.clone()));
+    let accepted = accept(&orch.db.local, &spec("unit", None), "unit", &coordinate)
+        .await
+        .unwrap();
+    assert_eq!(row(orch, &accepted.id).await.commit_sha, None);
+
+    // The driver's one capture.
+    let contract = super::super::manual::resolve_manual_check_contract_snapshot(
+        orch,
+        SUBJECT_JOB,
+        "unit",
+        revision,
+        None,
+        Some(accepted.number),
+    )
+    .await
+    .unwrap();
+    let capture = contract.capture.clone().expect("a managed capture");
+    assert_eq!(capture.authority, "managed");
+    assert!(capture.advanced, "the branch was behind its base");
+    assert_eq!(capture.head_before.as_deref(), Some(fixture.agent.as_str()));
+    assert_eq!(capture.base_commit.as_deref(), Some(fixture.main.as_str()));
+    let carried = capture.head_after.clone();
+    assert_ne!(carried, fixture.agent);
+    assert_eq!(contract.context.commit_sha, carried);
+    assert_eq!(
+        fixture.tips().await,
+        vec![fixture.main.clone(), carried.clone()],
+        "the branch was carried onto its base, and nothing else moved"
+    );
+
+    super::super::manual::record_request_resolution(&orch.db.local, &accepted.id, &contract)
+        .await
+        .unwrap();
+    let pinned = row(orch, &accepted.id).await;
+    assert_eq!(pinned.commit_sha.as_deref(), Some(carried.as_str()));
+    let tree = orch
+        .db
+        .local
+        .query_opt_text(
+            "SELECT tree_hash FROM check_requests WHERE id=?1",
+            (accepted.id.clone(),),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tree.as_deref(), Some(contract.context.tree_hash.as_str()));
+    assert_eq!(
+        super::super::manual::recorded_request_capture(&orch.db.local, "p", &accepted.id).await,
+        Some(capture)
+    );
+
+    // The head moves on after the capture.
+    let moved = std::process::Command::new(&bin)
+        .args(["--ignore-working-copy", "bookmark", "set", AGENT_BRANCH])
+        .args(["-r", fixture.main.as_str(), "--allow-backwards", "-R"])
+        .arg(&fixture.store)
+        .env("JJ_CONFIG", fixture.store.join("no-such-config.toml"))
+        .output()
+        .unwrap();
+    assert!(moved.status.success(), "{moved:?}");
+    let head_now = crate::execution::cache::resolve_job_logical_head(orch, SUBJECT_JOB)
+        .await
+        .unwrap();
+    assert_ne!(head_now, carried, "the job's head moved on");
+
+    match revision_for_redrive(orch, &pinned, SUBJECT_JOB)
+        .await
+        .unwrap()
+    {
+        ManualCheckRevision::Captured(captured) => {
+            assert_eq!(
+                captured.commit_id, carried,
+                "a re-drive judges the carried head"
+            );
+            assert!(captured.prepared.is_none(), "a re-drive prepares nothing");
+        }
+        other => panic!("a re-drive did not judge the recorded commit: {other:?}"),
+    }
+}
+/// An own-head request on a branch that already contains its base is the
+/// managed revision too, and its capture rewrites nothing.
+#[tokio::test]
+async fn an_own_head_request_at_its_base_rewrites_nothing() {
     let Some(bin) = crate::jj::testing::jj_bin() else {
         return;
     };
     let fixture = branch_fixture(&bin).await;
     let orch = &fixture.orch;
-    let accepted_commit = |revision: ManualCheckRevision| match revision {
-        ManualCheckRevision::Captured(captured) => captured.commit_id,
-        other => panic!("an own-head request was not captured at acceptance: {other:?}"),
-    };
-    let first_drive = accepted_revision(orch, SUBJECT_JOB, None).await.unwrap();
-    assert_eq!(
-        accepted_commit(first_drive),
-        fixture.agent,
-        "filed at head A"
-    );
-
-    let own = spec("unit", None);
-    let earlier = open_key(&own, "unit", &Coordinate::Commit(fixture.main.clone()));
-    let open_earlier = insert_request(
-        orch,
-        "running",
-        &format!("open_key='{earlier}',commit_sha='{}'", fixture.main),
-    )
-    .await;
-    let filed = file_check_request(orch, own).await.unwrap();
+    let before = fixture.tips().await;
+    let (revision, coordinate) = accepted_revision(orch, SUBJECT_JOB, None).await.unwrap();
     assert!(
-        !filed.joined,
-        "head A joined the request for an earlier head"
+        matches!(revision, ManualCheckRevision::OwnHead),
+        "{revision:?}"
     );
-    assert_ne!(filed.id, open_earlier);
-    let row = load_request(&orch.db.local, "p", &filed.id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(row.commit_sha.as_deref(), Some(fixture.agent.as_str()));
-
-    // The head moves on to B after the request was filed.
-    git(&fixture.repo, &["checkout", "-q", AGENT_BRANCH]);
-    std::fs::write(fixture.repo.join("shared.rs"), "agent, later\n").unwrap();
-    git(&fixture.repo, &["commit", "-q", "-am", "later agent work"]);
-    let b = git_stdout(&fixture.repo, &["rev-parse", "HEAD"]);
-    git(&fixture.repo, &["checkout", "-q", "main"]);
-    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-    crate::jj::ensure_project_store(&jj, &fixture.store, &fixture.repo).unwrap();
-    let head_now = crate::execution::cache::resolve_job_logical_head(orch, SUBJECT_JOB)
+    assert_eq!(coordinate, Coordinate::FiledAt(fixture.agent.clone()));
+    let job = super::super::manual::load_manual_job_row(&orch.db.local, SUBJECT_JOB)
         .await
         .unwrap();
-    assert_eq!(head_now, b, "the job's head moved to B");
-
-    let redrive = revision_for_redrive(orch, &row, SUBJECT_JOB).await.unwrap();
+    let captured = super::super::manual::capture_manual_check_coordinate(
+        orch,
+        &job,
+        revision,
+        "unit",
+        Some(1),
+    )
+    .await
+    .unwrap();
+    assert_eq!(captured.commit, fixture.agent);
+    let capture = captured.capture.expect("a managed capture");
+    assert_eq!(capture.authority, "managed");
+    assert!(!capture.advanced);
+    assert_eq!(capture.head_before.as_deref(), Some(fixture.agent.as_str()));
     assert_eq!(
-        accepted_commit(redrive),
-        fixture.agent,
-        "a re-drive judges head A, not B"
+        fixture.tips().await,
+        before,
+        "a capture at base moved a branch"
     );
 }
 /// A lane left running on its machine because the runner is shutting down is
@@ -724,7 +811,9 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer)
                 "unit",
                 accepted_revision(&first, SUBJECT_JOB, Some("main"))
                     .await
-                    .unwrap(),
+                    .unwrap()
+                    .0,
+                None,
                 None,
             )
             .await

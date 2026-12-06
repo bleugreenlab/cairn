@@ -498,6 +498,10 @@ fn looks_like_commit_id(rev: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CapturePurpose {
     Check,
+    /// The durable check request at `uri`, which the owner's carry note names.
+    CheckRequest {
+        uri: String,
+    },
     /// The turn-end review wave of `job_id`, capturing its own head. A replay
     /// this capture installs must not withdraw the very wave capturing it.
     ReviewWave {
@@ -719,6 +723,10 @@ pub(crate) async fn capture_revision(
     let (project_id, owner) = (revision.project_id.clone(), owner_job_id.clone());
     let request = match purpose {
         CapturePurpose::Check => PreparationRequest::for_check(project_id, branch.clone(), owner),
+        CapturePurpose::CheckRequest { uri } => PreparationRequest {
+            check_request: Some(uri),
+            ..PreparationRequest::for_check(project_id, branch.clone(), owner)
+        },
         CapturePurpose::ReviewWave { job_id } => PreparationRequest {
             capturing_review_of: Some(job_id),
             ..PreparationRequest::for_check(project_id, branch.clone(), owner)

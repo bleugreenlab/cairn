@@ -212,7 +212,8 @@ pub(super) async fn load_manual_job_row(
 #[derive(Debug, Clone)]
 pub(crate) enum ManualCheckRevision {
     /// The requesting job's own head. When the job owns a managed branch, the
-    /// run prepares it against its declared base first, exactly once.
+    /// run prepares it against its declared base first, exactly once, and a
+    /// check request records the commit that preparation produced.
     OwnHead,
     /// The requesting job's logical head exactly as it stands. A lookup that
     /// only reads (the cache context) never prepares anything.
@@ -257,16 +258,21 @@ impl std::fmt::Display for ManualCheckError {
     }
 }
 
+/// `request_number` is the check request this capture serves, when it serves
+/// one: a carry it causes names that request to the branch's owner.
 pub(super) async fn capture_manual_check_coordinate(
     orch: &Orchestrator,
     row: &ManualRunRow,
     revision: ManualCheckRevision,
     check_name: &str,
+    request_number: Option<u64>,
 ) -> Result<ManualCheckCoordinate, ManualCheckError> {
+    let request_uri =
+        request_number.map(|number| super::requests::request_uri(&row.project_key, number));
     let captured = match revision {
         ManualCheckRevision::Captured(captured) => *captured,
         ManualCheckRevision::Managed(revision) => {
-            capture_managed_for_check(orch, *revision).await?
+            capture_managed_for_check(orch, *revision, request_uri).await?
         }
         // A job with no branch of its own works directly on its base, which it
         // does not manage: its head is taken as it stands.
@@ -279,7 +285,7 @@ pub(super) async fn capture_manual_check_coordinate(
                     &row.job_id,
                 )
                 .await?;
-                capture_managed_for_check(orch, revision).await?
+                capture_managed_for_check(orch, revision, request_uri).await?
             }
             None => {
                 return own_logical_head(orch, row, check_name)
@@ -328,16 +334,17 @@ pub(super) async fn own_logical_head(
 pub(super) async fn capture_managed_for_check(
     orch: &Orchestrator,
     revision: TypedRevision,
+    request_uri: Option<String>,
 ) -> Result<CapturedRevision, ManualCheckError> {
+    use crate::mcp::handlers::branch::CapturePurpose;
     let store = manual_check_store(orch, &revision.project_path).await?;
-    crate::mcp::handlers::branch::capture_revision(
-        orch,
-        revision,
-        store,
-        crate::mcp::handlers::branch::CapturePurpose::Check,
-    )
-    .await
-    .map_err(ManualCheckError::Capture)
+    let purpose = match request_uri {
+        Some(uri) => CapturePurpose::CheckRequest { uri },
+        None => CapturePurpose::Check,
+    };
+    crate::mcp::handlers::branch::capture_revision(orch, revision, store, purpose)
+        .await
+        .map_err(ManualCheckError::Capture)
 }
 
 /// The managed store a manual check resolves and reads in, initialized if absent.
@@ -365,6 +372,7 @@ pub(super) async fn resolve_manual_check_contract_snapshot(
     check_name: &str,
     revision: ManualCheckRevision,
     placement_override: Option<&crate::execution::check_placement::CheckPlacementOverride>,
+    request_number: Option<u64>,
 ) -> Result<CheckContractSnapshot, ManualCheckError> {
     let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
@@ -373,7 +381,8 @@ pub(super) async fn resolve_manual_check_contract_snapshot(
     // Capture the coordinate FIRST: the captured commit supplies the content to
     // check AND the definition to check it with, and nothing after this point
     // resolves the requested name again.
-    let coordinate = capture_manual_check_coordinate(orch, &row, revision, check_name).await?;
+    let coordinate =
+        capture_manual_check_coordinate(orch, &row, revision, check_name, request_number).await?;
     let ManualRunRow {
         job_id,
         project_id,
@@ -889,6 +898,7 @@ pub async fn manual_check_cache_context(
         check_name,
         ManualCheckRevision::OwnHeadLiteral,
         None,
+        None,
     )
     .await
     .map_err(|error| error.to_string())?
@@ -1219,7 +1229,83 @@ pub(crate) struct ManualCheckRequest<'a> {
     pub placement: Option<crate::execution::check_placement::CheckPlacementOverride>,
     pub retry: bool,
     /// The `check_requests` row this run resolves and records under.
-    pub check_request: Option<&'a str>,
+    pub check_request: Option<ManualCheckRequestRow<'a>>,
+}
+
+/// The durable check request a manual run serves: its row id, and the number
+/// that addresses it within its project.
+#[derive(Clone, Copy)]
+pub(crate) struct ManualCheckRequestRow<'a> {
+    pub id: &'a str,
+    pub number: u64,
+}
+
+/// Write what a check request's one capture resolved to onto its row: the
+/// judged commit (for a managed revision, the head its preparation produced),
+/// its tree and input key, and the capture itself for the request's page.
+///
+/// The commit is fixed the first time it is written: a re-driven request
+/// judges that commit again, never a head that moved on while the runner was
+/// down, and a capture that resolved elsewhere is refused.
+pub(super) async fn record_request_resolution(
+    db: &LocalDb,
+    handle: &str,
+    contract: &CheckContractSnapshot,
+) -> Result<(), ManualCheckError> {
+    let recovery = ManualCheckRecoveryContext {
+        project_key: contract.context.project_key.clone(),
+        command: Some(contract.plan.command.clone()),
+        placement: contract.placement.clone(),
+        capture: contract.capture.clone(),
+        runtime_instruments: contract
+            .plan
+            .verdict_runtime
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect(),
+    };
+    let context = serde_json::to_string(&recovery).map_err(|error| error.to_string())?;
+    let updated = db
+        .execute(
+            "UPDATE check_requests SET context_json=?1,commit_sha=?4,tree_hash=?5,input_hash=?6,disposition='fresh',
+                    state=CASE WHEN state='accepted' THEN 'queued' ELSE state END,
+                    queued_at_ms=COALESCE(queued_at_ms,?7),updated_ms=?7
+             WHERE project_id=?2 AND id=?3 AND (commit_sha IS NULL OR commit_sha=?4)",
+            cairn_db::turso::params![
+                context, contract.context.project_id.as_str(), handle,
+                contract.context.commit_sha.as_str(), contract.context.tree_hash.as_str(),
+                contract.context.input_hash.as_str(), chrono::Utc::now().timestamp_millis(),
+            ],
+        )
+        .await
+        .map_err(|error| format!("could not persist check request context: {error}"))?;
+    if updated != 1 {
+        return Err(ManualCheckError::Other(format!(
+            "check request {handle} has no durable row, or it already resolved to a different commit than {}",
+            contract.context.commit_sha
+        )));
+    }
+    Ok(())
+}
+
+/// The capture a check request recorded with its resolution, if it recorded
+/// one: how its judged commit was captured, including the head before a carry.
+pub(crate) async fn recorded_request_capture(
+    db: &LocalDb,
+    project_id: &str,
+    handle: &str,
+) -> Option<CheckCapture> {
+    let context = db
+        .query_opt_text(
+            "SELECT context_json FROM check_requests WHERE project_id=?1 AND id=?2",
+            (project_id.to_string(), handle.to_string()),
+        )
+        .await
+        .ok()
+        .flatten()?;
+    serde_json::from_str::<ManualCheckRecoveryContext>(&context)
+        .ok()?
+        .capture
 }
 
 /// Execute one named configured suite at the revision a check request names,
@@ -1250,49 +1336,16 @@ pub(crate) async fn run_manual_configured_check_with_progress(
         check_name,
         revision,
         placement.as_ref(),
+        check_request.map(|request| request.number),
     )
     .await?;
+    let check_request = check_request.map(|request| request.id);
     let db = crate::execution::routing::owning_db_for_job(&orch.db, &contract.context.job_id)
         .await
         .map_err(|error| error.to_string())?;
     let job_id = contract.context.job_id.clone();
     if let Some(handle) = check_request {
-        let recovery = ManualCheckRecoveryContext {
-            project_key: contract.context.project_key.clone(),
-            command: Some(contract.plan.command.clone()),
-            placement: contract.placement.clone(),
-            capture: contract.capture.clone(),
-            runtime_instruments: contract
-                .plan
-                .verdict_runtime
-                .iter()
-                .map(|(name, _)| name.clone())
-                .collect(),
-        };
-        let context = serde_json::to_string(&recovery).map_err(|error| error.to_string())?;
-        // The commit a request resolved to is fixed the first time it is
-        // written: a re-driven request judges that commit again, never a head
-        // that moved on while the runner was down.
-        let updated = db
-            .execute(
-                "UPDATE check_requests SET context_json=?1,commit_sha=?4,tree_hash=?5,input_hash=?6,disposition='fresh',
-                        state=CASE WHEN state='accepted' THEN 'queued' ELSE state END,
-                        queued_at_ms=COALESCE(queued_at_ms,?7),updated_ms=?7
-                 WHERE project_id=?2 AND id=?3 AND (commit_sha IS NULL OR commit_sha=?4)",
-                cairn_db::turso::params![
-                    context, contract.context.project_id.as_str(), handle,
-                    contract.context.commit_sha.as_str(), contract.context.tree_hash.as_str(),
-                    contract.context.input_hash.as_str(), chrono::Utc::now().timestamp_millis(),
-                ],
-            )
-            .await
-            .map_err(|error| format!("could not persist check request context: {error}"))?;
-        if updated != 1 {
-            return Err(ManualCheckError::Other(format!(
-                "check request {handle} has no durable row, or it already resolved to a different commit than {}",
-                contract.context.commit_sha
-            )));
-        }
+        record_request_resolution(&db, handle, &contract).await?;
     }
     execute_check_contract(
         orch,

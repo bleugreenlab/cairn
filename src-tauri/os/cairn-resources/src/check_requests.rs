@@ -77,6 +77,29 @@ fn consumer_label(consumer: &str) -> &str {
     }
 }
 
+/// How the judged commit was captured, when the request recorded it: for a
+/// managed revision the head before its carry and the Git tree after, so a
+/// reader never takes the carried commit for the head it was filed at.
+fn capture_lines(capture: &serde_json::Value) -> Vec<String> {
+    let text = |key: &str| capture[key].as_str().filter(|value| !value.is_empty());
+    let mut lines = Vec::new();
+    if capture["authority"].as_str() == Some("managed") {
+        if let Some(before) = text("headBefore") {
+            lines.push(format!("- Head before: {before}"));
+        }
+        if let Some(tree) = text("gitTree") {
+            lines.push(format!("- Git tree: {tree}"));
+        }
+        if let (Some(branch), Some(commit)) = (text("baseBranch"), text("baseCommit")) {
+            lines.push(format!("- Base: {branch}@{commit}"));
+        }
+    }
+    if let Some(provenance) = text("provenance") {
+        lines.push(format!("- Captured: {provenance}"));
+    }
+    lines
+}
+
 fn render(project: &str, row: &CheckRequestRow, value: &serde_json::Value) -> String {
     let uri = row.uri(project);
     let mut lines = vec![
@@ -95,6 +118,7 @@ fn render(project: &str, row: &CheckRequestRow, value: &serde_json::Value) -> St
     if let Some(commit) = &row.commit_sha {
         lines.push(format!("- Commit: {commit}"));
     }
+    lines.extend(capture_lines(&value["capture"]));
     if let Some(machine) = &row.pinned_executor {
         lines.push(format!("- Pinned to: {}", executor_link(machine)));
     }
