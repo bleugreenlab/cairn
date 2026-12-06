@@ -96,6 +96,55 @@ pub fn describe_queued_hold(
     (!held.is_empty()).then(|| held.join("; "))
 }
 
+/// What one machine's room wait is, in the account's own words and without
+/// the machine's name: the status of a machine the request may run on whose
+/// room it waits for (it has room that does not fit, is holding room for it,
+/// has announced none, or an offer is out or about to be made). `None` for a
+/// status that is a reason of its own (a decline, a stale link, away, waiting
+/// for a better machine, not offered). The why-queued account prefixes the
+/// machine's name; a decision record carries it as
+/// [`PlacementRejectionReason::WaitingForRoom`], so the two say the same.
+///
+/// [`PlacementRejectionReason::WaitingForRoom`]: cairn_common::executor_protocol::PlacementRejectionReason::WaitingForRoom
+pub(crate) fn room_wait_clause(status: &crate::fleet::CheckCandidateStatus) -> Option<String> {
+    use crate::fleet::CheckCandidateStatus;
+    Some(match status {
+        CheckCandidateStatus::Offered => "offered it, unanswered".to_string(),
+        CheckCandidateStatus::OfferUndelivered { room_seq } => {
+            format!("the offer under its room #{room_seq} did not reach it")
+        }
+        CheckCandidateStatus::NoRoomFits {
+            needs,
+            room_seq,
+            since_unix_ms,
+        } => format!(
+            "no announced room fits: needs {needs} (room #{room_seq}, since {})",
+            clock_utc(*since_unix_ms)
+        ),
+        CheckCandidateStatus::RefusedTwice { room_seq } => {
+            format!("refused twice under its current room #{room_seq}; waiting for it to announce")
+        }
+        CheckCandidateStatus::HoldingRoom { room_seq, hold } => match hold {
+            Some(hold) => format!("holding room for it ({hold}; room #{room_seq})"),
+            None => format!("asked to hold room for it, not yet in its announced room #{room_seq}"),
+        },
+        CheckCandidateStatus::RoomNotAnnounced {
+            attached_at_unix_ms,
+        } => match attached_at_unix_ms {
+            Some(at) => format!("has not announced room (attached {})", clock_utc(*at)),
+            None => "has not announced room".to_string(),
+        },
+        CheckCandidateStatus::Fits { room_seq } => {
+            format!("its room #{room_seq} fits; offered on its next announcement")
+        }
+        CheckCandidateStatus::Declined(_)
+        | CheckCandidateStatus::LinkStale { .. }
+        | CheckCandidateStatus::Away { .. }
+        | CheckCandidateStatus::WaitsFor { .. }
+        | CheckCandidateStatus::NotOffered(_) => return None,
+    })
+}
+
 /// Where a queued request stands with every machine, so a wait whose
 /// machines have no room, have said nothing yet, or are away says which,
 /// and silence never reads as a lack of room. A refusal under a room the
@@ -126,38 +175,22 @@ pub(super) fn describe_placement_account(
                 None => format!("{}, from an earlier link", describe_decline(&old.decline)),
             });
         }
+        let wait = room_wait_clause(&machine.status);
         match &machine.status {
             CheckCandidateStatus::Offered => offered.push(format!("offered to {placed_name}, unanswered")),
             CheckCandidateStatus::Declined(decline) => declined.push(decline.clone()),
-            CheckCandidateStatus::OfferUndelivered { room_seq } => each.push(format!(
-                "{name}: the offer under its room #{room_seq} did not reach it"
-            )),
-            CheckCandidateStatus::NoRoomFits {
-                needs,
-                room_seq,
-                since_unix_ms,
-            } => each.push(format!(
-                "{name}: no announced room fits: needs {needs} (room #{room_seq}, since {})",
-                clock_utc(*since_unix_ms)
-            )),
-            CheckCandidateStatus::RefusedTwice { room_seq } => each.push(format!(
-                "{name} refused twice under its current room #{room_seq}; waiting for it to announce"
-            )),
-            CheckCandidateStatus::HoldingRoom { room_seq, hold } => each.push(match hold {
-                Some(hold) => format!("{placed_name} holding room for it ({hold}; room #{room_seq})"),
-                None => format!(
-                    "{placed_name} asked to hold room for it, not yet in its announced room #{room_seq}"
-                ),
-            }),
-            CheckCandidateStatus::RoomNotAnnounced {
-                attached_at_unix_ms,
-            } => each.push(match attached_at_unix_ms {
-                Some(at) => format!(
-                    "{name} has not announced room (attached {})",
-                    clock_utc(*at)
-                ),
-                None => format!("{name} has not announced room"),
-            }),
+            CheckCandidateStatus::OfferUndelivered { .. }
+            | CheckCandidateStatus::NoRoomFits { .. }
+            | CheckCandidateStatus::Fits { .. } => {
+                each.push(format!("{name}: {}", wait.unwrap_or_default()))
+            }
+            CheckCandidateStatus::RefusedTwice { .. }
+            | CheckCandidateStatus::RoomNotAnnounced { .. } => {
+                each.push(format!("{name} {}", wait.unwrap_or_default()))
+            }
+            CheckCandidateStatus::HoldingRoom { .. } => {
+                each.push(format!("{placed_name} {}", wait.unwrap_or_default()))
+            }
             CheckCandidateStatus::LinkStale { since_unix_ms } => each.push(format!(
                 "{name}: link stale since {}",
                 clock_utc(*since_unix_ms)
@@ -165,9 +198,6 @@ pub(super) fn describe_placement_account(
             CheckCandidateStatus::Away { sentence, .. } => {
                 each.push(format!("{placed_name}: away for now: {sentence}"))
             }
-            CheckCandidateStatus::Fits { room_seq } => each.push(format!(
-                "{name}: its room #{room_seq} fits; offered on its next announcement"
-            )),
             CheckCandidateStatus::WaitsFor {
                 executor_name,
                 room_seq,

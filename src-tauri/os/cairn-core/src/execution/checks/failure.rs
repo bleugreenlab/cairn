@@ -504,6 +504,7 @@ pub(super) fn transient_placement_refusal(
         | Reason::Held { .. }
         | Reason::ProvisioningTurn { .. }
         | Reason::CadenceTurn { .. }
+        | Reason::WaitingForRoom { .. }
         | Reason::PeerProtocol { .. } => true,
         Reason::Declined { reason, .. } => {
             use cairn_common::executor_protocol::DeclineReason;

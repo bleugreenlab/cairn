@@ -1013,76 +1013,8 @@ impl Fleet {
     ) -> CellOutcome {
         let connections = self.lock_connections().clone();
         let unattached = self.unattached_enrolled_remotes();
-        let inventory = format!(
-            "{} {}",
-            known_executor_inventory(&connections),
-            absent_enrolled_inventory(&connections, &unattached, request)
-        );
-        // A machine passed over because it cannot prepare the project is the
-        // likeliest reason nothing became usable, and the one an operator can
-        // act on, so it is named whatever else the refusal says.
-        let surveyed = match survey_candidates(&connections, &unattached, request, unix_time_ms()) {
-            Ok(survey) => survey.rejected,
-            Err(failure) => failure.rejected,
-        };
-        let rejected = account_from_journal(surveyed, declined);
-        let declines = format!(
-            "{}{}{}{}",
-            describe_memory_rejections(declined)
-                .map(|memory| format!(" Not placed where it cannot run: {memory}."))
-                .unwrap_or_default(),
-            describe_declines(declined),
-            describe_preparation_rejections(&rejected),
-            rejected
-                .iter()
-                .filter(|row| !row.drain_blockers.is_empty())
-                .map(|row| format!(
-                    " {} Blocking records/fences: {}.",
-                    row.executor_name,
-                    row.drain_blockers
-                        .iter()
-                        .map(|blocker| blocker.describe())
-                        .collect::<Vec<_>>()
-                        .join("; ")
-                ))
-                .collect::<String>()
-        );
-        let targeted = request.pinned_executor_id.is_some()
-            || request
-                .executor
-                .as_ref()
-                .is_some_and(|selector| !selector.is_empty());
-        CellOutcome::Unavailable {
-            reason: CellUnavailableReason::NoMatchingExecutor {
-                rejected: rejected.iter().map(Into::into).collect(),
-            },
-            diagnostic: if targeted {
-                format!(
-                    "no executor satisfying {} became usable before this request's wait horizon. Known executors: {inventory}.{declines} Read cairn://executors for live state.",
-                    request
-                        .executor
-                        .as_ref()
-                        .filter(|selector| !selector.is_empty())
-                        .map(|selector| selector.describe())
-                        .unwrap_or_else(|| "the machine holding this job's working tree".to_string())
-                )
-            } else if !request.verdict_platforms.is_empty() {
-                // Trust is why nothing here was usable, so trust is what the
-                // diagnostic has to name. An operator reading "no executor
-                // became usable" beside a fleet of idle machines would have no
-                // way to tell that they were passed over deliberately.
-                format!(
-                    "no executor on {} — the platform(s) this verdict counts from — became usable before this request's wait horizon. Known executors: {inventory}.{declines} Read cairn://executors for live state.",
-                    request.verdict_platforms.join(", ")
-                )
-            } else if !declines.is_empty() {
-                format!(
-                    "no executor became usable before this request's wait horizon. Known executors: {inventory}.{declines} Read cairn://executors for live state."
-                )
-            } else {
-                "no executor became usable before this request's wait horizon".to_string()
-            },
-        }
+        let rejected = horizon_rows(&connections, &unattached, request, declined, unix_time_ms());
+        horizon_outcome(&connections, &unattached, request, &rejected)
     }
 
     /// Answer, and record, a request whose horizon arrived before anything
@@ -1105,7 +1037,16 @@ impl Fleet {
         if let Some(entry_id) = entry_id {
             rejected = account_from_journal(rejected, &self.recorded_declines(entry_id));
         }
-        let outcome = self.wait_horizon_outcome(request, &rejected);
+        let connections = self.lock_connections().clone();
+        let unattached = self.unattached_enrolled_remotes();
+        let rejected = horizon_rows(
+            &connections,
+            &unattached,
+            request,
+            &rejected,
+            unix_time_ms(),
+        );
+        let outcome = horizon_outcome(&connections, &unattached, request, &rejected);
         if let CellOutcome::Unavailable { diagnostic, .. } = &outcome {
             let mut decision = placement_decision(
                 request,
@@ -1239,6 +1180,193 @@ impl Fleet {
             None => phrase.push_str(", and no machine has refused it yet"),
         }
         Some(phrase)
+    }
+}
+
+/// Every machine's row of a refusal owed at a request's horizon: the survey's
+/// structural reasons, with `rows` (the request's own account and declines)
+/// leading where they answer it, and a row for every machine that could have
+/// taken the work and is named by neither. A machine the request was waiting
+/// on is never the one missing from its decision.
+pub(super) fn horizon_rows(
+    connections: &HashMap<String, ExecutorConnectionState>,
+    unattached: &[EnrolledRemote],
+    request: &CellRequest,
+    rows: &[PlacementRejection],
+    now_unix_ms: u64,
+) -> Vec<PlacementRejection> {
+    // A machine passed over because it cannot prepare the project is the
+    // likeliest reason nothing became usable, and the one an operator can
+    // act on, so it is named whatever else the refusal says.
+    let (usable, surveyed): (Vec<(String, String)>, _) =
+        match survey_candidates(connections, unattached, request, now_unix_ms) {
+            Ok(survey) => (
+                survey
+                    .usable
+                    .iter()
+                    .map(|entry| {
+                        (
+                            entry.identity.executor_id.clone(),
+                            executor_public_name(entry),
+                        )
+                    })
+                    .collect(),
+                survey.rejected,
+            ),
+            Err(failure) => (Vec::new(), failure.rejected),
+        };
+    let mut rejected = account_from_journal(surveyed, rows);
+    for (executor_id, executor_name) in usable {
+        if rejected.iter().all(|row| row.executor_id != executor_id) {
+            rejected.push(PlacementRejection {
+                unreadable_memory: Vec::new(),
+                drain_blockers: Vec::new(),
+                prediction: None,
+                executor_name,
+                executor_id,
+                reason: PlacementRejectionReason::WaitingForRoom {
+                    account: "eligible now, but this request was never in line for its room".into(),
+                },
+            });
+        }
+    }
+    rejected
+}
+
+/// Whether `row` is about a machine this targeted request could have run on:
+/// its pin, or a machine its selector names. Only those bear on a refusal of
+/// work the caller tied to a machine; every other machine would only say it
+/// is not that one.
+fn bears_on_target(
+    connections: &HashMap<String, ExecutorConnectionState>,
+    request: &CellRequest,
+    row: &PlacementRejection,
+) -> bool {
+    if let Some(pinned) = request.pinned_executor_id.as_deref() {
+        return row.executor_id == pinned;
+    }
+    let Some(selector) = request
+        .executor
+        .as_ref()
+        .filter(|selector| !selector.is_empty())
+    else {
+        return true;
+    };
+    match connections.get(&row.executor_id) {
+        Some(entry) => matches_selector(entry, selector),
+        None => !matches!(
+            row.reason,
+            PlacementRejectionReason::SelectorMismatch { .. }
+                | PlacementRejectionReason::PinMismatch { .. }
+        ),
+    }
+}
+
+/// The drain blockers `rows` carry, as trailing sentences.
+fn describe_drain_blockers<'a>(rows: impl Iterator<Item = &'a PlacementRejection>) -> String {
+    rows.filter(|row| !row.drain_blockers.is_empty())
+        .map(|row| {
+            format!(
+                " {} Blocking records/fences: {}.",
+                row.executor_name,
+                row.drain_blockers
+                    .iter()
+                    .map(|blocker| blocker.describe())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        })
+        .collect()
+}
+
+/// The refusal owed at a request's horizon, from the rows its decision
+/// records ([`horizon_rows`]).
+///
+/// Work tied to a machine (pinned, or a selector) is told only that machine's
+/// rows: what it was waiting on there, in the account's words. The fleet's
+/// inventory answers a different question and stays on cairn://executors.
+pub(super) fn horizon_outcome(
+    connections: &HashMap<String, ExecutorConnectionState>,
+    unattached: &[EnrolledRemote],
+    request: &CellRequest,
+    rejected: &[PlacementRejection],
+) -> CellOutcome {
+    let targeted = request.pinned_executor_id.is_some()
+        || request
+            .executor
+            .as_ref()
+            .is_some_and(|selector| !selector.is_empty());
+    let diagnostic = if targeted {
+        let target = request
+            .executor
+            .as_ref()
+            .filter(|selector| !selector.is_empty())
+            .map(|selector| selector.describe())
+            .unwrap_or_else(|| "the machine holding this job's working tree".to_string());
+        let bearing: Vec<&PlacementRejection> = rejected
+            .iter()
+            .filter(|row| bears_on_target(connections, request, row))
+            .collect();
+        let account = if bearing.is_empty() {
+            format!(
+                ". No attached machine is {target}. {}",
+                absent_enrolled_inventory(connections, unattached, request)
+            )
+        } else {
+            format!(
+                ": {}.",
+                bearing
+                    .iter()
+                    .map(|row| format!("{}: {}", row.executor_name, row.reason.describe()))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        };
+        let live = match bearing.as_slice() {
+            [only] => format!("cairn://executors/{}", only.executor_name),
+            _ => "cairn://executors".to_string(),
+        };
+        format!(
+            "no executor satisfying {target} became usable before this request's wait horizon{account}{} Read {live} for live state.",
+            describe_drain_blockers(bearing.iter().copied())
+        )
+    } else {
+        let inventory = format!(
+            "{} {}",
+            known_executor_inventory(connections, request),
+            absent_enrolled_inventory(connections, unattached, request)
+        );
+        let declines = format!(
+            "{}{}{}{}",
+            describe_memory_rejections(rejected)
+                .map(|memory| format!(" Not placed where it cannot run: {memory}."))
+                .unwrap_or_default(),
+            describe_declines(rejected),
+            describe_preparation_rejections(rejected),
+            describe_drain_blockers(rejected.iter())
+        );
+        if !request.verdict_platforms.is_empty() {
+            // Trust is why nothing here was usable, so trust is what the
+            // diagnostic has to name. An operator reading "no executor
+            // became usable" beside a fleet of idle machines would have no
+            // way to tell that they were passed over deliberately.
+            format!(
+                "no executor on {} — the platform(s) this verdict counts from — became usable before this request's wait horizon. Known executors: {inventory}.{declines} Read cairn://executors for live state.",
+                request.verdict_platforms.join(", ")
+            )
+        } else if !declines.is_empty() {
+            format!(
+                "no executor became usable before this request's wait horizon. Known executors: {inventory}.{declines} Read cairn://executors for live state."
+            )
+        } else {
+            "no executor became usable before this request's wait horizon".to_string()
+        }
+    };
+    CellOutcome::Unavailable {
+        reason: CellUnavailableReason::NoMatchingExecutor {
+            rejected: rejected.iter().map(Into::into).collect(),
+        },
+        diagnostic,
     }
 }
 
@@ -1970,6 +2098,7 @@ pub(super) fn waits_on_machine(reason: &PlacementRejectionReason) -> bool {
             | PlacementRejectionReason::ModelResident { .. }
             | PlacementRejectionReason::ProvisioningTurn { .. }
             | PlacementRejectionReason::CadenceTurn { .. }
+            | PlacementRejectionReason::WaitingForRoom { .. }
             | PlacementRejectionReason::PeerProtocol { .. }
     )
 }
@@ -2378,6 +2507,7 @@ pub(super) fn placement_rejection_signature(reason: &PlacementRejectionReason) -
         }
         PlacementRejectionReason::ProvisioningTurn { .. } => "provisioningTurn",
         PlacementRejectionReason::CadenceTurn { .. } => "cadenceTurn",
+        PlacementRejectionReason::WaitingForRoom { .. } => "waitingForRoom",
         PlacementRejectionReason::PreparationToolchainMissing { .. } => {
             "preparationToolchainMissing"
         }
@@ -2404,7 +2534,8 @@ pub(super) fn placement_rejection_log_level(rejection: &PlacementRejection) -> l
         PlacementRejectionReason::Declined { .. }
         | PlacementRejectionReason::Held { .. }
         | PlacementRejectionReason::ProvisioningTurn { .. }
-        | PlacementRejectionReason::CadenceTurn { .. } => log::Level::Debug,
+        | PlacementRejectionReason::CadenceTurn { .. }
+        | PlacementRejectionReason::WaitingForRoom { .. } => log::Level::Debug,
         // A standing fact about the machine and the project, restated on every
         // placement for as long as it holds; the refusal itself was logged
         // at WARN when it was recorded, and the placement record keeps it.
@@ -2444,6 +2575,7 @@ pub(super) fn answered_by_journal(reason: &PlacementRejectionReason) -> bool {
             | PlacementRejectionReason::TelemetryStale { .. }
             | PlacementRejectionReason::InsufficientMemory { .. }
             | PlacementRejectionReason::InsufficientVolume { .. }
+            | PlacementRejectionReason::WaitingForRoom { .. }
     )
 }
 
@@ -3528,9 +3660,18 @@ pub(super) fn environment_identity(entry: &ExecutorConnectionState, repair_epoch
     format!("{:x}", sha2::Sha256::digest(facts.join("\n").as_bytes()))
 }
 
+/// Every attached machine as a refusal lists it: platform, role, toolchains,
+/// and, only for work that needs a nested Seatbelt write, that capability's
+/// state. Why a machine lacks it (its credential floor, the homes it covers)
+/// is the machine's own page, cairn://executors/<name>, never the refusal's.
 pub(super) fn known_executor_inventory(
     connections: &HashMap<String, ExecutorConnectionState>,
+    request: &CellRequest,
 ) -> String {
+    let needs_nesting = request
+        .executor
+        .as_ref()
+        .is_some_and(|selector| selector.requires_macos_nested_sandbox_write);
     let mut rows: Vec<String> = connections
         .values()
         .filter(|entry| !entry.sender.is_closed())
@@ -3541,10 +3682,17 @@ pub(super) fn known_executor_inventory(
             } else {
                 format!("toolchains {}", capabilities.toolchains.join(", "))
             };
-            let sandbox = capabilities.sandbox.as_ref().map_or_else(
-                || "nested Seatbelt write capability not reported".to_string(),
-                nested_sandbox_summary,
-            );
+            let sandbox = if needs_nesting {
+                format!(
+                    ", {}",
+                    capabilities.sandbox.as_ref().map_or_else(
+                        || "nested Seatbelt write capability not reported".to_string(),
+                        nested_sandbox_summary,
+                    )
+                )
+            } else {
+                String::new()
+            };
             // A role other than general is part of what the machine is, so a
             // reader of the inventory sees why it took nothing.
             let role = match entry.machine_role {
@@ -3552,7 +3700,7 @@ pub(super) fn known_executor_inventory(
                 role => format!("{}, ", role.label()),
             };
             format!(
-                "{} ({}, {role}{toolchains}, {sandbox})",
+                "{} ({}, {role}{toolchains}{sandbox})",
                 executor_public_name(entry),
                 capabilities.os
             )
@@ -4023,7 +4171,7 @@ fn no_matching_executor_diagnostic_inner(
     format!(
         "no live enrolled executor satisfies {wanted} for project {}.{account}{other_name} Known executors: {}. {}{containment} Read cairn://executors for live state.",
         request.project_id,
-        known_executor_inventory(connections),
+        known_executor_inventory(connections, request),
         absent_enrolled_inventory(connections, unattached, request),
     )
 }

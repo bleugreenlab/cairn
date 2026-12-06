@@ -960,7 +960,10 @@ pub(super) fn nested_sandbox_preference(
         .collect()
 }
 
-/// The nested-Seatbelt fact as a refusal inventory states it.
+/// The nested-Seatbelt fact as a refusal inventory states it: the state, not
+/// the probe's detail. On a Mac under the credential floor that detail lists
+/// every Cairn home and credential file the floor covers, which belongs on the
+/// machine's own page (cairn://executors/<name>), not in every refusal.
 pub(super) fn nested_sandbox_summary(evidence: &SandboxCapabilityEvidence) -> String {
     let state = if evidence.nested_sandbox_write_context.is_none() {
         "unverified (measured from the executor's own process, which no check lane runs in; refused until the executor updates)"
@@ -970,12 +973,11 @@ pub(super) fn nested_sandbox_summary(evidence: &SandboxCapabilityEvidence) -> St
         "unavailable"
     };
     format!(
-        "CAIRN_SANDBOXED={}, check-lane nested Seatbelt write={state} ({})",
+        "CAIRN_SANDBOXED={}, check-lane nested Seatbelt write={state}",
         if evidence.cairn_sandboxed_marker {
             "set"
         } else {
             "unset"
         },
-        evidence.nested_sandbox_write_detail
     )
 }

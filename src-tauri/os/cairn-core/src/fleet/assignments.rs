@@ -121,14 +121,14 @@ struct MachineRow {
 }
 
 impl MachineRow {
-    /// This row as a decision's rejection, where the wire vocabulary has a
-    /// reason that says it.
-    fn recorded(&self, now: u64) -> Option<PlacementRejection> {
-        self.candidate
-            .status
-            .rejection_reason(now)
-            .or_else(|| self.room_short.clone())
-            .map(|reason| self.rejection(reason))
+    /// This row as a decision's rejection: a memory or disk shortfall in its
+    /// typed figures, every other status in its own reason.
+    fn recorded(&self, now: u64) -> PlacementRejection {
+        self.rejection(
+            self.room_short
+                .clone()
+                .unwrap_or_else(|| self.candidate.status.rejection_reason(now)),
+        )
     }
 
     fn rejection(&self, reason: PlacementRejectionReason) -> PlacementRejection {
@@ -1778,7 +1778,7 @@ impl Fleet {
                         executor_name: chosen_name.clone(),
                     }))
                 }
-                _ => row.recorded(now),
+                _ => Some(row.recorded(now)),
             })
             .collect();
         let restart = pending.restart.clone();
@@ -1955,7 +1955,7 @@ impl Fleet {
             )
             .unwrap_or_default()
             .into_iter()
-            .filter_map(|row| row.recorded(now))
+            .map(|row| row.recorded(now))
             .collect()
         };
         self.stamp_update_bounds(&mut rejected);

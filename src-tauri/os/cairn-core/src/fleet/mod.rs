@@ -539,10 +539,20 @@ pub(crate) enum CheckCandidateStatus {
 }
 
 impl CheckCandidateStatus {
-    /// The status as a placement decision's rejection row, where the wire
-    /// vocabulary has a reason that says it. A room shortfall other than
-    /// memory or disk, and a machine that has announced no room, have none.
-    fn rejection_reason(&self, now_unix_ms: u64) -> Option<PlacementRejectionReason> {
+    /// The status as a placement decision's rejection row. Every status has
+    /// one: a machine the request waits on for room is recorded with the
+    /// account's own clause ([`PlacementRejectionReason::WaitingForRoom`]),
+    /// so a pinned or named machine is never the one row a decision lacks.
+    fn rejection_reason(&self, now_unix_ms: u64) -> PlacementRejectionReason {
+        self.own_rejection_reason(now_unix_ms).unwrap_or_else(|| {
+            PlacementRejectionReason::WaitingForRoom {
+                account: crate::execution::checks::room_wait_clause(self).unwrap_or_default(),
+            }
+        })
+    }
+
+    /// The reason a status that is not a room wait is told by.
+    fn own_rejection_reason(&self, now_unix_ms: u64) -> Option<PlacementRejectionReason> {
         match self {
             Self::Declined(decline) => Some(PlacementRejectionReason::Declined {
                 reason: decline.reason,

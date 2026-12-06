@@ -10645,6 +10645,13 @@ pub struct LearnedResourceEstimate {
 /// before. An older executor simply never removes them; no frame, variant,
 /// field or serialized value changes.
 ///
+/// cairn/8323 does not move the number. `PlacementRejectionReason` gains
+/// `WaitingForRoom`, the account of a machine the request waits on for room,
+/// so a decision and a refusal name the pinned or named machine instead of
+/// dropping it. The reason is runner-only: no executor encodes or decodes a
+/// `PlacementRejectionReason`, and `fits` and every capacity figure are
+/// unchanged, so both peers still admit exactly the same work.
+///
 /// Version 190 (cairn/8244) gives a [`ProcessBatchItem`] a defaulted
 /// `environment` ([`ProcessEnvironment`]) and its outcome an
 /// `operatorEnvironment` naming the variables passed. The runner sets
@@ -27478,6 +27485,15 @@ pub enum PlacementRejectionReason {
         ahead_request_id: String,
         ahead_waiting_since_unix_ms: u64,
     },
+    /// Capable and eligible, and the work waits on this machine's room: what
+    /// it announced fits nothing this work needs, it is holding room for it,
+    /// it has announced none yet, or an offer is out or about to be made.
+    /// `account` is the runner's own account of that wait, the clause the
+    /// why-queued account gives this machine, so the decision record and the
+    /// refusal say what the live account said. A machine a request waits on
+    /// is never missing from its decision for want of a reason to name.
+    /// Runner-only placement evidence, never sent to an executor.
+    WaitingForRoom { account: String },
     /// The project's setup commands, which every cell for the project runs
     /// before its first command, invoke a toolchain this machine does not
     /// advertise. A fact about the machine and the project, not the batch: a
@@ -27754,6 +27770,7 @@ impl PlacementRejectionReason {
                 "in line: behind main's cadence lane for {check} on {platform} (request {ahead_request_id}, waiting since {}); the default branch's tip has no complete {check} row, so this machine's next freed room goes to it first",
                 describe_age(*ahead_waiting_since_unix_ms)
             ),
+            Self::WaitingForRoom { account } => format!("waiting for its room: {account}"),
             Self::GithubCredentialMissing { reason, .. } => format!(
                 "has no GitHub credential and this project fetches a private repository ({reason})"
             ),

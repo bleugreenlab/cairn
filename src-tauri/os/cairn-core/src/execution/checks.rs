@@ -185,6 +185,7 @@ use planning::{
     effective_verdict_environment_hash, holds_no_verdict, needs_execution, sealed_coordinates,
     slot_check_env, unmet_placement, GroupWait,
 };
+pub(crate) use render::room_wait_clause;
 use render::{
     check_dispatch, clock_utc, describe_ms, live_node_base, narrate_dispatch, summary_annotation,
     tail, write_check_attributions,

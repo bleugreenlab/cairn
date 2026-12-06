@@ -4227,6 +4227,209 @@ async fn a_wait_on_a_machines_update_records_an_unknown_safe_bound_while_work_re
     assert!(bounds.iter().all(Option::is_none), "{bounds:?}");
 }
 
+/// The machine a request pinned to `local` was placed on, or the outcome it
+/// was owed, waiting as a run batch's attempt waits: in the dispatcher until
+/// an assignment or its horizon.
+async fn place_interactive(
+    pool: &Fleet,
+    request: &CellRequest,
+    policy: &ActivePlacementPolicy,
+) -> Result<String, CellOutcome> {
+    let (entry, _waiter) = pool
+        .queue
+        .enqueue(
+            queue::NewEntry {
+                request: request.clone(),
+                admission_kind: CellAdmissionKind::Command,
+                interactive: true,
+                execution_residency: None,
+                standing: false,
+            },
+            unix_time_ms(),
+        )
+        .unwrap();
+    let _joined = super::assignments::JoinedDispatcher {
+        pool: pool.clone(),
+        entry_id: entry.clone(),
+    };
+    pool.await_assignment(&entry, request, None, policy, &mut None)
+        .await
+        .map(|placement| placement.selected.executor_id)
+}
+
+/// cairn/8323, as `local` stood at 21:35Z on 2026-12-05: another agent's
+/// cargo test holds its one compile slot (8 units) and six idle residents
+/// hold the other six. An agent's shell pinned to its worktree there runs at
+/// once, but a batch that also runs `cargo check` is a compile and waits for
+/// the slot like any compile (cairn/8171). That wait is never silent: at the
+/// horizon the decision records the pinned machine's room wait in the
+/// account's own words, the machine's placement view finds it, and the
+/// refusal names the slot without the fleet inventory or the credential
+/// floor's catalogue of homes.
+#[tokio::test]
+async fn a_pinned_interactive_compile_behind_a_full_compile_slot_is_refused_naming_the_slot() {
+    use cairn_common::executor_protocol::{
+        Allowance, AnnouncedRoom, CellCommandClass, CompileSlots, DiskRoom, MemoryRoom,
+        StandingRoom,
+    };
+    const GIB: u64 = 1 << 30;
+    const CATALOGUE: &str =
+        "the operator credential operator_auth_secret in /Users/op/.cairn-dev-agent-cairn-1-builder-0";
+    let pool = Fleet::default();
+    let now = unix_time_ms();
+    let (local_id, mut local) = fleet_entry_at(COLOCATED_EXECUTOR_ID, "macos", 0, &[], now);
+    let capabilities = &mut Arc::make_mut(&mut local.advertisement).capabilities;
+    capabilities.concurrency_capacity = Some(14);
+    capabilities.sandbox = Some(SandboxCapabilityEvidence {
+        cairn_sandboxed_marker: false,
+        nested_sandbox_write_available: false,
+        nested_sandbox_write_detail: format!("outer profile inherited ({CATALOGUE})"),
+        nested_sandbox_write_context: None,
+        violation_recovery: None,
+    });
+    let (fedora_id, fedora) = fleet_entry_at("fedora", "linux", 0, &[], now);
+    pool.lock_connections()
+        .extend([(local_id.clone(), local), (fedora_id, fedora)]);
+    pool.record_room(
+        &local_id,
+        1,
+        1,
+        AnnouncedRoom {
+            standing: StandingRoom {
+                cores: 6,
+                memory_bytes: 0,
+                disk_bytes: 0,
+            },
+            slots: CompileSlots::net(14, 6),
+            compiling: 1,
+            test_cores: 0,
+            cores: Allowance {
+                limit: 14,
+                committed: 14,
+            },
+            memory: Some(MemoryRoom {
+                available_bytes: 66 * GIB,
+                owed_bytes: 0,
+                total_bytes: 128 * GIB,
+            }),
+            memory_budget: None,
+            disk: Some(DiskRoom {
+                free_bytes: 2_800 * GIB,
+                watermark_bytes: GIB,
+                reserved_bytes: 0,
+                inodes: None,
+            }),
+            disk_budget: None,
+            reclaimable_memory_bytes: 0,
+            alone: None,
+            provisioning: Vec::new(),
+            holds: Vec::new(),
+            closures: Vec::new(),
+        },
+    );
+    let pinned = |request_id: &str, command: &str, horizon_ms: u64| {
+        let mut request = spillable_request();
+        request.request_id = request_id.into();
+        request.command = command.into();
+        request.command_class = CellCommandClass::classify(command);
+        request.priority = CellPriority::AgentInteractive;
+        request.placement_mobility = PlacementMobility::PinnedOrColocated;
+        request.pinned_executor_id = Some(COLOCATED_EXECUTOR_ID.into());
+        request.executor = Some(ExecutorSelector {
+            name: Some("local".into()),
+            ..ExecutorSelector::default()
+        });
+        request.resource_reservation.concurrency_units = 1;
+        request.wait_horizon_unix_ms = unix_time_ms() + horizon_ms;
+        request
+    };
+    let policy = ActivePlacementPolicy::default_profile();
+
+    let shell = pinned(
+        "shell",
+        "cd src-tauri && rustfmt --edition 2021 a.rs",
+        5_000,
+    );
+    assert_eq!(
+        place_interactive(&pool, &shell, &policy)
+            .await
+            .unwrap_or_else(|outcome| panic!("a shell runs beside a full machine: {outcome:?}")),
+        COLOCATED_EXECUTOR_ID
+    );
+
+    let compile = pinned(
+        "compile",
+        "cd src-tauri && rustfmt --edition 2021 a.rs && cargo check -p cairn-core --tests",
+        400,
+    );
+    assert_eq!(compile.command_class, CellCommandClass::CargoCheck);
+    let Err(CellOutcome::Unavailable { diagnostic, .. }) =
+        place_interactive(&pool, &compile, &policy).await
+    else {
+        panic!("the compile slot stays taken past the horizon");
+    };
+    assert!(
+        diagnostic.contains(
+            "local: waiting for its room: no announced room fits: needs 1 compile slot, 0 of 1 free"
+        ),
+        "{diagnostic}"
+    );
+    assert!(
+        diagnostic.contains("cairn://executors/local"),
+        "{diagnostic}"
+    );
+    for absent in ["operator_auth_secret", "Known executors", "fedora"] {
+        assert!(!diagnostic.contains(absent), "{absent} in {diagnostic}");
+    }
+    let decision = pool
+        .placements_naming(COLOCATED_EXECUTOR_ID)
+        .into_iter()
+        .find(|decision| decision.request_id == "compile")
+        .expect("the pinned machine's placement view names the refused request");
+    let row = decision
+        .rejected
+        .iter()
+        .find(|row| row.executor_id == COLOCATED_EXECUTOR_ID)
+        .expect("the decision has a row for the pinned machine");
+    assert!(
+        matches!(
+            &row.reason,
+            PlacementRejectionReason::WaitingForRoom { account }
+                if account.contains("1 compile slot, 0 of 1 free")
+        ),
+        "{:?}",
+        row.reason
+    );
+}
+
+/// A refusal's inventory states a Mac's nested-Seatbelt state only for work
+/// that needs a nested Seatbelt write, and never the probe's detail, which
+/// under the credential floor lists every Cairn home and credential file the
+/// floor covers: that is the machine's own page.
+#[test]
+fn a_refusal_inventory_names_the_nesting_state_only_for_work_that_needs_it() {
+    let (_, mut floored) = capable_and_floored_evidence();
+    floored.nested_sandbox_write_detail =
+        "outer profile inherited (the operator credential operator_auth_secret in /Users/op/.cairn)"
+            .into();
+    let mut connections = HashMap::from([fleet_entry("mac", "macos", 0, &[])]);
+    set_sandbox(&mut connections, "mac", Some(floored));
+    let mut request = targeted_request("macos");
+    let plain = super::selection::known_executor_inventory(&connections, &request);
+    assert!(!plain.contains("Seatbelt"), "{plain}");
+    request
+        .executor
+        .as_mut()
+        .unwrap()
+        .requires_macos_nested_sandbox_write = true;
+    let nesting = super::selection::known_executor_inventory(&connections, &request);
+    assert!(
+        nesting.contains("check-lane nested Seatbelt write=unavailable"),
+        "{nesting}"
+    );
+    assert!(!nesting.contains("operator_auth_secret"), "{nesting}");
+}
+
 /// An enrolled machine away within its link grace is a bounded wait for
 /// work that names it, told as reconnecting; a pin or a public name waits
 /// the same, and an expired absence is refused rather than waited on.
