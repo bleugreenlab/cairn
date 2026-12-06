@@ -1486,7 +1486,7 @@ pub(crate) async fn turn_end_launchability(orch: &Orchestrator, job_id: &str) ->
         .await;
     match statuses {
         Ok(Some((issue_status, job_status))) => {
-            if matches!(issue_status.as_str(), "merged" | "closed") {
+            if matches!(issue_status.as_str(), "merged" | "closed" | "done") {
                 return WaveLaunchability::Withdrawn(WaveWithdrawal::IssueResolved(issue_status));
             }
             if job_status == "cancelled" {

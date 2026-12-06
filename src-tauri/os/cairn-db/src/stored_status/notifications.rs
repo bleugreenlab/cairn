@@ -93,9 +93,13 @@ fn announce_job_inputs(conn: &TrackedConnection, project_id: &str) {
 /// the resolve writer that stamps existing rows has already run by then. This
 /// is the one value a setter copies rather than receives: the issue row's own
 /// stored resolution, by primary key.
-const ISSUE_RESOLVED_AT_SQL: &str = "(SELECT CASE WHEN i.status IN ('merged', 'closed')
-         THEN COALESCE(i.merged_at, i.closed_at, i.updated_at) END
-    FROM issues i WHERE i.id = ?6)";
+const ISSUE_RESOLVED_AT_SQL: &str = concat!(
+    "(SELECT CASE WHEN i.status IN (",
+    crate::resolved_issue_statuses_sql!(),
+    ")
+         THEN COALESCE(i.merged_at, i.closed_at, i.done_at, i.updated_at) END
+    FROM issues i WHERE i.id = ?6)"
+);
 
 /// Insert a cause's row, open; or, with `owed_until`, as a debt: neither open
 /// nor resolved, so no read shows it, until it is settled or the deadline

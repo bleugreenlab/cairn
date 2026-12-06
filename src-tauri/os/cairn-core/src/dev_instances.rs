@@ -147,7 +147,7 @@ pub async fn sweep_terminal_dev_runners(orch: &Orchestrator) -> Result<usize, St
         for (job_id, branch, status) in rows {
             let key = stable_branch_key(&branch);
             job_branches.insert(job_id, key.clone());
-            if matches!(status.as_str(), "merged" | "closed") {
+            if matches!(status.as_str(), "merged" | "closed" | "done") {
                 terminal.insert(key);
             } else {
                 protected.insert(key);
@@ -305,10 +305,14 @@ pub async fn sweep_terminal_issue_instances(orch: &Orchestrator) -> Result<usize
                 Box::pin(async move {
                     let mut rows = conn
                         .query(
-                            "SELECT j.id, j.project_id, j.branch
+                            concat!(
+                                "SELECT j.id, j.project_id, j.branch
                              FROM jobs j
                              JOIN issues i ON i.id = j.issue_id
-                             WHERE i.status IN ('merged', 'closed')",
+                             WHERE i.status IN (",
+                                cairn_db::resolved_issue_statuses_sql!(),
+                                ")"
+                            ),
                             (),
                         )
                         .await?;

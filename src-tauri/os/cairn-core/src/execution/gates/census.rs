@@ -157,16 +157,15 @@ pub fn census_with(
 ///
 /// The issue's resolution outranks supersession, matching how a gate patch on
 /// such an execution is refused: the issue being done is the larger fact.
-/// `issue` is `(project key, number, merged)` and present only when the issue
-/// is resolved; `successor_seq` is the seq of the execution whose launch
+/// `issue` is `(project key, number, resolution)` and present only when the
+/// issue is resolved; `successor_seq` is the seq of the execution whose launch
 /// fenced this one, when the supersession audit row names it.
 pub fn wont_start_reason(
     superseded: bool,
     successor_seq: Option<i64>,
-    issue: Option<(&str, i64, bool)>,
+    issue: Option<(&str, i64, &'static str)>,
 ) -> String {
-    if let Some((key, number, merged)) = issue {
-        let resolution = if merged { "merged" } else { "closed" };
+    if let Some((key, number, resolution)) = issue {
         return format!(
             "{}/{number} {resolution}",
             cairn_uri::canonical_project(key)
@@ -280,7 +279,7 @@ const CENSUS_ROW_SQL: &str = concat!(
                JOIN executions successor INDEXED BY idx_executions_hold_facts
                  ON successor.id = supersession.successor_execution_id
               WHERE supersession.superseded_execution_id = e.id),
-            p.key, i.number, i.merged_at, i.closed_at,
+            p.key, i.number, i.merged_at, i.closed_at, i.done_at,
             CASE WHEN e.lifecycle = 'withdrawn' THEN
               COALESCE((SELECT json_object('kind', actor_kind, 'ref', actor_ref, 'at', created_at)
                 FROM execution_supersessions
@@ -320,15 +319,22 @@ fn census_rows<'a, C: cairn_db::storage::QueryConn + ?Sized>(
         let mut rows = rows.await?;
         let mut out = Vec::new();
         while let Some(row) = rows.next().await? {
-            let wont_start = if let Some(withdrawal) = row.opt_text(12)? {
+            let wont_start = if let Some(withdrawal) = row.opt_text(13)? {
                 Some(withdrawal_reason(&withdrawal))
             } else if row.i64(5)? != 0 {
                 let key = row.opt_text(8)?;
                 let number = row.opt_i64(9)?;
-                let merged = row.opt_i64(10)?.is_some();
-                let resolved = merged || row.opt_i64(11)?.is_some();
-                let issue = match (resolved, key.as_deref(), number) {
-                    (true, Some(key), Some(number)) => Some((key, number, merged)),
+                let resolution = if row.opt_i64(10)?.is_some() {
+                    Some("merged")
+                } else if row.opt_i64(11)?.is_some() {
+                    Some("closed")
+                } else if row.opt_i64(12)?.is_some() {
+                    Some("done")
+                } else {
+                    None
+                };
+                let issue = match (resolution, key.as_deref(), number) {
+                    (Some(resolution), Some(key), Some(number)) => Some((key, number, resolution)),
                     _ => None,
                 };
                 Some(wont_start_reason(row.i64(6)? != 0, row.opt_i64(7)?, issue))
@@ -436,7 +442,11 @@ fn issues_standing_sql(n: usize) -> String {
 
 /// The gated, unreleased executions on the unresolved issues of project `?1`.
 fn open_project_standing_sql() -> String {
-    standing_rows_sql("i.project_id = ?1 AND i.status NOT IN ('merged', 'closed')")
+    standing_rows_sql(concat!(
+        "i.project_id = ?1 AND i.status NOT IN (",
+        cairn_db::resolved_issue_statuses_sql!(),
+        ")"
+    ))
 }
 
 #[track_caller]
@@ -485,9 +495,19 @@ fn stored_wont_start_reason(reason: &GateReason, issue: Option<(&str, i64)>) -> 
     }
     let resolved = reason
         .issue
-        .filter(|resolved| resolved.merged || resolved.closed)
+        .and_then(|resolved| {
+            if resolved.merged {
+                Some("merged")
+            } else if resolved.closed {
+                Some("closed")
+            } else if resolved.done {
+                Some("done")
+            } else {
+                None
+            }
+        })
         .zip(issue)
-        .map(|(resolved, (key, number))| (key, number, resolved.merged));
+        .map(|(resolution, (key, number))| (key, number, resolution));
     wont_start_reason(
         reason.superseded.is_some(),
         reason

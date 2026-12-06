@@ -53,6 +53,10 @@ pub(crate) async fn release_issue_dev_instances(
 pub enum TeardownReason {
     Merged,
     Discarded,
+    /// The issue resolved done: nothing landed through a PR, but report work
+    /// often commits what it must not lose, so its branches take the merged
+    /// retention rule (unlanded commits keep the branch) rather than a discard.
+    Done,
 }
 
 #[derive(Debug, Clone)]
@@ -820,7 +824,7 @@ pub(crate) async fn resolved_resource_issues(
 }
 
 /// [`resolved_resource_issues`]' statement, binding the job id as `?1`.
-pub(crate) const RESOLVED_RESOURCE_ISSUES_SQL: &str =
+pub(crate) const RESOLVED_RESOURCE_ISSUES_SQL: &str = concat!(
     "WITH RECURSIVE ancestors(id,issue_id,parent_job_id,project_id,base_branch) AS (
              SELECT id,issue_id,parent_job_id,project_id,base_branch FROM jobs WHERE id=?1
              UNION SELECT j.id,j.issue_id,j.parent_job_id,j.project_id,j.base_branch
@@ -830,7 +834,10 @@ pub(crate) const RESOLVED_RESOURCE_ISSUES_SQL: &str =
              UNION SELECT j.issue_id FROM jobs j JOIN ancestors a
                  ON j.project_id=a.project_id AND j.branch=a.base_branch
          ) SELECT i.id,i.status FROM issues i
-             WHERE i.id IN (SELECT issue_id FROM sources) AND i.status IN ('merged','closed')";
+             WHERE i.id IN (SELECT issue_id FROM sources) AND i.status IN (",
+    cairn_db::resolved_issue_statuses_sql!(),
+    ")"
+);
 
 pub(crate) async fn cleanup_issue_jobs(
     orch: &Orchestrator,
@@ -855,6 +862,7 @@ pub(crate) async fn cleanup_issue_jobs(
     let resolution = match reason {
         TeardownReason::Merged => crate::transitions::Resolution::Merged,
         TeardownReason::Discarded => crate::transitions::Resolution::Closed,
+        TeardownReason::Done => crate::transitions::Resolution::Done,
     };
     let resources = if archive {
         settle_issue_resources(orch, &db, &issue_id, resolution).await
@@ -937,7 +945,7 @@ async fn retire_branch(
     let keep = |why: String| log::info!("Teardown: keeping branch `{branch}`: {why}");
     let merge_target = match reason {
         TeardownReason::Discarded => None,
-        TeardownReason::Merged => {
+        TeardownReason::Merged | TeardownReason::Done => {
             match resolve_merge_target_for_source(db, issue_id, branch, &target.job_ids).await {
                 Some(merge_target) => Some(merge_target),
                 None => return keep("its merge target is unresolved".into()),

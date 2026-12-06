@@ -23,6 +23,7 @@ use super::Label;
 /// Status is stored for query efficiency but recomputed deterministically:
 /// - If `merged_at` is set → Merged
 /// - If `closed_at` is set → Closed
+/// - If `done_at` is set → Done
 /// - Else derived from execution states (Backlog, Active, Complete, Failed)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -54,6 +55,17 @@ pub struct Issue {
     pub merged_at: Option<i64>,
     /// Timestamp when the issue was closed (resolution)
     pub closed_at: Option<i64>,
+    /// Timestamp when the issue resolved `done`: its work succeeded without
+    /// landing code (a confirmed report, or an owner's manual resolution).
+    #[serde(default)]
+    pub done_at: Option<i64>,
+    /// The canonical node URI of the confirmed terminal artifact a `done`
+    /// resolution recorded, when there was one.
+    #[serde(default)]
+    pub done_artifact_uri: Option<String>,
+    /// That artifact's title, falling back to its name.
+    #[serde(default)]
+    pub done_title: Option<String>,
     /// This issue's executions that are filed with `after:` gates, not yet
     /// released, and still able to start, each with its rendered gate census. A held execution has no
     /// jobs and its issue derives Backlog, so without this an issue waiting on
@@ -98,6 +110,9 @@ pub enum IssueStatus {
     Failed,
     Merged,
     Closed,
+    /// Succeeded without landing code: a report-ending recipe's terminal
+    /// artifact was confirmed, or an owner resolved it by hand.
+    Done,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -110,6 +125,7 @@ pub enum IssueProgress {
     Failed,
     Merged,
     Closed,
+    Done,
 }
 
 impl std::fmt::Display for IssueProgress {
@@ -121,6 +137,7 @@ impl std::fmt::Display for IssueProgress {
             IssueProgress::Failed => write!(f, "failed"),
             IssueProgress::Merged => write!(f, "merged"),
             IssueProgress::Closed => write!(f, "closed"),
+            IssueProgress::Done => write!(f, "done"),
         }
     }
 }
@@ -136,6 +153,7 @@ impl std::str::FromStr for IssueProgress {
             "failed" => Ok(IssueProgress::Failed),
             "merged" => Ok(IssueProgress::Merged),
             "closed" => Ok(IssueProgress::Closed),
+            "done" => Ok(IssueProgress::Done),
             _ => Err(format!("Unknown progress: {}", s)),
         }
     }
@@ -191,7 +209,7 @@ impl std::str::FromStr for IssueAttention {
 
 impl IssueStatus {
     /// Every status in display order, shared by collection filters and diagnostics.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Backlog,
         Self::Queued,
         Self::Parked,
@@ -200,19 +218,20 @@ impl IssueStatus {
         Self::Complete,
         Self::Failed,
         Self::Merged,
+        Self::Done,
         Self::Closed,
     ];
 
     /// Finished issues are archived from the working set, unlike failed or complete.
     pub fn is_finished(&self) -> bool {
-        matches!(self, Self::Merged | Self::Closed)
+        matches!(self, Self::Merged | Self::Closed | Self::Done)
     }
 
     /// A terminal status is a stable end-state: no further automated progress
     /// will happen without an external action. `watch` returns on these so an
     /// external driver stops waiting instead of long-polling forever on a done
     /// issue. Distinct from cairn-core's issue-relations completeness check
-    /// (dependency satisfaction = Merged | Closed only): `Failed` is terminal
+    /// (dependency satisfaction = Merged | Closed | Done only): `Failed` is terminal
     /// for a watcher's purposes too. `Complete` is intentionally *not* terminal
     /// — it is a transient successful state that typically advances to a PR /
     /// merge, so treating it as terminal would return early before the work is
@@ -221,7 +240,7 @@ impl IssueStatus {
     pub fn is_terminal(&self) -> bool {
         matches!(
             self,
-            IssueStatus::Merged | IssueStatus::Closed | IssueStatus::Failed
+            IssueStatus::Merged | IssueStatus::Closed | IssueStatus::Done | IssueStatus::Failed
         )
     }
 }
@@ -238,6 +257,7 @@ impl std::fmt::Display for IssueStatus {
             IssueStatus::Failed => write!(f, "failed"),
             IssueStatus::Merged => write!(f, "merged"),
             IssueStatus::Closed => write!(f, "closed"),
+            IssueStatus::Done => write!(f, "done"),
         }
     }
 }
@@ -256,6 +276,7 @@ impl std::str::FromStr for IssueStatus {
             "failed" => Ok(IssueStatus::Failed),
             "merged" => Ok(IssueStatus::Merged),
             "closed" => Ok(IssueStatus::Closed),
+            "done" => Ok(IssueStatus::Done),
             _ => Err(format!("Unknown status: {}", s)),
         }
     }
@@ -354,7 +375,8 @@ mod tests {
                 IssueStatus::Complete => 5,
                 IssueStatus::Failed => 6,
                 IssueStatus::Merged => 7,
-                IssueStatus::Closed => 8,
+                IssueStatus::Done => 8,
+                IssueStatus::Closed => 9,
             };
             assert_eq!(index, position);
             assert_eq!(&status.to_string().parse::<IssueStatus>().unwrap(), status);
@@ -370,6 +392,7 @@ mod tests {
             IssueProgress::Failed,
             IssueProgress::Merged,
             IssueProgress::Closed,
+            IssueProgress::Done,
         ];
         for v in &variants {
             let s = v.to_string();

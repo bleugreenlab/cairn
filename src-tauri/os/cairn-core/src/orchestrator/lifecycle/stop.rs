@@ -1211,6 +1211,7 @@ pub fn resolution_exit_reason(resolution: crate::transitions::Resolution) -> &'s
     match resolution {
         crate::transitions::Resolution::Merged => "issue_merged",
         crate::transitions::Resolution::Closed => "issue_closed",
+        crate::transitions::Resolution::Done => "issue_done",
     }
 }
 
@@ -1272,6 +1273,7 @@ pub fn stop_job_for_resolution_preserving_run(
                             match resolution {
                                 crate::transitions::Resolution::Merged => crate::mcp::handlers::permission::WithdrawalCause::IssueMerged,
                                 crate::transitions::Resolution::Closed => crate::mcp::handlers::permission::WithdrawalCause::IssueClosed,
+                                crate::transitions::Resolution::Done => crate::mcp::handlers::permission::WithdrawalCause::IssueDone,
                             }, now,
                         ).await?;
                         let mut rows = conn.query(
@@ -1304,7 +1306,7 @@ pub fn stop_job_for_resolution_preserving_run(
                         conn.execute(
                             "UPDATE sessions SET status = 'closed', terminal_reason = ?2, closed_at = ?3, updated_at = ?3
                              WHERE job_id = ?1 AND status != 'closed'",
-                            (job.as_str(), match resolution { crate::transitions::Resolution::Merged => "issue_merged", crate::transitions::Resolution::Closed => "issue_closed" }, now),
+                            (job.as_str(), cairn_workflow::advancement::SessionCloseReason::from(resolution).as_str(), now),
                         ).await?;
                         let ended = conn.execute(
                             "UPDATE jobs SET status = 'cancelled', completed_at = ?2, updated_at = ?2
@@ -1340,6 +1342,7 @@ pub fn stop_job_for_resolution_preserving_run(
             match resolution {
                 crate::transitions::Resolution::Merged => crate::fleet::CancelCause::IssueMerged,
                 crate::transitions::Resolution::Closed => crate::fleet::CancelCause::IssueClosed,
+                crate::transitions::Resolution::Done => crate::fleet::CancelCause::IssueDone,
             },
         );
     }
@@ -2169,6 +2172,7 @@ pub(crate) fn kill_cut_off_reason(exit_reason: &str) -> Option<TurnEndReason> {
         "user_stop" | "provider_change" => Some(TurnEndReason::UserStop),
         "issue_merged" => Some(TurnEndReason::IssueMerged),
         "issue_closed" => Some(TurnEndReason::IssueClosed),
+        "issue_done" => Some(TurnEndReason::IssueDone),
         // Agrees with the boot sweep's writer, which settled the run's turns
         // `host_restart` before this kill began.
         RUNNER_SHUTDOWN_EXIT_REASON => Some(TurnEndReason::HostRestart),

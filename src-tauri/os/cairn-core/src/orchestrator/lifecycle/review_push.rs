@@ -1038,11 +1038,14 @@ pub(super) async fn bounded_rearm_candidates(
 /// (...)` is not a predicate any index seeks, and the set of unresolved issues is
 /// the definition of live work. It is a single pass of cheap comparisons per
 /// tick, not per candidate.
-pub(super) const BOUNDED_REARM_CANDIDATES_SQL: &str = "WITH live_job AS (
+pub(super) const BOUNDED_REARM_CANDIDATES_SQL: &str = concat!(
+    "WITH live_job AS (
                         SELECT j.id AS job_id, j.issue_id AS issue_id, j.branch AS branch
                           FROM issues i
                          CROSS JOIN jobs j ON j.issue_id = i.id
-                         WHERE i.status NOT IN ('merged', 'closed')
+                         WHERE i.status NOT IN (",
+    cairn_db::resolved_issue_statuses_sql!(),
+    ")
                       ),
                       latest AS (
                         SELECT lj.job_id AS job_id, lj.issue_id AS issue_id,
@@ -1083,7 +1086,8 @@ pub(super) const BOUNDED_REARM_CANDIDATES_SQL: &str = "WITH live_job AS (
                                 AND mr.status = 'open'
                            )
                          )
-                       ORDER BY ran_at, job_id";
+                       ORDER BY ran_at, job_id"
+);
 
 async fn bounded_rearm_candidates_in_db(
     db: &crate::storage::LocalDb,
@@ -1373,7 +1377,7 @@ pub(super) fn rearm_candidate_jobs_sql() -> String {
     format!(
         "SELECT j.id, j.issue_id FROM issues i
           CROSS JOIN jobs j INDEXED BY idx_jobs_issue_id ON j.issue_id = i.id
-          WHERE i.status NOT IN ('merged', 'closed')
+          WHERE i.status NOT IN ({resolved})
             AND j.status IN ('idle', 'complete', 'failed', 'blocked', 'cancelled')
             AND (
               EXISTS (
@@ -1387,7 +1391,8 @@ pub(super) fn rearm_candidate_jobs_sql() -> String {
                    AND mr.source_branch = j.branch
                    AND mr.status = 'open'
               )
-            )"
+            )",
+        resolved = cairn_db::resolved_issue_statuses_sql!(),
     )
 }
 

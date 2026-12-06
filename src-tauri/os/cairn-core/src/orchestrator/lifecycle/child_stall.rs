@@ -283,7 +283,8 @@ impl StalledChild {
 /// sixteen thousand index seeks per sweep against one scan and a couple of
 /// hundred. The subject of the query and the thing it should be driven by are
 /// not the same, and the planner has no statistics to work that out on its own.
-const CANDIDATE_SQL: &str = "SELECT DISTINCT j.id, j.status, j.current_session_id,
+const CANDIDATE_SQL: &str = concat!(
+    "SELECT DISTINCT j.id, j.status, j.current_session_id,
                                     i.id, p.key, i.number, e.seq, j.uri_segment
        FROM sessions s
        JOIN jobs j ON j.id = s.job_id
@@ -294,7 +295,10 @@ const CANDIDATE_SQL: &str = "SELECT DISTINCT j.id, j.status, j.current_session_i
         AND s.closed_at IS NOT NULL
         AND j.parent_job_id IS NULL
         AND (i.parent_issue_id IS NOT NULL OR i.parent_thread_id IS NOT NULL)
-        AND i.status NOT IN ('merged', 'closed', 'failed')";
+        AND i.status NOT IN (",
+    cairn_db::resolved_issue_statuses_sql!(),
+    ", 'failed')"
+);
 
 /// One candidate node, before viability is decided.
 struct Candidate {

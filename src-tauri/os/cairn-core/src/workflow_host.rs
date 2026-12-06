@@ -158,6 +158,21 @@ impl WorkflowHost for CoreWorkflowHost {
     fn projection_changed(&self, execution_id: &str, outcome: &RecomputeOutcome) {
         publish_projection(&self.0, execution_id, outcome);
     }
+    /// A sweep may have completed an execution whose report confirmation is
+    /// waiting to resolve its issue done, with or without a job edge. The drain
+    /// is one indexed read when nothing is recorded; the gate sweep's passes
+    /// catch every other path that completes an execution.
+    fn execution_swept(&self, execution_id: &str) {
+        let orch = self.0.clone();
+        let execution_id = execution_id.to_string();
+        self.0.spawn_detached(async move {
+            if let Err(error) =
+                crate::execution::report_resolution::drain(&orch, &execution_id).await
+            {
+                log::warn!("Resolving the report of execution {execution_id} done failed: {error}");
+            }
+        });
+    }
     fn condition_evaluated(
         &self,
         execution_id: &str,

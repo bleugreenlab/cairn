@@ -1087,10 +1087,7 @@ async fn resolve_issue_for_pr(
         .map_err(|e| db_error("Failed to read issue resolution", e))?;
     if let Some(status) = status {
         let parsed = status.parse::<crate::models::IssueStatus>();
-        let matches = match resolution {
-            Resolution::Merged => status == "merged",
-            Resolution::Closed => status == "closed",
-        };
+        let matches = status == resolution.status();
         if parsed.is_ok_and(|status| status.is_terminal()) && !matches {
             return Ok(SettlementReport::new(resolution));
         }

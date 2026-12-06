@@ -70,7 +70,7 @@ const MAX_SPANS: i64 = 200_000;
 /// The production fold threshold (`db_maintenance::FOLD_THRESHOLD_BYTES`).
 const FOLD_BYTES: u64 = 16 * 1024 * 1024;
 /// Issue statuses after which an issue's executions are resolved history.
-const RESOLVED_ISSUE: &[&str] = &["merged", "closed", "complete", "failed"];
+const RESOLVED_ISSUE: &[&str] = &["merged", "closed", "done", "complete", "failed"];
 /// Resolution-age windows (days) the hot-window projection is reported for.
 const WINDOWS: &[i64] = &[7, 14, 30, 60, 90];
 

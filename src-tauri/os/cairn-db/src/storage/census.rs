@@ -106,7 +106,7 @@ const ID_CHUNK: usize = 64;
 
 /// Issue statuses after which the archival sweep treats an issue's
 /// executions as resolved history.
-const RESOLVED_STATUSES: &[&str] = &["merged", "closed"];
+const RESOLVED_STATUSES: &[&str] = &["merged", "closed", "done"];
 
 const PROJECTION_HORIZON_DAYS: f64 = 90.0;
 /// Censuses (the current one included) a projection needs.

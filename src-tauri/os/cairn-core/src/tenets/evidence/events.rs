@@ -59,10 +59,7 @@ pub async fn insert_event_conn(
 }
 
 fn resolution_name(resolution: Resolution) -> &'static str {
-    match resolution {
-        Resolution::Merged => "merged",
-        Resolution::Closed => "closed",
-    }
+    resolution.status()
 }
 
 /// The event for an issue's terminal resolution, read inside the resolving

@@ -1593,8 +1593,12 @@ async fn relevance_rank(
 
     let open_children = db
         .query_all(
-            "SELECT number FROM issues
-             WHERE parent_thread_id = ?1 AND status NOT IN ('merged','closed')",
+            concat!(
+                "SELECT number FROM issues
+             WHERE parent_thread_id = ?1 AND status NOT IN (",
+                cairn_db::resolved_issue_statuses_sql!(),
+                ")"
+            ),
             params![input.thread_id],
             |row| row.i64(0),
         )
@@ -2289,7 +2293,8 @@ async fn node_coordinates(
 
 const CHILDREN_SQL: &str = "SELECT child.id, p.key, child.number, child.title, child.status,
             parent_project.key, parent.number,
-            COALESCE(child.merged_at, child.closed_at, child.completed_at)
+            COALESCE(child.merged_at, child.closed_at, child.done_at, child.completed_at),
+            child.done_title
        FROM issues child INDEXED BY idx_issues_parent_thread_id
        JOIN projects p ON p.id = child.project_id
        LEFT JOIN issues parent ON parent.id = child.parent_issue_id
@@ -2304,7 +2309,7 @@ const CHILDREN_SQL: &str = "SELECT child.id, p.key, child.number, child.title, c
 /// A node whose job reads `running` but has no run yet is projected as
 /// `not_launched`: it is claimed and nothing is executing it, whether its launch
 /// is still being prepared or a restart cut it off before any run existed.
-const CHILD_NODES_SQL: &str = "SELECT child.id, COALESCE(j.node_name, j.uri_segment),
+const CHILD_NODES_SQL: &str = concat!("SELECT child.id, COALESCE(j.node_name, j.uri_segment),
             CASE WHEN j.status = 'running'
                        AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.job_id = j.id)
                  THEN 'not_launched' ELSE j.status END,
@@ -2313,7 +2318,7 @@ const CHILD_NODES_SQL: &str = "SELECT child.id, COALESCE(j.node_name, j.uri_segm
        CROSS JOIN jobs j INDEXED BY idx_jobs_issue_id ON j.issue_id = child.id
        CROSS JOIN executions e INDEXED BY idx_executions_hold_facts ON e.id = j.execution_id
       WHERE child.parent_thread_id = ?1
-        AND child.status NOT IN ('merged', 'closed')
+        AND child.status NOT IN (", cairn_db::resolved_issue_statuses_sql!(), ")
         AND j.parent_job_id IS NULL
         AND e.seq = (SELECT MAX(latest.seq) FROM executions latest
                       WHERE latest.issue_id = child.id)
@@ -2322,29 +2327,37 @@ const CHILD_NODES_SQL: &str = "SELECT child.id, COALESCE(j.node_name, j.uri_segm
                        AND COALESCE(latest.recipe_node_id, latest.uri_segment, latest.node_name, latest.id)
                          = COALESCE(j.recipe_node_id, j.uri_segment, j.node_name, j.id)
                      ORDER BY latest.created_at DESC, latest.rowid DESC LIMIT 1)
-      ORDER BY j.created_at ASC";
+      ORDER BY j.created_at ASC");
 
 /// Oldest first, so the last write per child is its newest pull request. A
 /// non-positive number is a phantom binding, not a pull request.
-const CHILD_PRS_SQL: &str = "SELECT child.id, m.github_pr_number, m.status
+const CHILD_PRS_SQL: &str = concat!(
+    "SELECT child.id, m.github_pr_number, m.status
        FROM issues child INDEXED BY idx_issues_parent_thread_id
        JOIN merge_requests m ON m.issue_id = child.id
       WHERE child.parent_thread_id = ?1
-        AND child.status NOT IN ('merged', 'closed')
+        AND child.status NOT IN (",
+    cairn_db::resolved_issue_statuses_sql!(),
+    ")
         AND m.github_pr_number > 0
-      ORDER BY m.opened_at ASC";
+      ORDER BY m.opened_at ASC"
+);
 
 const CHILD_QUESTIONS_SQL: &str = concat!(
-    "SELECT child.id, COUNT(*)
+    concat!(
+        "SELECT child.id, COUNT(*)
        FROM issues child INDEXED BY idx_issues_parent_thread_id
        JOIN runs r INDEXED BY idx_runs_issue_id ON r.issue_id = child.id
        JOIN prompts p INDEXED BY idx_prompts_run_id ON p.run_id = r.id
        JOIN jobs j ON j.id = COALESCE(p.job_id, r.job_id)
        LEFT JOIN turns pt ON pt.id = p.turn_id
       WHERE child.parent_thread_id = ?1
-        AND child.status NOT IN ('merged', 'closed')
+        AND child.status NOT IN (",
+        cairn_db::resolved_issue_statuses_sql!(),
+        ")
         AND p.answered_at IS NULL
-        AND ",
+        AND "
+    ),
     cairn_db::pending_question_sql!(),
     "
       GROUP BY child.id"
@@ -2460,13 +2473,17 @@ async fn open_questions_census(db: &LocalDb, job_id: &str, base_uri: &str, now: 
 /// one before it, so each child ends with one current verdict per check. Read
 /// from `idx_check_result_observations_job` alone; an observation's row
 /// carries its output tail.
-const CHILD_CHECKS_SQL: &str = "SELECT child.id, o.check_name, o.verdict
+const CHILD_CHECKS_SQL: &str = concat!(
+    "SELECT child.id, o.check_name, o.verdict
        FROM issues child INDEXED BY idx_issues_parent_thread_id
        JOIN jobs j ON j.issue_id = child.id
        JOIN check_result_observations o ON o.job_id = j.id
       WHERE child.parent_thread_id = ?1
-        AND child.status NOT IN ('merged', 'closed')
-      ORDER BY o.ran_at ASC";
+        AND child.status NOT IN (",
+    cairn_db::resolved_issue_statuses_sql!(),
+    ")
+      ORDER BY o.ran_at ASC"
+);
 
 /// The hot half of the child activity statements: run `r`'s last-written
 /// event's timestamp.
@@ -2499,22 +2516,30 @@ const CHILD_ACTIVITY_SQL: &str = concat!(
                 WHERE m.run_id = r.id AND h.evicted_at IS NOT NULL),
               ",
     child_run_newest_event!(),
-    ")
+    concat!(
+        ")
        FROM issues child INDEXED BY idx_issues_parent_thread_id
        JOIN runs r ON r.issue_id = child.id
       WHERE child.parent_thread_id = ?1
-        AND child.status NOT IN ('merged', 'closed')"
+        AND child.status NOT IN (",
+        cairn_db::resolved_issue_statuses_sql!(),
+        ")"
+    )
 );
 
 /// [`CHILD_ACTIVITY_SQL`] on a database with no history catalog.
 const CHILD_ACTIVITY_HOT_SQL: &str = concat!(
     "SELECT child.id, ",
     child_run_newest_event!(),
-    "
+    concat!(
+        "
        FROM issues child INDEXED BY idx_issues_parent_thread_id
        JOIN runs r ON r.issue_id = child.id
       WHERE child.parent_thread_id = ?1
-        AND child.status NOT IN ('merged', 'closed')"
+        AND child.status NOT IN (",
+        cairn_db::resolved_issue_statuses_sql!(),
+        ")"
+    )
 );
 
 /// The child activity statement this database can run: a team replica has no
@@ -2583,6 +2608,9 @@ struct ChildStatus {
     /// When the child reached its resolution, which is what orders resolved
     /// children. Its facets above are read only while it is not merged or closed.
     resolved_at: Option<i64>,
+    /// The title of the report a `done` child resolved with, so the census
+    /// says what the work produced without a read.
+    done_report: Option<String>,
     /// One gate-census line per held execution (`exec N — held, waiting on
     /// ...`). A child whose only execution is held derives Backlog and has no
     /// nodes, so without these it would read exactly like a child nobody
@@ -2672,7 +2700,7 @@ impl CensusApproval {
 
 /// Statuses that end an issue. A child in one of these is history: its turns may
 /// be compacted into a chapter, and its census line carries no live detail.
-const TERMINAL_ISSUE_STATUSES: [&str; 3] = ["merged", "closed", "failed"];
+const TERMINAL_ISSUE_STATUSES: [&str; 4] = ["merged", "closed", "done", "failed"];
 
 impl ChildStatus {
     /// Whether this child is live work rather than history. A failed child
@@ -2715,8 +2743,13 @@ impl ChildStatus {
         } else {
             format!(" · {}", self.failures.join(" · "))
         };
+        let report = self
+            .done_report
+            .as_deref()
+            .map(|title| format!(" · report: {}", one_line(title)))
+            .unwrap_or_default();
         format!(
-            "- `{}` **{}**{held}{awaiting}{blocked} · {}{failure}\n",
+            "- `{}` **{}**{held}{awaiting}{blocked} · {}{report}{failure}\n",
             self.uri,
             self.status,
             one_line(&self.title)
@@ -2891,14 +2924,16 @@ async fn load_children(
             row.text(4)?,
             approver,
             row.opt_i64(7)?,
+            row.opt_text(8)?,
         )))
     })
     .await?;
-    for (id, uri, title, status, approver, resolved_at) in enumerated {
+    for (id, uri, title, status, approver, resolved_at, done_report) in enumerated {
         if let Some(approver) = approver {
             approvers.insert(id.clone(), approver);
         }
         at.insert(id, children.len());
+        let done_report = done_report.filter(|_| status == "done");
         children.push(ChildStatus {
             uri,
             title,
@@ -2910,6 +2945,7 @@ async fn load_children(
             unanswered_questions: 0,
             last_activity_at: None,
             resolved_at,
+            done_report,
             held: Vec::new(),
             wont_start: Vec::new(),
             approvals: Vec::new(),
@@ -2921,7 +2957,12 @@ async fn load_children(
     // history line already says the child is done.
     let unresolved: Vec<String> = at
         .iter()
-        .filter(|(_, index)| !matches!(children[**index].status.as_str(), "merged" | "closed"))
+        .filter(|(_, index)| {
+            !matches!(
+                children[**index].status.as_str(),
+                "merged" | "closed" | "done"
+            )
+        })
         .map(|(id, _)| id.clone())
         .collect();
     if unresolved.is_empty() {

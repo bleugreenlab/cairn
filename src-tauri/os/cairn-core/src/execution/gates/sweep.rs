@@ -1558,7 +1558,7 @@ pub(crate) mod tests {
                 &env,
                 "SELECT COUNT(*) FROM issues WHERE id = 'i2'
                    AND status = 'active' AND progress = 'active'
-                   AND closed_at IS NULL AND merged_at IS NULL"
+                   AND closed_at IS NULL AND merged_at IS NULL AND done_at IS NULL"
             )
             .await,
             1
@@ -1626,7 +1626,7 @@ pub(crate) mod tests {
                     &format!(
                         "SELECT COUNT(*) FROM issues WHERE id = 'i2'
                            AND status = '{expected}' AND progress = '{expected}'
-                           AND closed_at IS NULL AND merged_at IS NULL"
+                           AND closed_at IS NULL AND merged_at IS NULL AND done_at IS NULL"
                     )
                 )
                 .await,

@@ -130,6 +130,18 @@ pub async fn view(orch: &Orchestrator) -> Result<QueueView, String> {
                                 }
                             }
                         }
+                        // Finished work on an unresolved issue holds its seat
+                        // until someone resolves it: that is review, whoever
+                        // answers it.
+                        if !active && waiting.is_none() {
+                            let mut complete = conn.query(
+                                "SELECT 1 FROM executions WHERE id = ?1 AND status = 'complete'",
+                                [id.as_str()],
+                            ).await?;
+                            if complete.next().await?.is_some() {
+                                waiting = Some(("review", true));
+                            }
+                        }
                         Ok(Some((metadata, waiting)))
                     })
                 })

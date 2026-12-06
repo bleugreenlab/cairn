@@ -90,15 +90,19 @@ pub(crate) const UNDRAINED_WALK: &str = "SELECT scope_id, content_hash, resolved
 /// Why an execution's issues do not allow it to leave the database: one with
 /// no issue, or an issue reopened or resolved again since `?2` (the catalog
 /// row's `resolved_at`).
-pub(crate) const UNRESOLVED_SQL: &str = "SELECT CASE
+pub(crate) const UNRESOLVED_SQL: &str = concat!(
+    "SELECT CASE
          WHEN NOT EXISTS (SELECT 1 FROM jobs j WHERE j.execution_id = ?1 AND j.issue_id IS NOT NULL)
            THEN 'no issue'
          WHEN EXISTS (SELECT 1 FROM jobs j JOIN issues i ON i.id = j.issue_id
                       WHERE j.execution_id = ?1
-                        AND (i.status NOT IN ('merged', 'closed') OR i.completed_at IS NULL
+                        AND (i.status NOT IN (",
+    crate::resolved_issue_statuses_sql!(),
+    ") OR i.completed_at IS NULL
                              OR i.completed_at > ?2))
            THEN 'issue reopened or resolved again since it was packed'
-       END";
+       END"
+);
 
 /// Whether any job of the execution still has a run, wait, permission,
 /// question or batch publication open. Each probe is driven from `jobs` by
@@ -119,13 +123,16 @@ pub(crate) const OPEN_WORK_SQL: &str = "SELECT 1 FROM jobs j
 /// Set `evicted_at`, re-stating what another writer could have changed since
 /// the proof: the catalog still names the verified pack, recorded as clean;
 /// every issue is still resolved as packed; nothing of the execution is open.
-pub(crate) const MARK_SQL: &str = "UPDATE history_tier SET evicted_at = ?3
+pub(crate) const MARK_SQL: &str = concat!(
+    "UPDATE history_tier SET evicted_at = ?3
      WHERE scope_id = ?1 AND content_hash = ?2 AND kind = 'execution'
        AND evicted_at IS NULL AND reconstruction_unverified = 0
        AND EXISTS (SELECT 1 FROM jobs j WHERE j.execution_id = ?1 AND j.issue_id IS NOT NULL)
        AND NOT EXISTS (SELECT 1 FROM jobs j JOIN issues i ON i.id = j.issue_id
                        WHERE j.execution_id = ?1
-                         AND (i.status NOT IN ('merged', 'closed') OR i.completed_at IS NULL
+                         AND (i.status NOT IN (",
+    crate::resolved_issue_statuses_sql!(),
+    ") OR i.completed_at IS NULL
                               OR i.completed_at > history_tier.resolved_at))
        AND NOT EXISTS (SELECT 1 FROM jobs j
          WHERE j.execution_id = ?1 AND (
@@ -137,7 +144,8 @@ pub(crate) const MARK_SQL: &str = "UPDATE history_tier SET evicted_at = ?3
            OR EXISTS (SELECT 1 FROM runs r JOIN permission_requests p ON p.run_id = r.id
                       WHERE r.job_id = j.id AND p.status = 'pending')
            OR EXISTS (SELECT 1 FROM runs r JOIN prompts q ON q.run_id = r.id
-                      WHERE r.job_id = j.id AND q.response IS NULL)))";
+                      WHERE r.job_id = j.id AND q.response IS NULL)))"
+);
 
 /// One run's hot event rowids, on `idx_events_run_id`.
 pub(crate) const RUN_ROWIDS: &str = "SELECT rowid FROM events WHERE run_id = ?1";

@@ -223,11 +223,15 @@ fn cutoff() -> i64 {
 /// order, whether or not they are packed yet.
 async fn pass_order(db: &LocalDb, limit: i64) -> Res<Vec<String>> {
     db.query_all(
-        "SELECT DISTINCT i.completed_at, j.execution_id
+        concat!(
+            "SELECT DISTINCT i.completed_at, j.execution_id
          FROM issues i JOIN jobs j ON j.issue_id = i.id
-         WHERE i.status IN ('merged', 'closed') AND i.completed_at IS NOT NULL
+         WHERE i.status IN (",
+            cairn_db::resolved_issue_statuses_sql!(),
+            ") AND i.completed_at IS NOT NULL
            AND i.completed_at < ?1 AND j.execution_id IS NOT NULL
-         ORDER BY i.completed_at, j.execution_id LIMIT ?2",
+         ORDER BY i.completed_at, j.execution_id LIMIT ?2"
+        ),
         (cutoff(), limit),
         |row| row.text(1),
     )

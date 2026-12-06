@@ -3252,7 +3252,8 @@ async fn render_resource_body(
             if let Some(error) = reject_query_params("issue", &params) {
                 error
             } else {
-                let mut overview = read_issue(db, &orch.db.local, &project, number).await;
+                let mut overview =
+                    off_frame(|| read_issue(db, &orch.db.local, &project, number)).await;
                 overview.push_str(
                     &super::vcs::branch_summaries(
                         orch,

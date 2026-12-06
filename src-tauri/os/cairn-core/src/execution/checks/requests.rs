@@ -1648,6 +1648,9 @@ pub(crate) async fn settle_requests_for_resolution(
             let by = match resolution {
                 crate::transitions::Resolution::Merged => "the merge of its requester's issue",
                 crate::transitions::Resolution::Closed => "the closure of its requester's issue",
+                crate::transitions::Resolution::Done => {
+                    "the done resolution of its requester's issue"
+                }
             };
             let cancellation = cancel_check_request(orch, db, &row, by).await;
             let (outcome, diagnostic) = match load_request_by_id(db, &row.id).await {

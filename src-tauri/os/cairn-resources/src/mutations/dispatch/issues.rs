@@ -63,7 +63,15 @@ pub(super) async fn dispatch(
             };
             let mut execution = parse_create_execution_spec(index, item, payload)?;
             let labels = parse_string_array_field(index, item, payload, "labels", &[])?;
+            let mut adjustments = Vec::new();
             if let Some(spec) = execution.as_mut() {
+                adjustments =
+                    cairn_core::internal::execution::gates::authoring::adjust_report_resolutions(
+                        orch,
+                        &mut spec.after,
+                        "payload.execution.after",
+                    )
+                    .await;
                 spec.principal =
                     cairn_core::internal::execution::gates::cancellation::filing_actor(
                         orch, request,
@@ -75,7 +83,7 @@ pub(super) async fn dispatch(
                 )
                 .await;
             }
-            if dry_run {
+            let summary = if dry_run {
                 match &execution {
                     Some(spec) => {
                         let resolution = issues::preview_create_recipe(
@@ -145,7 +153,8 @@ pub(super) async fn dispatch(
                     "uri": outcome.uri,
                 }));
                 outcome.summary
-            }
+            };
+            cairn_common::adjustment::with_summary(summary, &adjustments)
         }
         (
             CairnResource::IssueComment {
@@ -227,11 +236,13 @@ pub(super) async fn dispatch(
                     let status = value.as_str().ok_or_else(|| {
                         build_failure(index, item, "payload.status must be a string")
                     })?;
-                    if !matches!(status, "merged" | "closed") {
+                    if !matches!(status, "merged" | "closed" | "done") {
                         return Err(build_failure(
                             index,
                             item,
-                            format!("Invalid status '{status}'. Allowed values: merged, closed"),
+                            format!(
+                                "Invalid status '{status}'. Allowed values: merged, closed, done"
+                            ),
                         ));
                     }
                     Some(status.to_string())
@@ -262,6 +273,27 @@ pub(super) async fn dispatch(
                     }
                 }
             };
+            // `done` on an issue whose report still waits on its gate confirms
+            // that report first, as the caller, so the resolution records it;
+            // a caller who may not confirm is refused with who may.
+            let confirmed_report = match status.as_deref() {
+                Some("done") => confirm_report_for_done(orch, request, project, *number, dry_run)
+                    .await
+                    .map_err(|error| build_failure(index, item, error))?,
+                _ => None,
+            }
+            .map(|report| {
+                format!(
+                    "{} {} ({}); the confirmation resolves the issue done.",
+                    if dry_run {
+                        "Would confirm report"
+                    } else {
+                        "Confirmed report"
+                    },
+                    report.title,
+                    report.artifact_uri
+                )
+            });
             if dry_run {
                 let mut details = Vec::new();
                 let mut adjustments = Vec::new();
@@ -280,7 +312,7 @@ pub(super) async fn dispatch(
                     Some(None) => details.push("parent=cleared".to_string()),
                     Some(Some(uri)) => details.push(format!("parent={uri}")),
                 }
-                let summary = if details.is_empty() {
+                let mut summary = if details.is_empty() {
                     format!("Would patch issue {project}/{number}")
                 } else {
                     format!(
@@ -288,6 +320,9 @@ pub(super) async fn dispatch(
                         details.join(", ")
                     )
                 };
+                if let Some(line) = &confirmed_report {
+                    summary = format!("{line}\n{summary}");
+                }
                 cairn_common::adjustment::with_summary(summary, &adjustments)
             } else {
                 let title = payload_str(payload, "title", &[]).map(ToOwned::to_owned);
@@ -341,7 +376,10 @@ pub(super) async fn dispatch(
                         "\n`confirm` is no longer needed: a resolution stops live work on the first call. It was ignored.",
                     );
                 }
-                reply
+                match confirmed_report {
+                    Some(line) => format!("{line}\n{reply}"),
+                    None => reply,
+                }
             }
         }
         (CairnResource::Issue { project, number }, ChangeMode::Delete) => {
@@ -521,6 +559,37 @@ async fn resolve_issue_comment_id(
 /// create+start spec. Absent or null -> None (create only). `true` is an
 /// empty spec: start, with Cairn choosing the recipe. Otherwise it must be an
 /// object whose `recipe`, if set, is a string.
+/// Confirm the report waiting on `project/number`'s gate, as the run this
+/// request authenticated as, ahead of resolving the issue done. `None` when no
+/// report waits. A resource write never carries operator authority, so outside
+/// a run the confirmation is refused and names who may confirm.
+async fn confirm_report_for_done(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    project: &str,
+    number: i32,
+    dry_run: bool,
+) -> Result<Option<cairn_core::internal::execution::report_resolution::PendingReport>, String> {
+    use cairn_core::internal::execution::checkpoints::Confirmer;
+    let db = orch.db.for_project(project).await;
+    let Some(issue_id) =
+        cairn_core::issues::relations::issue_id_for_project_number(&db, project, number)
+            .await
+            .map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
+    let confirmer = match request.run_id.as_deref().filter(|run| !run.is_empty()) {
+        Some(run_id) => Confirmer::AgentRun(run_id.to_string()),
+        None => Confirmer::Unproven("resource write from outside a run"),
+    };
+    cairn_core::internal::execution::report_resolution::confirm_pending_report(
+        orch, &issue_id, &confirmer, dry_run,
+    )
+    .await
+    .map_err(|error| error.to_string())
+}
+
 fn parse_create_execution_spec(
     index: usize,
     item: &ChangeItem,

@@ -2114,20 +2114,20 @@ async fn reconcile_stale_runs_db(
             // once per candidate job.
             let mut rows = conn
                 .query(
-                    "SELECT j.id
+                    concat!("SELECT j.id
                      FROM jobs j
                      WHERE j.status IN ('running', 'pending', 'idle', 'blocked')
                        AND j.thread_id IS NULL
                        AND EXISTS (
                            SELECT 1 FROM issues i
                            WHERE i.id = j.issue_id
-                             AND i.status IN ('merged', 'closed')
+                             AND i.status IN (", cairn_db::resolved_issue_statuses_sql!(), ")
                        )
                        AND NOT EXISTS (
                            SELECT 1 FROM runs r
                            WHERE r.job_id = j.id
                              AND r.status IN ('starting', 'live')
-                       )",
+                       )"),
                     (),
                 )
                 .await?;

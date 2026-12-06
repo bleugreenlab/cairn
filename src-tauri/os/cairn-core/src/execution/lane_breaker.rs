@@ -418,16 +418,20 @@ pub async fn held_review_lanes(dbs: &crate::db::DbState) -> Result<Vec<HeldLane>
                 Box::pin(async move {
                     let mut rows = conn
                         .query(
-                            "SELECT c.project_id, COALESCE(p.key, c.project_id),
+                            concat!(
+                                "SELECT c.project_id, COALESCE(p.key, c.project_id),
                                     c.check_name, c.input_hash, c.job_id,
                                     COALESCE(c.cached, 0)
                                FROM issues i
                               CROSS JOIN jobs j ON j.issue_id = i.id
                               CROSS JOIN check_result_cache c ON c.job_id = j.id
                                LEFT JOIN projects p ON p.id = c.project_id
-                              WHERE i.status NOT IN ('merged', 'closed')
+                              WHERE i.status NOT IN (",
+                                cairn_db::resolved_issue_statuses_sql!(),
+                                ")
                                 AND c.failure_kind = 'infrastructure'
-                              ORDER BY c.ran_at DESC",
+                              ORDER BY c.ran_at DESC"
+                            ),
                             (),
                         )
                         .await?;

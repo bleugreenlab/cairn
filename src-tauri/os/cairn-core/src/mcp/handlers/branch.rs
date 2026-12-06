@@ -788,6 +788,9 @@ pub(crate) enum RetirementCause {
     IssueMerged,
     /// The job's issue was closed without merging.
     IssueClosed,
+    /// The job's issue was resolved done: its work succeeded without landing
+    /// code.
+    IssueDone,
     /// The job itself was archived: stopped for good rather than parked, which
     /// is what a terminal resolution does to the work it settles, the work of
     /// dependent issues included.
@@ -804,6 +807,7 @@ impl RetirementCause {
         match self {
             Self::IssueMerged => "issue_merged",
             Self::IssueClosed => "issue_closed",
+            Self::IssueDone => "issue_done",
             Self::JobCancelled => "job_cancelled",
             Self::SessionClosed => "session_closed",
         }
@@ -827,6 +831,7 @@ impl std::fmt::Display for BranchRetired {
         let why = match self.cause {
             RetirementCause::IssueMerged => format!("issue {issue} was merged"),
             RetirementCause::IssueClosed => format!("issue {issue} was closed"),
+            RetirementCause::IssueDone => format!("issue {issue} was resolved done"),
             RetirementCause::JobCancelled => {
                 "this session's work was stopped for good when its issue (or the issue it \
                  builds on) resolved"
@@ -949,6 +954,7 @@ pub(crate) async fn publication_authority_in(
     let mut cause = match issue_status.as_deref() {
         Some("merged") => Some(RetirementCause::IssueMerged),
         Some("closed") => Some(RetirementCause::IssueClosed),
+        Some("done") => Some(RetirementCause::IssueDone),
         // The durable publication intent precedes the target move; the merged
         // MR supersedes it once recording succeeds. Neither a failed MR claim
         // nor a failed issue cascade can reauthorize surviving batches after
@@ -970,7 +976,10 @@ pub(crate) async fn publication_authority_in(
         match session {
             Ok(Some((status, reason)))
                 if status == "closed"
-                    && matches!(reason.as_deref(), Some("issue_merged" | "issue_closed")) =>
+                    && matches!(
+                        reason.as_deref(),
+                        Some("issue_merged" | "issue_closed" | "issue_done")
+                    ) =>
             {
                 cause = Some(RetirementCause::SessionClosed)
             }

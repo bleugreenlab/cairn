@@ -21,7 +21,7 @@ use crate::storage::{DbResult, LocalDb, RowExt};
 pub async fn load(db: &LocalDb, floor: i64) -> DbResult<Vec<PopulationIssue>> {
     let mut issues = db
         .query_all(
-            "SELECT i.id, p.key, i.number, i.status, i.created_at, i.merged_at, i.closed_at,
+            "SELECT i.id, p.key, i.number, i.status, i.created_at, i.merged_at, i.closed_at, i.done_at,
                     (SELECT count(*) FROM executions e
                      WHERE e.issue_id = i.id AND e.status IN ('running', 'held'))
              FROM issues i
@@ -35,6 +35,7 @@ pub async fn load(db: &LocalDb, floor: i64) -> DbResult<Vec<PopulationIssue>> {
                 let resolved_at = match status.as_str() {
                     "merged" => row.opt_i64(5)?,
                     "closed" => row.opt_i64(6)?,
+                    "done" => row.opt_i64(7)?,
                     _ => None,
                 };
                 Ok(PopulationIssue {
@@ -43,7 +44,7 @@ pub async fn load(db: &LocalDb, floor: i64) -> DbResult<Vec<PopulationIssue>> {
                     number: row.i64(2)?,
                     created_at: row.i64(4)?,
                     resolved_at,
-                    open_executions: row.i64(7)?,
+                    open_executions: row.i64(8)?,
                     last_bucket: None,
                     primary_billable: 0,
                     primary_maker: None,

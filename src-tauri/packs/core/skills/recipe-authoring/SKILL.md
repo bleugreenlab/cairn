@@ -84,7 +84,7 @@ Edges join `<node id>@<handle>`: `control-out` to `control-in` is "run after", `
 
 ## Choosing the terminal
 
-- **`report` artifact node**: work whose result is knowledge, or a branch that must not merge. The agent still gets its own branch, so anything it commits (raw evidence that must outlive the node's scratch, say) stays reachable there, but no PR is opened. Start from the pack `report` recipe rather than writing one.
+- **`report` artifact node**: work whose result is knowledge, or a branch that must not merge. The agent still gets its own branch, so anything it commits (raw evidence that must outlive the node's scratch, say) stays reachable there, but no PR is opened. Start from the pack `report` recipe rather than writing one. Its confirmation resolves the issue `done` (at handoff under `confirmPolicy: auto`, at the gate owner's confirmation under `user`), so nobody has to close it by hand.
 - **`pr` node**: work that should land. The PR waits on its merge or close; nothing in the recipe can authorise a merge.
 - **`branchTargets: [new, base]`**: lets a launch choose `base`, which works on the base branch with every `pr` node pruned. Only a recipe whose `pr` nodes are control-terminal may declare it. Absent means `[new]`.
 

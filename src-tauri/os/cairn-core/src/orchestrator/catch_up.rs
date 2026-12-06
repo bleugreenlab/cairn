@@ -244,7 +244,7 @@ async fn expiry_reason(db: &LocalDb, mode: &CatchUpMode) -> Result<Option<String
                 return Ok(Some("its owning job no longer exists".to_string()));
             }
             if let Some(status) = row.opt_text(1)? {
-                if matches!(status.as_str(), "merged" | "closed") {
+                if matches!(status.as_str(), "merged" | "closed" | "done") {
                     return Ok(Some(format!("its issue resolved ({status})")));
                 }
             }

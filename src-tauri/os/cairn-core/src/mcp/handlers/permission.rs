@@ -111,6 +111,7 @@ pub enum WithdrawalCause {
     OperatorStop,
     IssueMerged,
     IssueClosed,
+    IssueDone,
     /// A newer ask replaced it: what it asked about changed before anyone
     /// answered.
     Superseded,
@@ -150,6 +151,7 @@ impl WithdrawalCause {
             Self::OperatorStop => "the operator stopped the work that raised it",
             Self::IssueMerged => "its issue was merged",
             Self::IssueClosed => "its issue was closed",
+            Self::IssueDone => "its issue was resolved done",
             Self::Superseded => {
                 "what it asked about changed before it was answered, and a newer question replaced it"
             }

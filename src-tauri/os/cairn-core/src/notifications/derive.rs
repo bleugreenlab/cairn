@@ -161,7 +161,7 @@ impl JobPlace {
 #[cfg(test)]
 pub(super) fn issue_resolved_at(status: Option<&str>, updated_at: Option<i64>) -> Option<i64> {
     match status {
-        Some("merged" | "closed") => updated_at,
+        Some("merged" | "closed" | "done") => updated_at,
         _ => None,
     }
 }

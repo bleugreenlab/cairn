@@ -1583,13 +1583,17 @@ pub(crate) async fn retired_node_in(
 ) -> Result<Option<RetiredNode>, String> {
     let row = db
         .query_opt(
-            "SELECT i.status,
+            concat!(
+                "SELECT i.status,
                     (SELECT a.plan_json FROM turn_end_check_attempts a
                       WHERE a.job_id = j.id AND a.plan_json IS NOT NULL
                       ORDER BY a.created_at DESC, a.id DESC LIMIT 1)
                FROM jobs j JOIN issues i ON i.id = j.issue_id
-              WHERE j.id = ?1 AND i.status IN ('merged', 'closed')
-                AND j.branch IS NOT NULL AND j.branch <> ''",
+              WHERE j.id = ?1 AND i.status IN (",
+                cairn_db::resolved_issue_statuses_sql!(),
+                ")
+                AND j.branch IS NOT NULL AND j.branch <> ''"
+            ),
             (job_id.to_string(),),
             |row| Ok((row.text(0)?, row.opt_text(1)?)),
         )

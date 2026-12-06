@@ -680,8 +680,12 @@ pub(crate) async fn review_issue_eligible_conn(
     // resolution retires our earlier push, or we see its terminal status.
     Ok(conn
         .execute(
-            "UPDATE issues SET status = status
-          WHERE id = ?1 AND status NOT IN ('merged', 'closed')",
+            concat!(
+                "UPDATE issues SET status = status
+          WHERE id = ?1 AND status NOT IN (",
+                cairn_db::resolved_issue_statuses_sql!(),
+                ")"
+            ),
             (issue_id,),
         )
         .await?)
@@ -2224,10 +2228,13 @@ async fn resolve_subjects(
                 let issue_id = row.text(2)?;
                 let status = row.opt_text(3)?;
                 // Mirrors `crate::models::IssueStatus::is_terminal`.
-                if matches!(status.as_deref(), Some("merged" | "closed" | "failed")) {
+                if matches!(
+                    status.as_deref(),
+                    Some("merged" | "closed" | "done" | "failed")
+                ) {
                     terminal.insert(issue_id.clone());
                 }
-                if matches!(status.as_deref(), Some("merged" | "closed")) {
+                if matches!(status.as_deref(), Some("merged" | "closed" | "done")) {
                     resolved.insert(issue_id.clone());
                 }
                 issue_id_of.insert((project_key, number), issue_id);

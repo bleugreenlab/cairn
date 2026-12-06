@@ -325,8 +325,8 @@ async fn deliver_issue_attention(
             // Do not re-arm attention after the operator has handled an already
             // delivered notice, and never replace a stronger human decision.
             if inserted > 0 {
-                conn.execute("UPDATE issues SET attention = 'needs_input', updated_at = ?2
-                    WHERE id = ?1 AND attention IN ('none','idle') AND status NOT IN ('merged','closed')",
+                conn.execute(concat!("UPDATE issues SET attention = 'needs_input', updated_at = ?2
+                    WHERE id = ?1 AND attention IN ('none','idle') AND status NOT IN (", cairn_db::resolved_issue_statuses_sql!(), ")"),
                     params![issue.issue_id.as_str(), now]).await?;
             }
             Ok(issue.issue_id)

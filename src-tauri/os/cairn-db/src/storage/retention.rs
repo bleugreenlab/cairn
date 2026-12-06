@@ -1027,7 +1027,7 @@ pub(crate) const RUN_QUEUE_WALK: &str = concat!(
     "SELECT q.rowid, CASE WHEN EXISTS (SELECT 1 FROM executions e \
      WHERE e.id = q.execution_id AND NOT (",
     crate::live_execution_sql!(),
-    ") AND COALESCE((SELECT COALESCE(i.merged_at, i.closed_at) FROM issues i \
+    ") AND COALESCE((SELECT COALESCE(i.merged_at, i.closed_at, i.done_at) FROM issues i \
      WHERE i.id = e.issue_id), e.completed_at, q.added_at) < ?2) THEN 1 ELSE 0 END \
      FROM run_queue q WHERE q.rowid > ?1 ORDER BY q.rowid LIMIT ?3"
 );
@@ -1592,12 +1592,12 @@ async fn check_retention_page(
                              AND ran_at < ?2 AND verdict = 'passed' AND output_tail <> ''", (rowid, cutoff)).await?;
                     } else {
                         let mut found = conn.query(
-                            "SELECT id FROM check_result_observations o WHERE rowid = ?1 AND ran_at < ?2 AND cadence = ?3
+                            concat!("SELECT id FROM check_result_observations o WHERE rowid = ?1 AND ran_at < ?2 AND cadence = ?3
                              AND NOT EXISTS (SELECT 1 FROM main_incident_sources s
                                  WHERE s.observation_id = o.id AND s.observation_id IS NOT NULL AND s.processed_at IS NULL)
                              AND NOT EXISTS (SELECT 1 FROM main_incident_evidence e JOIN issues i ON i.id = e.issue_id
                                  WHERE e.observation_id = o.id AND e.observation_id IS NOT NULL
-                                   AND e.project_id = o.project_id AND i.status NOT IN ('merged', 'closed'))",
+                                   AND e.project_id = o.project_id AND i.status NOT IN (", crate::resolved_issue_statuses_sql!(), "))"),
                             (rowid, cutoff, scope.clone())).await?;
                         let id = match found.next().await? { Some(row) => Some(row.text(0)?), None => None };
                         drop(found);

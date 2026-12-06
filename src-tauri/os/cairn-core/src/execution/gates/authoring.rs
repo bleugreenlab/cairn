@@ -98,6 +98,74 @@ pub fn parse_after(value: Option<&Value>, key: &str) -> Result<Vec<TriggerClause
         .collect()
 }
 
+/// Why a `merged` clause on a report-ending issue is filed as `done`.
+const REPORT_RESOLUTION_REASON: &str =
+    "that issue's recipe ends in a report, so it resolves done and can never merge";
+
+/// Map each `issue_resolution` clause naming `merged` on an issue whose
+/// canonical execution runs a report-ending recipe to `done`, returning one
+/// adjustment per clause changed.
+///
+/// Agents name `merged` out of habit when they mean "once that work lands";
+/// filed as written, such a clause could only ever be foreclosed. An issue
+/// with no canonical execution, or one that cannot be read, is left as
+/// written: it could still be given a recipe that merges.
+pub async fn adjust_report_resolutions(
+    orch: &crate::orchestrator::Orchestrator,
+    clauses: &mut [TriggerClause],
+    key: &str,
+) -> Vec<cairn_common::adjustment::Adjustment> {
+    let ctx = super::vocabulary::GateContext::new(orch, orch.services.clock.now());
+    let mut adjustments = Vec::new();
+    for (index, clause) in clauses.iter_mut().enumerate() {
+        if clause.get("fact").and_then(Value::as_str) != Some("issue_resolution")
+            || clause.get("resolution").and_then(Value::as_str) != Some("merged")
+        {
+            continue;
+        }
+        let Some(uri) = clause
+            .get("issue")
+            .and_then(Value::as_str)
+            .and_then(|raw| canonicalize_issue_uri(raw).ok())
+        else {
+            continue;
+        };
+        if !issue_ends_in_report(&ctx, &uri).await {
+            continue;
+        }
+        clause.insert("resolution".into(), Value::String("done".into()));
+        adjustments.push(cairn_common::adjustment::Adjustment::new(
+            format!("{key}[{index}].resolution"),
+            "`merged`",
+            "`done`",
+            REPORT_RESOLUTION_REASON,
+        ));
+    }
+    adjustments
+}
+
+async fn issue_ends_in_report(ctx: &super::vocabulary::GateContext<'_>, uri: &str) -> bool {
+    let owned = uri.to_string();
+    ctx.db_for_issue(uri)
+        .await
+        .read(move |conn| {
+            let uri = owned.clone();
+            Box::pin(async move {
+                let Some(issue) = crate::issues::relations::resolve_issue_uri(conn, &uri).await?
+                else {
+                    return Ok(false);
+                };
+                crate::execution::report_resolution::issue_runs_report_recipe_conn(
+                    conn,
+                    issue.issue_id.as_str(),
+                )
+                .await
+            })
+        })
+        .await
+        .unwrap_or(false)
+}
+
 fn example_clause() -> String {
     gate_vocabulary()
         .sources()

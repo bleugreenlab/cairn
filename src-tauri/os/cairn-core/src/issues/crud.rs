@@ -21,7 +21,7 @@ use std::sync::Arc;
 const ISSUE_COLUMNS: &str = "id, project_id, number, title, description, status, progress,
     attention, priority, completed_at, dismissed_at, created_at, updated_at, model,
     merged_at, closed_at, parent_issue_id, parent_thread_id, author_principal_json,
-    appearance_snapshot_json";
+    appearance_snapshot_json, done_at, done_artifact_uri, done_title";
 
 /// [`ISSUE_COLUMNS`] with `description` read as NULL, in the same positions
 /// so one row decoder serves both. The list never carries a description
@@ -29,7 +29,7 @@ const ISSUE_COLUMNS: &str = "id, project_id, number, title, description, status,
 const LIST_COLUMNS: &str = "id, project_id, number, title, NULL, status, progress,
     attention, priority, completed_at, dismissed_at, created_at, updated_at, model,
     merged_at, closed_at, parent_issue_id, parent_thread_id, author_principal_json,
-    appearance_snapshot_json";
+    appearance_snapshot_json, done_at, done_artifact_uri, done_title";
 
 /// The project an issue belongs to, for announcing a stored change to that
 /// project's readers. An issue's project never changes.
@@ -239,6 +239,9 @@ fn issue_from_row(row: &cairn_db::turso::Row) -> DbResult<Issue> {
         backend_override: row.opt_text(13)?,
         merged_at: row.opt_i64(14)?,
         closed_at: row.opt_i64(15)?,
+        done_at: row.opt_i64(20)?,
+        done_artifact_uri: row.opt_text(21)?,
+        done_title: row.opt_text(22)?,
         parent_issue_id: row.opt_text(16)?,
         parent_thread_id: row.opt_text(17)?,
         held_executions: Vec::new(),
@@ -631,8 +634,9 @@ pub async fn get_by_number(
 }
 
 /// Finished issues leave the unbounded working set; failed and complete do not.
-const FINISHED_STATUSES: &str = "('merged', 'closed')";
-const FINISHED_AT: &str = "MAX(COALESCE(merged_at, 0), COALESCE(closed_at, 0))";
+const FINISHED_STATUSES: &str = concat!("(", cairn_db::resolved_issue_statuses_sql!(), ")");
+const FINISHED_AT: &str =
+    "MAX(COALESCE(merged_at, 0), COALESCE(closed_at, 0), COALESCE(done_at, 0))";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IssueListCursor {
@@ -687,6 +691,7 @@ impl Default for IssueListQuery {
 pub struct FinishedTotals {
     pub merged: i64,
     pub closed: i64,
+    pub done: i64,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -719,6 +724,7 @@ pub async fn list_page(
                 match row.text(0)?.as_str() {
                     "merged" => totals.merged = row.i64(1)?,
                     "closed" => totals.closed = row.i64(1)?,
+                    "done" => totals.done = row.i64(1)?,
                     _ => {}
                 }
             }
@@ -765,7 +771,8 @@ pub async fn list_page(
                     finished.truncate(limit);
                     let last = finished.last().expect("nonempty finished page");
                     debug_assert!(last.status.is_finished());
-                    older_cursor = Some(format!("{}:{}", last.merged_at.unwrap_or(0).max(last.closed_at.unwrap_or(0)), last.number));
+                    let finished_at = last.merged_at.unwrap_or(0).max(last.closed_at.unwrap_or(0)).max(last.done_at.unwrap_or(0));
+                    older_cursor = Some(format!("{finished_at}:{}", last.number));
                 }
                 issues.extend(finished);
             }
@@ -801,6 +808,9 @@ struct IssueListRow<'a> {
     backend_override: &'a Option<String>,
     merged_at: Option<i64>,
     closed_at: Option<i64>,
+    done_at: Option<i64>,
+    done_artifact_uri: &'a Option<String>,
+    done_title: &'a Option<String>,
     held_executions: &'a [crate::models::HeldExecution],
     wont_start_executions: &'a [crate::models::HeldExecution],
     parent_issue_id: &'a Option<String>,
@@ -829,6 +839,9 @@ impl<'a> From<&'a Issue> for IssueListRow<'a> {
             backend_override,
             merged_at,
             closed_at,
+            done_at,
+            done_artifact_uri,
+            done_title,
             held_executions,
             wont_start_executions,
             parent_issue_id,
@@ -853,6 +866,9 @@ impl<'a> From<&'a Issue> for IssueListRow<'a> {
             backend_override,
             merged_at: *merged_at,
             closed_at: *closed_at,
+            done_at: *done_at,
+            done_artifact_uri,
+            done_title,
             held_executions,
             wont_start_executions,
             parent_issue_id,
@@ -1153,6 +1169,31 @@ pub async fn resolve(
                     )
                     .await?
                 }
+                Resolution::Done => {
+                    // What the resolution records is read here, in the write
+                    // that resolves, so a confirmation and a manual patch share
+                    // one answer and the intent clears with the flip.
+                    let record =
+                        crate::execution::report_resolution::done_record_conn(conn, &id).await?;
+                    conn.execute(
+                        "UPDATE issues
+                         SET done_at = ?1, completed_at = ?2, progress = 'done',
+                             attention = 'none', status = 'done',
+                             done_artifact_uri = ?3, done_title = ?4, done_via = ?5,
+                             updated_at = ?6
+                         WHERE id = ?7 AND status IS NOT 'done'",
+                        params![
+                            now,
+                            now,
+                            record.artifact_uri.as_deref(),
+                            record.title.as_deref(),
+                            record.via.as_str(),
+                            now,
+                            id.as_str()
+                        ],
+                    )
+                    .await?
+                }
             };
             // Resolved now, every entry under the issue reads resolved by it.
             if resolved > 0 {
@@ -1173,6 +1214,7 @@ pub async fn resolve(
                     Resolution::Closed => {
                         cairn_db::stored_status::executions::IssueResolution::Closed
                     }
+                    Resolution::Done => cairn_db::stored_status::executions::IssueResolution::Done,
                 },
             )
             .await?;
@@ -1303,7 +1345,9 @@ pub async fn unresolve(db: &LocalDb, clock: &dyn Clock, id: &str) -> Result<(), 
             // reopen Failed work; tell that shared projection we already did so.
             conn.execute(
                 "UPDATE issues
-                 SET merged_at = NULL, closed_at = NULL, completed_at = NULL,
+                 SET merged_at = NULL, closed_at = NULL, done_at = NULL,
+                     done_artifact_uri = NULL, done_title = NULL, done_via = NULL,
+                     completed_at = NULL,
                      resolution_generation = resolution_generation + 1,
                      updated_at = ?1
                  WHERE id = ?2",

@@ -404,7 +404,8 @@ async fn node_row(
 ) -> DbResult<Option<NodeRow>> {
     let mut rows = conn
         .query(
-            "SELECT j.status, j.execution_id, j.recipe_node_id, j.handoff_followup_turn_id,
+            concat!(
+                "SELECT j.status, j.execution_id, j.recipe_node_id, j.handoff_followup_turn_id,
                     j.handoff_unwritten_at IS NOT NULL, j.issue_id, p.key, i.number, e.seq,
                     j.uri_segment
                FROM jobs j
@@ -414,7 +415,10 @@ async fn node_row(
               WHERE j.id = ?1
                 AND j.parent_job_id IS NULL
                 AND j.recipe_node_id IS NOT NULL
-                AND i.status NOT IN ('merged', 'closed')",
+                AND i.status NOT IN (",
+                cairn_db::resolved_issue_statuses_sql!(),
+                ")"
+            ),
             params![job_id],
         )
         .await?;

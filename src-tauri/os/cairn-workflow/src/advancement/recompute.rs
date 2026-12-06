@@ -591,7 +591,11 @@ pub async fn issue_is_terminal_conn(
 ) -> DbResult<bool> {
     let mut rows = conn
         .query(
-            "SELECT 1 FROM issues WHERE id = ?1 AND status IN ('merged', 'closed') LIMIT 1",
+            concat!(
+                "SELECT 1 FROM issues WHERE id = ?1 AND status IN (",
+                cairn_db::resolved_issue_statuses_sql!(),
+                ") LIMIT 1"
+            ),
             (issue_id,),
         )
         .await?;
@@ -2588,7 +2592,9 @@ fn sweep_execution_jobs(
         .map_err(|e| e.to_string())
     })?;
 
-    publish_outcome(runtime, execution_id, outcome, &settle_job_ids)
+    let changes = publish_outcome(runtime, execution_id, outcome, &settle_job_ids);
+    runtime.host.execution_swept(execution_id);
+    changes
 }
 
 /// Publish only after the owning transaction has committed all projections.

@@ -3732,7 +3732,10 @@ impl ChannelRouter {
         let Some((status, parent_thread)) = details else {
             return Ok(false);
         };
-        if matches!(status.as_str(), "complete" | "failed" | "merged" | "closed") {
+        if matches!(
+            status.as_str(),
+            "complete" | "failed" | "merged" | "closed" | "done"
+        ) {
             return Ok(false);
         }
         let parent_target = parent_thread
@@ -4911,7 +4914,7 @@ const QUESTION_GATES_SQL: &str = "SELECT p.id, p.questions, COALESCE(p.job_id, r
                 LEFT JOIN issues i ON i.id = COALESCE(j.issue_id, r.issue_id)
                WHERE p.response IS NULL
                  AND p.withdrawn_at IS NULL
-                 AND COALESCE(i.status, 'open') NOT IN ('merged', 'closed', 'failed')
+                 AND COALESCE(i.status, 'open') NOT IN ('merged', 'closed', 'done', 'failed')
                ORDER BY p.created_at DESC";
 
 async fn load_questions(db: &LocalDb) -> Result<Vec<Gate>, String> {
@@ -4999,7 +5002,7 @@ const PERMISSION_GATES_SQL: &str = "SELECT req.id, req.tool_name, req.tool_input
                 LEFT JOIN projects proj ON proj.id = i.project_id
                 LEFT JOIN executions e ON e.id = j.execution_id
                WHERE req.status = 'pending'
-                 AND COALESCE(i.status, 'open') NOT IN ('merged', 'closed', 'failed')
+                 AND COALESCE(i.status, 'open') NOT IN ('merged', 'closed', 'done', 'failed')
                ORDER BY req.created_at DESC";
 
 async fn load_permissions(db: &LocalDb) -> Result<Vec<Gate>, String> {

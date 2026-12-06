@@ -676,6 +676,7 @@ pub enum CancelCause {
     JobStopped,
     IssueMerged,
     IssueClosed,
+    IssueDone,
     /// The operator compacted the job's session. Ends the session's own work
     /// only; see [`CancelCause::ends_job_work_at`].
     OperatorCompact,
@@ -699,6 +700,7 @@ impl CancelCause {
             Self::JobStopped => "job stopped".into(),
             Self::IssueMerged => "its issue was merged".into(),
             Self::IssueClosed => "its issue was closed".into(),
+            Self::IssueDone => "its issue was resolved done".into(),
             Self::OperatorCompact => "the operator compacted the job".into(),
             Self::OperatorRetracted => "the operator cancelled this request".into(),
             Self::Superseded => "a newer request for the same answer replaced it".into(),

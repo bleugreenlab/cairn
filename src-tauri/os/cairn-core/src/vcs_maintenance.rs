@@ -1488,7 +1488,7 @@ impl BranchLifecycle {
 }
 
 fn is_resolution(status: &str) -> bool {
-    matches!(status, "merged" | "closed")
+    matches!(status, "merged" | "closed" | "done")
 }
 
 /// A finished agent branch, and the resolved issue whose teardown judgement
@@ -1571,7 +1571,7 @@ async fn finished_branches(
         let jobs = db
             .query_all(
                 "SELECT p.repo_path, j.branch, j.status, i.status,
-                        COALESCE(i.merged_at, i.closed_at, i.updated_at),
+                        COALESCE(i.merged_at, i.closed_at, i.done_at, i.updated_at),
                         j.id, j.project_id, j.issue_id
                  FROM jobs j
                  JOIN projects p ON p.id = j.project_id
@@ -1619,7 +1619,7 @@ async fn finished_branches(
                 "SELECT p.repo_path, m.source_branch, m.status, m.github_state,
                         m.github_pr_number IS NOT NULL,
                         COALESCE(m.merged_at, m.closed_at, m.updated_at),
-                        i.status, COALESCE(i.merged_at, i.closed_at, i.updated_at),
+                        i.status, COALESCE(i.merged_at, i.closed_at, i.done_at, i.updated_at),
                         m.project_id, m.issue_id
                  FROM merge_requests m
                  JOIN projects p ON p.id = m.project_id
@@ -1885,7 +1885,7 @@ async fn stranded_ref_resolution(orch: &Orchestrator, name: &str) -> StrandedOwn
     for db in orch.db.all_dbs().await {
         let row = db
             .query_opt(
-                "SELECT i.status, COALESCE(i.merged_at, i.closed_at)
+                "SELECT i.status, COALESCE(i.merged_at, i.closed_at, i.done_at)
                  FROM jobs j JOIN issues i ON i.id = j.issue_id
                  WHERE j.id = ?1",
                 params![job],

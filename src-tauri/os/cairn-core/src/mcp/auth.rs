@@ -568,6 +568,12 @@ mod tests {
             // module returns only the runner's payload. Its test names the
             // header only to assert it is sent.
             "src-tauri/src/commands/headlines.rs",
+            // Issue resolutions: a `done` that confirms a pending report is the
+            // operator's confirmation, so `update_issue_status` is a
+            // main-webview-only proxy shaped like the tenet one, forwarding its
+            // arguments unchanged through `runner_client::invoke_as_operator`.
+            // Its test names the header only to assert it is sent.
+            "src-tauri/src/commands/issues.rs",
             // Phone-approval enrollment and the human base-merge policy: both
             // commands route through `operator_target` before anything else,
             // so only the main webview reaches the local runner or a

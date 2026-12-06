@@ -75,7 +75,8 @@ pub async fn resolved_filing(
                 .query(
                     concat!(
                         "SELECT resolved_issue.id, resolved_issue.title,
-                            resolved_issue.merged_at IS NOT NULL, parent.number, t.name
+                            resolved_issue.merged_at IS NOT NULL, parent.number, t.name,
+                            resolved_issue.done_at IS NOT NULL
                      FROM issues resolved_issue
                      JOIN projects p ON p.id = resolved_issue.project_id
                      LEFT JOIN issues parent ON parent.id = resolved_issue.parent_issue_id
@@ -92,6 +93,7 @@ pub async fn resolved_filing(
             let id = row.text(0)?;
             let title = row.text(1)?;
             let merged = row.i64(2)? != 0;
+            let done = row.i64(5)? != 0;
             let parent = match (row.opt_i64(3)?, row.opt_text(4)?) {
                 (Some(number), _) => Some(cairn_uri::build_issue_uri(&key, number as i32)),
                 (_, Some(thread)) => Some(format!("cairn://p/{key}/{thread}")),
@@ -125,7 +127,15 @@ pub async fn resolved_filing(
             Ok(Some(ResolvedFiling {
                 title,
                 parent,
-                resolution: if merged { "merged" } else { "closed" },
+                // Done work landed nothing, so like closed work it continues
+                // from its branch head, which teardown keeps.
+                resolution: if merged {
+                    "merged"
+                } else if done {
+                    "done"
+                } else {
+                    "closed"
+                },
                 continuity,
                 start,
             }))

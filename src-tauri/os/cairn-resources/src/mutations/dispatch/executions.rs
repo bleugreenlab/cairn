@@ -42,6 +42,7 @@ pub(super) async fn dispatch(
     dry_run: bool,
     resource: &CairnResource,
 ) -> ResourceMutationResult<Option<String>> {
+    let mut adjustments = Vec::new();
     let summary = match (resource, item.mode) {
         (CairnResource::IssueExecutions { project, number }, ChangeMode::Append) => {
             let recipe = match item.payload.as_ref().and_then(|p| p.get("recipe")) {
@@ -89,12 +90,19 @@ pub(super) async fn dispatch(
                 None => None,
             };
             let overrides = parse_launch_overrides(index, item, item.payload.as_ref())?;
-            let after = parse_after_clauses(
+            let mut after = parse_after_clauses(
                 index,
                 item,
                 item.payload.as_ref().and_then(|p| p.get("after")),
                 "payload.after",
             )?;
+            adjustments =
+                cairn_core::internal::execution::gates::authoring::adjust_report_resolutions(
+                    orch,
+                    &mut after,
+                    "payload.after",
+                )
+                .await;
             // CAIRN-4665: the default is the issue's next ATTEMPT, which
             // supersedes whichever execution owns the issue now. A caller that
             // wants a second opinion running beside the canonical one must
@@ -213,7 +221,10 @@ pub(super) async fn dispatch(
                     format!("{}; starts from {}", outcome.uri, original.start),
                     "the original issue is resolved and was not reopened",
                 );
-                return Ok(Some(format!("{adjustment}\n{}", outcome.summary)));
+                return Ok(Some(cairn_common::adjustment::with_summary(
+                    format!("{adjustment}\n{}", outcome.summary),
+                    &adjustments,
+                )));
             }
             // A same-project thread filing work on an issue that hangs from
             // nothing adopts it, so the issue's attention (its plan gates, its
@@ -374,13 +385,24 @@ pub(super) async fn dispatch(
                 return Ok(Some(summary));
             }
 
-            if let Some(patch) = parse_gate_patch(index, item, payload)? {
+            if let Some(mut patch) = parse_gate_patch(index, item, payload)? {
+                if let executions::GatePatch::Replace(clauses) = &mut patch {
+                    adjustments = cairn_core::internal::execution::gates::authoring::adjust_report_resolutions(
+                        orch,
+                        clauses,
+                        "payload.after",
+                    )
+                    .await;
+                }
                 let summary = executions::patch_execution_gates(
                     orch, request, project, *number, *exec_seq, patch, dry_run,
                 )
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
-                return Ok(Some(summary));
+                return Ok(Some(cairn_common::adjustment::with_summary(
+                    summary,
+                    &adjustments,
+                )));
             }
 
             if payload.get("reevaluate").is_some() {
@@ -426,7 +448,10 @@ pub(super) async fn dispatch(
         }
         _ => return Ok(None),
     };
-    Ok(Some(summary))
+    Ok(Some(cairn_common::adjustment::with_summary(
+        summary,
+        &adjustments,
+    )))
 }
 
 /// Parse an `after` array of gate clause objects, refusing prose, malformed

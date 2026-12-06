@@ -51,7 +51,7 @@ pub async fn repair_false_completion(db: &crate::storage::LocalDb) -> DbResult<u
             let mut rows = conn
                 .query(
                     "SELECT i.id FROM issues i WHERE i.status = 'complete'
-               AND i.closed_at IS NULL AND i.merged_at IS NULL
+               AND i.closed_at IS NULL AND i.merged_at IS NULL AND i.done_at IS NULL
                AND EXISTS (SELECT 1 FROM executions e WHERE e.issue_id = i.id
                            AND e.lifecycle = 'superseded')",
                     (),
@@ -256,7 +256,8 @@ pub async fn recompute_execution_status_conn(
             conn,
             "SELECT (SELECT COUNT(*) FROM jobs WHERE execution_id = ?1 AND status = 'cancelled')
                   + (SELECT COUNT(*) FROM executions e JOIN issues i ON i.id = e.issue_id
-                     WHERE e.id = ?1 AND (i.closed_at IS NOT NULL OR i.merged_at IS NOT NULL))",
+                     WHERE e.id = ?1 AND (i.closed_at IS NOT NULL OR i.merged_at IS NOT NULL
+                                          OR i.done_at IS NOT NULL))",
             execution_id,
         )
         .await?
@@ -408,6 +409,7 @@ async fn recompute_issue_status_with_reopen_conn(
     let status = match progress {
         IssueProgress::Merged => "merged",
         IssueProgress::Closed => "closed",
+        IssueProgress::Done => "done",
         IssueProgress::Active if queue_state.as_deref() == Some("parked") => "parked",
         _ if attention.blocks_status_projection() => "waiting",
         IssueProgress::Active if queue_state.as_deref() == Some("queued") => "queued",
@@ -514,7 +516,7 @@ async fn recompute_issue_status_with_reopen_conn(
     }
     // The projection that moves the issue into or out of merged or closed
     // resolves or reopens its notification entries.
-    let resolves = |status: &str| matches!(status, "merged" | "closed");
+    let resolves = |status: &str| matches!(status, "merged" | "closed" | "done");
     let was_resolved = stored
         .as_ref()
         .is_some_and(|(stored_status, _, _)| resolves(stored_status));
@@ -566,7 +568,7 @@ async fn issue_progress_attention(
 ) -> DbResult<Option<(IssueProgress, IssueAttention, Option<String>)>> {
     let mut issue_rows = conn
         .query(
-            "SELECT merged_at, closed_at FROM issues WHERE id = ?1",
+            "SELECT merged_at, closed_at, done_at FROM issues WHERE id = ?1",
             (issue_id,),
         )
         .await?;
@@ -579,6 +581,8 @@ async fn issue_progress_attention(
         IssueProgress::Merged
     } else if issue_row.opt_i64(1)?.is_some() {
         IssueProgress::Closed
+    } else if issue_row.opt_i64(2)?.is_some() {
+        IssueProgress::Done
     } else {
         let mut rows = conn
             .query(

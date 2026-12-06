@@ -928,6 +928,7 @@ requirements:
                 PROFILE_ARTIFACT,
                 rendered.to_string(),
                 false,
+                false,
             )
             .await?;
             bind(orch, &binding, &stored.artifact_id).await?;
@@ -1058,6 +1059,7 @@ requirements:
                 PROFILE_ARTIFACT,
                 "{}".into(),
                 false,
+                false,
             )
             .await
             .unwrap()
@@ -1091,6 +1093,7 @@ requirements:
                 PROFILE_ARTIFACT,
                 PROFILE_ARTIFACT,
                 rendered.to_string(),
+                false,
                 false,
             )
             .await

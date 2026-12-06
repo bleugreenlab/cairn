@@ -114,8 +114,12 @@ async fn assert_stored_is_derived(db: &LocalDb, step: &str) {
     // Put the oracle's proxy back on the real resolution time so the
     // comparison still checks every other field exactly.
     db.execute(
-        "UPDATE issues SET updated_at = COALESCE(merged_at, closed_at, updated_at)
-          WHERE status IN ('merged', 'closed')",
+        concat!(
+            "UPDATE issues SET updated_at = COALESCE(merged_at, closed_at, done_at, updated_at)
+          WHERE status IN (",
+            cairn_db::resolved_issue_statuses_sql!(),
+            ")"
+        ),
         (),
     )
     .await

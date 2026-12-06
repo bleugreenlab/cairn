@@ -69,7 +69,7 @@ use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 /// one of these bears no `issue_resolution` value at all, which is why an
 /// omitted `resolution` field means "resolved, either way" rather than "any
 /// status whatsoever".
-pub(crate) const GATE_RESOLUTIONS: &[&str] = &["merged", "closed"];
+pub(crate) const GATE_RESOLUTIONS: &[&str] = &["merged", "closed", "done"];
 /// Pull-request states. `open` is not terminal; the other two are.
 pub(crate) const GATE_PR_STATES: &[&str] = &["open", "merged", "closed"];
 /// The verdicts a check observation can carry.
@@ -426,6 +426,7 @@ fn terminal_resolution(status: &IssueStatus) -> Option<&'static str> {
     match status {
         IssueStatus::Merged => Some("merged"),
         IssueStatus::Closed => Some("closed"),
+        IssueStatus::Done => Some("done"),
         _ => None,
     }
 }
@@ -494,6 +495,16 @@ impl GateFact for IssueResolutionFact {
             // A resolution is a one-way door: an issue that closed without
             // merging can never become merged, so a gate on `merged` will never
             // be satisfied and the filing thread should hear about it now.
+            // `done` is worded apart: the work succeeded, but as a report, so
+            // the waiter learns that no code landed rather than that it failed.
+            IssueResolutionState::Resolved {
+                matched: false,
+                actual: "done",
+            } => Some(format!(
+                "{uri} was resolved done with no code landed; a resolution is terminal, so it \
+                 can never become {}",
+                field_phrase(clause, "resolution", "resolved")
+            )),
             IssueResolutionState::Resolved {
                 matched: false,
                 actual,

@@ -139,7 +139,17 @@ pub(crate) async fn confirm_artifact(
         .write(|conn| {
             let (job_id, expected) = (job_id_owned.clone(), expected.clone());
             Box::pin(async move {
-                confirm_latest_artifact_conn(conn, &job_id, expected.as_deref()).await
+                let artifact =
+                    confirm_latest_artifact_conn(conn, &job_id, expected.as_deref()).await?;
+                // A report-ending recipe's terminal artifact resolves its issue
+                // done once confirmed; the intent commits with the confirmation.
+                crate::execution::report_resolution::note_confirmed_conn(
+                    conn,
+                    &artifact.id,
+                    crate::execution::report_resolution::DoneVia::Confirmation,
+                )
+                .await?;
+                Ok(artifact)
             })
         })
         .await

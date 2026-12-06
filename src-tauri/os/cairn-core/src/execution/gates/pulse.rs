@@ -302,6 +302,10 @@ async fn pass(orch: &Orchestrator, trigger: Trigger) {
     let pulse = &orch.sweep_pulse;
     pulse.pass_started(orch.services.clock.now());
     let started = Instant::now();
+    // A confirmed report whose execution finished on a path no sweep hook saw
+    // (or whose drain failed) resolves its issue done here, before the gates
+    // that wait on that resolution are evaluated.
+    crate::execution::report_resolution::drain_all(orch).await;
     let outcome = super::sweep::sweep(orch).await;
     let duration = started.elapsed();
     let summary = match outcome {

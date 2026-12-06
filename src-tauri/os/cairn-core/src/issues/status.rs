@@ -20,6 +20,9 @@ pub enum ResolutionActor {
     /// An agent/recipe via the MCP write path — refuse a `merged` resolution
     /// while a PR is open and name the real merge lever (CAIRN-2287).
     Agent,
+    /// Cairn itself, resolving on a fact it recorded: a report-ending recipe's
+    /// confirmed terminal artifact (`execution::report_resolution`).
+    System,
 }
 
 /// A job still live on an issue when a terminal resolution is requested.
@@ -113,7 +116,7 @@ impl StatusUpdate {
                 .map(|branch| format!("`{branch}`"))
                 .collect();
             lines.push(format!(
-                "Retiring in the background: {}. A branch other work still uses, or whose commits have not landed on a merged resolution, is kept.",
+                "Retiring in the background: {}. A branch other work still uses, or whose commits have not landed on a merged or done resolution, is kept.",
                 branches.join(", ")
             ));
         }
@@ -127,7 +130,8 @@ impl StatusUpdate {
 }
 
 /// Why a status update did not apply: an agent's `merged` resolution while a
-/// PR is open, a status that is not settable, live work that could not be
+/// PR is open, a `done` resolution while a PR is open or a report awaits its
+/// confirmation, a status that is not settable, live work that could not be
 /// stopped, or a storage failure. Live work alone never refuses a resolution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolutionRefusal {
@@ -164,7 +168,7 @@ pub async fn check_resolution(
 ) -> Result<(), ResolutionRefusal> {
     match status {
         // A resolution: keep checking below.
-        "merged" | "closed" => {}
+        "merged" | "closed" | "done" => {}
         // Unresolving is always allowed.
         "backlog" => return Ok(()),
         // Every other status is derived from execution state. This is checked
@@ -187,10 +191,34 @@ pub async fn check_resolution(
         }
     }
 
+    if status == "done" {
+        // `done` means nothing landed. With a PR open the work is code on its
+        // way to landing, and resolving done would orphan it: merge or close
+        // the PR instead.
+        if let Some((project_key, number)) = open_merge_request_for_issue(orch, id).await? {
+            return Err(ResolutionRefusal::Rejected(format!(
+                "Refusing to mark {project_key}/{number} done: it has an OPEN pull request, and `done` means the work succeeded without landing code. Merge the PR (which resolves the issue merged) or close it first."
+            )));
+        }
+        // A report still waiting on its gate is resolved by confirming it,
+        // which records the report as what resolved the issue. The write
+        // boundary carries that confirmation out for a caller who may confirm;
+        // a status patch that reaches here without it would bypass the gate.
+        let db = crud::owning_db_for_issue(&orch.db, id)
+            .await
+            .map_err(|error| error.to_string())?;
+        if let Some(report) = crate::execution::report_resolution::pending_report(&db, id).await? {
+            return Err(ResolutionRefusal::Rejected(format!(
+                "Refusing to mark this issue done: its report {} ({}) is waiting for confirmation. Confirm the artifact instead, and the confirmation resolves the issue done:\n  write({{changes:[{{target:\"{}\",mode:\"patch\",payload:{{confirmed:true}}}}]}})",
+                report.title, report.artifact_uri, report.artifact_uri
+            )));
+        }
+    }
+
     Ok(())
 }
 
-/// Record a status: resolve the issue (`merged`/`closed`) or reopen it
+/// Record a status: resolve the issue (`merged`/`closed`/`done`) or reopen it
 /// (`backlog`).
 ///
 /// A resolution proceeds on the first call even while work is live on the
@@ -204,7 +232,7 @@ pub async fn update_status(
     status: &str,
     actor: ResolutionActor,
 ) -> Result<StatusUpdate, ResolutionRefusal> {
-    let is_terminal_state = status == "merged" || status == "closed";
+    let is_terminal_state = matches!(status, "merged" | "closed" | "done");
 
     // Every refusal before anything is written comes from here.
     check_resolution(orch, id, status, actor).await?;
@@ -244,6 +272,12 @@ pub async fn update_status(
             )
             .await?
             .settled;
+        }
+        "done" => {
+            update.settled =
+                resolve_terminal(orch, &owning_db, id, Resolution::Done, StopFailure::Refuses)
+                    .await?
+                    .settled;
         }
         "backlog" => {
             crud::unresolve(&owning_db, &*orch.services.clock, id)
@@ -316,12 +350,14 @@ pub async fn update_status(
         let status_label = status.to_string();
         // A merged resolution recorded here did NOT run a fold (that is the PR
         // action's job), so teardown must preserve any branch whose commits have
-        // not landed — the KMCP data-loss guard (CAIRN-2287). A closed resolution
-        // is an explicit discard and deletes branches as before.
-        let reason = if status == "merged" {
-            crate::execution::teardown::TeardownReason::Merged
-        } else {
-            crate::execution::teardown::TeardownReason::Discarded
+        // not landed — the KMCP data-loss guard (CAIRN-2287). A done resolution
+        // keeps unlanded work the same way: report work often commits what it
+        // must not lose. A closed resolution is an explicit discard and deletes
+        // branches as before.
+        let reason = match status {
+            "merged" => crate::execution::teardown::TeardownReason::Merged,
+            "done" => crate::execution::teardown::TeardownReason::Done,
+            _ => crate::execution::teardown::TeardownReason::Discarded,
         };
         // Read before teardown starts so the reply can name what it was handed;
         // whether each branch actually goes is teardown's own decision.
@@ -853,12 +889,29 @@ async fn announce_resolution(
     if !ctx.status.is_terminal() {
         return;
     }
+    // A done issue's watchers learn what its work produced: the report, by
+    // title and address, ahead of what the resolution stopped.
+    let mut settlement = report.to_string();
+    if ctx.status == crate::models::IssueStatus::Done {
+        if let Ok(Some(issue)) = crud::get(db, issue_id).await {
+            let line = match (issue.done_title, issue.done_artifact_uri) {
+                (Some(title), Some(uri)) => format!("done: {title} ({uri})"),
+                (None, Some(uri)) => format!("done: {uri}"),
+                _ => "done: no confirmed report".to_string(),
+            };
+            settlement = if settlement.is_empty() {
+                line
+            } else {
+                format!("{line}\n{settlement}")
+            };
+        }
+    }
     orch.emit_attention_event(crate::orchestrator::AttentionEvent {
         issue_id: issue_id.to_string(),
         issue_uri: ctx.issue_uri(),
         fact: crate::orchestrator::AttentionFact::Resolved {
             final_status: ctx.status.clone(),
-            settlement: Some(report.to_string()),
+            settlement: Some(settlement),
         },
         attention: ctx.attention,
         status: ctx.status,
@@ -996,6 +1049,7 @@ async fn settle_work_left_on_closed_sessions(
             match resolution {
                 Resolution::Merged => crate::fleet::CancelCause::IssueMerged,
                 Resolution::Closed => crate::fleet::CancelCause::IssueClosed,
+                Resolution::Done => crate::fleet::CancelCause::IssueDone,
             },
         );
         if cancelled > 0 {
@@ -2094,6 +2148,7 @@ mod projection_tests {
             let reason = match resolution {
                 Resolution::Merged => "issue_merged",
                 Resolution::Closed => "issue_closed",
+                Resolution::Done => "issue_done",
             };
             for session in [
                 "s-builder",
@@ -2666,10 +2721,10 @@ mod projection_tests {
         .await
         .unwrap();
 
-            const AUDIT: &str = "SELECT p.id FROM attention_pushes p
+            const AUDIT: &str = concat!("SELECT p.id FROM attention_pushes p
             JOIN issues i ON p.key = 'review:cairn://p/' || (SELECT key FROM projects WHERE id = i.project_id) || '/' || i.number
-           WHERE p.delivered_event_id IS NULL AND p.retired_at IS NULL AND i.status IN ('merged', 'closed')
-           ORDER BY p.id";
+           WHERE p.delivered_event_id IS NULL AND p.retired_at IS NULL AND i.status IN (", cairn_db::resolved_issue_statuses_sql!(), ")
+           ORDER BY p.id");
             let selected = ids(&db, AUDIT).await;
             assert_eq!(selected, vec!["r-closed", "r-merged"]);
 

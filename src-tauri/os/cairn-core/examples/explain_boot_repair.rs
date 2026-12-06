@@ -36,10 +36,14 @@ const FIXED_WARM: &str = "SELECT j.id FROM jobs j WHERE j.status = 'running'
   AND (SELECT latest.state FROM turns latest WHERE latest.job_id = j.id
        ORDER BY latest.created_at DESC, latest.sequence DESC LIMIT 1) IN ('complete', 'failed')";
 
-const RESOLVED_ISSUE: &str = "SELECT j.id FROM jobs j
+const RESOLVED_ISSUE: &str = concat!(
+    "SELECT j.id FROM jobs j
   WHERE j.status IN ('running', 'pending', 'idle', 'blocked') AND j.thread_id IS NULL
-  AND EXISTS (SELECT 1 FROM issues i WHERE i.id = j.issue_id AND i.status IN ('merged', 'closed'))
-  AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.job_id = j.id AND r.status IN ('starting', 'live'))";
+  AND EXISTS (SELECT 1 FROM issues i WHERE i.id = j.issue_id AND i.status IN (",
+    cairn_db::resolved_issue_statuses_sql!(),
+    "))
+  AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.job_id = j.id AND r.status IN ('starting', 'live'))"
+);
 
 const PER_JOB: &str = "SELECT state, end_reason FROM turns WHERE job_id = ?1
     ORDER BY created_at DESC, sequence DESC LIMIT 1";

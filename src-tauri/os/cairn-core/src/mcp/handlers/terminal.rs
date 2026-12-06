@@ -1839,6 +1839,7 @@ pub(crate) async fn stop_terminal_for_resolution(
     let reason = match resolution {
         crate::transitions::Resolution::Merged => "issue resolved: merged",
         crate::transitions::Resolution::Closed => "issue resolved: closed",
+        crate::transitions::Resolution::Done => "issue resolved: done",
     };
     orch.db
         .local

@@ -999,9 +999,12 @@ async fn save_cursor(db: &LocalDb, at: Option<&Candidate>) -> Result<(), Stop> {
 /// An unevicted row packed before its reconstruction outcomes were recorded
 /// does not count: the walk re-packs it once, recording them, and a pack that
 /// recorded unverified reads is not re-selected by later passes.
-pub(crate) const CANDIDATES_SQL: &str = "SELECT DISTINCT i.completed_at, j.execution_id
+pub(crate) const CANDIDATES_SQL: &str = concat!(
+    "SELECT DISTINCT i.completed_at, j.execution_id
      FROM issues i JOIN jobs j ON j.issue_id = i.id
-     WHERE i.status IN ('merged', 'closed')
+     WHERE i.status IN (",
+    cairn_db::resolved_issue_statuses_sql!(),
+    ")
        AND i.completed_at IS NOT NULL
        AND i.completed_at < ?1
        AND (i.completed_at > ?2 OR (i.completed_at = ?2 AND j.execution_id > ?3))
@@ -1012,7 +1015,8 @@ pub(crate) const CANDIDATES_SQL: &str = "SELECT DISTINCT i.completed_at, j.execu
              AND ((t.resolved_at >= i.completed_at AND t.reconstruction_unverified IS NOT NULL)
                   OR t.evicted_at IS NOT NULL))
      ORDER BY i.completed_at ASC, j.execution_id ASC
-     LIMIT ?4";
+     LIMIT ?4"
+);
 
 async fn load_candidates(
     db: &LocalDb,

@@ -709,6 +709,13 @@ pub async fn write_artifact_change(
 
     let data_json = serde_json::to_string(&effective_payload)
         .map_err(|e| format!("Failed to serialize artifact: {e}"))?;
+    // An auto-confirmed handoff of the terminal artifact is its confirmation:
+    // on a report-ending recipe it resolves the issue done. Only a fresh create
+    // is a handoff; a living document or an undeclared name never is.
+    let report_handoff = confirmed
+        && !is_patch
+        && contract.addressed == AddressedArtifact::Terminal
+        && matches!(policy, ConfirmPolicy::Auto);
     let stored = store_artifact(
         orch,
         &job_id,
@@ -716,6 +723,7 @@ pub async fn write_artifact_change(
         &output_name,
         data_json,
         confirmed,
+        report_handoff,
     )
     .await?;
     if let Some((_, binding)) = &profile_render {
@@ -1031,7 +1039,16 @@ pub(crate) async fn capture_call_structured_output(
         .map_err(|e| format!("Failed to serialize captured structured output: {e}"))?;
 
     // A call has no review gate, so its captured artifact auto-confirms.
-    let stored = store_artifact(orch, &job_id, &output_name, &output_name, data_json, true).await?;
+    let stored = store_artifact(
+        orch,
+        &job_id,
+        &output_name,
+        &output_name,
+        data_json,
+        true,
+        false,
+    )
+    .await?;
 
     let artifact = crate::models::Artifact {
         id: stored.artifact_id.clone(),
@@ -1556,6 +1573,7 @@ pub(crate) async fn store_artifact(
     output_name: &str,
     data_json: String,
     confirmed: bool,
+    report_handoff: bool,
 ) -> Result<StoredArtifact, String> {
     let job_id = job_id.to_string();
     let artifact_type = artifact_type.to_string();
@@ -1569,7 +1587,7 @@ pub(crate) async fn store_artifact(
         let artifact_type = artifact_type.clone();
         let output_name = output_name.clone();
         Box::pin(async move {
-            insert_next_artifact_version(
+            let stored = insert_next_artifact_version(
                 conn,
                 &job_id,
                 &artifact_type,
@@ -1578,7 +1596,16 @@ pub(crate) async fn store_artifact(
                 confirmed,
                 written_at_commit.as_deref(),
             )
-            .await
+            .await?;
+            if report_handoff {
+                crate::execution::report_resolution::note_confirmed_conn(
+                    conn,
+                    &stored.artifact_id,
+                    crate::execution::report_resolution::DoneVia::Handoff,
+                )
+                .await?;
+            }
+            Ok(stored)
         })
     })
     .await
@@ -2272,7 +2299,7 @@ mod capture_tests {
 
         // A producer without a branch still writes, with explicit unknown provenance.
         let branchless =
-            super::store_artifact(&orch, "j-call", "notes", "notes", "{}".into(), true)
+            super::store_artifact(&orch, "j-call", "notes", "notes", "{}".into(), true, false)
                 .await
                 .unwrap();
         db.execute(
@@ -2281,7 +2308,7 @@ mod capture_tests {
         )
         .await
         .unwrap();
-        let v1 = super::store_artifact(&orch, "j-call", "plan", "plan", "{}".into(), false)
+        let v1 = super::store_artifact(&orch, "j-call", "plan", "plan", "{}".into(), false, false)
             .await
             .unwrap();
         db.execute(
@@ -2299,7 +2326,7 @@ mod capture_tests {
             false,
         ).await.unwrap();
         crate::jj::set_bookmark_at(&jj, &store, "producer", &checkout_head).unwrap();
-        let v2 = super::store_artifact(&orch, "j-call", "plan", "plan", "{}".into(), false)
+        let v2 = super::store_artifact(&orch, "j-call", "plan", "plan", "{}".into(), false, false)
             .await
             .unwrap();
         assert_eq!(
@@ -2354,9 +2381,10 @@ mod capture_tests {
         db.execute("UPDATE jobs SET branch = 'missing' WHERE id = 'j-call'", ())
             .await
             .unwrap();
-        let unknown = super::store_artifact(&orch, "j-call", "plan", "plan", "{}".into(), false)
-            .await
-            .unwrap();
+        let unknown =
+            super::store_artifact(&orch, "j-call", "plan", "plan", "{}".into(), false, false)
+                .await
+                .unwrap();
         assert_eq!(unknown.version, 4);
         let commit = db
             .query_opt_text(

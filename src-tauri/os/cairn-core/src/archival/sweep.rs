@@ -164,9 +164,12 @@ async fn load_candidates(
         None => (since, String::new()),
     };
     db.query_all(
-        "SELECT DISTINCT i.completed_at, j.execution_id
+        concat!(
+            "SELECT DISTINCT i.completed_at, j.execution_id
          FROM issues i JOIN jobs j ON j.issue_id = i.id
-         WHERE i.status IN ('merged', 'closed')
+         WHERE i.status IN (",
+            cairn_db::resolved_issue_statuses_sql!(),
+            ")
            AND i.completed_at IS NOT NULL
            AND i.completed_at >= ?1 AND i.completed_at < ?2
            AND (i.completed_at > ?3 OR (i.completed_at = ?3 AND j.execution_id > ?4))
@@ -176,7 +179,8 @@ async fn load_candidates(
                WHERE r.job_id = j.id
                  AND (e.storage_mode IS NULL OR e.storage_mode = 'full'))
          ORDER BY i.completed_at ASC, j.execution_id ASC
-         LIMIT ?5",
+         LIMIT ?5"
+        ),
         params![since, cutoff, after_at, after_execution, PAGE_SIZE],
         |row| Ok((row.i64(0)?, row.text(1)?)),
     )

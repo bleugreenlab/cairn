@@ -96,6 +96,10 @@ pub trait WorkflowHost: Send + Sync {
     ) -> Result<crate::models::decision::Decision, String>;
     fn lifecycle_message(&self, job_id: &str, run_id: Option<&str>, event: JobEvent);
     fn projection_changed(&self, execution_id: &str, outcome: &RecomputeOutcome);
+    /// `execution_id` was swept, whether or not any job's status moved: the
+    /// execution's own status may have changed (a non-job branch finishing
+    /// last completes it with no job edge). The default does nothing.
+    fn execution_swept(&self, _execution_id: &str) {}
     /// A condition evaluation row was stored, routed or blocked, and the
     /// owning issue (if any) re-projected.
     fn condition_evaluated(

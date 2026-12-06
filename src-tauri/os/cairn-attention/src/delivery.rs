@@ -324,7 +324,7 @@ async fn push_guard_holds_conn(
             let mut rows = conn
                 .query(
                     "SELECT status,
-                        CASE status WHEN 'merged' THEN merged_at WHEN 'closed' THEN closed_at
+                        CASE status WHEN 'merged' THEN merged_at WHEN 'closed' THEN closed_at WHEN 'done' THEN done_at
                             ELSE completed_at END,
                         resolution_generation, quiet_failure_generation
                      FROM issues WHERE id=?1",
@@ -477,6 +477,7 @@ async fn resolution_key(
     let column = match final_status {
         IssueStatus::Merged => "merged_at",
         IssueStatus::Closed => "closed_at",
+        IssueStatus::Done => "done_at",
         _ => "completed_at",
     };
     db.query_opt(

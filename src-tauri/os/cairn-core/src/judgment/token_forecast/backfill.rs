@@ -102,10 +102,14 @@ pub struct Candidate {
 /// first.
 pub async fn resolved_issue_ids(db: &LocalDb, floor: i64) -> DbResult<Vec<String>> {
     db.query_all(
-        "SELECT i.id FROM issues i
-         WHERE i.created_at >= ?1 AND i.status IN ('merged', 'closed')
+        concat!(
+            "SELECT i.id FROM issues i
+         WHERE i.created_at >= ?1 AND i.status IN (",
+            cairn_db::resolved_issue_statuses_sql!(),
+            ")
            AND EXISTS (SELECT 1 FROM executions e WHERE e.issue_id = i.id)
-         ORDER BY i.created_at, i.id",
+         ORDER BY i.created_at, i.id"
+        ),
         params![floor],
         |row| row.text(0),
     )

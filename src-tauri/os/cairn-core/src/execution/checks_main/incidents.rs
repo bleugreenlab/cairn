@@ -294,11 +294,11 @@ async fn existing_issue(
         (class, class)
     };
     let candidates = db.query_all(
-        "SELECT i.number,i.title,COALESCE(i.description,''),
+        concat!("SELECT i.number,i.title,COALESCE(i.description,''),
                 EXISTS(SELECT 1 FROM main_incidents m WHERE m.issue_id=i.id)
                 AND NOT EXISTS(SELECT 1 FROM main_incidents m WHERE m.issue_id=i.id AND m.class IN (?2,?3))
-         FROM issues i WHERE i.project_id=?1 AND i.status NOT IN ('closed','merged')
-           AND i.closed_at IS NULL AND i.merged_at IS NULL",
+         FROM issues i WHERE i.project_id=?1 AND i.status NOT IN (", cairn_db::resolved_issue_statuses_sql!(), ")
+           AND i.closed_at IS NULL AND i.merged_at IS NULL AND i.done_at IS NULL"),
         (project.to_string(), family_a.to_string(), family_b.to_string()),
         |r|Ok((r.i64(0)?,r.text(1)?,r.text(2)?,r.i64(3)?!=0)),
     ).await?;
@@ -307,14 +307,18 @@ async fn existing_issue(
     // letting either one (or a new issue) be chosen arbitrarily.
     let labelled = db
         .query_all(
-            "SELECT i.number FROM issues i
+            concat!(
+                "SELECT i.number FROM issues i
            JOIN projects p ON p.id=i.project_id
            JOIN issue_labels il ON il.issue_id=i.id
            JOIN labels l ON l.id=il.label_id AND l.workspace_id=p.workspace_id
           WHERE i.project_id=?1 AND l.name=?2
-            AND i.status NOT IN ('closed','merged')
-            AND i.closed_at IS NULL AND i.merged_at IS NULL
-          ORDER BY i.number",
+            AND i.status NOT IN (",
+                cairn_db::resolved_issue_statuses_sql!(),
+                ")
+            AND i.closed_at IS NULL AND i.merged_at IS NULL AND i.done_at IS NULL
+          ORDER BY i.number"
+            ),
             (project.to_string(), label.clone()),
             |r| r.i64(0),
         )

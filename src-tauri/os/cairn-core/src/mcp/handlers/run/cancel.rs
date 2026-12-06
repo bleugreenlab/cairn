@@ -476,11 +476,13 @@ pub(crate) async fn settle_owned_batches(
         let cause = match resolution {
             crate::transitions::Resolution::Merged => crate::fleet::CancelCause::IssueMerged,
             crate::transitions::Resolution::Closed => crate::fleet::CancelCause::IssueClosed,
+            crate::transitions::Resolution::Done => crate::fleet::CancelCause::IssueDone,
         };
         orch.fleet.cancel_request_with_cause(&id, cause);
         let by = match resolution {
             crate::transitions::Resolution::Merged => "issue resolution (merged)",
             crate::transitions::Resolution::Closed => "issue resolution (closed)",
+            crate::transitions::Resolution::Done => "issue resolution (done)",
         };
         // An unbound request is not proof that an earlier executor stopped.
         // Preserve its running row until that executor's report proves absence.

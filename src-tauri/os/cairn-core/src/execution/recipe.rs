@@ -1578,18 +1578,23 @@ async fn insert_issue_execution_atomic(
             // a fenced gated row names its successor's seq. A held filing
             // waits, unless its issue is already resolved: the resource
             // route refuses that filing, but not every path reaches it.
-            let (project_id, merged, closed) = {
+            let (project_id, merged, closed, done) = {
                 use crate::storage::RowExt;
                 let mut rows = conn
                     .query(
-                        "SELECT project_id, merged_at IS NOT NULL, closed_at IS NOT NULL
+                        "SELECT project_id, merged_at IS NOT NULL, closed_at IS NOT NULL, done_at IS NOT NULL
                            FROM issues WHERE id = ?1",
                         params![issue_id.as_str()],
                     )
                     .await?;
                 match rows.next().await? {
-                    Some(row) => (row.opt_text(0)?, row.i64(1)? != 0, row.i64(2)? != 0),
-                    None => (None, false, false),
+                    Some(row) => (
+                        row.opt_text(0)?,
+                        row.i64(1)? != 0,
+                        row.i64(2)? != 0,
+                        row.i64(3)? != 0,
+                    ),
+                    None => (None, false, false, false),
                 }
             };
             let project_id = project_id.as_deref();
@@ -1613,6 +1618,7 @@ async fn insert_issue_execution_atomic(
                 for (resolved, resolution) in [
                     (merged, IssueResolution::Merged),
                     (closed, IssueResolution::Closed),
+                    (done, IssueResolution::Done),
                 ] {
                     if resolved {
                         let _ = set_issue_resolved(conn, &issue_id, project_id, resolution).await?;

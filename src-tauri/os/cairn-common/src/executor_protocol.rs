@@ -10667,6 +10667,14 @@ pub struct LearnedResourceEstimate {
 /// the runner stops sending its paths. The new macOS Metal spawn default is
 /// likewise executor-local; an older executor retains its older spawn set.
 /// No wire shape or peer interpretation changes.
+///
+/// cairn/8251 does not move the number. Issues gain a third resolution, `done`,
+/// and with it the runner-side vocabulary that names it: `Resolution::Done`,
+/// `TurnEndReason::IssueDone`, the `issue_done` session-close reason and the
+/// `IssueDone` cancel cause. A cancel reaches the executor as the same request
+/// cancellation it was before, carrying only the cause's sentence as text; no
+/// field gains a value the executor parses, so an older executor reads every
+/// message exactly as it did.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 190;
 
 /// The version `build.rs` derived from the paragraphs above

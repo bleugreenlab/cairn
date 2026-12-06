@@ -216,7 +216,8 @@ async fn render_issue_parts(
         .query(
             "
             SELECT id, title, status, description, created_at, parent_issue_id, parent_thread_id,
-                   author_principal_json, appearance_snapshot_json
+                   author_principal_json, appearance_snapshot_json,
+                   done_at, done_artifact_uri, done_title
             FROM issues
             WHERE project_id = ?1 AND number = ?2
             LIMIT 1
@@ -238,6 +239,7 @@ async fn render_issue_parts(
         parent_issue_id,
         parent_thread_id,
         authorship,
+        done,
     ) = match issue_rows.next().await {
         Ok(Some(row)) => {
             let parsed: DbResult<_> = (|| {
@@ -254,6 +256,10 @@ async fn render_issue_parts(
                     row.opt_text(5)?,
                     row.opt_text(6)?,
                     authorship,
+                    {
+                        let (uri, title) = (row.opt_text(10)?, row.opt_text(11)?);
+                        row.opt_i64(9)?.map(|at| (at, uri, title))
+                    },
                 ))
             })();
             match parsed {
@@ -276,6 +282,18 @@ async fn render_issue_parts(
 
     let mut head = format!("# {}/{}: {}\n\n", project_key, number, title);
     head.push_str(&format!("Status: {} | Created: {}\n", status, created_date));
+    // A done issue names what resolved it: the report that was its work, or
+    // nothing when it was marked done by hand with no confirmed report.
+    if let Some((done_at, uri, title)) = &done {
+        let when =
+            cairn_core::internal::clock::date(*done_at).unwrap_or_else(|| "Unknown".to_string());
+        let what = match (title, uri) {
+            (Some(title), Some(uri)) => format!(" — {title} ({uri})"),
+            (None, Some(uri)) => format!(" — {uri}"),
+            _ => " — no confirmed report".to_string(),
+        };
+        head.push_str(&format!("Resolved: done {when}{what}\n"));
+    }
     let mut output = String::new();
     if !labels.is_empty() {
         output.push_str(&format!(

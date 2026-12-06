@@ -275,13 +275,16 @@ fn unowned_push_key(node_uri: &str) -> String {
 /// Every job that reads running on an open session of a canonical execution on
 /// an unresolved issue, with no live turn and no pending wait. Workflows are
 /// excluded: a workflow run is one-shot and its caller owns its outcome.
-const CANDIDATE_SQL: &str = "SELECT j.id, j.current_session_id, i.id, p.key, i.number, e.seq,
+const CANDIDATE_SQL: &str = concat!(
+    "SELECT j.id, j.current_session_id, i.id, p.key, i.number, e.seq,
             j.uri_segment, j.parent_job_id IS NULL
               AND (i.parent_issue_id IS NOT NULL OR i.parent_thread_id IS NOT NULL)
        FROM jobs j
        JOIN sessions s ON s.id = j.current_session_id AND s.status = 'open'
        JOIN executions e ON e.id = j.execution_id AND e.lifecycle = 'canonical'
-       JOIN issues i ON i.id = j.issue_id AND i.status NOT IN ('merged', 'closed', 'failed')
+       JOIN issues i ON i.id = j.issue_id AND i.status NOT IN (",
+    cairn_db::resolved_issue_statuses_sql!(),
+    ", 'failed')
        JOIN projects p ON p.id = i.project_id
       WHERE j.status = 'running'
         AND COALESCE(j.agent_config_id, '') != 'workflow'
@@ -292,7 +295,8 @@ const CANDIDATE_SQL: &str = "SELECT j.id, j.current_session_id, i.id, p.key, i.n
         AND NOT EXISTS (
           SELECT 1 FROM agent_waits w
            WHERE w.job_id = j.id AND w.state IN ('pending', 'resolving')
-        )";
+        )"
+);
 
 /// The job's latest work turn. A refused launch and an automatic retry that was claimed and abandoned before it started are not
 /// work turns: the last of these is instead the evidence that a dispatch for

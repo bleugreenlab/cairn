@@ -48,7 +48,7 @@ pub struct GateReason {
     /// A later launch on its issue fenced it.
     #[serde(default)]
     pub superseded: Option<Superseded>,
-    /// Its issue was merged or closed.
+    /// Its issue was merged, closed or resolved done.
     #[serde(default)]
     pub issue: Option<IssueResolved>,
     /// Someone withdrew it.
@@ -71,6 +71,8 @@ pub struct IssueResolved {
     pub merged: bool,
     #[serde(default)]
     pub closed: bool,
+    #[serde(default)]
+    pub done: bool,
 }
 
 /// Who withdrew it and when, from the withdrawal's audit row.
@@ -93,7 +95,9 @@ impl GateReason {
 
     fn ends_it(&self) -> bool {
         self.superseded.is_some()
-            || self.issue.is_some_and(|issue| issue.merged || issue.closed)
+            || self
+                .issue
+                .is_some_and(|issue| issue.merged || issue.closed || issue.done)
             || self.withdrawn.is_some()
     }
 
@@ -113,6 +117,7 @@ impl GateReason {
 pub enum IssueResolution {
     Merged,
     Closed,
+    Done,
 }
 
 /// Write both columns, only on change, and announce the project's issue list
@@ -209,7 +214,7 @@ async fn standing_on_issue(
     Ok(out)
 }
 
-/// The issue was merged or closed: none of its gated, unreleased executions
+/// The issue was merged, closed or resolved done: none of its gated, unreleased executions
 /// will ever start.
 pub async fn set_issue_resolved(
     conn: &TrackedConnection,
@@ -223,6 +228,7 @@ pub async fn set_issue_resolved(
         match resolution {
             IssueResolution::Merged => issue.merged = true,
             IssueResolution::Closed => issue.closed = true,
+            IssueResolution::Done => issue.done = true,
         }
         reason.issue = Some(issue);
         let (standing, json) = reason.stored();
