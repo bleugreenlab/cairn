@@ -513,7 +513,7 @@ pub(crate) const TASK_DESCRIPTION: KeySpec = KeySpec::new(
     KeyType::Str,
     "short title for what this task is",
 );
-pub(crate) const QUESTIONS: KeySpec = KeySpec::new("questions", KeyType::Array, "");
+pub(crate) const QUESTIONS: KeySpec = KeySpec::new("questions", KeyType::Array, "canonical nested form; a single flat question string with options, multiSelect and header is also accepted; string options become {label} with Adjusted");
 pub(crate) const ANSWER: KeySpec = KeySpec::new(
     "answer",
     KeyType::Any,

@@ -102,6 +102,14 @@ pub fn normalize_payload_keys(
     ) {
         strip_retired_agent_keys(payload, &location, &mut adjustments);
     }
+    if item.mode == ChangeMode::Append
+        && matches!(
+            kind,
+            ResourceKind::NodeQuestions | ResourceKind::TaskQuestions
+        )
+    {
+        normalize_question_shape(payload, &location, &mut adjustments)?;
+    }
     let Some(map) = payload.as_object_mut() else {
         return Ok(adjustments);
     };
@@ -212,6 +220,91 @@ pub fn normalize_payload_keys(
     } else {
         Err(format!("Unknown payload key(s) at {location}: {}. Accepted keys: {}. Example: {} Nothing was applied.",
             errors.join(", "), known.join(", "), specs[0].example))
+    }
+}
+
+/// Normalize the question envelope before spelling correction can mistake a
+/// singular question string for the plural questions array.
+fn normalize_question_shape(
+    payload: &mut serde_json::Value,
+    location: &str,
+    adjustments: &mut Vec<Adjustment>,
+) -> Result<(), String> {
+    use serde_json::{json, Value};
+    let Some(map) = payload.as_object_mut() else {
+        return Ok(());
+    };
+    if map.contains_key("question") && map.contains_key("questions") {
+        return Err(format!(
+            "{location}.question conflicts with {location}.questions; ambiguous which is meant; send only one"
+        ));
+    }
+    if map.contains_key("question") {
+        if !map["question"].is_string() {
+            return Err(format!("{location}.question must be a string"));
+        }
+        let mut question = serde_json::Map::new();
+        let mut moved = Vec::new();
+        for key in ["question", "options", "multiSelect", "header"] {
+            if let Some(value) = map.remove(key) {
+                question.insert(key.into(), value);
+                moved.push(key);
+            }
+        }
+        map.insert("questions".into(), json!([question]));
+        adjustments.push(Adjustment::new(
+            location,
+            format!("top-level {}", moved.join(", ")),
+            "`questions[0]`",
+            "a flat single question means one entry in questions",
+        ));
+    } else {
+        let orphaned: Vec<_> = ["options", "multiSelect", "header"]
+            .into_iter()
+            .filter(|key| map.contains_key(*key))
+            .collect();
+        if !orphaned.is_empty() {
+            return Err(format!(
+                "{location}: top-level {} requires a top-level question beside it; otherwise put it inside questions",
+                orphaned.join(", ")
+            ));
+        }
+    }
+    let Some(questions) = map.get_mut("questions").and_then(Value::as_array_mut) else {
+        return Ok(());
+    };
+    let mut errors = Vec::new();
+    for (index, question) in questions.iter_mut().enumerate() {
+        let Some(options) = question.get_mut("options").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let path = format!("{location}.questions[{index}].options");
+        let mut converted = false;
+        for (index, option) in options.iter_mut().enumerate() {
+            match option {
+                Value::String(label) => {
+                    *option = json!({"label": label});
+                    converted = true;
+                }
+                Value::Object(fields) if fields.get("label").is_some_and(Value::is_string) => {}
+                _ => errors.push(format!(
+                    "{path}[{index}] must be a string or an object with a string label"
+                )),
+            }
+        }
+        if converted {
+            adjustments.push(Adjustment::new(
+                path,
+                "bare-string options",
+                "`{label: <string>}`",
+                "an option string names its label",
+            ));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
     }
 }
 

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "camelCase")]
 pub struct QuestionOption {
     pub label: String,
+    #[serde(default)]
     pub description: String,
     /// The asker's recommendation, which an answer form preselects so that
     /// accepting it is one click. At most one per single-select question.

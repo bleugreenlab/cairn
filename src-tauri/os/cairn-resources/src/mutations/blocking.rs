@@ -1143,7 +1143,8 @@ mod non_blocking_question_tests {
                 &target,
                 "append",
                 serde_json::json!({
-                    "questions": [{"question": format!("Which plan for {segment}?"), "options": []}],
+                    "question": format!("Which plan for {segment}?"),
+                    "options": ["Plan A", "Plan B"],
                     "blocking": false,
                 }),
             )
@@ -1313,6 +1314,101 @@ mod non_blocking_question_tests {
                 "missing {expected:?} in {single}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn flat_and_nested_questions_store_the_same_form_and_report_adjustments() {
+        let (orch, db) = orch_with_db().await;
+        seed(&db).await;
+        seed_thread(&db).await;
+        let flat = serde_json::json!({
+            "blocking": false, "question": "Merge now?",
+            "context": "About cairn://p/prj/10", "moot_when": merged(10),
+            "options": ["Accept and merge", "Do not merge: explain"],
+            "header": "Merge", "multiSelect": false
+        });
+        let report = thread_ask(&orch, &db, flat).await;
+        let rendered = report.to_string();
+        assert!(rendered.contains("Adjusted:"), "{report}");
+        assert!(rendered.contains("flat single question"), "{report}");
+        assert_eq!(
+            rendered.matches("bare-string options").count(),
+            1,
+            "{report}"
+        );
+        assert_eq!(rendered.matches("Adjusted:").count(), 2, "{report}");
+        assert_eq!(prompt_count(&db).await, 1, "{report}");
+        let nested = serde_json::json!({
+            "blocking": false, "context": "About cairn://p/prj/10",
+            "moot_when": merged(10),
+            "questions": [{
+                "question": "Merge now?", "header": "Merge", "multiSelect": false,
+                "options": [
+                    {"label": "Accept and merge", "description": ""},
+                    {"label": "Do not merge: explain", "description": ""}
+                ]
+            }]
+        });
+        thread_ask(&orch, &db, nested.clone()).await;
+        let mut strings = nested;
+        strings["questions"][0]["options"] =
+            serde_json::json!(["Accept and merge", {"label": "Do not merge: explain"}]);
+        let report = thread_ask(&orch, &db, strings).await;
+        assert!(
+            report.to_string().contains("bare-string options"),
+            "{report}"
+        );
+        let stored = db
+            .query_all(
+                "SELECT questions FROM prompts WHERE job_id = 'j-th' ORDER BY uri_segment",
+                (),
+                |row| row.text(0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stored.len(), 3);
+        assert_eq!(stored[0], stored[1]);
+        assert_eq!(stored[1], stored[2]);
+    }
+
+    #[tokio::test]
+    async fn ambiguous_or_malformed_question_shapes_refuse_without_storing() {
+        let (orch, db) = orch_with_db().await;
+        seed(&db).await;
+        seed_thread(&db).await;
+        for (payload, expected) in [
+            (
+                serde_json::json!({"question": "Which?", "questions": []}),
+                vec!["question", "questions", "ambiguous"],
+            ),
+            (
+                serde_json::json!({"options": ["Yes"]}),
+                vec!["options", "requires a top-level question"],
+            ),
+            (
+                serde_json::json!({"question": "Which?", "options": [42, {}]}),
+                vec!["options[0]", "options[1]", "string label"],
+            ),
+            (
+                serde_json::json!({"questions": [{"question": "Which?", "options": [false]}]}),
+                vec!["options[0]", "string label"],
+            ),
+            (
+                serde_json::json!({"questions": [], "nonsense": 1, "unrecognized": 2}),
+                vec!["nonsense", "unrecognized", "Unknown payload key(s)"],
+            ),
+        ] {
+            let mut payload = payload;
+            payload["blocking"] = serde_json::json!(false);
+            let report = thread_ask(&orch, &db, payload).await;
+            for expected in expected {
+                assert!(
+                    report.to_string().contains(expected),
+                    "{expected}: {report}"
+                );
+            }
+        }
+        assert_eq!(prompt_count(&db).await, 0);
     }
 
     #[tokio::test]
