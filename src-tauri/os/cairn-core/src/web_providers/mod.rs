@@ -649,7 +649,10 @@ pub(crate) async fn mcp_call(
         return Ok(McpOutcome::NotConnected);
     };
     let key = crate::config::secrets::credential_key(&binding.server, None);
-    let brokered = entry.config.brokered(&key, &format!("{label} {noun}"))?;
+    let brokered = entry
+        .config
+        .brokered(&key, &format!("{label} {noun}"))
+        .await?;
     call_binding(gateway.as_ref(), &brokered, &key, provider, binding, inputs)
         .await
         .map(McpOutcome::Text)

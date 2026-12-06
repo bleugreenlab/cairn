@@ -31,6 +31,20 @@ pub const OPERATOR_SECRET_FILE: &str = "operator_auth_secret";
 /// (`cairn_sandbox::operator_credential`). See the `cairn-secret-store` crate.
 pub const SECRET_STORE_FILE: &str = "secrets.sealed";
 
+/// Every credential file a Cairn home holds. No agent process may read one
+/// (`cairn_sandbox::operator_credential`), and no secret import may read one
+/// into a slot (the desktop's `secret_slot` file import).
+///
+/// The sealed secret store is here although every value in it is sealed: its
+/// key on macOS is a keychain item whose access list a run's binaries cannot
+/// pass silently, and refusing the ciphertext too means a run holds neither
+/// half.
+pub const CREDENTIAL_FILES: [&str; 3] = [OPERATOR_SECRET_FILE, MCP_SECRET_FILE, SECRET_STORE_FILE];
+
+/// The name every Cairn home directly inside the OS user's home begins with:
+/// `~/.cairn`, `~/.cairn-dev`, every `~/.cairn-dev-<key>`.
+pub const HOME_FAMILY_PREFIX: &str = ".cairn";
+
 /// Where Linux keeps the secret store's data key for one mode (`dev`, `prod`):
 /// `$XDG_CONFIG_HOME/cairn/secret-store-{env}.key`, defaulting to
 /// `~/.config/cairn/`.

@@ -168,6 +168,19 @@ pub enum AuthorityPlace {
     /// an enrolled outside agent's grant names it: Cairn's own runs post
     /// messages under the authority of the run they are.
     Messages { workspace_id: String },
+    /// One secret slot the operator supplied on a `secret_slot` card. `Run` is
+    /// a consumer using its value. The place carries the slot's minted
+    /// reference as well as its name, so a slot deleted and recreated under
+    /// the same name is a different place, and no grant minted for the old
+    /// slot can match it. Only the supply transaction mints a grant here, and
+    /// only one bound by [`AuthorityConstraint::SlotBinding`] covers a request.
+    SecretSlot {
+        workspace_id: String,
+        slot_ref: String,
+        /// The scope's key: `ws` or `project:<id>`.
+        scope: String,
+        name: String,
+    },
 }
 
 /// What operation is performed at a place.
@@ -292,6 +305,18 @@ impl AuthorityScope {
             AuthorityPlace::Messages { workspace_id } => {
                 format!("workspace/{}/messages", shorthand_segment(workspace_id))
             }
+            AuthorityPlace::SecretSlot {
+                workspace_id,
+                slot_ref,
+                scope,
+                name,
+            } => format!(
+                "workspace/{}/secret-slot/{}/{}/{}",
+                shorthand_segment(workspace_id),
+                shorthand_segment(scope),
+                shorthand_segment(name),
+                shorthand_segment(slot_ref)
+            ),
         };
         format!("{place}:{}", self.action.as_str())
     }
@@ -311,6 +336,7 @@ impl AuthorityScope {
             AuthorityPlace::ExecutionQueue { .. } => "execution_queue",
             AuthorityPlace::BranchCatchUp { .. } => "branch_catch_up",
             AuthorityPlace::Messages { .. } => "messages",
+            AuthorityPlace::SecretSlot { .. } => "secret_slot",
         }
     }
 }
@@ -648,6 +674,38 @@ pub struct AuthorityFacts {
     /// without it, and its card carries the act as an [`ActBinding`] instead.
     #[serde(default, skip_serializing, deserialize_with = "discard_stored_act")]
     pub act: Option<ActDigest>,
+    /// The use of a secret slot this request makes, as the broker witnessed it
+    /// at the call site: which consumer is running, where it is sending, and
+    /// the generation it would read. Set on every `SecretSlot` request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secret_slot: Option<SlotUse>,
+}
+
+/// Which consumer uses a slot. A fact the broker witnesses from the entry
+/// point that is running, never a principal: the consumer is code inside the
+/// runner, and a principal that named itself at its own call site would prove
+/// nothing the entry point does not already prove.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SlotConsumer {
+    /// The storage backend's request signer.
+    StorageBackend,
+    /// One configured MCP server, by its credential key and the identity of
+    /// its authored configuration. Editing the server changes the identity.
+    McpServer {
+        canonical_name: String,
+        fingerprint: McpConfigFingerprint,
+    },
+}
+
+/// One use of a secret slot: the bound facts a [`AuthorityConstraint::SlotBinding`]
+/// compares against, all exact.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlotUse {
+    pub consumer: SlotConsumer,
+    pub audience: Option<crate::secret_slot::HttpOrigin>,
+    pub generation: u64,
 }
 
 /// A normalized authorization request: the resolved scope plus the concrete
@@ -692,6 +750,19 @@ impl AuthorityRequest {
     pub fn with_act(mut self, act: ActDigest) -> Self {
         self.facts.act = Some(act);
         self
+    }
+
+    /// Attach the slot use the broker witnessed.
+    pub fn with_slot_use(mut self, slot_use: SlotUse) -> Self {
+        self.facts.secret_slot = Some(slot_use);
+        self
+    }
+
+    /// Whether this request uses a secret slot, and therefore may only be
+    /// authorized by a grant bound to the consumer, audience and generation
+    /// the operator stored it for.
+    pub fn requires_slot_binding(&self) -> bool {
+        matches!(self.scope.place, AuthorityPlace::SecretSlot { .. })
     }
 
     /// The act this request performs, bound under a fresh salt, for the card
@@ -785,6 +856,14 @@ pub enum AuthorityConstraint {
     /// act in the same scope that happens to arrive first. Turn, session and
     /// standing grants mean "this kind of act" and do not carry it.
     ExactAct { digest: ActBinding },
+    /// Only this consumer, presenting to this audience, reading this
+    /// generation of the slot. Minted only by a `secret_slot` supply, from
+    /// what the card showed when the operator pressed Store.
+    SlotBinding {
+        consumer: SlotConsumer,
+        audience: Option<crate::secret_slot::HttpOrigin>,
+        generation: u64,
+    },
 }
 
 impl AuthorityConstraint {
@@ -823,7 +902,26 @@ impl AuthorityConstraint {
                 .act
                 .as_ref()
                 .is_some_and(|act| digest.names(act)),
+            AuthorityConstraint::SlotBinding {
+                consumer,
+                audience,
+                generation,
+            } => {
+                if !request.requires_slot_binding() {
+                    return true;
+                }
+                // A use the broker could not witness matches no binding.
+                request.facts.secret_slot.as_ref().is_some_and(|used| {
+                    used.consumer == *consumer
+                        && used.audience == *audience
+                        && used.generation == *generation
+                })
+            }
         }
+    }
+
+    fn is_slot_binding(&self) -> bool {
+        matches!(self, AuthorityConstraint::SlotBinding { .. })
     }
 
     fn is_mcp_config(&self) -> bool {
@@ -895,6 +993,14 @@ impl AuthorityConstraintSet {
         act: Option<&ActBinding>,
         lifetime: AuthorityLifetimeKind,
     ) -> Result<Self, String> {
+        // A slot grant is minted only by the supply that stored its value,
+        // never by an approval of a request.
+        if request.requires_slot_binding() {
+            return Err(
+                "a secret slot is bound only by the operator storing it on a secret_slot card"
+                    .to_string(),
+            );
+        }
         let mut constraints = vec![AuthorityConstraint::MutationModes {
             modes: vec![request.mutation],
         }];
@@ -979,6 +1085,16 @@ impl AuthorityConstraintSet {
         // its lifetime and however it was minted, was not an approval of this
         // one. The `ExactAct` constraint itself then requires the act to match.
         if request.requires_act_binding() && !self.binds_exact_act() {
+            return false;
+        }
+        // And for a secret slot: a grant that names no consumer, audience and
+        // generation, whoever minted it, authorizes no use of the value.
+        if request.requires_slot_binding()
+            && !self
+                .constraints
+                .iter()
+                .any(AuthorityConstraint::is_slot_binding)
+        {
             return false;
         }
         self.constraints
@@ -1437,6 +1553,10 @@ pub enum AuthorityReason {
     /// outlives the run that asked. Only the operator may start one, one exact
     /// act at a time (cairn/6097).
     MachineServiceSelection,
+    /// A consumer using a secret slot's value. Only the standing grant the
+    /// operator's supply minted, bound to that consumer, audience and
+    /// generation, allows it.
+    SecretSlotUse,
     /// Within the actor's established authority; no blast radius expansion.
     WithinExistingAuthority,
     /// Structurally invalid or an invariant violation. Approval cannot legalize
@@ -1460,6 +1580,7 @@ impl AuthorityReason {
             AuthorityReason::BranchCatchUpMode => "branch_catch_up_mode",
             AuthorityReason::ProjectLibraryTrust => "project_library_trust",
             AuthorityReason::MachineServiceSelection => "machine_service_selection",
+            AuthorityReason::SecretSlotUse => "secret_slot_use",
             AuthorityReason::WithinExistingAuthority => "within_existing_authority",
             AuthorityReason::StructurallyInvalid => "structurally_invalid",
         }
@@ -2543,5 +2664,174 @@ mod thread_constraint_tests {
         let mut run = shown.clone();
         run.scope.action = AuthorityAction::Run;
         assert!(!run.requires_act_binding());
+    }
+}
+
+#[cfg(test)]
+mod slot_binding_tests {
+    use super::*;
+    use crate::secret_slot::HttpOrigin;
+
+    fn place() -> AuthorityScope {
+        AuthorityScope::new(
+            AuthorityPlace::SecretSlot {
+                workspace_id: "default".into(),
+                slot_ref: format!("secret-store/sl_{}", "0a".repeat(16)),
+                scope: "ws".into(),
+                name: "s3.cairn".into(),
+            },
+            AuthorityAction::Run,
+        )
+    }
+
+    fn origin(raw: &str) -> Option<HttpOrigin> {
+        Some(HttpOrigin::parse(raw).unwrap())
+    }
+
+    fn using(
+        consumer: SlotConsumer,
+        audience: Option<HttpOrigin>,
+        generation: u64,
+    ) -> AuthorityRequest {
+        AuthorityRequest::new(place(), AuthorityMutation::Update, String::new()).with_slot_use(
+            SlotUse {
+                consumer,
+                audience,
+                generation,
+            },
+        )
+    }
+
+    fn bound() -> AuthorityConstraintSet {
+        AuthorityConstraintSet::new(vec![AuthorityConstraint::SlotBinding {
+            consumer: SlotConsumer::StorageBackend,
+            audience: origin("http://s3.bglab.lan:9000"),
+            generation: 1,
+        }])
+    }
+
+    #[test]
+    fn only_the_bound_consumer_audience_and_generation_are_covered() {
+        let set = bound();
+        assert!(set.covers(&using(
+            SlotConsumer::StorageBackend,
+            origin("http://s3.bglab.lan:9000"),
+            1
+        )));
+        let mcp = SlotConsumer::McpServer {
+            canonical_name: "s3".into(),
+            fingerprint: McpConfigFingerprint {
+                algorithm: "sha256".into(),
+                encoding_version: 1,
+                digest: "x".into(),
+            },
+        };
+        for refused in [
+            using(mcp, origin("http://s3.bglab.lan:9000"), 1),
+            using(
+                SlotConsumer::StorageBackend,
+                origin("http://s3.bglab.lan:9001"),
+                1,
+            ),
+            using(
+                SlotConsumer::StorageBackend,
+                origin("https://s3.bglab.lan:9000"),
+                1,
+            ),
+            using(SlotConsumer::StorageBackend, None, 1),
+            using(
+                SlotConsumer::StorageBackend,
+                origin("http://s3.bglab.lan:9000"),
+                2,
+            ),
+        ] {
+            assert!(!set.covers(&refused), "{refused:?}");
+        }
+        // A use the broker did not witness matches nothing.
+        assert!(!set.covers(&AuthorityRequest::new(
+            place(),
+            AuthorityMutation::Update,
+            String::new()
+        )));
+    }
+
+    #[test]
+    fn an_unbound_grant_covers_no_slot_use_and_an_approval_cannot_mint_one() {
+        let request = using(
+            SlotConsumer::StorageBackend,
+            origin("http://s3.bglab.lan:9000"),
+            1,
+        );
+        assert!(!AuthorityConstraintSet::default().covers(&request));
+        assert!(
+            !AuthorityConstraintSet::new(vec![AuthorityConstraint::MutationModes {
+                modes: vec![AuthorityMutation::Update]
+            }])
+            .covers(&request)
+        );
+        assert!(AuthorityConstraintSet::for_approval(
+            &request,
+            None,
+            AuthorityLifetimeKind::Standing
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_workspace_grant_is_never_read_as_slot_permission() {
+        let grant = AuthorityGrant {
+            id: "g".into(),
+            scope: AuthorityScope::new(
+                AuthorityPlace::Workspace {
+                    workspace_id: "default".into(),
+                },
+                AuthorityAction::Run,
+            ),
+            principal: AuthorityPrincipal::default(),
+            audience: AuthorityAudience::workspace("default"),
+            lifetime: AuthorityLifetime::Standing,
+            constraints: bound(),
+            provenance: AuthorityProvenance::default(),
+            created_at: 1,
+            expires_at: None,
+            consumed_at: None,
+            revoked_at: None,
+        };
+        let context = AuthorityContext {
+            audience: Some(AuthorityAudience::workspace("default")),
+            ..Default::default()
+        };
+        let request = using(
+            SlotConsumer::StorageBackend,
+            origin("http://s3.bglab.lan:9000"),
+            1,
+        );
+        assert_eq!(
+            grant.check(&request, &context, 2),
+            Err(GrantMismatch::Scope)
+        );
+        // The same grant at the slot's own place does cover it.
+        let at_place = AuthorityGrant {
+            scope: place(),
+            ..grant
+        };
+        assert!(at_place.matches(&request, &context, 2));
+        // A slot whose reference changed (deleted and recreated) is another place.
+        let recreated = AuthorityRequest {
+            scope: AuthorityScope::new(
+                AuthorityPlace::SecretSlot {
+                    workspace_id: "default".into(),
+                    slot_ref: format!("secret-store/sl_{}", "0b".repeat(16)),
+                    scope: "ws".into(),
+                    name: "s3.cairn".into(),
+                },
+                AuthorityAction::Run,
+            ),
+            ..request
+        };
+        assert_eq!(
+            at_place.check(&recreated, &context, 2),
+            Err(GrantMismatch::Scope)
+        );
     }
 }

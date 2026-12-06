@@ -61,8 +61,11 @@ pub(crate) fn request_changed(request_id: &str) {
 /// kinds whose outcome is a wake, not an answer.
 pub(crate) fn wait_requested(payload: &Value) -> Result<bool, String> {
     match payload.get("wait") {
-        None => Ok(payload.get("kind").and_then(Value::as_str)
-            == Some(RequestKind::FencedCommand.as_str())),
+        None => Ok(matches!(
+            payload.get("kind").and_then(Value::as_str),
+            Some(kind) if kind == RequestKind::FencedCommand.as_str()
+                || kind == RequestKind::SecretSlot.as_str()
+        )),
         Some(Value::Bool(wait)) => Ok(*wait),
         Some(other) => Err(format!(
             "Invalid request filing: `wait` must be true or false (whether this call holds for the request's outcome), not {other}"
@@ -90,8 +93,10 @@ pub fn split_filing(payload: &Value) -> Result<ParsedFiling, String> {
     if let Some(object) = filing.as_object_mut() {
         object.remove("wait");
     }
-    let adjustments = super::fenced_command::lift_filing(&mut filing)
+    let mut adjustments = super::fenced_command::lift_filing(&mut filing)
         .map_err(|error| format!("Invalid request filing: {error}"))?;
+    // A value-shaped filing is refused in exactly the one sentence.
+    adjustments.extend(cairn_common::secret_slot::lift_filing(&mut filing)?);
     let input = serde_json::from_value(filing)
         .map_err(|error| format!("Invalid request filing: {error}"))?;
     Ok(ParsedFiling {
@@ -391,6 +396,13 @@ pub(crate) fn render_outcome(request: &OperatorRequest) -> String {
     };
     let report = attempt.report.as_ref().or(request.report.as_ref());
     let evidence = report.and_then(|report| report.get("evidence"));
+    if request.kind == RequestKind::SecretSlot {
+        if let Some(presence) = evidence.cloned().and_then(|evidence| {
+            serde_json::from_value::<cairn_common::secret_slot::SecretSlotPresence>(evidence).ok()
+        }) {
+            return super::secret_slot::render_presence(&presence);
+        }
+    }
     let fenced = (request.kind == RequestKind::FencedCommand)
         .then(|| {
             evidence
@@ -639,6 +651,7 @@ pub mod testing {
             drain: None,
             fenced_command: None,
             chained_from: None,
+            secret_slot: None,
             operator: principal.clone(),
             appearance: AppearanceSnapshot::new(principal, evidence, vec![], None).unwrap(),
             accepted_at: 1,

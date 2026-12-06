@@ -618,6 +618,13 @@ mod tests {
             // in JavaScript arguments or the returned runner payload. Tests use
             // throwaway credentials to verify that header and exact payload.
             "src-tauri/src/commands/requests.rs",
+            // Secret slot supply: the same native proxy shape as `requests.rs`.
+            // It forwards through `runner_client::invoke_as_operator` after its
+            // own device-owner check, so the credential travels only in the
+            // operator header, never in the webview's arguments, the returned
+            // payload, a log line or a spawn environment. It runs in the
+            // desktop process, outside every agent process tree.
+            "src-tauri/src/commands/secret_slot.rs",
             // Served-API client revocation (Settings -> Served API): the same
             // shape as `grants.rs`. Routed through `operator_target` with no
             // peer, it names only `invoke_as_operator`, forwards the client id

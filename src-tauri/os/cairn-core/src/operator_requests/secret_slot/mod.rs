@@ -1,0 +1,837 @@
+//! `secret_slot`: an agent asks for a named secret; the operator supplies it on
+//! the card, typed or read from a host file by the desktop, and binds it to one
+//! consumer and audience.
+//!
+//! # Why this kind has its own answer path
+//!
+//! The generic accept persists what it accepts immutably, in the attempt's
+//! acceptance and the authorization journal. A value must reach neither, so a
+//! `secret_slot` card is never accepted through it (storage refuses the kind
+//! there). It is answered by [`supply`], which the desktop reaches through its
+//! own operator invoke after a device-owner check: the values go to the
+//! sealed secret store, and one transaction then records the slot, rotates its
+//! grant and settles the request with a presence report.
+//!
+//! # What binds
+//!
+//! The binding is whatever the card showed when the operator pressed Store:
+//! the scope, consumer and audience, which the agent may pre-fill and the
+//! operator may edit. The agent's filing is kept only as the requester's
+//! assertion. The grant minted from the binding is the only thing that lets a
+//! consumer use the value ([`crate::security::broker::slot`]).
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use cairn_common::authorization::{
+    ActBinding, ActDigest, AuthorityAction, AuthorityAudience, AuthorityConstraint,
+    AuthorityConstraintSet, AuthorityGrant, AuthorityLifetime, AuthorityPlace, AuthorityPrincipal,
+    AuthorityProvenance, AuthorityScope, SlotConsumer,
+};
+use cairn_common::identity::{AppearanceSnapshot, PrincipalRef};
+use cairn_common::requests::{
+    ActorFacts, OperatorRequest, RequestAcceptance, RequestKind, RequestState, SecretSlotAcceptance,
+};
+use cairn_common::secret_slot::{
+    HttpOrigin, SecretSlotBinding, SecretSlotFacts, SecretSlotPresence, SecretSlotSpec,
+    SecretSlotTarget, SlotConsumerSpec, SlotMcpFacts, SlotScope, SlotSource,
+};
+use cairn_db::storage::secret_slots::{self, SecretSlotRow};
+use serde_json::Value;
+use zeroize::Zeroizing;
+
+use super::registry::{ConsumerReport, ExecutorTarget};
+use super::AcceptedRequestContext;
+use crate::authorization::WORKSPACE_ID;
+use crate::config::mcp_servers::McpServerConfig;
+use crate::orchestrator::Orchestrator;
+
+pub(crate) const KIND: &str = cairn_common::secret_slot::KIND;
+pub(crate) const ACTOR: &str = "security.secret_slot";
+
+/// How long startup registration of stored slots may take before it is
+/// abandoned (cairn/6176): it runs beside startup, never on its path.
+const STARTUP_REGISTRATION_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The runner component for `secret_slot`. It publishes card facts; it never
+/// accepts or dispatches, because the kind is answered only by [`supply`].
+pub(crate) struct SecretSlotConsumer;
+
+/// Register the consumer, give the broker its grant store, and register every
+/// stored slot's values for scrubbing in the background.
+pub(crate) fn install(orch: &Orchestrator) -> Result<(), String> {
+    orch.operator_requests
+        .register(Arc::new(SecretSlotConsumer))?;
+    crate::security::broker::slot::install(orch.db.local.clone());
+    let db = orch.db.local.clone();
+    cairn_common::task::spawn(async move {
+        match tokio::time::timeout(
+            STARTUP_REGISTRATION_DEADLINE,
+            crate::security::broker::slot::register_stored(&db),
+        )
+        .await
+        {
+            Ok(count) => log::debug!("registered {count} stored secret slot fields"),
+            Err(_) => log::warn!("stored secret slot registration passed its deadline"),
+        }
+    });
+    Ok(())
+}
+
+/// Parse and check a filing's structured target: its spec's shape, and the
+/// consumer and audience against live configuration. The audience is stored
+/// in its canonical form.
+pub(crate) async fn freeze(
+    orch: &Orchestrator,
+    target: Option<&Value>,
+) -> Result<SecretSlotTarget, String> {
+    let target = target.ok_or("secret_slot requires `slot`")?;
+    let mut target: SecretSlotTarget = serde_json::from_value(target.clone())
+        .map_err(|error| format!("Invalid secret_slot filing: {error}"))?;
+    target.slot.validate()?;
+    let binding = SecretSlotBinding {
+        scope: target.slot.scope.clone(),
+        consumer: target.slot.consumer.clone(),
+        audience: target.slot.audience.clone(),
+    };
+    let (_, audience, _) = bind(orch, &binding, &target.slot.name).await?;
+    target.slot.audience = audience.map(|origin| origin.to_string());
+    if let Some(import) = &target.suggested_import {
+        if import.path.trim().is_empty() || import.path.len() > 4096 {
+            return Err("suggestedImport.path is a host path of at most 4096 bytes".into());
+        }
+        for (field, key) in &import.map {
+            if !target.slot.fields.iter().any(|known| known.name == *field) {
+                return Err(format!("suggestedImport.map names no field `{field}`"));
+            }
+            if key.trim().is_empty() || key.len() > 256 {
+                return Err(format!("suggestedImport.map gives `{field}` no env key"));
+            }
+        }
+    }
+    Ok(target)
+}
+
+/// The repository path of a project, by id.
+async fn project_path(orch: &Orchestrator, project_id: &str) -> Result<std::path::PathBuf, String> {
+    for db in orch.db.all_dbs().await {
+        let found = db
+            .query_opt(
+                "SELECT repo_path FROM projects WHERE id=?1".to_string(),
+                (project_id.to_string(),),
+                |row| crate::storage::RowExt::text(row, 0),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        if let Some(path) = found {
+            return Ok(std::path::PathBuf::from(path));
+        }
+    }
+    Err(format!("No project {project_id} exists on this install"))
+}
+
+/// The MCP server a consumer names, with the credential key it resolves under:
+/// a workspace server for a workspace slot, the project's own for a project
+/// slot.
+async fn mcp_server(
+    orch: &Orchestrator,
+    scope: &SlotScope,
+    server: &str,
+) -> Result<(String, McpServerConfig), String> {
+    use crate::config::mcp_servers;
+    use crate::config::secrets::credential_key;
+    match scope {
+        SlotScope::Workspace => mcp_servers::load_workspace_mcp_servers(&orch.config_dir)
+            .remove(server)
+            .map(|config| (credential_key(server, None), config))
+            .ok_or_else(|| format!("No workspace MCP server is named `{server}`")),
+        SlotScope::Project { project_id } => {
+            let path = project_path(orch, project_id).await?;
+            mcp_servers::load_project_mcp_servers(&path)
+                .remove(server)
+                .map(|config| (credential_key(server, Some(&path)), config))
+                .ok_or_else(|| {
+                    format!("Project {project_id} configures no MCP server named `{server}`")
+                })
+        }
+    }
+}
+
+/// Resolve a binding to the consumer and canonical audience a grant binds,
+/// checking the audience against what the consumer actually reaches: required
+/// for the storage backend, the remote origin for an MCP server, none for a
+/// local one.
+async fn bind(
+    orch: &Orchestrator,
+    binding: &SecretSlotBinding,
+    slot_name: &str,
+) -> Result<(SlotConsumer, Option<HttpOrigin>, Option<SlotMcpFacts>), String> {
+    let given = binding
+        .audience
+        .as_deref()
+        .filter(|audience| !audience.trim().is_empty())
+        .map(HttpOrigin::parse)
+        .transpose()?;
+    match &binding.consumer {
+        SlotConsumerSpec::StorageBackend => {
+            let audience = given.ok_or(
+                "A storage_backend consumer names its audience, the origin it signs for (http://host:port)",
+            )?;
+            Ok((SlotConsumer::StorageBackend, Some(audience), None))
+        }
+        SlotConsumerSpec::McpServer { server } => {
+            let (credential_key, authored) = mcp_server(orch, &binding.scope, server).await?;
+            let derived = crate::security::broker::slot::mcp_audience(&authored)?;
+            match (&derived, &given) {
+                (None, Some(_)) => {
+                    return Err(format!(
+                        "MCP server `{server}` runs locally, so a slot bound to it has no audience"
+                    ))
+                }
+                (Some(derived), Some(given)) if derived != given => {
+                    return Err(format!(
+                        "MCP server `{server}` reaches {derived}, not {given}"
+                    ))
+                }
+                _ => {}
+            }
+            let consumer = crate::security::broker::slot::mcp_consumer(&credential_key, &authored);
+            let (fingerprint, digest) = match &consumer {
+                SlotConsumer::McpServer { fingerprint, .. } => {
+                    (fingerprint.short(), fingerprint.digest.clone())
+                }
+                SlotConsumer::StorageBackend => (String::new(), String::new()),
+            };
+            let facts = SlotMcpFacts {
+                server: server.clone(),
+                transport: authored.transport.clone(),
+                fingerprint,
+                origin: derived.as_ref().map(ToString::to_string),
+                digest,
+                runs: derived.is_none().then(|| runs(&authored, slot_name)),
+            };
+            Ok((consumer, derived, Some(facts)))
+        }
+    }
+}
+
+/// What a local MCP server runs, read from its authored configuration: the
+/// bytes its configuration digest covers, never a resolved value.
+fn runs(authored: &McpServerConfig, slot_name: &str) -> cairn_common::secret_slot::SlotMcpRuns {
+    let references = |value: &str| {
+        value.contains(&format!("${{slot:{slot_name}/"))
+            || value.contains(&format!("${{slot:project/{slot_name}/"))
+    };
+    let mut slot_env = Vec::new();
+    let mut other_env = Vec::new();
+    for (name, value) in &authored.env {
+        if references(value) {
+            slot_env.push(name.clone());
+        } else {
+            other_env.push(name.clone());
+        }
+    }
+    slot_env.sort();
+    other_env.sort();
+    cairn_common::secret_slot::SlotMcpRuns {
+        program: authored.command.clone().unwrap_or_default(),
+        args: authored.args.clone(),
+        cwd: authored.cwd.clone(),
+        slot_env,
+        other_env,
+    }
+}
+
+/// The coalescing key: one open card per slot.
+pub(crate) fn coalescing_key(spec: &SecretSlotSpec) -> String {
+    format!("{KIND}:{}:{}", spec.scope.key(), spec.name)
+}
+
+/// The request's target identity: the slot's scope and name.
+pub(crate) fn target_identity(spec: &SecretSlotSpec) -> String {
+    format!("{}/{}", spec.scope.key(), spec.name)
+}
+
+/// A filled slot: the store holds it under the reference its row records, and
+/// a live grant binds the generation the store holds now. A store write that
+/// outran its transaction, or a revoked or expired grant, is not filled, so
+/// the next filing offers the card again.
+pub(crate) struct Filled {
+    row: SecretSlotRow,
+    meta: cairn_secret_store::SlotMeta,
+    consumer: SlotConsumer,
+    audience: Option<HttpOrigin>,
+}
+
+/// Whether the slot `name` in `scope` is filled. A store that cannot answer is
+/// an error, never "not filled".
+pub(crate) async fn filled(
+    orch: &Orchestrator,
+    scope: &SlotScope,
+    name: &str,
+) -> Result<Option<Filled>, String> {
+    let Some(row) = secret_slots::get_slot(&orch.db.local, WORKSPACE_ID, scope, name)
+        .await
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
+    let Some(meta) = crate::security::broker::slot::stored(scope, name)?
+        .filter(|meta| meta.slot_ref.as_str() == row.slot_ref)
+    else {
+        return Ok(None);
+    };
+    let Some(grant) = crate::authorization::get_grant(&orch.db.local, &row.grant_id)
+        .await?
+        .filter(|grant| !grant.is_spent(chrono::Utc::now().timestamp()))
+    else {
+        return Ok(None);
+    };
+    let binding =
+        grant
+            .constraints
+            .constraints
+            .into_iter()
+            .find_map(|constraint| match constraint {
+                AuthorityConstraint::SlotBinding {
+                    consumer,
+                    audience,
+                    generation,
+                } => Some((consumer, audience, generation)),
+                _ => None,
+            });
+    Ok(match binding {
+        Some((consumer, audience, generation)) if generation == meta.generation => Some(Filled {
+            row,
+            meta,
+            consumer,
+            audience,
+        }),
+        _ => None,
+    })
+}
+
+/// What the card and the resume text show of a slot: its row's spec, the
+/// store's generation, label and supply time, and the grant's binding.
+fn presence_of(
+    row: &SecretSlotRow,
+    meta: &cairn_secret_store::SlotMeta,
+    consumer: &SlotConsumer,
+    audience: Option<&HttpOrigin>,
+) -> SecretSlotPresence {
+    SecretSlotPresence {
+        slot_ref: row.slot_ref.clone(),
+        name: row.name.clone(),
+        scope: row.scope.clone(),
+        label: meta.label.clone(),
+        fields: row.fields.iter().map(|field| field.name.clone()).collect(),
+        generation: meta.generation,
+        set_at: meta.provenance.supplied_at,
+        consumer: match consumer {
+            SlotConsumer::StorageBackend => SlotConsumerSpec::StorageBackend,
+            SlotConsumer::McpServer { canonical_name, .. } => SlotConsumerSpec::McpServer {
+                server: canonical_name
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(canonical_name)
+                    .to_string(),
+            },
+        },
+        audience: audience.map(ToString::to_string),
+    }
+}
+
+fn presence(filled: &Filled) -> SecretSlotPresence {
+    presence_of(
+        &filled.row,
+        &filled.meta,
+        &filled.consumer,
+        filled.audience.as_ref(),
+    )
+}
+
+/// The filled slot a filing is already answered by: same spec, same binding,
+/// no rotation asked. Its last supply's request carries the presence report.
+pub(crate) async fn already_filled(
+    orch: &Orchestrator,
+    target: &SecretSlotTarget,
+) -> Result<Option<String>, String> {
+    if target.rotate {
+        return Ok(None);
+    }
+    let spec = &target.slot;
+    let Some(filled) = filled(orch, &spec.scope, &spec.name).await? else {
+        return Ok(None);
+    };
+    let binding = SecretSlotBinding {
+        scope: spec.scope.clone(),
+        consumer: spec.consumer.clone(),
+        audience: spec.audience.clone(),
+    };
+    let (consumer, audience, _) = bind(orch, &binding, &spec.name).await?;
+    let same = filled.row.fields == spec.fields
+        && filled.meta.label == spec.label
+        && filled.consumer == consumer
+        && filled.audience == audience;
+    Ok(same.then_some(filled.row.request_id))
+}
+
+fn spec_of(request: &OperatorRequest) -> Result<SecretSlotTarget, String> {
+    let contribution = request
+        .requesters
+        .iter()
+        .find(|asker| asker.active)
+        .or(request.requesters.first())
+        .ok_or("The request has no requester")?;
+    serde_json::from_value(contribution.normalized_target["slot"].clone())
+        .map_err(|error| format!("The request's slot is unreadable: {error}"))
+}
+
+/// The digest an acceptance's binding names: the slot, its reference and
+/// generation, and the consumer and audience bound.
+fn act_digest(acceptance: &SecretSlotAcceptance) -> ActDigest {
+    ActDigest::of(KIND, |encoder| {
+        encoder.field("name", &acceptance.name);
+        encoder.field("scope", &acceptance.scope.key());
+        encoder.field("slot_ref", &acceptance.slot_ref);
+        encoder.field("generation", &acceptance.generation.to_string());
+        encoder.field(
+            "consumer",
+            &serde_json::to_string(&acceptance.consumer).unwrap_or_default(),
+        );
+        encoder.field(
+            "audience",
+            &acceptance
+                .audience
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default(),
+        );
+        encoder.sequence("fields", &acceptance.fields);
+    })
+}
+
+/// The operator's answer to a `secret_slot` card.
+pub struct Supply {
+    pub id: String,
+    pub revision: i64,
+    pub facts_version: i64,
+    pub binding: SecretSlotBinding,
+    pub source: SlotSource,
+    /// The file the desktop read at the press, in file mode.
+    pub source_path: Option<String>,
+    /// Field name to value. Never logged, serialized or stored outside the
+    /// credential store.
+    pub values: BTreeMap<String, Zeroizing<String>>,
+}
+
+/// One lock per destination slot (scope and name), held by a supply from its
+/// fresh read of the card and the slot through the store write and the
+/// database commit. Without it two supplies that both read generation N would
+/// both write N+1, and the loser's values could overwrite the winner's under
+/// the winner's grant. Every supply runs in this runner process, so an
+/// in-process lock covers them all, whichever card they came from.
+fn supply_lock(scope: &SlotScope, name: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    LOCKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .entry(format!("{}/{name}", scope.key()))
+        .or_default()
+        .clone()
+}
+
+/// Store the values the operator supplied, bind the slot to what the card
+/// showed, and settle the request with a presence report.
+pub async fn supply(
+    orch: &Orchestrator,
+    input: Supply,
+    principal: &PrincipalRef,
+    appearance: &AppearanceSnapshot,
+) -> Result<OperatorRequest, String> {
+    super::validate_operator(principal, appearance)?;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    super::meets_policy(RequestKind::SecretSlot, appearance, Some(now_ms))?;
+    // The destination is the slot's name on the card and the scope the card
+    // shows now; everything below is read fresh under that slot's lock.
+    let name = spec_of(&super::require_request(orch, &input.id).await?)?
+        .slot
+        .name;
+    let lock = supply_lock(&input.binding.scope, &name);
+    let _held = lock.lock().await;
+    let request = super::require_request(orch, &input.id).await?;
+    if request.kind != RequestKind::SecretSlot {
+        return Err("Only a secret_slot request is answered by a supply".into());
+    }
+    if request.state != RequestState::Open {
+        return Err("Only an open secret_slot request can be supplied".into());
+    }
+    let shown = request
+        .facts
+        .as_ref()
+        .ok_or("The card's facts are unavailable; refresh before storing")?;
+    if input.revision != request.revision
+        || input.facts_version != shown.version
+        || shown.revision != request.revision
+    {
+        return Err(
+            "This card changed since you reviewed it; review it again before storing".into(),
+        );
+    }
+    let target = spec_of(&request)?;
+    let spec = &target.slot;
+    let (consumer, audience, _) = bind(orch, &input.binding, &spec.name).await?;
+    // An MCP binding binds the server configuration the card showed, and no
+    // other: the card's facts carry its digest, under the facts version the
+    // operator reviewed.
+    if let SlotConsumer::McpServer {
+        canonical_name: _,
+        fingerprint,
+    } = &consumer
+    {
+        let card: SecretSlotFacts = serde_json::from_value(
+            serde_json::from_value::<ActorFacts>(shown.document.clone())
+                .map_err(|error| error.to_string())?
+                .document,
+        )
+        .map_err(|error| format!("The card's facts are unreadable: {error}"))?;
+        let shown_server = card.mcp.as_ref().filter(|mcp| {
+            matches!(&input.binding.consumer, SlotConsumerSpec::McpServer { server } if *server == mcp.server)
+                && mcp.digest == fingerprint.digest
+        });
+        if shown_server.is_none() {
+            return Err(
+                "This MCP server's configuration is not the one the card shows; refresh the card and review it again"
+                    .into(),
+            );
+        }
+    }
+    let scope = input.binding.scope.clone();
+    let mut fields = Vec::with_capacity(spec.fields.len());
+    for field in &spec.fields {
+        let value = input
+            .values
+            .get(&field.name)
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| format!("{} has no value", field.label))?;
+        fields.push((field.name.clone(), value.clone()));
+    }
+    if input.values.len() != spec.fields.len() {
+        return Err("The supply names a field the card does not".into());
+    }
+    if input.source == SlotSource::File && input.source_path.is_none() {
+        return Err("A file supply names its file".into());
+    }
+    let requester = request
+        .requesters
+        .iter()
+        .filter(|asker| request.member_request_ids.contains(&asker.request_id))
+        .min_by_key(|asker| asker.created_at)
+        .ok_or("The request has no requester")?;
+    let previous = secret_slots::get_slot(&orch.db.local, WORKSPACE_ID, &scope, &spec.name)
+        .await
+        .map_err(|error| error.to_string())?;
+    // Registered before it is stored: a value the registry cannot protect is
+    // refused, never stored unprotected.
+    for (name, value) in &fields {
+        let label = spec
+            .fields
+            .iter()
+            .find(|field| field.name == *name)
+            .map_or(name.as_str(), |field| field.label.as_str());
+        crate::security::broker::slot::register_supplied(&scope, &spec.name, name, value)
+            .map_err(|reason| format!("{label} was not stored: {reason}."))?;
+    }
+    let at = chrono::Utc::now().timestamp();
+    // The supplier is whoever the invoke carrying the press was attributed to,
+    // with the press as its evidence; the asking agent is the requester, and
+    // this runner wrote the bytes.
+    let provenance = cairn_secret_store::Provenance {
+        requester: Some(requester.principal.clone()),
+        supplier: Some(principal.clone()),
+        supplier_appearance: Some(
+            serde_json::to_value(appearance).map_err(|error| error.to_string())?,
+        ),
+        writer: PrincipalRef::Machine {
+            device_id: orch.anon_device_manager.device_id(),
+        },
+        supplied_at: at,
+        via: cairn_secret_store::Via::Request,
+    };
+    // The store assigns the reference and the generation. A write that lands
+    // here but not in the transaction below leaves the slot refused, and not
+    // filled, until it is supplied again.
+    let meta = crate::security::broker::slot::store_fields(
+        &scope,
+        &spec.name,
+        &spec.label,
+        audience.as_ref(),
+        provenance,
+        &fields,
+    )?;
+    drop(fields);
+    let slot_ref = meta.slot_ref.to_string();
+    let generation = meta.generation;
+
+    let grant = AuthorityGrant {
+        id: uuid::Uuid::new_v4().to_string(),
+        scope: AuthorityScope::new(
+            AuthorityPlace::SecretSlot {
+                workspace_id: WORKSPACE_ID.to_string(),
+                slot_ref: slot_ref.clone(),
+                scope: scope.key(),
+                name: spec.name.clone(),
+            },
+            AuthorityAction::Run,
+        ),
+        principal: AuthorityPrincipal::default(),
+        audience: AuthorityAudience::workspace(WORKSPACE_ID),
+        lifetime: AuthorityLifetime::Standing,
+        constraints: AuthorityConstraintSet::new(vec![AuthorityConstraint::SlotBinding {
+            consumer: consumer.clone(),
+            audience: audience.clone(),
+            generation,
+        }]),
+        provenance: AuthorityProvenance {
+            issuer: "secret_slot_supply".into(),
+            decision_actor: Some(principal.clone()),
+            appearance_snapshot: Some(appearance.clone()),
+            approver: None,
+            request_uri: Some(request.uri.clone()),
+            node_uri: None,
+            rationale: None,
+        },
+        created_at: at,
+        expires_at: None,
+        consumed_at: None,
+        revoked_at: None,
+    };
+    let mut ids = request.member_request_ids.clone();
+    ids.sort();
+    ids.dedup();
+    let slot = SecretSlotRow {
+        slot_ref: slot_ref.clone(),
+        workspace_id: WORKSPACE_ID.to_string(),
+        scope: scope.clone(),
+        name: spec.name.clone(),
+        description: spec.description.clone(),
+        fields: spec.fields.clone(),
+        grant_id: grant.id.clone(),
+        requester_run_id: requester.run_id.clone(),
+        source: input.source,
+        source_path: input.source_path.clone(),
+        request_id: ids[0].clone(),
+        created_at: previous.as_ref().map_or(at, |row| row.created_at),
+    };
+    let evidence = serde_json::to_value(presence_of(&slot, &meta, &consumer, audience.as_ref()))
+        .map_err(|error| error.to_string())?;
+    let stored = SecretSlotAcceptance {
+        slot_ref,
+        scope,
+        name: spec.name.clone(),
+        fields: spec.field_names(),
+        consumer,
+        audience,
+        generation,
+        source: input.source,
+        grant_id: grant.id.clone(),
+    };
+    let acceptance = RequestAcceptance {
+        schema_version: 1,
+        install_id: orch.anon_device_manager.device_id(),
+        workspace_id: request.workspace_id.clone(),
+        cohort_id: request.cohort_id.clone(),
+        request_ids: ids,
+        attempt_id: uuid::Uuid::new_v4().to_string(),
+        actor_id: ACTOR.into(),
+        kind: RequestKind::SecretSlot,
+        target: request.target.clone(),
+        target_identity: request.target_identity.clone(),
+        binding: ActBinding::fresh(&act_digest(&stored)),
+        facts_version: input.facts_version,
+        revision: input.revision,
+        candidate_commit: None,
+        base_commit: None,
+        policy_project_id: None,
+        drain: None,
+        fenced_command: None,
+        chained_from: None,
+        secret_slot: Some(stored),
+        operator: principal.clone(),
+        appearance: appearance.clone(),
+        accepted_at: at,
+    };
+    cairn_db::storage::requests::supply_secret_slot(
+        &orch.db.local,
+        &cairn_db::storage::requests::SecretSlotSupply {
+            acceptance,
+            slot,
+            grant,
+            evidence,
+        },
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    super::require_request(orch, &input.id).await
+}
+
+/// The resume text of a supplied slot: presence only. No value, and no
+/// fingerprint of one: a short hash of a low-entropy secret is an offline
+/// guessing oracle.
+pub(crate) fn render_presence(presence: &SecretSlotPresence) -> String {
+    let set_at = chrono::DateTime::from_timestamp(presence.set_at, 0)
+        .map(|at| {
+            at.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M %Z")
+                .to_string()
+        })
+        .unwrap_or_else(|| presence.set_at.to_string());
+    let reference = match &presence.scope {
+        SlotScope::Workspace => format!("credentials: {{ slot: \"{}\" }}", presence.name),
+        SlotScope::Project { project_id } => format!(
+            "credentials: {{ slot: \"{}\", project: \"{project_id}\" }}",
+            presence.name
+        ),
+    };
+    let audience = match &presence.audience {
+        Some(audience) => format!("audience {audience}"),
+        None => "no audience".to_string(),
+    };
+    format!(
+        "Secret slot {} ({}) is configured: fields {}; generation {}; set {set_at} by the operator (desktop, Touch ID); consumer {}; {audience}. Reference it as {reference}.",
+        presence.name,
+        presence.scope.label(),
+        presence.fields.join(", "),
+        presence.generation,
+        presence.consumer.tag(),
+    )
+}
+
+#[async_trait]
+impl super::registry::RequestConsumer for SecretSlotConsumer {
+    fn kind(&self) -> &'static str {
+        KIND
+    }
+
+    fn actor(&self) -> &'static str {
+        ACTOR
+    }
+
+    async fn availability(&self, _orch: &Orchestrator) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn facts(
+        &self,
+        orch: &Orchestrator,
+        request_id: Option<&str>,
+        _target: Option<&str>,
+    ) -> Result<ActorFacts, String> {
+        // A filing's facts are published after it is stored, from its own
+        // normalized slot; nothing is known before there is a request.
+        let document = match request_id {
+            None => Value::Null,
+            Some(id) => {
+                let request = cairn_db::storage::requests::get_request(&orch.db.local, id)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .ok_or("The request does not exist")?;
+                let target = spec_of(&request)?;
+                let spec = target.slot.clone();
+                // A store that cannot answer shows no current value; the
+                // supply then refuses with the store's own reason.
+                let current = filled(orch, &spec.scope, &spec.name)
+                    .await
+                    .unwrap_or_else(|error| {
+                        log::warn!("secret slot {} presence unavailable: {error}", spec.name);
+                        None
+                    });
+                let binding = SecretSlotBinding {
+                    scope: spec.scope.clone(),
+                    consumer: spec.consumer.clone(),
+                    audience: spec.audience.clone(),
+                };
+                let mcp = bind(orch, &binding, &spec.name)
+                    .await
+                    .ok()
+                    .and_then(|(_, _, mcp)| mcp);
+                let next_generation =
+                    crate::security::broker::slot::stored(&spec.scope, &spec.name)
+                        .ok()
+                        .flatten()
+                        .map_or(1, |meta| meta.generation + 1);
+                serde_json::to_value(SecretSlotFacts {
+                    next_generation,
+                    replace: current.is_some(),
+                    current: current.as_ref().map(presence),
+                    suggested_import: target.suggested_import,
+                    spec,
+                    mcp,
+                })
+                .map_err(|error| error.to_string())?
+            }
+        };
+        Ok(ActorFacts {
+            document,
+            running_version: None,
+            main_commit: None,
+            candidate_commit: None,
+            base_commit: None,
+            policy_project_id: None,
+            drain: None,
+            fenced_command: None,
+        })
+    }
+
+    async fn validate_snapshot(
+        &self,
+        _orch: &Orchestrator,
+        _acceptance: &RequestAcceptance,
+    ) -> Result<(), String> {
+        Err(
+            "A secret_slot card is answered on the card, by storing it; it is never accepted"
+                .into(),
+        )
+    }
+
+    async fn contains_commits(
+        &self,
+        _orch: &Orchestrator,
+        _candidate: &str,
+        _required: &[String],
+    ) -> Result<(), String> {
+        Err("secret_slot has no commit requirements".into())
+    }
+
+    async fn executor_target(
+        &self,
+        _orch: &Orchestrator,
+        _uri: &str,
+    ) -> Result<ExecutorTarget, String> {
+        Err("secret_slot has no executor target".into())
+    }
+
+    async fn verify_report(
+        &self,
+        _orch: &Orchestrator,
+        _context: &AcceptedRequestContext,
+        _report: ConsumerReport,
+    ) -> Result<ConsumerReport, String> {
+        Err("secret_slot settles in its supply, never by a consumer report".into())
+    }
+
+    async fn dispatch(
+        &self,
+        _orch: &Orchestrator,
+        _context: &AcceptedRequestContext,
+    ) -> Result<(), String> {
+        Err("secret_slot has nothing to dispatch".into())
+    }
+}
+
+#[cfg(test)]
+mod tests;

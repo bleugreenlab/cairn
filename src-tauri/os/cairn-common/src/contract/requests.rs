@@ -10,7 +10,7 @@ pub(crate) const REQUESTS_CONTRACT: ResourceContract = ResourceContract {
     description: "Durable requests on this install. Filing returns immediately and joins equal open requests. Origin and wake destination come from the authenticated live run, never the payload. Known kinds without a registered consumer refuse by name before creating work. Acceptance and decline are operator-proven desktop commands, not resource mutations.",
     read_projections: &[
         ProjectionSpec { key: "status", values: "open | accepted | acting | done | failed | declined | withdrawn" },
-        ProjectionSpec { key: "kind", values: "rebuild | lift_drain | fenced_command" },
+        ProjectionSpec { key: "kind", values: "rebuild | lift_drain | fenced_command | secret_slot" },
         ProjectionSpec { key: "requester", values: "canonical requester origin URI" },
         ProjectionSpec { key: "waiting", values: "canonical waiting issue or thread URI" },
         ProjectionSpec { key: "offset", values: "requests skipped in recent update order (default 0)" },
@@ -21,7 +21,7 @@ pub(crate) const REQUESTS_CONTRACT: ResourceContract = ResourceContract {
     mutations: &[MutationSpec {
         mode: ChangeMode::Append,
         required: &[
-            KeySpec::new("kind", KeyType::Str, "rebuild | lift_drain | fenced_command (run one command once in the operator's shell)"),
+            KeySpec::new("kind", KeyType::Str, "rebuild | lift_drain | fenced_command (run one command once in the operator's shell) | secret_slot (the operator stores a named secret for one consumer; you never see the value)"),
             KeySpec::new("rationale", KeyType::Str, "nonblank requester rationale; untrusted content"),
         ],
         optional: &[
@@ -31,6 +31,9 @@ pub(crate) const REQUESTS_CONTRACT: ResourceContract = ResourceContract {
             KeySpec::new("executor", KeyType::Str, "fenced_command: executor public name; default the operator's desktop machine"),
             KeySpec::new("declared", KeyType::Str, "fenced_command: a project-declared approved command by name, instead of command"),
             KeySpec::new("params", KeyType::Object, "fenced_command: the declared command's params by name"),
+            KeySpec::new("slot", KeyType::Object, "secret_slot: {name, scope?:\"workspace\"|{project}, label, description?, fields:[{name,label}], consumer:{kind:\"storage_backend\"}|{kind:\"mcp_server\",server}, audience?}; never a value"),
+            KeySpec::new("suggestedImport", KeyType::Object, "secret_slot: {path, map:{field: ENV_KEY}}, a host env file the operator may import from"),
+            KeySpec::new("rotate", KeyType::Bool, "secret_slot: replace a filled slot's value (default false: a filled, matching slot is reported as it is)"),
             KeySpec::new("waiting", KeyType::Array(&KeyType::Str), "canonical issue or thread URIs; defaults to your issue or thread"),
             KeySpec::new("wait", KeyType::Bool, "whether this call holds for the outcome; default true for fenced_command"),
             KeySpec::new("target", KeyType::Str, "rebuild and lift_drain only: kind-specific target"),
@@ -86,5 +89,6 @@ mod tests {
         assert!(append.optional.iter().any(|key| key.key == "command"));
         assert!(append.optional.iter().any(|key| key.key == "waiting"));
         assert!(append.example.contains("kind:\"fenced_command\",command:"));
+        assert!(append.optional.iter().any(|key| key.key == "slot"));
     }
 }

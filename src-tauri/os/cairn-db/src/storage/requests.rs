@@ -679,6 +679,11 @@ fn validate_acceptance(a: &RequestAcceptance) -> DbResult<()> {
             ));
         }
     }
+    if (a.kind == RequestKind::SecretSlot) != a.secret_slot.is_some() {
+        return Err(error(
+            "a secret_slot acceptance, and only one, carries its stored slot and binding",
+        ));
+    }
     if (a.kind == RequestKind::FencedCommand) != a.fenced_command.is_some() {
         return Err(error(
             "a fenced_command acceptance, and only one, carries its frozen act",
@@ -729,6 +734,25 @@ fn validate_acceptance(a: &RequestAcceptance) -> DbResult<()> {
                 ));
             }
         }
+        RequestKind::SecretSlot => {
+            let s = a
+                .secret_slot
+                .as_ref()
+                .ok_or_else(|| error("missing secret slot"))?;
+            if a.target.as_deref() != Some(s.name.as_str())
+                || !cairn_common::secret_slot::valid_slot_ref(&s.slot_ref)
+                || s.fields.is_empty()
+                || s.generation == 0
+                || !nonblank(&s.grant_id)
+                || a.drain.is_some()
+                || a.candidate_commit.is_some()
+                || a.fenced_command.is_some()
+            {
+                return Err(error(
+                    "secret_slot acceptance requires its slot, scope, fields, generation and grant",
+                ));
+            }
+        }
         RequestKind::LiftDrain => {
             let d = a
                 .drain
@@ -758,11 +782,212 @@ pub async fn accept_request(db: &LocalDb, a: &RequestAcceptance) -> DbResult<Req
             "a chained acceptance is written only from its parent's verified report",
         ));
     }
+    if a.kind == RequestKind::SecretSlot {
+        return Err(error(
+            "a secret_slot request is answered only by its supply, never the generic accept",
+        ));
+    }
     db.exclusive(move |conn| {
         let a = a_owned.clone();
         Box::pin(async move { accept_conn(conn, &a).await })
     })
     .await
+}
+
+/// Everything one `secret_slot` supply commits, after the runner has written
+/// the values to the sealed secret store.
+#[derive(Debug, Clone)]
+pub struct SecretSlotSupply {
+    /// The frozen acceptance: the card's revision and facts, the operator and
+    /// the stored slot and binding. Never a value.
+    pub acceptance: RequestAcceptance,
+    /// The slot's row as it stands after this supply.
+    pub slot: super::secret_slots::SecretSlotRow,
+    /// The standing grant that binds the slot to its consumer.
+    pub grant: cairn_common::authorization::AuthorityGrant,
+    /// The presence report the request settles with.
+    pub evidence: Value,
+}
+
+/// Settle a `secret_slot` request in one transaction: the slot's row, the
+/// revocation of its previous grant, the new grant, the acceptance journal
+/// event and a settled `done` attempt carrying the presence report.
+///
+/// The previous binding and the new one are never both live: the old grant is
+/// revoked in the same transaction the new one is minted in. The store assigns
+/// the generation, so a supply whose generation is not past the one the
+/// previous grant binds is refused: two concurrent supplies cannot both settle,
+/// and a stale one cannot replace a newer binding.
+pub async fn supply_secret_slot(
+    db: &LocalDb,
+    supply: &SecretSlotSupply,
+) -> DbResult<OperatorRequest> {
+    use cairn_common::authorization::{AuthorityConstraint, AuthorityLifetime, AuthorityPlace};
+    let a = &supply.acceptance;
+    validate_acceptance(a)?;
+    let stored = a
+        .secret_slot
+        .as_ref()
+        .ok_or_else(|| error("secret_slot supply without its slot"))?;
+    let slot = &supply.slot;
+    let grant = &supply.grant;
+    let place_matches = matches!(
+        &grant.scope.place,
+        AuthorityPlace::SecretSlot { workspace_id, slot_ref, scope, name }
+            if *workspace_id == slot.workspace_id
+                && *slot_ref == slot.slot_ref
+                && *scope == slot.scope.key()
+                && *name == slot.name
+    );
+    let bound = grant.constraints.constraints.iter().any(|constraint| {
+        matches!(
+            constraint,
+            AuthorityConstraint::SlotBinding { consumer, audience, generation }
+                if *consumer == stored.consumer
+                    && *audience == stored.audience
+                    && *generation == stored.generation
+        )
+    });
+    if a.kind != RequestKind::SecretSlot
+        || a.chained_from.is_some()
+        || !place_matches
+        || !bound
+        || grant.lifetime != AuthorityLifetime::Standing
+        || grant.principal.actor.is_some()
+        || grant.id != slot.grant_id
+        || stored.grant_id != grant.id
+        || stored.slot_ref != slot.slot_ref
+        || stored.scope != slot.scope
+        || stored.name != slot.name
+        || a.request_ids.first() != Some(&slot.request_id)
+    {
+        return Err(error(
+            "secret_slot supply must bind one standing grant to exactly the stored slot",
+        ));
+    }
+    let supply = supply.clone();
+    db.exclusive(move |conn| {
+        let supply = supply.clone();
+        Box::pin(async move { supply_conn(conn, &supply).await })
+    })
+    .await
+}
+
+async fn supply_conn(
+    conn: &TrackedConnection,
+    supply: &SecretSlotSupply,
+) -> DbResult<OperatorRequest> {
+    let a = &supply.acceptance;
+    let slot = &supply.slot;
+    let first = a
+        .request_ids
+        .first()
+        .ok_or_else(|| error("empty acceptance membership"))?;
+    let r = get_conn(conn, first)
+        .await?
+        .ok_or_else(|| error("request not found"))?;
+    let mut expected = a.request_ids.clone();
+    expected.sort();
+    expected.dedup();
+    if expected.len() != a.request_ids.len()
+        || r.member_request_ids != expected
+        || r.state != RequestState::Open
+        || r.cohort_id != a.cohort_id
+        || r.revision != a.revision
+        || r.kind != a.kind
+        || r.target != a.target
+        || r.target_identity != a.target_identity
+        || r.workspace_id != a.workspace_id
+    {
+        return Err(error(
+            "stale or mismatched supply membership, kind, target or revision",
+        ));
+    }
+    let f = r.facts.as_ref().ok_or_else(|| error("facts unavailable"))?;
+    if f.version != a.facts_version || f.revision != a.revision {
+        return Err(error("stale displayed facts"));
+    }
+    let previous =
+        super::secret_slots::slot_conn(conn, &slot.workspace_id, &slot.scope, &slot.name).await?;
+    if let Some(previous) = &previous {
+        let bound = super::authority::get_grant_conn(conn, &previous.grant_id)
+            .await?
+            .and_then(|grant| {
+                grant
+                    .constraints
+                    .constraints
+                    .iter()
+                    .find_map(|constraint| match constraint {
+                        cairn_common::authorization::AuthorityConstraint::SlotBinding {
+                            generation,
+                            ..
+                        } => Some(*generation),
+                        _ => None,
+                    })
+            });
+        let stored = a
+            .secret_slot
+            .as_ref()
+            .ok_or_else(|| error("secret_slot supply without its slot"))?;
+        if previous.slot_ref != slot.slot_ref
+            || previous.created_at != slot.created_at
+            || bound.is_some_and(|bound| bound >= stored.generation)
+        {
+            return Err(error(
+                "the secret slot changed since this supply began; supply it again",
+            ));
+        }
+        super::authority::revoke_grant_conn(
+            conn,
+            &previous.grant_id,
+            "secret_slot supply",
+            a.accepted_at,
+        )
+        .await?;
+    }
+    super::authority::insert_grant_conn(conn, &supply.grant).await?;
+    super::secret_slots::upsert_conn(conn, slot).await?;
+    let event = authority::append_request_acceptance_conn(conn, a).await?;
+    let report = json!({"evidence": supply.evidence});
+    conn.execute(
+        "INSERT INTO request_attempts(id,cohort_id,authorization_event_id,acceptance_json,state,outcome,report_json,settled,updated_at) VALUES(?1,?2,?3,?4,'done','done',?5,1,?6)",
+        params![
+            a.attempt_id.clone(),
+            a.cohort_id.clone(),
+            event.clone(),
+            encode(a)?,
+            encode(&report)?,
+            a.accepted_at
+        ],
+    )
+    .await?;
+    for m in &a.request_ids {
+        let snapshot = contributions(conn, m).await?;
+        let open: Vec<String> = snapshot
+            .iter()
+            .filter(|c| c.active && c.satisfied_by_attempt.is_none())
+            .map(|c| c.id.clone())
+            .collect();
+        if open.is_empty() {
+            return Err(error("supply includes a closed member"));
+        }
+        conn.execute("INSERT INTO request_attempt_members(attempt_id,request_id,contributions_json) VALUES(?1,?2,?3)",params![a.attempt_id.clone(),m.clone(),encode(&snapshot)?]).await?;
+        conn.execute(
+            "UPDATE requests SET state='done',current_attempt=?2,report_json=?3,updated_at=?4 WHERE id=?1 AND state='open'",
+            params![m.clone(), a.attempt_id.clone(), encode(&report)?, a.accepted_at],
+        )
+        .await?;
+        record_fulfillment(conn, &a.attempt_id, m, &open).await?;
+    }
+    conn.execute(
+        "UPDATE request_cohorts SET state='done',updated_at=?2 WHERE id=?1",
+        params![a.cohort_id.clone(), a.accepted_at],
+    )
+    .await?;
+    changed_many(conn, &a.request_ids, true, a.accepted_at).await?;
+    get_conn(conn, first)
+        .await?
+        .ok_or_else(|| error("supplied request missing"))
 }
 /// The acceptance write an operator's decision and a chain share: membership,
 /// revision and facts pinned to the card, the journal event, the attempt, its
@@ -2050,6 +2275,7 @@ mod tests {
             drain: None,
             fenced_command: None,
             chained_from: None,
+            secret_slot: None,
             operator,
             appearance,
             accepted_at: 3,

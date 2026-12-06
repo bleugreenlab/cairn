@@ -716,7 +716,7 @@ async fn run_mcp_call(
     // the one that fires.
     let bound = super::response_item_bound(timeout);
     let limit_ms = u32::try_from(bound.limit.as_millis()).unwrap_or(u32::MAX);
-    let brokered = match config.brokered(&credential_key, "mcp tool call") {
+    let brokered = match config.brokered(&credential_key, "mcp tool call").await {
         Ok(config) => config,
         Err(error) => return ItemOutcome::failed(header, error),
     };

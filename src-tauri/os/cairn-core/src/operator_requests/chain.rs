@@ -261,6 +261,7 @@ async fn accept_child(
         policy_project_id: facts.policy_project_id.clone(),
         drain: None,
         fenced_command: None,
+        secret_slot: None,
         chained_from: Some(ChainedFrom {
             parent_attempt_id: parent.attempt_id.clone(),
             parent_authorization_event_id: chain_parent_event(orch, &chain.parent_attempt_id)

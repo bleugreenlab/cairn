@@ -134,7 +134,33 @@ fn grant_from_row(row: &crate::turso::Row) -> DbResult<AuthorityGrant> {
 }
 
 /// Persist a newly minted grant.
+///
+/// Refuses a grant at a secret slot: those are minted only inside the
+/// `secret_slot` supply transaction ([`super::requests::supply_secret_slot`]),
+/// from what the card showed when the operator stored the value. No approval,
+/// `cairn://grants` write or other path can bind a slot.
 pub async fn insert_grant(db: &LocalDb, grant: &AuthorityGrant) -> DbResult<()> {
+    if matches!(
+        grant.scope.place,
+        cairn_common::authorization::AuthorityPlace::SecretSlot { .. }
+    ) {
+        return Err(DbError::internal(
+            "a secret slot grant is minted only by the operator storing the slot",
+        ));
+    }
+    let grant = grant.clone();
+    db.write(move |conn| {
+        let grant = grant.clone();
+        Box::pin(async move { insert_grant_conn(conn, &grant).await })
+    })
+    .await
+}
+
+/// Insert a grant in the caller's transaction.
+pub(super) async fn insert_grant_conn(
+    conn: &super::TrackedConnection,
+    grant: &AuthorityGrant,
+) -> DbResult<()> {
     let scope_json = serde_json::to_string(&grant.scope)
         .map_err(|e| DbError::internal(format!("scope is not serializable: {e}")))?;
     let constraints_json = serde_json::to_string(&grant.constraints)
@@ -159,55 +185,50 @@ pub async fn insert_grant(db: &LocalDb, grant: &AuthorityGrant) -> DbResult<()> 
     let lifetime_anchor = grant.lifetime.anchor().map(str::to_string);
     let created_at = grant.created_at;
     let expires_at = grant.expires_at;
+    conn.execute(
+        "INSERT INTO authority_grants (id,scope_key,place_kind,action,scope_json,\
+         constraints_json,principal_json,audience_json,workspace_id,lifetime_kind,\
+         lifetime_anchor,provenance_json,created_at,expires_at,actor_principal_json,\
+         appearance_snapshot_json) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+        params![
+            id,
+            scope_key,
+            place_kind,
+            action,
+            scope_json,
+            constraints_json,
+            principal_json,
+            audience_json,
+            workspace_id,
+            lifetime_kind,
+            lifetime_anchor,
+            provenance_json,
+            created_at,
+            expires_at,
+            actor_principal_json,
+            appearance_snapshot_json
+        ],
+    )
+    .await?;
+    Ok(())
+}
 
-    db.write(move |conn| {
-        let values = (
-            id.clone(),
-            scope_key.clone(),
-            place_kind.clone(),
-            action.clone(),
-            scope_json.clone(),
-            constraints_json.clone(),
-            principal_json.clone(),
-            audience_json.clone(),
-            workspace_id.clone(),
-            lifetime_kind.clone(),
-            lifetime_anchor.clone(),
-            provenance_json.clone(),
-        );
-        let actor_principal_json = actor_principal_json.clone();
-        let appearance_snapshot_json = appearance_snapshot_json.clone();
-        Box::pin(async move {
-            conn.execute(
-                "INSERT INTO authority_grants (id,scope_key,place_kind,action,scope_json,\
-                 constraints_json,principal_json,audience_json,workspace_id,lifetime_kind,\
-                 lifetime_anchor,provenance_json,created_at,expires_at,actor_principal_json,\
-                 appearance_snapshot_json) \
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
-                params![
-                    values.0,
-                    values.1,
-                    values.2,
-                    values.3,
-                    values.4,
-                    values.5,
-                    values.6,
-                    values.7,
-                    values.8,
-                    values.9,
-                    values.10,
-                    values.11,
-                    created_at,
-                    expires_at,
-                    actor_principal_json,
-                    appearance_snapshot_json
-                ],
-            )
-            .await?;
-            Ok(())
-        })
-    })
-    .await
+/// Revoke a grant in the caller's transaction; false when already revoked.
+pub(super) async fn revoke_grant_conn(
+    conn: &super::TrackedConnection,
+    id: &str,
+    revoked_by: &str,
+    now: i64,
+) -> DbResult<bool> {
+    let changed = conn
+        .execute(
+            "UPDATE authority_grants SET revoked_at=?2, revoked_by=?3 \
+             WHERE id=?1 AND revoked_at IS NULL",
+            params![id, now, revoked_by],
+        )
+        .await?;
+    Ok(changed > 0)
 }
 
 /// Every grant that could possibly authorize this scope in this workspace.
@@ -263,6 +284,23 @@ pub async fn grants_by_actor(
         ));
     }
     Ok(grants)
+}
+
+/// [`get_grant`] in the caller's transaction.
+pub(super) async fn get_grant_conn(
+    conn: &super::TrackedConnection,
+    id: &str,
+) -> DbResult<Option<AuthorityGrant>> {
+    let mut rows = conn
+        .query(
+            &format!("SELECT {GRANT_COLUMNS} FROM authority_grants WHERE id=?1"),
+            params![id],
+        )
+        .await?;
+    match rows.next().await? {
+        Some(row) => Ok(Some(grant_from_row(&row)?)),
+        None => Ok(None),
+    }
 }
 
 pub async fn get_grant(db: &LocalDb, id: &str) -> DbResult<Option<AuthorityGrant>> {

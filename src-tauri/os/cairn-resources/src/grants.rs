@@ -126,6 +126,30 @@ fn constraint_lines(grant: &AuthorityGrant, names: &HashMap<String, String>) -> 
             cairn_common::authorization::AuthorityConstraint::ExactAct { digest } => {
                 format!("exactly the approved act {}", digest.short())
             }
+            cairn_common::authorization::AuthorityConstraint::SlotBinding {
+                consumer,
+                audience,
+                generation,
+            } => {
+                let consumer = match consumer {
+                    cairn_common::authorization::SlotConsumer::StorageBackend => {
+                        "the storage backend".to_string()
+                    }
+                    cairn_common::authorization::SlotConsumer::McpServer {
+                        canonical_name,
+                        fingerprint,
+                    } => format!(
+                        "MCP server {canonical_name} as configured ({})",
+                        fingerprint.short()
+                    ),
+                };
+                match audience {
+                    Some(audience) => {
+                        format!("for {consumer} at {audience}, generation {generation}")
+                    }
+                    None => format!("for {consumer}, generation {generation}"),
+                }
+            }
         })
         .collect()
 }
@@ -202,6 +226,10 @@ fn scope_label(scope: &AuthorityScope) -> String {
             "Post messages to /messages collections".to_string()
         }
         (AuthorityPlace::Messages { .. }, _) => format!("{verb} messages"),
+        (AuthorityPlace::SecretSlot { name, .. }, AuthorityAction::Run) => {
+            format!("Use secret slot {name}")
+        }
+        (AuthorityPlace::SecretSlot { name, .. }, _) => format!("{verb} secret slot {name}"),
         (
             AuthorityPlace::BranchCatchUp {
                 project_id,

@@ -15,7 +15,7 @@ use cairn_common::requests::{
     FencedCommandAcceptance, RequestAcceptance, RequestAttemptOutcome, RequestKind,
 };
 
-pub const REGISTERED_KINDS: &[&str] = &["rebuild", "lift_drain", "fenced_command"];
+pub const REGISTERED_KINDS: &[&str] = &["rebuild", "lift_drain", "fenced_command", "secret_slot"];
 
 pub use cairn_common::requests::AcceptancePolicy;
 
@@ -46,6 +46,12 @@ pub const DEFINITIONS: &[KindDefinition] = &[
         dependency:
             "the fenced_command consumer, which dispatches through the fleet's operator-act path",
         acceptance_policy: RequestKind::FencedCommand.acceptance_policy(),
+    },
+    KindDefinition {
+        name: "secret_slot",
+        actor: super::secret_slot::ACTOR,
+        dependency: "the secret_slot component, which publishes the card and answers it by supply",
+        acceptance_policy: RequestKind::SecretSlot.acceptance_policy(),
     },
 ];
 

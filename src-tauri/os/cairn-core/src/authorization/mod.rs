@@ -210,6 +210,10 @@ pub async fn client_grant(
     scope: &AuthorityScope,
     reason: AuthorityReason,
 ) -> Result<AuthorityDecision, String> {
+    // A slot is used only through `slot_use`; no client holds one.
+    if matches!(scope.place, AuthorityPlace::SecretSlot { .. }) {
+        return Ok(AuthorityDecision::Forbidden(AuthorityReason::SecretSlotUse));
+    }
     let request = AuthorityRequest::new(scope.clone(), AuthorityMutation::Update, String::new());
     let at = now();
     let candidates =
@@ -228,6 +232,62 @@ pub async fn client_grant(
             reason,
         })
         .unwrap_or(AuthorityDecision::ApprovalRequired(reason)))
+}
+
+/// Whether a consumer may use a secret slot: allowed only by a live standing
+/// grant bound to no actor whose `SlotBinding` names exactly the consumer,
+/// audience and generation in `request`'s facts (the structural floor in
+/// `AuthorityConstraintSet::covers` refuses any grant without one).
+///
+/// The sole reader of slot grants. Policy classifies every slot place
+/// `Forbidden`, which is what every generic path (evaluation, approval cards,
+/// served-API client grants) answers; this function does not consult that
+/// classification, and it never returns `Direct` or `ApprovalRequired`.
+///
+/// Both outcomes are journaled. `run_id` is the run whose act triggered the
+/// resolution, recorded as provenance only: it is never part of the binding.
+pub async fn slot_use(
+    db: &Arc<LocalDb>,
+    request: &AuthorityRequest,
+    run_id: Option<&str>,
+) -> Result<AuthorityDecision, String> {
+    let reason = AuthorityReason::SecretSlotUse;
+    if !request.requires_slot_binding() {
+        return Err("slot_use answers only for a secret slot".into());
+    }
+    let context = AuthorityContext {
+        audience: Some(AuthorityAudience::workspace(WORKSPACE_ID)),
+        ..Default::default()
+    };
+    let at = now();
+    let candidates = store::candidate_grants(db, WORKSPACE_ID, &request.scope.shorthand())
+        .await
+        .map_err(|e| format!("could not read authority grants: {e}"))?;
+    let decision = candidates
+        .into_iter()
+        .find(|grant| {
+            matches!(grant.lifetime, AuthorityLifetime::Standing)
+                && grant.principal.actor.is_none()
+                && grant.matches(request, &context, at)
+        })
+        .map(|grant| AuthorityDecision::AllowedByGrant {
+            grant_id: grant.id,
+            reason,
+        })
+        // A refusal, never a prompt: nothing about a slot use is answered by
+        // approving the use. Only a new supply on a card binds a consumer.
+        .unwrap_or(AuthorityDecision::Forbidden(reason));
+    let actor = AuthorityActor {
+        principal: AuthorityPrincipal {
+            run_id: run_id.map(str::to_string),
+            ..Default::default()
+        },
+        audience: AuthorityAudience::workspace(WORKSPACE_ID),
+        context,
+        db: db.clone(),
+    };
+    journal(&actor, request, &decision).await;
+    Ok(decision)
 }
 
 /// Journal one served-API remote-use decision, with the client's appearance.
@@ -748,6 +808,11 @@ pub struct GrantIssue {
 /// `Standing` one would hand the operator far more than they agreed to, and
 /// quietly turning it into `Once` would strand the run at the same prompt.
 pub async fn issue_grant(db: &LocalDb, issue: GrantIssue) -> Result<AuthorityGrant, String> {
+    if issue.request.requires_slot_binding() {
+        return Err(
+            "a secret slot is bound only by the operator storing it on a secret_slot card".into(),
+        );
+    }
     let lifetime = match issue.lifetime {
         AuthorityLifetimeKind::Once => AuthorityLifetime::Once {
             request_id: issue.request_id.clone().ok_or_else(|| {

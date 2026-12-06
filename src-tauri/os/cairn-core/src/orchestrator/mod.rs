@@ -2818,6 +2818,9 @@ impl Orchestrator {
         if let Err(error) = crate::operator_requests::fenced_command::consumer::install(self) {
             tracing::error!(%error, "fenced_command adapter registration failed");
         }
+        if let Err(error) = crate::operator_requests::secret_slot::install(self) {
+            tracing::error!(%error, "secret_slot component registration failed");
+        }
         #[cfg(target_os = "macos")]
         if let Err(error) = crate::rebuilds::consumer::install(self) {
             tracing::error!(%error, "rebuild adapter registration failed");

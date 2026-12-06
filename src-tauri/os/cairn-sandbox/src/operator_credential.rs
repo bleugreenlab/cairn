@@ -69,19 +69,11 @@ use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
 use cairn_common::auth::{MCP_SECRET_FILE, OPERATOR_SECRET_FILE, SECRET_STORE_FILE};
+// The files in a Cairn home this boundary keeps from every agent process, and
+// the prefix naming every home directly in the OS user's home.
+use cairn_common::auth::{CREDENTIAL_FILES, HOME_FAMILY_PREFIX};
 
 use crate::SandboxPolicy;
-
-/// The files in a Cairn home this boundary keeps from every agent process.
-///
-/// The sealed secret store is here although every value in it is sealed: its
-/// key on macOS is a keychain item whose access list a run's binaries cannot
-/// pass silently, and refusing the ciphertext too means a run holds neither
-/// half.
-const CREDENTIAL_FILES: [&str; 3] = [OPERATOR_SECRET_FILE, MCP_SECRET_FILE, SECRET_STORE_FILE];
-
-/// The name every Cairn home directly inside the OS user's home begins with.
-const HOME_FAMILY_PREFIX: &str = ".cairn";
 
 /// The name a branch-keyed dev-instance home begins with.
 const DEV_INSTANCE_HOME_PREFIX: &str = ".cairn-dev-";

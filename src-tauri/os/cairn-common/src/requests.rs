@@ -9,16 +9,27 @@ pub enum RequestKind {
     Rebuild,
     LiftDrain,
     FencedCommand,
+    /// The operator supplies a named secret on the card, typed or read from a
+    /// host file by the desktop, and binds it to one consumer. Answered by its
+    /// own supply path, never the generic accept: the generic path persists
+    /// its payload immutably, and a value must reach no persisted record.
+    SecretSlot,
 }
 impl RequestKind {
     /// Every kind, in the order the affordance lists them.
-    pub const ALL: [RequestKind; 3] = [Self::Rebuild, Self::LiftDrain, Self::FencedCommand];
+    pub const ALL: [RequestKind; 4] = [
+        Self::Rebuild,
+        Self::LiftDrain,
+        Self::FencedCommand,
+        Self::SecretSlot,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Rebuild => "rebuild",
             Self::LiftDrain => "lift_drain",
             Self::FencedCommand => "fenced_command",
+            Self::SecretSlot => "secret_slot",
         }
     }
 
@@ -28,7 +39,7 @@ impl RequestKind {
     pub const fn acceptance_policy(self) -> AcceptancePolicy {
         match self {
             Self::Rebuild | Self::LiftDrain => AcceptancePolicy::OperatorCredential,
-            Self::FencedCommand => AcceptancePolicy::LocalUserVerification,
+            Self::FencedCommand | Self::SecretSlot => AcceptancePolicy::LocalUserVerification,
         }
     }
 }
@@ -479,9 +490,30 @@ pub struct RequestAcceptance {
     /// so every operator-written acceptance encodes byte-for-byte as it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chained_from: Option<ChainedFrom>,
+    /// Present exactly for `secret_slot`: what the supply stored and bound.
+    /// Names and the binding only, never a value. Omitted when absent so every
+    /// other kind's frozen acceptance encodes byte-for-byte as it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_slot: Option<SecretSlotAcceptance>,
     pub operator: PrincipalRef,
     pub appearance: AppearanceSnapshot,
     pub accepted_at: i64,
+}
+
+/// What a `secret_slot` supply stored and bound, frozen into its acceptance
+/// and journal event. Non-secret by construction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretSlotAcceptance {
+    pub slot_ref: String,
+    pub scope: crate::secret_slot::SlotScope,
+    pub name: String,
+    pub fields: Vec<String>,
+    pub consumer: crate::authorization::SlotConsumer,
+    pub audience: Option<crate::secret_slot::HttpOrigin>,
+    pub generation: u64,
+    pub source: crate::secret_slot::SlotSource,
+    pub grant_id: String,
 }
 /// The operator acceptance a chained acceptance derives from: the parent
 /// attempt whose verified `Done` report named the commit, the journal event

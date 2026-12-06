@@ -168,6 +168,7 @@ pub async fn handle_mcp_read(
             let config = match entry
                 .config
                 .brokered(&target.credential_key, "read mcp resource")
+                .await
             {
                 Ok(config) => config,
                 Err(error) => {
@@ -623,7 +624,8 @@ async fn discover_tools(
         })?;
     let config = target
         .authored
-        .brokered(&target.credential_key, "list mcp tools")?;
+        .brokered(&target.credential_key, "list mcp tools")
+        .await?;
     let (before, withdrawal_epoch) = match before {
         Ok(before) => before,
         Err(reason) => {
@@ -749,6 +751,7 @@ async fn describe_server(
     let config = match target
         .authored
         .brokered(&target.credential_key, "describe mcp server")
+        .await
     {
         Ok(config) => config,
         Err(error) => {

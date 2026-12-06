@@ -391,7 +391,8 @@ impl LeaseBook {
             super::broker::Declared::Secret,
             terms.purpose,
             material.clone(),
-        );
+        )
+        .unwrap_or_else(super::broker::Unregistered::logged);
         // Advisory on the registry, load-bearing on the lease: the registry
         // keeps scrubbing a stale value because output can outlive it, while
         // presentation stops at the deadline.

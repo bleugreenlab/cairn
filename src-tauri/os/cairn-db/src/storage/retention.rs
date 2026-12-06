@@ -666,6 +666,11 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("request_report_receipts", "request_attempts"),
     // At most one row per parent attempt whose act chains into another kind.
     owned("request_chains", "request_attempts"),
+    // One row per (workspace, scope, name) the operator has supplied: the
+    // slot's identity and the grant that binds it, never its value. Bounded by
+    // the slots an operator fills by hand, and kept so a slot reference stays
+    // stable.
+    keep("secret_slots", IDENTITY),
     keep("served_api_clients", IDENTITY),
     keep("subscription_periods", IDENTITY),
     keep("github_app", IDENTITY),

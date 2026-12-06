@@ -2904,3 +2904,930 @@ mod chain_processor {
         assert_eq!(card.state, RequestState::Open);
     }
 }
+
+mod secret_slot_supply {
+    use super::fenced_command_acceptance::device_owner;
+    use super::*;
+    use cairn_common::authorization::SlotConsumer;
+    use cairn_common::secret_slot::{
+        HttpOrigin, SecretSlotBinding, SlotConsumerSpec, SlotScope, SlotSource,
+        VALUE_SHAPED_REFUSAL,
+    };
+    use std::collections::BTreeMap;
+    use zeroize::Zeroizing;
+
+    const ACCESS: &str = "AKIAQX7EXAMPLEKEY93";
+    const SECRET: &str = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYzq81Sv";
+    const AUDIENCE: &str = "http://s3.bglab.lan:9000";
+
+    async fn installed() -> Orchestrator {
+        crate::config::secrets::mock_keychain::install();
+        crate::security::secret_store::open_for_test();
+        let orch = fixture().await;
+        orch.operator_requests
+            .register(Arc::new(secret_slot::SecretSlotConsumer))
+            .unwrap();
+        orch
+    }
+
+    fn payload(name: &str, rotate: bool) -> serde_json::Value {
+        json!({
+            "kind": "secret_slot",
+            "rationale": "Storage backend needs the bglab S3 keys",
+            "wait": false,
+            "slot": {
+                "name": name, "label": "bglab S3",
+                "fields": [
+                    {"name": "accessKeyId", "label": "Access key ID"},
+                    {"name": "secretAccessKey", "label": "Secret access key"}
+                ],
+                "consumer": {"kind": "storage_backend"},
+                "audience": AUDIENCE
+            },
+            "rotate": rotate
+        })
+    }
+
+    async fn file_slot(orch: &Orchestrator, name: &str, rotate: bool) -> FiledOperatorRequest {
+        let parsed = wait::split_filing(&payload(name, rotate)).unwrap();
+        file(orch, &callback("run"), parsed.input).await.unwrap()
+    }
+
+    fn binding() -> SecretSlotBinding {
+        SecretSlotBinding {
+            scope: SlotScope::Workspace,
+            consumer: SlotConsumerSpec::StorageBackend,
+            audience: Some(AUDIENCE.into()),
+        }
+    }
+
+    async fn supply(
+        orch: &Orchestrator,
+        request: &OperatorRequest,
+        secret: &str,
+    ) -> Result<OperatorRequest, String> {
+        supply_bound(orch, request, secret, binding()).await
+    }
+
+    async fn supply_bound(
+        orch: &Orchestrator,
+        request: &OperatorRequest,
+        secret: &str,
+        binding: SecretSlotBinding,
+    ) -> Result<OperatorRequest, String> {
+        let request = get(orch, &request.id).await.unwrap().unwrap();
+        let (principal, appearance) = device_owner(chrono::Utc::now().timestamp_millis());
+        secret_slot::supply(
+            orch,
+            secret_slot::Supply {
+                id: request.id.clone(),
+                revision: request.revision,
+                facts_version: request.facts.as_ref().unwrap().version,
+                binding,
+                source: SlotSource::Typed,
+                source_path: None,
+                values: BTreeMap::from([
+                    (
+                        "accessKeyId".to_string(),
+                        Zeroizing::new(ACCESS.to_string()),
+                    ),
+                    (
+                        "secretAccessKey".to_string(),
+                        Zeroizing::new(secret.to_string()),
+                    ),
+                ]),
+            },
+            &principal,
+            &appearance,
+        )
+        .await
+    }
+
+    fn stored(name: &str) -> cairn_secret_store::SlotMeta {
+        crate::security::broker::slot::stored(&SlotScope::Workspace, name)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// Write the store as a supply would and stop there, as if the runner died
+    /// before the supply's transaction.
+    fn store_only(name: &str, secret: &str) {
+        let machine = cairn_common::identity::PrincipalRef::Machine {
+            device_id: "test".into(),
+        };
+        crate::security::broker::slot::store_fields(
+            &SlotScope::Workspace,
+            name,
+            "bglab S3",
+            Some(&HttpOrigin::parse(AUDIENCE).unwrap()),
+            cairn_secret_store::Provenance {
+                requester: None,
+                supplier: Some(machine.clone()),
+                supplier_appearance: None,
+                writer: machine,
+                supplied_at: 1,
+                via: cairn_secret_store::Via::Request,
+            },
+            &[
+                ("accessKeyId".into(), Zeroizing::new(ACCESS.into())),
+                ("secretAccessKey".into(), Zeroizing::new(secret.into())),
+            ],
+        )
+        .unwrap();
+    }
+
+    async fn bound_audience(
+        orch: &Orchestrator,
+        row: &cairn_db::storage::secret_slots::SecretSlotRow,
+    ) -> Option<HttpOrigin> {
+        let grant = crate::authorization::get_grant(&orch.db.local, &row.grant_id)
+            .await
+            .unwrap()
+            .unwrap();
+        grant
+            .constraints
+            .constraints
+            .into_iter()
+            .find_map(|constraint| match constraint {
+                cairn_common::authorization::AuthorityConstraint::SlotBinding {
+                    audience, ..
+                } => Some(audience),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    async fn use_slot(
+        orch: &Orchestrator,
+        name: &str,
+        consumer: SlotConsumer,
+        audience: &str,
+    ) -> Result<String, String> {
+        crate::security::broker::slot::resolve(
+            &orch.db.local,
+            &SlotScope::Workspace,
+            name,
+            &["secretAccessKey".to_string()],
+            consumer,
+            Some(HttpOrigin::parse(audience).unwrap()),
+            Some("run"),
+            "test",
+        )
+        .await
+        .map(|values| {
+            values
+                .field("secretAccessKey")
+                .unwrap()
+                .expose()
+                .to_string()
+        })
+    }
+
+    #[test]
+    fn a_value_shaped_filing_is_refused_in_one_sentence() {
+        let mut filing = payload("s3.refused", false);
+        filing["slot"]["fields"][0]["value"] = json!(ACCESS);
+        assert_eq!(
+            wait::split_filing(&filing).unwrap_err(),
+            VALUE_SHAPED_REFUSAL
+        );
+    }
+
+    #[tokio::test]
+    async fn a_supply_binds_one_consumer_and_audience_and_rotation_retires_the_old_binding() {
+        let orch = installed().await;
+        let name = "s3.supply";
+        let filed = file_slot(&orch, name, false).await;
+        assert!(filed.created);
+        assert_eq!(filed.request.target.as_deref(), Some(name));
+        // The generic accept never answers this kind.
+        let card = get(&orch, &filed.request.id).await.unwrap().unwrap();
+        assert!(accept_card(&orch, &card)
+            .await
+            .unwrap_err()
+            .contains("storing"));
+
+        let done = supply(&orch, &filed.request, SECRET).await.unwrap();
+        assert_eq!(done.state, RequestState::Done);
+        let resumed = wait::render_outcome(&done);
+        assert!(resumed.contains("generation 1"), "{resumed}");
+        assert!(
+            !resumed.contains(SECRET) && !resumed.contains(ACCESS),
+            "{resumed}"
+        );
+        let row = cairn_db::storage::secret_slots::get_slot(
+            &orch.db.local,
+            crate::authorization::WORKSPACE_ID,
+            &SlotScope::Workspace,
+            name,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(row.requester_run_id, "run");
+        let meta = stored(name);
+        assert_eq!(meta.slot_ref.as_str(), row.slot_ref);
+        assert_eq!(meta.generation, 1);
+        assert_eq!(meta.provenance.supplier, Some(device_owner(0).0));
+        assert_eq!(meta.provenance.via, cairn_secret_store::Via::Request);
+        assert!(meta.provenance.requester.is_some());
+
+        // The bound consumer at the bound audience reads the value.
+        assert_eq!(
+            use_slot(&orch, name, SlotConsumer::StorageBackend, AUDIENCE)
+                .await
+                .unwrap(),
+            SECRET
+        );
+        // Every other consumer, port and scheme is refused in one sentence.
+        let refusal = crate::security::broker::slot::refusal(name);
+        let mcp = SlotConsumer::McpServer {
+            canonical_name: "linear".into(),
+            fingerprint: cairn_packs::server_config::fingerprint_mcp_config(
+                "default", None, "linear", "use", None,
+            ),
+        };
+        for (consumer, audience) in [
+            (mcp, AUDIENCE),
+            (SlotConsumer::StorageBackend, "http://s3.bglab.lan:9001"),
+            (SlotConsumer::StorageBackend, "https://s3.bglab.lan:9000"),
+            (SlotConsumer::StorageBackend, "http://other.lan:9000"),
+        ] {
+            assert_eq!(
+                use_slot(&orch, name, consumer, audience).await.unwrap_err(),
+                refusal
+            );
+        }
+
+        // A filled slot asked for again, unchanged, answers at once.
+        let again = file_slot(&orch, name, false).await;
+        assert!(!again.created);
+        assert_eq!(again.request.id, done.id);
+
+        // Rotation keeps the reference, bumps the generation, retires the old
+        // grant, and the consumer reads the new value.
+        let rotate = file_slot(&orch, name, true).await;
+        assert!(rotate.created);
+        let replaced = supply(
+            &orch,
+            &rotate.request,
+            "rotated-wJalrXUtnFEMI/K7MDENG+second",
+        )
+        .await
+        .unwrap();
+        assert!(wait::render_outcome(&replaced).contains("generation 2"));
+        let rotated = cairn_db::storage::secret_slots::get_slot(
+            &orch.db.local,
+            crate::authorization::WORKSPACE_ID,
+            &SlotScope::Workspace,
+            name,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(rotated.slot_ref, row.slot_ref);
+        assert_eq!(stored(name).generation, 2);
+        let old = crate::authorization::get_grant(&orch.db.local, &row.grant_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(old.revoked_at.is_some());
+        assert_eq!(
+            use_slot(&orch, name, SlotConsumer::StorageBackend, AUDIENCE)
+                .await
+                .unwrap(),
+            "rotated-wJalrXUtnFEMI/K7MDENG+second"
+        );
+
+        // A store write that outran its transaction leaves the slot refused,
+        // never served under the old binding.
+        store_only(name, "crashed-wJalrXUtnFEMI+third");
+        assert_eq!(
+            use_slot(&orch, name, SlotConsumer::StorageBackend, AUDIENCE)
+                .await
+                .unwrap_err(),
+            refusal
+        );
+        // And it is not filled: asking again offers a card.
+        assert!(file_slot(&orch, name, false).await.created);
+
+        // No record holds a value, raw, base64 or percent-encoded.
+        assert_no_value_stored(&orch, &[ACCESS, SECRET]).await;
+    }
+
+    #[tokio::test]
+    async fn a_double_press_stores_one_value_and_serves_the_winner() {
+        let orch = installed().await;
+        let name = "s3.double";
+        let filed = file_slot(&orch, name, false).await;
+        let first = "first-wJalrXUtnFEMI/K7MDENG+double";
+        let second = "second-wJalrXUtnFEMI/K7MDENG+double";
+        let (a, b) = tokio::join!(
+            supply(&orch, &filed.request, first),
+            supply(&orch, &filed.request, second)
+        );
+        assert_eq!(
+            usize::from(a.is_ok()) + usize::from(b.is_ok()),
+            1,
+            "{a:?} {b:?}"
+        );
+        let winner = if a.is_ok() { first } else { second };
+        assert_eq!(
+            use_slot(&orch, name, SlotConsumer::StorageBackend, AUDIENCE)
+                .await
+                .unwrap(),
+            winner
+        );
+    }
+
+    #[tokio::test]
+    async fn two_cards_for_one_slot_never_serve_one_cards_value_under_the_others_binding() {
+        let orch = installed().await;
+        let name = "s3.two-cards";
+        // A workspace card, and a project card the operator edits to the
+        // workspace: both supply the same destination slot.
+        let workspace = file_slot(&orch, name, false).await;
+        let mut project = payload(name, false);
+        project["slot"]["scope"] = json!({"project": "project"});
+        let parsed = wait::split_filing(&project).unwrap();
+        let project = file(&orch, &callback("run"), parsed.input).await.unwrap();
+        assert_ne!(workspace.request.id, project.request.id);
+        let other = "http://s3.bglab.lan:9001";
+        let mut edited = binding();
+        edited.audience = Some(other.into());
+        let from_workspace = "workspace-wJalrXUtnFEMI/K7MDENG+card";
+        let from_project = "project-wJalrXUtnFEMI/K7MDENG+card";
+        let (a, b) = tokio::join!(
+            supply(&orch, &workspace.request, from_workspace),
+            supply_bound(&orch, &project.request, from_project, edited)
+        );
+        a.unwrap();
+        b.unwrap();
+        let row = cairn_db::storage::secret_slots::get_slot(
+            &orch.db.local,
+            crate::authorization::WORKSPACE_ID,
+            &SlotScope::Workspace,
+            name,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(stored(name).generation, 2);
+        // Whichever supply committed last owns the slot: its audience serves
+        // its own value, and the other audience is refused.
+        let (live, value, dead) =
+            if bound_audience(&orch, &row).await == Some(HttpOrigin::parse(other).unwrap()) {
+                (other, from_project, AUDIENCE)
+            } else {
+                (AUDIENCE, from_workspace, other)
+            };
+        assert_eq!(
+            use_slot(&orch, name, SlotConsumer::StorageBackend, live)
+                .await
+                .unwrap(),
+            value
+        );
+        assert!(use_slot(&orch, name, SlotConsumer::StorageBackend, dead)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn a_revoked_slot_asked_for_again_gets_a_new_card() {
+        let orch = installed().await;
+        let name = "s3.revoked";
+        let filed = file_slot(&orch, name, false).await;
+        let done = supply(&orch, &filed.request, SECRET).await.unwrap();
+        let row = cairn_db::storage::secret_slots::get_slot(
+            &orch.db.local,
+            crate::authorization::WORKSPACE_ID,
+            &SlotScope::Workspace,
+            name,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(crate::authorization::revoke_grant(
+            &orch.db.local,
+            &row.grant_id,
+            Some("operator")
+        )
+        .await
+        .unwrap());
+        assert!(
+            use_slot(&orch, name, SlotConsumer::StorageBackend, AUDIENCE)
+                .await
+                .is_err()
+        );
+        let again = file_slot(&orch, name, false).await;
+        assert!(again.created);
+        assert_ne!(again.request.id, done.id);
+        assert_eq!(again.request.state, RequestState::Open);
+        supply(&orch, &again.request, SECRET).await.unwrap();
+        assert_eq!(
+            use_slot(&orch, name, SlotConsumer::StorageBackend, AUDIENCE)
+                .await
+                .unwrap(),
+            SECRET
+        );
+    }
+
+    #[tokio::test]
+    async fn no_generic_path_answers_for_a_slot_even_with_its_live_grant() {
+        use cairn_common::authorization::{
+            AuthorityAction, AuthorityAudience, AuthorityContext, AuthorityDecision,
+            AuthorityLifetimeKind, AuthorityMutation, AuthorityPlace, AuthorityPrincipal,
+            AuthorityReason, AuthorityRequest, AuthorityScope, SlotUse,
+        };
+        let orch = installed().await;
+        let name = "s3.generic";
+        let filed = file_slot(&orch, name, false).await;
+        supply(&orch, &filed.request, SECRET).await.unwrap();
+        let row = cairn_db::storage::secret_slots::get_slot(
+            &orch.db.local,
+            crate::authorization::WORKSPACE_ID,
+            &SlotScope::Workspace,
+            name,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let scope = AuthorityScope::new(
+            AuthorityPlace::SecretSlot {
+                workspace_id: crate::authorization::WORKSPACE_ID.into(),
+                slot_ref: row.slot_ref.clone(),
+                scope: "ws".into(),
+                name: name.into(),
+            },
+            AuthorityAction::Run,
+        );
+        let bare = AuthorityRequest::new(scope.clone(), AuthorityMutation::Update, "use".into());
+        // Facts identical to the binding the supply minted.
+        let witnessed = bare.clone().with_slot_use(SlotUse {
+            consumer: SlotConsumer::StorageBackend,
+            audience: Some(HttpOrigin::parse(AUDIENCE).unwrap()),
+            generation: 1,
+        });
+        let workspace = AuthorityAudience::workspace(crate::authorization::WORKSPACE_ID);
+        let actors = [
+            crate::authorization::AuthorityActor {
+                principal: AuthorityPrincipal {
+                    run_id: Some("run".into()),
+                    ..Default::default()
+                },
+                audience: workspace.clone(),
+                context: AuthorityContext {
+                    audience: Some(workspace.clone()),
+                    run_id: Some("run".into()),
+                    ..Default::default()
+                },
+                db: orch.db.local.clone(),
+            },
+            // Any actor at all: the grant binds none.
+            crate::authorization::AuthorityActor {
+                principal: AuthorityPrincipal {
+                    actor: Some(device_owner(0).0),
+                    ..Default::default()
+                },
+                audience: workspace.clone(),
+                context: AuthorityContext {
+                    audience: Some(workspace.clone()),
+                    actor: Some(device_owner(0).0),
+                    ..Default::default()
+                },
+                db: orch.db.local.clone(),
+            },
+        ];
+        let forbidden = AuthorityDecision::Forbidden(AuthorityReason::SecretSlotUse);
+        for actor in &actors {
+            for request in [&bare, &witnessed] {
+                assert_eq!(
+                    crate::authorization::gate(actor, request).await.unwrap(),
+                    forbidden
+                );
+                assert_eq!(
+                    crate::authorization::authorize(actor, request)
+                        .await
+                        .unwrap(),
+                    forbidden
+                );
+            }
+            assert_eq!(
+                crate::authorization::client_grant(
+                    actor,
+                    &scope,
+                    AuthorityReason::ServedApiRemoteUse
+                )
+                .await
+                .unwrap(),
+                forbidden
+            );
+        }
+        // No approval card can mint one either.
+        assert!(crate::authorization::issue_grant(
+            &orch.db.local,
+            crate::authorization::GrantIssue {
+                request: witnessed.clone(),
+                principal: AuthorityPrincipal::default(),
+                audience: workspace.clone(),
+                lifetime: AuthorityLifetimeKind::Standing,
+                request_id: None,
+                turn_id: None,
+                session_id: None,
+                expires_at: None,
+                provenance: Default::default(),
+                constraints: Default::default(),
+            },
+        )
+        .await
+        .is_err());
+        // Only slot_use reads the slot's grant.
+        assert!(
+            crate::authorization::slot_use(&orch.db.local, &witnessed, None)
+                .await
+                .unwrap()
+                .is_allowed()
+        );
+    }
+
+    fn local_server(script: &str) -> crate::config::mcp_servers::McpServerConfig {
+        serde_json::from_value(json!({
+            "command": "sh",
+            "args": ["-c", script],
+            "env": {"LINEAR_TOKEN": "${slot:linear.api/token}", "LOG_LEVEL": "debug"}
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_local_mcp_consumer_shows_what_it_runs_and_binds_only_that_configuration() {
+        let orch = installed().await;
+        let script = "cd ~/linear-mcp\nexec ./server.sh --stdio";
+        crate::config::mcp_servers::upsert_workspace_mcp_server(
+            &orch.config_dir,
+            "linear",
+            &local_server(script),
+        )
+        .unwrap();
+        let filing = json!({
+            "kind": "secret_slot", "rationale": "Linear needs its API token", "wait": false,
+            "slot": {"name": "linear.api", "label": "Linear",
+                "fields": [{"name": "token", "label": "API token"}],
+                "consumer": {"kind": "mcp_server", "server": "linear"}}
+        });
+        let filed = file(
+            &orch,
+            &callback("run"),
+            wait::split_filing(&filing).unwrap().input,
+        )
+        .await
+        .unwrap();
+        let card = get(&orch, &filed.request.id).await.unwrap().unwrap();
+        let facts: cairn_common::secret_slot::SecretSlotFacts =
+            serde_json::from_value(card.facts.as_ref().unwrap().document["document"].clone())
+                .unwrap();
+        let mcp = facts.mcp.unwrap();
+        assert_eq!(mcp.origin, None);
+        let runs = mcp.runs.unwrap();
+        assert_eq!(runs.program, "sh");
+        assert_eq!(runs.args, vec!["-c".to_string(), script.to_string()]);
+        assert_eq!(runs.slot_env, vec!["LINEAR_TOKEN".to_string()]);
+        assert_eq!(runs.other_env, vec!["LOG_LEVEL".to_string()]);
+
+        let mcp_binding = SecretSlotBinding {
+            scope: SlotScope::Workspace,
+            consumer: SlotConsumerSpec::McpServer {
+                server: "linear".into(),
+            },
+            audience: None,
+        };
+        let token = "lin_api_wJalrXUtnFEMIK7MDENGbPxRfiCY";
+        let supply_token = |request: OperatorRequest| {
+            let orch = orch.clone();
+            let binding = mcp_binding.clone();
+            async move {
+                let request = get(&orch, &request.id).await.unwrap().unwrap();
+                let (principal, appearance) = device_owner(chrono::Utc::now().timestamp_millis());
+                secret_slot::supply(
+                    &orch,
+                    secret_slot::Supply {
+                        id: request.id.clone(),
+                        revision: request.revision,
+                        facts_version: request.facts.as_ref().unwrap().version,
+                        binding,
+                        source: SlotSource::Typed,
+                        source_path: None,
+                        values: BTreeMap::from([(
+                            "token".to_string(),
+                            Zeroizing::new(token.into()),
+                        )]),
+                    },
+                    &principal,
+                    &appearance,
+                )
+                .await
+            }
+        };
+        // An edit between the card and the press is refused: the card showed
+        // another configuration.
+        let edited = "exec ./other.sh";
+        crate::config::mcp_servers::upsert_workspace_mcp_server(
+            &orch.config_dir,
+            "linear",
+            &local_server(edited),
+        )
+        .unwrap();
+        let refused = supply_token(card.clone()).await.unwrap_err();
+        assert!(refused.contains("not the one the card shows"), "{refused}");
+        crate::config::mcp_servers::upsert_workspace_mcp_server(
+            &orch.config_dir,
+            "linear",
+            &local_server(script),
+        )
+        .unwrap();
+        supply_token(card).await.unwrap();
+
+        let resolve = |authored: crate::config::mcp_servers::McpServerConfig| {
+            let orch = orch.clone();
+            async move {
+                crate::security::broker::slot::resolve(
+                    &orch.db.local,
+                    &SlotScope::Workspace,
+                    "linear.api",
+                    &["token".to_string()],
+                    crate::security::broker::slot::mcp_consumer("linear", &authored),
+                    None,
+                    None,
+                    "test",
+                )
+                .await
+                .map(|values| values.field("token").unwrap().expose().to_string())
+            }
+        };
+        assert_eq!(resolve(local_server(script)).await.unwrap(), token);
+        // The binding covers the configuration, so editing it refuses use.
+        assert!(resolve(local_server(edited)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_slot_grant_cannot_be_minted_through_the_generic_path() {
+        let orch = installed().await;
+        let grant = cairn_common::authorization::AuthorityGrant {
+            id: "forged".into(),
+            scope: cairn_common::authorization::AuthorityScope::new(
+                cairn_common::authorization::AuthorityPlace::SecretSlot {
+                    workspace_id: "default".into(),
+                    slot_ref: format!("secret-store/sl_{}", "0a".repeat(16)),
+                    scope: "ws".into(),
+                    name: "s3.forged".into(),
+                },
+                cairn_common::authorization::AuthorityAction::Run,
+            ),
+            principal: Default::default(),
+            audience: cairn_common::authorization::AuthorityAudience::workspace("default"),
+            lifetime: cairn_common::authorization::AuthorityLifetime::Standing,
+            constraints: Default::default(),
+            provenance: Default::default(),
+            created_at: 1,
+            expires_at: None,
+            consumed_at: None,
+            revoked_at: None,
+        };
+        assert!(
+            cairn_db::storage::authority::insert_grant(&orch.db.local, &grant)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_store_write_its_supply_never_recorded_is_not_filled() {
+        let orch = installed().await;
+        let name = "s3.orphan";
+        // A first supply that wrote the store and died before its transaction.
+        store_only(name, "orphan-wJalrXUtnFEMI/K7MDENG+lost");
+        assert!(
+            use_slot(&orch, name, SlotConsumer::StorageBackend, AUDIENCE)
+                .await
+                .is_err()
+        );
+        let filed = file_slot(&orch, name, false).await;
+        assert!(filed.created);
+        let card = get(&orch, &filed.request.id).await.unwrap().unwrap();
+        let facts: cairn_common::secret_slot::SecretSlotFacts =
+            serde_json::from_value(card.facts.as_ref().unwrap().document["document"].clone())
+                .unwrap();
+        assert!(facts.current.is_none() && !facts.replace);
+        // The card shows the generation this supply will write, not 1.
+        assert_eq!(facts.next_generation, 2);
+        // Supplying it adopts the store's slot at its next generation.
+        let done = supply(&orch, &filed.request, SECRET).await.unwrap();
+        assert!(wait::render_outcome(&done).contains("generation 2"));
+        assert_eq!(
+            use_slot(&orch, name, SlotConsumer::StorageBackend, AUDIENCE)
+                .await
+                .unwrap(),
+            SECRET
+        );
+    }
+
+    /// The process store, watched: counts unseals and can be locked.
+    struct Watched {
+        inner: Arc<dyn cairn_secret_store::SecretBackend>,
+        unseals: std::sync::atomic::AtomicUsize,
+        locked: std::sync::atomic::AtomicBool,
+    }
+
+    impl Watched {
+        fn gate(&self) -> Result<(), cairn_secret_store::Unavailable> {
+            if self.locked.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(cairn_secret_store::Unavailable::new(
+                    "the secret store is locked until the keychain prompt is approved",
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    impl cairn_secret_store::SecretBackend for Watched {
+        fn state(&self) -> cairn_secret_store::StoreState {
+            self.inner.state()
+        }
+        fn lookup(
+            &self,
+            locator: &cairn_secret_store::Locator,
+        ) -> Result<Option<cairn_secret_store::SlotMeta>, cairn_secret_store::Unavailable> {
+            self.gate()?;
+            self.inner.lookup(locator)
+        }
+        fn lookup_ref(
+            &self,
+            slot: &cairn_secret_store::SecretRef,
+        ) -> Result<Option<cairn_secret_store::SlotMeta>, cairn_secret_store::Unavailable> {
+            self.gate()?;
+            self.inner.lookup_ref(slot)
+        }
+        fn list(
+            &self,
+            family: cairn_secret_store::Family,
+            scope: Option<&cairn_secret_store::Scope>,
+        ) -> Result<Vec<cairn_secret_store::SlotMeta>, cairn_secret_store::Unavailable> {
+            self.gate()?;
+            self.inner.list(family, scope)
+        }
+        fn presence(
+            &self,
+            locator: &cairn_secret_store::Locator,
+        ) -> Result<cairn_secret_store::Presence, cairn_secret_store::Unavailable> {
+            self.gate()?;
+            self.inner.presence(locator)
+        }
+        fn group_generation(&self, group: &str) -> Result<u64, cairn_secret_store::Unavailable> {
+            self.gate()?;
+            self.inner.group_generation(group)
+        }
+        fn unseal_slot(
+            &self,
+            key: &cairn_secret_store::BrokerKey,
+            slot: &cairn_secret_store::SecretRef,
+        ) -> Result<Option<cairn_secret_store::Unsealed>, cairn_secret_store::Unavailable> {
+            self.gate()?;
+            self.unseals
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.unseal_slot(key, slot)
+        }
+        fn put(
+            &self,
+            write: cairn_secret_store::SlotWrite,
+            groups: &[&str],
+        ) -> Result<cairn_secret_store::SlotMeta, cairn_secret_store::StoreError> {
+            self.inner.put(write, groups)
+        }
+        fn delete(
+            &self,
+            locator: &cairn_secret_store::Locator,
+            groups: &[&str],
+        ) -> Result<bool, cairn_secret_store::StoreError> {
+            self.inner.delete(locator, groups)
+        }
+    }
+
+    async fn use_through(
+        store: &Watched,
+        orch: &Orchestrator,
+        name: &str,
+        audience: &str,
+    ) -> Result<String, String> {
+        crate::security::broker::slot::resolve_in(
+            store,
+            &orch.db.local,
+            &SlotScope::Workspace,
+            name,
+            &["secretAccessKey".to_string()],
+            SlotConsumer::StorageBackend,
+            Some(HttpOrigin::parse(audience).unwrap()),
+            Some("run"),
+            "test",
+        )
+        .await
+        .map(|values| {
+            values
+                .field("secretAccessKey")
+                .unwrap()
+                .expose()
+                .to_string()
+        })
+    }
+
+    #[tokio::test]
+    async fn a_use_unseals_only_once_its_grant_allows_and_a_locked_store_answers_everyone_alike() {
+        use std::sync::atomic::Ordering;
+        let orch = installed().await;
+        let name = "s3.ordered";
+        let filed = file_slot(&orch, name, false).await;
+        supply(&orch, &filed.request, SECRET).await.unwrap();
+        let store = Watched {
+            inner: crate::security::secret_store::backend().unwrap(),
+            unseals: Default::default(),
+            locked: Default::default(),
+        };
+        let elsewhere = "http://other.lan:9000";
+        // A use no grant allows is refused without decrypting anything.
+        assert_eq!(
+            use_through(&store, &orch, name, elsewhere)
+                .await
+                .unwrap_err(),
+            crate::security::broker::slot::refusal(name)
+        );
+        assert_eq!(store.unseals.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            use_through(&store, &orch, name, AUDIENCE).await.unwrap(),
+            SECRET
+        );
+        assert_eq!(store.unseals.load(Ordering::SeqCst), 1);
+        // A locked store gives its own reason, the same with or without a grant.
+        store.locked.store(true, Ordering::SeqCst);
+        let granted = use_through(&store, &orch, name, AUDIENCE)
+            .await
+            .unwrap_err();
+        let ungranted = use_through(&store, &orch, name, elsewhere)
+            .await
+            .unwrap_err();
+        assert_eq!(granted, ungranted);
+        assert!(granted.contains("locked"), "{granted}");
+        assert_eq!(store.unseals.load(Ordering::SeqCst), 1);
+    }
+
+    async fn assert_no_value_stored(orch: &Orchestrator, values: &[&str]) {
+        use base64::Engine;
+        let mut forms = Vec::new();
+        for value in values {
+            forms.push(value.to_string());
+            forms.push(base64::engine::general_purpose::STANDARD.encode(value));
+            forms.push(url::form_urlencoded::byte_serialize(value.as_bytes()).collect());
+        }
+        for table in [
+            "requests",
+            "request_requesters",
+            "request_facts",
+            "request_attempts",
+            "request_attempt_members",
+            "request_outbox",
+            "authorization_events",
+            "authority_grants",
+            "secret_slots",
+        ] {
+            let columns: Vec<String> = orch
+                .db
+                .local
+                .query_all(
+                    format!("SELECT name FROM pragma_table_info('{table}')"),
+                    (),
+                    |row| crate::storage::RowExt::text(row, 0),
+                )
+                .await
+                .unwrap();
+            let joined = columns
+                .iter()
+                .map(|column| format!("COALESCE(CAST(\"{column}\" AS TEXT),'')"))
+                .collect::<Vec<_>>()
+                .join("||char(31)||");
+            let rows: Vec<String> = orch
+                .db
+                .local
+                .query_all(format!("SELECT {joined} FROM {table}"), (), |row| {
+                    crate::storage::RowExt::text(row, 0)
+                })
+                .await
+                .unwrap();
+            for row in rows {
+                for form in &forms {
+                    assert!(
+                        !row.contains(form.as_str()),
+                        "{table} holds a supplied value"
+                    );
+                }
+            }
+        }
+    }
+}

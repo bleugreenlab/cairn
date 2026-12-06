@@ -35,7 +35,7 @@ pub(crate) trait McpServerConfigExt {
         &self,
         credential_key: &str,
         purpose: &str,
-    ) -> Result<crate::security::BrokeredMcpConfig, String>;
+    ) -> impl std::future::Future<Output = Result<crate::security::BrokeredMcpConfig, String>> + Send;
     fn readiness(&self, credential_key: &str) -> Option<NotReady>;
 }
 impl McpServerConfigExt for McpServerConfig {
@@ -55,8 +55,20 @@ impl McpServerConfigExt for McpServerConfig {
         &self,
         credential_key: &str,
         purpose: &str,
-    ) -> Result<crate::security::BrokeredMcpConfig, String> {
-        crate::security::broker::mcp_server(credential_key, self, &HashMap::new(), purpose)
+    ) -> impl std::future::Future<Output = Result<crate::security::BrokeredMcpConfig, String>> + Send
+    {
+        let authored = self.clone();
+        let credential_key = credential_key.to_string();
+        let purpose = purpose.to_string();
+        async move {
+            crate::security::broker::mcp_server(
+                &credential_key,
+                &authored,
+                &HashMap::new(),
+                &purpose,
+            )
+            .await
+        }
     }
     /// Why this server cannot connect yet, or `None` when it can.
     ///

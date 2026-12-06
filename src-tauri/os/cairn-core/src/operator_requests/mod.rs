@@ -9,6 +9,7 @@ pub(crate) mod chain;
 pub(crate) mod delivery;
 pub mod fenced_command;
 pub mod registry;
+pub mod secret_slot;
 #[cfg(test)]
 mod tests;
 pub mod wait;
@@ -414,15 +415,36 @@ pub async fn file(
     // A run request is the filer's own blocker, so with no waiting work named
     // its own issue or thread is the one waiting: the bell and the issue's
     // attention point at the requester.
-    if waiting.is_empty() && input.kind == RequestKind::FencedCommand {
+    if waiting.is_empty()
+        && matches!(
+            input.kind,
+            RequestKind::FencedCommand | RequestKind::SecretSlot
+        )
+    {
         waiting.push(origin_uri.clone());
     }
+    // A slot is checked against live configuration before anything is filed,
+    // and a filled slot this filing describes exactly answers it at once.
+    let slot = match input.kind {
+        RequestKind::SecretSlot => {
+            let slot = secret_slot::freeze(orch, input.target.as_ref()).await?;
+            if let Some(id) = secret_slot::already_filled(orch, &slot).await? {
+                return Ok(FiledOperatorRequest {
+                    request: require_request(orch, &id).await?,
+                    created: false,
+                });
+            }
+            Some(slot)
+        }
+        _ => None,
+    };
     // A structured target is frozen into its canonical stored form before
     // anything reads it, so facts, filing identity and storage name one act.
     let target_text = match input.kind {
         RequestKind::FencedCommand => Some(fenced_command::encode_act(
             &fenced_command::freeze(orch, request, input.target.as_ref()).await?,
         )?),
+        RequestKind::SecretSlot => slot.as_ref().map(|slot| slot.slot.name.clone()),
         kind => text_target(kind, input.target)?,
     };
     let facts = adapter.facts(orch, None, target_text.as_deref()).await?;
@@ -430,7 +452,10 @@ pub async fn file(
     let mut explicit_requirements = input.requirements.clone();
     explicit_requirements.commits.sort();
     explicit_requirements.commits.dedup();
-    let filing = json!({"target":target_text,"requirements":explicit_requirements});
+    let filing = match &slot {
+        Some(slot) => json!({"target":slot,"requirements":explicit_requirements}),
+        None => json!({"target":target_text,"requirements":explicit_requirements}),
+    };
     let rationale = scrub_text(input.rationale);
     if input.kind == RequestKind::Rebuild {
         if let Some(id) = identical_open_filing(
@@ -530,6 +555,19 @@ pub async fn file(
                 fenced_command::coalescing_key(&encoded),
                 None,
                 json!({"act":act}),
+            )
+        }
+        RequestKind::SecretSlot => {
+            if !requirements.commits.is_empty() {
+                return Err("requirements.commits is supported only for rebuild".into());
+            }
+            let slot = slot.ok_or("secret_slot requires `slot`")?;
+            (
+                Some(slot.slot.name.clone()),
+                secret_slot::target_identity(&slot.slot),
+                secret_slot::coalescing_key(&slot.slot),
+                None,
+                json!({"slot":slot}),
             )
         }
     };
@@ -690,6 +728,12 @@ pub async fn accept(
 ) -> Result<OperatorRequest, String> {
     let request = require_request(orch, id).await?;
     validate_operator(principal, appearance)?;
+    if request.kind == RequestKind::SecretSlot {
+        return Err(
+            "A secret_slot card is answered by storing the secret on the card, not by accepting it"
+                .into(),
+        );
+    }
     // Refused before any fact is read or anything is written: the kind's
     // code, not the request or the caller, sets the assurance required.
     meets_policy(
@@ -741,6 +785,7 @@ pub async fn accept(
         drain: facts.drain.clone(),
         fenced_command: facts.fenced_command.clone(),
         chained_from: None,
+        secret_slot: None,
         operator: principal.clone(),
         appearance: appearance.clone(),
         accepted_at: now(),
@@ -807,6 +852,9 @@ async fn check_snapshot(
             if current.fenced_command.as_ref() != Some(accepted) {
                 return Err("The executor's connection or credential-floor measurement changed since this card's facts were published; refresh the card before accepting".into());
             }
+        }
+        RequestKind::SecretSlot => {
+            return Err("A secret_slot card is answered only by its supply".into());
         }
     }
     adapter.validate_snapshot(orch, acceptance).await

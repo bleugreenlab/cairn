@@ -52,6 +52,22 @@ pub fn start(emitter: Arc<dyn EventEmitter>) -> Arc<dyn HoldSource> {
     Arc::new(Health { _emitter: emitter })
 }
 
+/// Open this process's store over a private temporary home with an in-memory
+/// key, for tests that drive the broker through the process-wide store. The
+/// first caller opens it and every later one shares it, so such tests keep
+/// their slots apart by name.
+#[cfg(test)]
+pub fn open_for_test() {
+    STORE.get_or_init(|| {
+        let home = tempfile::tempdir().expect("a temporary home").keep();
+        Arc::new(SealedFileStore::open(
+            home,
+            Arc::new(cairn_secret_store::custody::MemoryCustody::new()),
+            DEFAULT_DEADLINE,
+        ))
+    });
+}
+
 fn open() -> SealedFileStore {
     let custody: Arc<dyn KeyCustody> =
         match cairn_secret_store::custody::for_platform(cairn_common::paths::env_str()) {
