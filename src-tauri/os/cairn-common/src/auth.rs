@@ -377,62 +377,22 @@ pub mod launch_canary {
     /// can tell a leak from any other failure.
     pub const CANARY_FOUND: &str = "CANARY FOUND";
 
-    /// How many panics, and how many lines of each, lead a child's report.
-    const LEAD_PANICS: usize = 4;
-    const LEAD_PANIC_LINES: usize = 12;
-
-    /// A planted child's failure as the parent panics with it: `headline`, then
-    /// whether a canary check fired and the child's own panics (and any libtest
-    /// slow-test notice), then its whole output.
-    ///
-    /// The child is the same test under the same libtest name, so its output
-    /// holds `running 1 test` and `test <name> ... FAILED` lines. nextest's
-    /// libtest-json reporter keeps a failed test's output only up to the line
-    /// `test <name> ... FAILED` (`strip_human_stdout_or_combined`), so an
-    /// unindented dump would end the recorded output at the child's header.
-    /// The lead therefore comes first, with no blank line before it, and every
-    /// line of the dump is indented.
+    /// A planted child's failure as the parent panics with it: the shared
+    /// child report ([`crate::child_test::report`]) with whether a canary
+    /// check fired leading right after `headline`, so a leak reads apart from
+    /// any other failure.
     pub(crate) fn child_failure(headline: &str, name: &str, stdout: &str, stderr: &str) -> String {
-        let output = format!("{stdout}\n{stderr}");
-        let mut report = vec![headline.to_owned()];
-        let found: Vec<&str> = output
+        let found: Vec<&str> = stdout
             .lines()
+            .chain(stderr.lines())
             .filter_map(|line| line.find(CANARY_FOUND).map(|at| &line[at..]))
             .collect();
-        if found.is_empty() {
-            report.push(format!(
-                "canary check: did not fire (no `{CANARY_FOUND}` in the child's output)"
-            ));
+        let verdict = if found.is_empty() {
+            format!("canary check: did not fire (no `{CANARY_FOUND}` in the child's output)")
         } else {
-            report.extend(found.iter().map(|line| (*line).to_owned()));
-        }
-        let lines: Vec<&str> = output.lines().collect();
-        let mut panics = 0;
-        let mut at = 0;
-        while at < lines.len() {
-            let line = lines[at];
-            at += 1;
-            if line.contains("has been running for over") {
-                report.push(format!("  {line}"));
-            } else if line.contains(" panicked at ") && panics < LEAD_PANICS {
-                panics += 1;
-                report.push(format!("  {line}"));
-                let message = lines[at..]
-                    .iter()
-                    .take_while(|line| {
-                        !line.trim().is_empty()
-                            && !line.starts_with("note: run with `RUST_BACKTRACE")
-                    })
-                    .take(LEAD_PANIC_LINES);
-                report.extend(message.map(|line| format!("  {line}")));
-            }
-        }
-        if panics == 0 {
-            report.push(format!("  (the child of {name} printed no panic)"));
-        }
-        report.push("the child's whole output, stdout then stderr:".to_owned());
-        report.extend(output.lines().map(|line| format!("  | {line}")));
-        report.join("\n")
+            found.join("\n")
+        };
+        crate::child_test::report(&format!("{headline}\n{verdict}"), name, stdout, stderr)
     }
 
     /// Every credential `observed` shows: a name in [`FORBIDDEN_LAUNCH_ENV`]
@@ -553,37 +513,22 @@ pub mod launch_canary {
             assert_eq!(leaks("--flag minted", &["minted"]).len(), 1);
         }
 
-        /// A planted child's failure survives nextest's libtest-json reporter,
-        /// which keeps a failed test's output from its first `running 1 test`
-        /// up to the line `test <name> ... FAILED`: the child's panic and
-        /// whether a canary fired lead, and no dump line ends the capture.
+        /// Whether a canary check fired leads a planted child's report, right
+        /// after the headline and before the child's panic. The report's
+        /// survival under nextest's capture rule is `child_test`'s guard.
         #[test]
-        fn a_planted_childs_failure_leads_its_report() {
+        fn a_planted_childs_failure_leads_with_the_canary_verdict() {
             let name = "m::t";
             let stdout = "\nrunning 1 test\ntest m::t ... FAILED\n\nfailures:\n    m::t\n";
-            let stderr = "\nthread 'm::t' panicked at a.rs:1:2:\nthe item ended\nwith no env\n\nnote: run with `RUST_BACKTRACE=1`\n";
+            let stderr = "\nthread 'm::t' panicked at a.rs:1:2:\nthe item ended\n";
             let report = child_failure("m::t failed (exit status: 101)", name, stdout, stderr);
-            let outer = format!("\nrunning 1 test\n{report}\ntest m::t ... FAILED\n");
-            let recorded: Vec<&str> = outer
-                .lines()
-                .skip_while(|line| *line != "running 1 test")
-                .skip(1)
-                .take_while(|line| *line != "test m::t ... FAILED")
-                .collect();
             assert_eq!(
-                recorded[..5],
+                report.lines().take(3).collect::<Vec<_>>(),
                 [
                     "m::t failed (exit status: 101)",
                     "canary check: did not fire (no `CANARY FOUND` in the child's output)",
                     "  thread 'm::t' panicked at a.rs:1:2:",
-                    "  the item ended",
-                    "  with no env",
                 ]
-            );
-            assert_eq!(
-                recorded.last(),
-                Some(&"  | note: run with `RUST_BACKTRACE=1`"),
-                "the whole dump is recorded: {recorded:?}"
             );
 
             let leaked = "thread 'm::t' panicked at b.rs:3:4:\nCANARY FOUND: x's launch environment carries a credential: [\"`CAIRN_MCP_SECRET` is set\"]\n";

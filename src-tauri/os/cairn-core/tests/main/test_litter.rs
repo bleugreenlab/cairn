@@ -34,8 +34,16 @@ fn a_test_process_leaves_nothing_in_its_temp_directory_or_in_tmp() {
     assert!(
         output.status.success()
             && stdout.contains(&format!("{} passed", crate::LITTER_PROBES.len())),
-        "the probe tests did not all run and pass:\n{stdout}\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        "{}",
+        cairn_common::child_test::report(
+            &format!(
+                "the probe tests did not all run and pass ({})",
+                output.status
+            ),
+            &crate::LITTER_PROBES.join(" "),
+            &stdout,
+            &String::from_utf8_lossy(&output.stderr)
+        )
     );
 
     let left: Vec<_> = std::fs::read_dir(temp.path())

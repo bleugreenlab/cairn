@@ -8,6 +8,8 @@ pub mod build_identity;
 pub mod cache_distance;
 pub mod callback_contract;
 pub mod change_validation;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod child_test;
 pub mod companion_protocol;
 pub mod conflict_scaffolding;
 pub mod contract;
