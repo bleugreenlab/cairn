@@ -507,8 +507,9 @@ pub(crate) async fn end(
 /// What follows a generation's ending, whatever ended it: a verification of
 /// its draft still running is cancelled (a draft that ended unverified can no
 /// longer be saved, so it would only hold the pool), its agent's questions are
-/// withdrawn, Settings and the catalog are told, and a run waiting on it moves
-/// on (loads what it verified, or fails with its why).
+/// withdrawn, its trial engine is stopped unless a run waits to adopt it
+/// ([`super::trial`]), Settings and the catalog are told, and a run waiting on
+/// it moves on (loads what it verified, or fails with its why).
 pub async fn ended_here(orch: &Orchestrator, row: &GenerationRow) {
     if row.state != VERIFIED {
         if let Some(verification) = row.verification_id.as_deref() {
@@ -530,6 +531,7 @@ pub async fn ended_here(orch: &Orchestrator, row: &GenerationRow) {
     if !row.job_id.is_empty() {
         withdraw_questions(orch, &row.job_id).await;
     }
+    super::trial::settle(orch).await;
     announce(orch);
     crate::orchestrator::inference_run::spawn_reconcile(orch);
 }

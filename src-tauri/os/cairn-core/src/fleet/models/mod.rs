@@ -71,6 +71,7 @@ pub mod testing {
             pool: Some(pool.into()),
             refused: None,
             verbs: BTreeSet::new(),
+            reserved_for: None,
             standby: false,
         }
     }
@@ -753,7 +754,9 @@ async fn passed_book<'a>(
 /// deployment of a generated profile no verification has promoted as it
 /// stands is refused here, by the same rule its start is refused by, so no
 /// request, pin, warm model or start by hand chooses it; only the claim of
-/// the verification the operator approved acquires one.
+/// the verification the operator approved acquires one. A generation's trial
+/// engine, admitted only while its profile awaits confirmation, is reserved
+/// for that generation's own requester ([`Acquirable::reserved_for`]).
 async fn catalog_now(
     db: &LocalDb,
     inventory: &Inventory,
@@ -761,7 +764,21 @@ async fn catalog_now(
 ) -> Result<(Vec<Pool>, BTreeMap<DeploymentId, Acquirable>), String> {
     let pools = host.pools();
     let mut catalog = rules::catalog(inventory, &pools, &host.roles());
-    let gate = Gate::load(db).await?;
+    gate_catalog(&Gate::load(db).await?, inventory, &mut catalog);
+    Ok((pools, catalog))
+}
+
+/// Apply the promotion gate to `catalog`: refuse what may not start, and
+/// reserve a generation's draft for its own trial requester. A refused draft
+/// stays reserved, since a resident is served whatever the gate says: a
+/// trial engine whose admission was just withdrawn (its profile edited) must
+/// not be chosen by anyone else before its sweep stops it.
+fn gate_catalog(
+    gate: &Gate,
+    inventory: &Inventory,
+    catalog: &mut BTreeMap<DeploymentId, Acquirable>,
+) {
+    use crate::orchestrator::inference_generate::trial::requester;
     for (id, acquirable) in catalog.iter_mut() {
         let Some(deployment) = inventory.deployments.get(id) else {
             continue;
@@ -769,9 +786,20 @@ async fn catalog_now(
         if let Some(why) = gate.start_refusal(inventory, deployment) {
             acquirable.pool = None;
             acquirable.refused = Some(why);
+            acquirable.reserved_for = gate.draft_owner(inventory, deployment).map(requester);
+            continue;
         }
+        acquirable.reserved_for = gate.trial_generation(inventory, deployment).map(requester);
     }
-    Ok((pools, catalog))
+}
+
+/// `catalog` without what `requester` may not choose.
+fn open_to(
+    mut catalog: BTreeMap<DeploymentId, Acquirable>,
+    requester: &str,
+) -> BTreeMap<DeploymentId, Acquirable> {
+    catalog.retain(|_, acquirable| acquirable.open_to(requester));
+    catalog
 }
 
 /// One pass, holding the book.
@@ -890,6 +918,22 @@ async fn pass_locked(
     book.stalled = stalled;
     book.passed_at = now;
     Ok(())
+}
+
+/// The idle window placement holds `pool`'s residents to, as its last pass
+/// derived it (the built-in window before any pass). Only reads the book.
+pub async fn idle_window(orch: &Orchestrator, pool: &PoolKey) -> Ms {
+    orch.fleet
+        .models
+        .book
+        .lock()
+        .await
+        .settings
+        .get(pool)
+        .copied()
+        .unwrap_or_default()
+        .idle
+        .ms()
 }
 
 /// One pass of placement's model rules.
@@ -1021,7 +1065,8 @@ pub async fn request_selection_with(
     let (model, profile) = selection;
     let mut book = passed_book(db, host, now).await?;
     let inventory = load_inventory(db).await?;
-    let (_, mut catalog) = catalog_now(db, &inventory, host).await?;
+    let (_, catalog) = catalog_now(db, &inventory, host).await?;
+    let mut catalog = open_to(catalog, requester);
     catalog.retain(|id, _| {
         inventory.deployments.get(id).is_some_and(|deployment| {
             profile.is_none_or(|profile| deployment.profile.as_str() == profile)
@@ -1184,7 +1229,7 @@ pub async fn pin_inner(
     let (_, catalog) = catalog_now(db, &inventory, host).await?;
     let deployment = match &target {
         PinTarget::Model { name, pool } => choose_deployment(
-            &catalog,
+            &open_to(catalog.clone(), holder),
             &book.state.residents,
             &book.stalled,
             name,
@@ -1197,6 +1242,11 @@ pub async fn pin_inner(
             })?;
             if let Some(why) = &acquirable.refused {
                 return Err(format!("{id} cannot run: {why}"));
+            }
+            if !acquirable.open_to(holder) {
+                return Err(format!(
+                    "{id} is the trial engine of a profile awaiting the operator's confirmation, and is pinned by no one"
+                ));
             }
             id.clone()
         }
@@ -1391,10 +1441,11 @@ pub async fn preference_with(
     let mut lines = Vec::new();
     if let Some(warm) = warm {
         if let Some(name) = &warm {
-            let Some(found) = catalog
-                .values()
-                .find(|a| a.pool.as_ref() == Some(pool) && a.model.eq_ignore_ascii_case(name))
-            else {
+            let Some(found) = catalog.values().find(|a| {
+                a.pool.as_ref() == Some(pool)
+                    && a.reserved_for.is_none()
+                    && a.model.eq_ignore_ascii_case(name)
+            }) else {
                 let deployable: BTreeSet<&str> = catalog
                     .values()
                     .filter(|a| a.pool.as_ref() == Some(pool))
@@ -1805,10 +1856,13 @@ pub async fn view_with(db: &LocalDb, host: &dyn Host) -> Result<ModelsView, Stri
         String,
         BTreeMap<cairn_models::types::catalog::VerbKind, DeploymentId>,
     > = BTreeMap::new();
-    for candidate in book.catalog.values() {
+    // An ordinary caller's routes: a trial engine reserved for its own
+    // generation is no model's route.
+    let ordinary = open_to(book.catalog.clone(), "");
+    for candidate in ordinary.values() {
         for verb in &candidate.verbs {
             if let Ok(deployment) = choose_deployment(
-                &book.catalog,
+                &ordinary,
                 &book.state.residents,
                 &book.stalled,
                 &candidate.model,

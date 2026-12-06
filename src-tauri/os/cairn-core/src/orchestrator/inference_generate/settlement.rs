@@ -58,6 +58,7 @@ async fn settle_one(orch: &Orchestrator, verification: &str) {
                 if !ended.job_id.is_empty() {
                     lifecycle::withdraw_questions(orch, &ended.job_id).await;
                 }
+                super::trial::settle(orch).await;
             }
             if settled.promoted.is_some() || settled.ended.is_some() {
                 lifecycle::announce(orch);

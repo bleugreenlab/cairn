@@ -6,6 +6,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{json, Value};
 
 use super::wire::{DecisionsResponse, WireQuestion};
+use crate::withdrawal::{self, SendError, Withdrawal};
 use crate::{upstream_error_detail, CompletionError};
 
 /// Where a decision deployment lives and how it authenticates, whichever of
@@ -28,6 +29,10 @@ pub struct DecisionsEndpoint {
     /// (OpenRouter's `provider` routing object), merged by
     /// [`crate::merge_extras`].
     pub extras: serde_json::Map<String, Value>,
+    /// Set when Cairn can withdraw what serves this endpoint (one of its own
+    /// deployments, or one playground call to it): a withdrawn call is cut
+    /// off and its connection closed.
+    pub withdrawal: Option<Withdrawal>,
 }
 
 /// Header values carry bearer keys; only their names are printed.
@@ -47,6 +52,7 @@ impl std::fmt::Debug for DecisionsEndpoint {
             )
             .field("context_limits", &self.context_limits)
             .field("extras", &self.extras)
+            .field("withdrawal", &self.withdrawal)
             .finish()
     }
 }
@@ -107,39 +113,45 @@ impl WholeReply {
 }
 
 /// One decision POST, either wire's. Only a request that never got a reply
-/// is an error here; an HTTP failure comes back as its status and body.
+/// is an error here; an HTTP failure comes back as its status and body. It is
+/// sent through [`withdrawal::send`], so the endpoint's withdrawal cuts it
+/// off, connection and all, whether or not its reply has begun.
 pub(crate) fn post_whole(
     endpoint: &DecisionsEndpoint,
     body: &Value,
     timeout: Duration,
 ) -> Result<WholeReply, CompletionError> {
-    let client = cairn_tls::blocking_client_builder()
+    let client = cairn_tls::client_builder()
         .timeout(timeout)
         .build()
         .map_err(|error| CompletionError::Upstream(error.to_string()))?;
-    let response = client
+    let request = client
         .post(&endpoint.url)
         .headers(
             endpoint
                 .header_map()
                 .map_err(CompletionError::InvalidRequest)?,
         )
-        .json(body)
-        .send()
-        .map_err(|error| {
-            if error.is_timeout() {
-                CompletionError::Timeout
-            } else {
-                CompletionError::Upstream(format!(
-                    "{} decision request failed: {error}",
-                    endpoint.provider_name
-                ))
-            }
-        })?;
+        .json(body);
+    let withdrawal = endpoint.withdrawal.as_ref();
+    let response = withdrawal::send(request, withdrawal).map_err(|error| match error {
+        SendError::Withdrawn => CompletionError::withdrawn(&endpoint.provider_name),
+        SendError::Request(error) if error.is_timeout() => CompletionError::Timeout,
+        SendError::Request(error) => CompletionError::Upstream(format!(
+            "{} decision request failed: {error}",
+            endpoint.provider_name
+        )),
+    })?;
     let status = response.status();
-    let text = response
-        .text()
-        .map_err(|error| CompletionError::InvalidResponse(error.to_string()))?;
+    let text = response.text().map_err(|error| match error.kind() {
+        std::io::ErrorKind::TimedOut => CompletionError::Timeout,
+        std::io::ErrorKind::ConnectionAborted
+            if withdrawal.is_some_and(Withdrawal::is_withdrawn) =>
+        {
+            CompletionError::withdrawn(&endpoint.provider_name)
+        }
+        _ => CompletionError::InvalidResponse(error.to_string()),
+    })?;
     Ok(WholeReply { status, text })
 }
 

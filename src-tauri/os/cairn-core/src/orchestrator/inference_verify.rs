@@ -684,6 +684,19 @@ async fn claim_pool(db: &LocalDb, claim: Claim) -> Result<Claimed, String> {
     .map_err(|error| format!("write inference_verifications: {error}"))
 }
 
+/// Who a claim's pass is kept loaded for. A generation draft's trial is kept
+/// for the profile card awaiting the operator's confirmation
+/// ([`super::inference_generate::trial`]); a run waiting on the generation
+/// adopts it once the profile is confirmed, since the trial already runs
+/// under the run's ordinary id. Any other claim is kept for the run it
+/// recorded, if any.
+fn keeper(generation: Option<&str>, run: Option<i64>) -> Option<String> {
+    match generation {
+        Some(generation) => Some(super::inference_generate::trial::requester(generation)),
+        None => run.map(super::inference_run::requester),
+    }
+}
+
 /// The plan of a draft revision's claim that is already running, returned to
 /// a repeated start.
 fn replayed(
@@ -709,12 +722,7 @@ fn replayed(
         pool: PoolKey::from(claim.pool.as_str()),
         deployment: deployment.id.clone(),
         head,
-        // A generation draft's trial is never kept: confirming its profile
-        // loads it afresh.
-        then_keep: claim
-            .run_id
-            .filter(|_| claim.generation_id.is_none())
-            .map(super::inference_run::requester),
+        then_keep: keeper(claim.generation_id.as_deref(), claim.run_id),
         run: claim.run_id,
         created_deployment: claim.created_deployment,
         replayed: true,
@@ -899,11 +907,7 @@ pub async fn begin(
         pool: pool_id.clone(),
         deployment: deployment.id,
         head,
-        // A generation draft's trial is never kept: confirming its profile
-        // loads it afresh.
-        then_keep: run
-            .filter(|_| binding_generation.is_none())
-            .map(super::inference_run::requester),
+        then_keep: keeper(binding_generation.as_deref(), run),
         run,
         created_deployment,
         replayed: false,
@@ -1065,6 +1069,23 @@ async fn hand_over(
     }
 }
 
+/// Whether `plan`'s pass is still the trial its generation's profile card
+/// awaits confirmation of ([`Gate::trial_of`]): only then is its engine
+/// handed to the card.
+async fn trial_admits(db: &LocalDb, plan: &Planned) -> Result<bool, String> {
+    let inventory = load_inventory(db).await?;
+    let (Some(profile), Some(deployment)) = (
+        inventory.profiles.get(&plan.profile),
+        inventory.deployments.get(&plan.deployment),
+    ) else {
+        return Ok(false);
+    };
+    Ok(Gate::load(db)
+        .await?
+        .trial_of(profile, deployment)
+        .is_some_and(|pass| pass.id == plan.id))
+}
+
 /// Whether a pass of a generation's draft promoted it: only a promoted pass
 /// is handed to an ordinary request. A profile no generation owns has nothing
 /// to promote.
@@ -1107,10 +1128,12 @@ async fn add_afterwards(
 /// request; a generated profile that is not promoted is unloaded instead,
 /// never left resident unpromoted.
 ///
-/// A generation draft's claim is a trial and is never kept: its engine is
-/// released before its pass is stored, and the pass promotes nothing until
-/// the operator confirms the profile Cairn renders from it. Confirming loads
-/// the saved profile afresh as an ordinary load.
+/// A generation draft's claim is a trial. Its pass promotes nothing until the
+/// operator confirms the profile Cairn renders from it, but its engine is
+/// kept loaded for that profile's card while it awaits confirmation
+/// ([`super::inference_generate::trial`]), handed over only while the gate
+/// still admits it as that trial. Confirming with a run waiting adopts the
+/// kept engine; otherwise the trial module stops it.
 ///
 /// A generation's draft is never revised by its own verification: clamping its
 /// context would change the revision this claim is for and its profile
@@ -1161,7 +1184,7 @@ pub async fn run(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Result<Outcome,
         }
     }
     let keeping = match (&measured, &plan.then_keep) {
-        (Ok(_), Some(requester)) if !trial => Some(requester.clone()),
+        (Ok(_), Some(requester)) => Some(requester.clone()),
         _ => None,
     };
     let problems = match keeping {
@@ -1211,11 +1234,22 @@ pub async fn run(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Result<Outcome,
     act.settled(plan.id.clone()).await;
     match keeping {
         Some(requester) if outcome == Outcome::Passed => {
-            let handed = if promoted_by(db, plan).await? {
+            let (admitted, why) = if trial {
+                (
+                    trial_admits(db, plan).await?,
+                    "its generation no longer awaits confirmation of this pass",
+                )
+            } else {
+                (
+                    promoted_by(db, plan).await?,
+                    "its pass did not promote the generated profile",
+                )
+            };
+            let handed = if admitted {
                 keep(db, act, plan, &requester).await
             } else {
                 let mut problems = vec![format!(
-                    "it was not kept loaded for {requester}: its pass did not promote generated profile {}",
+                    "it was not kept loaded for {requester}: {why} {}",
                     plan.profile
                 )];
                 problems.extend(release(db, act, plan).await);
@@ -2055,6 +2089,7 @@ pub fn spawn_recovery(orch: super::Orchestrator) {
             log::warn!("inference: reconciling runs at startup failed: {error}");
         }
         super::inference_run::spawn_watch(orch.clone());
+        super::inference_generate::trial::spawn_sweep(orch.clone());
     });
 }
 
@@ -2073,6 +2108,9 @@ pub async fn spawn(
         .first()
         .ok_or_else(|| format!("no profile to verify on pool {}", pool.key))?
         .clone();
+    // A trial engine its card no longer awaits (a revised draft's) is
+    // stopped before a verification can claim its deployment.
+    super::inference_generate::trial::settle(orch).await;
     let plan = match begin(
         &orch.db.local,
         first.as_str(),
@@ -2708,10 +2746,14 @@ machines:
         let fake = Fake::new(&db);
         *fake.kv_tokens.lock().unwrap() = 262_144;
         assert_eq!(run(&db, &fake, &plan).await.unwrap(), Outcome::Passed);
-        // The pass is a trial: it saves nothing, and its engine is released.
+        // The pass is a trial: it saves nothing, and its engine is kept for
+        // the profile card, its verification pin released.
         assert_eq!(
-            fake.calls().last().unwrap(),
-            &format!("unload verify-embed-box verify:{}", plan.id)
+            fake.calls()[1..],
+            [
+                "request verify-embed-box Qwen/Qwen3-Embedding-4B box trial:g".to_string(),
+                format!("unpin verify-embed-box verify:{}", plan.id),
+            ]
         );
         assert_eq!(
             promotion::load_owned(&db).await.unwrap()["embed"].promoted,
@@ -3554,7 +3596,7 @@ machines:
     }
 
     #[tokio::test]
-    async fn a_runs_draft_trial_runs_under_its_ordinary_id_and_is_released_at_its_pass() {
+    async fn a_runs_draft_trial_runs_under_its_ordinary_id_and_is_kept_for_its_card() {
         let db = seeded("inference-verify-run-trial").await;
         own(&db, "embed").await;
         let run_id = wanted(&db).await;
@@ -3568,7 +3610,11 @@ machines:
             "the claim chose the final ordinary id; nothing is renamed later"
         );
         assert_eq!(plan.run, Some(run_id));
-        assert_eq!(plan.then_keep, None, "a trial is never kept");
+        assert_eq!(
+            plan.then_keep.as_deref(),
+            Some("trial:g"),
+            "kept for the card, not the run, until the profile is confirmed"
+        );
         assert!(plan.created_deployment);
         assert_eq!(run(&db, &fake, &plan).await.unwrap(), Outcome::Passed);
         let holder = format!("verify:{}", plan.id);
@@ -3576,9 +3622,10 @@ machines:
             fake.calls(),
             vec![
                 format!("pin embed-box {holder}"),
-                format!("unload embed-box {holder}"),
+                "request embed-box Qwen/Qwen3-Embedding-4B box trial:g".to_string(),
+                format!("unpin embed-box {holder}"),
             ],
-            "released at its pass, never handed to the run"
+            "kept loaded under the ordinary id the run adopts once its profile is confirmed"
         );
         let owned = promotion::load_owned(&db).await.unwrap();
         assert_eq!(owned["embed"].promoted, None);
@@ -3605,7 +3652,7 @@ machines:
     }
 
     #[tokio::test]
-    async fn a_verification_of_a_draft_no_run_wants_still_unloads_under_its_verify_id() {
+    async fn a_trial_no_run_wants_is_kept_for_its_card_under_its_verify_id() {
         let db = seeded("inference-verify-run-none").await;
         own(&db, "embed").await;
         let fake = roomy(&db);
@@ -3613,10 +3660,42 @@ machines:
             .await
             .unwrap();
         assert_eq!(plan.deployment.as_str(), "verify-embed-box");
-        assert_eq!((plan.run, plan.then_keep.clone()), (None, None));
+        assert_eq!(
+            (plan.run, plan.then_keep.as_deref()),
+            (None, Some("trial:g"))
+        );
         assert_eq!(run(&db, &fake, &plan).await.unwrap(), Outcome::Passed);
         assert_eq!(
             fake.calls().last().unwrap(),
+            &format!("unpin verify-embed-box verify:{}", plan.id)
+        );
+        assert!(!fake.calls().iter().any(|call| call.starts_with("unload")));
+    }
+
+    #[tokio::test]
+    async fn a_trial_whose_draft_moved_on_before_its_pass_settled_is_unloaded() {
+        let db = seeded("inference-verify-trial-moved").await;
+        own(&db, "embed").await;
+        let fake = roomy(&db);
+        let plan = begin(&db, "embed", &solo(), &Network::default(), "agent", 1)
+            .await
+            .unwrap();
+        // The generation ended while the trial ran: the gate no longer
+        // admits it as the card's trial.
+        db.execute(
+            "UPDATE inference_generations SET state = 'cancelled' WHERE id = 'g'",
+            (),
+        )
+        .await
+        .unwrap();
+        assert_eq!(run(&db, &fake, &plan).await.unwrap(), Outcome::Passed);
+        let calls = fake.calls();
+        assert!(
+            !calls.iter().any(|call| call.starts_with("request")),
+            "{calls:?}"
+        );
+        assert_eq!(
+            calls.last().unwrap(),
             &format!("unload verify-embed-box verify:{}", plan.id)
         );
     }

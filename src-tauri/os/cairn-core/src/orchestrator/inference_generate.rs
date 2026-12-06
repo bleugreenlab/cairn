@@ -53,6 +53,8 @@ pub(crate) mod replacement;
 pub(crate) mod settlement;
 /// The plain summary of a draft as written, which its profile opens with.
 pub mod summary;
+/// The trial engine behind an unconfirmed profile card, and its playground.
+pub mod trial;
 
 /// A generation still being worked on.
 pub const RUNNING: &str = "running";

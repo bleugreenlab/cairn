@@ -85,6 +85,10 @@ impl CompletionWire<'_> {
                 .withdrawal
                 .as_ref()
                 .map(|withdrawal| (withdrawal, endpoint.provider_name.as_str())),
+            Self::Decisions(endpoint) | Self::SystemOne(endpoint) => endpoint
+                .withdrawal
+                .as_ref()
+                .map(|withdrawal| (withdrawal, endpoint.provider_name.as_str())),
             _ => None,
         }
     }

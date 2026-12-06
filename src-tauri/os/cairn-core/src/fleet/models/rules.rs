@@ -74,6 +74,14 @@ pub struct Acquirable {
     /// What its profile serves ([`cairn_inference::profile_verbs`]): a
     /// request for any other verb is never routed here.
     pub verbs: BTreeSet<VerbKind>,
+    /// The one requester that may choose it, when only that requester may: a
+    /// generation's trial engine (`trial:<generation>`), admitted only while
+    /// its profile awaits confirmation. Placement serves a resident by model
+    /// name whatever the gate says, so without this an ordinary request for
+    /// the same model could land on an unconfirmed draft. It is never pinned,
+    /// warmed or requested for anyone else.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reserved_for: Option<String>,
     /// The deployment record's standby: chosen for its model only while no
     /// other deployment of it can serve ([`super::requests::choose_deployment`]).
     pub standby: bool,
@@ -82,6 +90,13 @@ pub struct Acquirable {
 impl Acquirable {
     fn overlaps(&self, machines: &BTreeSet<String>) -> bool {
         !self.machines.is_disjoint(machines)
+    }
+
+    /// Whether `requester` may choose it.
+    pub fn open_to(&self, requester: &str) -> bool {
+        self.reserved_for
+            .as_deref()
+            .is_none_or(|reserved| reserved == requester)
     }
 }
 
@@ -159,6 +174,7 @@ pub fn catalog(
                 verbs: profile
                     .map(cairn_inference::profile_verbs)
                     .unwrap_or_default(),
+                reserved_for: None,
                 standby: deployment.standby,
             };
             (deployment.id.clone(), acquirable)
@@ -999,16 +1015,21 @@ pub fn plan(state: &State, input: Input<'_>) -> Plan {
             if wanted_here || now - clock.idle_since() < settings.idle.ms() {
                 continue;
             }
-            if residents
-                .values()
-                .any(|r| r.pool == pool.key && r.model.eq_ignore_ascii_case(warm))
-            {
+            let open = |id: &DeploymentId| {
+                input
+                    .catalog
+                    .get(id)
+                    .is_some_and(|a| a.reserved_for.is_none())
+            };
+            if residents.values().any(|r| {
+                r.pool == pool.key && r.model.eq_ignore_ascii_case(warm) && open(&r.deployment)
+            }) {
                 continue;
             }
             let Some(acquirable) = input
                 .catalog
                 .values()
-                .filter(|a| a.pool.as_ref() == Some(&pool.key))
+                .filter(|a| a.pool.as_ref() == Some(&pool.key) && a.reserved_for.is_none())
                 .find(|a| a.model.eq_ignore_ascii_case(warm))
             else {
                 continue;

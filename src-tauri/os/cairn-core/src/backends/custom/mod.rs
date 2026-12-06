@@ -233,6 +233,7 @@ impl CustomProviderConfig {
                 headers,
                 context_limits: None,
                 extras: Default::default(),
+                withdrawal: None,
             })),
             CustomProtocol::OpenAiImages => Err(format!(
                 "{} speaks the OpenAI Images protocol, which cannot answer a decision",

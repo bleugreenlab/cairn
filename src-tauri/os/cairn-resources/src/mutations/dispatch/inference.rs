@@ -930,10 +930,14 @@ pub(super) async fn dispatch(
             let generated = generation::stamp_operator_answers(orch, &agent.job_id, generated)
                 .await
                 .map_err(fail)?;
-            let (said, data) =
+            let written =
                 generation::write_generated(&orch.db.local, &agent.home, &agent.job_id, &generated)
-                    .await
-                    .map_err(fail)?;
+                    .await;
+            // A new revision ends the last one's trial engine before its own
+            // verification can claim the pool, and a refused last candidate
+            // ends the generation.
+            generation::trial::settle(orch).await;
+            let (said, data) = written.map_err(fail)?;
             let mut data = data;
             if let Some(id) = data
                 .get("generation")

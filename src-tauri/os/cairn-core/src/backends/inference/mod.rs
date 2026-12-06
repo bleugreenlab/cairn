@@ -31,8 +31,11 @@
 //! a completion does, within the embedding timeout ([`embed_route`]).
 
 mod adapter;
+mod playground;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use playground::try_trial;
 
 use std::sync::Mutex;
 use std::time::Duration;

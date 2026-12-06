@@ -296,6 +296,7 @@ impl AgentBackend for OpenRouterBackend {
                             admitted.zero_data_retention(),
                             http::Request::Whole,
                         ),
+                        withdrawal: None,
                     },
                     // Only decision models are listed for it (`decisions`
                     // output modality), each with its own head.
