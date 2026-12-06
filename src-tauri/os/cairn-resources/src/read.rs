@@ -64,6 +64,29 @@ use cairn_platform::stack::off_frame;
 use cairn_uri::{parse_uri, CairnResource};
 use std::path::{Path, PathBuf};
 
+/// The query keys an executors read accepts beside `format`, and whether it
+/// asked for the typed JSON projection (`format=json`) rather than Markdown.
+/// A refused key is named in the `Unsupported query parameter` form the read
+/// batch recognises, so it is stripped and reported rather than failing the read.
+fn executors_format(params: &[QueryParam], resource: &str, keys: &[&str]) -> Result<bool, String> {
+    if let Some(param) = params
+        .iter()
+        .find(|param| param.key != "format" && !keys.contains(&param.key.as_str()))
+    {
+        return Err(format!(
+            "Unsupported query parameter for {resource}: {}",
+            param.key
+        ));
+    }
+    match find_query_value(params, "format") {
+        None => Ok(false),
+        Some("json") => Ok(true),
+        Some(other) => Err(format!(
+            "Unsupported format `{other}` for {resource}: expected format=json, or omit format for Markdown"
+        )),
+    }
+}
+
 // Read repository declarations from the runner store, never an executor checkout.
 async fn executor_rust_pins(
     orch: &Orchestrator,
@@ -2656,412 +2679,8 @@ async fn render_resource_body(
                 None => crate::models::render_session(orch, &id),
             }
         }
-        CairnResource::Executors => {
-            match reject_query_params("executors", &params) {
-                Some(error) => error,
-                None => {
-                    let captured_at = cairn_core::internal::fleet::unix_time_ms();
-                    let executors = orch.fleet.inspect_executors(captured_at);
-                    let warming_up = orch.fleet_warming_up(executors.len(), captured_at);
-                    let incidents =
-                        cairn_core::internal::fleet::absence::incident_lines(orch).await;
-                    let enrolled = orch.fleet.unattached_enrolled_remotes();
-                    let publishers = cairn_core::internal::fleet::publishers::fleet_publishers(
-                        executors.iter().map(|executor| &executor.health),
-                        &enrolled,
-                        &orch.fleet.publisher_hosts(),
-                        captured_at,
-                    );
-                    let mut rendered = crate::executors::render_fleet(
-                        &executors,
-                        &enrolled,
-                        &orch.fleet.management().operations().in_flight(),
-                        // A process-wide fact established once at boot, read here
-                        // rather than threaded through the fleet: the runner's own
-                        // restart is not a machine's property.
-                        cairn_common::abnormal_exit::predecessor(),
-                        captured_at,
-                        warming_up,
-                        incidents.as_ref().unwrap_or(&Default::default()),
-                        &publishers,
-                    );
-                    if let Err(error) = incidents {
-                        rendered.push_str(&format!(
-                            "\nAbsence incident history unavailable: {error}\n"
-                        ));
-                    }
-                    rendered.push_str(&crate::executors::render_drain_initialization(
-                        orch.fleet.drain_initialization_error().as_deref(),
-                    ));
-                    rendered.push_str(&crate::executors::render_project_requirements(
-                        &orch.fleet.declared_project_capabilities(),
-                        &orch.fleet.learned_project_requirements(),
-                        captured_at,
-                    ));
-                    rendered.push_str(&render_machine_services_overview(orch, &publishers));
-                    rendered.push_str(&crate::executors::render_blocked_questions(
-                        &orch.fleet.blocked_questions(None, captured_at),
-                        orch.fleet.purpose_debt_journal_error().as_deref(),
-                    ));
-                    rendered.push_str(&crate::executors::render_held_lanes(
-                        &cairn_core::internal::execution::lane_breaker::held_review_lanes(&orch.db)
-                            .await,
-                    ));
-                    rendered.push_str(&crate::executors::render_colocated_supervision(
-                        orch.fleet.colocated_substrate().as_ref(),
-                        &orch.fleet.colocated_supervision(),
-                        executors.iter().any(|executor| executor.colocated),
-                        captured_at,
-                    ));
-                    let runner_events = cairn_core::internal::fleet::runner_events::load_window(
-                        &orch.db.local,
-                        captured_at.saturating_sub(60 * 60 * 1_000),
-                    )
-                    .await
-                    .map_err(|error| error.to_string());
-                    rendered.push_str(&crate::executors::render_runner_events(
-                        &runner_events,
-                        &orch.fleet.runner_events().journal_state(),
-                        |executor_id| orch.fleet.executor_name_for_text(executor_id),
-                        captured_at,
-                    ));
-                    let counters = orch.fleet.placement_counters();
-                    rendered.push_str(&crate::executors::render_placement_work(
-                        counters.totals(),
-                        counters.last_minute(),
-                        captured_at,
-                    ));
-                    rendered.push_str(&crate::executors::render_runner_pipe_floor(
-                        &orch.process_floor(),
-                    ));
-                    rendered.push_str(&orch.pipe_floor_record().await);
-                    let lanes = match orch.private_lane_budgets().await {
-                        Ok(sessions) => {
-                            cairn_core::internal::execution::jobs::call_lane_budgets(orch)
-                                .await
-                                .map(|calls| (sessions, calls))
-                        }
-                        Err(error) => Err(error),
-                    };
-                    match lanes {
-                        Ok((sessions, calls)) => rendered.push_str(
-                            &crate::executors::render_session_admission(
-                                &sessions,
-                                &calls,
-                                (captured_at / 1_000) as i64,
-                            ),
-                        ),
-                        Err(error) => rendered.push_str(&format!(
-                            "\n## Session admission\n\nUnavailable: could not read the admission queue ({error}).\n"
-                        )),
-                    }
-                    let listener = orch.fleet.executor_listener();
-                    rendered.push_str(&crate::executors::render_listener_identity(
-                        listener.as_ref(),
-                    ));
-                    match orch.fleet.listener_rotation_status() {
-                        Ok(Some(status)) => {
-                            rendered.push_str("\n## Pending listener rotation\n\n");
-                            rendered.push_str(&format!(
-                                "- Staged certificate SHA-256: {}\n",
-                                status.staged_fingerprint
-                            ));
-                            rendered.push_str(&format!(
-                                "- Started: {}\n",
-                                cairn_core::internal::clock::stamp_millis_with_seconds(
-                                    status.started_at_unix_ms as i64
-                                )
-                                .unwrap_or_else(|| "unknown".into())
-                            ));
-                            if status.pending_executor_ids.is_empty() {
-                                rendered.push_str("- Waiting for: no machines; cutover reconciliation is pending\n");
-                            } else {
-                                rendered.push_str("- Waiting for acknowledgements:\n");
-                                for machine in orch.fleet.listener_rotation_pending_machines(
-                                    &status.pending_executor_ids,
-                                ) {
-                                    rendered.push_str(&format!(
-                                        "  - {}: {}\n",
-                                        machine.name, machine.presence_cause
-                                    ));
-                                }
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(error) => rendered
-                            .push_str(&format!("\n## Listener rotation unavailable\n\n{error}\n")),
-                    }
-                    rendered
-                }
-            }
-        }
-        CairnResource::Executor { name } => {
-            let unsupported = params
-                .iter()
-                .find(|param| !matches!(param.key.as_str(), "view" | "request"));
-            if let Some(param) = unsupported {
-                format!(
-                    "Unsupported query parameter for executor resources: {}",
-                    param.key
-                )
-            } else {
-                let view = find_query_value(&params, "view");
-                let request_id = find_query_value(&params, "request");
-                let projection_error = match (view, request_id) {
-                    (None, None)
-                    | (Some("placements"), None)
-                    | (Some("placement"), Some(_))
-                    | (Some("attach-log"), None) => None,
-                    (None, Some(_)) => {
-                        Some("Executor request=<request-id> requires view=placement.")
-                    }
-                    (Some("placements"), Some(_)) => Some(
-                        "Executor view=placements does not accept request; use view=placement.",
-                    ),
-                    (Some("placement"), None) => {
-                        Some("Executor view=placement requires request=<request-id>.")
-                    }
-                    (Some(_), _) => Some(
-                        "Unsupported executor view. Expected placements, placement, or attach-log.",
-                    ),
-                };
-                if let Some(error) = projection_error {
-                    return error.to_string();
-                }
-                let captured_at = cairn_core::internal::fleet::unix_time_ms();
-                let executors = orch.fleet.inspect_executors(captured_at);
-                let enrolled = orch.fleet.unattached_enrolled_remotes();
-                let publishers = cairn_core::internal::fleet::publishers::fleet_publishers(
-                    executors.iter().map(|executor| &executor.health),
-                    &enrolled,
-                    &orch.fleet.publisher_hosts(),
-                    captured_at,
-                );
-                let notices = if view.is_none() {
-                    cairn_core::internal::resource_notices::render_for(
-                        orch,
-                        &format!("cairn://executors/{name}"),
-                    )
-                    .await
-                } else {
-                    String::new()
-                };
-                let rendered = match executors.iter().find(|executor| executor.name == name) {
-                    Some(executor) => match (view, request_id) {
-                        (None, _) => {
-                            let recorded_kills = crate::executors::recorded_suite_kills(
-                                &orch.db.local,
-                                executor,
-                                captured_at,
-                            )
-                            .await;
-                            let attributions = crate::executors::running_attributions(orch, executor).await;
-                            let (rust_pins, rust_pin_gaps) = executor_rust_pins(orch, executor).await;
-                            let mut rendered = crate::executors::frame_as_publisher(
-                                crate::executors::render_executor_with_kills(
-                                    executor,
-                                    Some(&recorded_kills),
-                                    &orch.fleet,
-                                    &rust_pins,
-                                    &attributions,
-                                ),
-                                &executor.health.identity.executor_id,
-                                &publishers,
-                            );
-                            rendered.push_str(&crate::executors::render_host_publisher(
-                                &executor.health.identity.executor_id,
-                                &publishers,
-                            ));
-                            if !rust_pin_gaps.is_empty() {
-                                rendered.push_str("\n## Repository Rust pins unavailable\n\n");
-                                for gap in rust_pin_gaps {
-                                    rendered.push_str(&format!("- {}\n", gap.replace(['\n', '\r'], " ")));
-                                }
-                            }
-                            match cairn_core::internal::fleet::absence::incident_lines(orch).await {
-                                Ok(incidents) => {
-                                    if let Some(incident) = incidents.get(&executor.health.identity.executor_id) {
-                                        rendered.push_str("\n## Absence incident\n\n");
-                                        rendered.push_str(incident);
-                                    }
-                                }
-                                Err(error) => rendered.push_str(&format!("\nAbsence incident history unavailable: {error}\n")),
-                            }
-                            rendered.push_str(&crate::executors::render_room_line(
-                                &orch.fleet.room_line(&executor.health.identity.executor_id, captured_at),
-                                &executor.name,
-                                captured_at,
-                            ));
-                            if let Some(pinned) =
-                                crate::check_requests::pinned_section(orch, &executor.name)
-                                    .await
-                            {
-                                rendered.push_str(&pinned);
-                            }
-                            if let Some(parked) = crate::request_lifecycle::parked_section(
-                                orch,
-                                &executor.health.identity.executor_id,
-                            )
-                            .await
-                            {
-                                rendered.push_str(&parked);
-                            }
-                            rendered.push_str(&cairn_core::internal::execution::checks_main::render_machine_adoptions(orch, &executor.name));
-                            rendered.push_str(&cairn_core::internal::execution::checks_main::render_machine_restart_streaks(
-                                orch,
-                                &executor.health.identity.executor_id,
-                            ));
-                            rendered.push_str(&crate::executors::render_blocked_questions(
-                                &orch.fleet.blocked_questions(
-                                    Some(&executor.health.identity.executor_id),
-                                    captured_at,
-                                ),
-                                None,
-                            ));
-                            if executor.colocated {
-                                rendered.push_str("\n## Fresh-pipe floor engagements\n\n");
-                                rendered.push_str(&orch.pipe_floor_record().await);
-                                if let Some(diagnostic) = orch.fleet.memory_diagnostic(
-                                    executor.health.connection_generation, captured_at,
-                                ) {
-                                    let runner = orch.process_state.memory_diagnostic(&diagnostic.run_id);
-                                    rendered.push_str(&crate::executors::render_memory_diagnostic(
-                                        &diagnostic, runner.as_ref(), captured_at,
-                                    ));
-                                }
-                                rendered.push_str(
-                                    &crate::executors::render_runner_scratch(
-                                        &orch.host_scratch.report(),
-                                        captured_at,
-                                    ),
-                                );
-                                let configured =
-                                    cairn_core::config::settings::load_fleet(&orch.config_dir)
-                                        .colocated_build_root
-                                        .map(|root| root.path);
-                                rendered.push_str(
-                                    &crate::executors::render_pending_build_root(
-                                        configured.as_deref(),
-                                        executor
-                                            .health
-                                            .build_volume
-                                            .as_ref()
-                                            .map(|report| report.root.as_str()),
-                                    ),
-                                );
-                                rendered.push_str(
-                                    &crate::executors::render_colocated_supervision(
-                                        orch.fleet.colocated_substrate().as_ref(),
-                                        &orch.fleet.colocated_supervision(),
-                                        true,
-                                        captured_at,
-                                    ),
-                                );
-                                rendered.push_str(
-                                    &crate::executors::render_compile_cache_fitness(
-                                        &orch.compile_cache_fitness(),
-                                    ),
-                                );
-                            }
-                            rendered.push_str(&render_machine_services(orch, &name));
-                            rendered
-                        }
-                        (Some("placements"), _) => crate::executors::render_placements(executor),
-                        (Some("placement"), Some(request_id)) => {
-                            crate::executors::read_placement(
-                                &orch.db.local,
-                                executor,
-                                request_id,
-                                orch.fleet.queued_request_account(request_id),
-                            )
-                            .await
-                        }
-                        // A machine whose link is up has no failed attach to
-                        // account for. The runner keeps its account only while
-                        // the machine is unattached, so this is an absence to
-                        // state rather than an empty log to render.
-                        (Some("attach-log"), _) => {
-                            let mut out = format!(
-                                "No attach log for executor `{name}`: it is attached and its link is up. The runner keeps an attach account only for a machine that is not reporting.\n"
-                            );
-                            // A retirement runs while the link is up, so its
-                            // account is rendered whatever the link's state.
-                            let retired = orch
-                                .fleet
-                                .remote_retirement(&executor.health.identity.executor_id);
-                            if !retired.is_empty() {
-                                out.push('\n');
-                                out.push_str(&crate::executors::retirement_lines(&retired));
-                            }
-                            out
-                        }
-                        _ => unreachable!("executor projection was validated above"),
-                    },
-                    // A name that addresses an enrolled machine addresses
-                    // something real; answering "no such executor" for a machine
-                    // whose link is down is the silent absence this resource
-                    // exists to end.
-                    // `local` unattached is the runner's own supervisor at work,
-                    // and its account is the answer rather than "unknown".
-                    None if name == cairn_common::executor_protocol::LOCAL_EXECUTOR_NAME && view.is_none() => {
-                        let supervision = crate::executors::render_colocated_supervision(
-                            orch.fleet.colocated_substrate().as_ref(),
-                            &orch.fleet.colocated_supervision(),
-                            false,
-                            captured_at,
-                        );
-                        if supervision.is_empty() {
-                            format!("# Executor {name}\n\nThe colocated executor is not attached to this runner, and its supervisor has nothing to report.\n")
-                        } else {
-                            format!("# Executor {name}\n{supervision}")
-                        }
-                    }
-                    None => match enrolled.iter().find(|remote| remote.name == name) {
-                        Some(remote) if view == Some("attach-log") => {
-                            crate::executors::render_attach_log(remote, captured_at)
-                        }
-                        Some(_) if view.is_some() => format!("Placement history is unavailable for executor `{name}` because it is enrolled but not attached. Read cairn://executors/{name} for its link status."),
-                        // A detached machine is the likeliest holder of a
-                        // blocked question, so its page names them.
-                        Some(remote) => {
-                            let incidents = cairn_core::internal::fleet::absence::incident_lines(orch).await;
-                            let incident = incidents.as_ref().ok().and_then(|rows| rows.get(&remote.executor_id));
-                            let mut rendered = crate::executors::frame_as_publisher(
-                                crate::executors::render_enrolled_remote(remote, captured_at, incident.map(String::as_str)),
-                                &remote.executor_id,
-                                &publishers,
-                            );
-                            rendered.push_str(&crate::executors::render_host_publisher(
-                                &remote.executor_id,
-                                &publishers,
-                            ));
-                            if let Err(error) = incidents {
-                                rendered.push_str(&format!("\nAbsence incident history unavailable: {error}\n"));
-                            }
-                            rendered.push_str(&cairn_core::internal::execution::checks_main::render_machine_adoptions(orch, &name));
-                            rendered.push_str(&crate::executors::render_blocked_questions(
-                                &orch.fleet.blocked_questions(Some(&remote.executor_id), captured_at),
-                                None,
-                            ));
-                            rendered
-                        }
-                        // An enrollment in flight has reserved this name and is
-                        // minutes from holding a machine. Answering "unknown"
-                        // for that window would make a working enrollment look
-                        // like a typo.
-                        None => match orch.fleet.management().operations().latest_for(&name) {
-                            Some(_) if view == Some("attach-log") => format!("No attach log for executor `{name}`: its enrollment is still in progress and no attach attempt has completed. Read cairn://executors/{name} for enrollment status."),
-                            Some(_) if view.is_some() => format!("Placement history is unavailable for executor `{name}` because its enrollment is still in progress. Read cairn://executors/{name} for enrollment status."),
-                            Some(operation) => crate::executors::render_enrollment(&operation, captured_at),
-                            None => crate::executors::unknown_executor(
-                                &name, &executors, &enrolled,
-                            ),
-                        },
-                    },
-                };
-                format!("{notices}{rendered}")
-            }
-        }
+        CairnResource::Executors => off_frame(|| executors_fleet_page(orch, &params)).await,
+        CairnResource::Executor { name } => off_frame(|| executor_page(orch, name, &params)).await,
         CairnResource::Project { project } => {
             if find_query_value(&params, "search").is_some() {
                 format!(
@@ -4707,6 +4326,495 @@ async fn render_resource_body(
 /// `cairn://websearch?q=`: the query rides in `?q=` as literal text (no
 /// URL-encoding), and the selected provider's results come back as a ranked
 /// title · url · snippet list.
+/// `cairn://executors`: the fleet page, or its typed projection under `format=json`.
+async fn executors_fleet_page(orch: &Orchestrator, params: &[QueryParam]) -> String {
+    match executors_format(&params, "the executors collection", &[]) {
+        Err(error) => error,
+        Ok(json) => {
+            let captured_at = cairn_core::internal::fleet::unix_time_ms();
+            let executors = orch.fleet.inspect_executors(captured_at);
+            let warming_up = orch.fleet_warming_up(executors.len(), captured_at);
+            let enrolled = orch.fleet.unattached_enrolled_remotes();
+            let publishers = cairn_core::internal::fleet::publishers::fleet_publishers(
+                executors.iter().map(|executor| &executor.health),
+                &enrolled,
+                &orch.fleet.publisher_hosts(),
+                captured_at,
+            );
+            if json {
+                return crate::executors::projection::fleet_json(
+                    &executors,
+                    &enrolled,
+                    &orch.fleet.management().operations().in_flight(),
+                    &publishers,
+                    captured_at,
+                    warming_up,
+                );
+            }
+            let incidents = cairn_core::internal::fleet::absence::incident_lines(orch).await;
+            let mut rendered = crate::executors::render_fleet(
+                &executors,
+                &enrolled,
+                &orch.fleet.management().operations().in_flight(),
+                // A process-wide fact established once at boot, read here
+                // rather than threaded through the fleet: the runner's own
+                // restart is not a machine's property.
+                cairn_common::abnormal_exit::predecessor(),
+                captured_at,
+                warming_up,
+                incidents.as_ref().unwrap_or(&Default::default()),
+                &publishers,
+            );
+            if let Err(error) = incidents {
+                rendered.push_str(&format!(
+                    "\nAbsence incident history unavailable: {error}\n"
+                ));
+            }
+            rendered.push_str(&crate::executors::render_drain_initialization(
+                orch.fleet.drain_initialization_error().as_deref(),
+            ));
+            rendered.push_str(&crate::executors::render_project_requirements(
+                &orch.fleet.declared_project_capabilities(),
+                &orch.fleet.learned_project_requirements(),
+                captured_at,
+            ));
+            rendered.push_str(&render_machine_services_overview(orch, &publishers));
+            rendered.push_str(&crate::executors::render_blocked_questions(
+                &orch.fleet.blocked_questions(None, captured_at),
+                orch.fleet.purpose_debt_journal_error().as_deref(),
+            ));
+            rendered.push_str(&crate::executors::render_held_lanes(
+                &cairn_core::internal::execution::lane_breaker::held_review_lanes(&orch.db).await,
+            ));
+            rendered.push_str(&crate::executors::render_colocated_supervision(
+                orch.fleet.colocated_substrate().as_ref(),
+                &orch.fleet.colocated_supervision(),
+                executors.iter().any(|executor| executor.colocated),
+                captured_at,
+            ));
+            let runner_events = cairn_core::internal::fleet::runner_events::load_window(
+                &orch.db.local,
+                captured_at.saturating_sub(60 * 60 * 1_000),
+            )
+            .await
+            .map_err(|error| error.to_string());
+            rendered.push_str(&crate::executors::render_runner_events(
+                &runner_events,
+                &orch.fleet.runner_events().journal_state(),
+                |executor_id| orch.fleet.executor_name_for_text(executor_id),
+                captured_at,
+            ));
+            let counters = orch.fleet.placement_counters();
+            rendered.push_str(&crate::executors::render_placement_work(
+                counters.totals(),
+                counters.last_minute(),
+                captured_at,
+            ));
+            rendered.push_str(&crate::executors::render_runner_pipe_floor(
+                &orch.process_floor(),
+            ));
+            rendered.push_str(&orch.pipe_floor_record().await);
+            let lanes = match orch.private_lane_budgets().await {
+                Ok(sessions) => cairn_core::internal::execution::jobs::call_lane_budgets(orch)
+                    .await
+                    .map(|calls| (sessions, calls)),
+                Err(error) => Err(error),
+            };
+            match lanes {
+                Ok((sessions, calls)) => rendered.push_str(
+                    &crate::executors::render_session_admission(
+                        &sessions,
+                        &calls,
+                        (captured_at / 1_000) as i64,
+                    ),
+                ),
+                Err(error) => rendered.push_str(&format!(
+                    "\n## Session admission\n\nUnavailable: could not read the admission queue ({error}).\n"
+                )),
+            }
+            let listener = orch.fleet.executor_listener();
+            rendered.push_str(&crate::executors::render_listener_identity(
+                listener.as_ref(),
+            ));
+            match orch.fleet.listener_rotation_status() {
+                Ok(Some(status)) => {
+                    rendered.push_str("\n## Pending listener rotation\n\n");
+                    rendered.push_str(&format!(
+                        "- Staged certificate SHA-256: {}\n",
+                        status.staged_fingerprint
+                    ));
+                    rendered.push_str(&format!(
+                        "- Started: {}\n",
+                        cairn_core::internal::clock::stamp_millis_with_seconds(
+                            status.started_at_unix_ms as i64
+                        )
+                        .unwrap_or_else(|| "unknown".into())
+                    ));
+                    if status.pending_executor_ids.is_empty() {
+                        rendered.push_str(
+                            "- Waiting for: no machines; cutover reconciliation is pending\n",
+                        );
+                    } else {
+                        rendered.push_str("- Waiting for acknowledgements:\n");
+                        for machine in orch
+                            .fleet
+                            .listener_rotation_pending_machines(&status.pending_executor_ids)
+                        {
+                            rendered.push_str(&format!(
+                                "  - {}: {}\n",
+                                machine.name, machine.presence_cause
+                            ));
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    rendered.push_str(&format!("\n## Listener rotation unavailable\n\n{error}\n"))
+                }
+            }
+            rendered
+        }
+    }
+}
+
+/// `cairn://executors/<name>`: one machine's page, its views, and their typed
+/// projections under `format=json`.
+async fn executor_page(orch: &Orchestrator, name: String, params: &[QueryParam]) -> String {
+    match executors_format(&params, "executor resources", &["view", "request"]) {
+        Err(error) => error,
+        Ok(json) => {
+            let view = find_query_value(&params, "view");
+            let request_id = find_query_value(&params, "request");
+            let projection_error = match (view, request_id) {
+            (None | Some("storage"), None) => None,
+            (Some("placements" | "placement" | "attach-log"), _) if json => Some(
+                "Executor format=json reads the machine page and view=storage; view=placements, view=placement and view=attach-log render Markdown only.",
+            ),
+            (Some("placements"), None)
+            | (Some("placement"), Some(_))
+            | (Some("attach-log"), None) => None,
+            (None, Some(_)) => {
+                Some("Executor request=<request-id> requires view=placement.")
+            }
+            (Some("placements"), Some(_)) => Some(
+                "Executor view=placements does not accept request; use view=placement.",
+            ),
+            (Some("placement"), None) => {
+                Some("Executor view=placement requires request=<request-id>.")
+            }
+            (Some("storage"), Some(_)) => Some(
+                "Executor view=storage does not accept request; use view=placement.",
+            ),
+            (Some(_), _) => Some(
+                "Unsupported executor view. Expected placements, placement, attach-log, or storage.",
+            ),
+        };
+            if let Some(error) = projection_error {
+                return error.to_string();
+            }
+            let captured_at = cairn_core::internal::fleet::unix_time_ms();
+            let executors = orch.fleet.inspect_executors(captured_at);
+            let enrolled = orch.fleet.unattached_enrolled_remotes();
+            let publishers = cairn_core::internal::fleet::publishers::fleet_publishers(
+                executors.iter().map(|executor| &executor.health),
+                &enrolled,
+                &orch.fleet.publisher_hosts(),
+                captured_at,
+            );
+            // Notices are prose; a JSON document carries none, so a script
+            // can parse every byte of what it read.
+            let notices = if view.is_none() && !json {
+                cairn_core::internal::resource_notices::render_for(
+                    orch,
+                    &format!("cairn://executors/{name}"),
+                )
+                .await
+            } else {
+                String::new()
+            };
+            use crate::executors::projection::{executor_json, storage_json, ExecutorEntry};
+            let rendered = match executors.iter().find(|executor| executor.name == name) {
+            Some(executor) => match (view, request_id) {
+                (None, _) if json => {
+                    executor_json(ExecutorEntry::attached(executor), captured_at)
+                }
+                (Some("storage"), _) if json => {
+                    storage_json(&ExecutorEntry::attached(executor), captured_at)
+                }
+                (Some("storage"), _) => {
+                    let mut rendered =
+                        crate::executors::render_executor_storage(executor);
+                    // The runner's own scratch and a build root waiting to
+                    // be taken up are storage on the runner's host, which
+                    // is the colocated executor's machine.
+                    if executor.colocated {
+                        rendered.push_str(&crate::executors::render_runner_scratch(
+                            &orch.host_scratch.report(),
+                            captured_at,
+                        ));
+                        let configured =
+                            cairn_core::config::settings::load_fleet(&orch.config_dir)
+                                .colocated_build_root
+                                .map(|root| root.path);
+                        rendered.push_str(&crate::executors::render_pending_build_root(
+                            configured.as_deref(),
+                            executor
+                                .health
+                                .build_volume
+                                .as_ref()
+                                .map(|report| report.root.as_str()),
+                        ));
+                    }
+                    rendered.push_str(&format!(
+                        "\nFull page: cairn://executors/{name}\n"
+                    ));
+                    rendered
+                }
+                (None, _) => {
+                    let recorded_kills = crate::executors::recorded_suite_kills(
+                        &orch.db.local,
+                        executor,
+                        captured_at,
+                    )
+                    .await;
+                    let attributions = crate::executors::running_attributions(orch, executor).await;
+                    let (rust_pins, rust_pin_gaps) = executor_rust_pins(orch, executor).await;
+                    let mut rendered = crate::executors::frame_as_publisher(
+                        crate::executors::render_executor_with_kills(
+                            executor,
+                            Some(&recorded_kills),
+                            &orch.fleet,
+                            &rust_pins,
+                            &attributions,
+                        ),
+                        &executor.health.identity.executor_id,
+                        &publishers,
+                    );
+                    rendered.push_str(&crate::executors::render_host_publisher(
+                        &executor.health.identity.executor_id,
+                        &publishers,
+                    ));
+                    if !rust_pin_gaps.is_empty() {
+                        rendered.push_str("\n## Repository Rust pins unavailable\n\n");
+                        for gap in rust_pin_gaps {
+                            rendered.push_str(&format!("- {}\n", gap.replace(['\n', '\r'], " ")));
+                        }
+                    }
+                    match cairn_core::internal::fleet::absence::incident_lines(orch).await {
+                        Ok(incidents) => {
+                            if let Some(incident) = incidents.get(&executor.health.identity.executor_id) {
+                                rendered.push_str("\n## Absence incident\n\n");
+                                rendered.push_str(incident);
+                            }
+                        }
+                        Err(error) => rendered.push_str(&format!("\nAbsence incident history unavailable: {error}\n")),
+                    }
+                    rendered.push_str(&crate::executors::render_room_line(
+                        &orch.fleet.room_line(&executor.health.identity.executor_id, captured_at),
+                        &executor.name,
+                        captured_at,
+                    ));
+                    if let Some(pinned) =
+                        crate::check_requests::pinned_section(orch, &executor.name)
+                            .await
+                    {
+                        rendered.push_str(&pinned);
+                    }
+                    if let Some(parked) = crate::request_lifecycle::parked_section(
+                        orch,
+                        &executor.health.identity.executor_id,
+                    )
+                    .await
+                    {
+                        rendered.push_str(&parked);
+                    }
+                    rendered.push_str(&cairn_core::internal::execution::checks_main::render_machine_adoptions(orch, &executor.name));
+                    rendered.push_str(&cairn_core::internal::execution::checks_main::render_machine_restart_streaks(
+                        orch,
+                        &executor.health.identity.executor_id,
+                    ));
+                    rendered.push_str(&crate::executors::render_blocked_questions(
+                        &orch.fleet.blocked_questions(
+                            Some(&executor.health.identity.executor_id),
+                            captured_at,
+                        ),
+                        None,
+                    ));
+                    if executor.colocated {
+                        rendered.push_str("\n## Fresh-pipe floor engagements\n\n");
+                        rendered.push_str(&orch.pipe_floor_record().await);
+                        if let Some(diagnostic) = orch.fleet.memory_diagnostic(
+                            executor.health.connection_generation, captured_at,
+                        ) {
+                            let runner = orch.process_state.memory_diagnostic(&diagnostic.run_id);
+                            rendered.push_str(&crate::executors::render_memory_diagnostic(
+                                &diagnostic, runner.as_ref(), captured_at,
+                            ));
+                        }
+                        rendered.push_str(
+                            &crate::executors::render_runner_scratch(
+                                &orch.host_scratch.report(),
+                                captured_at,
+                            ),
+                        );
+                        let configured =
+                            cairn_core::config::settings::load_fleet(&orch.config_dir)
+                                .colocated_build_root
+                                .map(|root| root.path);
+                        rendered.push_str(
+                            &crate::executors::render_pending_build_root(
+                                configured.as_deref(),
+                                executor
+                                    .health
+                                    .build_volume
+                                    .as_ref()
+                                    .map(|report| report.root.as_str()),
+                            ),
+                        );
+                        rendered.push_str(
+                            &crate::executors::render_colocated_supervision(
+                                orch.fleet.colocated_substrate().as_ref(),
+                                &orch.fleet.colocated_supervision(),
+                                true,
+                                captured_at,
+                            ),
+                        );
+                        rendered.push_str(
+                            &crate::executors::render_compile_cache_fitness(
+                                &orch.compile_cache_fitness(),
+                            ),
+                        );
+                    }
+                    rendered.push_str(&render_machine_services(orch, &name));
+                    rendered
+                }
+                (Some("placements"), _) => crate::executors::render_placements(executor),
+                (Some("placement"), Some(request_id)) => {
+                    crate::executors::read_placement(
+                        &orch.db.local,
+                        executor,
+                        request_id,
+                        orch.fleet.queued_request_account(request_id),
+                    )
+                    .await
+                }
+                // A machine whose link is up has no failed attach to
+                // account for. The runner keeps its account only while
+                // the machine is unattached, so this is an absence to
+                // state rather than an empty log to render.
+                (Some("attach-log"), _) => {
+                    let mut out = format!(
+                        "No attach log for executor `{name}`: it is attached and its link is up. The runner keeps an attach account only for a machine that is not reporting.\n"
+                    );
+                    // A retirement runs while the link is up, so its
+                    // account is rendered whatever the link's state.
+                    let retired = orch
+                        .fleet
+                        .remote_retirement(&executor.health.identity.executor_id);
+                    if !retired.is_empty() {
+                        out.push('\n');
+                        out.push_str(&crate::executors::retirement_lines(&retired));
+                    }
+                    out
+                }
+                _ => unreachable!("executor projection was validated above"),
+            },
+            // A name that addresses an enrolled machine addresses
+            // something real; answering "no such executor" for a machine
+            // whose link is down is the silent absence this resource
+            // exists to end.
+            // `local` unattached is the runner's own supervisor at work,
+            // and its account is the answer rather than "unknown".
+            None if name == cairn_common::executor_protocol::LOCAL_EXECUTOR_NAME
+                && matches!(view, None | Some("storage"))
+                && json =>
+            {
+                let entry = ExecutorEntry::ColocatedUnattached { name: &name };
+                match view {
+                    Some(_) => storage_json(&entry, captured_at),
+                    None => executor_json(entry, captured_at),
+                }
+            }
+            None if name == cairn_common::executor_protocol::LOCAL_EXECUTOR_NAME
+                && view == Some("storage") =>
+            {
+                format!("Storage is unavailable for executor `{name}`: the colocated executor is not attached to this runner, so nothing it holds was measured. Read cairn://executors/{name} for its supervisor's account.")
+            }
+            None if name == cairn_common::executor_protocol::LOCAL_EXECUTOR_NAME && view.is_none() => {
+                let supervision = crate::executors::render_colocated_supervision(
+                    orch.fleet.colocated_substrate().as_ref(),
+                    &orch.fleet.colocated_supervision(),
+                    false,
+                    captured_at,
+                );
+                if supervision.is_empty() {
+                    format!("# Executor {name}\n\nThe colocated executor is not attached to this runner, and its supervisor has nothing to report.\n")
+                } else {
+                    format!("# Executor {name}\n{supervision}")
+                }
+            }
+            None => match enrolled.iter().find(|remote| remote.name == name) {
+                Some(remote) if view == Some("attach-log") => {
+                    crate::executors::render_attach_log(remote, captured_at)
+                }
+                Some(remote) if view == Some("storage") && json => {
+                    storage_json(&ExecutorEntry::detached(remote, captured_at), captured_at)
+                }
+                Some(_) if view == Some("storage") => format!("Storage is unavailable for executor `{name}` because it is enrolled but not attached: nothing it holds was measured while it is away. Read cairn://executors/{name} for its link status."),
+                Some(remote) if json => {
+                    executor_json(ExecutorEntry::detached(remote, captured_at), captured_at)
+                }
+                Some(_) if view.is_some() => format!("Placement history is unavailable for executor `{name}` because it is enrolled but not attached. Read cairn://executors/{name} for its link status."),
+                // A detached machine is the likeliest holder of a
+                // blocked question, so its page names them.
+                Some(remote) => {
+                    let incidents = cairn_core::internal::fleet::absence::incident_lines(orch).await;
+                    let incident = incidents.as_ref().ok().and_then(|rows| rows.get(&remote.executor_id));
+                    let mut rendered = crate::executors::frame_as_publisher(
+                        crate::executors::render_enrolled_remote(remote, captured_at, incident.map(String::as_str)),
+                        &remote.executor_id,
+                        &publishers,
+                    );
+                    rendered.push_str(&crate::executors::render_host_publisher(
+                        &remote.executor_id,
+                        &publishers,
+                    ));
+                    if let Err(error) = incidents {
+                        rendered.push_str(&format!("\nAbsence incident history unavailable: {error}\n"));
+                    }
+                    rendered.push_str(&cairn_core::internal::execution::checks_main::render_machine_adoptions(orch, &name));
+                    rendered.push_str(&crate::executors::render_blocked_questions(
+                        &orch.fleet.blocked_questions(Some(&remote.executor_id), captured_at),
+                        None,
+                    ));
+                    rendered
+                }
+                // An enrollment in flight has reserved this name and is
+                // minutes from holding a machine. Answering "unknown"
+                // for that window would make a working enrollment look
+                // like a typo.
+                None => match orch.fleet.management().operations().latest_for(&name) {
+                    Some(_) if view == Some("attach-log") => format!("No attach log for executor `{name}`: its enrollment is still in progress and no attach attempt has completed. Read cairn://executors/{name} for enrollment status."),
+                    Some(operation) if view == Some("storage") && json => {
+                        storage_json(&ExecutorEntry::enrolling(&operation, captured_at), captured_at)
+                    }
+                    Some(_) if view == Some("storage") => format!("Storage is unavailable for executor `{name}` because its enrollment is still in progress. Read cairn://executors/{name} for enrollment status."),
+                    Some(operation) if json => {
+                        executor_json(ExecutorEntry::enrolling(&operation, captured_at), captured_at)
+                    }
+                    Some(_) if view.is_some() => format!("Placement history is unavailable for executor `{name}` because its enrollment is still in progress. Read cairn://executors/{name} for enrollment status."),
+                    Some(operation) => crate::executors::render_enrollment(&operation, captured_at),
+                    None => crate::executors::unknown_executor(
+                        &name, &executors, &enrolled,
+                    ),
+                },
+            },
+        };
+            format!("{notices}{rendered}")
+        }
+    }
+}
+
 async fn web_search_body(orch: &Orchestrator, params: &[QueryParam]) -> Result<String, String> {
     let query = find_query_value(params, "q")
         .map(str::trim)

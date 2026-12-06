@@ -36,6 +36,7 @@ use cairn_common::wire_vocabulary::{Measurement, MeasurementReading};
 use cairn_core::internal::resource_support::executors::{duration_ms, hold_remaining};
 
 mod attribution;
+pub(crate) mod projection;
 pub(crate) use attribution::running_attributions;
 use attribution::RunningAttributions;
 
@@ -1852,6 +1853,18 @@ pub(crate) fn render_executor(executor: &ExecutorInspection) -> String {
     )
 }
 
+/// `view=storage`: the machine page's storage block alone, with the quarantine
+/// census that sits under process ownership on the full page.
+pub(crate) fn render_executor_storage(executor: &ExecutorInspection) -> String {
+    let mut out = format!("# Executor {} storage\n\n", executor.name);
+    out.push_str(&render_storage_block(executor));
+    out.push_str(&render_quarantine_census(
+        executor.health.quarantines.as_ref(),
+        executor.captured_at_unix_ms,
+    ));
+    out
+}
+
 /// A repository channel read by the runner from the project's default revision.
 pub(crate) struct ProjectRustPin {
     pub project_id: String,
@@ -2164,126 +2177,7 @@ pub(crate) fn render_executor_with_kills(
         executor.captured_at_unix_ms,
     ));
 
-    if health.role == MachineRole::ServicesOnly {
-        out.push_str(&render_services_only_storage(executor));
-    } else {
-        out.push_str(&render_storage(executor));
-    }
-    // Two verdicts, never one. The physical half is how much room is left; the
-    // custodial half is whether the executor still owns bytes it has admitted it
-    // cannot reclaim. Flattening them is what let an `Ok` volume hide two
-    // unreclaimable trees for sixteen days (CAIRN-4217).
-    let reclamation = health.disk.reclamation.as_ref();
-    let custodial = match reclamation {
-        Some(reclamation) if reclamation.is_outstanding() => "Degraded",
-        Some(_) => "Ok",
-        None => "Unreported",
-    };
-    // A sweep that skipped something never reads as a bare `Completed`: a
-    // quarantine the janitor could not see once sat behind exactly that word for
-    // a week, dropped from every pass while it held 170 GB (CAIRN-4858).
-    let skipped = health.disk.cleanup_skipped_entries.unwrap_or(0);
-    let partial = match skipped {
-        0 => String::new(),
-        count => format!(
-            ", partial: {count} skipped ({})",
-            inline_skip_paths(&health.disk.cleanup_skipped, count)
-        ),
-    };
-    // A latched machine never reads as a sweep that merely completed: every
-    // admission is being refused, and the page is where an operator learns
-    // which write is holding it (CAIRN-5067).
-    let sweep = if health.disk.cleanup_blocked {
-        format!(
-            "{:?} with error — admission blocked",
-            health.disk.sweep_status
-        )
-    } else {
-        format!("{:?}", health.disk.sweep_status)
-    };
-    out.push_str(&format!(
-        "- Verdict: volume {:?}{}, custody {custodial}, sweep {sweep}{partial}\n",
-        health.disk.status,
-        inode_verdict_reason(health.disk.status, &health.machine)
-    ));
-    if health.disk.cleanup_blocked {
-        out.push_str(&format!(
-            "- Cleanup blocking admission: {}{}\n",
-            health
-                .disk
-                .cleanup_last_error
-                .as_deref()
-                .unwrap_or("no error recorded"),
-            health
-                .disk
-                .cleanup_failing_path
-                .as_deref()
-                .map(|path| format!(" (failing path `{path}`)"))
-                .unwrap_or_default()
-        ));
-    }
-    out.push_str(&render_storage_pressure(executor));
-    if skipped > 0 {
-        out.push_str("- Sweep skipped:\n");
-        for entry in &health.disk.cleanup_skipped {
-            out.push_str(&format!(
-                "  - `{}` ({:?}, {:?})\n",
-                entry.path, entry.operation, entry.reason
-            ));
-        }
-        let unlisted = skipped.saturating_sub(health.disk.cleanup_skipped.len());
-        if unlisted > 0 {
-            out.push_str(&format!("  - and {unlisted} more not listed\n"));
-        }
-    }
-    if let Some(reclamation) = reclamation.filter(|reclamation| reclamation.is_outstanding()) {
-        out.push_str(&format!(
-            "- Reclamation alarms: {} outstanding\n",
-            reclamation.outstanding
-        ));
-        for alarm in &reclamation.alarms {
-            let age = executor
-                .captured_at_unix_ms
-                .saturating_sub(alarm.first_permanent_unix_ms);
-            out.push_str(&format!(
-                "  - `{}` — stuck {}, {} after {} attempts, {:?}; last error: {}\n",
-                alarm.path,
-                duration_ms(age),
-                bytes(alarm.bytes),
-                alarm.attempts,
-                alarm.verification,
-                alarm.last_error
-            ));
-            if !alarm.survivors.is_empty() {
-                out.push_str(&format!("    survivors: {}\n", alarm.survivors));
-            }
-        }
-        // Stated every time, because the one thing an operator must not assume
-        // is that Cairn has already tried something destructive on their behalf.
-        out.push_str(
-            "  - Cairn has not modified these paths. Reclaiming them is destructive and requires operator confirmation.\n",
-        );
-    } else if reclamation.is_none() {
-        out.push_str(
-            "- Reclamation alarms: not reported by this executor (absence is not a clean bill of health)\n",
-        );
-    }
-    if let Some(cadence) = health.disk.accounting_cadence.as_ref() {
-        if let Some(interval_ms) = cadence.interval_ms {
-            out.push_str(&format!(
-                "- Storage accounting cadence: every {}{}\n",
-                duration_ms(interval_ms),
-                cadence
-                    .last_pass_duration_ms
-                    .map(|pass| format!(", last pass {}", duration_ms(pass)))
-                    .unwrap_or_default()
-            ));
-        }
-    }
-    out.push_str(&render_volume_discards(executor));
-    if let Some(budget) = &health.disk.cell_target_budget {
-        out.push_str(&render_cell_target_budget(budget));
-    }
+    out.push_str(&render_storage_block(executor));
     out.push('\n');
 
     out.push_str(&render_room(
@@ -2666,6 +2560,137 @@ pub(crate) fn render_executor_with_kills(
             "Placement history: cairn://executors/{}?view=placements\n\nTarget this machine with `run({{executor:{{name:\"{}\"}}}})`. Renaming it is an operator action: `cairn executor rename {} <new-name>`.\n",
             executor.name, executor.name, executor.name
         ));
+    }
+    out
+}
+
+/// The machine page's storage block: the `## Storage` section, the physical
+/// and custodial verdict, a cleanup blocking admission, the last pressure
+/// pass, sweep skips, reclamation alarms, accounting cadence, volume discards
+/// and the cell target budget. The full page and `view=storage` both render
+/// it from here, so the two cannot drift.
+fn render_storage_block(executor: &ExecutorInspection) -> String {
+    let health = &executor.health;
+    let mut out = String::new();
+    if health.role == MachineRole::ServicesOnly {
+        out.push_str(&render_services_only_storage(executor));
+    } else {
+        out.push_str(&render_storage(executor));
+    }
+    // Two verdicts, never one. The physical half is how much room is left; the
+    // custodial half is whether the executor still owns bytes it has admitted it
+    // cannot reclaim. Flattening them is what let an `Ok` volume hide two
+    // unreclaimable trees for sixteen days (CAIRN-4217).
+    let reclamation = health.disk.reclamation.as_ref();
+    let custodial = match reclamation {
+        Some(reclamation) if reclamation.is_outstanding() => "Degraded",
+        Some(_) => "Ok",
+        None => "Unreported",
+    };
+    // A sweep that skipped something never reads as a bare `Completed`: a
+    // quarantine the janitor could not see once sat behind exactly that word for
+    // a week, dropped from every pass while it held 170 GB (CAIRN-4858).
+    let skipped = health.disk.cleanup_skipped_entries.unwrap_or(0);
+    let partial = match skipped {
+        0 => String::new(),
+        count => format!(
+            ", partial: {count} skipped ({})",
+            inline_skip_paths(&health.disk.cleanup_skipped, count)
+        ),
+    };
+    // A latched machine never reads as a sweep that merely completed: every
+    // admission is being refused, and the page is where an operator learns
+    // which write is holding it (CAIRN-5067).
+    let sweep = if health.disk.cleanup_blocked {
+        format!(
+            "{:?} with error — admission blocked",
+            health.disk.sweep_status
+        )
+    } else {
+        format!("{:?}", health.disk.sweep_status)
+    };
+    out.push_str(&format!(
+        "- Verdict: volume {:?}{}, custody {custodial}, sweep {sweep}{partial}\n",
+        health.disk.status,
+        inode_verdict_reason(health.disk.status, &health.machine)
+    ));
+    if health.disk.cleanup_blocked {
+        out.push_str(&format!(
+            "- Cleanup blocking admission: {}{}\n",
+            health
+                .disk
+                .cleanup_last_error
+                .as_deref()
+                .unwrap_or("no error recorded"),
+            health
+                .disk
+                .cleanup_failing_path
+                .as_deref()
+                .map(|path| format!(" (failing path `{path}`)"))
+                .unwrap_or_default()
+        ));
+    }
+    out.push_str(&render_storage_pressure(executor));
+    if skipped > 0 {
+        out.push_str("- Sweep skipped:\n");
+        for entry in &health.disk.cleanup_skipped {
+            out.push_str(&format!(
+                "  - `{}` ({:?}, {:?})\n",
+                entry.path, entry.operation, entry.reason
+            ));
+        }
+        let unlisted = skipped.saturating_sub(health.disk.cleanup_skipped.len());
+        if unlisted > 0 {
+            out.push_str(&format!("  - and {unlisted} more not listed\n"));
+        }
+    }
+    if let Some(reclamation) = reclamation.filter(|reclamation| reclamation.is_outstanding()) {
+        out.push_str(&format!(
+            "- Reclamation alarms: {} outstanding\n",
+            reclamation.outstanding
+        ));
+        for alarm in &reclamation.alarms {
+            let age = executor
+                .captured_at_unix_ms
+                .saturating_sub(alarm.first_permanent_unix_ms);
+            out.push_str(&format!(
+                "  - `{}` — stuck {}, {} after {} attempts, {:?}; last error: {}\n",
+                alarm.path,
+                duration_ms(age),
+                bytes(alarm.bytes),
+                alarm.attempts,
+                alarm.verification,
+                alarm.last_error
+            ));
+            if !alarm.survivors.is_empty() {
+                out.push_str(&format!("    survivors: {}\n", alarm.survivors));
+            }
+        }
+        // Stated every time, because the one thing an operator must not assume
+        // is that Cairn has already tried something destructive on their behalf.
+        out.push_str(
+            "  - Cairn has not modified these paths. Reclaiming them is destructive and requires operator confirmation.\n",
+        );
+    } else if reclamation.is_none() {
+        out.push_str(
+            "- Reclamation alarms: not reported by this executor (absence is not a clean bill of health)\n",
+        );
+    }
+    if let Some(cadence) = health.disk.accounting_cadence.as_ref() {
+        if let Some(interval_ms) = cadence.interval_ms {
+            out.push_str(&format!(
+                "- Storage accounting cadence: every {}{}\n",
+                duration_ms(interval_ms),
+                cadence
+                    .last_pass_duration_ms
+                    .map(|pass| format!(", last pass {}", duration_ms(pass)))
+                    .unwrap_or_default()
+            ));
+        }
+    }
+    out.push_str(&render_volume_discards(executor));
+    if let Some(budget) = &health.disk.cell_target_budget {
+        out.push_str(&render_cell_target_budget(budget));
     }
     out
 }
@@ -10008,10 +10033,18 @@ pub(crate) mod tests {
         );
     }
 
-    /// A refusal whose inputs moved under it is marked stale on the page, by
-    /// the same rule placement refuses it with, and a current one is not.
+    /// A refusal whose inputs moved under it is marked stale on the page and
+    /// not current in the JSON projection, by the same rule placement refuses
+    /// it with, and a current one is neither.
     #[test]
     fn a_containment_row_whose_fingerprint_moved_is_marked_stale() {
+        use super::projection::{executor_json, ExecutorEntry};
+        let edge_current = |executor: &ExecutorInspection| {
+            let json: serde_json::Value =
+                serde_json::from_str(&executor_json(ExecutorEntry::attached(executor), 0))
+                    .expect("projection is JSON");
+            json["executor"]["containment"]["edges"][0]["current"].clone()
+        };
         use cairn_common::executor_protocol::{
             ContainmentObservations, EdgeDisposition, EdgeFingerprint, EdgeId, EdgeObservation,
             EffectClass, Fingerprint, FingerprintAlgorithm, ObservedEffect, PositiveScope,
@@ -10066,6 +10099,7 @@ pub(crate) mod tests {
             ),
             "{rendered}"
         );
+        assert_eq!(edge_current(&executor), true);
 
         executor.health.advertisement.capabilities.containment = Some(matrix("a volume mounted"));
         let rendered = render_executor(&executor);
@@ -10075,6 +10109,7 @@ pub(crate) mod tests {
             ),
             "{rendered}"
         );
+        assert_eq!(edge_current(&executor), false);
     }
 
     /// The nested-Seatbelt answer placement uses is on the machine page with
