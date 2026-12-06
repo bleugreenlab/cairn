@@ -4234,7 +4234,7 @@ async fn place_interactive(
     pool: &Fleet,
     request: &CellRequest,
     policy: &ActivePlacementPolicy,
-) -> Result<String, CellOutcome> {
+) -> Result<String, Box<CellOutcome>> {
     let (entry, _waiter) = pool
         .queue
         .enqueue(
@@ -4255,6 +4255,7 @@ async fn place_interactive(
     pool.await_assignment(&entry, request, None, policy, &mut None)
         .await
         .map(|placement| placement.selected.executor_id)
+        .map_err(Box::new)
 }
 
 /// cairn/8323, as `local` stood at 21:35Z on 2026-12-05: another agent's
@@ -4364,7 +4365,9 @@ async fn a_pinned_interactive_compile_behind_a_full_compile_slot_is_refused_nami
     );
     assert_eq!(compile.command_class, CellCommandClass::CargoCheck);
     let Err(CellOutcome::Unavailable { diagnostic, .. }) =
-        place_interactive(&pool, &compile, &policy).await
+        place_interactive(&pool, &compile, &policy)
+            .await
+            .map_err(|outcome| *outcome)
     else {
         panic!("the compile slot stays taken past the horizon");
     };

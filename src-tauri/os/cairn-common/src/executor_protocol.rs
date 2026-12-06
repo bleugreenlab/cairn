@@ -10736,6 +10736,12 @@ pub struct LearnedResourceEstimate {
 /// older runner shows the two new rung names as they are, and an older
 /// executor simply never reports them. Attached executors pick the change up
 /// through the build-id update like any other executor-local change.
+///
+/// cairn/8355 does not move the number. It clears clippy findings in
+/// executor-compiled code: a type alias for the target-hygiene ledger, a
+/// dropped borrow, and inference retention offloaded through
+/// `blocking::spawn` instead of `spawn_blocking`. No frame, field or variant
+/// changes, and an older executor sends the same messages.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 190;
 
 /// The version `build.rs` derived from the paragraphs above

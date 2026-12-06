@@ -2459,7 +2459,7 @@ fn host_target() -> Option<&'static str> {
 pub enum MachineServiceAuthority {
     /// A credential-proven operator: a signed-in owner or admin, or the
     /// desktop operator credential.
-    Operator(ProvenOperator),
+    Operator(Box<ProvenOperator>),
     /// An agent whose exact act an operator approved.
     Approved {
         node_uri: String,
@@ -4247,7 +4247,7 @@ mod tests {
         orch.fleet.attach_executor(sender);
         let _resources = install_fleet_pack(&orch.config_dir);
         let key: cairn_config::fleet::MachineServiceKey = "kit/probe".parse().unwrap();
-        let operator = || MachineServiceAuthority::Operator(test_operator());
+        let operator = || MachineServiceAuthority::Operator(Box::new(test_operator()));
         let row = || crate::config::settings::load_fleet(&orch.config_dir).machine_services;
 
         plan_machine_services(
@@ -4420,7 +4420,7 @@ mod tests {
         write(
             &orch,
             &probe_change(overriding("/opt/probe")),
-            &MachineServiceAuthority::Operator(test_operator()),
+            &MachineServiceAuthority::Operator(Box::new(test_operator())),
         )
         .await
         .unwrap();
@@ -4449,7 +4449,7 @@ mod tests {
         let (sender, _executor) = tokio::sync::mpsc::unbounded_channel();
         orch.fleet.attach_executor(sender);
         let _resources = install_fleet_pack(&orch.config_dir);
-        let operator = MachineServiceAuthority::Operator(test_operator());
+        let operator = MachineServiceAuthority::Operator(Box::new(test_operator()));
         write(&orch, &probe_change(overriding("/opt/probe")), &operator)
             .await
             .unwrap();
@@ -4519,7 +4519,7 @@ mod tests {
             ),
         ];
         for authority in [
-            MachineServiceAuthority::Operator(test_operator()),
+            MachineServiceAuthority::Operator(Box::new(test_operator())),
             MachineServiceAuthority::Approved {
                 node_uri: "cairn://p/cairn/1/1/builder".to_string(),
                 approval: "grant-1".to_string(),
@@ -4574,7 +4574,7 @@ mod tests {
         let result = write(
             &orch,
             &probe_change(overriding(&target.to_string_lossy())),
-            &MachineServiceAuthority::Operator(test_operator()),
+            &MachineServiceAuthority::Operator(Box::new(test_operator())),
         )
         .await;
         drop(base_dir);

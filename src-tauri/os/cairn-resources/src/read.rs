@@ -4328,7 +4328,7 @@ async fn render_resource_body(
 /// title · url · snippet list.
 /// `cairn://executors`: the fleet page, or its typed projection under `format=json`.
 async fn executors_fleet_page(orch: &Orchestrator, params: &[QueryParam]) -> String {
-    match executors_format(&params, "the executors collection", &[]) {
+    match executors_format(params, "the executors collection", &[]) {
         Err(error) => error,
         Ok(json) => {
             let captured_at = cairn_core::internal::fleet::unix_time_ms();
@@ -4480,11 +4480,11 @@ async fn executors_fleet_page(orch: &Orchestrator, params: &[QueryParam]) -> Str
 /// `cairn://executors/<name>`: one machine's page, its views, and their typed
 /// projections under `format=json`.
 async fn executor_page(orch: &Orchestrator, name: String, params: &[QueryParam]) -> String {
-    match executors_format(&params, "executor resources", &["view", "request"]) {
+    match executors_format(params, "executor resources", &["view", "request"]) {
         Err(error) => error,
         Ok(json) => {
-            let view = find_query_value(&params, "view");
-            let request_id = find_query_value(&params, "request");
+            let view = find_query_value(params, "view");
+            let request_id = find_query_value(params, "request");
             let projection_error = match (view, request_id) {
             (None | Some("storage"), None) => None,
             (Some("placements" | "placement" | "attach-log"), _) if json => Some(

@@ -1772,13 +1772,13 @@ impl Fleet {
         let mut rejected: Vec<PlacementRejection> = rows
             .into_iter()
             .filter(|row| row.executor_id != assignment.executor_id)
-            .filter_map(|row| match row.candidate.status {
+            .map(|row| match row.candidate.status {
                 CheckCandidateStatus::Fits { .. } => {
-                    Some(row.rejection(PlacementRejectionReason::OutrankedBy {
+                    row.rejection(PlacementRejectionReason::OutrankedBy {
                         executor_name: chosen_name.clone(),
-                    }))
+                    })
                 }
-                _ => Some(row.recorded(now)),
+                _ => row.recorded(now),
             })
             .collect();
         let restart = pending.restart.clone();

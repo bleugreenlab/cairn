@@ -1358,9 +1358,9 @@ pub async fn release_with(
             PinTarget::Deployment(wanted) => *id == wanted,
             PinTarget::Model { name, pool } => {
                 stored.model.eq_ignore_ascii_case(name)
-                    && pool.as_ref().is_none_or(|pool| on_pool(*id, pool))
+                    && pool.as_ref().is_none_or(|pool| on_pool(id, pool))
             }
-            PinTarget::Pool(pool) => on_pool(*id, pool),
+            PinTarget::Pool(pool) => on_pool(id, pool),
         })
         .collect();
     if matching.is_empty() {
