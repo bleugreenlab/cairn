@@ -2719,6 +2719,7 @@ deployments:
                 api_port: 8090,
                 api_path: "/v1".into(),
                 health_path: "/v1/models".into(),
+                standby: false,
             });
         world
             .models
@@ -3046,6 +3047,7 @@ profiles:
                 api_port: 8090,
                 api_path: "/v1".into(),
                 health_path: "/v1/models".into(),
+                standby: false,
             });
         world.models.deployments.push(placed(VERIFY, EMBED, SPARKS));
         let mut passed = verification(GGUF, SPARKS, "passed");

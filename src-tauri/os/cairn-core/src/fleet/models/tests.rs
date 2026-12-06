@@ -774,26 +774,41 @@ fn a_request_names_a_real_model_and_is_never_served_by_another() {
     let catalog = super::rules::catalog(&inventory(), &pools, &BTreeMap::new());
     let none = BTreeMap::new();
     assert_eq!(
-        choose_deployment(&catalog, &none, "DEEPSEEK-AI/deepseek-v4-flash", None, None),
+        choose_deployment(
+            &catalog,
+            &none,
+            &BTreeSet::new(),
+            "DEEPSEEK-AI/deepseek-v4-flash",
+            None,
+            None
+        ),
         Ok(d("dsv4f-tp2")),
         "exact, case-insensitive"
     );
     for not_a_name in ["dsv4-flash", "deepseek-v4-flash", "dsv4f-tp2", "deepseek"] {
         assert!(
-            choose_deployment(&catalog, &none, not_a_name, None, None).is_err(),
+            choose_deployment(&catalog, &none, &BTreeSet::new(), not_a_name, None, None).is_err(),
             "{not_a_name}: an alias, a served name, an id or a partial name is not a model"
         );
     }
     // Two pools serve the embedder: an idle pool is preferred over one
     // already holding a model, then the lowest id; a named pool narrows it.
     assert_eq!(
-        choose_deployment(&catalog, &none, "Qwen/Qwen3-Embedding-4B", None, None),
+        choose_deployment(
+            &catalog,
+            &none,
+            &BTreeSet::new(),
+            "Qwen/Qwen3-Embedding-4B",
+            None,
+            None
+        ),
         Ok(d("embed-bbs"))
     );
     assert_eq!(
         choose_deployment(
             &catalog,
             &none,
+            &BTreeSet::new(),
             "Qwen/Qwen3-Embedding-4B",
             None,
             Some(&"fedora".into())
@@ -815,7 +830,14 @@ fn a_request_names_a_real_model_and_is_never_served_by_another() {
         },
     )]);
     assert_eq!(
-        choose_deployment(&catalog, &busy_bbs, "Qwen/Qwen3-Embedding-4B", None, None),
+        choose_deployment(
+            &catalog,
+            &busy_bbs,
+            &BTreeSet::new(),
+            "Qwen/Qwen3-Embedding-4B",
+            None,
+            None
+        ),
         Ok(d("embed-fedora"))
     );
 }
@@ -867,6 +889,7 @@ fn a_request_for_a_verb_goes_only_to_a_deployment_that_serves_it() {
         choose_deployment(
             &catalog,
             &fedora_resident,
+            &BTreeSet::new(),
             embed,
             Some(VerbKind::Embed),
             None
@@ -877,6 +900,7 @@ fn a_request_for_a_verb_goes_only_to_a_deployment_that_serves_it() {
         choose_deployment(
             &catalog,
             &fedora_resident,
+            &BTreeSet::new(),
             embed,
             Some(VerbKind::Session),
             None
@@ -887,6 +911,7 @@ fn a_request_for_a_verb_goes_only_to_a_deployment_that_serves_it() {
     choose_deployment(
         &catalog,
         &fedora_resident,
+        &BTreeSet::new(),
         embed,
         Some(VerbKind::Embed),
         Some(&"fedora".into()),
@@ -896,11 +921,97 @@ fn a_request_for_a_verb_goes_only_to_a_deployment_that_serves_it() {
     choose_deployment(
         &catalog,
         &fedora_resident,
+        &BTreeSet::new(),
         embed,
         Some(VerbKind::Image),
         None,
     )
     .unwrap_err();
+}
+/// A standby deployment serves its model only while none of the model's other
+/// deployments can answer: the embedder's primary on bbs and its standby on
+/// fedora. The standby has the lower id, so id order would pick it.
+#[test]
+fn a_standby_serves_only_while_the_primary_cannot_answer() {
+    use super::rules::Resident;
+    use cairn_models::types::catalog::VerbKind;
+    const MODEL: &str = "nvidia/Nemotron-3-Embed-8B-BF16";
+    const BBS: &str = "nemotron-on-bbs";
+    const FEDORA: &str = "nemotron-a-standby-on-fedora";
+    let embedder = |id: &str, machine: &str, standby: bool| {
+        let mut acquirable = acquirable(id, MODEL, &[machine], machine);
+        acquirable.verbs = BTreeSet::from([VerbKind::Embed]);
+        acquirable.standby = standby;
+        acquirable
+    };
+    let catalog: BTreeMap<DeploymentId, Acquirable> = [
+        embedder(BBS, "bbs", false),
+        embedder(FEDORA, "fedora", true),
+        acquirable("other-on-bbs", "other", &["bbs"], "bbs"),
+    ]
+    .into_iter()
+    .map(|a| (a.deployment.clone(), a))
+    .collect();
+    let resident = |id: &str, model: &str, machine: &str| {
+        (
+            d(id),
+            Resident {
+                deployment: d(id),
+                model: model.into(),
+                pool: machine.into(),
+                machines: machines(&[machine]),
+                chosen_at: 0,
+                loading_since: None,
+                healthy_since: Some(0),
+                why: Why::Adopted,
+                restarted: None,
+            },
+        )
+    };
+    let choose = |catalog: &BTreeMap<DeploymentId, Acquirable>,
+                  residents: &BTreeMap<DeploymentId, Resident>,
+                  stalled: &[&str]| {
+        let stalled: BTreeSet<DeploymentId> = stalled.iter().map(|id| d(id)).collect();
+        choose_deployment(
+            catalog,
+            residents,
+            &stalled,
+            MODEL,
+            Some(VerbKind::Embed),
+            None,
+        )
+    };
+    let mut bbs_gone = catalog.clone();
+    let gone = bbs_gone.get_mut(&d(BBS)).unwrap();
+    gone.pool = None;
+    gone.refused = Some("bbs is in no detected pool".into());
+
+    // Both can answer: the primary.
+    assert_eq!(choose(&catalog, &BTreeMap::new(), &[]), Ok(d(BBS)));
+    // bbs is busy (another model holds its machine): the request waits for
+    // bbs rather than moving.
+    let bbs_busy = BTreeMap::from([resident("other-on-bbs", "other", "bbs")]);
+    assert_eq!(choose(&catalog, &bbs_busy, &[]), Ok(d(BBS)));
+    // bbs resident and healthy while its machine drops out of detection for
+    // a moment: still bbs.
+    let bbs_loaded = BTreeMap::from([resident(BBS, MODEL, "bbs")]);
+    assert_eq!(choose(&bbs_gone, &bbs_loaded, &[]), Ok(d(BBS)));
+    // bbs in no detected pool (a driver outage, a reboot): fedora.
+    assert_eq!(choose(&bbs_gone, &BTreeMap::new(), &[]), Ok(d(FEDORA)));
+    // bbs's engine died after it had been healthy (a reboot): placement
+    // restarts it, but while its machine is away it answers nothing: fedora.
+    let mut bbs_restarting = bbs_loaded.clone();
+    bbs_restarting.get_mut(&d(BBS)).unwrap().healthy_since = None;
+    assert_eq!(choose(&bbs_gone, &bbs_restarting, &[]), Ok(d(FEDORA)));
+    // Its machine back, the restart is what the request waits for: bbs.
+    assert_eq!(choose(&catalog, &bbs_restarting, &[]), Ok(d(BBS)));
+    // bbs pinned and its load failed since the pin: resident and in its
+    // pool, but not retried until started by hand, so fedora.
+    assert_eq!(choose(&catalog, &bbs_loaded, &[BBS]), Ok(d(FEDORA)));
+    // bbs back, fedora still loaded from the outage: the model returns to
+    // bbs.
+    let fedora_loaded = BTreeMap::from([resident(FEDORA, MODEL, "fedora")]);
+    assert_eq!(choose(&catalog, &fedora_loaded, &[]), Ok(d(BBS)));
 }
 /// A load recorded before starts were split, or by an executor that does
 /// not split them: `secs` to health, all of it unaccounted.

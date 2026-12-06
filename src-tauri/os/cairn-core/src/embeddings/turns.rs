@@ -2995,6 +2995,61 @@ mod tests {
         );
     }
 
+    /// A local embedder with every deployment down has no offer in the
+    /// catalog, and one whose deployment fails to load answers with a
+    /// failure. Either way the turns wait, untouched, and are embedded with
+    /// the selected model once a deployment is back: never with another.
+    #[tokio::test(flavor = "current_thread")]
+    async fn turns_wait_while_the_selected_model_is_down_and_embed_with_it_when_it_returns() {
+        const MODEL: &str = "nvidia/Nemotron-3-Embed-8B-BF16";
+        let db = migrated_db().await;
+        seed_project(&db).await;
+        seed_turn(&db, "turn-a", "complete", 100, &[("assistant", "a")]).await;
+        seed_turn(&db, "turn-b", "complete", 200, &[("assistant", "b")]).await;
+        let embedder = StubEmbed::new(MODEL, 8);
+        let key = VectorKey {
+            model: MODEL.to_string(),
+            dims: Some(8),
+        };
+
+        embedder.set_unresolved();
+        let outcome = embed_pending(&db, &embedder, ALL, SWEEP_LIMIT).await;
+        assert!(matches!(outcome, Ok(None)), "{outcome:?}");
+        embedder.set_space("cairn", MODEL, 8);
+        embedder.script(vec![Some(EmbedFailure::Failed(format!(
+            "{MODEL} did not load"
+        )))]);
+        let outcome = embed_pending(&db, &embedder, ALL, SWEEP_LIMIT).await;
+        assert!(
+            matches!(outcome, Err(SweepError::Embedding(EmbedFailure::Failed(_)))),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            count_rows(&db, "SELECT COUNT(*) FROM turn_embeddings").await,
+            0,
+            "no vector, tombstone or deferral: the turns are untouched"
+        );
+        assert_eq!(pending_count(&db, &key).await.unwrap(), 2);
+
+        // The failed pass left them in the open set, which the forward walk
+        // re-reads every pass.
+        let summary = embed_pending(&db, &embedder, Scope::Live { floor: None }, SWEEP_LIMIT)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary.embedded, 2);
+        assert_eq!(pending_count(&db, &key).await.unwrap(), 0);
+        assert_eq!(
+            count_rows(
+                &db,
+                "SELECT COUNT(*) FROM turn_embeddings
+                  WHERE model != 'nvidia/Nemotron-3-Embed-8B-BF16' OR dims != 8"
+            )
+            .await,
+            0
+        );
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn a_failed_call_keeps_the_calls_before_it_and_leaves_the_rest_pending() {
         let db = migrated_db().await;

@@ -1299,6 +1299,7 @@ mod tests {
             api_port: port,
             api_path: "/v1".into(),
             health_path: "/v1/models".into(),
+            standby: false,
         }
     }
 

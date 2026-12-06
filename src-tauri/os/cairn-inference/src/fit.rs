@@ -1357,6 +1357,7 @@ mod tests {
             api_port: 8090,
             api_path: "/v1".into(),
             health_path: "/v1/models".into(),
+            standby: false,
         };
         let start = crate::render::render(
             &profile,
@@ -1640,6 +1641,7 @@ mod tests {
             api_port: 8090,
             api_path: "/v1".into(),
             health_path: "/health".into(),
+            standby: false,
         };
         let start = crate::render::render(
             &profile,

@@ -71,6 +71,7 @@ pub mod testing {
             pool: Some(pool.into()),
             refused: None,
             verbs: BTreeSet::new(),
+            standby: false,
         }
     }
 
@@ -243,6 +244,9 @@ pub struct Book {
     pools: Vec<Pool>,
     settings: BTreeMap<PoolKey, EffectiveSettings>,
     footprints: BTreeMap<DeploymentId, BTreeMap<String, u64>>,
+    /// Pinned deployments whose failure since the pin stands
+    /// ([`rules::stalled`]): a request routed to one fails.
+    stalled: BTreeSet<DeploymentId>,
     passed_at: Ms,
 }
 
@@ -861,6 +865,9 @@ async fn pass_locked(
     )
     .await;
     let phases = deployment_phases(db).await?;
+    let stalled = rules::stalled(&pins, &phases, &plan.state.residents)
+        .into_keys()
+        .collect();
     host.publish(machine_residents(
         &inventory,
         &plan,
@@ -880,6 +887,7 @@ async fn pass_locked(
     book.pools = pools;
     book.settings = settings;
     book.footprints = footprints;
+    book.stalled = stalled;
     book.passed_at = now;
     Ok(())
 }
@@ -1019,7 +1027,14 @@ pub async fn request_selection_with(
             profile.is_none_or(|profile| deployment.profile.as_str() == profile)
         })
     });
-    let deployment = choose_deployment(&catalog, &book.state.residents, model, verb, pool)?;
+    let deployment = choose_deployment(
+        &catalog,
+        &book.state.residents,
+        &book.stalled,
+        model,
+        verb,
+        pool,
+    )?;
     let chosen = &catalog[&deployment];
     let pool = book
         .state
@@ -1149,9 +1164,14 @@ pub async fn pin_inner(
     let inventory = load_inventory(db).await?;
     let (_, catalog) = catalog_now(db, &inventory, host).await?;
     let deployment = match &target {
-        PinTarget::Model { name, pool } => {
-            choose_deployment(&catalog, &book.state.residents, name, None, pool.as_ref())?
-        }
+        PinTarget::Model { name, pool } => choose_deployment(
+            &catalog,
+            &book.state.residents,
+            &book.stalled,
+            name,
+            None,
+            pool.as_ref(),
+        )?,
         PinTarget::Deployment(id) => {
             let acquirable = catalog.get(id).ok_or_else(|| {
                 format!("there is no deployment {id}; cairn://inference/deployments lists them")
@@ -1756,6 +1776,7 @@ pub async fn view_with(db: &LocalDb, host: &dyn Host) -> Result<ModelsView, Stri
             if let Ok(deployment) = choose_deployment(
                 &book.catalog,
                 &book.state.residents,
+                &book.stalled,
                 &candidate.model,
                 Some(*verb),
                 None,

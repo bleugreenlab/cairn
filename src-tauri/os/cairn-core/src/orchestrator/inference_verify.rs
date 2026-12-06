@@ -181,6 +181,7 @@ pub(crate) fn deployment_on(
             .server()
             .map_or(Server::Vllm.health_path(), Server::health_path)
             .into(),
+        standby: false,
     })
 }
 

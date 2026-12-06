@@ -148,6 +148,22 @@ pub fn family(model_id: &str) -> Option<Family> {
         ));
     }
 
+    // Nemotron-3-Embed-8B: "a dense embedding vector of dimension 4096"; "Add
+    // the `query:` prefix for queries and the `passage:` prefix for documents",
+    // and on the OpenAI-compatible endpoint "manually prefix them with query:
+    // or passage:" (the card's own code sends `"query: " + query`). Its only
+    // shorter width is slicing the vector and re-normalizing it, which is
+    // truncation (tenet 1163), so it is offered at its native width alone. The
+    // 1B's width is not stated alongside, so only the 8B is claimed.
+    // https://huggingface.co/nvidia/Nemotron-3-Embed-8B-BF16
+    if starts("nemotron-3-embed-8b") {
+        return Some(family_of(
+            Some(4096),
+            EmbeddingWidths::NativeOnly,
+            prefix("passage: ", "query: "),
+        ));
+    }
+
     // EmbeddingGemma: 768, "with smaller options available (512, 256, or 128)
     // via Matryoshka"; retrieval prompts `task: search result | query: ` and
     // `title: none | text: `.

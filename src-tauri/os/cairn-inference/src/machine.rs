@@ -357,6 +357,7 @@ mod tests {
             api_port: 8888,
             api_path: "/v1".into(),
             health_path: "/v1/models".into(),
+            standby: false,
         };
         assert_eq!(
             addresses.machines_at(&deployment)[1],

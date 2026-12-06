@@ -455,6 +455,7 @@ pub(crate) fn render_deployments(view: &InferenceView, params: &[QueryParam]) ->
         let _ = writeln!(out, "- source: {}", source_label(deployment.source));
         let _ = writeln!(out, "- profile: {}", deployment.profile);
         let _ = writeln!(out, "- pool: {}", pool_line(view, &deployment.id));
+        standby_line(&mut out, deployment);
         out.push_str("- machines:\n");
         for machine in &deployment.machines {
             let head = if *machine == deployment.head {
@@ -474,6 +475,14 @@ pub(crate) fn render_deployments(view: &InferenceView, params: &[QueryParam]) ->
         out.push('\n');
     }
     out
+}
+
+fn standby_line(out: &mut String, deployment: &cairn_inference::Deployment) {
+    if deployment.standby {
+        out.push_str(
+            "- standby: serves its model only while none of the model's other deployments can\n",
+        );
+    }
 }
 
 fn at(view: &InferenceView, ms: i64) -> String {
@@ -717,6 +726,7 @@ pub(crate) fn render_deployment(view: &InferenceView, id: &str, params: &[QueryP
     let _ = writeln!(out, "- source: {}", source_label(deployment.source));
     let _ = writeln!(out, "- profile: {}", deployment.profile);
     let _ = writeln!(out, "- pool: {}", pool_line(view, &id));
+    standby_line(&mut out, deployment);
     let _ = writeln!(out, "- phase: {}", phase_summary(view, &id));
     if let Some(resident) = view.models.resident(&id) {
         let _ = writeln!(

@@ -895,6 +895,40 @@ mod tests {
         );
     }
 
+    /// While every deployment of the selected model is down the catalog has
+    /// no offer for it. The resources its producers could not embed meanwhile
+    /// wait: nothing is purged, nothing is embedded with another model, and
+    /// the sweep embeds them with the selected model once it is back.
+    #[tokio::test(flavor = "current_thread")]
+    async fn resources_wait_while_the_selected_model_is_down_and_embed_with_it_when_it_returns() {
+        let db = corpus("resources-outage.db").await;
+        let stub = Arc::new(StubEmbed::new("nemotron", 4));
+        let (mut sweep, keeper) = sweep_over(db.clone(), stub.clone());
+        keeper.reconcile(Trigger::Startup).await.unwrap();
+
+        stub.set_unresolved();
+        assert_eq!(
+            keeper.reconcile(Trigger::Sweep).await.unwrap(),
+            Reconciled::Unresolved
+        );
+        assert_eq!(sweep.step(true).await, Step::Idle);
+        assert!(stub.calls().is_empty());
+        assert!(stored(&db).await.is_empty());
+
+        stub.set_space("cairn", "nemotron", 4);
+        assert_eq!(
+            keeper.reconcile(Trigger::Sweep).await.unwrap(),
+            Reconciled::Unchanged
+        );
+        assert_eq!(walk(&mut sweep, true).await.last(), Some(&Step::Finished));
+        let stored = stored(&db).await;
+        assert_eq!(stored.iter().filter(|(_, _, dims)| *dims > 0).count(), 5);
+        assert!(
+            stored.iter().all(|(_, model, _)| model == "nemotron"),
+            "{stored:?}"
+        );
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn a_failed_call_keeps_the_calls_before_it_and_resumes_where_it_stopped() {
         let db = corpus("resources-fail.db").await;

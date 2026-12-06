@@ -30,6 +30,12 @@ pub struct Deployment {
     pub api_path: String,
     /// The health check's path, such as `/v1/models`.
     pub health_path: String,
+    /// Held in reserve for its model: chosen only while none of the model's
+    /// other deployments can serve it, and given up for them again as soon
+    /// as one can. For a model whose deployments are interchangeable, such
+    /// as one embedder's same weights on a slower machine.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub standby: bool,
 }
 
 impl Deployment {
@@ -75,6 +81,7 @@ mod tests {
             api_port: 8001,
             api_path: "/v1".into(),
             health_path: "/v1/models".into(),
+            standby: false,
         };
         assert_eq!(
             deployment.api_base("192.0.2.40"),

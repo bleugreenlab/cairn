@@ -74,6 +74,9 @@ pub struct Acquirable {
     /// What its profile serves ([`cairn_inference::profile_verbs`]): a
     /// request for any other verb is never routed here.
     pub verbs: BTreeSet<VerbKind>,
+    /// The deployment record's standby: chosen for its model only while no
+    /// other deployment of it can serve ([`super::requests::choose_deployment`]).
+    pub standby: bool,
 }
 
 impl Acquirable {
@@ -156,6 +159,7 @@ pub fn catalog(
                 verbs: profile
                     .map(cairn_inference::profile_verbs)
                     .unwrap_or_default(),
+                standby: deployment.standby,
             };
             (deployment.id.clone(), acquirable)
         })
@@ -444,6 +448,32 @@ pub struct State {
 
 /// A deployment the act side reports occupying its machines, adopted as it
 /// stands: residency counts from now, so adopting it takes nothing away.
+/// The pinned deployments whose failed load since the pin stands, each with
+/// its reason: the pin keeps it resident, it is not retried until it is
+/// started by hand, and every request for it fails. An engine that died after
+/// it had come healthy is not among them, since placement restarts it.
+pub fn stalled(
+    pins: &BTreeMap<DeploymentId, Pin>,
+    phases: &BTreeMap<DeploymentId, Phase>,
+    residents: &BTreeMap<DeploymentId, Resident>,
+) -> BTreeMap<DeploymentId, String> {
+    pins.iter()
+        .filter_map(|(id, pin)| match phases.get(id) {
+            Some(Phase::Failed {
+                at_ms,
+                reason,
+                was_healthy: false,
+            }) => {
+                let behind = residents
+                    .get(id)
+                    .map_or(*at_ms < pin.at, |r| r.failure_behind(*at_ms, Some(pin)));
+                (!behind).then(|| (id.clone(), reason.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 fn adopted(acquirable: &Acquirable, phase: &Phase, now: Ms) -> Resident {
     let pool = acquirable
         .pool
@@ -774,19 +804,9 @@ pub fn plan(state: &State, input: Input<'_>) -> Plan {
     // A pinned deployment's failed load since the pin fails the requests
     // waiting on it too, resident or not yet (placement just started); the
     // pin keeps it resident and it is not retried until started by hand.
-    for (id, pin) in input.pins {
-        if let Some(Phase::Failed {
-            at_ms,
-            reason,
-            was_healthy: false,
-        }) = phase(id)
-        {
-            let behind = residents
-                .get(id)
-                .map_or(*at_ms < pin.at, |r| r.failure_behind(*at_ms, Some(pin)));
-            if !behind && !failed.iter().any(|(f, _)| f == id) {
-                failed.push((id.clone(), reason.clone()));
-            }
+    for (id, reason) in stalled(input.pins, input.phases, &residents) {
+        if !failed.iter().any(|(f, _)| *f == id) {
+            failed.push((id, reason));
         }
     }
     for (id, reason) in failed {

@@ -53,6 +53,7 @@ pub(crate) fn deployment(id: &str, machines: &[&str]) -> Deployment {
         api_port: 8000,
         api_path: "/v1".into(),
         health_path: "/v1/models".into(),
+        standby: false,
     }
 }
 
