@@ -20,6 +20,8 @@ pub struct NewEvent {
     pub source_uri: String,
     pub source_kind: &'static str,
     pub dedupe_key: String,
+    /// The issue an issue-resolution event concluded; `None` for an era.
+    pub issue_id: Option<String>,
     pub owner_device_id: String,
     pub text: String,
     pub created_at: i64,
@@ -41,8 +43,8 @@ pub async fn insert_event_conn(
         .execute(
             "INSERT OR IGNORE INTO tenet_evidence_events
                  (id, project_id, source_uri, source_kind, dedupe_key, owner_device_id,
-                  text, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                  text, created_at, issue_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 event.id(),
                 event.project_id.as_str(),
@@ -51,7 +53,8 @@ pub async fn insert_event_conn(
                 event.dedupe_key.as_str(),
                 event.owner_device_id.as_str(),
                 event.text.as_str(),
-                event.created_at
+                event.created_at,
+                event.issue_id.as_deref()
             ],
         )
         .await?;
@@ -124,6 +127,7 @@ pub async fn issue_event_conn(
         source_uri,
         source_kind: KIND_ISSUE,
         dedupe_key: format!("issue:{issue_id}:{resolution}:{generation}"),
+        issue_id: Some(issue_id.to_string()),
         owner_device_id: device_id.to_string(),
         text: issue_snapshot(&header, &description, &pull_request),
         created_at: now,
@@ -224,6 +228,7 @@ pub async fn era_event_conn(
         source_uri,
         source_kind: KIND_ERA,
         dedupe_key: format!("era:{job_id}:{seq}"),
+        issue_id: None,
         owner_device_id: device_id.to_string(),
         text: cap_chars(text, EVENT_TEXT_CHARS),
         created_at: now,
@@ -236,8 +241,12 @@ pub struct PendingEvent {
     pub id: String,
     pub project_id: String,
     pub source_uri: String,
+    pub source_kind: String,
+    /// The issue an issue-resolution event concluded, when recorded.
+    pub issue_id: Option<String>,
     pub owner_device_id: String,
     pub text: String,
+    pub created_at: i64,
     pub attempts: i64,
     /// When an earlier attempt first settled it: set only on an event
     /// re-queued after a refusal, which keeps that time through every later
@@ -254,7 +263,8 @@ pub async fn due_events(
     limit: usize,
 ) -> DbResult<Vec<PendingEvent>> {
     db.query_all(
-        "SELECT id, project_id, source_uri, owner_device_id, text, attempts, evaluated_at
+        "SELECT id, project_id, source_uri, owner_device_id, text, attempts, evaluated_at,
+                source_kind, issue_id, created_at
          FROM tenet_evidence_events
          WHERE owner_device_id = ?1 AND state = 'pending' AND next_attempt_at <= ?2
          ORDER BY created_at, id
@@ -265,14 +275,51 @@ pub async fn due_events(
                 id: row.text(0)?,
                 project_id: row.text(1)?,
                 source_uri: row.text(2)?,
+                source_kind: row.text(7)?,
+                issue_id: row.opt_text(8)?,
                 owner_device_id: row.text(3)?,
                 text: row.text(4)?,
+                created_at: row.i64(9)?,
                 attempts: row.i64(5)?,
                 first_attempted_at: row.opt_i64(6)?,
             })
         },
     )
     .await
+}
+
+/// The newest resolution event of `issue_id`, in any state, found by the
+/// issue's canonical URI so an event written before events recorded their
+/// issue is found too.
+pub async fn latest_issue_event(db: &LocalDb, issue_id: &str) -> DbResult<Option<PendingEvent>> {
+    Ok(db
+        .query_all(
+            "SELECT ev.id, ev.project_id, ev.source_uri, ev.owner_device_id, ev.text, ev.attempts,
+                    ev.evaluated_at, ev.source_kind, ev.issue_id, ev.created_at
+             FROM tenet_evidence_events ev
+             JOIN issues i ON i.id = ?1
+             JOIN projects p ON p.id = i.project_id
+             WHERE ev.source_kind = 'issue_resolution'
+               AND ev.source_uri = 'cairn://p/' || p.key || '/' || i.number
+             ORDER BY ev.created_at DESC, ev.id DESC LIMIT 1",
+            params![issue_id],
+            |row| {
+                Ok(PendingEvent {
+                    id: row.text(0)?,
+                    project_id: row.text(1)?,
+                    source_uri: row.text(2)?,
+                    source_kind: row.text(7)?,
+                    issue_id: row.opt_text(8)?,
+                    owner_device_id: row.text(3)?,
+                    text: row.text(4)?,
+                    created_at: row.i64(9)?,
+                    attempts: row.i64(5)?,
+                    first_attempted_at: row.opt_i64(6)?,
+                })
+            },
+        )
+        .await?
+        .pop())
 }
 
 /// Settle an event without a judgement.

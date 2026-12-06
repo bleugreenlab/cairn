@@ -35,7 +35,8 @@ use std::io::Write;
 
 use cairn_core::internal::embeddings::{gateway_embedder, Corpus, Embed, Purpose};
 use cairn_core::internal::storage::{LocalDb, MigrationRunner, RowExt, TURSO_MIGRATIONS};
-use cairn_core::tenets::evidence::{events, judge, vectors, EMBED_CHUNK, KNN_FLOOR, KNN_K};
+use cairn_core::tenets::evidence::candidates::prepare;
+use cairn_core::tenets::evidence::{events, vectors, EMBED_CHUNK, KNN_FLOOR, KNN_K};
 use cairn_core::tenets::{TenetFilter, TenetStatus, TenetView};
 use cairn_core::transitions::Resolution;
 
@@ -283,21 +284,21 @@ async fn main() {
             let text: String = view.row.statement.chars().take(90).collect();
             println!("  {mark} {score:.3}  #{} {text}", view.row.number);
         }
-        let candidates: Vec<&TenetView> = scored
+        let similarity = scored
             .iter()
-            .filter(|(score, _)| *score >= KNN_FLOOR)
-            .take(KNN_K)
-            .map(|(_, view)| *view)
+            .map(|(score, view)| (view.uri.clone(), *score))
             .collect();
-        if !candidates.is_empty() {
+        // Prose only: this calibration reads no merge digest.
+        let prepared = prepare(&event.text, &approved, &similarity, None);
+        if !prepared.candidates.is_empty() {
             judged_events += 1;
-            judged_pairs += candidates.len();
+            judged_pairs += prepared.candidates.len();
             if let Some(file) = out.as_mut() {
                 let line = serde_json::json!({
                     "source": event.source_uri,
-                    "candidates": candidates.iter().map(|view| view.row.number).collect::<Vec<_>>(),
-                    "input": event.text,
-                    "decision": judge::decision(&candidates),
+                    "candidates": prepared.views().iter().map(|view| view.row.number).collect::<Vec<_>>(),
+                    "input": prepared.input,
+                    "decision": prepared.decision,
                 });
                 writeln!(file, "{line}").expect("write judge args");
             }

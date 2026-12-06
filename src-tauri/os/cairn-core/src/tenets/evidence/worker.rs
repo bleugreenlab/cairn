@@ -29,18 +29,23 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
+use super::candidates::{prepare, retirement_detail, without_retired, Merge};
+use super::digest::MergeDigest;
+use super::events::KIND_ISSUE;
 use super::events::{
     due_events, mark_attempt_failed, mark_skipped, owed_projects, refusal_counts,
     requeue_unanswerable_events, PendingEvent, RefusalCounts,
 };
 use super::judge::{self, Sign};
 use super::vectors::{project_tenet_vectors, tenet_embed_text, vector_db};
-use super::{stable_id, CONFIDENCE_FLOOR, EMBED_CHUNK, KNN_FLOOR, KNN_K, SWEEP_INTERVAL};
+use super::{
+    stable_id, CONFIDENCE_FLOOR, DIGEST_WAIT_SECS, EMBED_CHUNK, RETIRE_FLOOR, SWEEP_INTERVAL,
+};
 use crate::embeddings::{Corpus, Embed, EmbedFailure, Embedded, Purpose, VectorKey};
 use crate::models::decision::{Decision, DecisionNode, MeasuredBy};
 use crate::orchestrator::{DecisionFailure, Orchestrator};
 use crate::services::EventEmitter;
-use crate::storage::LocalDb;
+use crate::storage::{LocalDb, RowExt};
 use crate::tenets::{TenetFilter, TenetStatus, TenetView};
 
 /// How many due events one database yields per pass.
@@ -80,6 +85,15 @@ pub trait EvidenceDeps: Send + Sync {
     /// A fingerprint of what [`Self::judge`] is refused or answered under in
     /// `project_id`'s scope (`Orchestrator::decision_inputs`).
     async fn decision_inputs(&self, project_id: &str) -> Result<String, String>;
+    /// The digest of merged `commit` in `project_id`'s repository: its patch
+    /// read from the object store, and the stems its tree keeps. `None` when
+    /// the store does not hold the commit.
+    async fn merge_digest(
+        &self,
+        project_id: &str,
+        commit: &str,
+        anchors: &std::collections::HashSet<String>,
+    ) -> Result<Option<MergeDigest>, String>;
     /// Wake a job that a message was just queued for.
     fn nudge(&self, job_id: &str);
     fn emitter(&self) -> &dyn EventEmitter;
@@ -130,6 +144,24 @@ impl EvidenceDeps for OrchestratorDeps {
         tokio::task::spawn_blocking(move || orch.decision_inputs(Some(&project_id)))
             .await
             .map_err(|error| format!("the decision inputs read failed: {error}"))?
+    }
+
+    async fn merge_digest(
+        &self,
+        project_id: &str,
+        commit: &str,
+        anchors: &std::collections::HashSet<String>,
+    ) -> Result<Option<MergeDigest>, String> {
+        let store =
+            crate::mcp::handlers::branch::resolve_for_project_read(&self.orch, project_id, "main")
+                .await?;
+        let objects = store.object_repository_path;
+        let commit = commit.to_string();
+        let anchors = anchors.clone();
+        tokio::task::spawn_blocking(move || super::digest::digest_at(&objects, &commit, &anchors))
+            .await
+            .map_err(|error| format!("the merge digest read failed: {error}"))?
+            .map(Some)
     }
 
     fn nudge(&self, job_id: &str) {
@@ -400,6 +432,10 @@ pub async fn process(deps: &dyn EvidenceDeps, db: &LocalDb, event: &PendingEvent
     // so neither date decides which wake a contradiction counts toward.
     let now = deps.now();
     let settled = match evaluation {
+        Ok(Evaluation::Wait(reason)) => {
+            log::debug!("tenet evidence for {} waits: {reason}", event.source_uri);
+            return Processed::Deferred(reason);
+        }
         Ok(Evaluation::Skip(reason)) => match mark_skipped(db, event, now, None).await {
             Ok(true) => Ok(Processed::Skipped(reason)),
             Ok(false) => Ok(Processed::Lost),
@@ -451,6 +487,9 @@ pub async fn process(deps: &dyn EvidenceDeps, db: &LocalDb, event: &PendingEvent
 
 enum Evaluation {
     Skip(&'static str),
+    /// Not judgeable yet (a merge whose commit is not recorded); the event
+    /// is left untouched for the next sweep.
+    Wait(String),
     /// No configured offer can answer the decision.
     Unanswerable(String),
     Judged {
@@ -467,6 +506,8 @@ struct StoredVerdict {
     /// The measured probability of the chosen option.
     probability: f64,
     measured_by: MeasuredBy,
+    /// A `retires` row's evidence ([`retirement_detail`]), as JSON.
+    detail: Option<String>,
 }
 
 /// Why an evaluation produced nothing.
@@ -492,6 +533,113 @@ impl std::fmt::Display for Failure {
     }
 }
 
+/// What [`merge_for`] found for an event.
+pub(crate) enum MergeLookup {
+    /// Not a merge with a readable commit: judge the prose alone.
+    None,
+    /// The merge request merged but its commit is not recorded or readable
+    /// yet, within [`DIGEST_WAIT_SECS`] of the event.
+    Wait(String),
+    Found(Box<Merge>),
+}
+
+/// The merge an issue event concluded with, and its digest. Read when the
+/// event is evaluated, never inside the resolving write: the merged commit
+/// can be recorded after the resolution lands. A closed issue, an era, an
+/// event with no recorded issue, and a merge whose commit is still unknown
+/// after [`DIGEST_WAIT_SECS`] are judged on their prose.
+pub(crate) async fn merge_for(
+    deps: &dyn EvidenceDeps,
+    db: &LocalDb,
+    event: &PendingEvent,
+    anchors: &std::collections::HashSet<String>,
+) -> Result<MergeLookup, String> {
+    let Some(issue_id) = event
+        .issue_id
+        .as_deref()
+        .filter(|_| event.source_kind == KIND_ISSUE)
+    else {
+        return Ok(MergeLookup::None);
+    };
+    let merged = db
+        .query_all(
+            "SELECT mr.merged_commit, mr.github_pr_url, mr.merged_at
+             FROM merge_requests mr JOIN issues i ON i.id = mr.issue_id
+             WHERE mr.issue_id = ?1 AND mr.status = 'merged' AND i.status = 'merged'
+               AND (mr.issue_resolution_generation IS NULL
+                    OR mr.issue_resolution_generation = i.resolution_generation)
+             ORDER BY mr.merged_at DESC, mr.id DESC LIMIT 1",
+            cairn_db::turso::params![issue_id],
+            |row| Ok((row.opt_text(0)?, row.opt_text(1)?, row.opt_i64(2)?)),
+        )
+        .await
+        .map_err(|error| format!("could not read the merge of {issue_id}: {error}"))?
+        .pop();
+    let Some((commit, pr_url, merged_at)) = merged else {
+        return Ok(MergeLookup::None);
+    };
+    let waited = deps.now() - event.created_at;
+    let unready = |reason: String| {
+        if waited < DIGEST_WAIT_SECS {
+            MergeLookup::Wait(reason)
+        } else {
+            log::info!(
+                "tenet evidence for {} is judged on its prose: {reason}",
+                event.source_uri
+            );
+            MergeLookup::None
+        }
+    };
+    let Some(commit) = commit.filter(|commit| !commit.trim().is_empty()) else {
+        return Ok(unready("the merged commit is not recorded yet".into()));
+    };
+    match deps.merge_digest(&event.project_id, &commit, anchors).await {
+        Ok(Some(digest)) => Ok(MergeLookup::Found(Box::new(Merge {
+            commit,
+            pr_url,
+            merged_at,
+            digest,
+        }))),
+        Ok(None) => Ok(unready(format!("the store does not hold {commit}"))),
+        Err(error) => Ok(unready(format!("the digest of {commit} failed: {error}"))),
+    }
+}
+
+/// The ids of the project's tenets holding a `retires` row no thread has
+/// dismissed, for [`without_retired`]. With `as_of` (an event's time and
+/// source) it is the state that event was evaluated under: retirements
+/// stored before it by other merges and not yet dismissed then, so a merge's
+/// own retirement, or a later one, never rewrites its history.
+pub(crate) async fn standing_retirements(
+    db: &LocalDb,
+    project_id: &str,
+    as_of: Option<(i64, &str)>,
+) -> Result<std::collections::HashSet<String>, String> {
+    let ids = match as_of {
+        None => {
+            db.query_all(
+                "SELECT DISTINCT tenet_id FROM tenet_evidence
+                 WHERE project_id = ?1 AND sign = 'retires' AND dismissed_at IS NULL",
+                cairn_db::turso::params![project_id],
+                |row| row.text(0),
+            )
+            .await
+        }
+        Some((at, source)) => {
+            db.query_all(
+                "SELECT DISTINCT tenet_id FROM tenet_evidence
+                 WHERE project_id = ?1 AND sign = 'retires' AND evaluated_at < ?2
+                   AND source_uri <> ?3 AND (dismissed_at IS NULL OR dismissed_at >= ?2)",
+                cairn_db::turso::params![project_id, at, source],
+                |row| row.text(0),
+            )
+            .await
+        }
+    }
+    .map_err(|error| format!("could not read the standing retirements: {error}"))?;
+    Ok(ids.into_iter().collect())
+}
+
 async fn evaluate(
     deps: &dyn EvidenceDeps,
     db: &LocalDb,
@@ -506,18 +654,92 @@ async fn evaluate(
         },
     )
     .await?;
+    // Only tenets in force when the work concluded: a tenet approved after
+    // the event was written knowing the change.
+    let approved: Vec<TenetView> = approved
+        .into_iter()
+        .filter(|view| {
+            view.row
+                .answered_at
+                .is_some_and(|at| at <= event.created_at)
+        })
+        .collect();
+    let approved = without_retired(
+        approved,
+        &standing_retirements(db, &event.project_id, None).await?,
+    );
     let Some(project_key) = approved.first().map(|view| view.project_key.clone()) else {
         return Ok(Evaluation::Skip("no approved tenets"));
     };
+    let anchors = super::anchors::needles(&approved);
+    let merge = match merge_for(deps, db, event, &anchors).await? {
+        MergeLookup::None => None,
+        MergeLookup::Wait(reason) => return Ok(Evaluation::Wait(reason)),
+        MergeLookup::Found(merge) => Some(*merge),
+    };
+    let similarity = similarity(deps, db, &project_key, &approved, event).await?;
+    let prepared = prepare(&event.text, &approved, &similarity, merge.as_ref());
+    if prepared.candidates.is_empty() {
+        return Ok(Evaluation::Skip("no tenet is near enough"));
+    }
 
-    // Ensure every approved tenet has a vector in the space queries are
-    // embedded in now. Each chunk is saved as soon as it returns, so a later
-    // failure keeps what earlier chunks paid for.
+    let decision = match deps
+        .judge(&event.project_id, &prepared.decision, &prepared.input)
+        .await
+    {
+        Ok(decision) => decision,
+        Err(DecisionFailure::Unanswerable(refusal)) => {
+            return Ok(Evaluation::Unanswerable(refusal))
+        }
+        Err(DecisionFailure::Failed(error)) => return Err(Failure::Other(error)),
+    };
+    let verdicts = judge::parse(&decision, &prepared.views())
+        .into_iter()
+        .filter_map(|verdict| {
+            let candidate = &prepared.candidates[verdict.candidate];
+            let (floor, detail) = match (verdict.sign, merge.as_ref()) {
+                (Sign::Neither, _) | (Sign::Retires, None) => return None,
+                (Sign::Retires, Some(merge)) => (
+                    RETIRE_FLOOR,
+                    Some(retirement_detail(merge, candidate).to_string()),
+                ),
+                (Sign::Supports | Sign::Contradicts, _) => (CONFIDENCE_FLOOR, None),
+            };
+            let probability = verdict
+                .probability
+                .filter(|probability| *probability >= floor)?;
+            Some(StoredVerdict {
+                tenet_id: candidate.view.row.id.clone(),
+                sign: verdict.sign,
+                probability,
+                measured_by: verdict.measured_by,
+                detail,
+            })
+        })
+        .collect();
+    Ok(Evaluation::Judged {
+        verdicts,
+        model: decision.model,
+    })
+}
+
+/// Each approved tenet's cosine similarity to `event`'s prose, by tenet URI.
+///
+/// Every approved tenet is first given a vector in the space queries are
+/// embedded in now. Each chunk is saved as soon as it returns, so a later
+/// failure keeps what earlier chunks paid for.
+async fn similarity(
+    deps: &dyn EvidenceDeps,
+    db: &LocalDb,
+    project_key: &str,
+    approved: &[TenetView],
+    event: &PendingEvent,
+) -> Result<HashMap<String, f32>, Failure> {
     let key = deps
         .vector_key()
         .ok_or(Failure::Embedding(EmbedFailure::Unconfigured))?;
     let vectors_db = vector_db(db);
-    let mut vectors = project_tenet_vectors(vectors_db, &project_key, &key)
+    let mut vectors = project_tenet_vectors(vectors_db, project_key, &key)
         .await
         .map_err(|error| format!("could not load tenet vectors: {error}"))?;
     let missing: Vec<&TenetView> = approved
@@ -551,71 +773,114 @@ async fn evaluate(
         .vectors
         .pop()
         .unwrap_or_default();
-    let mut scored: Vec<(f32, &TenetView)> = approved
+    let similarity: HashMap<String, f32> = approved
         .iter()
         .filter_map(|view| {
             let vector = vectors.get(&view.uri)?;
             (vector.len() == query.len()).then(|| {
                 (
+                    view.uri.clone(),
                     crate::embeddings::vector::cosine_similarity(vector, &query),
-                    view,
                 )
             })
         })
         .collect();
-    scored.sort_by(|a, b| {
-        b.0.partial_cmp(&a.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.1.row.number.cmp(&b.1.row.number))
-    });
     log::debug!(
         "tenet evidence for {}: best similarity {:?}",
         event.source_uri,
-        scored.first().map(|(score, _)| *score)
+        similarity.values().copied().reduce(f32::max)
     );
-    let candidates: Vec<&TenetView> = scored
-        .into_iter()
-        .filter(|(score, _)| *score >= KNN_FLOOR)
-        .take(KNN_K)
-        .map(|(_, view)| view)
-        .collect();
-    if candidates.is_empty() {
-        return Ok(Evaluation::Skip("no tenet is near enough"));
-    }
+    Ok(similarity)
+}
 
-    let decision = match deps
-        .judge(
-            &event.project_id,
-            &judge::decision(&candidates),
-            &event.text,
-        )
+/// Why tenet `number` was or was not judged against the merge of issue
+/// `issue_id`: the production path up to, but not including, the judge call,
+/// against the tenets approved when the issue's latest resolution event was
+/// written. Read-only; the diagnostic behind `tenets/{n}?judgement=`.
+pub async fn judgement(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    project_id: &str,
+    issue_id: &str,
+    number: i64,
+) -> Result<serde_json::Value, String> {
+    let mut event = super::events::latest_issue_event(db, issue_id)
         .await
-    {
-        Ok(decision) => decision,
-        Err(DecisionFailure::Unanswerable(refusal)) => {
-            return Ok(Evaluation::Unanswerable(refusal))
-        }
-        Err(DecisionFailure::Failed(error)) => return Err(Failure::Other(error)),
+        .map_err(|error| format!("could not read the issue's evidence event: {error}"))?
+        .ok_or_else(|| {
+        "that issue has no tenet evidence event: it has not reached a terminal resolution since evidence began".to_string()
+    })?;
+    event.issue_id = Some(issue_id.to_string());
+    let tenets = crate::tenets::list(
+        db,
+        project_id,
+        &TenetFilter {
+            statuses: vec![TenetStatus::Approved, TenetStatus::Superseded],
+            ..Default::default()
+        },
+    )
+    .await?;
+    let approved_then = super::candidates::approved_as_of(&tenets, event.created_at);
+    let retired_then = standing_retirements(
+        db,
+        project_id,
+        Some((event.created_at, event.source_uri.as_str())),
+    )
+    .await?;
+    let approved = without_retired(approved_then.clone(), &retired_then);
+    let project_key = approved_then
+        .first()
+        .map(|view| view.project_key.clone())
+        .ok_or_else(|| "no tenet was approved when the event was written".to_string())?;
+    let anon = orch.anon_device_manager.clone();
+    let device = tokio::task::spawn_blocking(move || anon.device_id())
+        .await
+        .map_err(|error| format!("could not resolve this machine's id: {error}"))?;
+    let deps = OrchestratorDeps {
+        orch: orch.clone(),
+        embedder: orch.embedder(),
+        device,
     };
-    let verdicts = judge::parse(&decision, &candidates)
-        .into_iter()
-        .filter(|verdict| verdict.sign != Sign::Neither)
-        .filter_map(|verdict| {
-            let probability = verdict
-                .probability
-                .filter(|probability| *probability >= CONFIDENCE_FLOOR)?;
-            Some(StoredVerdict {
-                tenet_id: candidates[verdict.candidate].row.id.clone(),
-                sign: verdict.sign,
-                probability,
-                measured_by: verdict.measured_by,
-            })
-        })
-        .collect();
-    Ok(Evaluation::Judged {
-        verdicts,
-        model: decision.model,
-    })
+    let anchors = super::anchors::needles(&approved);
+    let merge = match merge_for(&deps, db, &event, &anchors).await? {
+        MergeLookup::Found(merge) => Some(*merge),
+        MergeLookup::Wait(reason) => {
+            return Ok(serde_json::json!({"source": event.source_uri, "waiting": reason}))
+        }
+        MergeLookup::None => None,
+    };
+    let similarity = similarity(&deps, db, &project_key, &approved, &event)
+        .await
+        .map_err(|failure| failure.to_string())?;
+    let prepared = prepare(&event.text, &approved, &similarity, merge.as_ref());
+    let approved_tenet = approved_then.iter().find(|view| view.row.number == number);
+    let tenet = approved.iter().find(|view| view.row.number == number);
+    let mut ranked: Vec<f32> = similarity.values().copied().collect();
+    ranked.sort_by(|a, b| b.total_cmp(a));
+    let own = tenet.and_then(|view| similarity.get(&view.uri).copied());
+    let candidate = prepared
+        .candidates
+        .iter()
+        .find(|candidate| candidate.view.row.number == number);
+    Ok(serde_json::json!({
+        "source": event.source_uri,
+        "eventCreatedAt": event.created_at,
+        "tenet": {
+            "number": number,
+            "approvedThen": approved_tenet.is_some(),
+            "retiredThen": approved_tenet.is_some_and(|view| retired_then.contains(&view.row.id)),
+            "similarity": own,
+            "similarityRank": own.map(|score| ranked.iter().filter(|other| **other > score).count() + 1),
+            "candidate": candidate.is_some(),
+            "reach": candidate.map(|candidate| candidate.reach),
+        },
+        "merge": merge.as_ref().map(|merge| serde_json::json!({
+            "commit": merge.commit,
+            "prUrl": merge.pr_url,
+            "terms": merge.digest.terms(),
+        })),
+        "prepared": prepared.to_json(),
+    }))
 }
 
 /// Store the verdicts and settle the event in one write. `None` when another
@@ -678,8 +943,8 @@ async fn store(
                     .execute(
                         "INSERT OR IGNORE INTO tenet_evidence
                              (id, project_id, tenet_id, event_id, source_uri, sign, confidence,
-                              measured_by, model, owner_device_id, evaluated_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                              measured_by, model, owner_device_id, evaluated_at, detail)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                         cairn_db::turso::params![
                             id,
                             event.project_id.as_str(),
@@ -691,7 +956,8 @@ async fn store(
                             verdict.measured_by.as_str(),
                             model.as_str(),
                             event.owner_device_id.as_str(),
-                            evaluated_at
+                            evaluated_at,
+                            verdict.detail.as_deref()
                         ],
                     )
                     .await? as usize;

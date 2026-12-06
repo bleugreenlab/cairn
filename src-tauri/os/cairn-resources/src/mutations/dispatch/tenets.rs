@@ -190,9 +190,10 @@ async fn dismiss(
     .map_err(|error| build_failure(index, item, error))?;
     let effect = match (dismissed.sign.as_str(), dismissed.already_counted) {
         ("contradicts", false) => "it no longer counts toward a contradiction wake",
-        ("contradicts", true) => {
+        ("contradicts", true) | ("retires", true) => {
             "the wake that already counted it stands; it counts toward no later one"
         }
+        ("retires", false) => "it no longer wakes the proposing thread",
         _ => "it carried no wake weight; the dismissal records that the judge misread",
     };
     Ok(format!(

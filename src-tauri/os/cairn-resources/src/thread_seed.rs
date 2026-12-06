@@ -5330,6 +5330,7 @@ mod tests {
             measured_by: Some("logprobs".into()),
             evaluated_at: at,
             dismissal: None,
+            matched_terms: Vec::new(),
         });
         view
     }

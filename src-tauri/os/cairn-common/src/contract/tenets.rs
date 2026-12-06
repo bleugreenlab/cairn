@@ -26,7 +26,7 @@ const TENET_WITHDRAW: KeySpec = KeySpec::new(
 const TENET_DISMISS: KeySpec = KeySpec::new(
     "dismiss",
     KeyType::Object,
-    "{source, reason}: record that the evidence row from source (its URI, as the Evidence section lists it) misreads the work, and why the tenet stands; the proposing thread only, once per row. The row stays on the record with your reason, and a dismissed contradiction no longer counts toward the contradiction wake",
+    "{source, reason}: record that the evidence row from source (its URI, as the Evidence section lists it) misreads the work, and why the tenet stands; the proposing thread only, once per row. The row stays on the record with your reason; a dismissed contradiction no longer counts toward the contradiction wake, and a dismissed retirement no longer wakes the thread",
 );
 const TENET_ERRATUM: KeySpec = KeySpec::new(
     "erratum",
@@ -77,7 +77,13 @@ pub(crate) const PROJECT_TENET_CONTRACT: ResourceContract = ResourceContract {
     uri_template: "cairn://p/{project}/tenets/{number}",
     name: "Tenet",
     description: "One tenet by number (a migrated ruling's slug is an alias): its statement and rationale, the verdict and who gave it, what it supersedes or was superseded by, what it gates, and the evidence judged against it. Immutable: withdraw and propose again, or propose a successor with supersedes; the proposing thread may dismiss an evidence row that misreads the work, and append an erratum correcting a detail of the rationale without touching the statement or verdict. A rule an approved tenet ended but did not name is added to it by the operator in the desktop app's Tenets tab, never by an agent",
-    read_projections: &[ProjectionSpec { key: "format", values: "json for the full projection" }],
+    read_projections: &[
+        ProjectionSpec { key: "format", values: "json for the full projection" },
+        ProjectionSpec {
+            key: "judgement",
+            values: "a merged issue's URI: why this tenet was or was not judged against that merge, as JSON (the merge digest's retired terms, both candidate channels, and the decision and input the evidence judge is asked), against the tenets approved when the issue resolved; no judge is called",
+        },
+    ],
     related: NO_RELATED,
     cross_actions: NO_CROSS_ACTIONS,
     mutations: &[

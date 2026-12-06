@@ -260,6 +260,61 @@ async fn entity(
     Ok(render_entity(&view))
 }
 
+/// `cairn://p/{project}/tenets/{n}?judgement=<issue URI>`: why tenet `n` was
+/// or was not judged against that issue's merge, as JSON. It runs the
+/// evidence worker's own path up to the judge call (the merge digest, both
+/// candidate channels, the decision and its input) against the tenets
+/// approved when the issue's resolution event was written, and calls no
+/// judge.
+pub async fn read_judgement(
+    orch: &cairn_core::internal::orchestrator::Orchestrator,
+    db: &LocalDb,
+    project_key: &str,
+    key: &str,
+    params: &[QueryParam],
+) -> String {
+    let answer = async {
+        if let Some(param) = params.iter().find(|param| param.key != "judgement") {
+            return Err(format!(
+                "judgement= takes no other tenet query parameter, not {}",
+                param.key
+            ));
+        }
+        let source = value(params, "judgement")
+            .ok_or("judgement= names a merged issue's URI, e.g. judgement=cairn://p/PROJECT/N")?;
+        let Some(cairn_uri::CairnResource::Issue {
+            project: issue_project,
+            number: issue_number,
+        }) = cairn_uri::parse_uri(source)
+        else {
+            return Err(format!("judgement= takes an issue URI, not {source}"));
+        };
+        if !issue_project.eq_ignore_ascii_case(project_key) {
+            return Err(format!(
+                "judgement= names an issue of project {issue_project}; this tenet belongs to {project_key}"
+            ));
+        }
+        let project_id = project_id(db, project_key).await?;
+        let number = cairn_core::tenets::resolve_number(db, &project_id, key)
+            .await?
+            .ok_or_else(|| format!("No tenet `{key}` in project {project_key}."))?;
+        let issue_id = db
+            .query_opt(
+                "SELECT id FROM issues WHERE project_id = ?1 AND number = ?2",
+                (project_id.clone(), issue_number as i64),
+                |row| cairn_core::internal::storage::RowExt::text(row, 0),
+            )
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("No issue {source}."))?;
+        let answer =
+            cairn_core::tenets::evidence::judgement(orch, db, &project_id, &issue_id, number)
+                .await?;
+        serde_json::to_string_pretty(&answer).map_err(|error| error.to_string())
+    };
+    answer.await.unwrap_or_else(|error: String| error)
+}
+
 /// How a tenet's `supersedes` reads. The replacement is in effect only once
 /// the successor is approved; a declined or withdrawn successor replaced
 /// nothing, and its predecessor stands.
@@ -397,9 +452,10 @@ fn render_entity(view: &TenetView) -> String {
         out.push_str("None recorded. Evidence is gathered automatically; agents never write it.\n");
     } else {
         out.push_str(&format!(
-            "{} · {}\n\n",
+            "{} · {} · {}\n\n",
             evidence_count(view, "supports"),
-            evidence_count(view, "contradicts")
+            evidence_count(view, "contradicts"),
+            evidence_count(view, "retires")
         ));
     }
     for evidence in &view.evidence {
@@ -413,8 +469,13 @@ fn render_entity(view: &TenetView) -> String {
             ),
             None => String::new(),
         };
+        let matched = if evidence.matched_terms.is_empty() {
+            String::new()
+        } else {
+            format!(" · names {}", evidence.matched_terms.join(", "))
+        };
         out.push_str(&format!(
-            "- {} {} ({}, {}){dismissed}\n",
+            "- {} {} ({}, {}){matched}{dismissed}\n",
             evidence.sign,
             evidence.source_uri,
             evidence.measurement(),

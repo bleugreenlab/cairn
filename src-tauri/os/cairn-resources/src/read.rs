@@ -2754,7 +2754,11 @@ async fn render_resource_body(
                 .await
         }).await,
         CairnResource::ProjectTenet { project, key } => off_frame(|| async move {
-            super::tenets::read_entity(db, &project, &key, &params).await
+            if params.iter().any(|param| param.key == "judgement") {
+                super::tenets::read_judgement(orch, db, &project, &key, &params).await
+            } else {
+                super::tenets::read_entity(db, &project, &key, &params).await
+            }
         }).await,
         CairnResource::ProjectCamps { project } => off_frame(|| async move {
             super::camps::read_camps(orch, db, &project, &params).await
