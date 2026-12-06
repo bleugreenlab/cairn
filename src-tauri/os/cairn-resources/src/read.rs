@@ -2312,6 +2312,13 @@ async fn grep_chat_transcript(
     Some(found)
 }
 
+/// Render one resource's body: the dispatcher every line-unit read ends in.
+///
+/// Every arm that awaits builds its future through `off_frame`. In a debug
+/// build this function's poll frame is otherwise about twice the sum of every
+/// arm's child futures, whichever arm runs, and with two hundred arms that
+/// reached 620 KB, most of the 1 MiB `stack_headroom` budget for a served read
+/// (see `cairn_platform::stack`). A new arm that awaits inline grows it again.
 async fn render_resource_body(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -2328,22 +2335,22 @@ async fn render_resource_body(
     };
     let db = &*routed_db;
     match resource.clone() {
-        CairnResource::Db => {
+        CairnResource::Db => off_frame(|| async move {
             produce_db_sql_resource(orch, request, &params, None)
                 .await
                 .content
-        }
-        CairnResource::ThreadDb { project, name } => {
+        }).await,
+        CairnResource::ThreadDb { project, name } => off_frame(|| async move {
             produce_thread_db_resource(orch, request, &project, &name, &params, None)
                 .await
                 .content
-        }
-        CairnResource::ThreadDbSchema { project, name } => {
+        }).await,
+        CairnResource::ThreadDbSchema { project, name } => off_frame(|| async move {
             produce_thread_db_schema_resource(orch, &project, &name, None)
                 .await
                 .content
-        }
-        CairnResource::ThreadDbTable { ref table, .. } | CairnResource::DbTable { ref table } => {
+        }).await,
+        CairnResource::ThreadDbTable { ref table, .. } | CairnResource::DbTable { ref table } => off_frame(|| async move {
             produce_db_rows_resource(
                 orch,
                 resource,
@@ -2355,11 +2362,11 @@ async fn render_resource_body(
             )
             .await
             .content
-        }
+        }).await,
         CairnResource::ThreadDbRow {
             ref table, ref pk, ..
         }
-        | CairnResource::DbRow { ref table, ref pk } => {
+        | CairnResource::DbRow { ref table, ref pk } => off_frame(|| async move {
             produce_db_rows_resource(
                 orch,
                 resource,
@@ -2371,21 +2378,21 @@ async fn render_resource_body(
             )
             .await
             .content
-        }
-        CairnResource::Dev => produce_dev_collection_resource(None).await.content,
-        CairnResource::DevDb => {
+        }).await,
+        CairnResource::Dev => off_frame(|| async move {produce_dev_collection_resource(None).await.content}).await,
+        CairnResource::DevDb => off_frame(|| async move {
             produce_dev_db_sql_resource(&params, None, ReadLimits::for_request(request))
                 .await
                 .content
-        }
-        CairnResource::DevPid => produce_dev_pid_resource(&params, None).await.content,
+        }).await,
+        CairnResource::DevPid => off_frame(|| async move {produce_dev_pid_resource(&params, None).await.content}).await,
         CairnResource::Logs => logs_resource_body(
             &cairn_common::paths::cairn_log_dir(),
             &params,
             ReadLimits::for_request(request),
         ),
-        CairnResource::Channels => crate::channels::render_channels(orch, request, &params).await,
-        CairnResource::ChannelsProvider { provider } => {
+        CairnResource::Channels => off_frame(|| async move {crate::channels::render_channels(orch, request, &params).await}).await,
+        CairnResource::ChannelsProvider { provider } => off_frame(|| async move {
             crate::channels::render_provider(
                 orch,
                 request,
@@ -2394,8 +2401,8 @@ async fn render_resource_body(
                 ReadLimits::for_request(request),
             )
             .await
-        }
-        CairnResource::ChannelsConversation { provider, path } => {
+        }).await,
+        CairnResource::ChannelsConversation { provider, path } => off_frame(|| async move {
             crate::channels::render_conversation(
                 orch,
                 request,
@@ -2405,8 +2412,8 @@ async fn render_resource_body(
                 ReadLimits::for_request(request),
             )
             .await
-        }
-        CairnResource::ProjectEventFeedback { project } => {
+        }).await,
+        CairnResource::ProjectEventFeedback { project } => off_frame(|| async move {
             crate::events::render_feedback(
                 orch,
                 &project,
@@ -2414,8 +2421,8 @@ async fn render_resource_body(
                 ReadLimits::for_request(request),
             )
             .await
-        }
-        CairnResource::Operator => {
+        }).await,
+        CairnResource::Operator => off_frame(|| async move {
             crate::operator::render_operator(
                 orch,
                 request,
@@ -2423,10 +2430,10 @@ async fn render_resource_body(
                 ReadLimits::for_request(request),
             )
             .await
-        }
-        CairnResource::OperatorMessage { id } => {
+        }).await,
+        CairnResource::OperatorMessage { id } => off_frame(|| async move {
             crate::operator::render_message(orch, request, &id).await
-        }
+        }).await,
         // The fleet is machine-scoped, so both arms read the runner's cached
         // projection rather than any project's database. `captured_at` is taken
         // once so every age on the rendering is derived from one instant.
@@ -2434,11 +2441,11 @@ async fn render_resource_body(
         // private database: a team run's grants live in its own replica, but
         // the workspace-level listing is the operator's own view of the
         // authority they have handed out from this install.
-        CairnResource::Requests => {
+        CairnResource::Requests => off_frame(|| async move {
             crate::requests::read_requests(orch, &params, ReadLimits::for_request(request)).await
-        }
-        CairnResource::Request { id } => crate::requests::read_request(orch, &id, &params).await,
-        CairnResource::Grants => match find_query_value(&params, "view") {
+        }).await,
+        CairnResource::Request { id } => off_frame(|| async move {crate::requests::read_request(orch, &id, &params).await}).await,
+        CairnResource::Grants => off_frame(|| async move {match find_query_value(&params, "view") {
             Some("decisions") => crate::grants::read_decisions(&orch.db.local).await,
             Some("leases") => crate::grants::read_leases(),
             Some("incidents") => crate::grants::read_incidents(&orch.db.local).await,
@@ -2449,8 +2456,8 @@ async fn render_resource_body(
                      leases, or incidents"
                 )
             }
-        },
-        CairnResource::Grant { id } => crate::grants::read_grant(&orch.db.local, &id).await,
+        }}).await,
+        CairnResource::Grant { id } => off_frame(|| async move {crate::grants::read_grant(&orch.db.local, &id).await}).await,
         // The cairn-inference facet: the stored inventory, what the act side
         // has done to it, and placement's model residents and request queue.
         CairnResource::Inference
@@ -2463,7 +2470,7 @@ async fn render_resource_body(
         | CairnResource::InferenceModel { .. }
         | CairnResource::InferenceProfile { .. }
         | CairnResource::InferenceVerifications
-        | CairnResource::InferenceVerification { .. } => {
+        | CairnResource::InferenceVerification { .. } => off_frame(|| async move {
             match cairn_core::internal::orchestrator::inference::load_view(orch).await {
                 Err(error) => format!("cairn://inference is unavailable: {error}"),
                 Ok(view) => match resource {
@@ -2498,31 +2505,31 @@ async fn render_resource_body(
                     _ => crate::inference::render_pools(&view, &params),
                 },
             }
-        }
+        }).await,
         // The profile generator's reads and its generations (tenet 1364).
-        CairnResource::InferenceModelFiles { name } => {
+        CairnResource::InferenceModelFiles { name } => off_frame(|| async move {
             crate::inference_generate::render_model_files(orch, &name, &params).await
-        }
-        CairnResource::InferencePoolHardware { pool } => {
+        }).await,
+        CairnResource::InferencePoolHardware { pool } => off_frame(|| async move {
             crate::inference_generate::render_pool_hardware(orch, &pool, &params).await
-        }
-        CairnResource::InferenceFit => crate::inference_generate::render_fit(orch, &params).await,
-        CairnResource::InferenceTemplates => {
+        }).await,
+        CairnResource::InferenceFit => off_frame(|| async move {crate::inference_generate::render_fit(orch, &params).await}).await,
+        CairnResource::InferenceTemplates => off_frame(|| async move {
             crate::inference_generate::render_templates(orch, &params).await
-        }
-        CairnResource::InferenceTemplate { id } => {
+        }).await,
+        CairnResource::InferenceTemplate { id } => off_frame(|| async move {
             crate::inference_generate::render_template(orch, &id, &params).await
-        }
-        CairnResource::InferenceGenerations => {
+        }).await,
+        CairnResource::InferenceGenerations => off_frame(|| async move {
             crate::inference_generate::render_generations(orch, &params).await
-        }
-        CairnResource::InferenceGeneration { id } => {
+        }).await,
+        CairnResource::InferenceGeneration { id } => off_frame(|| async move {
             crate::inference_generate::render_generation(orch, &id, &params).await
-        }
-        CairnResource::InferenceRuns => crate::inference_run::render_runs(orch, &params).await,
-        CairnResource::InferenceRun { id } => {
+        }).await,
+        CairnResource::InferenceRuns => off_frame(|| async move {crate::inference_run::render_runs(orch, &params).await}).await,
+        CairnResource::InferenceRun { id } => off_frame(|| async move {
             crate::inference_run::render_run(orch, id, &params).await
-        }
+        }).await,
         // The cairn-models facet. Each page renders the facet interface's answer,
         // which the orchestrator composes from what Settings → Providers reads.
         CairnResource::Models => match reject_query_params("cairn://models", &params) {
@@ -2574,7 +2581,7 @@ async fn render_resource_body(
         CairnResource::ModelsAccounts => {
             crate::models::render_accounts(orch, &params, &orch.subscriptions().pending_sign_ins())
         }
-        CairnResource::ModelsAccount { id } => {
+        CairnResource::ModelsAccount { id } => off_frame(|| async move {
             match reject_query_params("cairn://models/accounts/{id}", &params) {
                 Some(error) => error,
                 None => {
@@ -2585,8 +2592,8 @@ async fn render_resource_body(
                     crate::models::render_account(orch, &id, &sign_ins)
                 }
             }
-        }
-        CairnResource::ModelsUsage => match crate::usage_capacity::capacity_query(&params) {
+        }).await,
+        CairnResource::ModelsUsage => off_frame(|| async move {match crate::usage_capacity::capacity_query(&params) {
             Some(Err(error)) => error,
             Some(Ok(query)) => crate::usage_capacity::read_capacity(orch, &query).await,
             None => match crate::models::usage_history_query(&params) {
@@ -2612,8 +2619,8 @@ async fn render_resource_body(
                     }
                 }
             },
-        },
-        CairnResource::ModelsSpend => crate::spend::read_spend(orch, &params).await,
+        }}).await,
+        CairnResource::ModelsSpend => off_frame(|| async move {crate::spend::read_spend(orch, &params).await}).await,
         CairnResource::ModelsLadder => {
             crate::models::render_ladder(&params, || orch.models_ladder(None))
         }
@@ -2622,22 +2629,22 @@ async fn render_resource_body(
                 orch.preview_selection(None, allotment.as_deref(), verb)
             })
         }
-        CairnResource::ModelsEmbeddings => {
+        CairnResource::ModelsEmbeddings => off_frame(|| async move {
             crate::models::render_embeddings(&orch.embedding_status().await, &params)
-        }
+        }).await,
         CairnResource::ModelsSessions => {
             match reject_query_params("cairn://models/sessions", &params) {
                 Some(error) => error,
                 None => crate::models::render_sessions(orch),
             }
         }
-        CairnResource::ModelsClients => {
+        CairnResource::ModelsClients => off_frame(|| async move {
             match reject_query_params("cairn://models/clients", &params) {
                 Some(error) => error,
                 None => crate::models::render_clients(orch, None).await,
             }
-        }
-        CairnResource::ModelsClientMessages { id } => {
+        }).await,
+        CairnResource::ModelsClientMessages { id } => off_frame(|| async move {
             let unknown: Vec<&str> = params
                 .iter()
                 .map(|param| param.key.as_str())
@@ -2666,13 +2673,13 @@ async fn render_resource_body(
                     .await
                 }
             }
-        }
-        CairnResource::ModelsClient { id } => {
+        }).await,
+        CairnResource::ModelsClient { id } => off_frame(|| async move {
             match reject_query_params("cairn://models/clients/{id}", &params) {
                 Some(error) => error,
                 None => crate::models::render_clients(orch, Some(&id)).await,
             }
-        }
+        }).await,
         CairnResource::ModelsSession { id } => {
             match reject_query_params("cairn://models/sessions/{id}", &params) {
                 Some(error) => error,
@@ -2681,7 +2688,7 @@ async fn render_resource_body(
         }
         CairnResource::Executors => off_frame(|| executors_fleet_page(orch, &params)).await,
         CairnResource::Executor { name } => off_frame(|| executor_page(orch, name, &params)).await,
-        CairnResource::Project { project } => {
+        CairnResource::Project { project } => off_frame(|| async move {
             if find_query_value(&params, "search").is_some() {
                 format!(
                     "search is not a key of cairn://p/{project}; ranked search lives at \
@@ -2692,36 +2699,36 @@ async fn render_resource_body(
             } else {
                 read_project(orch, &project).await
             }
-        }
-        CairnResource::ProjectNotices { project } => {
+        }).await,
+        CairnResource::ProjectNotices { project } => off_frame(|| async move {
             match reject_query_params("project notices", &params) {
                 Some(error) => error,
                 None => {
                     cairn_core::internal::resource_notices::render_project(orch, &project).await
                 }
             }
-        }
-        CairnResource::ProjectIssues { project } => {
+        }).await,
+        CairnResource::ProjectIssues { project } => off_frame(|| async move {
             read_project_issues(db, &project, &params, ReadLimits::for_request(request)).await
-        }
+        }).await,
         // The unaddressed corpus is the one posts surface narrowed by who is
         // asking, because it is the one that answers "what is there" rather than
         // "show me this". The two addressed surfaces below stay workspace-open:
         // naming another project's posts collection, or a post by id, is a
         // deliberate read and reaches across projects exactly as reading another
         // project's issues does.
-        CairnResource::Posts => {
+        CairnResource::Posts => off_frame(|| async move {
             super::posts::read_corpus(orch, request, &params, ReadLimits::for_request(request))
                 .await
-        }
-        CairnResource::Post { id } => {
+        }).await,
+        CairnResource::Post { id } => off_frame(|| async move {
             super::posts::read_post(&orch.db.local, Some(orch), id, &params).await
-        }
+        }).await,
         CairnResource::PostComment {
             post_id,
             comment_id,
-        } => super::posts::read_post_comment(&orch.db.local, post_id, comment_id).await,
-        CairnResource::ProjectPosts { project } => {
+        } => off_frame(|| async move {super::posts::read_post_comment(&orch.db.local, post_id, comment_id).await}).await,
+        CairnResource::ProjectPosts { project } => off_frame(|| async move {
             super::posts::read_posts(
                 &orch.db.local,
                 Some(orch),
@@ -2730,8 +2737,8 @@ async fn render_resource_body(
                 ReadLimits::for_request(request),
             )
             .await
-        }
-        CairnResource::ProjectCampPosts { project, slug } => {
+        }).await,
+        CairnResource::ProjectCampPosts { project, slug } => off_frame(|| async move {
             super::camps::read_camp_posts(
                 orch,
                 db,
@@ -2741,27 +2748,27 @@ async fn render_resource_body(
                 ReadLimits::for_request(request),
             )
             .await
-        }
-        CairnResource::ProjectTenets { project } => {
+        }).await,
+        CairnResource::ProjectTenets { project } => off_frame(|| async move {
             super::tenets::read_collection(db, &project, &params, ReadLimits::for_request(request))
                 .await
-        }
-        CairnResource::ProjectTenet { project, key } => {
+        }).await,
+        CairnResource::ProjectTenet { project, key } => off_frame(|| async move {
             super::tenets::read_entity(db, &project, &key, &params).await
-        }
-        CairnResource::ProjectCamps { project } => {
+        }).await,
+        CairnResource::ProjectCamps { project } => off_frame(|| async move {
             super::camps::read_camps(orch, db, &project, &params).await
-        }
-        CairnResource::ProjectCamp { project, slug } => {
+        }).await,
+        CairnResource::ProjectCamp { project, slug } => off_frame(|| async move {
             super::camps::read_camp(orch, db, &project, &slug, &params).await
-        }
-        CairnResource::ProjectCampMembers { project, slug } => {
+        }).await,
+        CairnResource::ProjectCampMembers { project, slug } => off_frame(|| async move {
             super::camps::read_members(orch, db, &project, &slug, &params).await
-        }
-        CairnResource::ProjectCodemap { project } => {
+        }).await,
+        CairnResource::ProjectCodemap { project } => off_frame(|| async move {
             super::codemap::read_codemap(orch, db, &project, &params).await
-        }
-        CairnResource::ProjectMap { project } => {
+        }).await,
+        CairnResource::ProjectMap { project } => off_frame(|| async move {
             super::project_map::read_project_map(
                 orch,
                 db,
@@ -2770,19 +2777,19 @@ async fn render_resource_body(
                 ReadLimits::for_request(request),
             )
             .await
-        }
-        CairnResource::ProjectQueue { project } => {
+        }).await,
+        CairnResource::ProjectQueue { project } => off_frame(|| async move {
             if let Some(error) = reject_query_params("execution queue", &params) {
                 error
             } else {
                 super::queue::read_project_queue(orch, &project).await
             }
-        }
-        CairnResource::ProjectHome { project } => {
+        }).await,
+        CairnResource::ProjectHome { project } => off_frame(|| async move {
             super::home::read_project_home(db, &project, &params, ReadLimits::for_request(request))
                 .await
-        }
-        CairnResource::ProjectHeadlines { project } => {
+        }).await,
+        CairnResource::ProjectHeadlines { project } => off_frame(|| async move {
             super::headlines::read_project_headlines(
                 db,
                 &project,
@@ -2790,19 +2797,19 @@ async fn render_resource_body(
                 ReadLimits::for_request(request),
             )
             .await
-        }
-        CairnResource::ProjectThreads { project } => {
+        }).await,
+        CairnResource::ProjectThreads { project } => off_frame(|| async move {
             if let Some(error) = reject_query_params("project threads", &params) {
                 error
             } else {
                 super::threads::read_project_threads(db, &project).await
             }
-        }
+        }).await,
         CairnResource::Thread {
             project,
             name,
             path,
-        } => {
+        } => off_frame(|| async move {
             let mut overview =
                 match cairn_core::internal::execution::jobs::liveness::WorkObserver::read(orch)
                     .await
@@ -2824,15 +2831,15 @@ async fn render_resource_body(
                 );
             }
             overview
-        }
-        CairnResource::ThreadQueue { project, thread } => {
+        }).await,
+        CairnResource::ThreadQueue { project, thread } => off_frame(|| async move {
             if let Some(error) = reject_query_params("thread queue", &params) {
                 error
             } else {
                 super::threads::read_thread_queue(orch, db, &project, &thread).await
             }
-        }
-        CairnResource::ProjectCheckResults { project, revision } => {
+        }).await,
+        CairnResource::ProjectCheckResults { project, revision } => off_frame(|| async move {
             read_project_check_results(
                 orch,
                 request,
@@ -2842,8 +2849,8 @@ async fn render_resource_body(
                 ReadLimits::for_request(request),
             )
             .await
-        }
-        CairnResource::ProjectVcsDiff { project } => {
+        }).await,
+        CairnResource::ProjectVcsDiff { project } => off_frame(|| async move {
             super::vcs::read_vcs(
                 orch,
                 request,
@@ -2853,8 +2860,8 @@ async fn render_resource_body(
                 ReadLimits::for_request(request),
             )
             .await
-        }
-        CairnResource::ProjectVcsAncestry { project } => {
+        }).await,
+        CairnResource::ProjectVcsAncestry { project } => off_frame(|| async move {
             super::vcs::read_vcs(
                 orch,
                 request,
@@ -2864,8 +2871,8 @@ async fn render_resource_body(
                 ReadLimits::for_request(request),
             )
             .await
-        }
-        CairnResource::ProjectVcsLog { project } => {
+        }).await,
+        CairnResource::ProjectVcsLog { project } => off_frame(|| async move {
             super::vcs::read_vcs(
                 orch,
                 request,
@@ -2875,8 +2882,8 @@ async fn render_resource_body(
                 ReadLimits::for_request(request),
             )
             .await
-        }
-        CairnResource::ProjectVcsBlame { project } => {
+        }).await,
+        CairnResource::ProjectVcsBlame { project } => off_frame(|| async move {
             super::vcs::read_vcs(
                 orch,
                 request,
@@ -2886,8 +2893,8 @@ async fn render_resource_body(
                 ReadLimits::for_request(request),
             )
             .await
-        }
-        CairnResource::ProjectCheckRequest { project, id } => {
+        }).await,
+        CairnResource::ProjectCheckRequest { project, id } => off_frame(|| async move {
             match params.iter().find(|param| param.key != "format") {
                 Some(param) => format!(
                     "Unsupported query parameter for a check request: {}",
@@ -2908,8 +2915,8 @@ async fn render_resource_body(
                     }
                 },
             }
-        }
-        CairnResource::ProjectRequest { project, id } => {
+        }).await,
+        CairnResource::ProjectRequest { project, id } => off_frame(|| async move {
             match params.iter().find(|param| param.key != "format") {
                 Some(param) => format!("Unsupported query parameter for a request: {}", param.key),
                 None => match find_query_value(&params, "format") {
@@ -2927,8 +2934,8 @@ async fn render_resource_body(
                     }
                 },
             }
-        }
-        CairnResource::ProjectCheckObservation { project, handle } => {
+        }).await,
+        CairnResource::ProjectCheckObservation { project, handle } => off_frame(|| async move {
             if let Some(error) = reject_query_params("check observation", &params) {
                 error
             } else {
@@ -2937,28 +2944,28 @@ async fn render_resource_body(
                 })
                 .await
             }
-        }
+        }).await,
         CairnResource::ProjectImage { .. } => {
             unreachable!("project images are intercepted before text rendering")
         }
-        CairnResource::ProjectImages { project, scope } => {
+        CairnResource::ProjectImages { project, scope } => off_frame(|| async move {
             if let Some(error) = reject_query_params("project images", &params) {
                 error
             } else {
                 crate::project::read_project_images(db, &project, &scope).await
             }
-        }
-        CairnResource::ProjectAttachments { project, scope } => {
+        }).await,
+        CairnResource::ProjectAttachments { project, scope } => off_frame(|| async move {
             if let Some(error) = reject_query_params("attachments", &params) {
                 error
             } else {
                 crate::project::read_project_attachments(db, &project, &scope).await
             }
-        }
-        CairnResource::ProjectAttachment { project, reference } => {
+        }).await,
+        CairnResource::ProjectAttachment { project, reference } => off_frame(|| async move {
             render_attachment_body(db, &project, &reference).await
-        }
-        CairnResource::Issue { project, number } => {
+        }).await,
+        CairnResource::Issue { project, number } => off_frame(|| async move {
             if let Some(error) = reject_query_params("issue", &params) {
                 error
             } else {
@@ -2975,31 +2982,31 @@ async fn render_resource_body(
                 );
                 overview
             }
-        }
-        CairnResource::IssueExecutions { project, number } => {
+        }).await,
+        CairnResource::IssueExecutions { project, number } => off_frame(|| async move {
             if let Some(error) = reject_query_params("issue executions", &params) {
                 error
             } else {
                 read_issue_executions(db, &project, number).await
             }
-        }
+        }).await,
         CairnResource::IssueExecution {
             project,
             number,
             exec_seq,
-        } => {
+        } => off_frame(|| async move {
             if let Some(error) = reject_query_params("execution snapshot", &params) {
                 error
             } else {
                 read_issue_execution(db, &project, number, exec_seq).await
             }
-        }
+        }).await,
         CairnResource::Node {
             project,
             number,
             exec_seq,
             node_id,
-        } => {
+        } => off_frame(|| async move {
             // `?diff=full` inlines the live PR patch when this node is a `pr`
             // action node; any other query param is unsupported here.
             let unexpected: Vec<&str> = params
@@ -3016,14 +3023,14 @@ async fn render_resource_body(
                 let diff_full = find_query_value(&params, "diff") == Some("full");
                 read_node(orch, &project, number, exec_seq, &node_id, diff_full).await
             }
-        }
+        }).await,
         CairnResource::Task {
             project,
             number,
             exec_seq,
             node_id,
             task_name,
-        } => {
+        } => off_frame(|| async move {
             if let Some(error) = reject_query_params("task", &params) {
                 error
             } else {
@@ -3046,32 +3053,32 @@ async fn render_resource_body(
                     Err(error) => format!("Failed to read task '{task_name}': {error}"),
                 }
             }
-        }
+        }).await,
         CairnResource::NodeChat {
             project,
             number,
             exec_seq,
             node_id,
-        } => read_node_chat(db, &project, number, exec_seq, &node_id, &params).await,
+        } => off_frame(|| async move {read_node_chat(db, &project, number, exec_seq, &node_id, &params).await}).await,
         CairnResource::NodeChatRaw {
             project,
             number,
             exec_seq,
             node_id,
-        } => read_node_chat_raw(db, &project, number, exec_seq, &node_id, &params).await,
+        } => off_frame(|| async move {read_node_chat_raw(db, &project, number, exec_seq, &node_id, &params).await}).await,
         CairnResource::NodeChatTurn {
             project,
             number,
             exec_seq,
             node_id,
             turn_seq,
-        } => {
+        } => off_frame(|| async move {
             if let Some(error) = reject_query_params("node chat turn", &params) {
                 error
             } else {
                 read_node_chat_turn(db, &project, number, exec_seq, &node_id, turn_seq).await
             }
-        }
+        }).await,
         CairnResource::NodeChatEvent {
             project,
             number,
@@ -3079,21 +3086,21 @@ async fn render_resource_body(
             node_id,
             run_seq,
             event_seq,
-        } => {
+        } => off_frame(|| async move {
             if let Some(error) = reject_query_params("node chat event", &params) {
                 error
             } else {
                 read_node_chat_event(db, &project, number, exec_seq, &node_id, run_seq, event_seq)
                     .await
             }
-        }
+        }).await,
         CairnResource::NodeArtifact {
             project,
             number,
             exec_seq,
             node_id,
             name,
-        } => match parse_artifact_format(&params, true) {
+        } => off_frame(|| async move {match parse_artifact_format(&params, true) {
             Err(error) => error,
             Ok((format, diff_full)) => {
                 read_node_artifact(
@@ -3110,31 +3117,31 @@ async fn render_resource_body(
                 )
                 .await
             }
-        },
+        }}).await,
         CairnResource::TaskChat {
             project,
             number,
             exec_seq,
             node_id,
             task_name,
-        } => {
+        } => off_frame(|| async move {
             read_task_chat(
                 db, &project, number, exec_seq, &node_id, &task_name, &params,
             )
             .await
-        }
+        }).await,
         CairnResource::TaskChatRaw {
             project,
             number,
             exec_seq,
             node_id,
             task_name,
-        } => {
+        } => off_frame(|| async move {
             read_task_chat_raw(
                 db, &project, number, exec_seq, &node_id, &task_name, &params,
             )
             .await
-        }
+        }).await,
         CairnResource::TaskChatTurn {
             project,
             number,
@@ -3142,7 +3149,7 @@ async fn render_resource_body(
             node_id,
             task_name,
             turn_seq,
-        } => {
+        } => off_frame(|| async move {
             if let Some(error) = reject_query_params("task chat turn", &params) {
                 error
             } else {
@@ -3151,7 +3158,7 @@ async fn render_resource_body(
                 )
                 .await
             }
-        }
+        }).await,
         CairnResource::TaskChatEvent {
             project,
             number,
@@ -3160,7 +3167,7 @@ async fn render_resource_body(
             task_name,
             run_seq,
             event_seq,
-        } => {
+        } => off_frame(|| async move {
             if let Some(error) = reject_query_params("task chat event", &params) {
                 error
             } else {
@@ -3169,7 +3176,7 @@ async fn render_resource_body(
                 )
                 .await
             }
-        }
+        }).await,
         CairnResource::TaskArtifact {
             project,
             number,
@@ -3177,7 +3184,7 @@ async fn render_resource_body(
             node_id,
             task_name,
             name,
-        } => match parse_artifact_format(&params, false) {
+        } => off_frame(|| async move {match parse_artifact_format(&params, false) {
             Err(error) => error,
             Ok((format, _)) => {
                 read_task_artifact(
@@ -3195,14 +3202,14 @@ async fn render_resource_body(
                 )
                 .await
             }
-        },
+        }}).await,
         CairnResource::JobTodos {
             project,
             number,
             exec_seq,
             node_id,
             task_name,
-        } => {
+        } => off_frame(|| async move {
             if let Some(error) = reject_query_params("todos", &params) {
                 error
             } else {
@@ -3216,14 +3223,14 @@ async fn render_resource_body(
                 )
                 .await
             }
-        }
+        }).await,
         CairnResource::HomeFeed {
             project,
             number,
             exec_seq,
             node_id,
             task_name,
-        } => {
+        } => off_frame(|| async move {
             super::feed::read_home_feed(
                 orch,
                 super::common::NodeCoordinate {
@@ -3237,14 +3244,14 @@ async fn render_resource_body(
                 ReadLimits::for_request(request),
             )
             .await
-        }
+        }).await,
         CairnResource::NodeTasks {
             project,
             number,
             exec_seq,
             node_id,
             task_name,
-        } => {
+        } => off_frame(|| async move {
             if let Some(error) = reject_query_params("node tasks", &params) {
                 error
             } else {
@@ -3259,13 +3266,13 @@ async fn render_resource_body(
                 )
                 .await
             }
-        }
+        }).await,
         CairnResource::NodeCalls {
             project,
             number,
             exec_seq,
             node_id,
-        } => {
+        } => off_frame(|| async move {
             if let Some(error) = reject_query_params("node calls", &params) {
                 error
             } else {
@@ -3279,37 +3286,37 @@ async fn render_resource_body(
                 )
                 .await
             }
-        }
+        }).await,
         CairnResource::NodeWakes {
             project,
             number,
             exec_seq,
             node_id,
-        } => {
+        } => off_frame(|| async move {
             if let Some(error) = reject_query_params("node wakes", &params) {
                 error
             } else {
                 read_node_wakes(db, &project, number, exec_seq, &node_id).await
             }
-        }
+        }).await,
         CairnResource::NodeChecks {
             project,
             number,
             exec_seq,
             node_id,
-        } => {
+        } => off_frame(|| async move {
             if let Some(error) = reject_query_params("node checks", &params) {
                 error
             } else {
                 read_node_checks(orch, &project, number, exec_seq, &node_id).await
             }
-        }
+        }).await,
         CairnResource::NodeCheckRequests {
             project,
             number,
             exec_seq,
             node_id,
-        } => {
+        } => off_frame(|| async move {
             if let Some(error) = reject_query_params("open check requests", &params) {
                 error
             } else {
@@ -3318,14 +3325,14 @@ async fn render_resource_body(
                 )
                 .await
             }
-        }
+        }).await,
         CairnResource::TaskCheckRequests {
             project,
             number,
             exec_seq,
             node_id,
             task_name,
-        } => {
+        } => off_frame(|| async move {
             if let Some(error) = reject_query_params("open check requests", &params) {
                 error
             } else {
@@ -3339,26 +3346,26 @@ async fn render_resource_body(
                 )
                 .await
             }
-        }
+        }).await,
         CairnResource::NodeBatches {
             project,
             number,
             exec_seq,
             node_id,
-        } => {
+        } => off_frame(|| async move {
             if let Some(error) = reject_query_params("node batches", &params) {
                 error
             } else {
                 read_node_batches(orch, db, &project, number, exec_seq, &node_id, None, None).await
             }
-        }
+        }).await,
         CairnResource::NodeBatch {
             project,
             number,
             exec_seq,
             node_id,
             request_id,
-        } => {
+        } => off_frame(|| async move {
             if let Some(error) = reject_query_params("node batch", &params) {
                 error
             } else {
@@ -3374,14 +3381,14 @@ async fn render_resource_body(
                 )
                 .await
             }
-        }
+        }).await,
         CairnResource::TaskBatches {
             project,
             number,
             exec_seq,
             node_id,
             task_name,
-        } => {
+        } => off_frame(|| async move {
             if let Some(error) = reject_query_params("task batches", &params) {
                 error
             } else {
@@ -3397,7 +3404,7 @@ async fn render_resource_body(
                 )
                 .await
             }
-        }
+        }).await,
         CairnResource::TaskBatch {
             project,
             number,
@@ -3405,7 +3412,7 @@ async fn render_resource_body(
             node_id,
             task_name,
             request_id,
-        } => {
+        } => off_frame(|| async move {
             if let Some(error) = reject_query_params("task batch", &params) {
                 error
             } else {
@@ -3421,33 +3428,33 @@ async fn render_resource_body(
                 )
                 .await
             }
-        }
+        }).await,
         CairnResource::TaskChecks {
             project,
             number,
             exec_seq,
             node_id,
             task_name,
-        } => {
+        } => off_frame(|| async move {
             if let Some(error) = reject_query_params("task checks", &params) {
                 error
             } else {
                 read_task_checks(orch, &project, number, exec_seq, &node_id, &task_name).await
             }
-        }
+        }).await,
         CairnResource::NodeQuestions {
             project,
             number,
             exec_seq,
             node_id,
-        } => read_questions(db, &project, number, exec_seq, &node_id, None, &params).await,
+        } => off_frame(|| async move {read_questions(db, &project, number, exec_seq, &node_id, None, &params).await}).await,
         CairnResource::TaskQuestions {
             project,
             number,
             exec_seq,
             node_id,
             task_name,
-        } => {
+        } => off_frame(|| async move {
             read_questions(
                 db,
                 &project,
@@ -3458,20 +3465,20 @@ async fn render_resource_body(
                 &params,
             )
             .await
-        }
+        }).await,
         CairnResource::NodeQuestion {
             project,
             number,
             exec_seq,
             node_id,
             segment,
-        } => {
+        } => off_frame(|| async move {
             if let Some(error) = reject_query_params("node question", &params) {
                 error
             } else {
                 read_question(db, &project, number, exec_seq, &node_id, None, &segment).await
             }
-        }
+        }).await,
         CairnResource::TaskQuestion {
             project,
             number,
@@ -3479,7 +3486,7 @@ async fn render_resource_body(
             node_id,
             task_name,
             segment,
-        } => {
+        } => off_frame(|| async move {
             if let Some(error) = reject_query_params("task question", &params) {
                 error
             } else {
@@ -3494,45 +3501,45 @@ async fn render_resource_body(
                 )
                 .await
             }
-        }
+        }).await,
         CairnResource::NodePermissions {
             project,
             number,
             exec_seq,
             node_id,
-        } => {
+        } => off_frame(|| async move {
             if let Some(error) = reject_query_params("node permissions", &params) {
                 error
             } else {
                 read_node_permissions(db, &project, number, exec_seq, &node_id).await
             }
-        }
+        }).await,
         CairnResource::NodePermission {
             project,
             number,
             exec_seq,
             node_id,
             segment,
-        } => {
+        } => off_frame(|| async move {
             if let Some(error) = reject_query_params("node permission", &params) {
                 error
             } else {
                 read_node_permission(db, &project, number, exec_seq, &node_id, &segment).await
             }
-        }
+        }).await,
         CairnResource::TaskPermissions {
             project,
             number,
             exec_seq,
             node_id,
             task_name,
-        } => {
+        } => off_frame(|| async move {
             if let Some(error) = reject_query_params("task permissions", &params) {
                 error
             } else {
                 read_task_permissions(db, &project, number, exec_seq, &node_id, &task_name).await
             }
-        }
+        }).await,
         CairnResource::TaskPermission {
             project,
             number,
@@ -3540,7 +3547,7 @@ async fn render_resource_body(
             node_id,
             task_name,
             segment,
-        } => {
+        } => off_frame(|| async move {
             if let Some(error) = reject_query_params("task permission", &params) {
                 error
             } else {
@@ -3549,20 +3556,20 @@ async fn render_resource_body(
                 )
                 .await
             }
-        }
-        CairnResource::Changed { project, number } => {
+        }).await,
+        CairnResource::Changed { project, number } => off_frame(|| async move {
             if params.is_empty() {
                 read_issue_changed(db, &project, number).await
             } else {
                 read_issue_changed_projection(db, &project, number, &params).await
             }
-        }
+        }).await,
         CairnResource::NodeDiff {
             project,
             number,
             exec_seq,
             node_id,
-        } => {
+        } => off_frame(|| async move {
             read_node_diff(
                 orch,
                 &project,
@@ -3573,13 +3580,13 @@ async fn render_resource_body(
                 ReadLimits::for_request(request),
             )
             .await
-        }
+        }).await,
         CairnResource::NodeRebase {
             project,
             number,
             exec_seq,
             node_id,
-        } => {
+        } => off_frame(|| async move {
             read_node_rebase(
                 orch,
                 &project,
@@ -3590,8 +3597,8 @@ async fn render_resource_body(
                 ReadLimits::for_request(request),
             )
             .await
-        }
-        CairnResource::ProjectMessages { project } => {
+        }).await,
+        CairnResource::ProjectMessages { project } => off_frame(|| async move {
             read_project_messages(
                 orch,
                 db,
@@ -3600,11 +3607,11 @@ async fn render_resource_body(
                 ReadLimits::for_request(request),
             )
             .await
-        }
-        CairnResource::ProjectMessage { project, id } => {
+        }).await,
+        CairnResource::ProjectMessage { project, id } => off_frame(|| async move {
             read_project_message(orch, db, &project, &id, &params).await
-        }
-        CairnResource::IssueMessages { project, number } => {
+        }).await,
+        CairnResource::IssueMessages { project, number } => off_frame(|| async move {
             read_issue_messages(
                 orch,
                 db,
@@ -3614,32 +3621,32 @@ async fn render_resource_body(
                 ReadLimits::for_request(request),
             )
             .await
-        }
-        CairnResource::IssueComments { project, number } => {
+        }).await,
+        CairnResource::IssueComments { project, number } => off_frame(|| async move {
             if let Some(error) = reject_query_params("issue comments", &params) {
                 error
             } else {
                 read_issue_comments(db, &project, number).await
             }
-        }
+        }).await,
         CairnResource::IssueComment {
             project,
             number,
             comment_seq,
-        } => {
+        } => off_frame(|| async move {
             if let Some(error) = reject_query_params("issue comment", &params) {
                 error
             } else {
                 read_issue_comment(db, &project, number, comment_seq).await
             }
-        }
+        }).await,
         // Canonical node/task messaging read target (read/append symmetry).
         CairnResource::NodeMessages {
             project,
             number,
             exec_seq,
             node_id,
-        } => {
+        } => off_frame(|| async move {
             read_node_messages(
                 orch,
                 db,
@@ -3652,20 +3659,20 @@ async fn render_resource_body(
                 ReadLimits::for_request(request),
             )
             .await
-        }
+        }).await,
         CairnResource::NodeProgress {
             project,
             number,
             exec_seq,
             node_id,
-        } => read_node_progress(db, &project, number, exec_seq, &node_id, &params).await,
+        } => off_frame(|| async move {read_node_progress(db, &project, number, exec_seq, &node_id, &params).await}).await,
         CairnResource::TaskMessages {
             project,
             number,
             exec_seq,
             node_id,
             task_name,
-        } => {
+        } => off_frame(|| async move {
             read_node_messages(
                 orch,
                 db,
@@ -3678,8 +3685,8 @@ async fn render_resource_body(
                 ReadLimits::for_request(request),
             )
             .await
-        }
-        CairnResource::Skills => {
+        }).await,
+        CairnResource::Skills => off_frame(|| async move {
             if let Some(error) = reject_query_params("skills", &params) {
                 error
             } else {
@@ -3688,8 +3695,8 @@ async fn render_resource_body(
                 )
                 .await
             }
-        }
-        CairnResource::Skill { skill_id, path } => {
+        }).await,
+        CairnResource::Skill { skill_id, path } => off_frame(|| async move {
             if let Some(error) = reject_query_params("skill", &params) {
                 error
             } else {
@@ -3698,8 +3705,8 @@ async fn render_resource_body(
                 )
                 .await
             }
-        }
-        CairnResource::ProjectSkills { project } => {
+        }).await,
+        CairnResource::ProjectSkills { project } => off_frame(|| async move {
             if let Some(error) = reject_query_params("project skills", &params) {
                 error
             } else {
@@ -3710,12 +3717,12 @@ async fn render_resource_body(
                 )
                 .await
             }
-        }
+        }).await,
         CairnResource::ProjectSkill {
             project,
             skill_id,
             path,
-        } => {
+        } => off_frame(|| async move {
             if let Some(error) = reject_query_params("project skill", &params) {
                 error
             } else {
@@ -3728,7 +3735,7 @@ async fn render_resource_body(
                 )
                 .await
             }
-        }
+        }).await,
         CairnResource::Packs => {
             let state = find_query_value(&params, "state").map(str::to_string);
             match state.as_deref() {
@@ -3759,34 +3766,34 @@ async fn render_resource_body(
             pack_id,
             item_kind,
             name,
-        } => {
+        } => off_frame(|| async move {
             if let Some(error) = reject_query_params("pack item", &params) {
                 error
             } else {
                 super::pack_items::read_pack_item(orch, request, &pack_id, item_kind, &name).await
             }
-        }
-        CairnResource::Labels => {
+        }).await,
+        CairnResource::Labels => off_frame(|| async move {
             if let Some(error) = reject_query_params("labels", &params) {
                 error
             } else {
                 read_labels(db).await
             }
-        }
-        CairnResource::Label { label_id } => {
+        }).await,
+        CairnResource::Label { label_id } => off_frame(|| async move {
             if let Some(error) = reject_query_params("label", &params) {
                 error
             } else {
                 read_label(db, &label_id).await
             }
-        }
+        }).await,
         CairnResource::NodeSymbols {
             project,
             number,
             exec_seq,
             node_id,
             symbol,
-        } => {
+        } => off_frame(|| async move {
             read_node_symbols(
                 orch,
                 super::common::NodeCoordinate {
@@ -3800,16 +3807,16 @@ async fn render_resource_body(
                 request,
             )
             .await
-        }
-        CairnResource::ProjectSymbols { project, symbol } => {
+        }).await,
+        CairnResource::ProjectSymbols { project, symbol } => off_frame(|| async move {
             read_project_symbols(orch, &project, symbol.as_deref(), &params).await
-        }
+        }).await,
         CairnResource::NodeEras {
             project,
             number,
             exec_seq,
             node_id,
-        } => {
+        } => off_frame(|| async move {
             read_node_eras_collection(
                 orch,
                 &project,
@@ -3820,21 +3827,21 @@ async fn render_resource_body(
                 ReadLimits::for_request(request),
             )
             .await
-        }
+        }).await,
         CairnResource::NodeEra {
             project,
             number,
             exec_seq,
             node_id,
             era_seq,
-        } => {
+        } => off_frame(|| async move {
             if let Some(error) = reject_query_params("node era", &params) {
                 error
             } else {
                 read_node_era(orch, &project, number, exec_seq, &node_id, era_seq).await
             }
-        }
-        CairnResource::ProjectPages { project } => {
+        }).await,
+        CairnResource::ProjectPages { project } => off_frame(|| async move {
             cairn_core::pages::read_project_pages(
                 orch,
                 request,
@@ -3844,13 +3851,13 @@ async fn render_resource_body(
                 ReadLimits::for_request(request),
             )
             .await
-        }
+        }).await,
         CairnResource::NodePages {
             project,
             number,
             exec_seq,
             node_id,
-        } => {
+        } => off_frame(|| async move {
             if let Some(error) = reject_query_params("pages", &params) {
                 error
             } else {
@@ -3859,13 +3866,13 @@ async fn render_resource_body(
                 )
                 .await
             }
-        }
-        page @ CairnResource::NodePage { .. } => {
+        }).await,
+        page @ CairnResource::NodePage { .. } => off_frame(|| async move {
             let address = cairn_core::pages::PageAddress::from_resource(&page)
                 .expect("a NodePage names a page");
             cairn_core::pages::read_page(orch, request, db, &address, &params).await
-        }
-        log @ CairnResource::NodePageLog { .. } => {
+        }).await,
+        log @ CairnResource::NodePageLog { .. } => off_frame(|| async move {
             let address = cairn_core::pages::PageAddress::from_resource(&log)
                 .expect("a NodePageLog names a page");
             cairn_core::pages::read_page_log(
@@ -3876,88 +3883,88 @@ async fn render_resource_body(
                 ReadLimits::for_request(request),
             )
             .await
-        }
-        CairnResource::Recipes => {
+        }).await,
+        CairnResource::Recipes => off_frame(|| async move {
             if let Some(error) = reject_query_params("recipes", &params) {
                 error
             } else {
                 read_recipes_collection(orch, request, None).await
             }
-        }
-        CairnResource::Recipe { recipe_id } => {
+        }).await,
+        CairnResource::Recipe { recipe_id } => off_frame(|| async move {
             if let Some(error) = reject_query_params("recipe", &params) {
                 error
             } else {
                 read_recipe(orch, request, &recipe_id, None).await
             }
-        }
-        CairnResource::ProjectRecipes { project } => {
+        }).await,
+        CairnResource::ProjectRecipes { project } => off_frame(|| async move {
             if let Some(error) = reject_query_params("project recipes", &params) {
                 error
             } else {
                 read_recipes_collection(orch, request, Some(&project)).await
             }
-        }
-        CairnResource::ProjectRecipe { project, recipe_id } => {
+        }).await,
+        CairnResource::ProjectRecipe { project, recipe_id } => off_frame(|| async move {
             if let Some(error) = reject_query_params("project recipe", &params) {
                 error
             } else {
                 read_recipe(orch, request, &recipe_id, Some(&project)).await
             }
-        }
-        CairnResource::Workflows => {
+        }).await,
+        CairnResource::Workflows => off_frame(|| async move {
             if let Some(error) = reject_query_params("workflows", &params) {
                 error
             } else {
                 read_workflows_collection(orch, request, None).await
             }
-        }
-        CairnResource::Workflow { workflow_id } => {
+        }).await,
+        CairnResource::Workflow { workflow_id } => off_frame(|| async move {
             if let Some(error) = reject_query_params("workflow", &params) {
                 error
             } else {
                 read_workflow(orch, request, &workflow_id, None).await
             }
-        }
-        CairnResource::ProjectWorkflows { project } => {
+        }).await,
+        CairnResource::ProjectWorkflows { project } => off_frame(|| async move {
             if let Some(error) = reject_query_params("project workflows", &params) {
                 error
             } else {
                 read_workflows_collection(orch, request, Some(&project)).await
             }
-        }
+        }).await,
         CairnResource::ProjectWorkflow {
             project,
             workflow_id,
-        } => {
+        } => off_frame(|| async move {
             if let Some(error) = reject_query_params("project workflow", &params) {
                 error
             } else {
                 read_workflow(orch, request, &workflow_id, Some(&project)).await
             }
-        }
-        CairnResource::ProjectServices { project } => {
+        }).await,
+        CairnResource::ProjectServices { project } => off_frame(|| async move {
             if let Some(error) = reject_query_params("project services", &params) {
                 error
             } else {
                 super::services::read_index(orch, &project).await
             }
-        }
-        CairnResource::ProjectService { project, service } => {
+        }).await,
+        CairnResource::ProjectService { project, service } => off_frame(|| async move {
             if let Some(error) = reject_query_params("project service", &params) {
                 error
             } else {
                 super::services::read_service(orch, &project, &service).await
             }
-        }
-        CairnResource::ProjectServiceStatus { project, service } => {
+        }).await,
+        CairnResource::ProjectServiceStatus { project, service } => off_frame(|| async move {
             if let Some(error) = reject_query_params("service status", &params) {
                 error
             } else {
                 super::services::read_status(orch, &project, None, &service).await
             }
-        }
-        CairnResource::ProjectServiceLog { project, service } => {
+        }).await,
+        CairnResource::ProjectServiceLog { project, service } => off_frame(|| async move {
             super::services::read_log(
                 orch,
                 &project,
@@ -3967,8 +3974,8 @@ async fn render_resource_body(
                 ReadLimits::for_request(request),
             )
             .await
-        }
-        CairnResource::ProjectPublish { project } => {
+        }).await,
+        CairnResource::ProjectPublish { project } => off_frame(|| async move {
             super::publications::read_collection(
                 orch,
                 &project,
@@ -3976,16 +3983,16 @@ async fn render_resource_body(
                 ReadLimits::for_request(request),
             )
             .await
-        }
-        CairnResource::ProjectPublication { project, id } => {
+        }).await,
+        CairnResource::ProjectPublication { project, id } => off_frame(|| async move {
             super::publications::read_publication(orch, &project, &id, &params).await
-        }
+        }).await,
         CairnResource::ProjectPublicationLegLog {
             project,
             id,
             target,
             leg,
-        } => {
+        } => off_frame(|| async move {
             super::publications::read_leg_log(
                 orch,
                 &project,
@@ -3996,35 +4003,35 @@ async fn render_resource_body(
                 ReadLimits::for_request(request),
             )
             .await
-        }
-        CairnResource::ThreadServices { project, name } => {
+        }).await,
+        CairnResource::ThreadServices { project, name } => off_frame(|| async move {
             if let Some(error) = reject_query_params("thread services", &params) {
                 error
             } else {
                 super::services::read_thread_index(orch, &project, &name).await
             }
-        }
+        }).await,
         CairnResource::ThreadService {
             project,
             name,
             service,
-        } => super::services::read_thread_service(orch, &project, &name, &service, &params).await,
+        } => off_frame(|| async move {super::services::read_thread_service(orch, &project, &name, &service, &params).await}).await,
         CairnResource::ThreadServiceStatus {
             project,
             name,
             service,
-        } => {
+        } => off_frame(|| async move {
             if let Some(error) = reject_query_params("service status", &params) {
                 error
             } else {
                 super::services::read_status(orch, &project, Some(&name), &service).await
             }
-        }
+        }).await,
         CairnResource::ThreadServiceLog {
             project,
             name,
             service,
-        } => {
+        } => off_frame(|| async move {
             super::services::read_log(
                 orch,
                 &project,
@@ -4034,35 +4041,35 @@ async fn render_resource_body(
                 ReadLimits::for_request(request),
             )
             .await
-        }
+        }).await,
         CairnResource::Reporters | CairnResource::Reporter { .. } => {
             unreachable!("reporter bodies are materialized before grep and window projections")
         }
-        CairnResource::Routes => super::routes::collection(orch, request, None, &params).await,
-        CairnResource::Route { route_id } => {
+        CairnResource::Routes => off_frame(|| async move {super::routes::collection(orch, request, None, &params).await}).await,
+        CairnResource::Route { route_id } => off_frame(|| async move {
             super::routes::member(orch, request, &route_id, None).await
-        }
-        CairnResource::RouteHistory { route_id } => {
+        }).await,
+        CairnResource::RouteHistory { route_id } => off_frame(|| async move {
             super::routes::history(orch, &route_id, None).await
-        }
-        CairnResource::RouteHistoryEntry { route_id, seq } => {
+        }).await,
+        CairnResource::RouteHistoryEntry { route_id, seq } => off_frame(|| async move {
             super::routes::entry(orch, &route_id, seq, None).await
-        }
-        CairnResource::ProjectRoutes { project } => {
+        }).await,
+        CairnResource::ProjectRoutes { project } => off_frame(|| async move {
             super::routes::collection(orch, request, Some(&project), &params).await
-        }
-        CairnResource::ProjectRoute { project, route_id } => {
+        }).await,
+        CairnResource::ProjectRoute { project, route_id } => off_frame(|| async move {
             super::routes::member(orch, request, &route_id, Some(&project)).await
-        }
-        CairnResource::ProjectRouteHistory { project, route_id } => {
+        }).await,
+        CairnResource::ProjectRouteHistory { project, route_id } => off_frame(|| async move {
             super::routes::history(orch, &route_id, Some(&project)).await
-        }
+        }).await,
         CairnResource::ProjectRouteHistoryEntry {
             project,
             route_id,
             seq,
-        } => super::routes::entry(orch, &route_id, seq, Some(&project)).await,
-        CairnResource::ProjectEvents { project } => {
+        } => off_frame(|| async move {super::routes::entry(orch, &route_id, seq, Some(&project)).await}).await,
+        CairnResource::ProjectEvents { project } => off_frame(|| async move {
             super::events::list(
                 orch,
                 Some(&project),
@@ -4070,142 +4077,142 @@ async fn render_resource_body(
                 ReadLimits::for_request(request),
             )
             .await
-        }
-        CairnResource::ProjectEvent { project, id } => {
+        }).await,
+        CairnResource::ProjectEvent { project, id } => off_frame(|| async move {
             super::events::member(orch, Some(&project), id, &params).await
-        }
-        CairnResource::ProjectEventEndpoints { project } => {
+        }).await,
+        CairnResource::ProjectEventEndpoints { project } => off_frame(|| async move {
             super::event_endpoints::list(orch, &project, &params).await
-        }
-        CairnResource::ProjectEventEndpoint { project, name } => {
+        }).await,
+        CairnResource::ProjectEventEndpoint { project, name } => off_frame(|| async move {
             super::event_endpoints::member(orch, &project, &name, &params).await
-        }
-        CairnResource::ProjectEventDelivery { project, name, id } => {
+        }).await,
+        CairnResource::ProjectEventDelivery { project, name, id } => off_frame(|| async move {
             super::event_endpoints::delivery(orch, &project, &name, id, &params).await
-        }
-        CairnResource::WorkspaceEvents => {
+        }).await,
+        CairnResource::WorkspaceEvents => off_frame(|| async move {
             super::events::list(orch, None, &params, ReadLimits::for_request(request)).await
-        }
-        CairnResource::WorkspaceEvent { id } => {
+        }).await,
+        CairnResource::WorkspaceEvent { id } => off_frame(|| async move {
             super::events::member(orch, None, id, &params).await
-        }
-        CairnResource::Responses => super::responses::collection(orch, request, None).await,
-        CairnResource::Response { response_id } => {
+        }).await,
+        CairnResource::Responses => off_frame(|| async move {super::responses::collection(orch, request, None).await}).await,
+        CairnResource::Response { response_id } => off_frame(|| async move {
             super::responses::member(orch, request, &response_id, None).await
-        }
-        CairnResource::ResponseHistory { response_id } => {
+        }).await,
+        CairnResource::ResponseHistory { response_id } => off_frame(|| async move {
             super::responses::history(orch, &response_id, None).await
-        }
-        CairnResource::ResponseHistoryEntry { response_id, seq } => {
+        }).await,
+        CairnResource::ResponseHistoryEntry { response_id, seq } => off_frame(|| async move {
             super::responses::entry(orch, &response_id, seq, None).await
-        }
-        CairnResource::ProjectResponses { project } => {
+        }).await,
+        CairnResource::ProjectResponses { project } => off_frame(|| async move {
             super::responses::collection(orch, request, Some(&project)).await
-        }
+        }).await,
         CairnResource::ProjectResponse {
             project,
             response_id,
-        } => super::responses::member(orch, request, &response_id, Some(&project)).await,
+        } => off_frame(|| async move {super::responses::member(orch, request, &response_id, Some(&project)).await}).await,
         CairnResource::ProjectResponseHistory {
             project,
             response_id,
-        } => super::responses::history(orch, &response_id, Some(&project)).await,
+        } => off_frame(|| async move {super::responses::history(orch, &response_id, Some(&project)).await}).await,
         CairnResource::ProjectResponseHistoryEntry {
             project,
             response_id,
             seq,
-        } => super::responses::entry(orch, &response_id, seq, Some(&project)).await,
-        CairnResource::Agents => {
+        } => off_frame(|| async move {super::responses::entry(orch, &response_id, seq, Some(&project)).await}).await,
+        CairnResource::Agents => off_frame(|| async move {
             if let Some(error) = reject_query_params("agents", &params) {
                 error
             } else {
                 read_agents_collection(orch, request, None).await
             }
-        }
-        CairnResource::Agent { agent_id } => {
+        }).await,
+        CairnResource::Agent { agent_id } => off_frame(|| async move {
             if let Some(error) = reject_query_params("agent", &params) {
                 error
             } else {
                 read_agent(orch, request, &agent_id, None).await
             }
-        }
-        CairnResource::ProjectAgents { project } => {
+        }).await,
+        CairnResource::ProjectAgents { project } => off_frame(|| async move {
             if let Some(error) = reject_query_params("project agents", &params) {
                 error
             } else {
                 read_agents_collection(orch, request, Some(&project)).await
             }
-        }
-        CairnResource::ProjectAgent { project, agent_id } => {
+        }).await,
+        CairnResource::ProjectAgent { project, agent_id } => off_frame(|| async move {
             if let Some(error) = reject_query_params("project agent", &params) {
                 error
             } else {
                 read_agent(orch, request, &agent_id, Some(&project)).await
             }
-        }
-        CairnResource::Actions => {
+        }).await,
+        CairnResource::Actions => off_frame(|| async move {
             if let Some(error) = reject_query_params("actions", &params) {
                 error
             } else {
                 read_actions_collection(orch, request, None).await
             }
-        }
-        CairnResource::Action { action_id } => {
+        }).await,
+        CairnResource::Action { action_id } => off_frame(|| async move {
             if let Some(error) = reject_query_params("action", &params) {
                 error
             } else {
                 read_action(orch, &action_id, None).await
             }
-        }
-        CairnResource::ProjectActions { project } => {
+        }).await,
+        CairnResource::ProjectActions { project } => off_frame(|| async move {
             if let Some(error) = reject_query_params("project actions", &params) {
                 error
             } else {
                 read_actions_collection(orch, request, Some(&project)).await
             }
-        }
-        CairnResource::ProjectAction { project, action_id } => {
+        }).await,
+        CairnResource::ProjectAction { project, action_id } => off_frame(|| async move {
             if let Some(error) = reject_query_params("project action", &params) {
                 error
             } else {
                 read_action(orch, &action_id, Some(&project)).await
             }
-        }
-        CairnResource::Settings => {
+        }).await,
+        CairnResource::Settings => off_frame(|| async move {
             if let Some(error) = reject_query_params("settings", &params) {
                 error
             } else {
                 read_settings(orch).await
             }
-        }
-        CairnResource::Projects => {
+        }).await,
+        CairnResource::Projects => off_frame(|| async move {
             if let Some(error) = reject_query_params("projects", &params) {
                 error
             } else {
                 read_projects(db).await
             }
-        }
-        CairnResource::ProjectSettings { project } => {
+        }).await,
+        CairnResource::ProjectSettings { project } => off_frame(|| async move {
             if let Some(error) = reject_query_params("project settings", &params) {
                 error
             } else {
                 read_project_settings(orch, &project).await
             }
-        }
-        CairnResource::ProjectReferences { project } => {
+        }).await,
+        CairnResource::ProjectReferences { project } => off_frame(|| async move {
             if let Some(error) = reject_query_params("project references", &params) {
                 error
             } else {
                 read_project_references(orch, &project).await
             }
-        }
-        CairnResource::ProjectReference { project, name } => {
+        }).await,
+        CairnResource::ProjectReference { project, name } => off_frame(|| async move {
             if let Some(error) = reject_query_params("project reference", &params) {
                 error
             } else {
                 read_project_reference(orch, &project, &name).await
             }
-        }
+        }).await,
         // Terminal URIs are routed to read_resource by the MCP binary and should never reach here
         CairnResource::NodeTerminal { .. }
         | CairnResource::TaskTerminal { .. }
@@ -4224,7 +4231,7 @@ async fn render_resource_body(
             exec_seq,
             node_id,
             slug,
-        } => {
+        } => off_frame(|| async move {
             if let Some(error) = reject_query_params("repl", &params) {
                 error
             } else {
@@ -4249,7 +4256,7 @@ async fn render_resource_body(
                     session.as_ref(),
                 )
             }
-        }
+        }).await,
         // Browser reads render the durable job_browsers row (url/title/status)
         // plus, when a webview is live, an extraction of the current page content
         // via the injected content-script bridge. `?format=markdown|text`.
@@ -4258,7 +4265,7 @@ async fn render_resource_body(
         // image path was bypassed (e.g. combined with `?grep`).
         CairnResource::NodeBrowser { .. }
         | CairnResource::TaskBrowser { .. }
-        | CairnResource::ProjectBrowser { .. } => {
+        | CairnResource::ProjectBrowser { .. } => off_frame(|| async move {
             match super::browsers::parse_browser_read_mode(&params) {
                 Ok(super::browsers::BrowserReadMode::Content(format, mode)) => {
                     super::browsers::render_browser(orch, resource, format, mode).await
@@ -4277,12 +4284,12 @@ async fn render_resource_body(
                 }
                 Err(error) => error,
             }
-        }
+        }).await,
         CairnResource::ProjectBrowserNetworkRequest { .. }
         | CairnResource::NodeBrowserNetworkRequest { .. }
-        | CairnResource::TaskBrowserNetworkRequest { .. } => {
+        | CairnResource::TaskBrowserNetworkRequest { .. } => off_frame(|| async move {
             super::browsers::render_browser_network_request(orch, resource).await
-        }
+        }).await,
         CairnResource::Bug => {
             "cairn://bug is write-only; use change with mode=append to submit reports".to_string()
         }
@@ -4290,36 +4297,36 @@ async fn render_resource_body(
             "cairn://dev/launch-ticket is write-only; `bun dev:instance` appends to it from a run"
                 .to_string()
         }
-        CairnResource::Rebuilds => {
+        CairnResource::Rebuilds => off_frame(|| async move {
             super::rebuilds::read_collection(
                 &orch.db.local,
                 &params,
                 ReadLimits::for_request(request),
             )
             .await
-        }
-        CairnResource::Rebuild { id } => super::rebuilds::read_rebuild(&orch.db.local, &id).await,
+        }).await,
+        CairnResource::Rebuild { id } => off_frame(|| async move {super::rebuilds::read_rebuild(&orch.db.local, &id).await}).await,
         CairnResource::Help => render_help(&params),
         // `produce_cairn_resource` runs the search before dispatch so a failure
         // stays a failure; this arm serves only a direct body render.
-        CairnResource::WebSearch => match web_search_body(orch, &params).await {
+        CairnResource::WebSearch => off_frame(|| async move {match web_search_body(orch, &params).await {
             Ok(results) => results,
             Err(message) => message,
-        },
+        }}).await,
         CairnResource::ProjectSearch { .. }
         | CairnResource::WorkspaceSearch
-        | CairnResource::JobSearch { .. } => {
+        | CairnResource::JobSearch { .. } => off_frame(|| async move {
             match cairn_core::search::resource::page(orch, request, resource, &params).await {
                 Ok(page) => page.body,
                 Err(message) => message,
             }
-        }
-        CairnResource::Mcp { server, resource } => {
+        }).await,
+        CairnResource::Mcp { server, resource } => off_frame(|| async move {
             cairn_core::internal::mcp::handlers::mcp_resources::handle_mcp_read(
                 orch, request, server, resource,
             )
             .await
-        }
+        }).await,
     }
 }
 

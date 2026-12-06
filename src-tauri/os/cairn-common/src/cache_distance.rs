@@ -187,14 +187,16 @@ fn command_output(
         crate::toolchain_path::command_on_path(program, crate::toolchain_path::user_path());
     command.current_dir(directory).args(args);
     if program == "cargo" && args.first().is_some_and(|arg| arg == "metadata") {
-        for ancestor in directory.ancestors() {
-            if ancestor.join(".cargo/config").exists()
-                || ancestor.join(".cargo/config.toml").exists()
-            {
-                return Err(DistanceUnknown(
-                    "cargo configuration in metadata directory ancestry".into(),
-                ));
-            }
+        let home = cargo_home(
+            std::env::var_os("CARGO_HOME"),
+            &crate::toolchain_path::user_home(),
+            directory,
+        );
+        if let Some(config) = untrusted_ancestry_cargo_config(directory, home.as_deref()) {
+            return Err(DistanceUnknown(format!(
+                "cargo configuration in metadata directory ancestry: {}",
+                config.display()
+            )));
         }
     }
     let output = command.output().map_err(|error| {
@@ -210,6 +212,45 @@ fn command_output(
     }
     String::from_utf8(output.stdout)
         .map_err(|error| DistanceUnknown(format!("{program} output is not UTF-8: {error}")))
+}
+
+/// The Cargo home the spawned `cargo` reads its user configuration from,
+/// resolved as Cargo does: a non-empty `CARGO_HOME` (relative to Cargo's working
+/// directory), else `.cargo` in the user's home. The spawned command inherits
+/// this process's environment apart from PATH, so these are its values too.
+/// Canonical, or `None` when it does not exist.
+fn cargo_home(
+    cargo_home_env: Option<std::ffi::OsString>,
+    user_home: &str,
+    cargo_directory: &Path,
+) -> Option<PathBuf> {
+    let home = match cargo_home_env.filter(|value| !value.is_empty()) {
+        Some(value) => cargo_directory.join(value),
+        None if !user_home.is_empty() => Path::new(user_home).join(".cargo"),
+        None => return None,
+    };
+    home.canonicalize().ok()
+}
+
+/// The nearest `.cargo/config[.toml]` above `directory` that Cargo would merge
+/// into the metadata run from the ancestry alone. The Cargo home's own config
+/// is trusted user configuration Cargo reads wherever it runs, so an ancestor
+/// whose `.cargo` is that home is not a stray config even when the temporary
+/// directory sits beneath the user's home. `directory` must be canonical.
+fn untrusted_ancestry_cargo_config(directory: &Path, cargo_home: Option<&Path>) -> Option<PathBuf> {
+    directory.ancestors().find_map(|ancestor| {
+        let dot_cargo = ancestor.join(".cargo");
+        let config = ["config", "config.toml"]
+            .into_iter()
+            .map(|name| dot_cargo.join(name))
+            .find(|config| config.exists())?;
+        let trusted = cargo_home.is_some_and(|home| {
+            dot_cargo
+                .canonicalize()
+                .is_ok_and(|resolved| resolved == home)
+        });
+        (!trusted).then_some(config)
+    })
 }
 
 // A process sees unbounded commits and repositories over its lifetime. Retain
@@ -920,6 +961,65 @@ mod tests {
             }
         );
         cache_distance(root, "not-a-real-commit", &to).unwrap_err();
+    }
+
+    #[test]
+    fn cargo_home_config_above_metadata_directory_is_trusted() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap().join("home");
+        write(&home, ".cargo/config.toml", "[source.crates-io]\n");
+        let directory = home.join(".cairn-exec/tmp/cairn-distance-x");
+        std::fs::create_dir_all(&directory).unwrap();
+        let home_str = home.to_str().unwrap();
+        // The test's own temp dir may sit under a real home with a real Cargo
+        // config; only the fake home's config must not be the refusal.
+        let refused_under_fake_home = |cargo_home: Option<PathBuf>| {
+            untrusted_ancestry_cargo_config(&directory, cargo_home.as_deref())
+                .is_some_and(|config| config.starts_with(&home))
+        };
+        assert!(!refused_under_fake_home(cargo_home(
+            None, home_str, &directory
+        )));
+        assert!(!refused_under_fake_home(cargo_home(
+            Some("".into()),
+            home_str,
+            &directory
+        )));
+        assert!(!refused_under_fake_home(cargo_home(
+            Some(home.join(".cargo").into()),
+            "/nonexistent",
+            &directory
+        )));
+        assert!(!refused_under_fake_home(cargo_home(
+            Some("../../../.cargo".into()),
+            "/nonexistent",
+            &directory
+        )));
+    }
+
+    #[test]
+    fn cargo_config_in_ancestry_outside_cargo_home_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap().join("home");
+        write(&home, ".cargo/config.toml", "[source.crates-io]\n");
+        write(&home, "work/.cargo/config", "[build]\n");
+        let directory = home.join("work/tmp/cairn-distance-x");
+        std::fs::create_dir_all(&directory).unwrap();
+        let trusted = cargo_home(None, home.to_str().unwrap(), &directory);
+        assert_eq!(
+            untrusted_ancestry_cargo_config(&directory, trusted.as_deref()),
+            Some(home.join("work/.cargo/config"))
+        );
+        // With Cargo's home elsewhere, the user-home config is a stray too.
+        let elsewhere = temp.path().canonicalize().unwrap().join("cargo-home");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let other = home.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let trusted = cargo_home(Some(elsewhere.into()), home.to_str().unwrap(), &other);
+        assert_eq!(
+            untrusted_ancestry_cargo_config(&other, trusted.as_deref()),
+            Some(home.join(".cargo/config.toml"))
+        );
     }
 
     #[test]
