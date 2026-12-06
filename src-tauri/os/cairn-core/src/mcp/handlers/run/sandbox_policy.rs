@@ -233,6 +233,94 @@ pub(crate) async fn resolve_run_confinement(
     project_id: Option<&str>,
     command: Option<&str>,
 ) -> RunConfinement {
+    resolve_run_confinement_for(
+        orch,
+        cwd,
+        checkout_kind,
+        run_id,
+        project_id,
+        command,
+        PolicyHost::Runner,
+    )
+    .await
+}
+
+/// Resolve only explicit/session grants for transport. The resident executor
+/// supplies defaults from its own account, not from the runner's environment.
+pub(crate) async fn resolve_resident_run_confinement(
+    orch: &Orchestrator,
+    cwd: &str,
+    checkout_kind: RunCheckout,
+    run_id: Option<&str>,
+    project_id: Option<&str>,
+    command: Option<&str>,
+) -> RunConfinement {
+    resolve_run_confinement_for(
+        orch,
+        cwd,
+        checkout_kind,
+        run_id,
+        project_id,
+        command,
+        PolicyHost::Executor,
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+enum PolicyHost {
+    Runner,
+    Executor,
+}
+
+fn run_fence_policy(
+    checkout: &std::path::Path,
+    readonly: bool,
+    deny_read: Vec<std::path::PathBuf>,
+    host: PolicyHost,
+) -> sandbox::SandboxPolicy {
+    let mut policy = if readonly {
+        sandbox::SandboxPolicy::for_readonly_checkout(checkout, &[], deny_read)
+    } else {
+        sandbox::SandboxPolicy::for_run(checkout, &[], deny_read)
+    };
+    if matches!(host, PolicyHost::Executor) {
+        // Clear defaults before applying grants: an explicit grant can name a
+        // runner-default path and must not be lost by subtracting paths later.
+        policy.writable_extra.clear();
+    }
+    policy
+}
+
+pub(crate) fn resident_sandbox_policy(
+    policy: &sandbox::SandboxPolicy,
+) -> cairn_common::executor_protocol::ResidentSandboxPolicy {
+    cairn_common::executor_protocol::ResidentSandboxPolicy {
+        worktree: policy.worktree.to_string_lossy().into_owned(),
+        writable_extra: policy
+            .writable_extra
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect(),
+        deny_read: policy
+            .deny_read
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect(),
+        writable_regex: policy.writable_regex.clone(),
+        worktree_writable: policy.worktree_writable,
+    }
+}
+
+async fn resolve_run_confinement_for(
+    orch: &Orchestrator,
+    cwd: &str,
+    checkout_kind: RunCheckout,
+    run_id: Option<&str>,
+    project_id: Option<&str>,
+    command: Option<&str>,
+    host: PolicyHost,
+) -> RunConfinement {
     use crate::mcp::handlers::permission::resolve_fence_policy;
 
     // Exemptions and carveouts match what the command runs, so a whole-line
@@ -333,11 +421,7 @@ pub(crate) async fn resolve_run_confinement(
     // grants flow into either policy, but `for_readonly_checkout` drops any grant
     // that lies within (or contains) the checkout, so a grant can never re-open it.
     let checkout = std::path::Path::new(cwd);
-    let mut policy = if readonly_non_worktree {
-        sandbox::SandboxPolicy::for_readonly_checkout(checkout, &[], deny_read)
-    } else {
-        sandbox::SandboxPolicy::for_run(checkout, &[], deny_read)
-    };
+    let mut policy = run_fence_policy(checkout, readonly_non_worktree, deny_read, host);
     apply_session_grants(&mut policy, &granted);
     if !readonly_non_worktree {
         apply_safe_jj_workspace_refresh_status_carveout(&mut policy, checkout, classified);
@@ -364,6 +448,35 @@ fn apply_session_grants(policy: &mut sandbox::SandboxPolicy, granted: &[String])
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resident_policy_serialization_carries_only_explicit_grants() {
+        use crate::mcp::handlers::fence::Crossing;
+        let checkout = std::path::Path::new("/work/wt");
+        let explicit = std::path::Path::new("/etc/hosts");
+        let defaults = sandbox::default_writable_extra();
+        for readonly in [false, true] {
+            let mut policy = run_fence_policy(checkout, readonly, vec![], PolicyHost::Executor);
+            let serialized = serde_json::to_value(resident_sandbox_policy(&policy)).unwrap();
+            assert_eq!(serialized["writableExtra"], serde_json::json!([]));
+            let wire: cairn_common::executor_protocol::ResidentSandboxPolicy =
+                serde_json::from_value(serialized).unwrap();
+            for default in &defaults {
+                assert!(!wire
+                    .writable_extra
+                    .contains(&default.to_string_lossy().into_owned()));
+            }
+            // Defaults are removed before grants, so an explicit path survives
+            // independently of which machine's defaults happen to contain it.
+            apply_session_grants(&mut policy, &[Crossing::write_outside(explicit).descriptor]);
+            let serialized = serde_json::to_value(resident_sandbox_policy(&policy)).unwrap();
+            assert_eq!(
+                serialized["writableExtra"],
+                serde_json::json!([explicit.to_string_lossy()])
+            );
+            assert_eq!(serialized["worktreeWritable"], !readonly);
+        }
+    }
 
     #[test]
     fn safe_jj_workspace_refresh_status_command_rejects_extra_shell_work() {

@@ -3260,12 +3260,12 @@ fn settle_deferred_pr_sync(applied: &mut [AppliedChange], index: usize, outcome:
 }
 
 /// What a fenced `write` may target by absolute path without a prompt: what a
-/// shell write under `run` from the same directory may write. That is the
+/// shell write under `run` may write, excluding process-only grants. That is the
 /// static carve-outs, plus `residence` when it is a job's own directory under
 /// the scratch root, which a host spawn is granted as its `TMPDIR`. The rest of
 /// the scratch root is refused by the fence.
 fn in_sandbox_write_roots(residence: &std::path::Path) -> Vec<std::path::PathBuf> {
-    let mut roots = crate::services::sandbox::default_writable_extra();
+    let mut roots = crate::services::sandbox::default_direct_write_extra();
     // Strictly beneath the root: the root itself is no job's.
     if residence
         .parent()
@@ -3323,6 +3323,29 @@ mod in_sandbox_write_tests {
     use crate::mcp::file_targets::path_within_any;
 
     #[test]
+    #[cfg(target_os = "macos")]
+    fn metal_cache_absolute_targets_and_aliases_are_not_in_sandbox() {
+        let leaf = crate::services::sandbox::account_metal_cache_grant().unwrap();
+        let roots = in_sandbox_write_roots(std::path::Path::new("/project/wt"));
+        let target = leaf.join("cairn-absent-classifier-test/deeper/data");
+        assert!(!path_within_any(&target, &roots));
+        if let Ok(suffix) = target.strip_prefix("/private/var") {
+            assert!(!path_within_any(
+                &std::path::Path::new("/var").join(suffix),
+                &roots
+            ));
+        }
+        let alias = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(leaf.parent().unwrap(), alias.path().join("cache")).unwrap();
+        assert!(!path_within_any(
+            &alias
+                .path()
+                .join("cache/com.apple.metal/cairn-absent-classifier-test/data"),
+            &roots,
+        ));
+    }
+
+    #[test]
     fn a_jobs_own_scratch_dir_is_in_sandbox_and_its_siblings_are_not() {
         let root = cairn_common::scratch::scratch_root();
         // A job's directory exists before anything writes into it, and the
@@ -3337,11 +3360,11 @@ mod in_sandbox_write_tests {
         // A cwd that is the root itself, or no scratch dir at all, adds nothing.
         assert_eq!(
             in_sandbox_write_roots(&root),
-            crate::services::sandbox::default_writable_extra()
+            crate::services::sandbox::default_direct_write_extra()
         );
         assert_eq!(
             in_sandbox_write_roots(std::path::Path::new("/project/live")),
-            crate::services::sandbox::default_writable_extra()
+            crate::services::sandbox::default_direct_write_extra()
         );
     }
 }

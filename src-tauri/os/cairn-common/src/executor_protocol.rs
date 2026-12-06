@@ -4917,6 +4917,8 @@ pub enum ResidentProcessStream {
 #[serde(rename_all = "camelCase")]
 pub struct ResidentSandboxPolicy {
     pub worktree: String,
+    /// Session/explicit grants only. Account temp, toolchain and process-cache
+    /// defaults are resolved by the executor from its own environment.
     #[serde(default)]
     pub writable_extra: Vec<String>,
     #[serde(default)]
@@ -10648,6 +10650,14 @@ pub struct LearnedResourceEstimate {
 /// item as before. The run request's filing shape (`FencedCommandTarget`)
 /// changes too, but it is runner-local and never crosses to an executor.
 /// Older executors: gated by [`PeerFeature::OperatorLoginShell`].
+///
+/// cairn/8272 does not move the number. Resident policies now carry only
+/// session/explicit writable extras, never runner-account defaults. Executors
+/// have appended their own defaults since v182, before the supported floor
+/// (v184), so every accepted peer retains its own temp/toolchain grants when
+/// the runner stops sending its paths. The new macOS Metal spawn default is
+/// likewise executor-local; an older executor retains its older spawn set.
+/// No wire shape or peer interpretation changes.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 190;
 
 /// The version `build.rs` derived from the paragraphs above

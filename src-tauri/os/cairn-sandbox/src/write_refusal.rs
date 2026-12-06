@@ -1,7 +1,8 @@
 //! Why a confined process could not write where it tried, said where it fails.
 //!
 //! A fenced spawn may write only its checkout, its scratch and temp
-//! directories, the toolchain caches, the executor's tool cache, and the grants
+//! directories, the toolchain caches, the executor's tool cache, the exact macOS
+//! account Metal cache (process-only, not a direct-write authorization), and the grants
 //! it carries (see [`crate::default_writable_extra`]). A tool that keeps state
 //! anywhere else fails with its own `Permission denied`, which reads as a
 //! file-mode problem. The specimen was `cargo install --root

@@ -223,7 +223,8 @@ pub fn current_fingerprints_from(
 /// then `install_pre_exec` -- because a probe that applied confinement its own
 /// way would measure its own harness. Two out-of-bounds targets are tried. One
 /// sits directly in `$HOME`, which is deliberately outside every writable
-/// carve-out: the temp dirs and toolchain caches are granted on purpose, so
+/// carve-out: temp dirs, toolchain caches and the exact process-only macOS
+/// Metal cache are granted on purpose, so
 /// writing to one would prove nothing about the boundary. The other is a
 /// sibling directory under Cairn's scratch root, which holds every job's
 /// bookkeeping and is granted to no spawn beyond its own `$TMPDIR`; either

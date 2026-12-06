@@ -11,8 +11,7 @@ use cairn_common::executor_protocol::{
     CellOwnerRef, ExecutorSelector, ResidencyAcquireRequest, ResidencyFence, ResidencyOperation,
     ResidencyResult, ResidentProcessEvent, ResidentProcessEventKind, ResidentProcessIoMode,
     ResidentProcessKind, ResidentProcessSpec, ResidentProcessStatus, ResidentPtySize,
-    ResidentSandboxPolicy, ResidentStreamFraming, RESIDENT_PROCESS_DEFAULT_SHELL,
-    RESIDENT_PROCESS_SHELL_COMMAND_FLAG,
+    ResidentStreamFraming, RESIDENT_PROCESS_DEFAULT_SHELL, RESIDENT_PROCESS_SHELL_COMMAND_FLAG,
 };
 use cairn_common::ids;
 use cairn_db::turso::params;
@@ -4546,7 +4545,7 @@ async fn spawn_terminal_session(
     // A terminal is an agent's process whoever owns its row: a project terminal
     // an agent created has no run identity to resolve a fence from, and it still
     // carries the operator credential boundary.
-    let confinement = super::run::resolve_run_confinement(
+    let confinement = super::run::resolve_resident_run_confinement(
         orch,
         &target.cwd,
         checkout_kind,
@@ -4556,30 +4555,10 @@ async fn spawn_terminal_session(
     )
     .await;
     let sandbox_mode = confinement.sandbox_mode(checkout_kind);
+    // Shell-state and default grants are resolved from the executor's account.
     let sandbox_policy = confinement
         .fenced()
-        .map(|(policy, _)| policy.clone())
-        .map(|policy| {
-            // Shell-state grants are added after program resolution by the executor.
-            // Their paths derive from that machine's HOME and XDG environment, so
-            // materializing them here would repeat the same cross-machine bug as
-            // resolving the shell executable on the runner.
-            ResidentSandboxPolicy {
-                worktree: policy.worktree.to_string_lossy().into_owned(),
-                writable_extra: policy
-                    .writable_extra
-                    .into_iter()
-                    .map(|path| path.to_string_lossy().into_owned())
-                    .collect(),
-                deny_read: policy
-                    .deny_read
-                    .into_iter()
-                    .map(|path| path.to_string_lossy().into_owned())
-                    .collect(),
-                writable_regex: policy.writable_regex,
-                worktree_writable: policy.worktree_writable,
-            }
-        });
+        .map(|(policy, _)| super::run::resident_sandbox_policy(policy));
     // The mode decides which process the terminal's lifetime IS. A
     // lifetime-process terminal hands its command to the shell as the shell's
     // own argument, so the PTY dies exactly when the command finishes and the
