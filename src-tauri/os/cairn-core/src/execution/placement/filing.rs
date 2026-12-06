@@ -22,6 +22,8 @@ static FOREGROUND: LazyLock<tokio::sync::Semaphore> =
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FilingSnapshot {
     pub execution_id: String,
+    /// What the reply tells the filer to name the execution by.
+    pub execution_uri: String,
     pub as_of: i64,
     /// Audit only; this is not the visible queued number.
     pub raw_index: Option<usize>,
@@ -46,7 +48,7 @@ impl FilingSnapshot {
                 if let Some(behind) = &self.behind { line.push_str(&format!("; behind {behind}")); }
                 if let Some(reason) = &self.reason { line.push_str(&format!("; {reason}")); }
                 if self.ranking_pending { line.push_str("; ranking pending"); }
-                line.push_str(&format!(". To move it: patch cairn://p/{}/queue {{move:{{execution:\"{}\",position:N}}}} (N is the list position)", self.project_key, self.execution_id));
+                line.push_str(&format!(". To move it: patch cairn://p/{}/queue {{move:{{execution:\"{}\",position:N}}}} (N is the list position)", self.project_key, self.execution_uri));
                 line
             }
             None if self.state == "held" => "It is waiting on its authored after: prerequisites and is not queued until they release".into(),
@@ -378,11 +380,20 @@ pub async fn capture(
     let db = owning_db(orch, project_id).await?;
     let facts = db
         .query_opt(
-            "SELECT p.key,i.parent_thread_id,COALESCE(t.name,p.key),e.status
+            "SELECT p.key,i.parent_thread_id,COALESCE(t.name,p.key),e.status,i.number,e.seq
          FROM executions e JOIN issues i ON i.id=e.issue_id JOIN projects p ON p.id=i.project_id
          LEFT JOIN threads t ON t.id=i.parent_thread_id WHERE e.id=?1",
             params![execution_id],
-            |r| Ok((r.text(0)?, r.opt_text(1)?, r.text(2)?, r.text(3)?)),
+            |r| {
+                Ok((
+                    r.text(0)?,
+                    r.opt_text(1)?,
+                    r.text(2)?,
+                    r.text(3)?,
+                    r.i64(4)?,
+                    r.i64(5)?,
+                ))
+            },
         )
         .await
         .map_err(|e| e.to_string())?
@@ -426,12 +437,15 @@ pub async fn capture(
             )
         })
         .unwrap_or((false, None));
+    let execution_uri =
+        cairn_uri::build_issue_execution_uri(&facts.0, facts.4 as i32, facts.5 as i32);
     let mut snapshot = from_queue(
         &state,
         execution_id,
         &peers,
         facts.2,
         facts.0,
+        execution_uri,
         orch.services.clock.now(),
     );
     if state.item(execution_id).is_none() {
@@ -451,6 +465,7 @@ fn from_queue(
     peers: &HashMap<String, String>,
     owner: String,
     project_key: String,
+    execution_uri: String,
     as_of: i64,
 ) -> FilingSnapshot {
     let item = state.item(execution_id);
@@ -465,6 +480,7 @@ fn from_queue(
         .position(|item| item.execution_id == execution_id);
     FilingSnapshot {
         execution_id: execution_id.to_owned(),
+        execution_uri,
         as_of,
         raw_index: item.and_then(|i| i.rank),
         queued,
@@ -687,7 +703,16 @@ mod tests {
             .into_iter()
             .map(|s| (s.to_string(), format!("p/{s}")))
             .collect();
-        let mut snapshot = from_queue(&state, "subject", &peers, "harness".into(), "p".into(), 42);
+        let uri = || "cairn://p/p/5/executions/1".to_string();
+        let mut snapshot = from_queue(
+            &state,
+            "subject",
+            &peers,
+            "harness".into(),
+            "p".into(),
+            uri(),
+            42,
+        );
         snapshot.ranking_pending = true;
         assert_eq!(
             (
@@ -703,11 +728,52 @@ mod tests {
         let line = snapshot.line();
         assert!(line.starts_with("Queued 3; 2nd of harness's 3 queued"));
         assert!(line.contains("ranking pending"));
-        assert!(line.contains("execution:\"subject\",position:N"));
+        assert!(line.contains("execution:\"cairn://p/p/5/executions/1\",position:N"));
         assert!(line.contains("as of 42"));
-        let seated = from_queue(&state, "seat", &peers, "harness".into(), "p".into(), 42);
+        let seated = from_queue(
+            &state,
+            "seat",
+            &peers,
+            "harness".into(),
+            "p".into(),
+            uri(),
+            42,
+        );
         assert!(seated.line().starts_with("It is running 1/1"));
         assert_eq!(seated.owner_ordinal, None);
+    }
+    /// The filer copies the move hint; a raw id is the one name it can neither
+    /// reconstruct nor recognise later.
+    #[test]
+    fn filing_line_names_the_execution_by_its_uri_and_never_its_id() {
+        let id = "8f753730-5a2b-4c80-9f21-47a5d6b23910";
+        let state = QueueState {
+            global_cap: 1,
+            items: vec![
+                item("seat", 1, Some(QueuePlace::Seat { place: 1, of: 1 })),
+                item(id, 2, Some(QueuePlace::Line { place: 1 })),
+            ],
+        };
+        let peers = [(id.to_string(), "cairn/8214".to_string())]
+            .into_iter()
+            .collect();
+        let line = from_queue(
+            &state,
+            id,
+            &peers,
+            "harness".into(),
+            "cairn".into(),
+            "cairn://p/cairn/8214/executions/1".into(),
+            42,
+        )
+        .line();
+        assert!(
+            line.contains(
+                "patch cairn://p/cairn/queue {move:{execution:\"cairn://p/cairn/8214/executions/1\",position:N}}"
+            ),
+            "{line}"
+        );
+        assert!(!line.contains(id), "{line}");
     }
     #[test]
     fn forecast_contract_roundtrips_without_discarding_soft_basis() {
@@ -719,6 +785,7 @@ mod tests {
             &HashMap::new(),
             "owner".into(),
             "p".into(),
+            "cairn://p/p/1/executions/1".into(),
             42,
         );
         for outcome in outcomes {

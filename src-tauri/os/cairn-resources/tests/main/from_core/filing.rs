@@ -71,6 +71,14 @@ async fn public_batch_filing_lines_match_applied_snapshots() {
             snapshot.queued,
             state.item(&execution_id).and_then(|item| item.in_line())
         );
+        assert!(
+            snapshot
+                .execution_uri
+                .starts_with(&format!("cairn://p/prj/{number}/executions/"))
+                && !snapshot.line().contains(&execution_id),
+            "the reply names the execution by its URI: {}",
+            snapshot.line()
+        );
         assert_eq!(
             snapshot.ranking_pending,
             placement.status == "provisional" && snapshot.queued.is_some()

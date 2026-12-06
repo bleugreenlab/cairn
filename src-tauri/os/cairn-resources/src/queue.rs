@@ -265,11 +265,11 @@ pub(super) fn render(view: &QueueView) -> String {
         out.push_str(&format!("\n## {heading}\n\n"));
         for row in rows {
             out.push_str(&format!(
-                "- {} · {} · {} · execution {}\n",
+                "- {} · {} · {} · {}\n",
                 issue_label(row),
                 row.thread_name.as_deref().unwrap_or("no thread"),
                 row.state,
-                row.item.execution_id
+                execution_label(row)
             ));
             if let Some(reason) = &row.placement_reason {
                 out.push_str(&format!("  {reason}\n"));
@@ -295,11 +295,22 @@ fn issue_label(row: &QueueRow) -> String {
     }
 }
 
+/// The name a queue action takes for this entry: its canonical execution URI,
+/// or the raw id only when its execution record could not be read.
+fn execution_label(row: &QueueRow) -> String {
+    match (&row.project_key, row.issue_number, row.seq) {
+        (Some(key), Some(number), Some(seq)) => {
+            cairn_uri::build_issue_execution_uri(key, number as i32, seq as i32)
+        }
+        _ => format!("execution {}", row.item.execution_id),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn row(id: &str, rank: Option<usize>, runs: bool, activity: Activity) -> QueueRow {
+    fn row(id: &str, seq: i64, rank: Option<usize>, runs: bool, activity: Activity) -> QueueRow {
         let place = match (runs, activity) {
             (true, _) => Some(QueuePlace::Seat { place: 1, of: 25 }),
             (false, Activity::Wanting) => Some(QueuePlace::Line { place: 1 }),
@@ -323,7 +334,7 @@ mod tests {
             issue_number: Some(1),
             issue_title: Some("Issue".into()),
             thread_name: Some("alpha".into()),
-            seq: Some(1),
+            seq: Some(seq),
             pinned: false,
             placement_reason: None,
         }
@@ -348,28 +359,35 @@ mod tests {
     fn presentation_keeps_authority_order_and_says_what_each_entry_is_doing() {
         let view = QueueView {
             items: vec![
-                row("a", Some(1), false, Activity::Dormant),
-                row("b", Some(2), false, Activity::Wanting),
-                row("c", Some(3), true, Activity::Active),
-                row("d", Some(4), true, Activity::Wanting),
-                row("e", None, false, Activity::Dormant),
+                row("a", 1, Some(1), false, Activity::Dormant),
+                row("b", 2, Some(2), false, Activity::Wanting),
+                row("c", 3, Some(3), true, Activity::Active),
+                row("d", 4, Some(4), true, Activity::Wanting),
+                row("e", 5, None, false, Activity::Dormant),
             ],
             global_cap: 2,
         };
         let text = render(&view);
         assert!(text.contains("Running 2 of 2; 1 queued"));
-        assert!(text.contains(
-            "- [prj/1 — Issue](cairn://p/prj/1) · alpha · waiting on review · execution a"
-        ));
-        assert!(
-            text.contains("- [prj/1 — Issue](cairn://p/prj/1) · alpha · queued 1 · execution b")
-        );
-        assert!(text.contains("running 1/25 · execution c"));
+        // Each entry is named by the execution URI a queue action takes.
+        let a = "cairn://p/prj/1/executions/1";
+        let b = "cairn://p/prj/1/executions/2";
+        let c = "cairn://p/prj/1/executions/3";
+        let d = "cairn://p/prj/1/executions/4";
+        let e = "cairn://p/prj/1/executions/5";
+        assert!(text.contains(&format!(
+            "- [prj/1 — Issue](cairn://p/prj/1) · alpha · waiting on review · {a}\n"
+        )));
+        assert!(text.contains(&format!(
+            "- [prj/1 — Issue](cairn://p/prj/1) · alpha · queued 1 · {b}\n"
+        )));
+        assert!(text.contains(&format!("running 1/25 · {c}\n")));
+        assert!(!text.contains("execution a"), "{text}");
         let at = |needle: &str| text.find(needle).unwrap();
-        assert!(at("## Running") < at("execution c") && at("execution c") < at("execution d"));
-        assert!(at("## Queued") < at("execution b") && at("execution b") < at("## Waiting"));
-        assert!(at("## Waiting") < at("execution a"));
-        assert!(at("## Parked") < at("execution e"));
+        assert!(at("## Running") < at(c) && at(c) < at(d));
+        assert!(at("## Queued") < at(b) && at(b) < at("## Waiting"));
+        assert!(at("## Waiting") < at(a));
+        assert!(at("## Parked") < at(e));
         for old in [
             "running line",
             "focus slot",
@@ -388,8 +406,8 @@ mod tests {
     fn running_and_waiting_work_reads_with_no_rank() {
         let view = QueueView {
             items: vec![
-                row("review", Some(42), false, Activity::Dormant),
-                row("run", Some(50), true, Activity::Active),
+                row("review", 1, Some(42), false, Activity::Dormant),
+                row("run", 2, Some(50), true, Activity::Active),
             ],
             global_cap: 25,
         };

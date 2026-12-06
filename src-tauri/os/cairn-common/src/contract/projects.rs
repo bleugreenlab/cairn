@@ -144,7 +144,7 @@ pub(crate) const PROJECT_QUEUE_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ProjectQueue,
     uri_template: "cairn://p/{project}/queue",
     name: "Execution queue",
-    description: "This runner's single ordered queue, across its projects, including running and waiting work, each saying what it is doing (running, waiting on something, queued with its place in line, or idle), and a separate Parked group. Position alone assigns seats up to the fleet cap. Move changes one execution's 1-based position; position 1 is the top. Every successful move pins the execution against automatic placement, including a move to its current position. Park removes its position and unpark returns it at the end; both retain its pin. Unpin names project issue numbers and releases exactly one current protected execution per issue, refusing ambiguity. Each patch contains exactly one action. An authenticated agent may act only on executions in its own thread's slice; an operator approval or grant is still required. Operator actions use the UI credential in Settings → Queue.",
+    description: "This runner's single ordered queue, across its projects, including running and waiting work, each saying what it is doing (running, waiting on something, queued with its place in line, or idle), and a separate Parked group. Position alone assigns seats up to the fleet cap. Each action that names an execution takes, as execution, the execution's URI (cairn://p/PROJECT/N/executions/SEQ), its issue (cairn://p/PROJECT/N or PROJECT/N), which means that issue's one execution in the queue and is refused naming each when it has several or none, or the execution's id; the reply says how a URI or issue was read. Move changes one execution's 1-based position; position 1 is the top. Every successful move pins the execution against automatic placement, including a move to its current position. Park removes its position and unpark returns it at the end; both retain its pin. Unpin names project issue numbers and releases exactly one current protected execution per issue, refusing ambiguity. Each patch contains exactly one action. An authenticated agent may act only on executions in its own thread's slice; an operator approval or grant is still required. Operator actions use the UI credential in Settings → Queue.",
     read_projections: NO_PROJECTIONS,
     related: NO_RELATED,
     cross_actions: NO_CROSS_ACTIONS,
@@ -152,13 +152,13 @@ pub(crate) const PROJECT_QUEUE_CONTRACT: ResourceContract = ResourceContract {
         mode: ChangeMode::Patch,
         required: &[],
         optional: &[
-            KeySpec::new("move", KeyType::Object, "{execution:ID, position:K}: move one execution to a positive 1-based position"),
-            KeySpec::new("park", KeyType::Object, "{execution:ID}: remove one execution from the queue"),
-            KeySpec::new("unpark", KeyType::Object, "{execution:ID}: return a parked execution to the end"),
+            KeySpec::new("move", KeyType::Object, "{execution, position:K}: move one execution to a positive 1-based position; execution is its URI (cairn://p/PROJECT/N/executions/SEQ), its issue (cairn://p/PROJECT/N or PROJECT/N, the issue's one execution in the queue), or its id"),
+            KeySpec::new("park", KeyType::Object, "{execution}: remove one execution from the queue; execution as in move"),
+            KeySpec::new("unpark", KeyType::Object, "{execution}: return a parked execution to the end; execution as in move"),
             KeySpec::new("unpin", KeyType::Array(&KeyType::Int), "[issue numbers]: release the named issues\' current explicit-move protection"),
         ],
         label: "move, park, unpark or unpin (own thread only; asks the operator unless granted)",
-        example: "write({changes:[{target:\"cairn:@/queue\",mode:\"patch\",payload:{move:{execution:\"ID\",position:1}}}]})",
+        example: "write({changes:[{target:\"cairn:@/queue\",mode:\"patch\",payload:{move:{execution:\"cairn://p/PROJECT/N/executions/1\",position:1}}}]})",
     }],
 };
 

@@ -28,7 +28,8 @@ pub(super) fn refuse_place(
             item,
             format!(
                 "{key} was retired: a filing joins the end of the run queue. Reorder it with \
-                 cairn:@/queue {{move:{{execution:ID,position:N}}}}. Nothing changed."
+                 cairn:@/queue {{move:{{execution:URI,position:N}}}}, naming the \
+                 execution or its issue by URI. Nothing changed."
             ),
         )),
     }

@@ -10,6 +10,7 @@ use cairn_core::internal::execution::queue;
 use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
+use cairn_core::internal::storage::RowExt;
 use cairn_uri::CairnResource;
 
 /// The thread asking for a queue act.
@@ -100,9 +101,173 @@ enum Act {
     Unpin(Vec<String>),
 }
 
+impl Act {
+    fn verb(&self) -> &'static str {
+        match self {
+            Act::Move(_) => "move",
+            Act::Park => "park",
+            Act::Unpark => "unpark",
+            Act::Unpin(_) => "unpin",
+        }
+    }
+}
+
+const EXECUTION_FORMS: &str = "execution takes the execution's URI \
+     (cairn://p/PROJECT/N/executions/SEQ), its issue (cairn://p/PROJECT/N or PROJECT/N) when that \
+     issue has exactly one execution in the queue, or the execution's id.";
+
+/// How a queue action's `execution` was written. Each form names one
+/// execution; only the raw id needs no lookup.
+#[derive(Debug, PartialEq, Eq)]
+enum Named {
+    Id(String),
+    Execution {
+        project: String,
+        number: i32,
+        seq: i32,
+    },
+    Issue {
+        project: String,
+        number: i32,
+    },
+}
+
+impl Named {
+    fn read(text: &str) -> Result<Self, String> {
+        if text.starts_with("cairn:") {
+            return match cairn_uri::parse_uri(text) {
+                Some(CairnResource::IssueExecution {
+                    project,
+                    number,
+                    exec_seq,
+                }) => Ok(Self::Execution {
+                    project,
+                    number,
+                    seq: exec_seq,
+                }),
+                Some(CairnResource::Issue { project, number }) => {
+                    Ok(Self::Issue { project, number })
+                }
+                _ => Err(format!(
+                    "Refused: {text} names no execution; {EXECUTION_FORMS} Nothing changed."
+                )),
+            };
+        }
+        // `PROJECT/N`, the short issue reference every reply prints. A raw id
+        // never contains a slash.
+        if let Some((project, number)) = text.split_once('/') {
+            if let Some(number) = number.parse::<i32>().ok().filter(|n| *n > 0) {
+                if !project.is_empty() && !project.contains(['/', ':']) {
+                    return Ok(Self::Issue {
+                        project: cairn_uri::canonical_project(project),
+                        number,
+                    });
+                }
+            }
+        }
+        Ok(Self::Id(text.to_owned()))
+    }
+}
+
+/// The execution `text` names, and the `Adjusted:` line saying how a form other
+/// than the raw id was read. An issue means its one execution in the queue;
+/// with none or several there is nothing single to act on, so it is refused.
+async fn resolve(
+    orch: &Orchestrator,
+    state: &queue::QueueState,
+    verb: &str,
+    text: &str,
+) -> Result<(String, Option<String>), String> {
+    let (project, number, seq) = match Named::read(text)? {
+        Named::Id(id) => return Ok((id, None)),
+        Named::Execution {
+            project,
+            number,
+            seq,
+        } => (project, number, Some(seq)),
+        Named::Issue { project, number } => (project, number, None),
+    };
+    let db = orch.db.for_project(&project).await;
+    let project_id =
+        cairn_core::internal::mcp::handlers::run_context::project_id_by_key(&db, &project).await?;
+    let executions = db
+        .query_all(
+            "SELECT e.id, e.seq FROM executions e JOIN issues i ON i.id = e.issue_id
+             WHERE i.project_id = ?1 AND i.number = ?2 ORDER BY e.seq",
+            (project_id, i64::from(number)),
+            |row| Ok((row.text(0)?, row.i64(1)?)),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    let uri = |seq: i64| cairn_uri::build_issue_execution_uri(&project, number, seq as i32);
+    let field = format!("`payload.{verb}.execution`");
+    if let Some(seq) = seq {
+        let (id, _) = executions
+            .into_iter()
+            .find(|(_, s)| *s == i64::from(seq))
+            .ok_or_else(|| {
+                format!(
+                    "Refused: {} was not found. Nothing changed.",
+                    uri(seq.into())
+                )
+            })?;
+        let adjusted = format!("Adjusted: {field} `{text}` \u{2192} execution id `{id}`.");
+        return Ok((id, Some(adjusted)));
+    }
+    let issue = format!("{project}/{number}");
+    let queued: Vec<(String, i64)> = executions
+        .into_iter()
+        .filter(|(id, _)| state.item(id).is_some())
+        .collect();
+    match queued.as_slice() {
+        [(id, seq)] => Ok((
+            id.clone(),
+            Some(format!(
+                "Adjusted: {field} `{text}` \u{2192} `{}` ({issue}'s one execution in the queue).",
+                uri(*seq)
+            )),
+        )),
+        [] => Err(format!(
+            "Refused: {issue} has no execution in this runner's queue. Nothing changed."
+        )),
+        several => Err(format!(
+            "Refused: {issue} has {} executions in this runner's queue: {}. Name one by its URI. \
+             Nothing changed.",
+            several.len(),
+            several
+                .iter()
+                .map(|(_, seq)| uri(*seq))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+/// The address an execution is named by in replies and on the operator's
+/// card: its canonical URI, which an agent can recognise and name again.
+async fn execution_name(orch: &Orchestrator, id: &str) -> String {
+    for db in orch.db.all_dbs().await {
+        let found = db
+            .query_opt(
+                "SELECT p.key, i.number, e.seq FROM executions e
+                 JOIN issues i ON i.id = e.issue_id JOIN projects p ON p.id = i.project_id
+                 WHERE e.id = ?1",
+                (id.to_owned(),),
+                |row| Ok((row.text(0)?, row.i64(1)?, row.i64(2)?)),
+            )
+            .await
+            .ok()
+            .flatten();
+        if let Some((key, number, seq)) = found {
+            return cairn_uri::build_issue_execution_uri(&key, number as i32, seq as i32);
+        }
+    }
+    format!("execution {id}")
+}
+
 fn parse(payload: &serde_json::Value) -> Result<(Vec<String>, Act), String> {
     let object = payload.as_object().filter(|o| o.len() == 1)
-        .ok_or("Send exactly one of {move:{execution:ID,position:1}}, {park:{execution:ID}}, {unpark:{execution:ID}}, {unpin:[issue numbers]}.")?;
+        .ok_or("Send exactly one of {move:{execution:EXECUTION,position:1}}, {park:{execution:EXECUTION}}, {unpark:{execution:EXECUTION}}, {unpin:[issue numbers]}, where EXECUTION is the execution's URI, its issue, or its id.")?;
     let (name, value) = object.iter().next().unwrap();
 
     if name == "unpin" {
@@ -132,7 +297,7 @@ fn parse(payload: &serde_json::Value) -> Result<(Vec<String>, Act), String> {
         .get("execution")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
-        .ok_or("Queue actions require execution:ID.")?
+        .ok_or_else(|| format!("Queue actions require execution: {EXECUTION_FORMS}"))?
         .to_string();
     let act = match name.as_str() {
         "move" => {
@@ -156,7 +321,7 @@ async fn request_for(
     request: &McpCallbackRequest,
     project: &str,
     payload: &serde_json::Value,
-) -> Result<(AuthorityRequest, Vec<String>, Act), String> {
+) -> Result<(AuthorityRequest, Vec<String>, Act, Option<String>), String> {
     let (mut ids, mut act) = parse(payload)?;
     let asker = asker(orch, request, project).await.map_err(|reason| match reason {
         NoAsker::Unauthenticated => "Denied: queue actions require an authenticated thread; the operator uses Settings → Queue.".to_string(),
@@ -168,6 +333,12 @@ async fn request_for(
     let project_id =
         cairn_core::internal::mcp::handlers::run_context::project_id_by_key(&db, project).await?;
     let state = queue::read(orch).await?;
+    let mut adjusted = None;
+    if !matches!(act, Act::Unpin(_)) {
+        let (id, note) = resolve(orch, &state, act.verb(), &ids[0]).await?;
+        ids = vec![id];
+        adjusted = note;
+    }
     if matches!(act, Act::Unpin(_)) {
         let mut resolved = Vec::new();
         let mut memberships = Vec::new();
@@ -214,13 +385,12 @@ async fn request_for(
             return Err("Execution is parked; unpark it before moving it.".into());
         }
     }
-    let verb = match &act {
-        Act::Move(_) => "move",
-        Act::Park => "park",
-        Act::Unpark => "unpark",
-        Act::Unpin(_) => "unpin",
-    };
-    let mut summary = format!("{verb} execution {}", ids.join(", "));
+    let verb = act.verb();
+    let mut names = Vec::with_capacity(ids.len());
+    for id in &ids {
+        names.push(execution_name(orch, id).await);
+    }
+    let mut summary = format!("{verb} {}", names.join(", "));
     if let Act::Move(position) = act {
         summary.push_str(&format!(" to position {position}"));
     }
@@ -245,7 +415,7 @@ async fn request_for(
             encoder.sequence("positions", &[position.to_string()]);
         }
     }));
-    Ok((authority, ids, act))
+    Ok((authority, ids, act, adjusted))
 }
 
 pub(crate) async fn queue_authority(
@@ -264,7 +434,7 @@ pub(crate) async fn queue_authority(
     };
     let payload = item.payload.as_ref()?;
     Some(match request_for(orch, request, &project, payload).await {
-        Ok((authority, _, _)) => Prepared::Authority(authority),
+        Ok((authority, ..)) => Prepared::Authority(authority),
         Err(error) => Prepared::Refused(error),
     })
 }
@@ -302,11 +472,15 @@ pub(super) async fn dispatch(
         .payload
         .as_ref()
         .ok_or_else(|| fail("Queue action payload required.".into()))?;
-    let (authority, ids, act) = request_for(orch, request, project, payload)
+    let (authority, ids, act, adjusted) = request_for(orch, request, project, payload)
         .await
         .map_err(fail)?;
+    let reply = |text: String| match &adjusted {
+        Some(adjusted) => format!("{adjusted}\n{text}"),
+        None => text,
+    };
     if dry_run {
-        return Ok(Some(format!("Would {}", authority.summary)));
+        return Ok(Some(reply(format!("Would {}", authority.summary))));
     }
     authorize(orch, request, &authority).await.map_err(fail)?;
 
@@ -351,13 +525,43 @@ pub(super) async fn dispatch(
     )
     .await
     .map_err(fail)?;
-    Ok(Some(authority.summary))
+    Ok(Some(reply(authority.summary)))
 }
 
 #[cfg(test)]
 mod payload_tests {
-    use super::{parse, Act};
+    use super::{parse, Act, Named};
     use serde_json::json;
+
+    #[test]
+    fn execution_reads_as_an_execution_uri_an_issue_or_a_raw_id() {
+        let issue = |project: &str, number| Named::Issue {
+            project: project.into(),
+            number,
+        };
+        assert_eq!(
+            Named::read("cairn://p/Cairn/8214/executions/2").unwrap(),
+            Named::Execution {
+                project: "cairn".into(),
+                number: 8214,
+                seq: 2
+            }
+        );
+        assert_eq!(
+            Named::read("cairn://p/cairn/8214").unwrap(),
+            issue("cairn", 8214)
+        );
+        assert_eq!(Named::read("Cairn/8214").unwrap(), issue("cairn", 8214));
+        let id = "8f753730-5a2b-4c80-9f21-47a5d6b23910";
+        assert_eq!(Named::read(id).unwrap(), Named::Id(id.into()));
+        for not_one in ["cairn://p/cairn/queue", "cairn://p/cairn/8214/1/builder"] {
+            let error = Named::read(not_one).unwrap_err();
+            assert!(error.contains("names no execution"), "{error}");
+        }
+        for id_like in ["cairn/0", "/8214", "cairn/x"] {
+            assert_eq!(Named::read(id_like).unwrap(), Named::Id(id_like.into()));
+        }
+    }
 
     #[test]
     fn each_action_is_one_execution_and_move_requires_a_positive_position() {
@@ -420,7 +624,7 @@ mod runtime_tests {
     }
 
     async fn grant(orch: &Orchestrator, request: &McpCallbackRequest, payload: &Value) {
-        let (authority, _, _) = request_for(orch, request, "p", payload).await.unwrap();
+        let (authority, ..) = request_for(orch, request, "p", payload).await.unwrap();
         let actor = resolve_actor(orch, request).await.unwrap();
         issue_grant(
             &orch.db.local,
@@ -465,6 +669,212 @@ mod runtime_tests {
             },
         )
         .await
+    }
+
+    /// `execution` takes the execution's URI or its issue as well as the raw
+    /// id. An issue means its one queued execution and is refused when that is
+    /// not exactly one; a URI or issue reply names how it was read.
+    #[tokio::test]
+    async fn queue_actions_name_an_execution_by_uri_issue_or_raw_id() {
+        let orch = crate::test_support::test_orchestrator(
+            cairn_core::internal::storage::migrated_test_db("thread-queue-forms.db").await,
+        );
+        let db = &orch.db.local;
+        cairn_core::threads::db_store::use_test_path(
+            "queue-forms-own",
+            orch.config_dir.join("queue-forms-thread.db"),
+        );
+        seed_project(db).await;
+        for (number, id) in [(1, "a"), (2, "b")] {
+            seed_execution(db, number, id).await;
+        }
+        db.execute_script(
+            "INSERT INTO threads(id,project_id,name,created_at,updated_at)
+               VALUES('queue-forms-own','p','queue-forms-own',1,1);
+             UPDATE issues SET parent_thread_id='queue-forms-own' WHERE id IN ('i-a','i-b');
+             INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at,parent_thread_id)
+               VALUES('i-idle','p',3,'I','active',1,1,'queue-forms-own');",
+        )
+        .await
+        .unwrap();
+        seed_job(db, "a", "asking", "pending").await;
+        db.execute_script(
+            "UPDATE jobs SET thread_id='queue-forms-own',node_name='Thread',uri_segment='thread' WHERE id='asking';
+             UPDATE runs SET issue_id='i-a',project_id='p' WHERE id='r-asking';",
+        )
+        .await
+        .unwrap();
+        let request = McpCallbackRequest {
+            answer_bound_ms: None,
+            thread_id: None,
+            cwd: "/tmp".into(),
+            run_id: Some("r-asking".into()),
+            tool: "write".into(),
+            payload: json!({}),
+            tool_use_id: None,
+            origin: None,
+        };
+        queue::read(&orch).await.unwrap();
+        let rank = |id: &'static str| {
+            let orch = orch.clone();
+            async move { queue::read(&orch).await.unwrap().item(id).unwrap().rank }
+        };
+        let parked = |id: &'static str| {
+            let orch = orch.clone();
+            async move { queue::read(&orch).await.unwrap().item(id).unwrap().parked }
+        };
+
+        // A grant binds the resolved execution, so one issued for the raw id
+        // covers every form that names the same execution and position.
+        grant(
+            &orch,
+            &request,
+            &json!({"move":{"execution":"b","position":1}}),
+        )
+        .await;
+        grant(
+            &orch,
+            &request,
+            &json!({"move":{"execution":"a","position":1}}),
+        )
+        .await;
+        grant(&orch, &request, &json!({"park":{"execution":"a"}})).await;
+        grant(&orch, &request, &json!({"unpark":{"execution":"a"}})).await;
+
+        // The execution's canonical URI.
+        let reply = apply(
+            &orch,
+            &request,
+            json!({"move":{"execution":"cairn://p/p/2/executions/1","position":1}}),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            reply.starts_with(
+                "Adjusted: `payload.move.execution` `cairn://p/p/2/executions/1` \u{2192} execution id `b`."
+            ),
+            "{reply}"
+        );
+        assert!(
+            reply.contains("move cairn://p/p/2/executions/1 to position 1"),
+            "{reply}"
+        );
+        assert!(rank("b").await < rank("a").await);
+
+        // The issue's URI and its short reference, each its one queued execution.
+        for issue in ["cairn://p/p/1", "p/1"] {
+            let reply = apply(
+                &orch,
+                &request,
+                json!({"move":{"execution":issue,"position":1}}),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(
+                reply.starts_with(&format!(
+                    "Adjusted: `payload.move.execution` `{issue}` \u{2192} `cairn://p/p/1/executions/1` (p/1's one execution in the queue)."
+                )),
+                "{reply}"
+            );
+            assert!(rank("a").await < rank("b").await);
+        }
+
+        // The raw id, unchanged: no Adjusted line.
+        let reply = apply(
+            &orch,
+            &request,
+            json!({"move":{"execution":"b","position":1}}),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            reply,
+            "move cairn://p/p/2/executions/1 to position 1 (queue-forms-own asks)"
+        );
+        assert!(rank("b").await < rank("a").await);
+
+        // A sibling action: park by issue, unpark by execution URI.
+        let reply = apply(&orch, &request, json!({"park":{"execution":"p/1"}}))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            reply.starts_with("Adjusted: `payload.park.execution` `p/1`"),
+            "{reply}"
+        );
+        assert!(parked("a").await);
+        let reply = apply(
+            &orch,
+            &request,
+            json!({"unpark":{"execution":"cairn://p/p/1/executions/1"}}),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            reply.starts_with("Adjusted: `payload.unpark.execution`"),
+            "{reply}"
+        );
+        assert!(!parked("a").await);
+
+        let overrides = || async {
+            db.query_opt_i64("SELECT COUNT(*) FROM queue_overrides", ())
+                .await
+                .unwrap()
+        };
+        let before = overrides().await;
+
+        // An issue with no execution in the queue, for move and for park.
+        for payload in [
+            json!({"move":{"execution":"cairn://p/p/3","position":1}}),
+            json!({"park":{"execution":"p/3"}}),
+        ] {
+            let error = apply(&orch, &request, payload).await.unwrap_err().error;
+            assert!(
+                error.contains("p/3 has no execution in this runner's queue"),
+                "{error}"
+            );
+        }
+        // An execution URI that addresses nothing.
+        let error = apply(
+            &orch,
+            &request,
+            json!({"move":{"execution":"cairn://p/p/2/executions/9","position":1}}),
+        )
+        .await
+        .unwrap_err()
+        .error;
+        assert!(
+            error.contains("cairn://p/p/2/executions/9 was not found"),
+            "{error}"
+        );
+        assert_eq!(overrides().await, before, "a refusal changes nothing");
+
+        // An issue with two executions in the queue is refused, naming both.
+        db.execute_script(
+            "INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq,lifecycle,released_at)
+               VALUES('b-peer','recipe-default','i-b','p','running',1,2,'pending',1);",
+        )
+        .await
+        .unwrap();
+        queue::read(&orch).await.unwrap();
+        let before = overrides().await;
+        for payload in [
+            json!({"move":{"execution":"cairn://p/p/2","position":1}}),
+            json!({"park":{"execution":"p/2"}}),
+        ] {
+            let error = apply(&orch, &request, payload).await.unwrap_err().error;
+            assert!(
+                error.contains(
+                    "p/2 has 2 executions in this runner's queue: cairn://p/p/2/executions/1, cairn://p/p/2/executions/2"
+                ),
+                "{error}"
+            );
+        }
+        assert_eq!(overrides().await, before, "a refusal changes nothing");
     }
 
     #[tokio::test]
