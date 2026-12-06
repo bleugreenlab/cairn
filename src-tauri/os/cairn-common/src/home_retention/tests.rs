@@ -26,6 +26,34 @@ fn the_registry_is_well_formed() {
     for name in FORMER_BUILD_ROOT_ENTRIES {
         assert!(classify(name, None).is_some(), "{name} is not registered");
     }
+    for entry in HOME_RETENTION.iter().chain(
+        HOME_RETENTION
+            .iter()
+            .flat_map(|entry| entry.children.iter()),
+    ) {
+        if let Some(issue) = entry.rule.issue() {
+            assert!(
+                issue.starts_with("cairn://p/"),
+                "{} names its issue as {issue}",
+                entry.name
+            );
+        }
+    }
+}
+
+#[test]
+fn the_tool_cache_has_an_enforced_rule() {
+    let entry = classify(crate::executor_paths::TOOL_CACHE_DIR, None).unwrap();
+    assert_eq!(
+        entry.rule.issue(),
+        None,
+        "tool-cache is no longer undecided"
+    );
+    assert!(
+        matches!(entry.rule, HomeRule::Budget { enforcer } if enforcer.contains("sweep_tool_cache")),
+        "tool-cache names its cairn-exec enforcer: {:?}",
+        entry.rule
+    );
 }
 
 #[test]

@@ -282,10 +282,13 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
     ),
     dir(
         crate::executor_paths::TOOL_CACHE_DIR,
-        "cairn-exec tool cache, scripts/ensure-tursodb.ts",
+        "cairn-exec tool cache, written by fenced setup steps through CAIRN_TOOL_CACHE",
         "execution",
-        Undecided {
-            issue: "cairn://p/cairn/7020",
+        Budget {
+            enforcer: "cairn-exec storage::tool_cache sweep_tool_cache on every storage sweep: \
+                       superseded versioned builds, entries idle 7 days, then least recently \
+                       used past 16 GiB or the pressure ask; never inside the 1-hour active \
+                       window or while a process holds it",
         },
     ),
     dir(

@@ -10636,6 +10636,15 @@ pub struct LearnedResourceEstimate {
 /// socket path reaches only the executor's own children through their
 /// environment; no frame, variant, field or serialized value changes.
 ///
+/// cairn/8326 does not move the number. An executor's storage sweep now bounds
+/// its tool cache (`ExecutorPaths::tool_cache`): superseded builds, entries
+/// idle past a week, and least recently used entries past a byte budget or the
+/// pressure ask are removed. A pressure report counts those bytes and entries
+/// in its existing `ManagedCaches` rung, so no `StorageReclaimRung` variant is
+/// added, and the accounting walk prices the cache under the same entry as
+/// before. An older executor simply never removes them; no frame, variant,
+/// field or serialized value changes.
+///
 /// Version 190 (cairn/8244) gives a [`ProcessBatchItem`] a defaulted
 /// `environment` ([`ProcessEnvironment`]) and its outcome an
 /// `operatorEnvironment` naming the variables passed. The runner sets
@@ -22518,7 +22527,8 @@ pub enum StorageReclaimRung {
     /// running. Runs on every sweep, pressured or not: nothing will read or
     /// finish them.
     CatalogStaging,
-    /// Cairn-managed caches outside the executor home.
+    /// Cairn-managed caches outside the executor home, and the executor's
+    /// tool cache under its build root.
     ManagedCaches,
     /// Build output inside quarantines still in their forensic window.
     QuarantineTargets,
