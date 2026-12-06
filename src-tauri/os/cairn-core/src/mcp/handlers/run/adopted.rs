@@ -1410,6 +1410,7 @@ mod parked_cancel_tests {
                 settlement: Some(PersistedSettlement::for_test(None, None, None)),
                 waiting_on: None,
                 late_report: None,
+                published_ms: None,
                 number: None,
             },
         )

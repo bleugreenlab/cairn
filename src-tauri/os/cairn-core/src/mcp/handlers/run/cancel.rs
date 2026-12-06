@@ -61,6 +61,10 @@ pub enum CancelReport {
     /// Its result upload had been seen, or settlement had begun, so the cancel
     /// was recorded and not sent; the batch settles at its result.
     AlreadySettling,
+    /// Its commit was already published and its branch released; its call
+    /// was only waiting for write checks, and the cancel ended that wait. The
+    /// commit stands and the checks keep running.
+    CheckWaitEnded,
     /// No task in this runner holds it, but the fleet did: its machine was
     /// told to cancel it, and that machine's report settles it.
     Retracted,
@@ -91,6 +95,9 @@ impl CancelReport {
             ),
             Self::AlreadySettling => format!(
                 "Run batch `{request_id}` left to publish; settles at result. Its commands had finished and it was publishing its result when the cancel arrived, so the cancel was recorded on it and not sent to its machine. If that result is a completion, its commit stands. It releases its branch when the result settles."
+            ),
+            Self::CheckWaitEnded => format!(
+                "Run batch `{request_id}` had already published its result, so its commit stands and it no longer held its branch. Its call was waiting only for the write checks that commit fired; the cancel ended that wait, so the call answers now. The checks keep running, and their summary reaches the job as a message when they finish."
             ),
             Self::Retracted => format!(
                 "Asked the machine running batch `{request_id}` to cancel it. No task in this runner holds it (an earlier runner placed it), so it settles from that machine's own report."
@@ -154,6 +161,15 @@ pub async fn cancel_batch(
     settle_wait: std::time::Duration,
 ) -> CancelReport {
     let control = detached::live_control(request_id);
+    // A published batch has nothing left to stop but its call's wait for
+    // write checks, which is the one lever its owner needs there.
+    if control
+        .as_ref()
+        .is_some_and(|control| control.end_check_wait(by))
+    {
+        log::info!("run batch {request_id}: {by} ended its call's wait for write checks");
+        return CancelReport::CheckWaitEnded;
+    }
     // A result already being published stands: the cancel is recorded on it
     // and not sent, and even a batch page for a suspended call is too late.
     if control
@@ -550,6 +566,7 @@ mod lifecycle_link_tests {
                 verdict: "completed".into(),
             },
             CancelReport::AlreadySettling,
+            CancelReport::CheckWaitEnded,
             CancelReport::Retracted,
             CancelReport::SettledUnheld,
             CancelReport::Unread {

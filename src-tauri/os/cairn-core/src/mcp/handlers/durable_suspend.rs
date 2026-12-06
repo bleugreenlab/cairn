@@ -5467,6 +5467,7 @@ mod tests {
                         settlement: None,
                         waiting_on: None,
                         late_report: None,
+                        published_ms: None,
                         number: None,
                     },
                 )
@@ -5567,6 +5568,7 @@ mod tests {
                     settlement: None,
                     waiting_on: None,
                     late_report: None,
+                    published_ms: None,
                     number: None,
                 },
             )

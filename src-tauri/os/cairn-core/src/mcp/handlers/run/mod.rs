@@ -4250,6 +4250,7 @@ pub(crate) mod slot_publication_tests {
                 settlement: None,
                 waiting_on: None,
                 late_report: None,
+                published_ms: None,
                 number: None,
             },
         )
@@ -5567,10 +5568,11 @@ pub(crate) mod slot_publication_tests {
         assert_eq!(fx.bookmark(), fx.base);
     }
     /// A committing batch's own inline-capture row holds its branch until its
-    /// call answers, which is after its commit lands and after the origin push
-    /// an open pull request requires. The landing and that push both name the
-    /// batch's sealed result, so a batch never reports itself as what blocks
-    /// its own publication, while an ordinary writer is still refused by it.
+    /// commit lands and the origin push an open pull request requires is done.
+    /// The landing and that push both name the batch's sealed result, so a
+    /// batch never reports itself as what blocks its own publication, while an
+    /// ordinary writer is refused by it until then. Once published it holds
+    /// nothing, though its call still waits inline for its write checks.
     #[tokio::test]
     #[serial_test::serial(jj)]
     async fn a_committing_batch_publishes_past_its_own_inline_capture() {
@@ -5759,6 +5761,124 @@ pub(crate) mod slot_publication_tests {
         own.published
             .expect("the batch is not its own publication blocker");
         assert_eq!(origin_tip(), landed.head, "its push reached origin");
+
+        // Its barrier is done. Settlement releases the branch before the call
+        // waits inline for its write checks, which can outlast their start
+        // bound by minutes: the call stays open, the branch does not.
+        release_branch_after_barrier(&orch, &settlement).await;
+        let row = detached::load(&orch.db.local, &control.request_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(
+                row.state,
+                detached::DetachedState::Parked | detached::DetachedState::Running
+            ),
+            "its call has not answered: {:?}",
+            row.state
+        );
+        assert!(row.published_ms.is_some());
+        assert!(!row.holds_branch, "a published batch holds no branch");
+        let live = detached::live_state(&orch, &row);
+        assert!(
+            matches!(live, detached::LiveState::Published { .. }),
+            "{live:?}"
+        );
+        assert!(
+            !live.sentence().contains("publishing"),
+            "{}",
+            live.sentence()
+        );
+        assert!(
+            crate::orchestrator::base_advance::inflight_run_batch_on_branch(
+                &orch.db.local,
+                FEATURE_JOB,
+                "feature",
+            )
+            .await
+            .unwrap()
+            .is_none(),
+            "no writer on the branch is held by a published batch"
+        );
+        let after = climb_landing_rungs(
+            &orch,
+            &LandingRungs {
+                project_id: "project",
+                store_dir: &target.store_dir,
+                branch: &target.branch,
+                routed: Some(RoutedLanding {
+                    job_id: FEATURE_JOB,
+                    project_id: "project",
+                    db: &orch.db.local,
+                }),
+                admission: crate::orchestrator::BatchAdmission::None,
+            },
+            &landed.head,
+            Ok(()),
+        )
+        .await;
+        after
+            .published
+            .expect("the writer refused while the batch held the branch is now admitted");
+
+        // Its owner's one lever in this window: a cancel ends the call's wait
+        // for write checks rather than being refused as still publishing.
+        assert_eq!(
+            cancel::cancel_batch(
+                &orch,
+                &orch.db.local,
+                &control.request_id,
+                "operator",
+                std::time::Duration::ZERO,
+            )
+            .await,
+            cancel::CancelReport::CheckWaitEnded
+        );
+        let ended = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            control.check_wait_ended(),
+        )
+        .await
+        .expect("the call's check wait is told to end");
+        assert_eq!(ended, "operator");
+        assert_eq!(
+            cancel::cancel_batch(
+                &orch,
+                &orch.db.local,
+                &control.request_id,
+                "a later caller",
+                std::time::Duration::ZERO,
+            )
+            .await,
+            cancel::CancelReport::CheckWaitEnded
+        );
+        assert_eq!(
+            control.check_wait_ended().await,
+            "operator",
+            "the first principal is kept"
+        );
+        assert!(check_wait_ended_note(&ended).contains("The commit above stands"));
+
+        // The call answers later with its write-check summary; the row settles
+        // once and its already-released hold is not released twice.
+        detached::settle_answered_inline(
+            &orch,
+            &orch.db.local,
+            &control.request_id,
+            "succeeded",
+            "✓ Committed changes\n\nwhen:write checks pending after 120s",
+        )
+        .await;
+        let settled = detached::load(&orch.db.local, &control.request_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled.state, detached::DetachedState::Settled);
+        assert!(settled
+            .output
+            .as_deref()
+            .is_some_and(|output| output.contains("when:write checks pending")));
     }
     /// A commit barrier drains held deltas ahead of the batch's own: both held
     /// deltas land oldest first, each on the head the one before it left, and
@@ -10356,6 +10476,10 @@ pub struct BatchControl {
     /// upload. It names the phase only: whether a commit stands is the
     /// machine's terminal outcome's to say.
     publication: std::sync::Mutex<Option<detached::BatchProgress>>,
+    /// Who ended the call's inline wait for its write checks, once a cancel
+    /// has: the batch has published by then, so the cancel can end only the
+    /// wait, never the commit ([`Self::end_check_wait`]).
+    check_wait_ended: tokio::sync::watch::Sender<Option<String>>,
     /// A cancel that arrived once the upload was observed (or settlement had
     /// begun) and so was not sent, for a batch with no detached row to carry
     /// it; its result's text says so. The principal is kept so that a retry
@@ -10442,6 +10566,7 @@ impl BatchControl {
             items: std::sync::Mutex::new(ItemProgress::default()),
             cancelled_by: std::sync::Mutex::new(None),
             publication: std::sync::Mutex::new(None),
+            check_wait_ended: tokio::sync::watch::Sender::new(None),
             late_cancel: std::sync::Mutex::new(None),
             attempt: std::sync::Mutex::new(None),
             arrived_ms: chrono::Utc::now().timestamp_millis(),
@@ -10624,6 +10749,48 @@ impl BatchControl {
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
             .map(|(_, note)| note.clone())
+    }
+
+    /// Whether its commit barrier has finished and released its branch, so all
+    /// that is left is its call's wait for write checks.
+    fn published(&self) -> bool {
+        matches!(
+            *self.publication.lock().unwrap_or_else(|p| p.into_inner()),
+            Some(detached::BatchProgress::AwaitingWriteChecks { .. })
+        )
+    }
+
+    /// End the call's inline wait for its write checks on behalf of `by`.
+    /// `false` when the batch has not published, so there is no such wait to
+    /// end. The first principal is kept.
+    fn end_check_wait(&self, by: &str) -> bool {
+        if !self.published() {
+            return false;
+        }
+        self.check_wait_ended.send_if_modified(|ended| {
+            if ended.is_some() {
+                return false;
+            }
+            *ended = Some(by.to_owned());
+            true
+        });
+        true
+    }
+
+    /// Resolves with the principal once [`Self::end_check_wait`] has run,
+    /// whether before or after this was first polled.
+    async fn check_wait_ended(&self) -> String {
+        let mut ended = self.check_wait_ended.subscribe();
+        let by = ended
+            .wait_for(Option::is_some)
+            .await
+            .ok()
+            .and_then(|by| by.clone());
+        match by {
+            Some(by) => by,
+            // The sender lives on `self`, so it cannot close while borrowed.
+            None => std::future::pending().await,
+        }
     }
 
     /// Whether settlement, and with it any commit, has begun.
@@ -11595,6 +11762,7 @@ pub async fn record_detached(
         notified_ms: None,
         settlement: control.persisted_for_record(&orch.fleet),
         late_report: None,
+        published_ms: None,
         number: control.ledger.number(),
     };
     detached::insert(&db, &batch).await?;
@@ -13293,9 +13461,42 @@ mod discard_report_tests {
     }
 }
 
+/// What a call says in place of its write-check summary when a cancel ended
+/// its wait for them.
+fn check_wait_ended_note(by: &str) -> String {
+    format!(
+        "when:write checks: the wait for them was ended by a cancel from {by}. The commit above stands. The checks keep running, and their summary reaches this job as a message when they finish."
+    )
+}
+
+/// A routed committing batch's barrier has published what it carries, or
+/// found nothing to publish, so its branch hold ends now
+/// ([`detached::release_published`]) and not when its call answers.
+async fn release_branch_after_barrier(orch: &Orchestrator, s: &RunBatchSettlement) {
+    let (Some(_), Some(request)) = (s.commit_msg.as_ref(), s.routed_request.as_ref()) else {
+        return;
+    };
+    let db = match super::run_context::lookup_run_routed(&orch.db, &s.request).await {
+        Ok((_, db)) => db,
+        Err(error) => {
+            log::warn!(
+                "run batch {} published, but its branch hold could not be located to release ({error}); it releases when its call answers",
+                request.request_id
+            );
+            return;
+        }
+    };
+    if let Err(error) = detached::release_published(orch, &db, &request.request_id).await {
+        log::warn!(
+            "run batch {} published, but its branch hold was not released ({error}); it releases when its call answers",
+            request.request_id
+        );
+    }
+}
+
 /// The batch tail: the verdict-only modification report, the commit barrier and
-/// logical-head publication, the synchronous when:write checks, and the composed
-/// output with its advisories.
+/// logical-head publication, the release of its branch hold, the synchronous
+/// when:write checks, and the composed output with its advisories.
 #[allow(clippy::too_many_arguments)]
 async fn settle_run_batch(
     orch: &Orchestrator,
@@ -13733,6 +13934,8 @@ async fn settle_run_batch(
         }
         result.push_str(&barrier.message);
     }
+    // Before the write-check wait, which keeps only the call open.
+    release_branch_after_barrier(orch, s).await;
     // when:write check runner: a sealed source-touching commit fires the affected
     // when:write checks against that commit, streams their output live into this
     // tool's transcript, and appends a compact pass/fail line — or a pending line
@@ -13754,15 +13957,28 @@ async fn settle_run_batch(
             )
             .await;
         }
-        if let Some(summary) = crate::execution::checks::run_write_checks_after_seal(
+        let checks = crate::execution::checks::run_write_checks_after_seal(
             orch,
             s.run_context.as_ref(),
             &s.cwd,
             &s.tool_use_id,
             crate::execution::checks::WriteCheckTarget::CurrentHead,
-        )
-        .await
-        {
+        );
+        // A cancel during this wait ends only the wait: dropping it leaves
+        // the wave running, and its summary reaches the job as a message.
+        let control = s
+            .routed_request
+            .as_ref()
+            .and_then(|request| detached::live_control(&request.request_id));
+        let summary = match control {
+            Some(control) => tokio::select! {
+                biased;
+                summary = checks => summary,
+                by = control.check_wait_ended() => Some(check_wait_ended_note(&by)),
+            },
+            None => checks.await,
+        };
+        if let Some(summary) = summary {
             if !result.is_empty() {
                 result.push_str("\n\n");
             }

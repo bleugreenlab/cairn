@@ -79,8 +79,9 @@ pub struct DetachedBatch {
     /// The batch's normalized payload, compared by the reissue refusal.
     pub identity: Option<String>,
     pub commits: bool,
-    /// Branch commit authority, derived by the canonical predicate when read.
-    /// The stored cache is not authority for legacy rows.
+    /// Branch commit authority, derived by the canonical predicate when read
+    /// and ended by [`Self::published_ms`]. The stored cache is not authority
+    /// for legacy rows.
     pub holds_branch: bool,
     pub state: DetachedState,
     pub verdict: Option<String>,
@@ -99,6 +100,11 @@ pub struct DetachedBatch {
     pub waiting_on: Option<String>,
     /// What a lost batch's machine reported after it was settled lost.
     pub late_report: Option<LateReport>,
+    /// When its commit barrier finished ([`release_published`]): its commit
+    /// is published, or it had none to publish. From then on it holds no
+    /// branch, though its call may still be waiting inline for the write
+    /// checks that commit fired.
+    pub published_ms: Option<i64>,
     /// The number its ledger row took within its job: its `batches/{n}`
     /// handle. `None` for a batch received before the ledger existed.
     pub number: Option<u64>,
@@ -127,9 +133,10 @@ pub struct LateReport {
 const COLUMNS: &str = "request_id,job_id,run_id,label,identity,commits,holds_branch,state,verdict,output,commit_id,reason,lost_evidence,created_ms,settled_ms,notified_ms,settlement_json,waiting_on,late_report";
 
 /// [`COLUMNS`] and the batch's number from its ledger row, for every read.
-const SELECT_COLUMNS: &str = "request_id,job_id,run_id,label,identity,commits,holds_branch,state,verdict,output,commit_id,reason,lost_evidence,created_ms,settled_ms,notified_ms,settlement_json,waiting_on,late_report,(SELECT r.number FROM run_batch_requests r WHERE r.request_id=run_batch_detached.request_id)";
+const SELECT_COLUMNS: &str = "request_id,job_id,run_id,label,identity,commits,holds_branch,state,verdict,output,commit_id,reason,lost_evidence,created_ms,settled_ms,notified_ms,settlement_json,waiting_on,late_report,(SELECT r.number FROM run_batch_requests r WHERE r.request_id=run_batch_detached.request_id),published_ms";
 
 fn from_row(row: &cairn_db::turso::Row) -> DbResult<DetachedBatch> {
+    let published_ms = row.opt_i64(20)?;
     Ok(DetachedBatch {
         request_id: row.text(0)?,
         job_id: row.text(1)?,
@@ -139,10 +146,11 @@ fn from_row(row: &cairn_db::turso::Row) -> DbResult<DetachedBatch> {
         commits: row.i64(5)? != 0,
         // Host batches cannot carry commit authority. Ignore legacy cached
         // hold bits, including commitless home batches recorded as holding.
+        // A published batch has nothing left to move on its branch.
         holds_branch: super::super::durable_suspend::run_batch_holds_branch(
             row.i64(5)? != 0,
             false,
-        ),
+        ) && published_ms.is_none(),
         state: DetachedState::parse(&row.text(7)?),
         verdict: row.opt_text(8)?,
         output: row.opt_text(9)?,
@@ -162,6 +170,7 @@ fn from_row(row: &cairn_db::turso::Row) -> DbResult<DetachedBatch> {
             .opt_text(18)?
             .and_then(|json| serde_json::from_str(&json).ok()),
         number: row.opt_i64(19)?.and_then(|n| u64::try_from(n).ok()),
+        published_ms,
     })
 }
 
@@ -574,6 +583,9 @@ pub enum BatchProgress {
         delta_bytes: Option<u64>,
         since_ms: i64,
     },
+    /// Its result is published and its branch released; its call is still
+    /// waiting inline for the write checks its commit fired.
+    AwaitingWriteChecks { since_ms: i64 },
 }
 
 impl BatchProgress {
@@ -592,6 +604,7 @@ impl BatchProgress {
             Self::Placed { on } => format!("placed on {on}"),
             Self::InRunner => "received".to_string(),
             Self::Settling | Self::Publishing { .. } => "publishing".to_string(),
+            Self::AwaitingWriteChecks { .. } => "published, awaiting write checks".to_string(),
         }
     }
 }
@@ -688,8 +701,17 @@ impl BatchProgress {
             Self::Settling => {
                 "publishing its result now; a commit it carries is being written".to_string()
             }
+            Self::AwaitingWriteChecks { since_ms } => published_phrase(*since_ms),
         }
     }
+}
+
+/// A batch whose barrier finished at `since_ms`, as every surface says it.
+fn published_phrase(since_ms: i64) -> String {
+    let since = chrono::DateTime::from_timestamp_millis(since_ms)
+        .map(|time| time.format("%H:%M:%S UTC").to_string())
+        .unwrap_or_else(|| "unknown".into());
+    format!("published its result at {since} and holds no branch; its call is waiting for the write checks its commit fired")
 }
 
 /// The longest preparation detail a progress line quotes: a setup command
@@ -791,6 +813,11 @@ pub enum LiveState {
     Publishing {
         phase: String,
     },
+    /// Its barrier finished at `since_ms` ([`DetachedBatch::published_ms`]):
+    /// nothing of it is left to publish, and its call waits for write checks.
+    Published {
+        since_ms: i64,
+    },
     /// Not yet handed to the fleet; `waiting` is what it waits for.
     Parked {
         waiting: String,
@@ -839,6 +866,9 @@ impl LiveState {
     fn headline(&self) -> String {
         match self {
             Self::Publishing { phase } => phase.clone(),
+            Self::Published { .. } => {
+                "published; its call is waiting for its write checks".to_string()
+            }
             Self::Parked { waiting } => format!("parked, {waiting}"),
             Self::Preparing { on } => format!("preparing on `{on}`"),
             Self::Placed { on } => format!("running on `{on}`"),
@@ -856,6 +886,10 @@ impl LiveState {
         match self {
             Self::Parked { waiting } => format!("it has not started: it is {waiting}, and it holds no branch until a machine has it"),
             Self::Publishing { phase } => format!("it is {phase}; its branch releases when the result settles"),
+            Self::Published { since_ms } => format!(
+                "it {}. Its result returns on that call; writers on its branch are not held by it",
+                published_phrase(*since_ms)
+            ),
             Self::Preparing { on } => format!("`{on}` is preparing it; none of its commands has started yet"),
             Self::Placed { on } => format!("it is running on `{on}`"),
             Self::Unplaced { wait } => format!("no machine has taken it: it is {wait}"),
@@ -874,6 +908,9 @@ impl LiveState {
 /// one.
 pub fn live_state(orch: &Orchestrator, batch: &DetachedBatch) -> LiveState {
     let request_id = batch.request_id.as_str();
+    if let Some(since_ms) = batch.published_ms {
+        return LiveState::Published { since_ms };
+    }
     if let Some(progress) = live_publication(request_id).or_else(|| {
         orch.fleet
             .observed_publication(request_id)
@@ -1758,6 +1795,63 @@ pub(crate) async fn mark_admitted(
     .map_err(|error| format!("admit detached run batch: {error}"))
 }
 
+/// The batch's commit barrier has finished: its commit is published, or it had
+/// none to publish. Nothing it still does can move its branch, so its hold ends
+/// here rather than when its call answers, which for a committing batch is
+/// after the inline wait for its write checks (up to two minutes). A fixer
+/// commit from that wave publishes through its own branch preparation, never
+/// under this batch's hold. The row itself stays unsettled until the call
+/// answers. `true` when this call released it.
+pub(crate) async fn release_published(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    request_id: &str,
+) -> Result<bool, String> {
+    let now = chrono::Utc::now().timestamp_millis();
+    let id = request_id.to_string();
+    let released = db
+        .write(|c| {
+            let id = id.clone();
+            Box::pin(async move {
+                let changed = c
+                    .execute(
+                        "UPDATE run_batch_detached SET published_ms=?2,holds_branch=0 WHERE request_id=?1 AND state IN ('parked','running') AND published_ms IS NULL",
+                        params![id.clone(), now],
+                    )
+                    .await?;
+                if changed == 0 {
+                    return Ok(None);
+                }
+                let mut rows = c
+                    .query(
+                        "SELECT job_id, commits FROM run_batch_detached WHERE request_id=?1",
+                        params![id],
+                    )
+                    .await?;
+                Ok(match rows.next().await? {
+                    Some(row) => Some((row.text(0)?, row.i64(1)? != 0)),
+                    None => None,
+                })
+            })
+        })
+        .await
+        .map_err(|error| format!("release published run batch: {error}"))?;
+    let Some((job_id, commits)) = released else {
+        return Ok(false);
+    };
+    if let Some(control) = live_control(request_id) {
+        *control
+            .publication
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) =
+            Some(BatchProgress::AwaitingWriteChecks { since_ms: now });
+    }
+    if commits {
+        crate::orchestrator::base_advance::on_branch_hold_released(orch, &job_id);
+    }
+    Ok(true)
+}
+
 /// Restate what a parked batch waits for.
 pub(crate) async fn note_waiting(db: &LocalDb, request_id: &str, waiting: &str) {
     let (id, waiting) = (request_id.to_string(), waiting.to_string());
@@ -2309,6 +2403,7 @@ pub mod testing {
             settlement: None,
             waiting_on: None,
             late_report: None,
+            published_ms: None,
             number: None,
         }
     }
@@ -2988,8 +3083,11 @@ mod tests {
     /// `parked` or `running` in exactly one production statement, inside
     /// [`finish`]; the only other state write is [`mark_admitted`] moving a
     /// parked row to `running`, which ends nothing;
-    /// `finish` is called only by [`end`]; `end` is the only caller of the
-    /// branch-hold release; and every way a batch ends reaches `end`. No other
+    /// `finish` is called only by [`end`]; the branch-hold release is called
+    /// only by `end` and by [`release_published`], which ends the hold of a
+    /// batch whose commit is published without ending the batch, and only
+    /// for a row it moved to published itself; and every way a batch ends
+    /// reaches `end`. No other
     /// production module of the run path, or the durable-suspend resolution
     /// that converts waits into these rows, writes a row's state. A new ending
     /// that bypassed `end` would leave the branch held until some unrelated
@@ -3029,10 +3127,15 @@ mod tests {
         );
         let release = "base_advance::on_branch_hold_released";
         assert!(body(&own, "async fn end(").contains(release));
+        let published = body(&own, "pub(crate) async fn release_published(");
+        assert!(
+            published.contains(release) && published.contains("AND published_ms IS NULL"),
+            "publication releases a hold once, for the row it moved"
+        );
         assert_eq!(
             own.matches(&format!("{release}(")).count(),
-            1,
-            "only `end` releases a detached batch's hold"
+            2,
+            "only `end` and `release_published` release a detached batch's hold"
         );
         // The definition and the one call, in `end`.
         assert_eq!(

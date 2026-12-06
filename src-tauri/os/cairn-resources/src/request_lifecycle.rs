@@ -471,6 +471,7 @@ struct DetachedRow {
     notified_ms: Option<i64>,
     waiting_on: Option<String>,
     holds_branch: bool,
+    published_ms: Option<i64>,
     output: Option<String>,
     commit: String,
     snapshot: Option<String>,
@@ -481,6 +482,7 @@ impl From<detached::DetachedBatch> for DetachedRow {
     fn from(row: detached::DetachedBatch) -> Self {
         Self {
             holds_branch: row.holds_branch,
+            published_ms: row.published_ms,
             commit: detached::commit_phrase(&row),
             snapshot: detached::snapshot_phrase(&row),
             late_report: row
@@ -1888,8 +1890,13 @@ fn render(lifecycle: &RequestLifecycle) -> String {
             "parked" | "running" => {
                 if !row.commits {
                     lines.push("- Commits: none; it has no commit_msg, so it cannot commit and does not hold the branch.".to_string());
+                } else if let Some(published) = row.published_ms {
+                    lines.push(format!(
+                        "- Commits: its commit barrier finished at {}, so it has nothing left to publish and holds no branch. Its call is waiting for the write checks its commit fired.",
+                        clock(published)
+                    ));
                 } else if row.holds_branch {
-                    lines.push("- Commits: it carries a commit_msg and holds its captured base until settlement, including while queued.".to_string());
+                    lines.push("- Commits: it carries a commit_msg and holds its captured base until its commit is published, including while queued.".to_string());
                 }
                 lines.push(if inline {
                     "- Its result returns on the call while it remains connected. Do not re-run it."

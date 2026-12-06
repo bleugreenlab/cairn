@@ -1592,9 +1592,12 @@ pub async fn inflight_run_batch_on_branch(
 /// continues, so a child task or a second batch still prevents admission. `prefer_job`'s batch is reported first when
 /// several are open, since that is the one its reader can end itself.
 ///
-/// A committing batch holds from capture until every durable row settles:
-/// an open run-batch wait (`pending` or `resolving`), or a detached row still
-/// `parked` or `running`. Commitless batches hold nothing, including legacy
+/// A committing batch holds from capture until its commit barrier finishes
+/// or every durable row settles, whichever is first: an open run-batch wait
+/// (`pending` or `resolving`), or a detached row still `parked` or `running`,
+/// holds until that request's detached row records `published_ms`. Past that
+/// its call may still wait inline for write checks, which moves nothing on
+/// the branch. Commitless batches hold nothing, including legacy
 /// detached rows whose cached hold bit says otherwise. A wait
 /// abandoned while its batch ran, or cancelled by a stop of its run, becomes
 /// such a detached row in the same write, so the agent losing interest never
@@ -1636,6 +1639,10 @@ pub(crate) async fn inflight_run_batch_for_landing(
             AND j.branch = ?2
             AND (?4 IS NULL OR j.issue_id IS NULL OR j.issue_id != ?4)
             AND w.state IN ('pending', 'resolving')
+            AND NOT EXISTS (
+                SELECT 1 FROM run_batch_detached p
+                 WHERE p.request_id = json_extract(w.condition_json, '$.request_id')
+                   AND p.published_ms IS NOT NULL)
             AND {LIVE_JOB_PREDICATE}
           ORDER BY (w.job_id = ?3) DESC, w.created_at"
     );
@@ -1647,6 +1654,7 @@ pub(crate) async fn inflight_run_batch_for_landing(
             AND j.branch = ?2
             AND (?4 IS NULL OR j.issue_id IS NULL OR j.issue_id != ?4)
             AND d.state IN ('parked', 'running')
+            AND d.published_ms IS NULL
             AND {LIVE_JOB_PREDICATE}
           ORDER BY (d.job_id = ?3) DESC, d.created_ms"
     );
@@ -5046,6 +5054,44 @@ mod tests {
                 .await
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    /// A committing batch's call can stay open for minutes after its commit
+    /// is published, waiting inline for write checks, through a held or
+    /// parked wait and its inline-capture row alike. Once that row records
+    /// `published_ms`, neither holds the branch.
+    #[tokio::test]
+    async fn a_published_batch_holds_nothing_while_its_call_waits() {
+        let db = migrated_db().await;
+        seed_base_advance_fixture(&db).await;
+        for sql in [
+            "INSERT INTO sessions (id,job_id,status,backend_id,created_at,updated_at) VALUES ('waiting-session','job-overlap','open','backend',1,1)",
+            "UPDATE runs SET session_id='waiting-session' WHERE id='run-job-overlap'",
+            "INSERT INTO turns (id,session_id,run_id,job_id,sequence,state,start_reason,created_at,updated_at) VALUES ('waiting-turn','waiting-session','run-job-overlap','job-overlap',1,'running','initial',1,1)",
+            r#"INSERT INTO agent_waits (id,job_id,run_id,session_id,predecessor_turn_id,tool_use_id,condition_json,state,created_at) VALUES ('committing-wait','job-overlap','run-job-overlap','waiting-session','waiting-turn','waiting-tool','{"kind":"run_batch","request_id":"committing","commits":true,"verdict_only":false,"host":false}','pending',1)"#,
+            "INSERT INTO run_batch_detached(request_id,job_id,run_id,label,commits,holds_branch,state,reason,created_ms) VALUES ('committing','job-overlap','run-job-overlap','generate source',1,1,'running','its committing call is still waiting inline',2)",
+        ] {
+            db.execute(sql, ()).await.unwrap();
+        }
+        let held = inflight_run_batch_on_branch(&db, "job-overlap", "agent/overlap")
+            .await
+            .unwrap()
+            .expect("an unpublished committing batch holds its branch");
+        assert_eq!(held.request_id, "committing");
+
+        db.execute(
+            "UPDATE run_batch_detached SET published_ms=3, holds_branch=0 WHERE request_id='committing'",
+            (),
+        )
+        .await
+        .unwrap();
+        assert!(
+            inflight_run_batch_on_branch(&db, "job-overlap", "agent/overlap")
+                .await
+                .unwrap()
+                .is_none(),
+            "its open wait and unsettled row no longer hold the branch"
         );
     }
 
