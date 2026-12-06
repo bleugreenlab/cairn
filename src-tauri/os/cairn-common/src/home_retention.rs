@@ -47,6 +47,11 @@ pub const UNRECLAIMABLE_LIMIT: usize = 16;
 /// as a former root's, and `cairn-exec`'s `build_root_retirement` retires
 /// exactly these (plus a separate root's own cache home), so the two cannot
 /// disagree about what a former root holds.
+///
+/// `rebuilds/` is deliberately absent: under a build root it holds the release
+/// tree, which the next rebuild moves to the new root itself
+/// (`placeReleaseTree` in scripts/rebuild-lib.ts), and retiring it first would
+/// throw away its warm target.
 pub const FORMER_BUILD_ROOT_ENTRIES: &[&str] = &[
     crate::runtime::BUILD_SLOTS_DIR,
     crate::executor_paths::MANAGED_OBJECTS_DIR,
@@ -208,7 +213,8 @@ const TMP_CHILDREN: &[HomeEntry] = &[dir(
 const REBUILDS_CHILDREN: &[HomeEntry] = &[
     dir(
         "tree",
-        "scripts/rebuild-lib.ts release tree",
+        "scripts/rebuild-lib.ts release tree, or its link when the build root is another \
+         volume and the tree lives at {buildRoot}/rebuilds/tree (placeReleaseTree moves it)",
         "devops",
         Budget {
             enforcer:

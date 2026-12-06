@@ -1280,7 +1280,6 @@ impl RebuildConsumer {
             "id": id,
             "home": self.host.home,
             "app": app,
-            "tree": root.join("tree"),
             "origin": origin,
             "commit": commit,
             "envFile": env_file.is_file().then_some(env_file),
