@@ -36,6 +36,11 @@ pub(crate) const COMMAND_MARGIN_MS: u64 = 10 * 60 * 1000;
 /// measured, or an environment being acquired, neither of which says when it
 /// will finish.
 pub(crate) const UNMEASURED_HOLD_MS: u64 = 60 * 60 * 1000;
+/// How long work with no learned duration and no progress sample may hold
+/// the drain slot while another due machine with work waits for it. The slot
+/// is single because two machines refusing work at once costs real capacity,
+/// so evidence-free work keeps it for less while it holds others back.
+pub(crate) const CONTENDED_UNMEASURED_HOLD_MS: u64 = 20 * 60 * 1000;
 /// How long residents (terminals, REPLs, dev instances) may hold a turn,
 /// from when it begins: long enough for their owners to read the notice and
 /// save what they need, short enough that a resident costs the fleet minutes
@@ -132,6 +137,15 @@ impl HeldWork {
 
     /// Whether the display should lead with work past its estimate that the
     /// executor still reports as progressing. This never authorizes a restart.
+    /// Whether this work holds the slot only to the contended bound: no
+    /// learned duration, no progress sample of any kind, and another machine
+    /// waits. Sampled work keeps its own bound whatever the sample says,
+    /// since a deferral reopens admission and suppresses another drain until
+    /// its holders settle.
+    fn yields_to(&self, contended: bool) -> bool {
+        contended && self.expected_ms.is_none() && self.progress.is_none()
+    }
+
     fn held_past(hold: &DrainHold, now_unix_ms: u64) -> bool {
         now_unix_ms >= hold.deadline_unix_ms && hold.progressing == Some(true)
     }
@@ -142,7 +156,11 @@ impl HeldWork {
     /// Measured from no earlier than first sight, so work that started long
     /// before the turn, or was already past its estimate when the turn began,
     /// still gets its margin rather than ending the turn on the first pass.
-    fn hold(&self, first_seen_unix_ms: u64, now_unix_ms: u64) -> DrainHold {
+    ///
+    /// `contended` says another due machine with work waits for this drain's
+    /// slot; work with no learned duration and no progress sample then holds
+    /// it only [`CONTENDED_UNMEASURED_HOLD_MS`].
+    fn hold(&self, first_seen_unix_ms: u64, now_unix_ms: u64, contended: bool) -> DrainHold {
         let (expected_done_unix_ms, deadline_unix_ms) = match self.expected_ms {
             Some(expected) => {
                 let margin = (expected / 2).max(COMMAND_MARGIN_MS);
@@ -162,7 +180,14 @@ impl HeldWork {
                     ),
                 }
             }
-            None => (None, first_seen_unix_ms.saturating_add(UNMEASURED_HOLD_MS)),
+            None => (
+                None,
+                first_seen_unix_ms.saturating_add(if self.yields_to(contended) {
+                    CONTENDED_UNMEASURED_HOLD_MS
+                } else {
+                    UNMEASURED_HOLD_MS
+                }),
+            ),
         };
         DrainHold {
             label: self.label.clone(),
@@ -467,8 +492,9 @@ impl TurnPhase {
         first_seen: HashMap<String, u64>,
         residents_release_at_unix_ms: u64,
         now_unix_ms: u64,
+        contended: bool,
     ) -> Self {
-        let (first_seen, holds) = account(&candidate.work, first_seen, now_unix_ms);
+        let (first_seen, holds) = account(&candidate.work, first_seen, now_unix_ms, contended);
         let restart_expected_unix_ms = restart_expected(
             &holds,
             !candidate.residents.is_empty(),
@@ -515,13 +541,14 @@ fn account(
     work: &[HeldWork],
     mut first_seen: HashMap<String, u64>,
     now_unix_ms: u64,
+    contended: bool,
 ) -> (HashMap<String, u64>, Vec<DrainHold>) {
     first_seen.retain(|key, _| work.iter().any(|item| item.key == *key));
     let mut holds: Vec<DrainHold> = work
         .iter()
         .map(|item| {
             let seen = *first_seen.entry(item.key.clone()).or_insert(now_unix_ms);
-            item.hold(seen, now_unix_ms)
+            item.hold(seen, now_unix_ms, contended)
         })
         .collect();
     holds.sort_by(|a, b| {
@@ -974,6 +1001,7 @@ impl Rollout {
                     target,
                     build_id,
                     now_unix_ms,
+                    false,
                     &mut step,
                 ));
             }
@@ -982,12 +1010,16 @@ impl Rollout {
             if let Some((candidate, target, build_id)) =
                 self.next(Slot::Drain, candidates, artifacts)
             {
+                let contended = !self
+                    .drain_contenders(&candidate.executor_id, candidates, artifacts)
+                    .is_empty();
                 self.drain = Some(begin(
                     candidate,
                     Slot::Drain,
                     target,
                     build_id,
                     now_unix_ms,
+                    contended,
                     &mut step,
                 ));
             }
@@ -1129,11 +1161,19 @@ impl Rollout {
             .iter()
             .position(|executor_id| *executor_id == candidate.executor_id)
             .unwrap_or(self.line.len());
+        // A machine with work can begin its update only through the drain
+        // slot, so whoever holds that slot is what it waits on.
+        let draining = self
+            .drain
+            .as_ref()
+            .filter(|_| !candidate.is_empty())
+            .map(|turn| turn.name.clone());
         SelfUpdatePhase::Waiting {
             ahead: u32::try_from(place)
                 .unwrap_or(u32::MAX)
                 .saturating_add(u32::from(self.head.is_some())),
             updating,
+            draining,
         }
     }
 
@@ -1309,6 +1349,14 @@ impl Rollout {
                 } else {
                     (candidate.generation, candidate.snapshots_received)
                 };
+                // Who else waits for the drain slot. The head holds no work
+                // to bound, so only the drain is contended.
+                let contenders = if slot == Slot::Drain {
+                    self.drain_contenders(&turn.executor_id, candidates, artifacts)
+                } else {
+                    Vec::new()
+                };
+                let contended = !contenders.is_empty();
                 if slot == Slot::Head && !candidate.work.is_empty() {
                     // Work arrived after all: bound before the hold, or the
                     // next command for something resident. The head is for a
@@ -1323,6 +1371,7 @@ impl Rollout {
                         first_seen,
                         turn.residents_release_at_unix_ms,
                         now_unix_ms,
+                        contended,
                     );
                     if let Some(drain) = &self.drain {
                         step.transitions.push(transition(
@@ -1437,6 +1486,7 @@ impl Rollout {
                     first_seen,
                     turn.residents_release_at_unix_ms,
                     now_unix_ms,
+                    contended,
                 );
                 turn.announce(candidate, step);
                 // Only a busy drain has a scheduling overrun. An empty head
@@ -1454,7 +1504,7 @@ impl Rollout {
                     .iter()
                     .map(|item| {
                         let seen = first_seen.get(&item.key).copied().unwrap_or(now_unix_ms);
-                        (item, seen, item.hold(seen, now_unix_ms))
+                        (item, seen, item.hold(seen, now_unix_ms, contended))
                     })
                     .filter(|(_, _, hold)| now_unix_ms >= hold.deadline_unix_ms)
                     .min_by_key(|(_, _, hold)| hold.deadline_unix_ms);
@@ -1464,6 +1514,11 @@ impl Rollout {
                             "was expected to finish {} minutes ago, from its own learned duration of {} minutes",
                             now_unix_ms.saturating_sub(done) / 60_000,
                             item.expected_ms.unwrap_or_default() / 60_000,
+                        ),
+                        None if item.yields_to(contended) => format!(
+                            "has held the drain slot {} minutes with no learned duration and no progress sample while {} waited for it, so the slot is released",
+                            now_unix_ms.saturating_sub(seen) / 60_000,
+                            listed(&contenders)
                         ),
                         None => format!(
                             "has held the turn {} minutes without finishing",
@@ -1544,6 +1599,9 @@ impl Rollout {
                                 HashMap::new(),
                                 turn.residents_release_at_unix_ms,
                                 now_unix_ms,
+                                // Directed turns hold the head, which no
+                                // other machine's work contends for.
+                                false,
                             );
                             turn.announce(candidate, step);
                             return Some(turn);
@@ -1662,6 +1720,23 @@ impl Rollout {
             })
     }
 
+    /// Other due machines with work or residents, by name, that only the drain
+    /// slot can take: those `draining` holds back while it keeps that slot.
+    fn drain_contenders(
+        &self,
+        draining: &str,
+        candidates: &[Candidate],
+        artifacts: &HashMap<String, ArtifactBuild>,
+    ) -> Vec<String> {
+        candidates
+            .iter()
+            .filter(|candidate| candidate.executor_id != draining)
+            .filter(|candidate| !self.holds(&candidate.executor_id) && !candidate.is_empty())
+            .filter(|candidate| self.due(candidate, artifacts).is_some())
+            .map(|candidate| candidate.name.clone())
+            .collect()
+    }
+
     /// Every due machine but the head, in the order they would take it: the
     /// drained machine if it is empty, then the idle, then the draining
     /// machine if it still has work, then the busy, least busy first.
@@ -1722,12 +1797,14 @@ impl Candidate {
 }
 
 /// A machine's turn begins in `slot`: it is refused new work from now.
+#[allow(clippy::too_many_arguments)]
 fn begin(
     candidate: &Candidate,
     slot: Slot,
     target: &'static str,
     build_id: String,
     now_unix_ms: u64,
+    contended: bool,
     step: &mut Step,
 ) -> Turn {
     let residents_release_at_unix_ms = now_unix_ms + RESIDENT_NOTICE_MS;
@@ -1755,8 +1832,19 @@ fn begin(
                     describe_clock(residents_release_at_unix_ms)
                 )
             };
+            // Machines with nothing in flight still update ahead of it, but
+            // it holds the one drain slot, so other busy machines wait on it.
+            let bound = if candidate.work.iter().any(|item| item.expected_ms.is_none()) {
+                format!(
+                    "; work with no learned duration keeps the slot at most {} minutes, or {} while another machine with work waits",
+                    UNMEASURED_HOLD_MS / 60_000,
+                    CONTENDED_UNMEASURED_HOLD_MS / 60_000
+                )
+            } else {
+                String::new()
+            };
             format!(
-                "; it takes no new work{work}, and holds no other machine's update meanwhile{residents}"
+                "; it takes no new work{work}; machines with nothing in flight update ahead of it, while machines with work wait until it is directed or releases the drain slot{bound}{residents}"
             )
         }
     };
@@ -1793,6 +1881,7 @@ fn begin(
             HashMap::new(),
             residents_release_at_unix_ms,
             now_unix_ms,
+            contended,
         ),
     };
     turn.announce(candidate, step);
@@ -2049,6 +2138,7 @@ mod tests {
         SelfUpdatePhase::Waiting {
             ahead,
             updating: Some(updating.into()),
+            draining: None,
         }
     }
 
@@ -2351,7 +2441,15 @@ mod tests {
                 && transition.kind == TransitionKind::Abandoned
                 && transition.cause.contains("c is already draining")
         }));
-        assert_eq!(phase(&rollout, &fleet[0], &artifacts), waiting(2, "b"));
+        assert_eq!(
+            phase(&rollout, &fleet[0], &artifacts),
+            SelfUpdatePhase::Waiting {
+                ahead: 2,
+                updating: Some("b".into()),
+                draining: Some("c".into()),
+            },
+            "a has work, so it waits on c's drain slot"
+        );
 
         let mut rollout = Rollout::default();
         let mut alone = remote("a", "old");
@@ -2509,6 +2607,105 @@ mod tests {
             NOW + UNMEASURED_HOLD_MS,
         );
         assert_eq!(step.transitions[0].kind, TransitionKind::Deferred);
+    }
+
+    /// Evidence-free work keeps the single drain slot only the contended bound
+    /// while another busy machine waits: the drain is deferred, and the next
+    /// busy machine takes the slot on the same pass.
+    #[test]
+    fn an_unmeasured_drain_yields_the_slot_when_another_busy_machine_waits() {
+        let artifacts = serving("new");
+        let mut rollout = Rollout::default();
+        let mut fleet = vec![remote("a", "old"), remote("b", "old")];
+        fleet[0].work = vec![command(
+            "request r-1 (granted, no command running)",
+            NOW,
+            None,
+        )];
+        with_work(&mut fleet[1], 2);
+        let step = rollout.advance(&fleet, &artifacts, NOW);
+        assert_eq!(held(&step), ["id-a"], "a is least busy, so it drains");
+        let draining = step
+            .transitions
+            .iter()
+            .find(|transition| transition.executor_id == "id-a")
+            .unwrap();
+        assert!(
+            !draining.cause.contains("holds no other machine's update"),
+            "{}",
+            draining.cause
+        );
+        assert!(
+            draining.cause.contains("machines with work wait"),
+            "{}",
+            draining.cause
+        );
+        assert_eq!(
+            phase(&rollout, &fleet[1], &artifacts),
+            SelfUpdatePhase::Waiting {
+                ahead: 1,
+                updating: None,
+                draining: Some("a".into()),
+            },
+            "the draining machine is ahead of it in line"
+        );
+        let SelfUpdatePhase::Draining { holds, .. } = phase(&rollout, &fleet[0], &artifacts) else {
+            panic!("draining");
+        };
+        assert_eq!(
+            holds[0].deadline_unix_ms,
+            NOW + CONTENDED_UNMEASURED_HOLD_MS,
+            "the page shows the bound the overrun uses"
+        );
+
+        let step = rollout.advance(&fleet, &artifacts, NOW + CONTENDED_UNMEASURED_HOLD_MS - 1);
+        assert_eq!(held(&step), ["id-a"]);
+
+        let step = rollout.advance(&fleet, &artifacts, NOW + CONTENDED_UNMEASURED_HOLD_MS);
+        let deferred = step
+            .transitions
+            .iter()
+            .find(|transition| transition.executor_id == "id-a")
+            .unwrap();
+        assert_eq!(deferred.kind, TransitionKind::Deferred);
+        assert!(
+            deferred.cause.contains("while b waited"),
+            "{}",
+            deferred.cause
+        );
+        assert_eq!(held(&step), ["id-b"], "b takes the slot on the same pass");
+    }
+
+    /// Measured work, and unmeasured work with any progress sample (moving,
+    /// quiet past its bound, or an agent batch's zero bound), keep their own
+    /// bounds however many machines wait.
+    #[test]
+    fn contention_does_not_shorten_measured_or_sampled_work() {
+        let artifacts = serving("new");
+        for item in [
+            command("lane", NOW, Some(LANE_MS)),
+            sampled(
+                command("suite", NOW, None),
+                60_000,
+                REVIEW_BOUND_MS,
+                NOW + CONTENDED_UNMEASURED_HOLD_MS,
+            ),
+            sampled(
+                command("quiet", NOW, None),
+                REVIEW_BOUND_MS + 1,
+                REVIEW_BOUND_MS,
+                NOW,
+            ),
+            sampled(command("`bun run dev`", NOW, None), 0, 0, NOW),
+        ] {
+            let mut rollout = Rollout::default();
+            let mut fleet = vec![remote("a", "old"), remote("b", "old")];
+            fleet[0].work = vec![item];
+            with_work(&mut fleet[1], 2);
+            rollout.advance(&fleet, &artifacts, NOW);
+            let step = rollout.advance(&fleet, &artifacts, NOW + CONTENDED_UNMEASURED_HOLD_MS);
+            assert_eq!(held(&step), ["id-a"], "{:?}", step.transitions);
+        }
     }
 
     /// A service instance never finishes and any restart ends it, so it is

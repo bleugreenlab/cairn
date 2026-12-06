@@ -155,7 +155,9 @@ pub(crate) use dispatch::{
 pub use health::{evidence_context, SnapshotReceipt};
 #[cfg(test)]
 use health::{executor_link_status, held_request_key, EXECUTOR_LINK_STALE_AFTER_MS};
-use health::{join_runner_work, snapshot_work, EXECUTOR_TELEMETRY_STALE_AFTER_MS};
+use health::{
+    join_runner_work, retained_results, snapshot_work, EXECUTOR_TELEMETRY_STALE_AFTER_MS,
+};
 use listener::{EnrolledRemoteRecord, ExecutorListenerPublication};
 pub use listener::{
     ExecutorDisconnectOrigin, ExecutorHello, LinkRemediation, LinkStallBounds, LinkStallCause,
@@ -2147,16 +2149,16 @@ impl Fleet {
     ) -> Result<Vec<rollout::OwnerNotice>, String> {
         let _pass = self.self_update_runtime.pass.lock().unwrap();
         let artifacts = self.executor_artifact_builds.lock().unwrap().clone();
-        let mut candidates: Vec<rollout::Candidate> = self
+        let (mut candidates, retained): (Vec<rollout::Candidate>, Vec<_>) = self
             .lock_connections()
             .values()
             .filter(|entry| !entry.colocated)
             .map(|entry| {
                 let mut candidate = rollout_candidate(entry, now_unix_ms);
                 (candidate.work, candidate.services, candidate.residents) = snapshot_work(entry);
-                candidate
+                (candidate, retained_results(entry))
             })
-            .collect();
+            .unzip();
         let mut pending_residency: HashMap<String, Vec<String>> = HashMap::new();
         for (correlation_id, pending) in self.pending_residency.lock().unwrap().iter() {
             pending_residency
@@ -2164,7 +2166,7 @@ impl Fleet {
                 .or_default()
                 .push(correlation_id.clone());
         }
-        for candidate in &mut candidates {
+        for (candidate, retained) in candidates.iter_mut().zip(&retained) {
             let bound = self.queue.identities_bound_to(&candidate.executor_id);
             // A terminal result remains delivery debt until its durable
             // disposition authorizes ACK, even after the execution queue ends.
@@ -2174,6 +2176,9 @@ impl Fleet {
                     .into_iter()
                     .map(|(identity, _)| identity),
             );
+            // Unless the machine holds that result on disk: its restart
+            // replays it, so the debt survives the update and holds no drain.
+            bound.retain(|identity| !retained.contains(identity));
             join_runner_work(
                 &mut candidate.work,
                 &bound,

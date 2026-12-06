@@ -1276,25 +1276,76 @@ pub(super) fn snapshot_work(
             progress: progress(&request.request_id, &request.attempt_id),
         });
     }
+    // A result the machine holds on disk for the runner's acknowledgement is
+    // replayed after a restart, so it is not work the restart ends.
+    let retained = retained_results(entry);
     for granted in &snapshot.granted_attempts {
-        work.push(
-            match active.get(&(granted.request_id.as_str(), granted.attempt_id.as_str())) {
-                Some(command) => rollout::HeldWork {
-                    key: held_request_key(&granted.request_id, &granted.attempt_id),
-                    label: held_command_label(&command.command, command.owner.as_ref()),
-                    started_at_unix_ms: command.started_at_unix_ms,
-                    expected_ms: learned(command.learned_estimate.as_ref()),
-                    progress: progress(&granted.request_id, &granted.attempt_id),
-                },
-                None => rollout::HeldWork {
-                    key: held_request_key(&granted.request_id, &granted.attempt_id),
-                    label: format!("request {} (preparing its cell)", granted.request_id),
-                    started_at_unix_ms: None,
-                    expected_ms: None,
-                    progress: None,
-                },
-            },
-        );
+        let identity = (granted.request_id.clone(), granted.attempt_id.clone());
+        if retained.contains(&identity) {
+            continue;
+        }
+        let key = held_request_key(&granted.request_id, &granted.attempt_id);
+        if let Some(command) =
+            active.get(&(granted.request_id.as_str(), granted.attempt_id.as_str()))
+        {
+            work.push(rollout::HeldWork {
+                key,
+                label: held_command_label(&command.command, command.owner.as_ref()),
+                started_at_unix_ms: command.started_at_unix_ms,
+                expected_ms: learned(command.learned_estimate.as_ref()),
+                progress: progress(&granted.request_id, &granted.attempt_id),
+            });
+            continue;
+        }
+        // No command runs for it: say what the machine reports it doing,
+        // never a phase it did not report.
+        let same = |request_id: &str, attempt_id: &str| {
+            request_id == granted.request_id && attempt_id == granted.attempt_id
+        };
+        let (label, started_at_unix_ms) = if let Some(preparing) = snapshot
+            .preparing_requests
+            .iter()
+            .find(|p| same(&p.request_id, &p.attempt_id))
+        {
+            (
+                format!(
+                    "request {} (preparing its cell: {} since {})",
+                    granted.request_id,
+                    preparing.phase.describe(),
+                    cairn_common::executor_protocol::describe_clock(preparing.phase_since_unix_ms)
+                ),
+                Some(preparing.preparing_since_unix_ms),
+            )
+        } else if let Some(finishing) = snapshot
+            .finishing_requests
+            .iter()
+            .find(|f| same(&f.request_id, &f.attempt_id))
+        {
+            (
+                format!(
+                    "request {} (finishing: {} since {})",
+                    granted.request_id,
+                    finishing.phase.describe(),
+                    cairn_common::executor_protocol::describe_clock(finishing.phase_since_unix_ms)
+                ),
+                Some(finishing.commands_exited_at_unix_ms),
+            )
+        } else {
+            (
+                format!(
+                    "request {} (granted, no command running)",
+                    granted.request_id
+                ),
+                None,
+            )
+        };
+        work.push(rollout::HeldWork {
+            key,
+            label,
+            started_at_unix_ms,
+            expected_ms: None,
+            progress: None,
+        });
     }
     for queued in &snapshot.queued_requests {
         work.push(rollout::HeldWork {
@@ -1374,6 +1425,17 @@ pub(super) fn snapshot_work(
     services.dedup();
     residents.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.key.cmp(&b.key)));
     (work, services, residents)
+}
+
+/// The attempts whose results this machine holds on disk awaiting the
+/// runner's acknowledgement. An executor that predates the report names none.
+pub(super) fn retained_results(entry: &ExecutorConnectionState) -> HashSet<RequestIdentity> {
+    entry
+        .snapshot
+        .unacknowledged_results
+        .iter()
+        .map(|attempt| (attempt.request_id.clone(), attempt.attempt_id.clone()))
+        .collect()
 }
 
 /// The runner's own account joined to the machine's: work its queue binds to

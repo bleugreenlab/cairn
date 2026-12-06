@@ -1550,7 +1550,20 @@ fn render_self_update(
         ),
         SelfUpdatePhase::Waiting {
             ahead,
+            updating,
+            draining: Some(drain),
+        } => format!(
+            "update pending: {} ahead; {drain} holds the drain slot this machine needs for its work in flight{}",
+            machines(*ahead),
+            updating
+                .as_ref()
+                .map(|name| format!(", and {name} is updating now"))
+                .unwrap_or_default()
+        ),
+        SelfUpdatePhase::Waiting {
+            ahead,
             updating: Some(name),
+            draining: None,
         } => format!(
             "update pending: {} ahead, {name} updating now, since the fleet updates one machine at a time",
             machines(*ahead)
@@ -1558,10 +1571,12 @@ fn render_self_update(
         SelfUpdatePhase::Waiting {
             ahead: 0,
             updating: None,
+            draining: None,
         } => "update pending: next in line".to_string(),
         SelfUpdatePhase::Waiting {
             ahead,
             updating: None,
+            draining: None,
         } => format!(
             "update pending: {} ahead, none updating now",
             machines(*ahead)
@@ -2529,6 +2544,21 @@ pub(crate) fn render_executor_with_kills(
         "- Queued on this machine: {}\n",
         occupancy.queued_requests.len()
     ));
+    // Finished work the runner has not yet acknowledged. Kept apart from what
+    // runs: the machine holds each result on disk and replays it after a
+    // restart, so it neither runs nor holds an update.
+    if !occupancy.unacknowledged_results.is_empty() {
+        let requests: Vec<String> = occupancy
+            .unacknowledged_results
+            .iter()
+            .map(|attempt| format!("request {}", attempt.request_id))
+            .collect();
+        out.push_str(&format!(
+            "- Results awaiting the runner's acknowledgement: {} ({}); kept on disk across a restart, so they hold no update\n",
+            requests.len(),
+            requests.join(", ")
+        ));
+    }
     out.push_str(&format!(
         "- Resident processes: {}\n",
         occupancy

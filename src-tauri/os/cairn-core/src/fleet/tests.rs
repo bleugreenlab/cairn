@@ -10607,7 +10607,7 @@ fn a_build_skewed_remote_is_held_then_directed_over_its_link_once_empty() {
             since_unix_ms: NOW,
             holds,
             ..
-        } if holds[0].label == "request r (preparing its cell)"
+        } if holds[0].label == "request r (granted, no command running)"
     ));
     assert_eq!(
         inspected[0]
@@ -13016,6 +13016,45 @@ fn snapshot_work_carries_each_running_attempts_stall_window() {
         4,
         "r1's three attempts and r2's attempt must not share a suppression identity"
     );
+}
+
+/// A result the machine holds on disk for its acknowledgement survives the
+/// restart, so it is not drain work. A granted attempt with no command is
+/// named by the phase its machine reports, never assumed to be preparing.
+#[test]
+fn snapshot_work_skips_retained_results_and_names_a_granted_attempts_phase() {
+    use cairn_common::executor_protocol::{GrantedAttempt, PreparationPhase, PreparingCellRequest};
+
+    let (_, mut entry) = fleet_entry("remote-a", "linux", 0, &[]);
+    let granted = |request_id: &str| GrantedAttempt {
+        request_id: request_id.into(),
+        attempt_id: "a".into(),
+    };
+    let snapshot = Arc::make_mut(&mut entry.snapshot);
+    snapshot.granted_attempts = vec![granted("idle"), granted("preparing"), granted("retained")];
+    snapshot.unacknowledged_results = vec![granted("retained")];
+    snapshot.preparing_requests = vec![PreparingCellRequest {
+        request_id: "preparing".into(),
+        attempt_id: "a".into(),
+        command: String::new(),
+        cell_id: None,
+        phase: PreparationPhase::Repository,
+        detail: None,
+        preparing_since_unix_ms: 10,
+        phase_since_unix_ms: 20,
+    }];
+
+    let (work, _, _) = snapshot_work(&entry);
+    let labels: Vec<_> = work.iter().map(|item| item.label.as_str()).collect();
+    assert_eq!(labels.len(), 2, "{labels:?}");
+    assert_eq!(labels[0], "request idle (granted, no command running)");
+    assert!(
+        labels[1].starts_with(
+            "request preparing (preparing its cell: fetching repository objects since "
+        ),
+        "{labels:?}"
+    );
+    assert_eq!(work[1].started_at_unix_ms, Some(10));
 }
 
 /// A terminal, a REPL and a dev instance are residents the restart ends,

@@ -832,6 +832,165 @@ async fn a_refused_delivery_ends_the_request_instead_of_retrying_it() {
     assert_eq!(drive_passes_for_test(&id), 2);
 }
 
+/// `lane()` while its machine still holds the result: no consumer has taken it.
+fn running_lane() -> crate::storage::check_lane_adoptions::Claim {
+    crate::storage::check_lane_adoptions::Claim {
+        state: "running".into(),
+        stopped_at_ms: None,
+        evidence: None,
+        ..lane()
+    }
+}
+
+async fn claim_state(orch: &Orchestrator) -> String {
+    crate::storage::check_lane_adoptions::lookup(&orch.db.local, "physical", "attempt")
+        .await
+        .unwrap()
+        .unwrap()
+        .state
+}
+
+async fn consumer_of(
+    orch: &Orchestrator,
+    id: &str,
+) -> crate::storage::check_lane_adoptions::Waiter {
+    crate::storage::check_lane_adoptions::waiters(&orch.db.local, "physical", "attempt")
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|waiter| waiter.consumer_ref == id)
+        .unwrap()
+}
+
+/// A substrate failure (an interrupted object fetch) records under the request
+/// alone, never reaching the lane's recorder with its identity. The request's
+/// own consumer still takes that observation, so the lane settles and its
+/// machine is acknowledged instead of holding the attempt granted.
+#[tokio::test]
+async fn a_result_recorded_without_its_lane_identity_still_reaches_its_consumer() {
+    let (_root, orch) = super::super::tests::row_fixture().await;
+    let id = recorded_verifier(&orch, "unstamped-consumer").await;
+    let lane = running_lane();
+    let consumer = crate::storage::check_lane_adoptions::Waiter {
+        observation_id: None,
+        ..lane_consumer(&lane, &id, "running")
+    };
+    crate::storage::check_lane_adoptions::insert_grant(&orch.db.local, &lane, &[consumer])
+        .await
+        .unwrap();
+    drive_to_completion(&orch, &id).await;
+    let consumer = consumer_of(&orch, &id).await;
+    assert_eq!(consumer.state, "delivered");
+    assert_eq!(consumer.observation_id.as_deref(), Some("source"));
+    assert_eq!(claim_state(&orch).await, "recorded");
+    let c = context(&orch.db.local, &id).await.unwrap().unwrap();
+    assert_eq!(c.delivery_refused, None);
+}
+
+/// A refused delivery withdraws the request's consumer, so the lane is left
+/// with no adopter and settles rather than holding its machine's result.
+#[tokio::test]
+async fn a_refused_delivery_withdraws_its_lane_consumer() {
+    let (_root, orch) = super::super::tests::row_fixture().await;
+    let id = recorded_verifier(&orch, "refused-own-consumer").await;
+    let lane = running_lane();
+    let consumer = crate::storage::check_lane_adoptions::Waiter {
+        observation_id: Some("another-observation".into()),
+        ..lane_consumer(&lane, &id, "recorded")
+    };
+    crate::storage::check_lane_adoptions::insert_grant(&orch.db.local, &lane, &[consumer])
+        .await
+        .unwrap();
+    drive_to_completion(&orch, &id).await;
+    let refused = context(&orch.db.local, &id)
+        .await
+        .unwrap()
+        .unwrap()
+        .delivery_refused
+        .expect("the refusal is kept");
+    assert!(refused.contains("committed observation"), "{refused}");
+    let consumer = consumer_of(&orch, &id).await;
+    assert_eq!(consumer.state, "recorded_undelivered");
+    assert!(consumer.evidence.unwrap().contains("delivery was refused"));
+    assert_eq!(claim_state(&orch).await, "recorded");
+}
+
+/// A withdrawal commits its consumer's terminal state before it settles the
+/// physical claim. When that settlement fails, the driver retries the whole
+/// withdrawal rather than reading the terminal consumer as done, so the claim
+/// still settles and its machine can be acknowledged.
+#[tokio::test]
+async fn a_refused_requests_withdrawal_is_retried_until_its_lane_settles() {
+    let (_root, orch) = super::super::tests::row_fixture().await;
+    let id = recorded_verifier(&orch, "refused-settlement-retry").await;
+    let lane = running_lane();
+    let consumer = crate::storage::check_lane_adoptions::Waiter {
+        observation_id: Some("another-observation".into()),
+        ..lane_consumer(&lane, &id, "recorded")
+    };
+    crate::storage::check_lane_adoptions::insert_grant(&orch.db.local, &lane, &[consumer])
+        .await
+        .unwrap();
+    orch.db
+        .local
+        .execute_script("CREATE TRIGGER reject_physical_record BEFORE UPDATE OF state ON check_lane_adoptions WHEN NEW.state='recorded' BEGIN SELECT RAISE(ABORT,'reject physical record'); END;")
+        .await
+        .unwrap();
+    let mut settled = subscribe_settlements();
+    let driver = cairn_common::task::spawn({
+        let orch = orch.clone();
+        let id = id.clone();
+        async move { drive(&orch, orch.db.local.clone(), &id, None).await }
+    });
+    while drive_passes_for_test(&id) < 2 {
+        settled.changed().await.unwrap();
+    }
+    assert!(
+        !driver.is_finished(),
+        "a failed settlement ended the driver"
+    );
+    assert_eq!(consumer_of(&orch, &id).await.state, "recorded_undelivered");
+    assert_eq!(claim_state(&orch).await, "running");
+    orch.db
+        .local
+        .execute_script("DROP TRIGGER reject_physical_record;")
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(20), driver)
+        .await
+        .expect("the driver finishes once the settlement commits")
+        .unwrap();
+    assert_eq!(claim_state(&orch).await, "recorded");
+}
+
+/// A row already carrying a refusal whose consumer is still `running` (a
+/// refusal kept before refusals withdrew) releases its lane on the next pass.
+#[tokio::test]
+async fn an_already_refused_request_withdraws_its_running_consumer() {
+    let (_root, orch) = super::super::tests::row_fixture().await;
+    let id = recorded_verifier(&orch, "previously-refused").await;
+    checkpoint(
+        &orch.db.local,
+        &id,
+        "delivery_refused",
+        &"check consumer must have a committed observation before delivery",
+    )
+    .await
+    .unwrap();
+    let lane = running_lane();
+    let consumer = crate::storage::check_lane_adoptions::Waiter {
+        observation_id: None,
+        ..lane_consumer(&lane, &id, "running")
+    };
+    crate::storage::check_lane_adoptions::insert_grant(&orch.db.local, &lane, &[consumer])
+        .await
+        .unwrap();
+    drive_to_completion(&orch, &id).await;
+    let consumer = consumer_of(&orch, &id).await;
+    assert_eq!(consumer.state, "cancelled");
+    assert!(consumer.evidence.unwrap().contains("delivery was refused"));
+}
+
 /// An error a later pass may outlive (here, a context the store cannot read
 /// yet) is retried, its reason stored once, and the driver finishes on the
 /// pass that succeeds.

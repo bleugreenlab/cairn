@@ -1036,7 +1036,9 @@ async fn drive_inner(
 /// `lost`) has nothing left to take, and a delivery the fleet refuses can
 /// never succeed. Either ends this request's delivery for good; a refusal is
 /// kept as `delivery_refused`, so no later pass or boot delivers it again.
-/// Only a delivery that did not commit is returned for retry.
+/// A refused consumer is withdrawn, because a consumer left `running` keeps
+/// its lane adopted and the machine's result unacknowledged. Only a delivery
+/// or withdrawal that did not commit is returned for retry.
 async fn deliver_checkpointed(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -1048,8 +1050,13 @@ async fn deliver_checkpointed(
     let Some(identity) = c.returned.as_ref().and_then(|r| r.identity.as_ref()) else {
         return Ok(());
     };
-    if c.delivery_refused.is_some() {
-        return Ok(());
+    // Ahead of the terminal short-circuit: a withdrawal commits its consumer's
+    // terminal state before it settles the physical claim, so a pass whose
+    // settlement failed leaves a terminal consumer and an unsettled claim.
+    // Withdrawal is idempotent, and only repeating it finishes that claim
+    // and lets its machine be acknowledged.
+    if let Some(reason) = &c.delivery_refused {
+        return withdraw_refused(orch, identity, row, reason).await;
     }
     let consumer = orch
         .fleet
@@ -1065,6 +1072,27 @@ async fn deliver_checkpointed(
         return orch.fleet.withdraw_check_consumer(identity,&row.suite,"write",&row.id,
             "durable write result produced no accepted observation; its full result and delta remain on the request row").await;
     };
+    // A result that never reached the lane's recorder with its identity (a
+    // substrate failure such as an interrupted object fetch carries no
+    // publication) is recorded under the request alone, and its consumer is
+    // still `running`. The request's observation is that consumer's, so it
+    // commits it as the recorder would have before delivering.
+    if consumer
+        .as_deref()
+        .is_some_and(|state| matches!(state, "running" | "awaiting_adoption" | "joined"))
+    {
+        match orch
+            .fleet
+            .record_check_claim_observation(identity, &row.suite, observation)
+            .await
+        {
+            Ok(()) => {}
+            Err(ObservationWriteError::Transient(error)) => return Err(error),
+            Err(ObservationWriteError::Refused(reason)) => {
+                return refuse_delivery(orch, db, row, identity, observation, &reason).await;
+            }
+        }
+    }
     match orch
         .fleet
         .deliver_check_consumer(identity, &row.suite, "write", &row.id, observation)
@@ -1073,13 +1101,48 @@ async fn deliver_checkpointed(
         Ok(()) => Ok(()),
         Err(ObservationWriteError::Transient(error)) => Err(error),
         Err(ObservationWriteError::Refused(reason)) => {
-            log::warn!(
-                "write request {}: delivery of observation {observation} was refused: {reason}; the request keeps its answer and is not delivered again",
-                row.id
-            );
-            checkpoint(db, &row.id, "delivery_refused", &reason).await
+            refuse_delivery(orch, db, row, identity, observation, &reason).await
         }
     }
+}
+
+/// Keep a refusal as the request's final delivery outcome, then withdraw its
+/// consumer so the lane can settle and its machine be acknowledged.
+async fn refuse_delivery(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    row: &CheckRequestRow,
+    identity: &(String, String),
+    observation: &str,
+    reason: &str,
+) -> Result<(), String> {
+    log::warn!(
+        "write request {}: delivery of observation {observation} was refused: {reason}; the request keeps its answer, is not delivered again, and withdraws from lane {}",
+        row.id,
+        identity.0
+    );
+    checkpoint(db, &row.id, "delivery_refused", &reason).await?;
+    withdraw_refused(orch, identity, row, reason).await
+}
+
+async fn withdraw_refused(
+    orch: &Orchestrator,
+    identity: &(String, String),
+    row: &CheckRequestRow,
+    reason: &str,
+) -> Result<(), String> {
+    orch.fleet
+        .withdraw_check_consumer(
+            identity,
+            &row.suite,
+            "write",
+            &row.id,
+            &format!(
+                "check request {} keeps its answer, but its delivery was refused: {reason}",
+                row.id
+            ),
+        )
+        .await
 }
 
 static FINALIZERS: LazyLock<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =

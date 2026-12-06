@@ -10747,6 +10747,17 @@ pub struct LearnedResourceEstimate {
 /// dropped borrow, and inference retention offloaded through
 /// `blocking::spawn` instead of `spawn_blocking`. No frame, field or variant
 /// changes, and an older executor sends the same messages.
+///
+/// cairn/8300 does not move the number. A defaulted
+/// [`FleetSnapshot::unacknowledged_results`] names each granted attempt whose
+/// Result the executor holds durably until `ResultAck`; each stays in
+/// `granted_attempts`, so settlement reads the same account. The runner stops
+/// counting those attempts, and its own check claims for them, as work a
+/// self-update restart would end, since the executor replays a retained result
+/// after it restarts. [`SelfUpdatePhase::Waiting`] gains a defaulted `draining`,
+/// which only the runner's own surfaces read. What a runner gets wrong talking
+/// to an older executor: nothing new; that executor omits the field, and its
+/// retained results hold a drain as they did. An older runner ignores it.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 190;
 
 /// The version `build.rs` derived from the paragraphs above
@@ -19189,6 +19200,12 @@ pub struct FleetSnapshot {
     /// and from `recentCompletions` did not survive the process that ran it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub granted_attempts: Vec<GrantedAttempt>,
+    /// Each granted attempt whose `Result` this executor holds durably until
+    /// the runner's `ResultAck`. Each stays in `granted_attempts` too, so the
+    /// settlement account is unchanged. A restart of this executor replays
+    /// such a result rather than losing it, so it is not work a restart ends.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unacknowledged_results: Vec<GrantedAttempt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resident_occupancy: Option<ResidentOccupancyEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -23501,6 +23518,10 @@ pub enum SelfUpdatePhase {
         /// The machine updating now, if any.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         updating: Option<String>,
+        /// The machine holding the drain slot, when this one has work in
+        /// flight and so can only begin its update through that slot.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        draining: Option<String>,
     },
     /// Emptying for its update. The runner refuses new work until it is empty
     /// and directs the update, or releases the busy drain to await settlement.
@@ -34335,6 +34356,7 @@ mod tests {
             fleet: FleetSnapshot {
                 finishing_requests: Vec::new(),
                 preparing_requests: Vec::new(),
+                unacknowledged_results: Vec::new(),
                 cells: vec![cell, branched, detached, service],
                 queued_requests: vec![QueuedCellRequest {
                     command_resource_identity: None,
