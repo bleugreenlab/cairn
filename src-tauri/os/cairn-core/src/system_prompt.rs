@@ -93,7 +93,7 @@ fn resource_mutation_reference() -> String {
                 .required
                 .iter()
                 .chain(spec.optional.iter())
-                .any(|k| matches!(k.ty, KeyType::Array | KeyType::Object));
+                .any(|k| matches!(k.ty, KeyType::Array(_) | KeyType::Object));
             if nests {
                 out.push_str(&format!("    e.g. {}\n", spec.example));
             }

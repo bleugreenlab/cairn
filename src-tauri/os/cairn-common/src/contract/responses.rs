@@ -14,19 +14,26 @@ const PROMPT: KeySpec = KeySpec::new(
 );
 const MODELS: KeySpec = KeySpec::new(
     "models",
-    KeyType::Array,
+    KeyType::Array(&KeyType::Str),
     "the allotment the response completes within: pool ids and provider/model pairs, e.g. [sm] or [openrouter/qwen3]; omitted means the workspace default",
 );
 const OPTIONS: KeySpec = KeySpec::new("options", KeyType::Object, "per-call completion options");
-const VARIABLES: KeySpec = KeySpec::new("variables", KeyType::Array, "declared template variables");
+const VARIABLES: KeySpec = KeySpec::new(
+    "variables",
+    KeyType::Array(&KeyType::Object),
+    "declared template variables",
+);
 const OUTPUT: KeySpec = KeySpec::new(
     "output",
     KeyType::Any,
     "text, a preset schema name, or an inline JSON Schema",
 );
 const TIMEOUT: KeySpec = KeySpec::new("timeout", KeyType::Str, "completion timeout");
-const EXAMPLES: KeySpec =
-    KeySpec::new("examples", KeyType::Array, "few-shot input/output examples");
+const EXAMPLES: KeySpec = KeySpec::new(
+    "examples",
+    KeyType::Array(&KeyType::Object),
+    "few-shot input/output examples",
+);
 const NONE: &[MutationSpec] = &[];
 
 const fn collection(kind: ResourceKind, uri: &'static str, name: &'static str) -> ResourceContract {

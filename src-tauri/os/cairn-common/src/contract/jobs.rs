@@ -48,7 +48,7 @@ const FILE_CHECK_REQUEST: MutationSpec = MutationSpec {
     required: &[],
     optional: &[
         KeySpec::new("suite", KeyType::Str, "one configured suite"),
-        KeySpec::new("suites", KeyType::Array, "several configured suites, one request each"),
+        KeySpec::new("suites", KeyType::Array(&KeyType::Str), "several configured suites, one request each"),
         KeySpec::new(
             "revision",
             KeyType::Str,
@@ -197,7 +197,7 @@ pub(crate) const NODE_TASKS_CONTRACT: ResourceContract =
                 KeySpec::new("prompt", KeyType::Str, ""),
                 KeySpec::new(
                     "models",
-                    KeyType::Array,
+                    KeyType::Array(&KeyType::Str),
                     "the allotment the task selects its model within, replacing its agent's: pool ids and provider/model pairs, e.g. [lg] or [claude/opus]; defaults to the agent's",
                 ),
                 KeySpec::new(
@@ -247,7 +247,7 @@ pub(crate) const NODE_CALLS_CONTRACT: ResourceContract = ResourceContract {
             ),
             KeySpec::new(
                 "models",
-                KeyType::Array,
+                KeyType::Array(&KeyType::Str),
                 "the allotment the call selects its model within, replacing its agent's: pool ids and provider/model pairs, e.g. [sm] or [claude/haiku]; defaults to the agent's",
             ),
             KeySpec::new("label", KeyType::Str, "durable workflow tag"),
@@ -305,7 +305,7 @@ pub(crate) const NODE_QUESTIONS_CONTRACT: ResourceContract =
                 ),
                 KeySpec::new(
                     "moot_when",
-                    KeyType::Array,
+                    KeyType::Array(&KeyType::Object),
                     "gate clauses in the after: vocabulary (AND); when all come true the question closes itself as moot and you are told, e.g. [{fact:\"pr_state\",issue:\"cairn://p/PROJECT/N\",state:\"merged\"}]",
                 ),
             ],

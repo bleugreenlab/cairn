@@ -105,7 +105,7 @@ const MODELS_DECIDE_INPUT: KeySpec =
 
 const MODELS_DECIDE_QUESTIONS: KeySpec = KeySpec::new(
     "questions",
-    KeyType::Array,
+    KeyType::Array(&KeyType::Object),
     "[{name, instructions, type}] — type choice (with options:[{value, description?}], 1-255) | predicate (yes or no) | score (with levels:[{label, description?}], 2-10, lowest first); names unique, letters, digits, _ and -",
 );
 
@@ -135,7 +135,7 @@ const MODELS_EMBED_MODEL: KeySpec = KeySpec::new(
 
 const MODELS_EMBED_INPUT: KeySpec = KeySpec::new(
     "input",
-    KeyType::Array,
+    KeyType::Array(&KeyType::Str),
     "[string] — the texts to embed, none empty; one vector comes back per text, in order",
 );
 
@@ -177,7 +177,7 @@ const MODELS_COMPLETE_PROMPT: KeySpec = KeySpec::new(
 
 const MODELS_COMPLETE_MESSAGES: KeySpec = KeySpec::new(
     "messages",
-    KeyType::Array,
+    KeyType::Array(&KeyType::Object),
     "[{role: user|assistant, content}] — the conversation so far, ending with a user message; give this or `prompt`, not both",
 );
 
@@ -243,7 +243,7 @@ const MODELS_IMAGE_ORIENTATION: KeySpec =
 
 const MODELS_IMAGE_REFERENCES: KeySpec = KeySpec::new(
     "references",
-    KeyType::Array,
+    KeyType::Array(&KeyType::Object),
     "[{image: cairn://p/PROJECT/ISSUE/images/N, label?}] — stored images to draw from, in this run's project",
 );
 
@@ -613,7 +613,7 @@ const MODELS_CLIENT_CORRESPOND: KeySpec = KeySpec::new(
 );
 const MODELS_CLIENT_IMPORT: KeySpec = KeySpec::new(
     "import",
-    KeyType::Array,
+    KeyType::Array(&KeyType::Object),
     "[{name, keyHash, remote?}]: clients whose existing keys are kept by hash (lowercase hex SHA-256 of the key, bgllm's scheme), all or none",
 );
 const MODELS_CLIENT_ORIGIN: KeySpec = KeySpec::new(

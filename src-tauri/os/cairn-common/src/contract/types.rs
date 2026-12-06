@@ -83,14 +83,18 @@ pub fn payload_keys_are_schema_resolved(kind: ResourceKind) -> bool {
     )
 }
 
-/// Rough JSON type of a payload key, for documentation in rejections/affordances.
+/// Rough JSON type of a payload key, for documentation in rejections/affordances
+/// and for checking a value before the payload-key normalizer moves it onto a
+/// key whose spelling it nearly matches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyType {
     Str,
     Bool,
     Int,
     Float,
-    Array,
+    /// An array whose elements are of the given type; `Any` when elements
+    /// legitimately take more than one shape.
+    Array(&'static KeyType),
     Object,
     Any,
 }
@@ -102,10 +106,80 @@ impl KeyType {
             KeyType::Bool => "bool",
             KeyType::Int => "int",
             KeyType::Float => "float",
-            KeyType::Array => "array",
+            KeyType::Array(_) => "array",
             KeyType::Object => "object",
             KeyType::Any => "any JSON value",
         }
+    }
+
+    /// Whether `value`'s JSON type is this type. Only the outer type is
+    /// checked: an array's elements are the handler's to validate. `null`
+    /// fits every type, because a patch clears a key by sending it.
+    pub fn admits(self, value: &serde_json::Value) -> bool {
+        use serde_json::Value;
+        match (self, value) {
+            (_, Value::Null) | (KeyType::Any, _) => true,
+            (KeyType::Str, Value::String(_)) | (KeyType::Bool, Value::Bool(_)) => true,
+            (KeyType::Int, Value::Number(n)) => n.is_i64() || n.is_u64(),
+            (KeyType::Float, Value::Number(_)) => true,
+            (KeyType::Array(_), Value::Array(_)) | (KeyType::Object, Value::Object(_)) => true,
+            _ => false,
+        }
+    }
+
+    /// The scalar element type when this is an array of one scalar type, the
+    /// shape in which a lone scalar can mean exactly a one-element array.
+    pub fn scalar_items(self) -> Option<KeyType> {
+        match self {
+            KeyType::Array(item) if item.is_scalar() => Some(*item),
+            _ => None,
+        }
+    }
+
+    fn is_scalar(self) -> bool {
+        matches!(
+            self,
+            KeyType::Str | KeyType::Bool | KeyType::Int | KeyType::Float
+        )
+    }
+
+    /// The type as a phrase that completes "which takes ...".
+    pub fn describe(self) -> String {
+        match self {
+            KeyType::Str => "a string".into(),
+            KeyType::Bool => "a boolean".into(),
+            KeyType::Int => "an integer".into(),
+            KeyType::Float => "a number".into(),
+            KeyType::Object => "an object".into(),
+            KeyType::Any => "any JSON value".into(),
+            KeyType::Array(KeyType::Any) => "an array".into(),
+            KeyType::Array(item) => format!("an array of {}", item.plural()),
+        }
+    }
+
+    fn plural(self) -> &'static str {
+        match self {
+            KeyType::Str => "strings",
+            KeyType::Bool => "booleans",
+            KeyType::Int => "integers",
+            KeyType::Float => "numbers",
+            KeyType::Array(_) => "arrays",
+            KeyType::Object => "objects",
+            KeyType::Any => "values",
+        }
+    }
+}
+
+/// The JSON type of a value as a phrase that completes "you sent ...".
+pub fn describe_value(value: &serde_json::Value) -> &'static str {
+    use serde_json::Value;
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
     }
 }
 

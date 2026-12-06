@@ -2437,7 +2437,7 @@ fn dummy_value(ty: cairn_common::contract::KeyType) -> serde_json::Value {
         KeyType::Bool => serde_json::json!(true),
         KeyType::Int => serde_json::json!(1),
         KeyType::Float => serde_json::json!(1.0),
-        KeyType::Array => serde_json::json!([]),
+        KeyType::Array(_) => serde_json::json!([]),
         KeyType::Object => serde_json::json!({}),
         KeyType::Any => serde_json::Value::Null,
     }

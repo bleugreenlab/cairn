@@ -150,7 +150,7 @@ pub(crate) const THREAD_DB_CONTRACT: ResourceContract = ResourceContract {
     mutations: &[MutationSpec {
         mode: ChangeMode::Patch,
         required: &[KeySpec::new("sql", KeyType::Str, "one or more statements, ; separated (DDL + DML)")],
-        optional: &[KeySpec::new("params", KeyType::Array, "bound values: one flat array for a single statement, or one inner array per statement")],
+        optional: &[KeySpec::new("params", KeyType::Array(&KeyType::Any), "bound values: one flat array for a single statement, or one inner array per statement")],
         label: "execute SQL against this thread's store",
         example: r#"write({changes:[{target:"cairn:~/db",mode:"patch",payload:{sql:"CREATE TABLE notes(body TEXT); INSERT INTO notes(body) VALUES(?)",params:[[],["durable context"]]}}]})"#,
     }],
@@ -452,7 +452,7 @@ pub(crate) const ISSUE_EXECUTION_CONTRACT: ResourceContract =
             mode: ChangeMode::Patch,
             required: &[KeySpec::new(
                 "after",
-                KeyType::Array,
+                KeyType::Array(&KeyType::Object),
                 "full replacement list of a HELD execution's gate clauses; a kept clause keeps its evidence, and [] starts it now. On a queued execution none of whose nodes has launched, a non-empty list holds it again on those gates: it leaves the run queue, keeps its execution number, and the acting principal is recorded (only its filing node/thread, its issue's actual parent thread, or the verified operator may do this). Refused once any node has launched",
             )],
             optional: &[],

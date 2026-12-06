@@ -16,7 +16,7 @@ const CAMP_MEMBER: KeySpec = KeySpec::new(
 );
 const CAMP_MEMBERS: KeySpec = KeySpec::new(
     "members",
-    KeyType::Array,
+    KeyType::Array(&KeyType::Str),
     "the camp's other first members: canonical thread URIs of this project, or `operator`",
 );
 const CAMP_STATUS: KeySpec = KeySpec::new(

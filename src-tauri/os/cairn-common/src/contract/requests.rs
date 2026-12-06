@@ -31,7 +31,7 @@ pub(crate) const REQUESTS_CONTRACT: ResourceContract = ResourceContract {
             KeySpec::new("executor", KeyType::Str, "fenced_command: executor public name; default the operator's desktop machine"),
             KeySpec::new("declared", KeyType::Str, "fenced_command: a project-declared approved command by name, instead of command"),
             KeySpec::new("params", KeyType::Object, "fenced_command: the declared command's params by name"),
-            KeySpec::new("waiting", KeyType::Array, "canonical issue or thread URIs; defaults to your issue or thread"),
+            KeySpec::new("waiting", KeyType::Array(&KeyType::Str), "canonical issue or thread URIs; defaults to your issue or thread"),
             KeySpec::new("wait", KeyType::Bool, "whether this call holds for the outcome; default true for fenced_command"),
             KeySpec::new("target", KeyType::Str, "rebuild and lift_drain only: kind-specific target"),
             KeySpec::new("requirements", KeyType::Object, "{commits:[...]} for rebuild"),

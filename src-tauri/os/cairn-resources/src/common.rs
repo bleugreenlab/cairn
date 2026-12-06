@@ -360,7 +360,7 @@ fn schema_type_label(json_type: &str) -> &'static str {
         "string" => KeyType::Str.as_str(),
         "boolean" => KeyType::Bool.as_str(),
         "number" | "integer" => KeyType::Int.as_str(),
-        "array" => KeyType::Array.as_str(),
+        "array" => KeyType::Array(&KeyType::Any).as_str(),
         "object" => KeyType::Object.as_str(),
         _ => KeyType::Str.as_str(),
     }

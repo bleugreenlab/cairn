@@ -2,7 +2,7 @@
 
 use crate::mcp::types::{ChangeItem, ChangeMode};
 use cairn_common::adjustment::Adjustment;
-use cairn_common::contract::{contract_for, MutationSpec};
+use cairn_common::contract::{contract_for, describe_value, KeyType, MutationSpec};
 use cairn_uri::ResourceKind;
 
 /// Keys a mutation no longer reads but still accepts, unadvertised, because
@@ -76,18 +76,61 @@ pub fn nearest_payload_key(
     (cairn_common::adjustment::unique_nearest(key, &rivals) == Some(nearest)).then_some(*canonical)
 }
 
+/// Map each key the payload does not define onto the one declared key it can
+/// only mean, and report every mapping. A refusal carries the `Adjusted:` lines
+/// made before it, so the caller sees what was done to its input.
 pub fn normalize_payload_keys(
     index: usize,
     item: &mut ChangeItem,
     kind: ResourceKind,
 ) -> Result<Vec<Adjustment>, String> {
+    let mut adjustments = Vec::new();
+    match normalize_into(index, item, kind, &mut adjustments) {
+        Ok(()) => Ok(adjustments),
+        Err(error) => Err(cairn_common::adjustment::with_summary(error, &adjustments)),
+    }
+}
+
+/// How a value fits the declared key a misspelling of it was mapped onto.
+enum Fit {
+    Fits,
+    /// A lone scalar for an array of that scalar: a one-element array.
+    OneElement,
+    Mismatch(KeyType),
+}
+
+fn fit_to_key(value: &serde_json::Value, key: &str, specs: &[&'static MutationSpec]) -> Fit {
+    let declared: Vec<KeyType> = specs
+        .iter()
+        .flat_map(|s| s.required.iter().chain(s.optional.iter()))
+        .filter(|spec| spec.key == key)
+        .map(|spec| spec.ty)
+        .collect();
+    if declared.iter().any(|ty| ty.admits(value)) {
+        Fit::Fits
+    } else if declared
+        .iter()
+        .filter_map(|ty| ty.scalar_items())
+        .any(|item| item.admits(value))
+    {
+        Fit::OneElement
+    } else {
+        Fit::Mismatch(declared[0])
+    }
+}
+
+fn normalize_into(
+    index: usize,
+    item: &mut ChangeItem,
+    kind: ResourceKind,
+    adjustments: &mut Vec<Adjustment>,
+) -> Result<(), String> {
     let specs = candidate_specs(kind, item.mode);
     if specs.is_empty() || cairn_common::contract::payload_keys_are_schema_resolved(kind) {
-        return Ok(Vec::new());
+        return Ok(());
     }
-    let mut adjustments = Vec::new();
     let Some(payload) = item.payload.as_mut() else {
-        return Ok(adjustments);
+        return Ok(());
     };
     let location = format!("changes[{index}].payload");
     if matches!(
@@ -100,7 +143,7 @@ pub fn normalize_payload_keys(
             ChangeMode::Patch
         )
     ) {
-        strip_retired_agent_keys(payload, &location, &mut adjustments);
+        strip_retired_agent_keys(payload, &location, adjustments);
     }
     if item.mode == ChangeMode::Append
         && matches!(
@@ -108,10 +151,10 @@ pub fn normalize_payload_keys(
             ResourceKind::NodeQuestions | ResourceKind::TaskQuestions
         )
     {
-        normalize_question_shape(payload, &location, &mut adjustments)?;
+        normalize_question_shape(payload, &location, adjustments)?;
     }
     let Some(map) = payload.as_object_mut() else {
-        return Ok(adjustments);
+        return Ok(());
     };
     let mut known: Vec<&str> = specs
         .iter()
@@ -180,13 +223,34 @@ pub fn normalize_payload_keys(
                     }) =>
             {
                 let value = map.remove(&key).expect("key exists");
-                map.insert(meant.to_string(), value);
-                adjustments.push(Adjustment::new(
-                    format!("{location}.{key}"),
-                    format!("`{key}`"),
-                    format!("`{meant}`"),
-                    "unique nearest payload key",
-                ));
+                match fit_to_key(&value, meant, &specs) {
+                    Fit::Fits => {
+                        map.insert(meant.to_string(), value);
+                        adjustments.push(Adjustment::new(
+                            format!("{location}.{key}"),
+                            format!("`{key}`"),
+                            format!("`{meant}`"),
+                            "unique nearest payload key",
+                        ));
+                    }
+                    Fit::OneElement => {
+                        map.insert(meant.to_string(), serde_json::Value::Array(vec![value]));
+                        adjustments.push(Adjustment::new(
+                            format!("{location}.{key}"),
+                            format!("`{key}`, one value"),
+                            format!("`{meant}`, a one-element array"),
+                            "unique nearest payload key; a lone value for a list of such values is a list of one",
+                        ));
+                    }
+                    Fit::Mismatch(ty) => {
+                        errors.push(format!(
+                            "`{key}` is not a key here; the nearest is `{meant}`, which takes {}, and you sent {}",
+                            ty.describe(),
+                            describe_value(&value)
+                        ));
+                        map.insert(key, value);
+                    }
+                }
             }
             Some(meant) => errors.push(format!(
                 "`{key}` collides with `{meant}`; send only one value"
@@ -211,12 +275,12 @@ pub fn normalize_payload_keys(
                     strip_retired_agent_keys(
                         agent,
                         &format!("{location}{}.{name}", path.replace('/', ".")),
-                        &mut adjustments,
+                        adjustments,
                     );
                 }
             }
         }
-        Ok(adjustments)
+        Ok(())
     } else {
         Err(format!("Unknown payload key(s) at {location}: {}. Accepted keys: {}. Example: {} Nothing was applied.",
             errors.join(", "), known.join(", "), specs[0].example))
@@ -320,4 +384,89 @@ pub fn candidate_specs(kind: ResourceKind, mode: ChangeMode) -> Vec<&'static Mut
                 .collect()
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn normalize(
+        kind: ResourceKind,
+        mode: ChangeMode,
+        payload: serde_json::Value,
+    ) -> (Result<Vec<Adjustment>, String>, serde_json::Value) {
+        let mut item = ChangeItem {
+            target: String::new(),
+            mode,
+            payload: Some(payload),
+        };
+        let outcome = normalize_payload_keys(0, &mut item, kind);
+        (outcome, item.payload.unwrap())
+    }
+
+    #[test]
+    fn a_string_under_a_misspelled_array_of_objects_key_is_refused_naming_both() {
+        let (outcome, _) = normalize(
+            ResourceKind::JobTodos,
+            ChangeMode::Append,
+            json!({"todo": "buy milk"}),
+        );
+        let error = outcome.unwrap_err();
+        assert!(
+            error.contains(
+                "`todo` is not a key here; the nearest is `todos`, which takes an array of objects, and you sent a string"
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_scalar_under_the_singular_of_an_array_of_scalars_key_is_a_one_element_array() {
+        let (outcome, payload) = normalize(
+            ResourceKind::Issue,
+            ChangeMode::Patch,
+            json!({"label": "bug"}),
+        );
+        let adjustments = outcome.unwrap();
+        assert_eq!(payload, json!({"labels": ["bug"]}));
+        assert_eq!(
+            cairn_common::adjustment::render(&adjustments),
+            "Adjusted: `changes[0].payload.label` `label`, one value \u{2192} `labels`, a one-element array (unique nearest payload key; a lone value for a list of such values is a list of one)."
+        );
+    }
+
+    #[test]
+    fn a_refusal_after_a_mapping_carries_the_mapping() {
+        let (outcome, _) = normalize(
+            ResourceKind::Issue,
+            ChangeMode::Patch,
+            json!({"statuss": "closed", "zzqx": 1}),
+        );
+        let error = outcome.unwrap_err();
+        assert!(error.contains("`zzqx` has no known meaning"), "{error}");
+        assert!(
+            error.contains("Adjusted: `changes[0].payload.statuss` `statuss` \u{2192} `status`"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_same_type_spelling_correction_is_unchanged() {
+        let (outcome, payload) = normalize(
+            ResourceKind::Issue,
+            ChangeMode::Patch,
+            json!({"statuss": "closed"}),
+        );
+        assert_eq!(
+            outcome.unwrap(),
+            vec![Adjustment::new(
+                "changes[0].payload.statuss",
+                "`statuss`",
+                "`status`",
+                "unique nearest payload key",
+            )]
+        );
+        assert_eq!(payload, json!({"status": "closed"}));
+    }
 }

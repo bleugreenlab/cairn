@@ -72,7 +72,7 @@ pub(crate) const MESSAGE_URGENCY: KeySpec = KeySpec::new(
 );
 pub(crate) const MESSAGE_CC: KeySpec = KeySpec::new(
     "cc",
-    KeyType::Array,
+    KeyType::Array(&KeyType::Str),
     "more recipients of this one message: node, task or thread addresses (or their /messages). Each is woken on its own, under its own mutes, and sees the others; a reply reaches only the address it names. Any bad entry refuses the whole send",
 );
 pub(crate) const PROGRESS_KIND: KeySpec = KeySpec::new("kind", KeyType::Str, "phase | log");
@@ -138,7 +138,7 @@ pub(crate) const REPL_INTERPRETER: KeySpec = KeySpec::new(
 );
 pub(crate) const REPL_DEPS: KeySpec = KeySpec::new(
     "deps",
-    KeyType::Array,
+    KeyType::Array(&KeyType::Str),
     "python-only: package names preloaded via uv (uv run --with)",
 );
 /// The selector a terminal or REPL create takes: `run`'s own, under the same
@@ -263,7 +263,7 @@ pub(crate) const BROWSER_HANDLE: KeySpec = KeySpec::with_aliases(
 );
 pub(crate) const BROWSER_KINDS: KeySpec = KeySpec::new(
     "kinds",
-    KeyType::Array,
+    KeyType::Array(&KeyType::Str),
     "data buckets for clearData: cookies|cache|storage (default cookies+cache); clears the live webview's persistent website data",
 );
 pub(crate) const DESCRIPTION: KeySpec = KeySpec::new("description", KeyType::Str, "");
@@ -303,7 +303,7 @@ pub(crate) const EXECUTION: KeySpec = KeySpec::new(
 /// described once.
 pub(crate) const AFTER_GATES: KeySpec = KeySpec::new(
     "after",
-    KeyType::Array,
+    KeyType::Array(&KeyType::Object),
     "gate clause OBJECTS (never prose); the execution is filed HELD — no jobs, no slot — and starts by itself, exactly once, when every clause is satisfied. Facts: {fact:\"issue_resolution\",issue:URI,resolution?:\"merged\"|\"closed\"|\"done\"} (done: a report-ending issue's success; `merged` naming such an issue is filed as done, with an Adjusted line) · {fact:\"pr_state\",issue:URI,state?:\"open\"|\"merged\"|\"closed\"} · {fact:\"artifact_confirmed\",issue:URI,artifact?:TYPE} · {fact:\"check_verdict\",check:NAME,issue:URI,verdict?:\"passed\"|\"failed\"} · {fact:\"clock\",notBefore:RFC3339} · {fact:\"tenet_verdict\",tenet:\"cairn://p/PROJECT/tenets/N\",outcome:\"answered\"|\"ratified\"} (the operator's verdict on a tenet proposed through cairn://p/PROJECT/tenets; the only way to hold a filing on one). Request gates use {fact:\"request\",request:\"cairn://requests/N\",outcome:\"accepted\"|\"done\"}: both fields mandatory and scalar, always read from the private DB of this install even for team work. Accepted means historical acceptance membership; done means successful fulfillment, never merely a finished failed attempt. Other optional fields mean any when omitted, and an array means any of. A clause that can never come true leaves the execution held and wakes its filer; a wait cycle across issues is refused",
 );
 /// Ad-hoc launch deltas, shared verbatim by the executions-collection append and
@@ -318,7 +318,7 @@ pub(crate) const PARENT: KeySpec = KeySpec::new(
     KeyType::Str,
     "canonical issue URI (cairn://p/PROJECT/N) or thread URI (cairn://p/PROJECT/thread-name) of the parent: an issue parent also confers branch ancestry (the child branches from / PRs into it), a thread parent routes attention only; defaults to the thread the creating agent is acting for, and to unparented outside a thread",
 );
-pub(crate) const TODOS: KeySpec = KeySpec::new("todos", KeyType::Array, "");
+pub(crate) const TODOS: KeySpec = KeySpec::new("todos", KeyType::Array(&KeyType::Object), "");
 pub(crate) const CONFIRMED: KeySpec = KeySpec::new(
     "confirmed",
     KeyType::Bool,
@@ -421,7 +421,7 @@ pub(crate) const REBASE_CATCH_UP_MODE: KeySpec = KeySpec::new(
 );
 pub(crate) const REBASE_REVIEW_PATHS: KeySpec = KeySpec::new(
     "review_paths",
-    KeyType::Array,
+    KeyType::Array(&KeyType::Str),
     "catch-up-mode merge only: path globs (`*` within a directory, `**` across, a trailing `/` for a whole directory) whose base-side changes the owner must review before the branch lands",
 );
 pub(crate) const REBASE_REVIEWED_THROUGH: KeySpec = KeySpec::new(
@@ -439,7 +439,7 @@ pub(crate) const REBASE_FINGERPRINT: KeySpec = KeySpec::new(
     KeyType::Str,
     "the session fingerprint you read; a request naming a stale one is refused with a fresh diagnostic",
 );
-pub(crate) const UPDATES: KeySpec = KeySpec::new("updates", KeyType::Array, "");
+pub(crate) const UPDATES: KeySpec = KeySpec::new("updates", KeyType::Array(&KeyType::Object), "");
 pub(crate) const SKILL_NAME: KeySpec = KeySpec::new("name", KeyType::Str, "");
 
 /// Dedicated to the pack member: `install` materializes an available pack,
@@ -467,7 +467,7 @@ pub(crate) const PACK_ITEM_ID: KeySpec = KeySpec::new(
 pub(crate) const SKILL_PROMPT: KeySpec = KeySpec::new("prompt", KeyType::Str, "SKILL.md body");
 pub(crate) const SKILL_ALLOWED_TOOLS: KeySpec = KeySpec::new(
     "allowedTools",
-    KeyType::Array,
+    KeyType::Array(&KeyType::Str),
     "tool names this skill is allowed to use; empty clears the restriction",
 );
 pub(crate) const SKILL_SOURCE_ISSUE: KeySpec = KeySpec::new(
@@ -499,7 +499,7 @@ pub(crate) const LABEL_COLOR: KeySpec = KeySpec::new(
 );
 pub(crate) const LABELS: KeySpec = KeySpec::new(
     "labels",
-    KeyType::Array,
+    KeyType::Array(&KeyType::Str),
     "full replacement label refs by name or slug; a name the workspace vocabulary lacks is created",
 );
 pub(crate) const SUBAGENT_TYPE: KeySpec = KeySpec::with_aliases(
@@ -513,7 +513,7 @@ pub(crate) const TASK_DESCRIPTION: KeySpec = KeySpec::new(
     KeyType::Str,
     "short title for what this task is",
 );
-pub(crate) const QUESTIONS: KeySpec = KeySpec::new("questions", KeyType::Array, "canonical nested form; a single flat question string with options, multiSelect and header is also accepted; string options become {label} with Adjusted");
+pub(crate) const QUESTIONS: KeySpec = KeySpec::new("questions", KeyType::Array(&KeyType::Object), "canonical nested form; a single flat question string with options, multiSelect and header is also accepted; string options become {label} with Adjusted");
 pub(crate) const ANSWER: KeySpec = KeySpec::new(
     "answer",
     KeyType::Any,
@@ -560,7 +560,7 @@ pub(crate) const PERMISSION_MESSAGE: KeySpec = KeySpec::new(
 );
 pub(crate) const ANSWERS: KeySpec = KeySpec::new(
     "answers",
-    KeyType::Array,
+    KeyType::Array(&KeyType::Any),
     "indexed answers for one or more questions; each item is {index(int), selection(str option label) | selections(array of labels, for multiSelect), text?(str rationale)} or {index, text(str free-form/'Other')}; text beside a choice is its rationale, delivered after the choice with structured selections retained; a bare string item is shorthand for {index:<position>, text:<string>}",
 );
 pub(crate) const BUG_CATEGORY: KeySpec = KeySpec::new(
@@ -607,13 +607,16 @@ pub(crate) const AGENT_PROMPT: KeySpec = KeySpec::new(
 );
 pub(crate) const AGENT_MODELS: KeySpec = KeySpec::new(
     "models",
-    KeyType::Array,
+    KeyType::Array(&KeyType::Str),
     "the allotment a node running this agent selects its model within: pool ids (sm, md, lg as cairn://models/ladder defines them) and provider/model pairs, e.g. [lg] or [claude/opus]; omitted means the workspace default",
 );
 pub(crate) const AGENT_FENCE: KeySpec =
     KeySpec::new("fence", KeyType::Str, "deny | ask (default) | allow");
-pub(crate) const AGENT_SKILLS: KeySpec =
-    KeySpec::new("skills", KeyType::Array, "skill ids to inject");
+pub(crate) const AGENT_SKILLS: KeySpec = KeySpec::new(
+    "skills",
+    KeyType::Array(&KeyType::Str),
+    "skill ids to inject",
+);
 pub(crate) const AGENT_ICON: KeySpec =
     KeySpec::new("icon", KeyType::Str, "icon name shown beside the agent");
 pub(crate) const AGENT_HOOKS: KeySpec = KeySpec::new(
@@ -664,8 +667,11 @@ pub(crate) const MCP_TYPE: KeySpec =
     KeySpec::new("type", KeyType::Str, "stdio (default) | http | sse");
 pub(crate) const MCP_COMMAND: KeySpec =
     KeySpec::new("command", KeyType::Str, "stdio: program to spawn");
-pub(crate) const MCP_ARGS: KeySpec =
-    KeySpec::new("args", KeyType::Array, "stdio: command arguments");
+pub(crate) const MCP_ARGS: KeySpec = KeySpec::new(
+    "args",
+    KeyType::Array(&KeyType::Str),
+    "stdio: command arguments",
+);
 pub(crate) const MCP_ENV: KeySpec = KeySpec::new(
     "env",
     KeyType::Object,
@@ -712,7 +718,7 @@ pub(crate) const EXECUTOR_SSH_USER: KeySpec = KeySpec::with_aliases(
 pub(crate) const EXECUTOR_PROJECT_KEYS: KeySpec = KeySpec::with_aliases(
     "projectKeys",
     &["project_keys"],
-    KeyType::Array,
+    KeyType::Array(&KeyType::Str),
     "project keys this machine serves; omitted or empty means every project",
 );
 pub(crate) const EXECUTOR_BINARY_PATH: KeySpec = KeySpec::with_aliases(
@@ -748,7 +754,7 @@ pub(crate) const EXECUTOR_DISPLAY_NAME: KeySpec = KeySpec::with_aliases(
 pub(crate) const EXECUTOR_EXTRA_SSH_ARGS: KeySpec = KeySpec::with_aliases(
     "extraSshArgs",
     &["extra_ssh_args"],
-    KeyType::Array,
+    KeyType::Array(&KeyType::Str),
     "transport-only ssh arguments; -4 or -6",
 );
 pub(crate) const EXECUTOR_NEW_NAME: KeySpec = KeySpec::with_aliases(
@@ -989,7 +995,7 @@ pub(crate) const SETTINGS_MODELS: KeySpec = KeySpec::new(
 );
 pub(crate) const SETTINGS_ENABLED_PROVIDERS: KeySpec = KeySpec::new(
     "enabledProviders",
-    KeyType::Array,
+    KeyType::Array(&KeyType::Str),
     "providers installed in this workspace, e.g. [claude, openrouter]; refused when it would strand call routing",
 );
 pub(crate) const SETTINGS_DECISION_MODEL: KeySpec = KeySpec::new(
@@ -1184,12 +1190,16 @@ pub(crate) const PROJECT_REF_STORE_PRUNE: KeySpec = KeySpec::with_aliases(
 );
 
 // --- project settings ---
-pub(crate) const PS_SETUP_COMMANDS: KeySpec =
-    KeySpec::with_aliases("setupCommands", &["setup_commands"], KeyType::Array, "");
+pub(crate) const PS_SETUP_COMMANDS: KeySpec = KeySpec::with_aliases(
+    "setupCommands",
+    &["setup_commands"],
+    KeyType::Array(&KeyType::Str),
+    "",
+);
 pub(crate) const PS_TERMINAL_COMMANDS: KeySpec = KeySpec::with_aliases(
     "terminalCommands",
     &["terminal_commands"],
-    KeyType::Array,
+    KeyType::Array(&KeyType::Object),
     "[{name,command}]",
 );
 pub(crate) const PS_MATERIALIZATION_POPULATE: KeySpec = KeySpec::with_aliases(

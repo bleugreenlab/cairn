@@ -16,7 +16,7 @@ const PUBLISH_COMMIT: KeySpec = KeySpec::new(
 );
 const PUBLISH_FORCE: KeySpec = KeySpec::new(
     "force",
-    KeyType::Array,
+    KeyType::Array(&KeyType::Str),
     "target triples to rebuild even if the live release would carry them",
 );
 const PUBLISH_TOOL: KeySpec =

@@ -401,7 +401,10 @@ async fn serve_write(
                         &mut failures,
                         "Not applied: this batch has unresolved payload keys. Nothing was applied.",
                     );
-                    return change_report_json(Vec::new(), failures, None, false);
+                    return attach_adjustments(
+                        change_report_json(Vec::new(), failures, None, false),
+                        &adjustments,
+                    );
                 }
             }
         }
