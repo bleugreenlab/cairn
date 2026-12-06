@@ -154,19 +154,31 @@ mod tests {
     /// key guard untouched and parses as a filing, with `wait` absent, true or
     /// false. A contract that did not declare `wait` refused it at the guard,
     /// before the filing parser that accepts it was reached.
+    ///
+    /// The same holds for the offer with no sandbox, whose `sandbox:"none"`
+    /// the contract declares and the filing parses into the target.
     #[test]
     fn the_offered_payload_is_accepted_by_the_append_path_with_or_without_wait() {
-        let offer = cairn_core::operator_requests::fenced_command::offer::offer_for(
-            "gh auth status",
-            Some("studio"),
-            false,
-            Ok(()),
-            false,
-        );
+        for unsandboxed in [false, true] {
+            let offer = cairn_core::operator_requests::fenced_command::offer::offer_for(
+                "gh auth status",
+                Some("studio"),
+                false,
+                Ok(()),
+                false,
+                unsandboxed,
+            );
+            offered_payload_is_accepted(&offer, unsandboxed);
+        }
+    }
+
+    fn offered_payload_is_accepted(offer: &str, unsandboxed: bool) {
         let line = offer.lines().find(|line| line.starts_with('{')).unwrap();
         let offered: serde_json::Value = serde_json::from_str(line).unwrap();
         let change = &offered["changes"][0];
         assert_eq!(change["target"], "cairn://requests");
+        let sandbox = parsed_sandbox(&change["payload"]);
+        assert_eq!(sandbox.is_some(), unsandboxed, "{sandbox:?}");
         for wait in [None, Some(true), Some(false)] {
             let mut payload = change["payload"].clone();
             if let Some(wait) = wait {
@@ -189,6 +201,17 @@ mod tests {
             assert_eq!(parsed.wait, wait.unwrap_or(true));
             assert!(parsed.adjustments.is_empty());
         }
+    }
+
+    /// The `sandbox` the filing path lifts into a payload's target.
+    fn parsed_sandbox(payload: &serde_json::Value) -> Option<serde_json::Value> {
+        let parsed = cairn_core::operator_requests::wait::split_filing(payload).unwrap();
+        parsed
+            .input
+            .target
+            .as_ref()
+            .and_then(|target| target.get("sandbox"))
+            .cloned()
     }
 
     #[test]

@@ -2408,6 +2408,7 @@ fn an_operator_act_waits_rather_than_run_on_an_executor_without_the_login_shell(
             command: "gh auth status".into(),
             timeout_ms: 60_000,
             node: "cairn://p/p/1/1/builder".into(),
+            sandbox: None,
             declaration: None,
         },
     );
@@ -16667,6 +16668,7 @@ async fn a_shared_execution_outlives_the_runtime_of_the_wave_that_opened_it() {
             stop: None,
             build_jobs: None,
             unrecorded_cache_checkpoint: None,
+            profile_refusal: None,
             build_job_processes: None,
             operator_environment: None,
         }])
@@ -16922,6 +16924,7 @@ async fn an_identity_free_batch_teaches_each_items_suite_and_counts_its_kills() 
                 stop,
                 build_jobs: None,
                 unrecorded_cache_checkpoint: None,
+                profile_refusal: None,
                 build_job_processes: None,
                 operator_environment: None,
             }

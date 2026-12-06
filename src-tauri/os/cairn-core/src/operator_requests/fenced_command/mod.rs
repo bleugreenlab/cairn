@@ -15,12 +15,12 @@ use cairn_common::adjustment::Adjustment;
 use cairn_common::executor_protocol::{
     ContainmentDeficiency, EdgeDisposition, EdgeId, EdgeRequirement, ExecutorHealthStatus,
     ExecutorInspection, MaximumDisposition, MutationPolicy, NodeScratchGrant, PeerFeature,
-    ProcessClass, WorkloadEnvelope,
+    ProcessClass, ProcessSandboxMode, WorkloadEnvelope,
 };
 use cairn_common::protocol::CallbackRequest;
 use cairn_common::requests::{
     DeclaredCommandTarget, ExecutorFloorWitness, FencedCommandAcceptance, FencedCommandAct,
-    FencedCommandCommitFacts, FencedCommandExecutorFacts, FencedCommandFacts,
+    FencedCommandCommitFacts, FencedCommandExecutorFacts, FencedCommandFacts, FencedCommandSandbox,
     FencedCommandScratchFacts, FencedCommandTarget,
 };
 use cairn_common::run_contract::RUN_BATCH_CEILING_MS;
@@ -53,6 +53,10 @@ pub(crate) struct OperatorAct {
     /// `AllowDelta` only for a declared `lands` act, whose tracked changes come
     /// back to be sealed; every other act's are discarded with the cell.
     mutation_policy: MutationPolicy,
+    /// What the batch runs under: [`filed_sandbox`] of the act, or no sandbox
+    /// for Cairn's one rerun of a floored act a sandbox refused. The batch,
+    /// the card's facts and the report all read it from here.
+    sandbox: ProcessSandboxMode,
 }
 
 impl OperatorAct {
@@ -84,10 +88,15 @@ impl OperatorAct {
         self.mutation_policy.clone()
     }
 
+    pub(crate) fn sandbox(&self) -> ProcessSandboxMode {
+        self.sandbox
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(act: FencedCommandAct) -> Self {
         Self {
             base_commit: act.commit.clone(),
+            sandbox: filed_sandbox(&act),
             act,
             repository: "/repo".into(),
             cell_request_id: "cell-request".into(),
@@ -95,6 +104,25 @@ impl OperatorAct {
             node_scratch: None,
             mutation_policy: MutationPolicy::PureVerdict,
         }
+    }
+}
+
+/// How a run request's result names the confinement a run ran under.
+pub(crate) fn confinement_phrase(sandbox: Option<ProcessSandboxMode>) -> &'static str {
+    match sandbox {
+        Some(ProcessSandboxMode::CredentialFloor) => ", under the credential floor",
+        Some(ProcessSandboxMode::OperatorUnsandboxed) => ", with no sandbox",
+        _ => "",
+    }
+}
+
+/// The confinement an act runs under as filed: the operator credential floor
+/// (outside the path fence, still unable to read Cairn's credentials), or no
+/// sandbox when the filing asked for none.
+pub(crate) fn filed_sandbox(act: &FencedCommandAct) -> ProcessSandboxMode {
+    match act.sandbox {
+        Some(FencedCommandSandbox::Unsandboxed) => ProcessSandboxMode::OperatorUnsandboxed,
+        None => ProcessSandboxMode::CredentialFloor,
     }
 }
 
@@ -166,9 +194,11 @@ pub(crate) fn floor_of(inspection: &ExecutorInspection) -> Result<ExecutorFloor,
     let name = inspection.name.clone();
     let os = capabilities.os.clone();
     // The act runs in the operator's login-shell environment, which an older
-    // executor would silently drop; the colocated executor is the runner's own
-    // build.
-    let gate = PeerFeature::OperatorLoginShell;
+    // executor would silently drop, and any act may run with no sandbox (filed
+    // so, or Cairn's rerun of a floored one a sandbox refused), which an older
+    // executor cannot do. The newest gate implies the older one. The colocated
+    // executor is the runner's own build.
+    let gate = PeerFeature::OperatorUnsandboxed;
     if !inspection.colocated && inspection.protocol_version.is_none_or(|v| v < gate.since()) {
         let speaks = match inspection.protocol_version {
             Some(version) => format!("speaks executor protocol v{version}"),
@@ -176,8 +206,8 @@ pub(crate) fn floor_of(inspection: &ExecutorInspection) -> Result<ExecutorFloor,
         };
         return Err(format!(
             "fenced_command is unavailable on {name}: it {speaks}, and running a command in your \
-             login shell's environment needs v{}. Update {name}'s executor, or name another \
-             executor",
+             login shell's environment, with no sandbox when a tool refuses one, needs v{}. \
+             Update {name}'s executor, or name another executor",
             gate.since()
         ));
     }
@@ -259,12 +289,15 @@ pub(crate) fn normalize_cwd(cwd: Option<&str>) -> Result<String, String> {
 
 /// The keys a `fenced_command` filing carries flat beside `kind` and
 /// `rationale`.
-const FLAT_KEYS: [&str; 6] = [
-    "command", "declared", "params", "cwd", "timeout", "executor",
+const FLAT_KEYS: [&str; 7] = [
+    "command", "declared", "params", "cwd", "timeout", "executor", "sandbox",
 ];
 
 /// The one filing shape, as every refusal of a malformed filing quotes it.
-pub(crate) const FLAT_SHAPE: &str = "a fenced_command filing is {kind:\"fenced_command\", command, rationale, cwd?, timeout?, executor?} or {kind:\"fenced_command\", declared, params?, rationale, executor?}, with the keys beside kind";
+pub(crate) const FLAT_SHAPE: &str = "a fenced_command filing is {kind:\"fenced_command\", command, rationale, cwd?, timeout?, executor?, sandbox?: \"none\"} or {kind:\"fenced_command\", declared, params?, rationale, executor?}, with the keys beside kind";
+
+const DECLARED_TAKES_NO_SANDBOX: &str =
+    "a declared fenced_command runs as its declaration says and takes no sandbox";
 
 const NESTED_TARGET: &str =
     "a run request's keys sit beside kind; the nested target is the older spelling of the same filing";
@@ -336,6 +369,9 @@ pub(crate) fn lift_filing(payload: &mut Value) -> Result<Vec<Adjustment>, String
                 "fenced_command takes no `target` {other}; {FLAT_SHAPE}"
             ))
         }
+    }
+    if filing.contains_key("declared") && filing.contains_key("sandbox") {
+        return Err(DECLARED_TAKES_NO_SANDBOX.into());
     }
     if let Some(cwd) = filing
         .get("cwd")
@@ -492,7 +528,7 @@ impl RunPosture {
         match self {
             Self::Fenced => None,
             Self::FenceAllows { desktop } => Some(format!(
-                "Your fence is `allow` for this run, so nothing stops `run` from running this command: run it with `run`; no operator request is needed. `run` confines it the same way this request would (only Cairn's credentials are out of reach). Two differences: this request runs on the operator's desktop machine, so give the batch `executor:{{name:\"{desktop}\"}}` to run there too; and `run` sets the operator's login-shell PATH but no other login-shell variable, so export any other variable the command needs inside the command itself."
+                "Your fence is `allow` for this run, so nothing stops `run` from running this command: run it with `run`; no operator request is needed. `run` confines it the same way this request would (only Cairn's credentials are out of reach). Two differences: this request runs on the operator's desktop machine, so give the batch `executor:{{name:\"{desktop}\"}}` to run there too; and `run` sets the operator's login-shell PATH but no other login-shell variable, so export any other variable the command needs inside the command itself. If `run` failed with a sandbox refusal such as `Cannot run while sandboxed`, file this again with `sandbox:\"none\"`."
             )),
             Self::DeclaredCheck => Some(format!(
                 "{} Nothing was filed.",
@@ -524,12 +560,18 @@ pub(crate) struct FilingContext {
 
 /// The act a raw filing freezes. A command `run` could already run is refused
 /// first, then a cwd outside the checkout, then an executor that cannot take
-/// the act.
+/// the act. A filing with no sandbox is never one `run` could run: `run`,
+/// checks and accepted dev commands all run under the credential floor's
+/// profile, which is what refused it.
 pub(crate) fn derive_act(
     target: FencedCommandTarget,
     context: FilingContext,
 ) -> Result<FencedCommandAct, String> {
-    if let Some(refusal) = context.posture.refusal() {
+    if let Some(refusal) = context
+        .posture
+        .refusal()
+        .filter(|_| target.sandbox.is_none())
+    {
         return Err(refusal);
     }
     let cwd = normalize_cwd(target.cwd.as_deref())?;
@@ -544,6 +586,7 @@ pub(crate) fn derive_act(
         command: target.command,
         timeout_ms: target.timeout.unwrap_or(u64::from(RUN_BATCH_CEILING_MS)),
         node: context.node,
+        sandbox: target.sandbox,
         declaration: None,
     })
 }
@@ -612,6 +655,7 @@ pub(crate) async fn freeze(
     let posture = run_posture(orch, &agent.run_id, &resolution.project_id, &target.command).await;
     // Counted from the log: how often agents file what `run` could already run.
     let refused = match posture {
+        _ if target.sandbox.is_some() => None,
         RunPosture::Fenced => None,
         RunPosture::FenceAllows { .. } => Some("fence_allow"),
         RunPosture::DeclaredCheck => Some("declared_check"),
@@ -743,7 +787,7 @@ fn card(
             .next()
             .unwrap_or_default()
             .into(),
-        sandbox: Some(crate::fleet::operator_act::OPERATOR_ACT_SANDBOX),
+        sandbox: Some(filed_sandbox(act)),
         timeout_ms: act.timeout_ms,
         node: act.node.clone(),
         consequence: act
@@ -764,6 +808,19 @@ fn check_live(
     floor: &ExecutorFloor,
     scratch_head: Option<&str>,
 ) -> Result<(), String> {
+    check_machine(accepted, floor)?;
+    if scratch_head != accepted.scratch_head.as_deref() {
+        return Err(SCRATCH_MOVED.into());
+    }
+    Ok(())
+}
+
+/// Whether the machine standing now is the one accepted: the same device, on
+/// the same connection, with the same credential-floor measurement, online.
+pub(crate) fn check_machine(
+    accepted: &FencedCommandAcceptance,
+    floor: &ExecutorFloor,
+) -> Result<(), String> {
     if floor.device_id != accepted.act.device_id {
         return Err("executor identity changed since acceptance; nothing ran".into());
     }
@@ -775,9 +832,6 @@ fn check_live(
     }
     if !floor.online {
         return Err(format!("{} is not online; nothing ran", floor.name));
-    }
-    if scratch_head != accepted.scratch_head.as_deref() {
-        return Err(SCRATCH_MOVED.into());
     }
     Ok(())
 }
@@ -959,6 +1013,7 @@ mod tests {
         assert!(matches!(
             ok.unwrap(),
             FilingTarget::Raw(FencedCommandTarget {
+                sandbox: None,
                 timeout: None,
                 executor: None,
                 ..
@@ -1003,6 +1058,7 @@ mod tests {
                 executor: Some("local".into()),
                 command: "ls".into(),
                 cwd: Some("src".into()),
+                sandbox: None,
                 timeout: Some(5_000),
             })
         );
@@ -1015,6 +1071,7 @@ mod tests {
         assert!(matches!(
             flat_timeout.unwrap(),
             FilingTarget::Raw(FencedCommandTarget {
+                sandbox: None,
                 timeout: Some(9),
                 ..
             })
@@ -1045,15 +1102,27 @@ mod tests {
     /// login-shell environment, naming its version and what to do, before
     /// looking at its credential floor. The desktop's own executor is the
     /// runner's build and is never refused for its version.
+    ///
+    /// Every act may run with no sandbox (filed so, or rerun after a refusal),
+    /// so the gate is the unsandboxed mode's: a remote executor at the
+    /// login-shell version alone is refused too, named with the version it
+    /// needs.
     #[test]
     fn an_executor_older_than_the_login_shell_cannot_take_the_act() {
-        let gate = PeerFeature::OperatorLoginShell;
+        let gate = PeerFeature::OperatorUnsandboxed;
+        assert!(gate.since() > PeerFeature::OperatorLoginShell.since());
         let mut remote = crate::resource_support::executors::testing::inspection("studio", false);
-        for version in [None, Some(gate.since() - 1)] {
+        for version in [
+            None,
+            Some(PeerFeature::OperatorLoginShell.since() - 1),
+            Some(PeerFeature::OperatorLoginShell.since()),
+            Some(gate.since() - 1),
+        ] {
             remote.protocol_version = version;
             let error = floor_of(&remote).unwrap_err();
             assert!(
-                error.contains("login shell's environment needs v")
+                error.contains(&format!("needs v{}", gate.since()))
+                    && error.contains("login shell's environment")
                     && error.contains("Update studio's executor"),
                 "{error}"
             );
@@ -1131,6 +1200,99 @@ mod tests {
         assert_eq!(accepted.witness.floor_fingerprint, "after the mount");
     }
 
+    /// `sandbox:"none"` is the one value the key takes; it lifts from the
+    /// flat and the nested spelling, freezes into the act, runs the act with
+    /// no sandbox, and is part of what coalesces. A declared filing takes no
+    /// sandbox, and an act filed without the key encodes as it always did.
+    #[test]
+    fn a_filing_may_ask_for_no_sandbox_and_nothing_else() {
+        let none = raw(filing(
+            json!({"command":"log show --last 5m","sandbox":"none"}),
+        ));
+        assert_eq!(none.sandbox, Some(FencedCommandSandbox::Unsandboxed));
+        let nested = raw(filing(
+            json!({"target":{"command":"log show --last 5m","sandbox":"none"}}),
+        ));
+        assert_eq!(nested.sandbox, Some(FencedCommandSandbox::Unsandboxed));
+        for bad in [json!("off"), json!(true), json!("None"), json!(null)] {
+            let given = filing(json!({"command":"ls","sandbox":bad.clone()}));
+            if bad.is_null() {
+                assert_eq!(raw(given).sandbox, None);
+                continue;
+            }
+            let error = lifted(given).0.unwrap_err();
+            assert!(error.contains("sandbox?: \"none\""), "{bad}: {error}");
+        }
+        let declared = lifted(filing(json!({"declared":"bump","sandbox":"none"})))
+            .0
+            .unwrap_err();
+        assert_eq!(declared, DECLARED_TAKES_NO_SANDBOX);
+
+        let unsandboxed = derive_act(none, context(RunPosture::Fenced)).unwrap();
+        assert_eq!(unsandboxed.sandbox, Some(FencedCommandSandbox::Unsandboxed));
+        assert_eq!(
+            filed_sandbox(&unsandboxed),
+            ProcessSandboxMode::OperatorUnsandboxed
+        );
+        let floored = derive_act(
+            raw(filing(json!({"command":"log show --last 5m"}))),
+            context(RunPosture::Fenced),
+        )
+        .unwrap();
+        assert_eq!(filed_sandbox(&floored), ProcessSandboxMode::CredentialFloor);
+        let floored_encoding = encode_act(&floored).unwrap();
+        assert!(!floored_encoding.contains("sandbox"), "{floored_encoding}");
+        let unsandboxed_encoding = encode_act(&unsandboxed).unwrap();
+        assert!(unsandboxed_encoding.contains("\"sandbox\":\"none\""));
+        assert_eq!(
+            decode_act(Some(&unsandboxed_encoding)).unwrap(),
+            unsandboxed
+        );
+        assert_ne!(
+            coalescing_key(&floored_encoding),
+            coalescing_key(&unsandboxed_encoding)
+        );
+
+        // The batch the act becomes needs an executor that runs it so.
+        let batch_features = |act: FencedCommandAct| {
+            crate::fleet::operator_act::operator_act_batch_features(&OperatorAct::for_test(act))
+        };
+        assert!(batch_features(unsandboxed).contains(&PeerFeature::OperatorUnsandboxed));
+        assert!(!batch_features(floored).contains(&PeerFeature::OperatorUnsandboxed));
+    }
+
+    /// What `run` could already run is refused for a floored filing, but a
+    /// filing with no sandbox is never one: `run`, checks and accepted dev
+    /// commands all run under the floor's profile, which is what refused it.
+    #[test]
+    fn a_filing_with_no_sandbox_is_never_refused_as_runnable() {
+        for posture in [
+            RunPosture::Fenced,
+            RunPosture::FenceAllows {
+                desktop: "studio".into(),
+            },
+            RunPosture::DeclaredCheck,
+            RunPosture::AcceptedDevCommand,
+        ] {
+            let target = raw(filing(json!({"command":"log show","sandbox":"none"})));
+            assert!(
+                derive_act(target, context(posture.clone())).is_ok(),
+                "{posture:?}"
+            );
+        }
+        let allow = derive_act(
+            raw(filing(json!({"command":"log show"}))),
+            context(RunPosture::FenceAllows {
+                desktop: "studio".into(),
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            allow.contains("file this again with `sandbox:\"none\"`"),
+            "{allow}"
+        );
+    }
+
     /// The rewritten command, run by bash as the act runs it: a `cd` that fails
     /// runs no part of a multi-statement command, and one that succeeds runs
     /// all of it in that directory.
@@ -1203,6 +1365,7 @@ mod tests {
                     executor: None,
                     command: command.into(),
                     cwd: None,
+                    sandbox: None,
                     timeout: None,
                 }),
                 "{cwd}"
@@ -1337,6 +1500,7 @@ mod tests {
             command: command.into(),
             timeout_ms: 1_000,
             node: node.into(),
+            sandbox: None,
             declaration: None,
         }
     }

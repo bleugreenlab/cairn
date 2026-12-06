@@ -36,8 +36,8 @@ pub mod macos;
 mod nested;
 pub mod operator_credential;
 pub mod page_call;
+mod profile_refusal;
 pub mod scratch_refusal;
-mod setuid_refusal;
 mod write_refusal;
 
 pub use approved_crossing::{
@@ -53,7 +53,7 @@ pub use operator_credential::{
     credential_denial, detect_credential_floor_denial, Confinement, MacosProfile,
     OperatorCredentialFloor, OPERATOR_CREDENTIAL_REFUSAL,
 };
-pub use setuid_refusal::setuid_refusal_note;
+pub use profile_refusal::{explained_profile_refusal, profile_refusal, profile_refusal_note};
 pub use write_refusal::out_of_bounds_write_note;
 
 use std::path::{Path, PathBuf};

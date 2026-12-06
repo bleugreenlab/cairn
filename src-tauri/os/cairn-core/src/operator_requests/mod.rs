@@ -1009,6 +1009,24 @@ impl AcceptedRequestContext {
         orch: &Orchestrator,
         intended: &RequestAcceptance,
     ) -> Result<(), String> {
+        self.recheck_claim_for(orch, intended).await?;
+        self.adapter.validate_snapshot(orch, &self.acceptance).await
+    }
+
+    /// Everything [`Self::recheck`] checks except the adapter's own live
+    /// snapshot: the acceptance, its binding and policy, the stored claim, and
+    /// the kind's availability. For an adapter that rechecks its live state
+    /// itself against what its own earlier effect in this attempt left, which
+    /// the snapshot taken at acceptance no longer describes.
+    pub(crate) async fn recheck_claim(&self, orch: &Orchestrator) -> Result<(), String> {
+        self.recheck_claim_for(orch, &self.acceptance).await
+    }
+
+    async fn recheck_claim_for(
+        &self,
+        orch: &Orchestrator,
+        intended: &RequestAcceptance,
+    ) -> Result<(), String> {
         if intended != &self.acceptance {
             return Err(
                 "Intended privileged act differs from the frozen request acceptance".into(),
@@ -1033,8 +1051,7 @@ impl AcceptedRequestContext {
         )
         .await
         .map_err(|error| error.to_string())?;
-        self.adapter.availability(orch).await?;
-        self.adapter.validate_snapshot(orch, &self.acceptance).await
+        self.adapter.availability(orch).await
     }
 
     #[allow(dead_code)] // Physical consumers supply decisive evidence through this API.

@@ -56,6 +56,49 @@ pub enum ProcessSandboxMode {
     /// `EdgeId::PageCallFilesystemRead`, so it reaches no machine that has
     /// not proven the policy (see `docs/worktree-fence.md`).
     PageCall,
+    /// An accepted operator act spawned with no Seatbelt profile at all: a
+    /// run request the operator filed with `sandbox: "none"`, or Cairn's one
+    /// rerun of a floored act a sandbox refused. Valid only on a batch whose
+    /// every item runs in the operator's login-shell environment and names no
+    /// mode of its own. Deliberately not [`Self::Unconfined`], the default
+    /// for Cairn's own processes: its authority is the operator's per-act
+    /// acceptance, so it is constructed only on the operator-act path.
+    OperatorUnsandboxed,
+}
+
+/// Which way a Seatbelt profile refused a command, recognised from what the
+/// command printed. Each is a refusal no fence answer lifts: the tool refuses
+/// inside any profile at all.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ProfileRefusalSignature {
+    /// `Cannot run while sandboxed`: the tool asked `sandbox_check` and
+    /// refused (Apple's `log`, exit 64).
+    CannotRunWhileSandboxed,
+    /// `Trying to invoke <tool> from a sandboxed process` (`brctl`,
+    /// `fileproviderctl`).
+    InvokedFromSandboxedProcess,
+    /// `Operation not permitted from sandbox` (`tccutil`).
+    NotPermittedFromSandbox,
+    /// `sandbox-exec: sandbox_apply: Operation not permitted`: a tool that
+    /// starts its own profile, which macOS refuses inside another.
+    NestedSandboxApply,
+    /// A launcher's exec-failure line naming a setuid binary, which macOS
+    /// never lets a sandboxed process execute.
+    SetuidExec,
+}
+
+/// A command's output showing a Seatbelt profile refused it, as the spawn
+/// that ran it recognised it. Present only when the spawn attached a profile.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileRefusal {
+    pub signature: ProfileRefusalSignature,
+    /// The output line that matched, capped at a few hundred bytes.
+    pub line: String,
+    /// The refused tool, when the line names it (the setuid binary's path).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
 }
 
 /// Which login-shell environment an operator act ran with: where it came

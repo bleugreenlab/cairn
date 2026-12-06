@@ -178,6 +178,20 @@ pub struct FencedCommandTarget {
     /// batch ceiling.
     #[serde(default)]
     pub timeout: Option<u64>,
+    /// `"none"` to run with no sandbox profile at all, for a tool that refuses
+    /// inside any (Apple's `log`, `ps`, `sudo`, `tccutil`). Omitted, the act
+    /// runs under the operator credential floor, and Cairn reruns it once with
+    /// none when its output shows such a refusal.
+    #[serde(default)]
+    pub sandbox: Option<FencedCommandSandbox>,
+}
+
+/// How a run request asks to be confined, when it asks for anything but the
+/// default credential floor. One value: no profile at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FencedCommandSandbox {
+    #[serde(rename = "none")]
+    Unsandboxed,
 }
 
 /// What an agent supplies to ask for a project-declared approved command
@@ -278,6 +292,11 @@ pub struct FencedCommandAct {
     /// when absent, so a raw act encodes byte-for-byte as it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declaration: Option<DeclaredAct>,
+    /// Present when the filing asked to run with no sandbox. Omitted when
+    /// absent, so a floored act encodes byte-for-byte as it did, and the
+    /// choice is part of what an acceptance binds and what coalesces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<FencedCommandSandbox>,
 }
 
 /// The executor's credential floor as measured when the operator accepted.
@@ -451,6 +470,33 @@ pub struct FencedCommandReport {
     /// The default branch's tip the landed commit was sealed on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
+    /// The floored first attempt, when its output showed a sandbox refusal
+    /// and Cairn ran the whole command again with no sandbox. The fields
+    /// above are then that second attempt's: the one that counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_refusal: Option<FencedCommandRefusedAttempt>,
+}
+
+/// A run request's first attempt, which a sandbox profile refused and Cairn
+/// therefore ran again with no sandbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FencedCommandRefusedAttempt {
+    /// The confinement it ran under: always the credential floor.
+    pub sandbox: crate::wire_vocabulary::ProcessSandboxMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub timed_out: bool,
+    pub refusal: crate::wire_vocabulary::ProfileRefusal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// Its output, kept as a report's is: whole up to the stored cap, past it
+    /// its head and tail.
+    pub output: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_bytes: Option<u64>,
+    pub cell_attempt_id: String,
 }
 
 /// Mandatory, versioned authority inputs. No field is inferred from prose.

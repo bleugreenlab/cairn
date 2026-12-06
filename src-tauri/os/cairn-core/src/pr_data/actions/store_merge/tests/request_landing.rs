@@ -599,6 +599,7 @@ mod declared_lands {
             command: resolved.command,
             timeout_ms: 1_000,
             node: "cairn://p/proj/1/1/builder".into(),
+            sandbox: None,
             declaration: Some(resolved.declaration),
         }
     }
@@ -669,6 +670,7 @@ mod declared_lands {
                     output: String::new(),
                     duration_ms: None,
                     environment: None,
+                    profile_refusal: None,
                     device_id: String::new(),
                     connection_generation: 4,
                 },

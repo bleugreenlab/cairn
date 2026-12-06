@@ -11,7 +11,9 @@ use crate::wire_vocabulary::{
 };
 /// Shared with the operator-request records, which name the confinement and
 /// environment an act ran under.
-pub use crate::wire_vocabulary::{OperatorEnvironment, ProcessSandboxMode};
+pub use crate::wire_vocabulary::{
+    OperatorEnvironment, ProcessSandboxMode, ProfileRefusal, ProfileRefusalSignature,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -1088,7 +1090,8 @@ impl PolicyMode {
             ProcessSandboxMode::ReadOnlyCheckout => Self::ReadOnlyCheckout,
             ProcessSandboxMode::Unconfined
             | ProcessSandboxMode::CredentialFloor
-            | ProcessSandboxMode::BranchCode => Self::Unconfined,
+            | ProcessSandboxMode::BranchCode
+            | ProcessSandboxMode::OperatorUnsandboxed => Self::Unconfined,
             ProcessSandboxMode::PageCall => Self::PageCall,
         }
     }
@@ -10825,7 +10828,20 @@ pub struct LearnedResourceEstimate {
 /// inspection projection are optional additive evidence. Older peers omit them,
 /// preserving conservative account-local standing and disabling reconciliation;
 /// newer peers do not change command execution or infer membership from absence.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 191;
+///
+/// Version 192 (cairn/8282) adds [`ProcessSandboxMode::OperatorUnsandboxed`],
+/// an accepted operator act spawned with no Seatbelt profile, and a defaulted
+/// [`ProcessBatchItemOutcome::profile_refusal`] naming the sandbox refusal a
+/// profiled item's output shows. What a runner gets wrong talking to an older
+/// executor: that executor cannot decode the new mode, so an act the operator
+/// accepted to run with no sandbox, or Cairn's rerun of a refused one, would
+/// fail to start or run floored and be refused again. The mode is the one gate:
+/// every operator act needs it, because any floored act may be rerun. The
+/// outcome field is read opportunistically and gates nothing: an older
+/// executor omits it, and the runner then offers no unsandboxed request and
+/// keeps its earlier refusal wording, so ordinary batches stay placeable.
+/// Older executors: gated by [`PeerFeature::OperatorUnsandboxed`].
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 192;
 
 /// The version `build.rs` derived from the paragraphs above
 /// [`EXECUTOR_PROTOCOL_VERSION`].
@@ -10956,10 +10972,14 @@ pub enum PeerFeature {
     /// granted blobs, and fetches from peer sources. An older peer is never
     /// chosen as a holder and is never given peer sources.
     BlobPeerTransfer,
+    /// [`ProcessSandboxMode::OperatorUnsandboxed`], and the outcome's
+    /// `profile_refusal` that decides Cairn's one unsandboxed rerun. An older
+    /// peer cannot run the mode, so no operator act is placed there.
+    OperatorUnsandboxed,
 }
 
 impl PeerFeature {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::WholeMemoryCharge,
         Self::ItemSandboxMode,
         Self::LiveStorageGuard,
@@ -10967,6 +10987,7 @@ impl PeerFeature {
         Self::HealthOnlyUpdate,
         Self::OperatorLoginShell,
         Self::BlobPeerTransfer,
+        Self::OperatorUnsandboxed,
     ];
 
     /// The ledger's version, including the number assigned to NEXT at landing.
@@ -10984,6 +11005,7 @@ impl PeerFeature {
             Self::HealthOnlyUpdate => "HealthOnlyUpdate",
             Self::OperatorLoginShell => "OperatorLoginShell",
             Self::BlobPeerTransfer => "BlobPeerTransfer",
+            Self::OperatorUnsandboxed => "OperatorUnsandboxed",
         }
     }
 
@@ -10999,6 +11021,7 @@ impl PeerFeature {
             Self::HealthOnlyUpdate => "health updates without resending unchanged snapshots",
             Self::OperatorLoginShell => "an operator act in the operator's login-shell environment",
             Self::BlobPeerTransfer => "weight files pulled from a LAN peer",
+            Self::OperatorUnsandboxed => "an accepted operator act run with no sandbox",
         }
     }
 }
@@ -11048,6 +11071,51 @@ mod peer_protocol_tests {
             assert!(feature.since() > MIN_SUPPORTED_EXECUTOR_PROTOCOL);
             assert!(feature.since() <= EXECUTOR_PROTOCOL_VERSION);
         }
+    }
+
+    /// The unsandboxed mode runs under no filesystem policy, only a batch may
+    /// name it, and an outcome from an executor older than the typed refusal
+    /// reads as no refusal and encodes as it did.
+    #[test]
+    fn an_unsandboxed_act_is_a_batch_mode_and_an_older_outcome_has_no_refusal() {
+        assert_eq!(
+            PolicyMode::of(ProcessSandboxMode::OperatorUnsandboxed),
+            PolicyMode::Unconfined
+        );
+        let item = |mode: Option<ProcessSandboxMode>| {
+            let mut item: ProcessBatchItem = serde_json::from_value(serde_json::json!({
+                "header": "act", "streamId": "s", "program": "/bin/bash", "timeoutMs": 1,
+                "environment": "operatorLoginShell"
+            }))
+            .unwrap();
+            item.sandbox_mode = mode;
+            item
+        };
+        let unsandboxed = ProcessSandboxMode::OperatorUnsandboxed;
+        assert_eq!(
+            item(None).effective_sandbox_mode(unsandboxed),
+            Ok(unsandboxed)
+        );
+        for (own, batch) in [
+            (Some(unsandboxed), ProcessSandboxMode::CredentialFloor),
+            (Some(unsandboxed), unsandboxed),
+            (Some(ProcessSandboxMode::BranchCode), unsandboxed),
+        ] {
+            assert!(
+                item(own).effective_sandbox_mode(batch).is_err(),
+                "{own:?} in {batch:?}"
+            );
+        }
+
+        let older = serde_json::json!({
+            "header": "h", "body": "log: Cannot run while sandboxed", "succeeded": false,
+            "suspended": false, "exitCode": 64, "startedAtUnixMs": 1,
+            "finishedAtUnixMs": 2, "durationMs": 1
+        });
+        let outcome: ProcessBatchItemOutcome = serde_json::from_value(older).unwrap();
+        assert_eq!(outcome.profile_refusal, None);
+        let encoded = serde_json::to_value(&outcome).unwrap();
+        assert!(encoded.get("profileRefusal").is_none(), "{encoded}");
     }
 
     #[test]
@@ -28901,6 +28969,14 @@ impl ProcessBatch {
         {
             features.push(PeerFeature::OperatorLoginShell);
         }
+        if self.sandbox_mode == ProcessSandboxMode::OperatorUnsandboxed
+            || self
+                .items
+                .iter()
+                .any(|item| item.sandbox_mode == Some(ProcessSandboxMode::OperatorUnsandboxed))
+        {
+            features.push(PeerFeature::OperatorUnsandboxed);
+        }
         features
     }
 }
@@ -29393,12 +29469,21 @@ impl ProcessBatchItem {
     /// its work may run under and its directory exists only for it, so neither
     /// may an item of a page-call batch name another mode nor may an item of any
     /// other batch name the page-call one.
+    ///
+    /// An operator act run with no sandbox is the other: its batch is the
+    /// operator's acceptance of that one item, so no item names a mode of its
+    /// own there, and no other batch's item may name it.
     pub fn effective_sandbox_mode(
         &self,
         batch: ProcessSandboxMode,
     ) -> Result<ProcessSandboxMode, String> {
+        let unsandboxed = ProcessSandboxMode::OperatorUnsandboxed;
         match self.sandbox_mode {
             None => Ok(batch),
+            Some(own) if own == unsandboxed || batch == unsandboxed => Err(format!(
+                "item {} names sandbox mode {own:?} inside a {batch:?} batch, and only a batch may run an accepted operator act with no sandbox",
+                self.header
+            )),
             Some(own) if own == batch => Ok(own),
             Some(own)
                 if own == ProcessSandboxMode::PageCall || batch == ProcessSandboxMode::PageCall =>
@@ -29733,6 +29818,11 @@ pub struct ProcessBatchItemOutcome {
     pub disk_delta_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sandbox_denials: Vec<SandboxDenialEvidence>,
+    /// The refusal this item's output shows its Seatbelt profile made: a tool
+    /// that will not run inside any profile. `None` whenever the spawn
+    /// attached no profile, and from an executor older than version 191.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_refusal: Option<ProfileRefusal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tracked_modifications: Option<TrackedModificationEvidence>,
     #[serde(default, skip_serializing_if = "String::is_empty")]

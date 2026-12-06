@@ -36,9 +36,10 @@ struct ExecOutput {
     /// Whether the operator credential boundary refused the command, which is
     /// answered with its own refusal and never adjudicated.
     credential_refused: bool,
-    /// Why the spawn's macOS profile refused it `ps` or `top`, appended after
-    /// its output (see `sandbox::setuid_refusal_note`).
-    setuid_refusal: Option<String>,
+    /// The refusal the spawn's macOS profile made (a tool that will not run
+    /// inside any profile), and its note, appended after the output (see
+    /// `sandbox::explained_profile_refusal`).
+    profile_refusal: Option<(cairn_common::executor_protocol::ProfileRefusal, String)>,
 }
 
 /// Maximum output buffer size (64KB)
@@ -629,7 +630,18 @@ pub(crate) async fn run_one(
         }
     }
 
-    let body = format_exec_body(&exec, timeout_ms);
+    let mut body = format_exec_body(&exec, timeout_ms);
+    // A tool that refuses every sandbox profile: the one way to run it is the
+    // operator's, so the ready request follows the note. A host spawn runs on
+    // the operator's desktop machine.
+    if let (Some(_), Some(command)) = (&exec.profile_refusal, shell_command.as_deref()) {
+        body.push_str("\n\n");
+        body.push_str(&crate::mcp::handlers::fence::profile_refusal_offer(
+            orch,
+            crate::fleet::desktop_executor(),
+            command,
+        ));
+    }
     ItemOutcome {
         header,
         body,
@@ -1377,7 +1389,7 @@ fn format_exec_body(exec: &ExecOutput, timeout_ms: u32) -> String {
     if let Some(code) = exec.exit_code {
         append_exit_code(&mut result, code);
     }
-    if let Some(note) = &exec.setuid_refusal {
+    if let Some((_, note)) = &exec.profile_refusal {
         result.push_str("\n\n");
         result.push_str(note);
     }
@@ -1793,7 +1805,7 @@ async fn execute_process(
 
         let stdout_str = captured(&stdout_content);
         let stderr_str = captured(&stderr_content);
-        let setuid_refusal = sandbox::setuid_refusal_note(
+        let profile_refusal = sandbox::explained_profile_refusal(
             &applied_confinement,
             None,
             &format!("{stdout_str}\n{stderr_str}"),
@@ -1805,7 +1817,7 @@ async fn execute_process(
             timed_out: true,
             denial,
             credential_refused,
-            setuid_refusal,
+            profile_refusal,
         });
     }
 
@@ -1867,7 +1879,7 @@ async fn execute_process(
         None
     };
     let (denial, credential_refused) = split_host_denial(&applied_confinement, denial);
-    let setuid_refusal = sandbox::setuid_refusal_note(
+    let profile_refusal = sandbox::explained_profile_refusal(
         &applied_confinement,
         exit_code,
         &format!("{stdout_str}\n{stderr_str}"),
@@ -1880,7 +1892,7 @@ async fn execute_process(
         timed_out: false,
         denial,
         credential_refused,
-        setuid_refusal,
+        profile_refusal,
     })
 }
 
@@ -2082,6 +2094,23 @@ fn missed_cache_checkpoints(
         .iter()
         .filter(|item| item.unrecorded_cache_checkpoint.is_some())
         .map(|item| (item.header.as_str(), item.exit_code))
+}
+
+/// The items of a routed batch whose output shows a sandbox profile refused
+/// them, by index, each with the shell command the agent typed for it
+/// (`typed`, in batch order). An inline-code or script item has no command an
+/// operator request could carry, and an executor older than the typed
+/// refusal reports none, so neither is offered anything.
+pub(super) fn profile_refused_commands(
+    items: &[cairn_common::executor_protocol::ProcessBatchItemOutcome],
+    typed: &[Option<String>],
+) -> Vec<(usize, String)> {
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.profile_refusal.is_some())
+        .filter_map(|(index, _)| Some((index, typed.get(index)?.clone()?)))
+        .collect()
 }
 
 /// Record, from a routed batch's result, every cache checkpoint whose callback
@@ -2348,12 +2377,91 @@ mod tests {
             timed_out: false,
             denial: None,
             credential_refused: false,
-            setuid_refusal: Some("Cairn: the floor refused `/bin/ps`.".into()),
+            profile_refusal: Some((
+                cairn_common::executor_protocol::ProfileRefusal {
+                    signature: cairn_common::executor_protocol::ProfileRefusalSignature::SetuidExec,
+                    line: "/bin/bash: /bin/ps: Operation not permitted".into(),
+                    tool: Some("/bin/ps".into()),
+                },
+                "Cairn: the floor refused `/bin/ps`.".into(),
+            )),
         };
         assert_eq!(
             format_exec_body(&exec, 1_000),
             "stderr:\n/bin/bash: /bin/ps: Operation not permitted\n\nExit code: 126\n\nCairn: the floor refused `/bin/ps`."
         );
+    }
+
+    /// Every signature an executor recognises gets the item an offer with no
+    /// sandbox that the filing path accepts as one; an ordinary `Operation not
+    /// permitted`, an inline-code item and an older executor's outcome get
+    /// none.
+    #[test]
+    fn a_refused_item_is_offered_the_request_with_no_sandbox() {
+        use cairn_common::executor_protocol::{ProcessBatchItemOutcome, ProfileRefusalSignature};
+        let outcome = |body: &str, refusal: Option<serde_json::Value>| {
+            let mut item = serde_json::json!({
+                "header": "cmd", "body": body, "succeeded": false, "suspended": false,
+                "exitCode": 1, "startedAtUnixMs": 1, "finishedAtUnixMs": 2, "durationMs": 1
+            });
+            if let Some(refusal) = refusal {
+                item["profileRefusal"] = refusal;
+            }
+            serde_json::from_value::<ProcessBatchItemOutcome>(item).unwrap()
+        };
+        for (signature, line) in [
+            (
+                ProfileRefusalSignature::CannotRunWhileSandboxed,
+                "log: Cannot run while sandboxed",
+            ),
+            (
+                ProfileRefusalSignature::InvokedFromSandboxedProcess,
+                "Trying to invoke brctl from a sandboxed process",
+            ),
+            (
+                ProfileRefusalSignature::NotPermittedFromSandbox,
+                "Operation not permitted from sandbox",
+            ),
+            (
+                ProfileRefusalSignature::NestedSandboxApply,
+                "sandbox-exec: sandbox_apply: Operation not permitted",
+            ),
+            (
+                ProfileRefusalSignature::SetuidExec,
+                "/bin/bash: /bin/ps: Operation not permitted",
+            ),
+        ] {
+            let refusal = serde_json::to_value(cairn_common::executor_protocol::ProfileRefusal {
+                signature,
+                line: line.into(),
+                tool: None,
+            })
+            .unwrap();
+            let items = [outcome(line, Some(refusal))];
+            let command = "echo a; refused-tool; echo b";
+            let refused = profile_refused_commands(&items, &[Some(command.into())]);
+            assert_eq!(refused, [(0, command.to_string())], "{signature:?}");
+            let offer = crate::operator_requests::fenced_command::offer_for(
+                command,
+                Some("studio"),
+                false,
+                Ok(()),
+                false,
+                true,
+            );
+            let line = offer.lines().find(|line| line.starts_with('{')).unwrap();
+            let request: serde_json::Value = serde_json::from_str(line).unwrap();
+            let payload = &request["changes"][0]["payload"];
+            assert_eq!(payload["sandbox"], "none");
+            assert!(crate::operator_requests::wait::split_filing(payload).is_ok());
+            // An inline-code item has no command to offer.
+            assert!(profile_refused_commands(&items, &[None]).is_empty());
+        }
+        // An ordinary refused write, and an outcome from an executor that
+        // predates the typed refusal, carry no refusal and get no offer.
+        let ordinary = [outcome("cat: /x: Operation not permitted", None)];
+        assert!(profile_refused_commands(&ordinary, &[Some("cat /x".into())]).is_empty());
+        assert_eq!(ordinary[0].profile_refusal, None);
     }
 
     fn link(uri: &str) -> McpResourceDef {

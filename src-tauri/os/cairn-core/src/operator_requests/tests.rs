@@ -2505,6 +2505,7 @@ mod fenced_command_acceptance {
             command: "touch ~/probe".into(),
             timeout_ms: 60_000,
             node: "cairn://p/project/1/1/builder".into(),
+            sandbox: None,
             declaration: None,
         }
     }
@@ -2684,6 +2685,7 @@ mod chain_processor {
 
     fn bump() -> FencedCommandAct {
         FencedCommandAct {
+            sandbox: None,
             declaration: Some(DeclaredAct {
                 name: "bump".into(),
                 label: "Bump the version".into(),

@@ -47,7 +47,7 @@ pub fn out_of_bounds_write_note(
     output: &str,
     recovered: Option<&Path>,
 ) -> Option<String> {
-    if crate::setuid_refusal_note(confinement, exit_code, output).is_some() {
+    if crate::profile_refusal(confinement, exit_code, output).is_some() {
         return None;
     }
     exit_code.filter(|code| *code != 0)?;
@@ -304,7 +304,7 @@ mod tests {
         let confinement = fenced(worktree.path());
         let output = "/bin/sh: /bin/ps: Operation not permitted";
         assert!(permissions_allow_write(&recovered));
-        assert!(crate::setuid_refusal_note(&confinement, Some(1), output).is_some());
+        assert!(crate::profile_refusal(&confinement, Some(1), output).is_some());
         assert_eq!(
             out_of_bounds_write_note(&confinement, Some(1), output, Some(&recovered)),
             None

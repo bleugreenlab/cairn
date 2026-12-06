@@ -2305,6 +2305,7 @@ pub mod testing {
             stop: None,
             build_jobs: None,
             unrecorded_cache_checkpoint: None,
+            profile_refusal: None,
             build_job_processes: None,
             operator_environment: None,
         };

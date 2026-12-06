@@ -3782,6 +3782,7 @@ mod tests {
                 command: "bun run bumpver --files-only 1.2.4".into(),
                 timeout_ms: 60_000,
                 node: "cairn://p/cairn/1/1/builder".into(),
+                sandbox: None,
                 declaration: Some(DeclaredAct {
                     name: "bump".into(),
                     label: "Bump the version".into(),

@@ -363,21 +363,12 @@ impl Crossing {
         }
         let offer = self.offer.as_ref()?;
         let command = self.command.as_deref()?;
-        let (name, on_desktop, floor) =
-            match crate::fleet::management::resolve_executor_reference(orch, &offer.executor) {
-                Ok(id) => (
-                    crate::fleet::management::public_name(orch, &id),
-                    id == crate::fleet::desktop_executor(),
-                    crate::operator_requests::fenced_command::executor_floor(orch, &id).map(|_| ()),
-                ),
-                Err(error) => (offer.executor.clone(), false, Err(error)),
-            };
-        Some(crate::operator_requests::fenced_command::offer_for(
+        Some(request_offer_on(
+            orch,
+            &offer.executor,
             command,
-            Some(&name),
-            on_desktop,
-            floor,
             offer.declared_check,
+            false,
         ))
     }
 
@@ -684,6 +675,45 @@ fn response_is_allow(response_json: &str) -> bool {
 }
 
 /// Collapse a command to a stable descriptor for session-grant matching.
+/// The one `fenced_command` offer a `run` refusal appends, for `command` on
+/// `executor` (a public name or stable id). The floor is read live, so an
+/// executor that cannot take the act gets the reason rather than a request it
+/// would refuse.
+fn request_offer_on(
+    orch: &Orchestrator,
+    executor: &str,
+    command: &str,
+    declared_check: bool,
+    unsandboxed: bool,
+) -> String {
+    let (name, on_desktop, floor) =
+        match crate::fleet::management::resolve_executor_reference(orch, executor) {
+            Ok(id) => (
+                crate::fleet::management::public_name(orch, &id),
+                id == crate::fleet::desktop_executor(),
+                crate::operator_requests::fenced_command::executor_floor(orch, &id).map(|_| ()),
+            ),
+            Err(error) => (executor.to_string(), false, Err(error)),
+        };
+    crate::operator_requests::fenced_command::offer_for(
+        command,
+        Some(&name),
+        on_desktop,
+        floor,
+        declared_check,
+        unsandboxed,
+    )
+}
+
+/// The offer a `run` item appends when its output shows a sandbox profile
+/// refused a tool that will not run inside any (the executor's typed
+/// `profile_refusal`): the same command as a run request with no sandbox, on
+/// the executor that ran it. Whatever the exit status: in `echo a; ps; echo
+/// b` the refused part is otherwise lost behind a zero exit.
+pub(crate) fn profile_refusal_offer(orch: &Orchestrator, executor: &str, command: &str) -> String {
+    request_offer_on(orch, executor, command, false, true)
+}
+
 fn normalize_command_for_descriptor(command: &str) -> String {
     super::normalize_command(command)
 }

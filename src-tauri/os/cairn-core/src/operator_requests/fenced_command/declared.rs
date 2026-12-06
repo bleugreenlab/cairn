@@ -444,6 +444,7 @@ pub(crate) async fn freeze(
         command: resolved.command,
         timeout_ms: resolved.timeout_ms,
         node: agent.home,
+        sandbox: None,
         declaration: Some(resolved.declaration),
     })
 }

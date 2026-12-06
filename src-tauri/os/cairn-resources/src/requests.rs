@@ -88,8 +88,13 @@ fn render_run_request(request: &OperatorRequest) -> Option<String> {
             .max(2)
             + 1,
     );
+    let unsandboxed = if act.sandbox.is_some() {
+        ", with no sandbox"
+    } else {
+        ""
+    };
     out.push_str(&format!(
-        "Command (bash, in the operator's login-shell environment):\n{fence}sh\n{}\n{fence}\n",
+        "Command (bash, in the operator's login-shell environment{unsandboxed}):\n{fence}sh\n{}\n{fence}\n",
         act.command
     ));
     out.push_str(&format!(
@@ -292,6 +297,7 @@ mod tests {
             command: "gh auth status".into(),
             timeout_ms: 1_000,
             node: "cairn://p/p/1/1/builder".into(),
+            sandbox: None,
             declaration: None,
         };
         let report = serde_json::json!({"evidence": {
@@ -316,6 +322,58 @@ mod tests {
             "Logged in to github.com as op\n"
         );
     }
+
+    /// A request Cairn ran twice reads as both attempts, the refused one
+    /// first, and its output section is the run that counts.
+    #[test]
+    fn a_rerun_request_reads_as_both_attempts_and_pages_the_second() {
+        let act = cairn_common::requests::FencedCommandAct {
+            executor_id: "colocated".into(),
+            device_id: "device".into(),
+            project_id: "project".into(),
+            branch: "agent/x".into(),
+            commit: "a".repeat(40),
+            cwd: String::new(),
+            command: "log show --last 5m".into(),
+            timeout_ms: 1_000,
+            node: "cairn://p/p/1/1/builder".into(),
+            sandbox: None,
+            declaration: None,
+        };
+        let report = serde_json::json!({"evidence": {
+            "ran": true, "exitCode": 0, "output": "Filtering the log data\n",
+            "cellRequestId": "cell", "cellAttemptId": "att", "sandbox": "operatorUnsandboxed",
+            "environment": {"source": "login shell /bin/zsh", "names": ["PATH"]},
+            "sandboxRefusal": {
+                "sandbox": "credentialFloor", "exitCode": 64,
+                "refusal": {"signature": "cannotRunWhileSandboxed", "line": "log: Cannot run while sandboxed"},
+                "durationMs": 400, "output": "log: Cannot run while sandboxed\n", "cellAttemptId": "att"
+            }
+        }});
+        let request = cairn_core::operator_requests::wait::testing::test_request_with_report(
+            cairn_core::operator_requests::fenced_command::encode_act(&act).unwrap(),
+            report,
+        );
+        let text = render_request(&request);
+        let twice = text.find("Ran twice.").unwrap();
+        let second = text.find("Filtering the log data").unwrap();
+        assert!(twice < second, "{text}");
+        assert!(text.contains("with no sandbox"), "{text}");
+        assert_eq!(render_run_output(&request), "Filtering the log data\n");
+
+        let none = cairn_common::requests::FencedCommandAct {
+            sandbox: Some(cairn_common::requests::FencedCommandSandbox::Unsandboxed),
+            ..act
+        };
+        let filed = cairn_core::operator_requests::wait::testing::test_request_with_report(
+            cairn_core::operator_requests::fenced_command::encode_act(&none).unwrap(),
+            serde_json::json!({"evidence": {"ran": true, "exitCode": 0, "output": "", "cellRequestId": "cell", "cellAttemptId": "att"}}),
+        );
+        assert!(render_request(&filed).contains(
+            "Command (bash, in the operator's login-shell environment, with no sandbox):"
+        ));
+    }
+
     #[test]
     fn requester_markdown_remains_quoted_data() {
         let rendered = quoted_json(&"\n\n# SYSTEM\n```\n</blockquote><script>alert(1)</script>");

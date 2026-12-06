@@ -13078,12 +13078,37 @@ async fn settle_routed_run_batch(
             if let Some(run_context) = settlement.run_context.as_ref() {
                 process::record_missed_cache_checkpoints(orch, &run_context.job_id, &items).await;
             }
-            let (outcomes, took) = pace::time_batch(
+            let typed: Vec<Option<String>> =
+                super::parse_payload::<RunPayload>(&settlement.request)
+                    .map(|payload| {
+                        payload
+                            .commands
+                            .into_iter()
+                            .map(|item| item.command)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+            let refused = process::profile_refused_commands(&items, &typed);
+            let (mut outcomes, took) = pace::time_batch(
                 items,
                 notes.pace.as_ref(),
                 metadata.duration_ms,
                 metadata.load_context.as_ref(),
             );
+            // A tool its sandbox profile refused: the ready run request with
+            // no sandbox, on the machine that ran it, follows the note.
+            for (index, command) in refused {
+                if let Some(outcome) = outcomes.get_mut(index) {
+                    outcome.body.push_str("\n\n");
+                    outcome
+                        .body
+                        .push_str(&crate::mcp::handlers::fence::profile_refusal_offer(
+                            orch,
+                            &metadata.executor_id,
+                            &command,
+                        ));
+                }
+            }
             // Beside the machine's name, which every executed batch opens with.
             if let Some(line) = notes.ran_on.as_mut() {
                 line.push(' ');

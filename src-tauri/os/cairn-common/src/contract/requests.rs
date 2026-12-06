@@ -29,6 +29,7 @@ pub(crate) const REQUESTS_CONTRACT: ResourceContract = ResourceContract {
             KeySpec::new("cwd", KeyType::Str, "fenced_command: directory inside your checkout, default its root; a directory elsewhere becomes a leading cd"),
             KeySpec::new("timeout", KeyType::Int, "fenced_command: ms; default and ceiling are the run batch ceiling"),
             KeySpec::new("executor", KeyType::Str, "fenced_command: executor public name; default the operator's desktop machine"),
+            KeySpec::new("sandbox", KeyType::Str, "fenced_command: \"none\" to run with no sandbox, for a tool that refuses inside any sandbox (Apple log, ps, sudo, tccutil). Omitted, Cairn retries once with none if the tool refuses, from the start, so it can take up to twice the timeout"),
             KeySpec::new("declared", KeyType::Str, "fenced_command: a project-declared approved command by name, instead of command"),
             KeySpec::new("params", KeyType::Object, "fenced_command: the declared command's params by name"),
             KeySpec::new("slot", KeyType::Object, "secret_slot: {name, scope?:\"workspace\"|{project}, label, description?, fields:[{name,label}], consumer:{kind:\"storage_backend\"}|{kind:\"mcp_server\",server}, audience?}; never a value"),

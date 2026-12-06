@@ -465,6 +465,9 @@ fn outcome_phrase(outcome: &RequestAttemptOutcome) -> &'static str {
 /// from the request.
 const OUTPUT_WINDOW_BYTES: usize = cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES;
 
+/// The most of a refused first attempt's output shown beside the rerun's.
+const REFUSED_OUTPUT_WINDOW_BYTES: usize = 4 * 1024;
+
 /// A run request's report as text: the one renderer the resumed write and
 /// the request's read both use.
 pub fn render_fenced_command(
@@ -500,7 +503,34 @@ pub fn render_fenced_command(
         } else {
             format!("; passed {}", environment.names.join(", "))
         };
-        lines.push(format!("Ran in: bash, {}{passed}", environment.source));
+        let confinement = super::fenced_command::confinement_phrase(report.sandbox);
+        lines.push(format!(
+            "Ran in: bash, {}{passed}{confinement}",
+            environment.source
+        ));
+    }
+    if let Some(first) = &report.sandbox_refusal {
+        let ended = match (first.timed_out, first.exit_code) {
+            (true, _) => "timed out".to_string(),
+            (false, Some(code)) => format!("exited {code}"),
+            (false, None) => "ended with no exit code".to_string(),
+        };
+        let after = first
+            .duration_ms
+            .map(|ms| format!(" after {}", duration(ms)))
+            .unwrap_or_default();
+        lines.push(format!(
+            "Ran twice. The first attempt, under the credential floor, {ended} with `{}`{after}; Cairn ran the whole command again from the start with no sandbox, so anything before that point ran twice. The result below is the second run.",
+            first.refusal.line
+        ));
+        let output = first.output.trim_end_matches('\n');
+        if !output.is_empty() {
+            let shown = cairn_common::read::elide_tail_biased(output, REFUSED_OUTPUT_WINDOW_BYTES);
+            let fence = fence_for(&shown);
+            lines.push(format!(
+                "First attempt's output:\n{fence}text\n{shown}\n{fence}"
+            ));
+        }
     }
     if let Some(detail) = report.detail.as_deref().filter(|detail| !detail.is_empty()) {
         lines.push(format!("Detail: {detail}"));
@@ -703,7 +733,58 @@ mod tests {
             landed_commit: None,
             sealed_commit: None,
             base: None,
+            sandbox_refusal: None,
         }, "builtCommit": null})
+    }
+
+    /// A rerun's result says it ran twice, under what, why, and that what ran
+    /// before the refusal ran twice, and shows the first attempt's output
+    /// before the second's.
+    #[test]
+    fn a_rerun_reports_both_attempts_and_that_the_command_ran_twice() {
+        let mut report = fenced(true, Some(0), "Filtering the log data\n2026-12-05 entry");
+        report["evidence"]["environment"] =
+            json!({"source":"login shell /bin/zsh","names":["PATH"]});
+        report["evidence"]["sandbox"] = json!("operatorUnsandboxed");
+        report["evidence"]["sandboxRefusal"] = json!({
+            "sandbox": "credentialFloor", "exitCode": 64, "timedOut": false,
+            "refusal": {"signature": "cannotRunWhileSandboxed", "line": "log: Cannot run while sandboxed"},
+            "durationMs": 400, "output": "log: Cannot run while sandboxed\n", "outputBytes": 32,
+            "cellAttemptId": "cell-attempt"
+        });
+        let done = with_attempt(
+            request(RequestKind::FencedCommand, RequestState::Done),
+            "a1",
+            RequestAttemptOutcome::Done,
+            report,
+        );
+        let text = render_outcome(&done);
+        for said in [
+            "the act ran and the command exited 0.",
+            "Ran in: bash, login shell /bin/zsh; passed PATH, with no sandbox",
+            "Ran twice. The first attempt, under the credential floor, exited 64 with `log: Cannot run while sandboxed` after 400 ms; Cairn ran the whole command again from the start with no sandbox, so anything before that point ran twice.",
+            "First attempt's output:\n```text\nlog: Cannot run while sandboxed\n```",
+        ] {
+            assert!(text.contains(said), "{said}\n---\n{text}");
+        }
+        let first = text.find("First attempt's output").unwrap();
+        let second = text.find("Filtering the log data").unwrap();
+        assert!(first < second, "{text}");
+
+        let mut floored = fenced(true, Some(2), "failed");
+        floored["evidence"]["environment"] = json!({"source":"login shell /bin/zsh","names":[]});
+        floored["evidence"]["sandbox"] = json!("credentialFloor");
+        let text = render_outcome(&with_attempt(
+            request(RequestKind::FencedCommand, RequestState::Done),
+            "a1",
+            RequestAttemptOutcome::Done,
+            floored,
+        ));
+        assert!(
+            text.contains("Ran in: bash, login shell /bin/zsh, under the credential floor"),
+            "{text}"
+        );
+        assert!(!text.contains("Ran twice"), "{text}");
     }
 
     #[test]
