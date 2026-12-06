@@ -31,6 +31,7 @@ members = [
   "os/cairn-secret-store",
   "os/cairn-session",
   "os/cairn-speech-wire",
+  "os/cairn-storage",
   "os/cairn-symbols",
   "os/cairn-tls",
   "os/cairn-tokenize",

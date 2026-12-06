@@ -1,0 +1,37 @@
+[package]
+name = "cairn-storage"
+version.workspace = true
+edition = "2021"
+description = "Broker-signable object storage and disposable content caching"
+license = "BUSL-1.1"
+repository = "https://github.com/bleugreenlab/cairn"
+homepage = "https://cairn.computer"
+
+[dependencies]
+cairn-db = { path = "../cairn-db" }
+cairn-tls = { path = "../cairn-tls" }
+async-trait = "0.1"
+reqwest = { version = "0.12", default-features = false, features = ["stream"] }
+url = "2"
+bytes = "1"
+futures-util = "0.3"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros", "net", "io-util"] }
+sha2 = "0.10"
+hmac = "0.12"
+thiserror = "2"
+quick-xml = { version = "0.38", features = ["serialize"] }
+serde = { version = "1", features = ["derive"] }
+chrono = "0.4"
+httpdate = "1"
+log = "0.4"
+
+[dev-dependencies]
+tempfile = "3"
+static_assertions = "1"
+serde_json = "1"
+axum = "0.8"
+tokio = { version = "1", features = ["test-util"] }
+
+[features]
+default = []
+test-utils = []

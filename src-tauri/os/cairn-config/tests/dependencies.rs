@@ -57,6 +57,7 @@ fn configuration_and_test_graph_do_not_depend_on_storage_or_runtime() {
                         | "cairn-orch"
                         | "cairn-exec"
                         | "cairn-db"
+                        | "cairn-storage"
                         | "turso"
                         | "tantivy"
                         | "cairn-codec"

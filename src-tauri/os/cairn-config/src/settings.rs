@@ -563,6 +563,11 @@ pub struct SettingsFile {
     /// saves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     archive: Option<ArchiveSettings>,
+    /// Non-secret backend intent, absent means local; not in the runtime DTO.
+    /// Kept opaque so invalid storage cannot default unrelated security settings.
+    /// The dedicated storage loader validates this section.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    storage: Option<serde_yaml::Value>,
 }
 
 /// `archive` in `settings.yaml`.
@@ -1023,6 +1028,7 @@ impl SettingsFile {
             accepted_fence_commands: None,
             event_log: None,
             archive: None,
+            storage: None,
             web_fetch: None,
             active_web_fetch: None,
             web_search: None,
@@ -2694,6 +2700,7 @@ mod tests {
         ("acceptedFenceCommands", "set_accepted_fence_command"),
         ("eventLog", "hand-edited YAML (load_event_log_settings)"),
         ("archive", "hand-edited YAML (load_archive_settings)"),
+        ("storage", "set_storage_settings"),
     ];
 
     /// The top-level keys `SettingsFile` reads, as serde names them (renames

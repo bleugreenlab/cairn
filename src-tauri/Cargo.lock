@@ -1073,6 +1073,7 @@ dependencies = [
  "serde_yaml",
  "sha2 0.10.9",
  "tempfile",
+ "url",
  "uuid",
 ]
 
@@ -1522,6 +1523,32 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.18",
  "tungstenite 0.26.2",
+]
+
+[[package]]
+name = "cairn-storage"
+version = "0.14.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "bytes",
+ "cairn-db",
+ "cairn-tls",
+ "chrono",
+ "futures-util",
+ "hmac",
+ "httpdate",
+ "log",
+ "quick-xml",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "static_assertions",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "url",
 ]
 
 [[package]]
@@ -6106,6 +6133,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b66c2058c55a409d601666cffe35f04333cf1013010882cec174a7467cd4e21c"
 dependencies = [
  "memchr",
+ "serde",
 ]
 
 [[package]]

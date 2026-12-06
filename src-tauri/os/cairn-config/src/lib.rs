@@ -24,6 +24,7 @@ pub mod project_settings;
 pub mod providers;
 pub mod served_api;
 pub mod settings;
+pub mod storage;
 pub mod voice;
 pub mod yaml_edit;
 

@@ -51,7 +51,7 @@ pub fn content_hash(bytes: &[u8]) -> String {
 }
 
 mod file;
-pub use file::{FileContentStore, ARCHIVE_MARKER};
+pub use file::{CacheContentStore, CacheEntry, FileContentStore, ARCHIVE_MARKER, CACHE_MARKER};
 
 /// Why a content store could not answer.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
