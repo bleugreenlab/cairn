@@ -126,8 +126,13 @@ pub(crate) fn room_wait_clause(status: &crate::fleet::CheckCandidateStatus) -> O
         }
         CheckCandidateStatus::HoldingRoom { room_seq, hold } => match hold {
             Some(hold) => format!("holding room for it ({hold}; room #{room_seq})"),
-            None => format!("asked to hold room for it, not yet in its announced room #{room_seq}"),
+            None => format!(
+                "asked to hold room for it; its answer is not yet announced (room #{room_seq})"
+            ),
         },
+        CheckCandidateStatus::HoldLost { room_seq } => format!(
+            "dropped the room it held for it (room #{room_seq} lacks it); asked again once its figures change"
+        ),
         CheckCandidateStatus::RoomNotAnnounced {
             attached_at_unix_ms,
         } => match attached_at_unix_ms {
@@ -188,7 +193,7 @@ pub(super) fn describe_placement_account(
             | CheckCandidateStatus::RoomNotAnnounced { .. } => {
                 each.push(format!("{name} {}", wait.unwrap_or_default()))
             }
-            CheckCandidateStatus::HoldingRoom { .. } => {
+            CheckCandidateStatus::HoldingRoom { .. } | CheckCandidateStatus::HoldLost { .. } => {
                 each.push(format!("{placed_name} {}", wait.unwrap_or_default()))
             }
             CheckCandidateStatus::LinkStale { since_unix_ms } => each.push(format!(

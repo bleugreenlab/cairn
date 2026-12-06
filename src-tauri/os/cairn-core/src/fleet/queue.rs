@@ -1932,15 +1932,26 @@ impl ExecutionQueue {
             .collect()
     }
 
-    /// The request ids bound to this link that somebody is still waiting for.
-    pub(crate) fn waiting_request_ids(&self, executor_id: &str, generation: u64) -> Vec<String> {
+    /// The request ids somebody is still waiting for that this link holds:
+    /// those bound to it, offered or claimed, and those of `reserved` (the
+    /// entries it was asked to hold room for) still queued. One read under
+    /// the queue's lock, so an entry moving between queued and offered to
+    /// this link is named in either state and never missed between two.
+    pub(crate) fn waiting_request_ids(
+        &self,
+        executor_id: &str,
+        generation: u64,
+        reserved: &[EntryId],
+    ) -> Vec<String> {
         let state = self.entries.lock().unwrap();
         state
             .entries
             .values()
             .filter(|entry| {
-                entry.state.executor_id() == Some(executor_id)
-                    && entry.state.generation() == Some(generation)
+                let bound = entry.state.executor_id() == Some(executor_id)
+                    && entry.state.generation() == Some(generation);
+                let held = entry.state == EntryState::Queued && reserved.contains(&entry.id);
+                (bound || held)
                     && entry
                         .waiter
                         .as_ref()

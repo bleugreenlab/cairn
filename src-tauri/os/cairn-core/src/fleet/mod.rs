@@ -512,8 +512,13 @@ pub(crate) enum CheckCandidateStatus {
     /// new figures (cairn/7339 comment 11).
     RefusedTwice { room_seq: u64 },
     /// It was asked to hold room for the request until its running work
-    /// ends. `hold` is the hold its announced room carries, when it does.
+    /// ends. `hold` is the hold its announced room carries; `None` while no
+    /// room it announced since the ask has answered it.
     HoldingRoom { room_seq: u64, hold: Option<String> },
+    /// Its room `room_seq` lacks the hold it was asked for: it never
+    /// installed it, or dropped it. It is asked again once its figures
+    /// change.
+    HoldLost { room_seq: u64 },
     /// Attached, and has announced no room yet: silence, not a lack of room.
     RoomNotAnnounced { attached_at_unix_ms: Option<u64> },
     /// Its link is stale by the placement liveness bound (tenet 1311): last
@@ -576,6 +581,7 @@ impl CheckCandidateStatus {
             | Self::NoRoomFits { .. }
             | Self::RefusedTwice { .. }
             | Self::HoldingRoom { .. }
+            | Self::HoldLost { .. }
             | Self::RoomNotAnnounced { .. }
             | Self::Fits { .. } => None,
         }

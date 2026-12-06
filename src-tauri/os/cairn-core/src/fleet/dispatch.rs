@@ -948,8 +948,17 @@ impl Fleet {
     /// subscriber is still holding on. Residency acquisitions use the same
     /// queue ownership; a response correlation is not a second liveness source.
     /// The complete set is scoped to the bound executor and generation.
+    ///
+    /// A queued request this link was asked to hold headroom for is named too,
+    /// though no offer binds it: the machine keeps a hold only while the report
+    /// names its request. It stops being named when the request leaves the
+    /// dispatcher, holds its room elsewhere, or the link ends.
     pub(super) fn waiting_request_ids(&self, executor_id: &str, generation: u64) -> Vec<String> {
-        let mut ids = self.queue.waiting_request_ids(executor_id, generation);
+        // The placing lock is released before the queue's is taken.
+        let reserved = self.reserved_on_link(executor_id, generation);
+        let mut ids = self
+            .queue
+            .waiting_request_ids(executor_id, generation, &reserved);
         ids.extend(self.adopting.lock().unwrap().iter().cloned());
         ids.extend(
             self.check_claims_for_machine(executor_id)

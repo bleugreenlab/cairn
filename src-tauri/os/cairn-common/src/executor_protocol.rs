@@ -7349,6 +7349,14 @@ pub struct LearnedResourceEstimate {
 /// text changes; no frame, field or variant does, and an older peer sends
 /// and reads the same `MemoryAvailable`.
 ///
+/// cairn/8406 does not move the number. A runner's `WaitingRequests` report
+/// now also names a queued request a machine was asked to hold headroom for,
+/// which is what the report already means: the runner still has a live
+/// waiter for it. The runner also reads a room's `holds` as the machine's word
+/// on whether it holds room for a request, asking again where a hold lapses.
+/// Only what the runner puts in a field that already exists, and how it reads
+/// one, change; an older executor keeps a named hold as it always has.
+///
 /// cairn/8386 does not move the number. Dropping an executor's launch broker
 /// now also removes the test-only root-helper fixture from its private
 /// directory, so test runs stop leaking `cairn-launch-*` directories. Only

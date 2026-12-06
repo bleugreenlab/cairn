@@ -2822,6 +2822,167 @@ fn a_waiting_report_never_asserts_liveness_for_another_link() {
     );
 }
 
+/// A machine keeps a headroom hold only while the runner's waiting report
+/// names its request, and the reserve offer that installs a hold is refused,
+/// which leaves the request queued and bound to no link. So the report names
+/// a queued request its link was asked to hold room for, on that link and
+/// generation alone, and stops naming it as the hold ends: claimed on
+/// another machine, withdrawn, abandoned by its waiter, moved to another
+/// machine, or its link ended.
+#[test]
+fn a_waiting_report_names_a_reserved_entry_until_its_hold_ends() {
+    use super::dispatcher::{Candidate, Waiting};
+    use cairn_common::executor_protocol::{
+        Allowance, AnnouncedRoom, CellCommandClass, CompileSlots, DiskRoom, MemoryRoom, Need,
+        ResourceReservation, ResourceReservationSource,
+    };
+    const GIB: u64 = 1 << 30;
+    let now = unix_time_ms();
+    let need = Need::of(
+        &ResourceReservation {
+            memory_bytes: 8 * GIB,
+            disk_growth_bytes: GIB,
+            concurrency_units: 8,
+            source: ResourceReservationSource::Learned,
+            ..ResourceReservation::default()
+        },
+        CellCommandClass::Other,
+        false,
+        cairn_common::pipe_health::PipeFloorWork::Process,
+        true,
+        None,
+        CompileSlots::of(8),
+    );
+    // Every core given out: nothing fits, and a drained room holds the work.
+    let busy = AnnouncedRoom {
+        slots: CompileSlots::of(32),
+        compiling: 0,
+        test_cores: 0,
+        standing: Default::default(),
+        cores: Allowance {
+            limit: 32,
+            committed: 32,
+        },
+        memory: Some(MemoryRoom {
+            available_bytes: 64 * GIB,
+            owed_bytes: 0,
+            total_bytes: 64 * GIB,
+        }),
+        memory_budget: None,
+        disk: Some(DiskRoom {
+            free_bytes: 1_000 * GIB,
+            watermark_bytes: 10 * GIB,
+            reserved_bytes: 0,
+            inodes: None,
+        }),
+        disk_budget: None,
+        reclaimable_memory_bytes: 0,
+        alone: None,
+        provisioning: Vec::new(),
+        holds: Vec::new(),
+        closures: Vec::new(),
+    };
+    let candidates = |machines: &[&str]| {
+        machines
+            .iter()
+            .map(|machine| {
+                (
+                    machine.to_string(),
+                    Candidate {
+                        need: need.clone(),
+                        warm: false,
+                        preference: Default::default(),
+                        key: Default::default(),
+                        away: false,
+                    },
+                )
+            })
+            .collect::<HashMap<_, _>>()
+    };
+    // Standing work queued for a waiter, reserve-offered to `exec` (the
+    // first name of the machines equally able), which refused the offer.
+    let reserved = |machines: &[&str]| {
+        let pool = Fleet::default();
+        let key = ("held".to_string(), "attempt".to_string());
+        let (entry_id, waiter) = enqueue_entry(&pool, &key, None);
+        let waiting = Waiting {
+            entry_id: entry_id.clone(),
+            standing: true,
+            priority: cairn_common::wire_vocabulary::CellPriority::ReviewCheck,
+            queued_at_unix_ms: now,
+            sequence: 0,
+            horizon_unix_ms: now + 3_600_000,
+            reserve_from_unix_ms: now,
+            candidates: candidates(machines),
+            may_spill: true,
+        };
+        pool.with_dispatcher_for_test(|core| {
+            let mut admit = |_: &str, _: &str| true;
+            for machine in machines {
+                core.attach_link(machine, 1, now, &mut admit);
+                core.set_room(machine, 1, 1, busy.clone(), now, &mut admit);
+            }
+            let joined = core.enqueue(waiting, now, &mut admit);
+            assert_eq!(joined.assigned.len(), 1);
+            assert!(joined.assigned[0].reserve);
+            assert_eq!(joined.assigned[0].executor_id, "exec");
+            core.decline(&entry_id, "exec", 1, now, &mut admit);
+            assert_eq!(core.reserved_on(&entry_id), Some("exec"));
+        });
+        (pool, entry_id, waiter)
+    };
+    let named = |pool: &Fleet, executor_id: &str, generation: u64| {
+        pool.waiting_request_ids(executor_id, generation)
+    };
+    let held = vec!["held".to_string()];
+
+    let (pool, entry_id, _waiter) = reserved(&["exec", "other"]);
+    assert_eq!(named(&pool, "exec", 1), held);
+    assert!(named(&pool, "other", 1).is_empty(), "another link");
+    assert!(named(&pool, "exec", 2).is_empty(), "another generation");
+    pool.with_dispatcher_for_test(|core| core.claimed(&entry_id, "other"));
+    assert!(named(&pool, "exec", 1).is_empty(), "claimed elsewhere");
+
+    let (pool, entry_id, _waiter) = reserved(&["exec"]);
+    pool.with_dispatcher_for_test(|core| core.withdraw(&entry_id, now, &mut |_, _| true));
+    assert!(named(&pool, "exec", 1).is_empty(), "withdrawn");
+
+    let (pool, _, waiter) = reserved(&["exec"]);
+    drop(waiter);
+    assert!(named(&pool, "exec", 1).is_empty(), "its waiter went away");
+
+    let (pool, entry_id, _waiter) = reserved(&["exec", "other"]);
+    pool.with_dispatcher_for_test(|core| {
+        let moved = core.set_candidates(&entry_id, candidates(&["other"]), now, &mut |_, _| true);
+        assert!(moved.assigned[0].reserve);
+    });
+    assert!(
+        named(&pool, "exec", 1).is_empty(),
+        "moved to another machine"
+    );
+    assert_eq!(
+        named(&pool, "other", 1),
+        held,
+        "asked of the machine it moved to"
+    );
+
+    // Re-offered to its own machine after the dispatcher was read and before
+    // the queue is: the reservation read first still names it, offered now.
+    let (pool, entry_id, _waiter) = reserved(&["exec"]);
+    let read_first = pool.reserved_on_link("exec", 1);
+    assert!(pool.queue.offer(&entry_id, "exec", "exec", 1, now));
+    assert_eq!(
+        pool.queue.waiting_request_ids("exec", 1, &read_first),
+        held,
+        "re-offered between the two reads"
+    );
+    assert_eq!(named(&pool, "exec", 1), held, "offered");
+
+    let (pool, _, _waiter) = reserved(&["exec"]);
+    pool.with_dispatcher_for_test(|core| core.detach("exec", 1, now, &mut |_, _| true));
+    assert!(named(&pool, "exec", 1).is_empty(), "its link ended");
+}
+
 #[tokio::test(start_paused = true)]
 async fn residency_responses_are_bounded_by_their_link() {
     let pool = Fleet::default();
@@ -4054,6 +4215,7 @@ fn status_kind(status: &CheckCandidateStatus) -> &'static str {
         CheckCandidateStatus::NoRoomFits { .. } => "no room fits",
         CheckCandidateStatus::RefusedTwice { .. } => "refused twice",
         CheckCandidateStatus::HoldingRoom { .. } => "holding room",
+        CheckCandidateStatus::HoldLost { .. } => "hold lost",
         CheckCandidateStatus::RoomNotAnnounced { .. } => "not announced",
         CheckCandidateStatus::LinkStale { .. } => "link stale",
         CheckCandidateStatus::Away { .. } => "away",

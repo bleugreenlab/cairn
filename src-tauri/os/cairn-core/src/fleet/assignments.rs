@@ -441,6 +441,8 @@ fn account_rows(
                                     .find(|hold| hold.entry_id == entry_id)
                                     .map(describe_hold),
                             }
+                        } else if let Some(room_seq) = core.hold_lost(entry_id, executor_id) {
+                            CheckCandidateStatus::HoldLost { room_seq }
                         } else {
                             match core.shortfall(entry_id, executor_id, now) {
                                 Some(Err(_))
@@ -2322,6 +2324,14 @@ impl Fleet {
         self.dispatch(|core, mut admit, now| core.requeue(entry_id, now, &mut admit));
     }
 
+    /// The entries `executor_id`'s link `generation` was asked to hold room
+    /// for ([`Dispatcher::reserved_on_link`]).
+    pub(super) fn reserved_on_link(&self, executor_id: &str, generation: u64) -> Vec<String> {
+        self.lock_placing()
+            .core
+            .reserved_on_link(executor_id, generation)
+    }
+
     /// A machine claimed the entry: it leaves the dispatcher, and room held
     /// for it elsewhere is released.
     pub(super) fn dispatcher_claimed(&self, entry_id: &str, executor_id: &str) {
@@ -2761,6 +2771,11 @@ impl Fleet {
     /// connection snapshot and the work worked out from it.
     pub(super) fn after_figure_snapshot_for_test(&self, hook: SnapshotHook) {
         self.lock_placing().after_snapshot = Some(hook);
+    }
+
+    /// Act on the dispatcher directly, carrying out nothing it decides.
+    pub(super) fn with_dispatcher_for_test<T>(&self, act: impl FnOnce(&mut Dispatcher) -> T) -> T {
+        act(&mut self.lock_placing().core)
     }
 
     /// Make the deadline task panic the next time a deadline fires.
