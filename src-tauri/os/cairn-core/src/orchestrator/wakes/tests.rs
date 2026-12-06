@@ -1196,6 +1196,99 @@ fn checks_settled_message_carries_verdict_tally_lanes_and_gaps() {
     assert!(message.contains(uri));
 }
 
+/// A settled wave is read for its verdict, its reds and its greens. Lanes that
+/// need attention lead, and lanes that did not run are rolled up one line per
+/// reason, so a dozen main-only lanes say their shared remedy once.
+#[test]
+fn checks_settled_message_leads_with_attention_and_rolls_up_lanes_that_did_not_run() {
+    use crate::execution::checks_settlement::{classify, ChecksSnapshot};
+    use crate::execution::checks_status::{main_only_notice, NodeCheckState, NodeCheckStatus};
+    use crate::messages::delivery::HeadTurn;
+
+    let lane = |name: &str, state: NodeCheckState, when: &str| NodeCheckStatus {
+        observation_id: None,
+        job_id: "job".to_string(),
+        request_id: None,
+        name: name.to_string(),
+        state,
+        policy: "advisory".to_string(),
+        when: when.to_string(),
+        cached: None,
+        duration_ms: None,
+        ran_at: None,
+        passed: None,
+        failed: None,
+        skipped: None,
+        deferred: None,
+        parser: None,
+        complete: None,
+        selection: None,
+        suite_failures: None,
+        failure_names: Vec::new(),
+        output_tail: None,
+        failure_kind: None,
+        suppressed_after: None,
+        executor: None,
+        verified_on: None,
+        notice: (when == "main").then(|| main_only_notice(name)),
+        declared_unverified: None,
+        progress: None,
+        base_attribution: None,
+        evidence: None,
+        plan_audit_note: None,
+    };
+    // Name order, as `/checks` renders them: the passed lane sorts first.
+    let statuses = vec![
+        lane("agy-pin", NodeCheckState::NotApplicable, "main"),
+        lane("api", NodeCheckState::Passed, "review"),
+        lane("benchmark-ladder", NodeCheckState::NotApplicable, "review"),
+        lane("dead-code", NodeCheckState::NotApplicable, "review"),
+        lane("lint", NodeCheckState::Failed, "review"),
+        lane("macos-compile", NodeCheckState::NotApplicable, "main"),
+        lane("rust-tests", NodeCheckState::Pending, "review"),
+        lane("windows-tests", NodeCheckState::NotApplicable, "main"),
+    ];
+    let names: Vec<String> = statuses.iter().map(|status| status.name.clone()).collect();
+    let snapshot = ChecksSnapshot {
+        settlement: classify(&statuses, HeadTurn::Idle, false),
+        statuses,
+        terminal_reason: Some("the wave was withdrawn".to_string()),
+        retired: None,
+    };
+    let message =
+        format_checks_settled_message("builder", "cairn://p/p/1/1/builder/checks", &snapshot);
+    let lines: Vec<&str> = message.lines().collect();
+    let at = |prefix: &str| {
+        lines
+            .iter()
+            .position(|line| line.starts_with(prefix))
+            .unwrap_or_else(|| panic!("no line starting {prefix:?} in:\n{message}"))
+    };
+
+    let passed = at("- api [passed]");
+    assert!(at("- lint [failed]") < passed, "{message}");
+    assert!(
+        at("- rust-tests [no verdict recorded at this head]") < passed,
+        "{message}"
+    );
+    let main_only = at("- main cadence only (3): agy-pin, macos-compile, windows-tests \u{2014} ");
+    let excluded = at("- not applicable to this diff (2): benchmark-ladder, dead-code");
+    assert!(passed < main_only && main_only < excluded, "{message}");
+    assert_eq!(
+        message.matches("a check request answers").count(),
+        1,
+        "the remedy is said once: {message}"
+    );
+    assert_eq!(message.matches("to cairn:~/checks").count(), 1, "{message}");
+    assert!(!message.contains("[not applicable]"), "{message}");
+    for name in names {
+        assert!(
+            message.contains(&name),
+            "{name} is missing from:\n{message}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn terminal_exit_wake_fires_once_then_is_consumed() {
     let db = migrated_db().await;

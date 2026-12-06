@@ -2340,6 +2340,19 @@ pub(crate) fn main_only_notice(name: &str) -> String {
     )
 }
 
+/// The one line a settled resume gives every main-only lane that has no
+/// verdict on this head: their names, then the remedy [`main_only_notice`]
+/// gives each lane on its own, said once for all of them.
+pub(crate) fn main_only_rollup(names: &[&str]) -> String {
+    format!(
+        "main cadence only ({}): {} \u{2014} these run on the default branch after merges; \
+         a check request answers one on demand: append {{suite:\"<name>\",revision:\"<ref>\"}} \
+         to cairn:~/checks, then run waitFor on the request URI",
+        names.len(),
+        names.join(", ")
+    )
+}
+
 // Review logs are retained across waves and replaced only when a placement
 // group completes. Until a current observation exists, the job/member path can
 // still belong to an earlier wave; only write checks stream into it live.

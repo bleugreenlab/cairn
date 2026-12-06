@@ -17,7 +17,8 @@ use super::routing::route_wake;
 use super::types::*;
 
 /// The resume message a subscriber sees: the node, the one-word verdict, the
-/// lane tally, every lane on a line, and the URI to read for the output.
+/// lane tally, the lanes as [`ChecksSnapshot::lane_lines`] orders and groups
+/// them, and the URI to read for the output.
 pub(crate) fn format_checks_settled_message(
     label: &str,
     uri: &str,

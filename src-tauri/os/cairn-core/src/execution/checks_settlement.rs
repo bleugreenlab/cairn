@@ -15,8 +15,8 @@
 //! includes them and NAMES them, rather than implying a verdict is still coming.
 
 use crate::execution::checks_status::{
-    format_status_annotation, node_check_statuses, node_retirement, NodeCheckState,
-    NodeCheckStatus, RetiredNode,
+    format_status_annotation, main_only_notice, main_only_rollup, node_check_statuses,
+    node_retirement, NodeCheckState, NodeCheckStatus, RetiredNode,
 };
 use crate::messages::delivery::HeadTurn;
 use crate::orchestrator::Orchestrator;
@@ -342,39 +342,91 @@ impl ChecksSnapshot {
         parts.join(", ")
     }
 
-    /// Every watched lane on one line each, the way the resume inlines them.
+    /// The watched lanes as the resume inlines them, in the order a reader
+    /// acts on them: lanes that need attention (failed, unverified, running,
+    /// no verdict), then passed lanes, one line each with their detail; then
+    /// the lanes that did not run, one line per reason.
     ///
     /// Deliberately terse next to the `/checks` resource's own render: a resume
     /// carries the shape of the answer and the URI to read for the rest, not a
-    /// suite's output.
+    /// suite's output. Not-run lanes whose only account is their reason are
+    /// rolled up by it, so a remedy shared by a dozen main-only lanes is said
+    /// once; one that says anything more keeps its own line.
     pub(crate) fn lane_lines(&self) -> Vec<String> {
-        self.statuses
-            .iter()
-            .map(|status| {
-                let state = if self.settlement.is_settled() {
-                    status.state.settled_label()
-                } else {
-                    match status.state {
-                        NodeCheckState::Pending => "pending",
-                        state => state.settled_label(),
+        let mut attention = Vec::new();
+        let mut passed = Vec::new();
+        let mut not_run = Vec::new();
+        let mut main_only: Vec<&str> = Vec::new();
+        let mut excluded: Vec<&str> = Vec::new();
+        for status in &self.statuses {
+            let annotation = format_status_annotation(status);
+            if status.state == NodeCheckState::NotApplicable && status.base_attribution.is_none() {
+                let main_notice = main_only_notice(&status.name);
+                match annotation.as_deref() {
+                    Some(notice) if status.when == "main" && notice == main_notice => {
+                        main_only.push(&status.name);
+                        continue;
                     }
-                };
-                let line = match format_status_annotation(status) {
-                    Some(annotation) => format!("- {} [{state}] {annotation}", status.name),
-                    None => format!("- {} [{state}]", status.name),
-                };
-                // The buckets themselves are on `/checks`; the resume carries
-                // only the headline of what the base's rows observed.
-                match &status.base_attribution {
-                    Some(attribution) => format!(
-                        "{line}; against base `{}`: {}",
-                        attribution.base.get(..12).unwrap_or(&attribution.base),
-                        attribution.headline()
-                    ),
-                    None => line,
+                    None if status.when != "handoff" => {
+                        excluded.push(&status.name);
+                        continue;
+                    }
+                    _ => {}
                 }
-            })
-            .collect()
+            }
+            let line = self.lane_line(status, annotation);
+            match status.state {
+                NodeCheckState::Passed => passed.push(line),
+                NodeCheckState::NotApplicable | NodeCheckState::Unsupported => not_run.push(line),
+                NodeCheckState::Failed
+                | NodeCheckState::Unverified
+                | NodeCheckState::Running
+                | NodeCheckState::Pending => attention.push(line),
+            }
+        }
+        if !main_only.is_empty() {
+            not_run.insert(0, format!("- {}", main_only_rollup(&main_only)));
+        }
+        if !excluded.is_empty() {
+            let at = usize::from(!main_only.is_empty());
+            not_run.insert(
+                at,
+                format!(
+                    "- not applicable to this diff ({}): {}",
+                    excluded.len(),
+                    excluded.join(", ")
+                ),
+            );
+        }
+        attention.extend(passed);
+        attention.extend(not_run);
+        attention
+    }
+
+    /// One lane on its own line: name, state and annotation.
+    fn lane_line(&self, status: &NodeCheckStatus, annotation: Option<String>) -> String {
+        let state = if self.settlement.is_settled() {
+            status.state.settled_label()
+        } else {
+            match status.state {
+                NodeCheckState::Pending => "pending",
+                state => state.settled_label(),
+            }
+        };
+        let line = match annotation {
+            Some(annotation) => format!("- {} [{state}] {annotation}", status.name),
+            None => format!("- {} [{state}]", status.name),
+        };
+        // The buckets themselves are on `/checks`; the resume carries only the
+        // headline of what the base's rows observed.
+        match &status.base_attribution {
+            Some(attribution) => format!(
+                "{line}; against base `{}`: {}",
+                attribution.base.get(..12).unwrap_or(&attribution.base),
+                attribution.headline()
+            ),
+            None => line,
+        }
     }
 }
 
