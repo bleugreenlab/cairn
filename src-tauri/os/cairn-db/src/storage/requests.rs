@@ -832,10 +832,16 @@ async fn accept_conn(conn: &TrackedConnection, a: &RequestAcceptance) -> DbResul
         .await?
         .ok_or_else(|| error("attempt missing"))
 }
+/// Decline an open request at `revision`. With `expected_facts_version`, also
+/// only while its published facts are still that version: refreshing facts
+/// does not advance the request revision, so a decline justified by what the
+/// facts said must compare them in the same transaction.
+#[allow(clippy::too_many_arguments)]
 pub async fn decline_request(
     db: &LocalDb,
     request: &str,
     revision: i64,
+    expected_facts_version: Option<i64>,
     reason: &str,
     actor: &PrincipalRef,
     appearance: &AppearanceSnapshot,
@@ -853,6 +859,7 @@ pub async fn decline_request(
     db.exclusive(move |conn| { let request=request_owned.clone(); let reason=reason_owned.clone(); let actor=actor_owned.clone(); let appearance=appearance_owned.clone(); Box::pin(async move {let request=request.as_str(); let reason=reason.as_str(); let actor=&actor; let appearance=&appearance;
         let r=get_conn(conn,request).await?.ok_or_else(||error("request not found"))?;
         if r.state!=RequestState::Open||r.revision!=revision {return Err(error("stale or non-open request"));}
+        if expected_facts_version.is_some_and(|v| r.facts.as_ref().map(|f| f.version)!=Some(v)) {return Err(error("request facts changed since they were read"));}
         let report=encode(&json!({"decision":"declined","reason":reason,"operator":actor,"appearance":appearance,"decided_at":now}))?;
         for m in &r.member_request_ids {
             conn.execute("UPDATE requests SET state='declined',report_json=?2,updated_at=?3 WHERE id=?1",params![m.clone(),report.clone(),now]).await?;
@@ -2426,13 +2433,22 @@ mod tests {
             .unwrap();
         let (p, s) = proof();
         assert!(
-            decline_request(&db, &r.request.id, r.request.revision, " ", &p, &s, 2)
+            decline_request(&db, &r.request.id, r.request.revision, None, " ", &p, &s, 2)
                 .await
                 .is_err()
         );
-        let d = decline_request(&db, &r.request.id, r.request.revision, "not now", &p, &s, 2)
-            .await
-            .unwrap();
+        let d = decline_request(
+            &db,
+            &r.request.id,
+            r.request.revision,
+            None,
+            "not now",
+            &p,
+            &s,
+            2,
+        )
+        .await
+        .unwrap();
         assert_eq!(d.state, RequestState::Declined);
         assert!(db
             .write(|conn| Box::pin(async move {
@@ -2980,6 +2996,7 @@ mod tests {
                     &db,
                     &card.id,
                     card.revision,
+                    None,
                     "not now",
                     &operator,
                     &appearance,

@@ -820,6 +820,41 @@ pub async fn decline(
     principal: &PrincipalRef,
     appearance: &AppearanceSnapshot,
 ) -> Result<OperatorRequest, String> {
+    decline_at(orch, id, revision, None, reason, principal, appearance).await
+}
+
+/// [`decline`], refused unless the request's published facts are still
+/// `facts_version`: for a decline justified by what those facts said.
+pub async fn decline_at_facts(
+    orch: &Orchestrator,
+    id: &str,
+    revision: i64,
+    facts_version: i64,
+    reason: &str,
+    principal: &PrincipalRef,
+    appearance: &AppearanceSnapshot,
+) -> Result<OperatorRequest, String> {
+    decline_at(
+        orch,
+        id,
+        revision,
+        Some(facts_version),
+        reason,
+        principal,
+        appearance,
+    )
+    .await
+}
+
+async fn decline_at(
+    orch: &Orchestrator,
+    id: &str,
+    revision: i64,
+    facts_version: Option<i64>,
+    reason: &str,
+    principal: &PrincipalRef,
+    appearance: &AppearanceSnapshot,
+) -> Result<OperatorRequest, String> {
     validate_operator(principal, appearance)?;
     if reason.trim().is_empty() {
         return Err("Declining an operator request requires a nonblank reason".into());
@@ -828,6 +863,7 @@ pub async fn decline(
         &orch.db.local,
         id,
         revision,
+        facts_version,
         &scrub_text(reason.into()),
         principal,
         appearance,

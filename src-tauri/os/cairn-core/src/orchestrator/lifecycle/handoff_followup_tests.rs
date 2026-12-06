@@ -184,6 +184,58 @@ pub async fn parent_pushes(orch: &Orchestrator) -> Vec<String> {
         .await
         .unwrap()
 }
+/// The builder's own `/checks`, as an agent subscribes to it.
+pub const OWN_CHECKS: &str = "cairn://p/prj/2/1/builder/checks";
+/// Arm the builder's settled-checks wake on its own node, in `state`, as the
+/// agent arms it through `cairn:~/wakes`.
+pub async fn arm_checks_wake(orch: &Orchestrator, state: &str) {
+    orch.db
+        .local
+        .execute(
+            "INSERT INTO wake_subscriptions(id, job_id, source_kind, source_ref, fact_kinds_json,
+                                            state, created_by, created_at, updated_at, one_shot)
+             VALUES ('armed-checks', ?1, 'condition', ?2, '[\"checks_settled\"]', ?3, 'agent',
+                     11, 11, 1)",
+            params![BUILDER, OWN_CHECKS, state],
+        )
+        .await
+        .unwrap();
+}
+/// Point the builder at a turn-end wave in `state`.
+pub async fn set_wave(orch: &Orchestrator, state: &str) {
+    orch.db
+        .local
+        .execute(
+            "INSERT INTO turn_end_check_attempts(id, job_id, state, created_at, updated_at)
+             VALUES ('wave', ?1, ?2, 11000, 11000)",
+            params![BUILDER, state],
+        )
+        .await
+        .unwrap();
+    orch.db
+        .local
+        .execute(
+            "UPDATE jobs SET turn_end_check_attempt_id = 'wave' WHERE id = ?1",
+            params![BUILDER],
+        )
+        .await
+        .unwrap();
+}
+/// The builder's own lanes settle: the wake its armed subscription waits for.
+pub async fn route_own_checks_settled(
+    orch: &Orchestrator,
+) -> crate::orchestrator::wakes::WakeRouteAction {
+    use crate::execution::checks_settlement::{classify, ChecksSnapshot};
+    let snapshot = ChecksSnapshot {
+        settlement: classify(&[], crate::messages::delivery::HeadTurn::Idle, false),
+        statuses: Vec::new(),
+        terminal_reason: None,
+        retired: None,
+    };
+    crate::orchestrator::wakes::route_checks_settled(orch, "builder", OWN_CHECKS, &snapshot)
+        .await
+        .unwrap()
+}
 /// Replaying the turn end that sent the steer, before the node has taken
 /// another turn, neither steers again nor surfaces the node.
 #[tokio::test(flavor = "multi_thread")]
@@ -305,4 +357,138 @@ async fn a_self_suspended_node_is_untouched() {
     .await;
     assert_eq!(settle_directly(&orch).await, MissingHandoff::NotOwed);
     assert!(steers(&orch).await.is_empty());
+}
+/// A wake the agent armed itself, whose trigger is still to come, will resume
+/// the node: its turn end owes nothing yet (the cairn/8274 shape, a builder
+/// that subscribed to its own checks while its review wave ran).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_armed_wake_still_outstanding_leaves_the_node_alone() {
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+    let cases: [(&str, &str); 5] = [
+        (
+            "the settle wake a not_placed wait left it, on a check request still queued",
+            "INSERT INTO wake_subscriptions(id, job_id, source_kind, source_ref, fact_kinds_json, state, created_by, created_at, updated_at, one_shot)
+               VALUES ('w', 'j-builder', 'condition', 'cairn://p/prj/check-requests/7', '[\"checks_settled\"]', 'active', 'system', 11, 11, 1);
+             INSERT INTO check_requests(id, project_id, suite, consumer, requester_ref, requester_job_id, priority, state, accepted_at_ms, state_since_ms, updated_ms, number)
+               VALUES ('req', 'p', 'rust-tests', 'requested', 'cairn://p/prj/2/1/builder', 'j-builder', 'normal', 'queued', 11000, 11000, 11000, 7);",
+        ),
+        (
+            "the settle wake a not_placed wait left it, on its own wave still in flight",
+            "INSERT INTO wake_subscriptions(id, job_id, source_kind, source_ref, fact_kinds_json, state, created_by, created_at, updated_at, one_shot)
+               VALUES ('w', 'j-builder', 'condition', 'cairn://p/prj/2/1/builder/checks', '[\"checks_settled\"]', 'active', 'system', 11, 11, 1);
+             INSERT INTO turn_end_check_attempts(id, job_id, state, created_at, updated_at)
+               VALUES ('wave', 'j-builder', 'claimed', 11000, 11000);
+             UPDATE jobs SET turn_end_check_attempt_id = 'wave' WHERE id = 'j-builder';",
+        ),
+        (
+            "its checks wake, with its wave still in flight",
+            "INSERT INTO wake_subscriptions(id, job_id, source_kind, source_ref, fact_kinds_json, state, created_by, created_at, updated_at, one_shot)
+               VALUES ('w', 'j-builder', 'condition', 'cairn://p/prj/2/1/builder/checks', '[\"checks_settled\"]', 'active', 'agent', 11, 11, 1);
+             INSERT INTO turn_end_check_attempts(id, job_id, state, created_at, updated_at)
+               VALUES ('wave', 'j-builder', 'submitted', 11000, 11000);
+             UPDATE jobs SET turn_end_check_attempt_id = 'wave' WHERE id = 'j-builder';",
+        ),
+        (
+            "its terminal's exit, with the terminal still running",
+            "INSERT INTO wake_subscriptions(id, job_id, source_kind, source_ref, fact_kinds_json, state, created_by, created_at, updated_at, one_shot)
+               VALUES ('w', 'j-builder', 'process', 'cairn://p/prj/2/1/builder/terminal/dev', '[\"terminal_exit\"]', 'active', 'agent', 11, 11, 1);
+             INSERT INTO job_terminals(id, job_id, session_id, command, status, created_at, slug)
+               VALUES ('t', 'j-builder', 'pty', 'bun dev', 'running', 11, 'dev');",
+        ),
+        (
+            "a rebuild containing a commit, not yet fired",
+            "INSERT INTO wake_subscriptions(id, job_id, source_kind, source_ref, fact_kinds_json, state, created_by, created_at, updated_at, one_shot)
+               VALUES ('w', 'j-builder', 'fact', '{\"contains\":\"COMMIT\",\"fact\":\"runner_booted\",\"project\":\"prj\"}', '[\"runner_booted\"]', 'active', 'agent', 11, 11, 1);",
+        ),
+    ];
+    for (index, (case, sql)) in cases.into_iter().enumerate() {
+        let orch = fixture(&format!("handoff-followup-armed-{index}.db")).await;
+        orch.db
+            .local
+            .execute_script(sql.replace("COMMIT", COMMIT))
+            .await
+            .unwrap();
+        complete_turn_without_ending(&orch).await;
+        assert_eq!(job_status(&orch).await, "blocked", "{case}");
+        assert_eq!(
+            settle_directly(&orch).await,
+            MissingHandoff::NotOwed,
+            "{case}"
+        );
+        assert!(steers(&orch).await.is_empty(), "{case}");
+    }
+}
+/// A subscription that is merely present must not turn the follow-up off:
+/// the system rows every node holds, a muted row, and a row whose trigger is
+/// spent or can never come each leave the node owing its handoff.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_armed_wake_that_cannot_fire_does_not_exempt_the_node() {
+    const SUB: &str = "INSERT INTO wake_subscriptions(id, job_id, source_kind, source_ref, fact_kinds_json, state, created_by, created_at, updated_at, one_shot) VALUES";
+    let cases: [(&str, String); 7] = [
+        (
+            "the settle wake a not_placed wait left it, on a check request since recorded",
+            format!(
+                "{SUB} ('w', 'j-builder', 'condition', 'cairn://p/prj/check-requests/7', '[\"checks_settled\"]', 'active', 'system', 11, 11, 1);
+                 INSERT INTO check_requests(id, project_id, suite, consumer, requester_ref, requester_job_id, priority, state, accepted_at_ms, state_since_ms, updated_ms, number)
+                   VALUES ('req', 'p', 'rust-tests', 'requested', 'cairn://p/prj/2/1/builder', 'j-builder', 'normal', 'recorded', 11000, 11000, 11000, 7);"
+            ),
+        ),
+        (
+            "only the system's peer and user rows",
+            format!(
+                "{SUB} ('peer', 'j-builder', 'peer', NULL, NULL, 'active', 'system', 5, 5, 0),
+                       ('user', 'j-builder', 'user', NULL, NULL, 'active', 'system', 5, 5, 0);"
+            ),
+        ),
+        (
+            "its checks wake, with every lane settled",
+            format!(
+                "{SUB} ('w', 'j-builder', 'condition', 'cairn://p/prj/2/1/builder/checks', '[\"checks_settled\"]', 'active', 'agent', 11, 11, 1);
+                 INSERT INTO turn_end_check_attempts(id, job_id, state, created_at, updated_at)
+                   VALUES ('wave', 'j-builder', 'completed', 11000, 11000);
+                 UPDATE jobs SET turn_end_check_attempt_id = 'wave' WHERE id = 'j-builder';"
+            ),
+        ),
+        (
+            "its checks wake muted, with its wave still in flight",
+            format!(
+                "{SUB} ('w', 'j-builder', 'condition', 'cairn://p/prj/2/1/builder/checks', '[\"checks_settled\"]', 'muted', 'agent', 11, 11, 1);
+                 INSERT INTO turn_end_check_attempts(id, job_id, state, created_at, updated_at)
+                   VALUES ('wave', 'j-builder', 'submitted', 11000, 11000);
+                 UPDATE jobs SET turn_end_check_attempt_id = 'wave' WHERE id = 'j-builder';"
+            ),
+        ),
+        (
+            "its terminal's exit, with the terminal already exited",
+            format!(
+                "{SUB} ('w', 'j-builder', 'process', 'cairn://p/prj/2/1/builder/terminal/dev', '[\"terminal_exit\"]', 'active', 'agent', 11, 11, 1);
+                 INSERT INTO job_terminals(id, job_id, session_id, command, status, exit_code, created_at, exited_at, slug)
+                   VALUES ('t', 'j-builder', 'pty', 'bun dev', 'exited', 0, 11, 12, 'dev');"
+            ),
+        ),
+        (
+            "its terminal's exit, on a terminal that does not exist",
+            format!(
+                "{SUB} ('w', 'j-builder', 'process', 'cairn://p/prj/2/1/builder/terminal/gone', '[\"terminal_exit\"]', 'active', 'agent', 11, 11, 1);"
+            ),
+        ),
+        (
+            "a rebuild containing its own issue, which merges only after its handoff",
+            format!(
+                "{SUB} ('w', 'j-builder', 'fact', '{{\"contains\":\"cairn://p/prj/2\",\"fact\":\"runner_booted\",\"project\":\"prj\"}}', '[\"runner_booted\"]', 'active', 'agent', 11, 11, 1);"
+            ),
+        ),
+    ];
+    for (index, (case, sql)) in cases.into_iter().enumerate() {
+        let orch = fixture(&format!("handoff-followup-spent-{index}.db")).await;
+        orch.db.local.execute_script(&sql).await.unwrap();
+        complete_turn_without_ending(&orch).await;
+        assert_eq!(job_status(&orch).await, "blocked", "{case}");
+        assert_eq!(
+            settle_directly(&orch).await,
+            MissingHandoff::Asked,
+            "{case}"
+        );
+        assert_eq!(steers(&orch).await.len(), 1, "{case}");
+    }
 }

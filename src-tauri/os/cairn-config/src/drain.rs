@@ -679,6 +679,39 @@ impl DrainState {
         self.clear_keys(executor_id, &[DrainOwner::Legacy.key()])
     }
 
+    /// The operator lifting the record they imposed themselves, at the exact
+    /// generation they were shown. Another principal's operator record still
+    /// needs an accepted `lift_drain`, as `impose` refuses to take it over. The
+    /// revision advance makes any in-flight accepted lift settle stale.
+    pub fn clear_own_operator(
+        &mut self,
+        executor_id: &str,
+        principal: &PrincipalRef,
+        expected_generation: u64,
+    ) -> Result<bool, String> {
+        identity(executor_id, FleetConfig::drain_key(executor_id))?;
+        let Some(record) = self
+            .machines
+            .get(FleetConfig::drain_key(executor_id))
+            .and_then(|m| m.records.get(&DrainOwner::Operator.key()))
+        else {
+            return Ok(false);
+        };
+        if record.imposed_by() != Some(principal) {
+            return Err(format!(
+                "operator drain generation {} was imposed by another principal; accept a lift_drain request for it",
+                record.generation
+            ));
+        }
+        if record.generation != expected_generation {
+            return Err(format!(
+                "operator drain is now generation {}, not {expected_generation}; refresh and try again",
+                record.generation
+            ));
+        }
+        self.clear_keys(executor_id, &[DrainOwner::Operator.key()])
+    }
+
     pub fn release_runtime(&mut self, token: &RuntimeDrainToken) -> Result<bool, String> {
         identity(&token.executor_id, &token.drain_key)?;
         token.context.validate()?;
@@ -1097,6 +1130,79 @@ mod tests {
         assert_eq!(state.records("machine").len(), 1);
         assert_eq!(state.apply_lift(application).unwrap(), receipt);
         assert_eq!(state.machine_revision("machine"), revision);
+    }
+
+    #[test]
+    fn own_operator_clear_is_exact_principal_and_generation_and_spares_other_owners() {
+        let mut state = DrainState::import_legacy(vec!["machine".into()]).unwrap();
+        let p = principal("a");
+        state
+            .impose_operator("machine", &p, "repair", &[], 1)
+            .unwrap();
+        state
+            .impose_thread("machine", "thread", &p, "investigate", &[], 2)
+            .unwrap();
+        state
+            .impose_runtime("machine", context("update"), &p, "update", &[], 3)
+            .unwrap();
+        let generation = state
+            .records("machine")
+            .into_iter()
+            .find(|r| r.owner == DrainOwner::Operator)
+            .unwrap()
+            .generation;
+        let before = state.clone();
+        let error = state
+            .clear_own_operator("machine", &principal("b"), generation)
+            .unwrap_err();
+        assert!(error.contains("another principal"), "{error}");
+        assert_eq!(state, before);
+        let error = state
+            .clear_own_operator("machine", &p, generation + 1)
+            .unwrap_err();
+        assert!(error.contains("refresh"), "{error}");
+        assert_eq!(state, before);
+        let revision = state.machine_revision("machine");
+        assert!(state.clear_own_operator("machine", &p, generation).unwrap());
+        assert_eq!(state.machine_revision("machine"), revision + 1);
+        let mut owners: Vec<_> = state
+            .records("machine")
+            .into_iter()
+            .map(|r| r.owner.key())
+            .collect();
+        owners.sort();
+        let mut expected = vec![
+            DrainOwner::Legacy.key(),
+            DrainOwner::Thread {
+                thread_id: "thread".into(),
+            }
+            .key(),
+            DrainOwner::Runtime {
+                context: context("update"),
+            }
+            .key(),
+        ];
+        expected.sort();
+        assert_eq!(owners, expected);
+        assert!(!state.clear_own_operator("machine", &p, generation).unwrap());
+        assert_eq!(state.machine_revision("machine"), revision + 1);
+    }
+
+    #[test]
+    fn a_direct_own_clear_turns_an_accepted_lift_stale() {
+        let mut state = DrainState::default();
+        let p = principal("a");
+        state
+            .impose_operator("machine", &p, "repair", &[], 1)
+            .unwrap();
+        let application = lift(&state, "attempt");
+        assert!(state
+            .clear_own_operator("machine", &p, application.operator_generation)
+            .unwrap());
+        let receipt = state.apply_lift(application.clone()).unwrap();
+        assert_eq!(receipt.outcome, LiftOutcome::Stale);
+        assert!(state.lift_receipts().contains_key("attempt"));
+        assert!(state.records("machine").is_empty());
     }
 
     #[test]

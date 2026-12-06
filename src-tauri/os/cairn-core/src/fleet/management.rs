@@ -1510,6 +1510,7 @@ pub async fn set_runtime_policy(
 #[derive(Debug, Clone)]
 pub struct ProvenOperator {
     principal: cairn_common::identity::PrincipalRef,
+    appearance: cairn_common::identity::AppearanceSnapshot,
     provenance: String,
 }
 
@@ -1539,6 +1540,7 @@ impl ProvenOperator {
         Ok(Self {
             principal: appearance.principal().clone(),
             provenance: serde_json::to_string(&appearance).map_err(|error| error.to_string())?,
+            appearance,
         })
     }
 
@@ -1749,13 +1751,22 @@ pub async fn set_thread_drain(
     Ok(drain_outcome(orch, &executor_id, before, remaining))
 }
 
+/// The operator's drain toggle. Imposing records the operator's own drain;
+/// lifting clears the operator record this same principal imposed, at the
+/// generation they were shown, plus any legacy record. Another principal's
+/// operator record still needs an accepted `lift_drain`.
 pub async fn set_operator_drain(
     orch: &Orchestrator,
     reference: &str,
     enabled: bool,
     reason: Option<&str>,
+    expected_generation: Option<u64>,
     actor: &ProvenOperator,
 ) -> Result<DrainOutcome, String> {
+    use cairn_config::drain::DrainOwner;
+    if enabled && expected_generation.is_some() {
+        return Err("expectedGeneration applies only to lifting".into());
+    }
     let executor_id = resolve_executor_reference(orch, reference)?;
     let reason = drain_reason(reason)?;
     let (before, remaining) = mutate_fleet(orch, |config| {
@@ -1771,15 +1782,98 @@ pub async fn set_operator_drain(
         } else {
             if before
                 .iter()
-                .any(|record| record.owner == cairn_config::drain::DrainOwner::Operator)
+                .any(|record| record.owner == DrainOwner::Operator)
             {
-                return Err("the operator drain requires an accepted lift_drain request; file and accept lift_drain rather than enabled:false".into());
+                let generation = expected_generation.ok_or(
+                    "lifting the operator drain needs expectedGeneration, the generation you are lifting",
+                )?;
+                config
+                    .drains
+                    .clear_own_operator(&executor_id, &actor.principal, generation)?;
             }
             config.drains.clear_legacy_operator(&executor_id)?;
         }
         Ok((before, config.drains.records(&executor_id)))
     })?;
+    let lifted = before
+        .iter()
+        .find(|record| record.owner == DrainOwner::Operator)
+        .filter(|_| {
+            !remaining
+                .iter()
+                .any(|record| record.owner == DrainOwner::Operator)
+        })
+        .map(|record| record.generation);
+    if let Some(generation) = lifted {
+        settle_moot_lift_requests(orch, &executor_id, generation, actor).await;
+    }
     Ok(drain_outcome(orch, &executor_id, before, remaining))
+}
+
+/// Decline the open `lift_drain` cards whose published facts name exactly the
+/// operator generation just lifted directly: there is nothing left for them to
+/// lift. This runs after the fleet guard is released, so a replacement drain
+/// may already stand; a card filed for it, or refreshed onto it, names another
+/// generation and survives, and the decline compares the facts version it read
+/// so a refresh racing this cleanup wins. Accepted or acting attempts are left
+/// to `apply_lift`, which records them stale. The lift is already durable, so a
+/// failure here is logged rather than returned.
+pub(crate) async fn settle_moot_lift_requests(
+    orch: &Orchestrator,
+    executor_id: &str,
+    generation: u64,
+    actor: &ProvenOperator,
+) {
+    use cairn_common::requests::{RequestFilter, RequestKind, RequestState};
+    let filter = RequestFilter {
+        status: Some(RequestState::Open),
+        kind: Some(RequestKind::LiftDrain),
+        ..Default::default()
+    };
+    let open = match cairn_db::storage::requests::list_requests(
+        &orch.db.local,
+        crate::authorization::WORKSPACE_ID,
+        &filter,
+        None,
+    )
+    .await
+    {
+        Ok(open) => open,
+        Err(error) => {
+            log::warn!(
+                "listing lift_drain requests after a direct lift of {executor_id} failed: {error}"
+            );
+            return;
+        }
+    };
+    let reason = format!(
+        "The operator lifted this drain directly (generation {generation}); no lift is needed"
+    );
+    for (request, facts_version) in open.iter().filter_map(|request| {
+        let facts = request.facts.as_ref()?;
+        let drain = facts.document.get("drain")?;
+        (request.target_identity == executor_id
+            && drain.get("executor_id").and_then(|v| v.as_str()) == Some(executor_id)
+            && drain.get("generation").and_then(|v| v.as_u64()) == Some(generation))
+        .then_some((request, facts.version))
+    }) {
+        if let Err(error) = crate::operator_requests::decline_at_facts(
+            orch,
+            &request.id,
+            request.revision,
+            facts_version,
+            &reason,
+            &actor.principal,
+            &actor.appearance,
+        )
+        .await
+        {
+            log::warn!(
+                "declining moot lift_drain request {} for {executor_id} failed: {error}",
+                request.id
+            );
+        }
+    }
 }
 
 /// Clear only imported legacy provenance, never a standing attributed owner.
@@ -3439,7 +3533,7 @@ mod tests {
         let (sender, _link) = tokio::sync::mpsc::unbounded_channel();
         orch.fleet.attach_executor(sender);
         let operator = drain_test_operator("operator", "desktop_operator_credential").unwrap();
-        set_operator_drain(&orch, "local", true, None, &operator)
+        set_operator_drain(&orch, "local", true, None, None, &operator)
             .await
             .unwrap();
         set_thread_drain(
@@ -3476,13 +3570,13 @@ mod tests {
             == cairn_config::drain::DrainOwner::Thread {
                 thread_id: "tb".into()
             }));
-        set_operator_drain(&orch, "local", false, None, &operator)
+        set_operator_drain(&orch, "local", false, None, None, &operator)
             .await
             .unwrap_err();
         let stranger =
             drain_test_operator("different-operator", "desktop_operator_credential").unwrap();
         assert!(
-            set_operator_drain(&orch, "local", true, Some("takeover"), &stranger)
+            set_operator_drain(&orch, "local", true, Some("takeover"), None, &stranger)
                 .await
                 .is_err()
         );
@@ -3558,7 +3652,7 @@ mod tests {
         let (sender, _link) = tokio::sync::mpsc::unbounded_channel();
         orch.fleet.attach_executor(sender);
         let operator = drain_test_operator("operator", "desktop_operator_credential").unwrap();
-        set_operator_drain(&orch, "local", true, Some("operator hold"), &operator)
+        set_operator_drain(&orch, "local", true, Some("operator hold"), None, &operator)
             .await
             .unwrap();
         let context = RuntimeDrainContext {
@@ -3804,7 +3898,7 @@ mod tests {
         let (sender, _link) = tokio::sync::mpsc::unbounded_channel();
         orch.fleet.attach_executor(sender);
         let operator = drain_test_operator("operator", "desktop_operator_credential").unwrap();
-        set_operator_drain(&orch, "local", true, Some("operator hold"), &operator)
+        set_operator_drain(&orch, "local", true, Some("operator hold"), None, &operator)
             .await
             .unwrap();
         let outcome = clear_operator_legacy_drain(&orch, "local", &operator).unwrap();
@@ -3818,6 +3912,87 @@ mod tests {
             outcome.changed_records[0].owner,
             cairn_config::drain::DrainOwner::Legacy
         );
+    }
+
+    #[tokio::test]
+    async fn trusted_drains_operator_lifts_only_their_own_drain_at_the_exact_generation() {
+        use cairn_config::drain::DrainOwner;
+        let temp = tempfile::tempdir().unwrap();
+        let orch = test_orchestrator(temp.path()).await;
+        seed_drain_threads(&orch).await;
+        let (sender, _link) = tokio::sync::mpsc::unbounded_channel();
+        orch.fleet.attach_executor(sender);
+        let operator = drain_test_operator("operator", "desktop_operator_credential").unwrap();
+        let imposed = set_operator_drain(&orch, "local", true, Some("repair"), None, &operator)
+            .await
+            .unwrap();
+        let generation = imposed.changed_records[0].generation;
+        assert!(
+            set_operator_drain(&orch, "local", true, None, Some(generation), &operator)
+                .await
+                .unwrap_err()
+                .contains("only to lifting")
+        );
+        set_thread_drain(
+            &orch,
+            "local",
+            true,
+            Some("alpha hold"),
+            &[],
+            &drain_request("ra"),
+        )
+        .await
+        .unwrap();
+        let operator_stands = || {
+            cairn_config::settings::read_fleet_strict(&orch.config_dir)
+                .unwrap()
+                .drains
+                .records(super::super::COLOCATED_EXECUTOR_ID)
+                .iter()
+                .any(|record| record.owner == DrainOwner::Operator)
+        };
+        assert!(
+            set_operator_drain(&orch, "local", false, None, None, &operator)
+                .await
+                .unwrap_err()
+                .contains("expectedGeneration")
+        );
+        assert!(
+            set_operator_drain(&orch, "local", false, None, Some(generation + 7), &operator)
+                .await
+                .unwrap_err()
+                .contains("refresh")
+        );
+        let stranger =
+            drain_test_operator("different-operator", "desktop_operator_credential").unwrap();
+        assert!(
+            set_operator_drain(&orch, "local", false, None, Some(generation), &stranger)
+                .await
+                .unwrap_err()
+                .contains("another principal")
+        );
+        assert!(operator_stands());
+        let lifted = set_operator_drain(&orch, "local", false, None, Some(generation), &operator)
+            .await
+            .unwrap();
+        assert!(!operator_stands());
+        assert!(lifted.enabled, "the thread's hold still refuses admission");
+        assert_eq!(lifted.changed_records.len(), 1);
+        assert_eq!(lifted.changed_records[0].owner, DrainOwner::Operator);
+        assert_eq!(
+            lifted
+                .remaining_records
+                .iter()
+                .map(|record| record.owner.clone())
+                .collect::<Vec<_>>(),
+            vec![DrainOwner::Thread {
+                thread_id: "ta".into()
+            }]
+        );
+        set_thread_drain(&orch, "local", false, None, &[], &drain_request("ra"))
+            .await
+            .unwrap();
+        assert!(!orch.fleet.is_drained(super::super::COLOCATED_EXECUTOR_ID));
     }
 
     #[tokio::test]
@@ -3862,9 +4037,11 @@ mod tests {
         assert!(!orch.fleet.is_drained(super::super::COLOCATED_EXECUTOR_ID));
         std::fs::write(temp.path().join("settings.yaml"), "fleet: [invalid").unwrap();
         let operator = drain_test_operator("operator", "desktop_operator_credential").unwrap();
-        assert!(set_operator_drain(&orch, "local", true, None, &operator)
-            .await
-            .is_err());
+        assert!(
+            set_operator_drain(&orch, "local", true, None, None, &operator)
+                .await
+                .is_err()
+        );
         assert!(!orch.fleet.is_drained(super::super::COLOCATED_EXECUTOR_ID));
     }
 

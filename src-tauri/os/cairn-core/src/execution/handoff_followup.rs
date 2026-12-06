@@ -45,6 +45,26 @@
 //! same predicate ([`will_wake_by_itself`]), so they never say "nothing resumes
 //! it" about a node this leaves alone.
 //!
+//! A wake the agent armed itself through `cairn:~/wakes` counts while its
+//! trigger can still fire, judged from the fact that fires it
+//! ([`armed_wake_outstanding`]): a checks subscription while the watched node's
+//! current turn-end wave is in flight (or, on one check request, while that
+//! request is open), a terminal subscription while the terminal is live, a
+//! rebuild subscription until it fires (it is deleted when it does). So does
+//! the one-shot settle wake a checks wait that resolved `not_placed` hands the
+//! node, the one system-created row of that shape. Nothing else counts. Every
+//! node holds standing system-created `peer` and `user` rows, a muted row
+//! wakes nobody, and a row whose trigger is spent is exactly the forty-minute
+//! silence this module exists to break: its mere presence must not turn the
+//! follow-up off. Kinds only a thread arms (schedules, condition SQL,
+//! measures) never reach here.
+//!
+//! A check request the node filed itself (`write cairn:~/checks`) does not
+//! count on its own: its settlement wakes only a `waitFor` held on it (already
+//! a pending wait) or a subscription on its URI (counted above). The
+//! handoff-cadence lanes that do deliver to the node are filed by writing the
+//! artifact this module is about, so they never apply.
+//!
 //! A profile generation's agent that ended its turn while its draft's trial
 //! (its verification) runs owes nothing either: the trial's settlement wakes
 //! it with what to do next. That fact lives in the private database, so it is
@@ -199,8 +219,168 @@ pub(crate) async fn will_wake_by_itself(
 ) -> DbResult<bool> {
     let cutoff =
         chrono::Utc::now().timestamp() - crate::orchestrator::wakes::NOTICE_DELIVERY_HORIZON_SECS;
-    Ok(conn
+    if conn
         .query_first_row(SELF_SUSPENDED_SQL.as_str(), params![job_id, cutoff])
+        .await?
+        .is_some()
+    {
+        return Ok(true);
+    }
+    armed_wake_outstanding(conn, job_id).await
+}
+
+/// The unmuted wakes armed for job `job_id`: the ones its agent made, and the
+/// one-shot condition wake a `not_placed` checks wait left it (`?2`, its
+/// `created_by`). The standing system rows are neither. The `(job_id, state)`
+/// index serves it.
+const ARMED_WAKES_SQL: &str = "SELECT id, job_id, source_kind, source_ref, fact_kinds_json, state,
+            mute_until_kind, mute_until_ref, created_by, created_at, updated_at,
+            one_shot, match_phrase
+       FROM wake_subscriptions
+      WHERE job_id = ?1 AND state = 'active'
+        AND (created_by = 'agent'
+             OR (created_by = ?2 AND one_shot = 1 AND source_kind = 'condition'))";
+
+fn quoted(states: &[&str]) -> String {
+    states
+        .iter()
+        .map(|state| format!("'{state}'"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// A node's current turn-end wave is still in flight: its lanes have not all
+/// settled, so the settled-checks edge that fires a subscription on them is
+/// still to come. The run queue's own reading of an active attempt.
+static WAVE_IN_FLIGHT_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!(
+        "SELECT 1 FROM jobs j
+           JOIN turn_end_check_attempts a ON a.id = j.turn_end_check_attempt_id
+          WHERE j.id = ?1 AND a.state IN ({})",
+        quoted(cairn_db::stored_status::jobs::TURN_END_ATTEMPT_ACTIVE_STATES)
+    )
+});
+
+/// A check request, by its number (`?2`) or its id (`?3`), has not settled,
+/// so its settlement wake is still to come.
+static REQUEST_OPEN_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!(
+        "SELECT 1 FROM check_requests r JOIN projects p ON p.id = r.project_id
+          WHERE p.key = ?1 AND (r.number = ?2 OR r.id = ?3) AND r.state IN ({})",
+        quoted(cairn_db::stored_status::jobs::CHECK_REQUEST_OPEN_STATES)
+    )
+});
+
+/// Whether a wake armed for job `job_id` is still owed: some active armed
+/// subscription whose trigger can still fire.
+pub(crate) async fn armed_wake_outstanding(
+    conn: &crate::storage::TrackedConnection,
+    job_id: &str,
+) -> DbResult<bool> {
+    let mut rows = conn
+        .query(
+            ARMED_WAKES_SQL,
+            params![
+                job_id,
+                crate::orchestrator::wakes::NOT_PLACED_SETTLE_WAKE_BY
+            ],
+        )
+        .await?;
+    let mut armed = Vec::new();
+    while let Some(row) = rows.next().await? {
+        armed.push(crate::orchestrator::wakes::subscription_from_row(&row)?);
+    }
+    drop(rows);
+    for subscription in &armed {
+        if trigger_can_fire(conn, job_id, subscription).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the fact that fires `subscription` is still to come.
+async fn trigger_can_fire(
+    conn: &crate::storage::TrackedConnection,
+    job_id: &str,
+    subscription: &crate::orchestrator::wakes::WakeSubscription,
+) -> DbResult<bool> {
+    use crate::orchestrator::wakes::{
+        RebuildClause, FACT_KIND_CHECKS_SETTLED, SOURCE_KIND_CONDITION, SOURCE_KIND_PROCESS,
+    };
+    let Some(reference) = subscription.source_ref.as_deref() else {
+        return Ok(false);
+    };
+    let fact_kinds = subscription.fact_kinds.as_deref().unwrap_or_default();
+    if subscription.source_kind == SOURCE_KIND_CONDITION
+        && matches!(fact_kinds, [kind] if kind == FACT_KIND_CHECKS_SETTLED)
+    {
+        return checks_unsettled(conn, reference).await;
+    }
+    if subscription.source_kind == SOURCE_KIND_PROCESS {
+        return crate::mcp::handlers::terminal_ref::terminal_is_live_conn(conn, reference).await;
+    }
+    if let Some(clause) = RebuildClause::from_subscription(subscription) {
+        return rebuild_can_fire(conn, job_id, &clause).await;
+    }
+    Ok(false)
+}
+
+/// Whether the checks at `uri` are still to settle: one check request that is
+/// still open, or a node's `/checks` whose turn-end wave is in flight.
+async fn checks_unsettled(conn: &crate::storage::TrackedConnection, uri: &str) -> DbResult<bool> {
+    if let Some(cairn_uri::CairnResource::ProjectCheckRequest { project, id }) =
+        cairn_uri::parse_uri(uri)
+    {
+        let number = id.parse::<i64>().ok();
+        return Ok(conn
+            .query_first_row(
+                REQUEST_OPEN_SQL.as_str(),
+                params![project.as_str(), number, id.as_str()],
+            )
+            .await?
+            .is_some());
+    }
+    let Ok(coords) = crate::execution::checks_settlement::checks_coords(uri, None) else {
+        return Ok(false);
+    };
+    let Some(target) = crate::jobs::queries::job_id_for_node_coordinate_conn(
+        conn,
+        &coords.project,
+        coords.number,
+        coords.exec_seq,
+        &coords.node_id,
+        coords.task_name.as_deref(),
+    )
+    .await?
+    else {
+        return Ok(false);
+    };
+    Ok(conn
+        .query_first_row(WAVE_IN_FLIGHT_SQL.as_str(), params![target.as_str()])
+        .await?
+        .is_some())
+}
+
+/// A rebuild subscription still exists only until it fires. One waiting on an
+/// issue can never fire if that issue was closed without merging, or if it is
+/// the subscriber's own issue, whose merge waits on the very handoff missing.
+async fn rebuild_can_fire(
+    conn: &crate::storage::TrackedConnection,
+    job_id: &str,
+    clause: &crate::orchestrator::wakes::RebuildClause,
+) -> DbResult<bool> {
+    let crate::orchestrator::wakes::RebuildTarget::Issue { project, number } = &clause.target
+    else {
+        return Ok(true);
+    };
+    Ok(conn
+        .query_first_row(
+            "SELECT 1 FROM issues i JOIN projects p ON p.id = i.project_id
+              WHERE lower(p.key) = lower(?1) AND i.number = ?2 AND i.status != 'closed'
+                AND i.id IS NOT (SELECT issue_id FROM jobs WHERE id = ?3)",
+            params![project.as_str(), i64::from(*number), job_id],
+        )
         .await?
         .is_some())
 }

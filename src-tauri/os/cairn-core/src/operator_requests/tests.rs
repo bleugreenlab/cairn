@@ -1532,6 +1532,133 @@ mod production_lift_drain {
         );
     }
 
+    /// The operator's own direct lift moots the open cards for that machine and
+    /// only that machine.
+    #[tokio::test]
+    async fn a_direct_own_lift_declines_open_cards_for_that_machine_only() {
+        let orch = fixture().await;
+        orch.operator_requests
+            .register(LiftDrainConsumer::new())
+            .unwrap();
+        let (principal, appearance) = operator();
+        let other = RemoteExecutorConfig {
+            executor_id: "machine-b-id".into(),
+            device_id: "machine-b-device".into(),
+            host: "machine-b.local".into(),
+            ..remote("machine-b")
+        };
+        crate::fleet::management::mutate_fleet(&orch, |config| {
+            config
+                .remote_executors
+                .insert(ID.into(), remote("machine-a"));
+            config
+                .remote_executors
+                .insert("machine-b-id".into(), other.clone());
+            for id in [ID, "machine-b-id"] {
+                config
+                    .drains
+                    .impose_operator(id, &principal, "maintenance", &[], 1)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let card = file_lift(&orch).await;
+        let elsewhere = file(
+            &orch,
+            &callback("run"),
+            input(
+                RequestKind::LiftDrain,
+                Some("cairn://executors/machine-b"),
+                "resume b",
+            ),
+        )
+        .await
+        .unwrap()
+        .request;
+        let generation = cairn_config::settings::read_fleet_strict(&orch.config_dir)
+            .unwrap()
+            .drains
+            .records(ID)[0]
+            .generation;
+        let actor = crate::fleet::management::ProvenOperator::from_appearance(appearance).unwrap();
+        crate::fleet::management::set_operator_drain(
+            &orch,
+            "machine-a",
+            false,
+            None,
+            Some(generation),
+            &actor,
+        )
+        .await
+        .unwrap();
+        assert!(standing(&orch).is_empty());
+        let declined = state(&orch, &card.id).await;
+        assert_eq!(declined.state, RequestState::Declined);
+        let body = serde_json::to_string(&declined.report).unwrap();
+        assert!(body.contains("lifted this drain directly"), "{body}");
+        assert_eq!(state(&orch, &elsewhere.id).await.state, RequestState::Open);
+    }
+
+    /// The cleanup runs after the fleet guard is released. A replacement drain
+    /// imposed in that gap, with the card refreshed onto it, is not moot: the
+    /// cleanup for the lifted generation leaves it open, and a decline whose
+    /// facts read went stale is refused in the store's own transaction.
+    #[tokio::test]
+    async fn moot_cleanup_spares_a_card_refreshed_onto_a_replacement_drain() {
+        let orch = fixture().await;
+        orch.operator_requests
+            .register(LiftDrainConsumer::new())
+            .unwrap();
+        let (principal, appearance) = operator();
+        crate::fleet::management::mutate_fleet(&orch, |config| {
+            config
+                .remote_executors
+                .insert(ID.into(), remote("machine-a"));
+            config
+                .drains
+                .impose_operator(ID, &principal, "maintenance", &[], 1)
+                .map(|_| ())
+        })
+        .unwrap();
+        let card = file_lift(&orch).await;
+        let lifted = cairn_config::settings::read_fleet_strict(&orch.config_dir)
+            .unwrap()
+            .drains
+            .records(ID)[0]
+            .generation;
+        // The direct lift commits, then a replacement drain lands before the
+        // cleanup lists cards, and the card's facts are refreshed onto it.
+        crate::fleet::management::mutate_fleet(&orch, |config| {
+            config.drains.clear_own_operator(ID, &principal, lifted)?;
+            config
+                .drains
+                .impose_operator(ID, &principal, "replacement", &[], 2)
+                .map(|_| ())
+        })
+        .unwrap();
+        let stale_facts = card.facts.as_ref().unwrap().version;
+        let refreshed = refresh(&orch, &card.id).await.unwrap().unwrap();
+        assert_ne!(refreshed.facts.as_ref().unwrap().version, stale_facts);
+        let actor =
+            crate::fleet::management::ProvenOperator::from_appearance(appearance.clone()).unwrap();
+        crate::fleet::management::settle_moot_lift_requests(&orch, ID, lifted, &actor).await;
+        assert_eq!(state(&orch, &card.id).await.state, RequestState::Open);
+        assert!(decline_at_facts(
+            &orch,
+            &card.id,
+            refreshed.revision,
+            stale_facts,
+            "moot",
+            &principal,
+            &appearance,
+        )
+        .await
+        .unwrap_err()
+        .contains("facts changed"));
+        assert_eq!(state(&orch, &card.id).await.state, RequestState::Open);
+        assert_eq!(standing(&orch), vec![DrainOwner::Operator]);
+    }
+
     #[tokio::test]
     async fn filing_without_an_operator_record_refuses_by_name() {
         let (orch, _) = installed(false).await;
