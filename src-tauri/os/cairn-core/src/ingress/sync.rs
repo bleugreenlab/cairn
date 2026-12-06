@@ -896,15 +896,23 @@ mod tests {
         replay.payload = json!("not a sealed body");
         seed_sync_channel(&db, &feed, cursor).await;
         let before = channel::get_relay_channel(&db).await.unwrap();
+        assert_eq!(before.drained_at, None);
         let (url, server) = serve_page(vec![replay]).await;
-        let writes = db.write_transaction_count();
+        let started = chrono::Utc::now();
         sync_once(&orch, &url).await.unwrap();
-        assert_eq!(db.write_transaction_count(), writes + 1);
         let mut after = channel::get_relay_channel(&db).await.unwrap();
-        assert!(after.drained_at.is_some());
-        after.drained_at = before.drained_at.clone();
+        let drained_at = after.drained_at.take().expect("the sync records its drain");
+        assert!(chrono::DateTime::parse_from_rfc3339(&drained_at).unwrap() >= started);
         assert_eq!(after, before);
         assert_eq!(count(&db, "SELECT COUNT(*) FROM ingress_events").await, 0);
+        assert_eq!(
+            count(
+                &db,
+                "SELECT COUNT(*) FROM fact_log WHERE source = 'ingress'"
+            )
+            .await,
+            0
+        );
         server.abort();
     }
 
@@ -915,21 +923,38 @@ mod tests {
         let feed = SealedFeed::new(&db).await;
         seed_sync_channel(&db, &feed, "2026-10-18T20:00:02.000Z|2".into()).await;
         channel::mark_rejected(&db).await.unwrap();
+        let rejected = channel::get_relay_channel(&db).await.unwrap();
         let (url, server) = serve_page(vec![]).await;
-        let writes = db.write_transaction_count();
         sync_once(&orch, &url).await.unwrap();
-        assert_eq!(db.write_transaction_count(), writes + 2);
+        let mut cleared = channel::get_relay_channel(&db).await.unwrap();
+        assert!(cleared.drained_at.take().is_some());
         assert_eq!(
-            channel::get_relay_channel(&db)
-                .await
-                .unwrap()
-                .health_state
-                .as_deref(),
-            Some("healthy")
+            cleared,
+            RelayChannel {
+                health_state: Some("healthy".into()),
+                health_reason: None,
+                first_failure_at: None,
+                last_failure_at: None,
+                ..rejected
+            }
         );
-        let writes = db.write_transaction_count();
+
+        // Failure evidence that is not a rejection survives an accepted page.
+        channel::update_relay_channel(&db, |channel| {
+            channel.health_state = Some("suspect".into());
+            channel.health_reason = Some("relay_key_mismatch".into());
+            channel.first_failure_at = Some("2026-10-18T21:00:00Z".into());
+            channel.last_failure_at = Some("2026-10-18T21:00:00Z".into());
+            channel.consecutive_failures = Some(1);
+        })
+        .await
+        .unwrap();
+        let suspect = channel::get_relay_channel(&db).await.unwrap();
         sync_once(&orch, &url).await.unwrap();
-        assert_eq!(db.write_transaction_count(), writes + 1);
+        let mut after = channel::get_relay_channel(&db).await.unwrap();
+        assert_ne!(after.drained_at, suspect.drained_at);
+        after.drained_at = suspect.drained_at.clone();
+        assert_eq!(after, suspect);
         server.abort();
     }
 
@@ -985,15 +1010,18 @@ mod tests {
                 request_cursor: Some(&cursor),
                 ..feed.ctx()
             };
-            let writes = db.write_transaction_count();
+            let events = count(&db, "SELECT COUNT(*) FROM ingress_events").await;
             assert_eq!(
                 apply_page(&orch, vec![feed.bug_event(2, endpoint, 7)], &ctx)
                     .await
                     .unwrap(),
                 None
             );
-            assert_eq!(db.write_transaction_count(), writes);
             assert_eq!(channel::get_relay_channel(&db).await.unwrap(), before);
+            assert_eq!(
+                count(&db, "SELECT COUNT(*) FROM ingress_events").await,
+                events
+            );
         }
     }
 
