@@ -1737,12 +1737,13 @@ async fn an_adopted_child_wakes_the_thread_without_minting_a_subscription() {
     );
     // The child issue is also what the thread's session sees itself watching.
     assert_eq!(
-        cairn_core::internal::orchestrator::wakes::coordinated_child_issue_uris_for_job(
+        cairn_core::internal::orchestrator::wakes::coordinated_children_for_job(
             &orch.db.local,
             &session
         )
         .await
-        .unwrap(),
+        .unwrap()
+        .open_uris(),
         vec![format!("cairn://p/cairn/{child_num}")]
     );
 }

@@ -79,9 +79,10 @@ async fn a_thread_child_establishes_and_reaches_its_thread_session() {
         vec![recipient.clone()]
     );
     assert_eq!(
-        coordinated_child_issue_uris_for_job(&db, &recipient)
+        coordinated_children_for_job(&db, &recipient)
             .await
-            .unwrap(),
+            .unwrap()
+            .open_uris(),
         vec![CHILD_URI.to_string()],
         "the /wakes inverse projection lists thread-parented children"
     );
@@ -143,15 +144,17 @@ async fn a_thread_childs_recorded_filer_never_steers_its_attention() {
             "filer {filer}"
         );
         assert_eq!(
-            coordinated_child_issue_uris_for_job(&db, &session)
+            coordinated_children_for_job(&db, &session)
                 .await
-                .unwrap(),
+                .unwrap()
+                .open_uris(),
             vec![CHILD_URI.to_string()],
             "filer {filer}"
         );
-        assert!(coordinated_child_issue_uris_for_job(&db, "j")
+        assert!(coordinated_children_for_job(&db, "j")
             .await
             .unwrap()
+            .open_uris()
             .is_empty());
     }
 
@@ -1935,16 +1938,18 @@ async fn a_new_coordinator_execution_takes_over_the_parents_children() {
         "the newest coordinator receives the child's gates, and only it"
     );
     assert!(
-        coordinated_child_issue_uris_for_job(&db, "j")
+        coordinated_children_for_job(&db, "j")
             .await
             .unwrap()
+            .open_uris()
             .is_empty(),
         "a superseded coordinator coordinates nothing"
     );
     assert_eq!(
-        coordinated_child_issue_uris_for_job(&db, "j2")
+        coordinated_children_for_job(&db, "j2")
             .await
-            .unwrap(),
+            .unwrap()
+            .open_uris(),
         vec![CHILD_URI.to_string()]
     );
 }
@@ -1995,16 +2000,18 @@ async fn a_spawned_child_reaches_the_node_that_filed_it_not_its_upstream() {
         vec!["coordinator".to_string()]
     );
     assert_eq!(
-        coordinated_child_issue_uris_for_job(&db, "coordinator")
+        coordinated_children_for_job(&db, "coordinator")
             .await
-            .unwrap(),
+            .unwrap()
+            .open_uris(),
         vec![CHILD_URI.to_string()],
         "and the /wakes projection agrees with the routing"
     );
     assert!(
-        coordinated_child_issue_uris_for_job(&db, "planner")
+        coordinated_children_for_job(&db, "planner")
             .await
             .unwrap()
+            .open_uris()
             .is_empty(),
         "the upstream planner coordinates nothing it did not file"
     );
@@ -2035,9 +2042,10 @@ async fn a_superseded_spawner_hands_its_children_to_the_new_execution() {
         vec!["coordinator-2".to_string()],
         "a retired coordinator does not keep the children it filed"
     );
-    assert!(coordinated_child_issue_uris_for_job(&db, "coordinator")
+    assert!(coordinated_children_for_job(&db, "coordinator")
         .await
         .unwrap()
+        .open_uris()
         .is_empty());
 }
 

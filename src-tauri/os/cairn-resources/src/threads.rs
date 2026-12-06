@@ -364,6 +364,51 @@ mod tests {
         );
     }
 
+    /// A thread's wakes name only the children that can still wake it, in the
+    /// thread's own words, and point at an address that really lists the rest.
+    #[tokio::test]
+    async fn thread_wakes_count_resolved_children_at_an_address_that_lists_them() {
+        let db = fixture().await;
+        db.execute_script(
+            "INSERT INTO issues (id, project_id, number, title, description, status, progress, attention, priority, parent_thread_id, created_at, updated_at)
+             VALUES ('i-waiting', 'p-threads', 13, 'Waiting child', '', 'waiting', 'waiting', 'none', 0, 't-design', 4, 4),
+                    ('i-merged', 'p-threads', 14, 'Merged child', '', 'merged', 'merged', 'none', 0, 't-design', 4, 4),
+                    ('i-closed', 'p-threads', 15, 'Closed child', '', 'closed', 'closed', 'none', 0, 't-design', 4, 4),
+                    ('i-done', 'p-threads', 16, 'Done child', '', 'done', 'done', 'none', 0, 't-design', 4, 4);",
+        )
+        .await
+        .unwrap();
+        cairn_core::threads::ensure_thread_session(&db, "t-design")
+            .await
+            .unwrap();
+
+        let wakes = super::super::node::read_node_wakes(&db, "thr", 0, 0, "design-review").await;
+
+        assert!(
+            wakes.contains("This thread parents these children")
+                && !wakes.contains("coordinator execution"),
+            "a thread is not a parent issue and has no coordinator execution: {wakes}"
+        );
+        assert!(wakes.contains("- `cairn://p/thr/12` backlog\n"), "{wakes}");
+        assert!(wakes.contains("- `cairn://p/thr/13` waiting\n"), "{wakes}");
+        for resolved in ["cairn://p/thr/14", "cairn://p/thr/15", "cairn://p/thr/16"] {
+            assert!(!wakes.contains(resolved), "{wakes}");
+        }
+        let marker = "3 resolved children are not listed; they no longer wake you. All of them: `";
+        let start = wakes.find(marker).expect("one count line") + marker.len();
+        let address = &wakes[start..start + wakes[start..].find('`').unwrap()];
+        assert_eq!(address, "cairn://p/thr/design-review");
+
+        let name = address.rsplit('/').next().unwrap();
+        let overview = read_thread(&db, "thr", name, &[], &WorkObserver::nothing()).await;
+        for listed in ["cairn://p/thr/14", "cairn://p/thr/15", "cairn://p/thr/16"] {
+            assert!(
+                overview.contains(listed),
+                "the printed address lists every resolved child: {overview}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn migrated_number_resolves_only_when_no_issue_owns_it() {
         let db = fixture().await;

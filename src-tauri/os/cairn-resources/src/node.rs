@@ -1055,10 +1055,8 @@ pub(super) async fn render_job_wakes(db: &LocalDb, label: &str, uri: &str, job_i
     // attention is routed by deriving the parent issue's current driver at wake
     // time (CAIRN-3293), so this section is the only place the watch is visible.
     let coordinated =
-        match cairn_core::internal::orchestrator::wakes::coordinated_child_issue_uris_for_job(
-            db, job_id,
-        )
-        .await
+        match cairn_core::internal::orchestrator::wakes::coordinated_children_for_job(db, job_id)
+            .await
         {
             Ok(coordinated) => coordinated,
             Err(error) => return error,
@@ -1205,14 +1203,6 @@ pub(super) async fn render_job_wakes(db: &LocalDb, label: &str, uri: &str, job_i
             ));
         }
     }
-    if !coordinated.is_empty() {
-        out.push_str(
-            "\n## Coordinated child issues\n\nYou drive these children's parent issue, so their question, permission, review, resolved, and message facts wake you. Derived from the parent edge — no subscription needed, and it moves to the next coordinator execution on its own.\n\n",
-        );
-        for child_uri in &coordinated {
-            out.push_str(&format!("- `{child_uri}`\n"));
-        }
-    }
     out.push_str("\n## Pending digest\n\n");
     if pending.is_empty() {
         out.push_str("No suppressed wakes pending delivery.\n");
@@ -1223,6 +1213,45 @@ pub(super) async fn render_job_wakes(db: &LocalDb, label: &str, uri: &str, job_i
         out.push('\n');
     }
     out.push_str("\n## Mutations\n\n- append `{subscribe:{kind,ref?,factKinds?}}`\n- append `{schedule:{every:\"6h\",reason:\"…\"}}` (thread homes only)\n- append `{condition:{sql:\"SELECT …\",reason:\"…\",once?:true}}` (thread homes only; evaluated after committed `cairn:~/db` writes)\n- append `{measure:{in:\"14d\" | at:\"2026-12-18T17:00:00-08:00\", sql:\"SELECT …\", source:\"cairn://db\" | \"cairn:@/search\", reason:\"…\", issue?:\"cairn://p/<project>/<n>\"}}` (thread homes only) — one-shot: the SQL is validated now, run at the due time as your own read, and delivered to you with its rows or error (and as a comment on `issue`); the way to schedule an adoption check on a change; cancel with delete `{unsubscribe:{kind:\"measure\",ref:ID}}`\n- append `{subscribe:{kind:\"terminal\", ref:\"cairn:~/terminal/<slug>\", on:\"exit\"}}` — end your turn and resume when the terminal exits (fires immediately if it already exited)\n- append `{subscribe:{kind:\"terminal\", ref:\"cairn:~/terminal/<slug>\", on:\"output\", phrase:\"ready\"}}` — resume when a literal phrase appears in the running terminal's output (case-sensitive, one-shot; also wakes if the terminal exits first; survives terminal restarts)\n- append `{subscribe:{kind:\"rebuild\", contains:\"<40-hex commit> | cairn://p/<project>/<issue>\"}}` — one-shot: resume when the runner boots with a build whose source commit contains the target by store ancestry (an issue resolves to its merge commit, waiting for it to merge); fires at once if the current boot already contains it; a build with no recorded source commit never satisfies it\n- append `{mute:{kind,ref?,factKinds?}, until?:{kind,ref?}}`\n- append `{mute:{kind:\"checks\",ref?}}` — mute this node's checks by default, or the referenced node's checks; verdicts become passive ride-alongs rather than being discarded\n- patch `{unmute:{kind,ref?}}` (including `kind:\"checks\"`)\n- delete `{unsubscribe:{kind,ref?}}` (including `kind:\"checks\"` — cancel a pending checks wake or remove a checks mute; this node's checks by default)\n");
+    // Last on the page: the only section whose length grows with the home's
+    // history, so nothing an agent acts on can sit below it.
+    out.push_str(&render_coordinated_children(&coordinated));
+    out
+}
+
+fn render_coordinated_children(
+    coordinated: &cairn_attention::wakes::CoordinatedChildren,
+) -> String {
+    use cairn_attention::wakes::ChildParent;
+    let Some(parent) = coordinated.parent.as_ref() else {
+        return String::new();
+    };
+    if coordinated.open.is_empty() && coordinated.resolved == 0 {
+        return String::new();
+    }
+    let lead = match parent {
+        ChildParent::Thread(_) => "This thread parents these children, so their question, permission, review, resolved, and message facts wake it. Derived from the parent edge — no subscription needed.",
+        ChildParent::Issue(_) => "You drive these children's parent issue, so their question, permission, review, resolved, and message facts wake you. Derived from the parent edge — no subscription needed, and it moves to the next coordinator execution on its own.",
+    };
+    let mut out = format!("\n## Coordinated child issues\n\n{lead}\n\n");
+    if coordinated.open.is_empty() {
+        out.push_str("No unresolved children.\n");
+    }
+    for child in &coordinated.open {
+        out.push_str(&format!("- `{}` {}\n", child.uri, child.status));
+    }
+    if coordinated.resolved > 0 {
+        let count = coordinated.resolved;
+        let noun = if count == 1 {
+            "child is"
+        } else {
+            "children are"
+        };
+        out.push_str(&format!(
+            "\n{count} resolved {noun} not listed; they no longer wake you. All of them: `{}` (its children list)\n",
+            parent.uri()
+        ));
+    }
     out
 }
 
@@ -4961,8 +4990,86 @@ mod coordinated_child_wakes_tests {
         let rendered = read_node_wakes(&db, "prj", 1, 1, "coordinator").await;
 
         assert!(
-            rendered.contains("`cairn://p/prj/2`"),
-            "the coordinated child must be named: {rendered}"
+            rendered.contains("- `cairn://p/prj/2` active"),
+            "the coordinated child must be named with its status: {rendered}"
+        );
+        assert!(
+            rendered.contains("next coordinator execution"),
+            "an issue-parent coordinator keeps the coordinator wording: {rendered}"
+        );
+        assert!(
+            !rendered.contains("resolved children are not listed")
+                && !rendered.contains("resolved child is not listed"),
+            "no resolved children, no count line: {rendered}"
+        );
+    }
+
+    /// Resolved children raise no facts, so they are counted, not listed, and
+    /// the list sits below everything an agent acts on.
+    #[tokio::test]
+    async fn wakes_lists_open_children_with_status_and_counts_resolved_ones() {
+        let db = test_db().await;
+        seed(&db).await;
+        for (id, number, status) in [
+            ("waiting-child", 3, "waiting"),
+            ("merged-child", 4, "merged"),
+            ("closed-child", 5, "closed"),
+            ("done-child", 6, "done"),
+        ] {
+            db.execute(
+                "INSERT INTO issues (id, project_id, number, title, status, parent_issue_id, created_at, updated_at) VALUES (?1,'p',?2,'Child',?3,'parent',2,2)",
+                (id, number, status),
+            )
+            .await
+            .unwrap();
+        }
+
+        let rendered = read_node_wakes(&db, "prj", 1, 1, "coordinator").await;
+
+        assert!(
+            rendered.contains("- `cairn://p/prj/2` active\n"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("- `cairn://p/prj/3` waiting\n"),
+            "{rendered}"
+        );
+        for resolved in ["cairn://p/prj/4", "cairn://p/prj/5", "cairn://p/prj/6"] {
+            assert!(
+                !rendered.contains(resolved),
+                "a resolved child gets no line: {rendered}"
+            );
+        }
+        assert_eq!(
+            rendered.matches("resolved children are not listed").count(),
+            1,
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("3 resolved children are not listed; they no longer wake you. All of them: `cairn://p/prj/1`"),
+            "{rendered}"
+        );
+        let mutations = rendered.find("## Mutations").unwrap();
+        let children = rendered.find("## Coordinated child issues").unwrap();
+        assert!(
+            mutations < children,
+            "the unbounded child list comes after the mutation grammar: {rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wakes_prints_no_child_block_for_a_home_without_children() {
+        let db = test_db().await;
+        seed(&db).await;
+        db.execute("DELETE FROM issues WHERE id = 'child'", ())
+            .await
+            .unwrap();
+
+        let rendered = read_node_wakes(&db, "prj", 1, 1, "coordinator").await;
+
+        assert!(
+            !rendered.contains("## Coordinated child issues"),
+            "{rendered}"
         );
     }
 }

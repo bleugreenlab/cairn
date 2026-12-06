@@ -153,48 +153,123 @@ pub async fn gate_owner_for_child_conn(
     }
 }
 
-/// The child issues `job_id` currently coordinates, as canonical issue URIs.
+/// The home a job's children hang from: the parent issue it runs on, or the
+/// thread it is the session of. Each carries the home's canonical URI, whose
+/// own read lists every child it has ever had, resolved ones included.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChildParent {
+    Issue(String),
+    Thread(String),
+}
+
+impl ChildParent {
+    pub fn uri(&self) -> &str {
+        match self {
+            Self::Issue(uri) | Self::Thread(uri) => uri,
+        }
+    }
+}
+
+/// An unresolved child a job coordinates, with its issue status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoordinatedChild {
+    pub uri: String,
+    pub status: String,
+}
+
+/// The child attention a job holds, as the `/wakes` read projection shows it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CoordinatedChildren {
+    /// `None` when the job sits on neither an issue nor a thread.
+    pub parent: Option<ChildParent>,
+    /// Unresolved children whose facts reach this job, in issue-number order.
+    pub open: Vec<CoordinatedChild>,
+    /// Children of the same parent that are resolved (merged, closed, done).
+    /// They are not listed: a resolved issue raises no question, permission,
+    /// review or message fact, so naming one as a live watch would be false.
+    pub resolved: u64,
+}
+
+impl CoordinatedChildren {
+    pub fn open_uris(&self) -> Vec<String> {
+        self.open.iter().map(|child| child.uri.clone()).collect()
+    }
+}
+
+/// The unresolved child issues `job_id` currently coordinates, plus a count of
+/// its parent's resolved children.
 ///
 /// The exact inverse of the resolver's parent edge, for the `/wakes` read
 /// projection: since the derived watch has no row, this is the only way a node
 /// can see the child attention it is subscribed to. It asks the same question
-/// of each child of the job's own issue or thread ([`gate_owner_for_child_conn`],
-/// compared as stable recipients), so a node sees precisely the children whose
-/// facts would reach it, and asking never establishes a session.
-pub async fn coordinated_child_issue_uris_for_job(
+/// of each unresolved child of the job's own issue or thread
+/// ([`gate_owner_for_child_conn`], compared as stable recipients), so a node
+/// sees precisely the live children whose facts would reach it, and asking
+/// never establishes a session. Resolved children are filtered in the query,
+/// so a thread with hundreds of merged children pays for a count, not a walk.
+pub async fn coordinated_children_for_job(
     host: std::sync::Arc<dyn crate::runtime::RecipientHost>,
     db: &LocalDb,
     job_id: &str,
-) -> Result<Vec<String>, String> {
+) -> Result<CoordinatedChildren, String> {
     let job_id = job_id.to_string();
     db.read(move |conn| {
         let host = host.clone();
         let job_id = job_id.clone();
         Box::pin(async move {
             let (issue_id, thread_id) = job_parent_id(conn, &job_id).await?;
-            let Some(parent_id) = issue_id.as_deref().or(thread_id.as_deref()) else {
-                return Ok(Vec::new());
+            let (parent_id, parent_column, parent) = if let Some(issue_id) = issue_id {
+                let uri = cairn_db::relations::issue_uri_for_id(conn, &issue_id).await?;
+                (issue_id, "parent_issue_id", ChildParent::Issue(uri))
+            } else if let Some(thread_id) = thread_id {
+                let uri = thread_uri(conn, &thread_id).await?;
+                (thread_id, "parent_thread_id", ChildParent::Thread(uri))
+            } else {
+                return Ok(CoordinatedChildren::default());
             };
             let mut rows = conn
                 .query(
-                    "SELECT i.id, p.key, i.number
-                     FROM issues i
-                     JOIN projects p ON p.id = i.project_id
-                     WHERE i.parent_issue_id = ?1 OR i.parent_thread_id = ?1
-                     ORDER BY i.number ASC",
-                    params![parent_id],
+                    &format!(
+                        "SELECT i.id, p.key, i.number, i.status
+                         FROM issues i
+                         JOIN projects p ON p.id = i.project_id
+                         WHERE i.{parent_column} = ?1
+                           AND i.status NOT IN ({})
+                         ORDER BY i.number ASC",
+                        cairn_db::resolved_issue_statuses_sql!()
+                    ),
+                    params![parent_id.as_str()],
                 )
                 .await?;
             let mut children = Vec::new();
             while let Some(row) = rows.next().await? {
                 children.push((
                     row.text(0)?,
-                    cairn_uri::build_issue_uri(&row.text(1)?, row.i64(2)? as i32),
+                    CoordinatedChild {
+                        uri: cairn_uri::build_issue_uri(&row.text(1)?, row.i64(2)? as i32),
+                        status: row.text(3)?,
+                    },
                 ));
             }
+            drop(rows);
+            let mut rows = conn
+                .query(
+                    &format!(
+                        "SELECT COUNT(*) FROM issues
+                         WHERE {parent_column} = ?1 AND status IN ({})",
+                        cairn_db::resolved_issue_statuses_sql!()
+                    ),
+                    params![parent_id.as_str()],
+                )
+                .await?;
+            let resolved = match rows.next().await? {
+                Some(row) => row.i64(0)?.max(0) as u64,
+                None => 0,
+            };
+            drop(rows);
             let me = super::recipients::stable_recipient_for_job_conn(conn, &job_id).await?;
-            let mut uris = Vec::new();
-            for (child_issue_id, child_uri) in children {
+            let mut open = Vec::new();
+            for (child_issue_id, child) in children {
                 let owner =
                     match gate_owner_for_child_conn(host.clone(), conn, &child_issue_id).await? {
                         GateOwner::Thread(thread_id) => {
@@ -206,14 +281,38 @@ pub async fn coordinated_child_issue_uris_for_job(
                         GateOwner::Operator => None,
                     };
                 if owner.as_ref() == Some(&me) {
-                    uris.push(child_uri);
+                    open.push(child);
                 }
             }
-            Ok(uris)
+            Ok(CoordinatedChildren {
+                parent: Some(parent),
+                open,
+                resolved,
+            })
         })
     })
     .await
     .map_err(|error| format!("Failed to list coordinated child issues: {error}"))
+}
+
+async fn thread_uri(
+    conn: &cairn_db::storage::TrackedConnection,
+    thread_id: &str,
+) -> DbResult<String> {
+    let mut rows = conn
+        .query(
+            "SELECT p.key, t.name
+             FROM threads t
+             JOIN projects p ON p.id = t.project_id
+             WHERE t.id = ?1
+             LIMIT 1",
+            params![thread_id],
+        )
+        .await?;
+    match rows.next().await? {
+        Some(row) => Ok(cairn_uri::build_thread_uri(&row.text(0)?, &row.text(1)?)),
+        None => Ok(format!("thread:{thread_id}")),
+    }
 }
 
 /// A child issue's parent edge: `(spawning job, parent issue, parent thread)`.
