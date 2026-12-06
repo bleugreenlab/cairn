@@ -80,6 +80,80 @@ pub async fn render_pushes_resolved(
         .await
 }
 
+/// Publish atomically in the destination store. Repeating the handoff after a
+/// crash cannot duplicate a pending or successfully carried generation.
+pub(crate) async fn publish_queue_summary(
+    db: &LocalDb,
+    recipient: &str,
+    owner_key: &str,
+    summary: &cairn_attention::push::QueuePlacementSummary,
+) -> Result<(bool, bool), String> {
+    let recipient = recipient.to_string();
+    let key = format!(
+        "{}{}",
+        cairn_attention::push::QUEUE_PLACEMENT_PREFIX,
+        owner_key
+    );
+    let content = serde_json::to_string(summary).map_err(|e| e.to_string())?;
+    let fingerprint = format!("{}:{}", summary.job_id, summary.generation);
+    db.write(move |conn| {
+        let recipient = recipient.clone();
+        let key = key.clone();
+        let content = content.clone();
+        let fingerprint = fingerprint.clone();
+        Box::pin(async move {
+            // A slower publisher may hold a snapshot older than the generation
+            // another sweep already handed off. Never supersede it backwards.
+            let mut latest = conn
+                .query(
+                    "SELECT content_ref FROM attention_pushes WHERE recipient=?1 AND key=?2
+                 ORDER BY rowid DESC LIMIT 1",
+                    cairn_db::turso::params![recipient.as_str(), key.as_str()],
+                )
+                .await?;
+            if let Some(row) = latest.next().await? {
+                use crate::storage::RowExt;
+                if let Ok(previous) = serde_json::from_str::<
+                    cairn_attention::push::QueuePlacementSummary,
+                >(&row.text(0)?)
+                {
+                    let incoming: cairn_attention::push::QueuePlacementSummary =
+                        serde_json::from_str(&content).expect("serialized summary");
+                    if previous.job_id == incoming.job_id
+                        && previous.generation > incoming.generation
+                    {
+                        return Ok((false, false));
+                    }
+                }
+            }
+            drop(latest);
+            let created = cairn_attention::push::push_fingerprinted_conn(
+                conn,
+                &recipient,
+                &content,
+                Wake::Passive,
+                Boundary::Event,
+                &key,
+                Some(&fingerprint),
+                true,
+            )
+            .await?
+            .is_some();
+            let mut rows = conn
+                .query(
+                    "SELECT 1 FROM attention_pushes
+                 WHERE recipient=?1 AND key=?2 AND fingerprint=?3
+                   AND delivered_event_id IS NOT NULL LIMIT 1",
+                    cairn_db::turso::params![recipient, key, fingerprint],
+                )
+                .await?;
+            Ok((created, rows.next().await?.is_some()))
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
 /// Fixtures this module's tests share with the resource-surface tests in cairn-resources.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
@@ -88,6 +162,15 @@ pub mod testing {
     use cairn_db::turso::params;
 
     pub const CHILD_URI: &str = "cairn://p/proj/2";
+
+    pub async fn seed_queue_summary(
+        db: &LocalDb,
+        recipient: &str,
+        owner_key: &str,
+        summary: &cairn_attention::push::QueuePlacementSummary,
+    ) -> Result<(bool, bool), String> {
+        super::publish_queue_summary(db, recipient, owner_key, summary).await
+    }
 
     pub async fn migrated_db() -> LocalDb {
         crate::storage::migrated_test_db("attention-delivery.db").await
@@ -174,6 +257,124 @@ mod tests {
     pub use super::testing::*;
     use super::*;
     use crate::storage::LocalDb;
+    #[tokio::test]
+    async fn placement_summary_retries_after_restart_and_only_a_carrying_receipt_acknowledges() {
+        use cairn_attention::push::{self, QueuePlacementSummary};
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("placement-delivery.db");
+        let db = LocalDb::open_migrated_for_test(&path).await.unwrap();
+        seed(&db, "active", None, None).await;
+        let mut summary = QueuePlacementSummary {
+            job_id: "rescore:owner".into(),
+            generation: 1,
+            text: "cairn/2 moved to queued 3.".into(),
+        };
+        assert_eq!(
+            publish_queue_summary(&db, "watcher", "owner", &summary)
+                .await
+                .unwrap(),
+            (true, false)
+        );
+        let first = push::list_pending_live(&db, "watcher")
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(first.wake, Wake::Passive);
+        assert!(!push::has_pending_waking_live(&db, "watcher").await.unwrap());
+        // Seed rendering is repeatable, not an acknowledgement.
+        for _ in 0..2 {
+            assert_eq!(
+                push::pending_queue_placement_text(&db, "watcher")
+                    .await
+                    .unwrap(),
+                summary.text
+            );
+        }
+        drop(db);
+        let db = LocalDb::open(&path).await.unwrap();
+        assert_eq!(
+            publish_queue_summary(&db, "watcher", "owner", &summary)
+                .await
+                .unwrap(),
+            (false, false)
+        );
+        assert_eq!(
+            push::list_pending_live(&db, "watcher").await.unwrap().len(),
+            1
+        );
+
+        // A changed generation uses attention's ordinary same-key coalescing.
+        summary.generation = 2;
+        summary.text = "cairn/2 moved to queued 1.".into();
+        assert_eq!(
+            publish_queue_summary(&db, "watcher", "owner", &summary)
+                .await
+                .unwrap(),
+            (true, false)
+        );
+        let current = push::list_pending_live(&db, "watcher")
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(first.id, current.id);
+        let mut stale = summary.clone();
+        stale.generation = 1;
+        assert_eq!(
+            publish_queue_summary(&db, "watcher", "owner", &stale)
+                .await
+                .unwrap(),
+            (false, false)
+        );
+        assert_eq!(
+            push::pending_queue_placement_text(&db, "watcher")
+                .await
+                .unwrap(),
+            summary.text
+        );
+
+        for _ in 0..2 {
+            let receipt = push::PushReceipt::from(&current);
+            db.write(move |conn| {
+                let receipt = receipt.clone();
+                Box::pin(async move {
+                    conn.execute(
+                        "INSERT INTO events(id,run_id,sequence,timestamp,event_type,data,created_at)
+                         VALUES('queue-carry','run-1',1,1,'attention:briefing','{}',1)", (),
+                    ).await?;
+                    push::stamp_delivered_conn(conn, &[receipt], "queue-carry").await?;
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap();
+            assert!(push::pending_queue_placement_text(&db, "watcher")
+                .await
+                .unwrap()
+                .is_empty());
+            assert_eq!(
+                publish_queue_summary(&db, "watcher", "owner", &summary)
+                    .await
+                    .unwrap(),
+                (false, true)
+            );
+            // Failed process handoff restores both event and receipt; the
+            // exact same generation becomes retryable without a synthetic chat.
+            push::revert_delivery(&db, "queue-carry").await.unwrap();
+            assert_eq!(
+                publish_queue_summary(&db, "watcher", "owner", &summary)
+                    .await
+                    .unwrap(),
+                (false, false)
+            );
+            assert_eq!(
+                push::pending_queue_placement_text(&db, "watcher")
+                    .await
+                    .unwrap(),
+                summary.text
+            );
+        }
+    }
+
     /// One post in the corpus, authored by an agent home.
     async fn seed_post(db: &LocalDb, title: &str, content: &str) -> crate::models::Post {
         use cairn_common::identity::{

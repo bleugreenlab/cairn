@@ -52,6 +52,7 @@ pub mod main_incidents_store;
 pub mod missing_output;
 pub mod model_selection;
 pub mod operator_compact;
+pub mod placement;
 pub mod provider_change;
 pub mod queries;
 pub mod queue;

@@ -182,6 +182,13 @@ const PROJECT_EVENTS_WHERE: &str = concat!("run_id IN (", project_runs!(), ")");
 pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     spec("projects", "id = ?1"),
     delete_only("labels", "1 = 0"),
+    // Runner-local even when executions move to team storage.
+    delete_only("run_queue", "project_id = ?1"),
+    delete_only("queue_position_locks", "project_id = ?1"),
+    delete_only("queue_placement_jobs", "project_id = ?1"),
+    delete_only("queue_overrides", "project_id = ?1"),
+    delete_only("queue_comparisons", "project_id = ?1"),
+    delete_only("queue_placements", "project_id = ?1"),
     spec("action_configs", "project_id = ?1"),
     spec("skill_configs", "project_id = ?1"),
     spec("threads", "project_id = ?1"),
@@ -656,6 +663,13 @@ pub(super) mod tests {
               VALUES ('issue-delete', 'project-delete', 1, 'Issue', 1, 1, 'thread-delete');
             INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq)
               VALUES ('execution-delete', 'recipe', 'issue-delete', 'project-delete', 'completed', 1, 1);
+            INSERT INTO queue_placements(id,project_id,execution_id) VALUES ('placement-delete','project-delete','execution-delete');
+            INSERT INTO queue_comparisons(id,project_id,execution_id) VALUES ('comparison-delete','project-delete','execution-delete');
+            INSERT INTO queue_overrides(id,project_id,execution_id,membership_id,actor_json,operation,comparison_ids_json,created_at)
+              VALUES ('override-delete','project-delete','execution-delete','membership','{}','move','["comparison-delete"]',1);
+            INSERT INTO queue_placement_jobs(id,project_id) VALUES ('placement-job-delete','project-delete');
+            INSERT INTO queue_position_locks(execution_id,project_id,membership_id,actor_json,created_at)
+              VALUES ('execution-delete','project-delete','membership','{}',1);
             INSERT INTO jobs(id, execution_id, issue_id, project_id, thread_id, status, created_at, updated_at)
               VALUES ('job-delete', 'execution-delete', 'issue-delete', 'project-delete', 'thread-delete', 'complete', 1, 1);
             INSERT INTO runs(id, issue_id, project_id, job_id, status, created_at, updated_at)

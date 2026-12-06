@@ -25,7 +25,10 @@ pub mod decide;
 mod subscription_periods;
 #[cfg(any(test, feature = "test-utils"))]
 pub use decide::testing as decide_fixtures;
-pub(crate) use decide::{DecideRequest, DecisionFailure, NamedDecision};
+pub(crate) use decide::{
+    DecideOutcome, DecideRequest, DecisionAccounting, DecisionBudget, DecisionFailure,
+    NamedDecision,
+};
 pub mod base_branch_sync;
 pub mod complete;
 pub mod embed;

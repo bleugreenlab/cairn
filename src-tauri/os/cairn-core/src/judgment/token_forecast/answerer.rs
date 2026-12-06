@@ -22,13 +22,36 @@ use super::{
 use crate::models::decision::{Decision, DecisionAnswer};
 use crate::orchestrator::{DecideRequest, DecisionFailure, Orchestrator};
 
+/// The calibrated fast named ZDR offer; placement shares its identity.
+pub(crate) fn fast_zdr_request(
+    input: String,
+    questions: Vec<crate::models::decision::DecisionQuestion>,
+) -> DecideRequest {
+    DecideRequest {
+        model: Some(DECIDE_MODEL.into()),
+        provider: Some(DECIDE_PROVIDER.into()),
+        input,
+        questions,
+        requirements: Requirements::zero_data_retention(),
+    }
+}
 pub struct DecideAnswerer {
     orch: Orchestrator,
+    accounting: crate::orchestrator::DecisionAccounting,
 }
 
 impl DecideAnswerer {
     pub fn new(orch: Orchestrator) -> Self {
-        Self { orch }
+        Self {
+            orch,
+            accounting: Default::default(),
+        }
+    }
+    pub(crate) fn with_accounting(
+        orch: Orchestrator,
+        accounting: crate::orchestrator::DecisionAccounting,
+    ) -> Self {
+        Self { orch, accounting }
     }
 }
 
@@ -38,28 +61,30 @@ impl ScoreAnswerer for DecideAnswerer {
         ANSWERER_VERSION
     }
 
-    /// The caller bounds the call by `deadline`; dropping this future
-    /// releases it at once (see `Orchestrator::decide_named`).
+    /// Every underlying request is clamped to the absolute deadline. Late
+    /// transport replies retain their permits and accounting.
     async fn answer(
         &self,
         input: &AnswerInput,
-        _deadline: Instant,
+        deadline: Instant,
     ) -> Result<ScoreAnswer, AnswerError> {
-        let request = DecideRequest {
-            model: Some(DECIDE_MODEL.to_string()),
-            provider: Some(DECIDE_PROVIDER.to_string()),
-            input: input.rendered.clone(),
-            questions: decision_questions(),
-            requirements: Requirements::zero_data_retention(),
-        };
-        let outcome =
-            self.orch
-                .decide_named(None, request)
-                .await
-                .map_err(|failure| match failure {
-                    DecisionFailure::Unanswerable(text) => AnswerError::Unanswerable(text),
-                    DecisionFailure::Failed(text) => AnswerError::Failed(text),
-                })?;
+        let request = fast_zdr_request(input.rendered.clone(), decision_questions());
+        let outcome = self
+            .orch
+            .decide_named_bounded(
+                None,
+                request,
+                crate::orchestrator::DecisionBudget::new(
+                    deadline,
+                    "forecast",
+                    self.accounting.clone(),
+                ),
+            )
+            .await
+            .map_err(|failure| match failure {
+                DecisionFailure::Unanswerable(text) => AnswerError::Unanswerable(text),
+                DecisionFailure::Failed(text) => AnswerError::Failed(text),
+            })?;
         let Some(zdr) = outcome.zero_data_retention.as_ref() else {
             return Err(AnswerError::Unanswerable(
                 "the decide reply did not say how zero data retention was kept".to_string(),

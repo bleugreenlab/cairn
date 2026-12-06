@@ -278,6 +278,32 @@ pub(crate) async fn compose_thread_seed_with_policy(
     };
 
     let record = render_record(db, job_id, now).await;
+    let pending = cairn_attention::push::pending_queue_placement_text(db, job_id)
+        .await
+        .map_err(|error| format!("Failed to read pending queue placement: {error}"))?;
+    let mut queue_summary = if pending.is_empty() {
+        String::new()
+    } else {
+        format!("## Queue placement update (pending delivery)\n\n{pending}\n\n")
+    };
+    // The durable push retains full text. A seed carries only a bounded preview,
+    // reserved ahead of history so neither composition nor budget pressure can
+    // turn a preview into a delivery receipt.
+    queue_summary.truncate(seed_cut(
+        &queue_summary,
+        (policy.budget_tokens / 4).min(512),
+    ));
+    let generated_budget = policy.budget_tokens;
+    let policy = SeedPolicy {
+        budget_tokens: policy
+            .budget_tokens
+            .saturating_sub(if queue_summary.is_empty() {
+                0
+            } else {
+                seed_tokens(&queue_summary)
+            }),
+        ..policy
+    };
     let census = render_children(&children, now);
 
     let mut era_text = String::from("## Eras\n\n");
@@ -444,10 +470,12 @@ pub(crate) async fn compose_thread_seed_with_policy(
         .collect();
     let dropped = render_blocks(&blocks, &dropped_indices, &chat_uri, &meta);
 
+    let mut generated = format!("{queue_summary}{body}");
+    generated.truncate(seed_cut(&generated, generated_budget));
     let mut content = String::new();
     content.push_str(record.text.trim());
     content.push_str("\n\n");
-    content.push_str(&body);
+    content.push_str(&generated);
 
     let consumed_child_issue_ids = minted_eras
         .iter()
@@ -5102,7 +5130,21 @@ mod tests {
         // live prefix until the one-hour expiry.
         let db = thread_fixture("thread-seed-retry-while-warm.db").await;
         mark_done_child(&db).await;
+        let placement = cairn_attention::push::QueuePlacementSummary {
+            job_id: "rescore:thread".into(),
+            generation: 1,
+            text: "Queue placement: cairn/24 moved to queued 2.".into(),
+        };
+        cairn_core::internal::orchestrator::attention_delivery::testing::seed_queue_summary(
+            &db,
+            THREAD_JOB,
+            "thread-owner",
+            &placement,
+        )
+        .await
+        .unwrap();
         let first = compose_thread_seed(&db, THREAD_JOB, NOW).await.unwrap();
+        assert!(first.content.contains(&placement.text));
         compaction::persist_generation(
             &db,
             THREAD_JOB,
@@ -5142,6 +5184,13 @@ mod tests {
             "the prefix the trigger prices changed without a rotation"
         );
         assert_eq!(retry.content, first.content);
+        assert_eq!(
+            cairn_attention::push::pending_queue_placement_text(&db, THREAD_JOB)
+                .await
+                .unwrap(),
+            placement.text,
+            "persisting a seed for a failed rotation cannot acknowledge its placement update",
+        );
     }
 
     #[tokio::test]

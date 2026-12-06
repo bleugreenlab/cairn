@@ -75,6 +75,7 @@ pub use backends::SessionStart;
 pub use resource_support::paging::ReadLimits;
 
 pub mod condition;
+pub mod deadline;
 pub mod dispatch;
 pub mod security;
 pub mod transitions;

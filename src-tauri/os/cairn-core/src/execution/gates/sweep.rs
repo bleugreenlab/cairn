@@ -240,6 +240,9 @@ pub(crate) async fn sweep_with(
     report.candidates = candidates.len();
     release_candidates(orch, &candidates, now, &mut report).await;
     report.queue = crate::execution::queue::settle_timed(orch).await?.1;
+    if let Err(error) = crate::execution::placement::jobs::sweep(orch).await {
+        log::warn!("queue placement sweep: {error}");
+    }
     // A released or superseded execution is no longer listed held, so its
     // stamp goes with this pass.
     orch.sweep_pulse.retain_evaluated(&held_ids);
@@ -2083,7 +2086,7 @@ pub(crate) mod tests {
     async fn a_clock_gate_in_the_past_releases_at_creation() {
         let mut env = env("gate-sweep-clock-past.db").await;
         let past = chrono::DateTime::from_timestamp(now() - 3600, 0).unwrap();
-        file(
+        let reply = file(
             &env,
             2,
             json!([{"fact": "clock", "notBefore": past.to_rfc3339()}]),
@@ -2093,7 +2096,54 @@ pub(crate) mod tests {
         let (id, status, released_at, jobs) = execution(&env, 2).await;
         assert_eq!(status, "running");
         assert!(released_at.is_some() && jobs > 0);
-        assert_eq!(advanced(&mut env), vec![id]);
+        assert_eq!(advanced(&mut env), vec![id.clone()]);
+        // Released at creation, the reply still says where it went.
+        filed_agrees(&env, &reply, &id).await;
+    }
+
+    async fn membership(env: &Env, execution_id: &str) -> String {
+        env.db
+            .query_opt_text(
+                "SELECT membership_id FROM run_queue WHERE execution_id = ?1",
+                (execution_id.to_string(),),
+            )
+            .await
+            .unwrap()
+            .expect("listed")
+    }
+
+    /// A filing reply names the place its placement record carries: the line
+    /// is the persisted snapshot's, on the record the capture chose, and its
+    /// queue number is the queue's own.
+    async fn filed_agrees(env: &Env, reply: &str, execution_id: &str) {
+        let (state, placement) = crate::execution::queue::filing_snapshot(&env.orch, execution_id)
+            .await
+            .unwrap();
+        let placement = placement.expect("first membership records a placement");
+        let persisted = env
+            .db
+            .query_opt_text(
+                "SELECT json_extract(payload, '$.filing_snapshot') FROM queue_placements WHERE id = ?1",
+                (placement.id.clone(),),
+            )
+            .await
+            .unwrap()
+            .expect("the reply's snapshot is persisted with its placement");
+        let snapshot: crate::execution::placement::filing::FilingSnapshot =
+            serde_json::from_str(&persisted).unwrap();
+        assert!(
+            reply.contains(&snapshot.line()),
+            "reply: {reply}\nrecord: {}",
+            snapshot.line()
+        );
+        assert_eq!(
+            snapshot.queued,
+            state.item(execution_id).and_then(|item| item.in_line())
+        );
+        assert_eq!(
+            snapshot.ranking_pending,
+            placement.status == "provisional" && snapshot.queued.is_some()
+        );
     }
     /// A future `notBefore` bounds the sweep loop's sleep, and releases at the
     /// pass taken once it is due.
@@ -2737,11 +2787,20 @@ pub(crate) mod tests {
             })
             .unwrap();
         file(&env, 1, json!([])).await.unwrap();
-        file(&env, 2, json!([])).await.unwrap();
+        let reply = file(&env, 2, json!([])).await.unwrap();
         let (id, _, _, jobs) = execution(&env, 2).await;
         assert!(jobs > 0);
         let queue = crate::execution::queue::read(&env.orch).await.unwrap();
         assert!(queue.item(&id).is_some() && !queue.runs(&id), "{queue:?}");
+        filed_agrees(&env, &reply, &id).await;
+        let first = membership(&env, &id).await;
+        let insertion = |state: &str, membership: &str| {
+            format!(
+                "SELECT COUNT(*) FROM queue_placement_jobs WHERE kind = 'insertion'
+                  AND execution_id = '{id}' AND membership_id = '{membership}'{state}"
+            )
+        };
+        assert_eq!(count(&env, &insertion("", &first)).await, 1);
 
         async fn as_operator(env: &Env, after: Value) -> Result<String, String> {
             let operator = CallbackRequest {
@@ -2775,6 +2834,11 @@ pub(crate) mod tests {
         let queue = crate::execution::queue::read(&env.orch).await.unwrap();
         assert!(queue.item(&id).is_none(), "{queue:?}");
         assert_eq!(
+            count(&env, &insertion(" AND state = 'cancelled'", &first)).await,
+            1,
+            "leaving the list ends that membership's obligation"
+        );
+        assert_eq!(
             count(
                 &env,
                 "SELECT COUNT(*) FROM execution_supersessions
@@ -2789,6 +2853,22 @@ pub(crate) mod tests {
         sweep_at(&env.orch, now()).await.unwrap();
         let (_, _, released_at, jobs) = execution(&env, 2).await;
         assert!(released_at.is_some() && jobs > 0);
+        // The gate release is a first membership again: a new incarnation
+        // with its own obligation and provisional placement.
+        let second = membership(&env, &id).await;
+        assert_ne!(second, first);
+        assert_eq!(count(&env, &insertion("", &second)).await, 1);
+        assert_eq!(
+            count(
+                &env,
+                &format!(
+                    "SELECT COUNT(*) FROM queue_placements
+                      WHERE execution_id = '{id}' AND membership_id = '{second}' AND status = 'provisional'"
+                ),
+            )
+            .await,
+            1
+        );
         env.db
             .execute(
                 "UPDATE jobs SET status = 'running' WHERE execution_id = ?1",

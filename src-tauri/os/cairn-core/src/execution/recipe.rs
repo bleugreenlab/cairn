@@ -133,6 +133,7 @@ pub async fn create_jobs_for_execution(
 pub(crate) struct Launched {
     pub execution: Execution,
     pub superseded_execution_ids: Vec<String>,
+    pub filing: Option<crate::execution::placement::filing::FilingSnapshot>,
 }
 
 /// Start a recipe execution, create its jobs, and kick off DAG advancement.
@@ -269,7 +270,7 @@ async fn start_and_advance(
     principal: Option<crate::execution::gates::cancellation::Actor>,
 ) -> Result<Launched, String> {
     let gates = crate::execution::gates::authoring::canonical_predicates(after, "after")?;
-    let launched = launch_recipe_execution(
+    let mut launched = launch_recipe_execution(
         orch,
         minted_id,
         issue_id,
@@ -311,6 +312,8 @@ async fn start_and_advance(
             outbox_entry_id: None,
         });
     }
+    launched.filing =
+        crate::execution::placement::filing::filed(orch, &execution.id, project_id).await;
     Ok(launched)
 }
 
@@ -524,6 +527,7 @@ async fn launch_recipe_execution(
     };
     Ok(Launched {
         execution,
+        filing: None,
         superseded_execution_ids: launch
             .supersessions
             .into_iter()

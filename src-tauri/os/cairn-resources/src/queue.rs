@@ -17,6 +17,8 @@ pub struct QueueRow {
     pub thread_name: Option<String>,
     pub seq: Option<i64>,
     pub state: String,
+    pub pinned: bool,
+    pub placement_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -41,6 +43,8 @@ pub async fn view(orch: &Orchestrator) -> Result<QueueView, String> {
             issue_title: None,
             thread_name: None,
             seq: None,
+            pinned: false,
+            placement_reason: None,
         };
         for db in orch.db.all_dbs().await {
             let id = row.item.execution_id.clone();
@@ -162,6 +166,37 @@ pub async fn view(orch: &Orchestrator) -> Result<QueueView, String> {
                 break;
             }
         }
+        let id = row.item.execution_id.clone();
+        let (pinned, reason) = orch.db.local.read(move |conn| {
+            let id = id.clone();
+            Box::pin(async move {
+                let mut pins = conn.query(
+                    "SELECT 1 FROM queue_position_locks l JOIN run_queue q ON q.execution_id=l.execution_id AND q.membership_id=l.membership_id WHERE l.execution_id=?1",
+                    [id.as_str()]).await?;
+                let pinned = pins.next().await?.is_some();
+                drop(pins);
+                let mut pending = conn.query(
+                    "SELECT 1 FROM queue_placement_jobs j JOIN run_queue q
+                     ON q.execution_id=j.execution_id AND q.membership_id=j.membership_id
+                     WHERE j.execution_id=?1 AND j.kind='insertion'
+                       AND j.state IN ('pending','leased') LIMIT 1",
+                    [id.as_str()]).await?;
+                let ranking_pending = pending.next().await?.is_some();
+                drop(pending);
+                if ranking_pending {
+                    return Ok((pinned, Some("ranking pending".to_string())));
+                }
+                let mut reasons = conn.query(
+                    "SELECT p.reason FROM queue_placements p WHERE p.execution_id=?1
+                     AND p.membership_id=(SELECT membership_id FROM run_queue WHERE execution_id=?1)
+                     AND p.status='applied' ORDER BY p.sequence DESC LIMIT 1",
+                    [id.as_str()]).await?;
+                let reason = reasons.next().await?.map(|row| row.text(0)).transpose()?.filter(|s| !s.is_empty());
+                Ok((pinned, reason))
+            })
+        }).await.map_err(|e| e.to_string())?;
+        row.pinned = pinned;
+        row.placement_reason = reason;
         items.push(row);
     }
     Ok(QueueView {
@@ -236,6 +271,12 @@ pub(super) fn render(view: &QueueView) -> String {
                 row.state,
                 row.item.execution_id
             ));
+            if let Some(reason) = &row.placement_reason {
+                out.push_str(&format!("  {reason}\n"));
+            }
+            if row.pinned {
+                out.push_str("  Pinned after an explicit move.\n");
+            }
         }
     }
     out
@@ -283,6 +324,8 @@ mod tests {
             issue_title: Some("Issue".into()),
             thread_name: Some("alpha".into()),
             seq: Some(1),
+            pinned: false,
+            placement_reason: None,
         }
     }
 

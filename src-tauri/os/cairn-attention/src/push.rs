@@ -332,7 +332,38 @@ pub fn push_from_row_offset(row: &cairn_db::turso::Row, base: usize) -> DbResult
 /// `<system-reminder>` block at the transport edge. Until creators carry inline
 /// content (slices B–D) the line references the push's `content_ref` and wake
 /// level; that is enough for the agent to follow the ref to the live referent.
+/// Immutable placement text travels with the push, so a receipt cannot
+/// acknowledge a newer summary rendered from mutable queue state.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct QueuePlacementSummary {
+    pub job_id: String,
+    pub generation: i64,
+    pub text: String,
+}
+
+pub const QUEUE_PLACEMENT_PREFIX: &str = "queue-placement:";
+
+pub fn queue_placement_summary(push: &Push) -> Option<QueuePlacementSummary> {
+    push.key.starts_with(QUEUE_PLACEMENT_PREFIX).then_some(())?;
+    serde_json::from_str(&push.content_ref).ok()
+}
+
+/// Read-only seed projection. Publication and carrying-event acknowledgement
+/// belong to the normal attention path, never to seed composition.
+pub async fn pending_queue_placement_text(db: &LocalDb, recipient: &str) -> DbResult<String> {
+    let pushes = list_pending_live(db, recipient).await?;
+    Ok(pushes
+        .iter()
+        .filter_map(queue_placement_summary)
+        .map(|summary| summary.text)
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
 pub fn render_push(push: &Push) -> String {
+    if let Some(summary) = queue_placement_summary(push) {
+        return format!("Queue placement update (passive): {}", summary.text);
+    }
     format!(
         "Attention update ({}): {}",
         push.wake.as_str(),
@@ -369,6 +400,7 @@ pub fn push_kind_headline(prefix: &str) -> (&str, &str) {
         "child-unresumed" => ("child", "A child's restart resume did not take"),
         "child-safety" => ("child", "A child node paused for safety"),
         "queue" => ("queue", "Held work started or moved by someone else"),
+        "queue-placement" => ("queue", "Queue placement updated"),
         other => (other, "Attention update"),
     }
 }
@@ -398,6 +430,10 @@ pub fn pushes_to_briefing_json_with_resolutions(
             "headline": headline,
             "uri": push.content_ref,
         });
+        if let Some(summary) = queue_placement_summary(push) {
+            item["headline"] = serde_json::Value::String(summary.text);
+            item["uri"] = serde_json::Value::String("cairn:@/queue".into());
+        }
         let ask_ref = push.key.split_once(':').map(|(_, value)| value);
         if let Some(resolution) = ask_ref.and_then(|reference| resolutions.get(reference)) {
             item["resolution"] = serde_json::to_value(resolution).unwrap_or_default();

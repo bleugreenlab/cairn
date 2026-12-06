@@ -463,6 +463,12 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     // One row of about 100 B per live issue execution on this runner, plus
     // the finished ones a queue pass has not reached yet.
     evict("run_queue", Eviction::FinishedRunQueueEntries).budget(16),
+    keep("queue_overrides", "authored queue audit; replay IDs survive payload archival").budget(16),
+    evict("queue_placements", Eviction::QueueEvidence).budget(64),
+    evict("queue_comparisons", Eviction::QueueEvidence).budget(128),
+    keep("queue_summary_cursors", "two fixed fair passive-summary scan cursors").budget(1),
+    evict("queue_placement_jobs", Eviction::QueueEvidence).budget(16),
+    owned_by("queue_position_locks", "queue authority", "retired with confirmed membership removal, including team executions").budget(4),
     // One row per resolved issue or resolution-cancelled turn whose clean-up
     // is still owed; the settlement retry deletes the ones it finishes.
     evict("resolution_cleanups", Eviction::GoneResolutionCleanups).budget(16),
@@ -1209,12 +1215,14 @@ pub enum Eviction {
     /// oldest first; a scope with no proven copy stays. See
     /// [`crate::storage::history_pack::evict`].
     PackedHistory,
+    /// Archive terminal replay and prune seven-day terminal job payloads.
+    QueueEvidence,
 }
 
 impl Eviction {
     /// The initial order before budget-driven rotation. Watchdog evidence gets
     /// the first runtime turn rather than waiting behind payload-heavy journals.
-    pub const ALL: [Eviction; 19] = [
+    pub const ALL: [Eviction; 20] = [
         Eviction::WatchdogLifecycle,
         Eviction::DoneOutbox,
         Eviction::TerminalStreams,
@@ -1231,6 +1239,7 @@ impl Eviction {
         Eviction::EndedPinMoves,
         Eviction::PlainPassTestResults,
         Eviction::SettledCheckRequests,
+        Eviction::QueueEvidence,
         Eviction::OldCheckCache,
         Eviction::OldCheckObservations,
         Eviction::PackedHistory,
@@ -1257,6 +1266,7 @@ impl Eviction {
             Eviction::OldCheckCache => "old_check_cache",
             Eviction::OldCheckObservations => "old_check_observations",
             Eviction::PackedHistory => "packed_history",
+            Eviction::QueueEvidence => "queue_evidence",
         }
     }
 
@@ -1286,6 +1296,11 @@ impl Eviction {
             Eviction::OldCheckCache => &["check_result_cache"],
             Eviction::OldCheckObservations => &["check_result_observations"],
             Eviction::PackedHistory => &["events", "event_vibes", "event_read_tokens"],
+            Eviction::QueueEvidence => &[
+                "queue_placements",
+                "queue_comparisons",
+                "queue_placement_jobs",
+            ],
         }
     }
 
@@ -1298,6 +1313,22 @@ impl Eviction {
     }
 
     async fn page(self, db: &LocalDb, now: i64, cursor: &mut Cursor) -> DbResult<Page> {
+        if self == Eviction::QueueEvidence {
+            let started = Instant::now();
+            let rows = super::queue_evidence::maintain_page(
+                db,
+                now,
+                now.saturating_sub(cursor.history_window_secs),
+            )
+            .await?;
+            return Ok(Page {
+                rows,
+                bytes: 0,
+                select: Duration::ZERO,
+                write: started.elapsed(),
+                done: rows == 0,
+            });
+        }
         if matches!(
             self,
             Eviction::OldCheckCache | Eviction::OldCheckObservations
@@ -1355,6 +1386,7 @@ impl Eviction {
                 unreachable!("paged by check_retention_page")
             }
             Eviction::PackedHistory => unreachable!("paged by history_pack::evict"),
+            Eviction::QueueEvidence => unreachable!("paged by queue_evidence"),
         };
         let select = started.elapsed();
         let rows = selection.rows();
@@ -1379,6 +1411,9 @@ impl Eviction {
                         .await?;
                     }
                     for (table, rowids) in deletes {
+                        if table == "run_queue" {
+                            retire_queue_rows(conn, &rowids, now).await?;
+                        }
                         delete_rowids(conn, table, &rowids).await?;
                     }
                     Ok(())
@@ -1391,6 +1426,9 @@ impl Eviction {
                 let deletes = deletes.clone();
                 Box::pin(async move {
                     for (table, rowids) in deletes {
+                        if table == "run_queue" {
+                            retire_queue_rows(conn, &rowids, now).await?;
+                        }
                         delete_rowids(conn, table, &rowids).await?;
                     }
                     Ok(())
@@ -1715,6 +1753,24 @@ struct Page {
     select: Duration,
     write: Duration,
     done: bool,
+}
+
+async fn retire_queue_rows(conn: &TrackedConnection, rowids: &[i64], now: i64) -> DbResult<()> {
+    for rowid in rowids {
+        let mut rows = conn
+            .query(
+                "SELECT execution_id, membership_id FROM run_queue WHERE rowid = ?1",
+                (*rowid,),
+            )
+            .await?;
+        if let Some(row) = rows.next().await? {
+            let (execution, membership) = (row.text(0)?, row.text(1)?);
+            drop(rows);
+            super::queue_evidence::retire_membership_conn(conn, &execution, &membership, now)
+                .await?;
+        }
+    }
+    Ok(())
 }
 
 fn placeholders(count: usize) -> String {

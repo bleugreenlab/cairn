@@ -37,6 +37,7 @@ pub mod pipe_floor;
 pub mod plan_audit;
 pub mod publications;
 pub mod quarantine;
+pub mod queue_evidence;
 pub mod rebuilds;
 pub mod render;
 pub mod requests;

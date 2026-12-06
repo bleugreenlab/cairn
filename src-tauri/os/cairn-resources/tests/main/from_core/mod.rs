@@ -12,6 +12,7 @@ mod delegation_return_followup;
 mod delegation_spawn;
 mod durable_suspend;
 mod execution_queue;
+mod filing;
 mod fleet_models;
 mod gate_cancellation;
 mod jobs_lifecycle;

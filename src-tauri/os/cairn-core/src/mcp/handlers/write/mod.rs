@@ -1349,256 +1349,279 @@ async fn handle_write_attempt(
         return off_frame(|| preview_change(orch, request, &payload)).await;
     }
 
-    log::info!(
-        "change for cwd={}, {} changes",
-        request.cwd,
-        payload.changes.len()
-    );
-
-    // Resolve what this batch would actually DO, before any of it happens.
-    //
-    // Ahead of the fence on purpose. Whether a change may cross a filesystem
-    // boundary and whether it may rewrite this workspace's capability set are
-    // different questions with different answers, and asking them in this order
-    // means an agent under `fence: ask` is refused for the real reason instead
-    // of first being prompted about a host path it was never going to be
-    // allowed to write. It also means `fence: allow` skips nothing: containment
-    // policy relaxes containment, never authority.
-    let prepared =
-        crate::authorization::prepare::prepare_batch(orch, request, &payload.changes).await;
-    // Every item's refusal is answered before any card is raised for another:
-    // a batch that cannot succeed must not spend an approval on its way to
-    // failing.
-    for (index, outcome) in &prepared {
-        match outcome {
-            crate::authorization::prepare::Prepared::Refused(message) => {
-                return deny_change(&payload.changes, *index, message.clone());
-            }
-            // A target with no nameable place cannot be approved at all.
-            crate::authorization::prepare::Prepared::Invalid(error) => {
-                return deny_change(&payload.changes, *index, format!("Refused: {error}"));
-            }
-            crate::authorization::prepare::Prepared::Authority(_) => {}
+    // Targets are canonical now, and preview/apply have selected the actual
+    // mutating batch. Only filing doors need shared advisory enrichment; ordinary
+    // writes must not carry the write interpreter through another task-local frame.
+    let filing_batch = payload.changes.iter().any(|item| {
+        if item.mode != ChangeMode::Append {
+            return false;
         }
-    }
+        match cairn_uri::parse_uri(&item.target) {
+            Some(cairn_uri::CairnResource::IssueExecutions { .. }) => true,
+            Some(cairn_uri::CairnResource::ProjectIssues { .. }) => item
+                .payload
+                .as_ref()
+                .and_then(|payload| payload.get("execution"))
+                .is_some_and(|execution| {
+                    execution == &serde_json::Value::Bool(true) || execution.is_object()
+                }),
+            _ => false,
+        }
+    });
+    let mutation = Box::pin(async move {
+        log::info!(
+            "change for cwd={}, {} changes",
+            request.cwd,
+            payload.changes.len()
+        );
 
-    // Logical namespace fence (writes). Repository-relative names are always
-    // handled by the runner logical-head transaction and never joined to cwd.
-    // Detect explicit host paths up front
-    // and gate it BEFORE applying anything, so a suspend leaves no partial side
-    // effects and the slow-path resume can safely re-drive the whole batch.
-    // `allow_escape` then permits the approved escaping write(s) on the apply
-    // path. Resolution is once per call:
-    //   - no active run -> host-path writes refused
-    //   - fence allow -> writes anywhere, no fence
-    //   - fence ask/deny -> fence each escaping target; allow_escape iff any
-    //     escaping target was approved.
-    let allow_escape = {
-        use crate::mcp::handlers::fence;
-        use crate::models::Fence;
-        // Resource-only changes (cairn:// mutations, todos, return, messages)
-        // never reach the filesystem, so they never touch the fence path.
-        let has_file_target = payload
-            .changes
-            .iter()
-            .any(|item| matches!(target_family(&item.target), Ok(TargetFamily::File)));
-        if !has_file_target {
-            false
-        } else {
-            match fence::resolve_run_fence(orch, request).await {
-                fence::RunFenceResolution::Ambient => false,
-                fence::RunFenceResolution::Unavailable(error) => return error,
-                fence::RunFenceResolution::Resolved(_, Fence::Allow) => true,
-                fence::RunFenceResolution::Resolved(
-                    run_id,
-                    fence_mode @ (Fence::Ask | Fence::Deny),
-                ) => {
-                    let residence = std::path::Path::new(&request.cwd);
-                    let in_sandbox = in_sandbox_write_roots(residence);
-                    let mut any_escape = false;
-                    for (index, item) in payload.changes.iter().enumerate() {
-                        if !matches!(target_family(&item.target), Ok(TargetFamily::File)) {
-                            continue;
-                        }
-                        if crate::mcp::file_targets::resolve_logical_file_target(&item.target)
-                            .is_ok()
-                        {
-                            continue;
-                        }
-                        let Ok(normalized) =
-                            crate::mcp::file_targets::normalize_change_target(&item.target, true)
-                        else {
-                            continue; // invalid target — the apply path reports it
-                        };
-                        let Ok(full) = crate::mcp::file_targets::resolve_change_target(
-                            residence,
-                            &normalized,
-                            true,
-                        ) else {
-                            continue;
-                        };
-                        // Anything not classified as a logical target must be an
-                        // explicit absolute host path. Traversal and malformed
-                        // targets fail later without receiving a capability.
-                        if !full.is_absolute() {
-                            continue;
-                        }
-                        // Temp dirs + toolchain caches are in the sandbox
-                        // writable set, so a structured write there is
-                        // in-sandbox (parity with a shell write under `run`) and
-                        // takes no prompt. Mark the escape so the apply path
-                        // permits the absolute target, but don't raise the fence.
-                        if crate::mcp::file_targets::path_within_any(&full, &in_sandbox) {
-                            any_escape = true;
-                            continue;
-                        }
-                        any_escape = true;
-                        match fence::raise_fence(
-                            orch,
-                            &run_id,
-                            fence_mode,
-                            request,
-                            fence::Crossing::write_outside(&full),
-                        )
-                        .await
-                        {
-                            fence::FenceDecision::Allow => {}
-                            fence::FenceDecision::Deny(msg)
-                            | fence::FenceDecision::Unavailable(msg) => {
-                                return deny_change(&payload.changes, index, msg);
+        // Resolve what this batch would actually DO, before any of it happens.
+        //
+        // Ahead of the fence on purpose. Whether a change may cross a filesystem
+        // boundary and whether it may rewrite this workspace's capability set are
+        // different questions with different answers, and asking them in this order
+        // means an agent under `fence: ask` is refused for the real reason instead
+        // of first being prompted about a host path it was never going to be
+        // allowed to write. It also means `fence: allow` skips nothing: containment
+        // policy relaxes containment, never authority.
+        let prepared =
+            crate::authorization::prepare::prepare_batch(orch, request, &payload.changes).await;
+        // Every item's refusal is answered before any card is raised for another:
+        // a batch that cannot succeed must not spend an approval on its way to
+        // failing.
+        for (index, outcome) in &prepared {
+            match outcome {
+                crate::authorization::prepare::Prepared::Refused(message) => {
+                    return deny_change(&payload.changes, *index, message.clone());
+                }
+                // A target with no nameable place cannot be approved at all.
+                crate::authorization::prepare::Prepared::Invalid(error) => {
+                    return deny_change(&payload.changes, *index, format!("Refused: {error}"));
+                }
+                crate::authorization::prepare::Prepared::Authority(_) => {}
+            }
+        }
+
+        // Logical namespace fence (writes). Repository-relative names are always
+        // handled by the runner logical-head transaction and never joined to cwd.
+        // Detect explicit host paths up front
+        // and gate it BEFORE applying anything, so a suspend leaves no partial side
+        // effects and the slow-path resume can safely re-drive the whole batch.
+        // `allow_escape` then permits the approved escaping write(s) on the apply
+        // path. Resolution is once per call:
+        //   - no active run -> host-path writes refused
+        //   - fence allow -> writes anywhere, no fence
+        //   - fence ask/deny -> fence each escaping target; allow_escape iff any
+        //     escaping target was approved.
+        let allow_escape = {
+            use crate::mcp::handlers::fence;
+            use crate::models::Fence;
+            // Resource-only changes (cairn:// mutations, todos, return, messages)
+            // never reach the filesystem, so they never touch the fence path.
+            let has_file_target = payload
+                .changes
+                .iter()
+                .any(|item| matches!(target_family(&item.target), Ok(TargetFamily::File)));
+            if !has_file_target {
+                false
+            } else {
+                match fence::resolve_run_fence(orch, request).await {
+                    fence::RunFenceResolution::Ambient => false,
+                    fence::RunFenceResolution::Unavailable(error) => return error,
+                    fence::RunFenceResolution::Resolved(_, Fence::Allow) => true,
+                    fence::RunFenceResolution::Resolved(
+                        run_id,
+                        fence_mode @ (Fence::Ask | Fence::Deny),
+                    ) => {
+                        let residence = std::path::Path::new(&request.cwd);
+                        let in_sandbox = in_sandbox_write_roots(residence);
+                        let mut any_escape = false;
+                        for (index, item) in payload.changes.iter().enumerate() {
+                            if !matches!(target_family(&item.target), Ok(TargetFamily::File)) {
+                                continue;
                             }
-                            fence::FenceDecision::Suspended => {
-                                return "Change suspended pending logical fence approval; resume \
+                            if crate::mcp::file_targets::resolve_logical_file_target(&item.target)
+                                .is_ok()
+                            {
+                                continue;
+                            }
+                            let Ok(normalized) = crate::mcp::file_targets::normalize_change_target(
+                                &item.target,
+                                true,
+                            ) else {
+                                continue; // invalid target — the apply path reports it
+                            };
+                            let Ok(full) = crate::mcp::file_targets::resolve_change_target(
+                                residence,
+                                &normalized,
+                                true,
+                            ) else {
+                                continue;
+                            };
+                            // Anything not classified as a logical target must be an
+                            // explicit absolute host path. Traversal and malformed
+                            // targets fail later without receiving a capability.
+                            if !full.is_absolute() {
+                                continue;
+                            }
+                            // Temp dirs + toolchain caches are in the sandbox
+                            // writable set, so a structured write there is
+                            // in-sandbox (parity with a shell write under `run`) and
+                            // takes no prompt. Mark the escape so the apply path
+                            // permits the absolute target, but don't raise the fence.
+                            if crate::mcp::file_targets::path_within_any(&full, &in_sandbox) {
+                                any_escape = true;
+                                continue;
+                            }
+                            any_escape = true;
+                            match fence::raise_fence(
+                                orch,
+                                &run_id,
+                                fence_mode,
+                                request,
+                                fence::Crossing::write_outside(&full),
+                            )
+                            .await
+                            {
+                                fence::FenceDecision::Allow => {}
+                                fence::FenceDecision::Deny(msg)
+                                | fence::FenceDecision::Unavailable(msg) => {
+                                    return deny_change(&payload.changes, index, msg);
+                                }
+                                fence::FenceDecision::Suspended => {
+                                    return "Change suspended pending logical fence approval; resume \
                                     will continue once it is answered."
                                     .to_string();
+                                }
                             }
                         }
+                        any_escape
                     }
-                    any_escape
                 }
             }
-        }
-    };
+        };
 
-    // Named authority boundaries for workspace configuration.
-    //
-    // A workspace settings write or a workspace MCP mutation changes what every
-    // FUTURE agent in this workspace can do, which is an authority question,
-    // not a containment one. This used to be gated by raising the fence on
-    // `~/.cairn/settings.yaml` as though it were an ordinary host path escape;
-    // that prompt could only say "a file outside the project is being written",
-    // when the thing the operator actually needed to decide was whether to hand
-    // over a capability. The authorization service names the scope instead, and
-    // the approval it produces is journaled, listable, and revocable.
-    //
-    // Raised before any change applies, so a suspend leaves no partial side
-    // effects. Each authority-bearing section or server is adjudicated in turn;
-    // a suspend re-drives the whole batch on resume, at which point the granted
-    // one passes and the next unapproved one prompts.
-    let authority_requests: Vec<(usize, AuthorityRequest)> = prepared
-        .into_iter()
-        .filter_map(|(index, outcome)| match outcome {
-            crate::authorization::prepare::Prepared::Authority(request) => Some((index, request)),
-            // Already returned above; nothing reaches here.
-            crate::authorization::prepare::Prepared::Invalid(_)
-            | crate::authorization::prepare::Prepared::Refused(_) => None,
-        })
-        .collect();
-    let had_authority_request = !authority_requests.is_empty();
-    if !authority_requests.is_empty() {
-        use crate::mcp::handlers::authority::{self, AuthorityGate};
-        let deny =
-            |index: usize, msg: String| -> String { deny_change(&payload.changes, index, msg) };
-        // An instrument has no one to ask and holds no grant: an approval
-        // boundary is closed to it rather than raised.
-        if let Some(origin) = request.row_write_origin() {
-            let index = authority_requests[0].0;
-            return deny(
-                index,
-                format!(
-                    "Refused: a write through {} never crosses an approval boundary",
-                    origin.instrument.noun()
-                ),
-            );
-        }
-        // An authenticated principal is the one hard requirement: a grant has to
-        // be attributable to someone, so a request with no resolvable run is
-        // refused rather than written.
-        let Some(actor) = crate::authorization::resolve_actor(orch, request).await else {
-            let (index, first) = &authority_requests[0];
-            let message = match first {
-                // A queue act is a thread's to ask for; the operator's own
-                // Position and membership actions are on the queue page.
-                first if first.requires_thread_binding() => format!(
-                    "Denied: to {} is a named authority boundary, and only a run acting for a \
+        // Named authority boundaries for workspace configuration.
+        //
+        // A workspace settings write or a workspace MCP mutation changes what every
+        // FUTURE agent in this workspace can do, which is an authority question,
+        // not a containment one. This used to be gated by raising the fence on
+        // `~/.cairn/settings.yaml` as though it were an ordinary host path escape;
+        // that prompt could only say "a file outside the project is being written",
+        // when the thing the operator actually needed to decide was whether to hand
+        // over a capability. The authorization service names the scope instead, and
+        // the approval it produces is journaled, listable, and revocable.
+        //
+        // Raised before any change applies, so a suspend leaves no partial side
+        // effects. Each authority-bearing section or server is adjudicated in turn;
+        // a suspend re-drives the whole batch on resume, at which point the granted
+        // one passes and the next unapproved one prompts.
+        let authority_requests: Vec<(usize, AuthorityRequest)> = prepared
+            .into_iter()
+            .filter_map(|(index, outcome)| match outcome {
+                crate::authorization::prepare::Prepared::Authority(request) => {
+                    Some((index, request))
+                }
+                // Already returned above; nothing reaches here.
+                crate::authorization::prepare::Prepared::Invalid(_)
+                | crate::authorization::prepare::Prepared::Refused(_) => None,
+            })
+            .collect();
+        let had_authority_request = !authority_requests.is_empty();
+        if !authority_requests.is_empty() {
+            use crate::mcp::handlers::authority::{self, AuthorityGate};
+            let deny =
+                |index: usize, msg: String| -> String { deny_change(&payload.changes, index, msg) };
+            // An instrument has no one to ask and holds no grant: an approval
+            // boundary is closed to it rather than raised.
+            if let Some(origin) = request.row_write_origin() {
+                let index = authority_requests[0].0;
+                return deny(
+                    index,
+                    format!(
+                        "Refused: a write through {} never crosses an approval boundary",
+                        origin.instrument.noun()
+                    ),
+                );
+            }
+            // An authenticated principal is the one hard requirement: a grant has to
+            // be attributable to someone, so a request with no resolvable run is
+            // refused rather than written.
+            let Some(actor) = crate::authorization::resolve_actor(orch, request).await else {
+                let (index, first) = &authority_requests[0];
+                let message = match first {
+                    // A queue act is a thread's to ask for; the operator's own
+                    // Position and membership actions are on the queue page.
+                    first if first.requires_thread_binding() => format!(
+                        "Denied: to {} is a named authority boundary, and only a run acting for a \
                      thread can ask the operator for it. The operator moves held work and starts \
                      it now from Settings → Queue.",
-                    first.summary
-                ),
-                _ => "Denied: changing workspace settings or workspace MCP servers is a named \
+                        first.summary
+                    ),
+                    _ => "Denied: changing workspace settings or workspace MCP servers is a named \
                      authority boundary and requires an authenticated run to adjudicate. Use \
                      scope:\"project\" for the project's own .cairn/config.yaml."
-                    .to_string(),
+                        .to_string(),
+                };
+                return deny(*index, message);
             };
-            return deny(*index, message);
-        };
-        // The fence policy answers only "is there anyone to ask". An
-        // unresolvable policy is not evidence that nobody is there — a run
-        // without an execution snapshot still has an operator — so it defaults
-        // to asking. Hard-denying here would make the boundary unreachable for
-        // such a run even when it holds a standing grant, which is the opposite
-        // of what a grant is for.
-        let fence_mode = match crate::mcp::handlers::fence::resolve_run_fence(orch, request).await {
+            // The fence policy answers only "is there anyone to ask". An
+            // unresolvable policy is not evidence that nobody is there — a run
+            // without an execution snapshot still has an operator — so it defaults
+            // to asking. Hard-denying here would make the boundary unreachable for
+            // such a run even when it holds a standing grant, which is the opposite
+            // of what a grant is for.
+            let fence_mode = match crate::mcp::handlers::fence::resolve_run_fence(orch, request).await {
             crate::mcp::handlers::fence::RunFenceResolution::Resolved(_, mode) => mode,
             crate::mcp::handlers::fence::RunFenceResolution::Unavailable(error) => return error,
             crate::mcp::handlers::fence::RunFenceResolution::Ambient => {
                 return "permission context unavailable: authority approval requires an authenticated run".to_string()
             }
         };
-        for (index, authority_request) in authority_requests {
-            match authority::raise_authority(
-                orch,
-                &actor,
-                fence_mode,
-                request,
-                "write",
-                &authority_request,
-            )
-            .await
-            {
-                AuthorityGate::Allow => {}
-                AuthorityGate::Deny(msg) => return deny(index, msg),
-                AuthorityGate::Unavailable(msg) => return deny(index, msg),
-                AuthorityGate::Suspended => {
-                    return "Change suspended pending authority approval; resume will continue \
+            for (index, authority_request) in authority_requests {
+                match authority::raise_authority(
+                    orch,
+                    &actor,
+                    fence_mode,
+                    request,
+                    "write",
+                    &authority_request,
+                )
+                .await
+                {
+                    AuthorityGate::Allow => {}
+                    AuthorityGate::Deny(msg) => return deny(index, msg),
+                    AuthorityGate::Unavailable(msg) => return deny(index, msg),
+                    AuthorityGate::Suspended => {
+                        return "Change suspended pending authority approval; resume will continue \
                         once it is answered."
                         .to_string();
+                    }
                 }
             }
         }
-    }
 
-    // Logical namespace fence for explicit repository-host operations. Creating
-    // a project initializes an arbitrary `repoPath`, attach-remote runs git on
-    // the project's live repository, and export writes the project's record to
-    // a local directory. They route through the same fence keyed on the target
-    // path. Pure-DB project writes (rename/hide, or a create with an empty
-    // repoPath) return no crossing and skip this. Raised before any change
-    // applies. Resolving the crossing for attach-remote needs a DB lookup, so
-    // detection is async.
-    let mut project_crossing = None;
-    for (index, item) in payload.changes.iter().enumerate() {
-        if let Some(crossing) = orch.resources().project_write_crossing(orch, item).await {
-            project_crossing = Some((index, crossing));
-            break;
+        // Logical namespace fence for explicit repository-host operations. Creating
+        // a project initializes an arbitrary `repoPath`, attach-remote runs git on
+        // the project's live repository, and export writes the project's record to
+        // a local directory. They route through the same fence keyed on the target
+        // path. Pure-DB project writes (rename/hide, or a create with an empty
+        // repoPath) return no crossing and skip this. Raised before any change
+        // applies. Resolving the crossing for attach-remote needs a DB lookup, so
+        // detection is async.
+        let mut project_crossing = None;
+        for (index, item) in payload.changes.iter().enumerate() {
+            if let Some(crossing) = orch.resources().project_write_crossing(orch, item).await {
+                project_crossing = Some((index, crossing));
+                break;
+            }
         }
-    }
-    if let Some((index, crossing)) = project_crossing {
-        let repo_path = crossing.path;
-        use crate::mcp::handlers::fence;
-        use crate::models::Fence;
-        let deny = |msg: String| -> String { deny_change(&payload.changes, index, msg) };
-        match fence::resolve_run_fence(orch, request).await {
+        if let Some((index, crossing)) = project_crossing {
+            let repo_path = crossing.path;
+            use crate::mcp::handlers::fence;
+            use crate::models::Fence;
+            let deny = |msg: String| -> String { deny_change(&payload.changes, index, msg) };
+            match fence::resolve_run_fence(orch, request).await {
             fence::RunFenceResolution::Resolved(_, Fence::Allow) => {}
             fence::RunFenceResolution::Resolved(run_id, fence_mode @ (Fence::Ask | Fence::Deny)) => {
                 match fence::raise_fence(
@@ -1624,400 +1647,122 @@ async fn handle_write_attempt(
             fence::RunFenceResolution::Ambient if crossing.ambient_allowed => {}
             fence::RunFenceResolution::Ambient => return "permission context unavailable: creating a project or attaching a remote requires an authenticated run".to_string(),
         }
-    }
+        }
 
-    let has_file_targets = payload
-        .changes
-        .iter()
-        .any(|item| matches!(target_family(&item.target), Ok(TargetFamily::File)));
-
-    // Resolve the provider call before either serialization boundary: file
-    // batches use the store lock, and any batch carrying a resource item also
-    // claims the replay ledger itself before dispatching any effects.
-    let write_call = replay::invoking_write_call(orch, request).await;
-    // `handle_write` registered a call its delivery named; one found in the
-    // transcript is registered here, under the id it was found as.
-    let _found_registration = write_call
-        .as_ref()
-        .filter(|_| request.tool_use_id.is_none())
-        .map(|call| call.register_found(orch));
-
-    // A generated draft spends one of its generation's bounded attempts, so it
-    // applies only under this ledger's resource claim: a delivery that cannot
-    // name its own call, or that rides a file batch's ledger, could be a second
-    // delivery spending a second attempt.
-    let draft_item = payload
-        .changes
-        .iter()
-        .position(crate::orchestrator::inference_generate::scope::submits_draft);
-    if let Some(index) = draft_item.filter(|_| has_file_targets || write_call.is_none()) {
-        return deny_change(
-            &payload.changes,
-            index,
-            crate::orchestrator::inference_generate::scope::UNGUARDED_DRAFT.to_string(),
-        );
-    }
-
-    // The logical coordinate and every anchor evaluation must belong to the
-    // same writer epoch as publication. A locked write holds the store lock
-    // from here to the seal. An optimistic one reads the head without it and
-    // takes the lock only to seal, re-reading the head, the replay ledger, and
-    // the branch's held work under it first (I3, I5): any of them changed, and
-    // the write runs again locked. Optimistic only where nothing before the
-    // seal has a side effect — every item a file edit, no host-path escape or
-    // authority prompt that a second run would raise again.
-    let optimistic = locking == WriteLocking::Optimistic
-        && has_file_targets
-        && !allow_escape
-        && !had_authority_request
-        && payload
+        let has_file_targets = payload
             .changes
             .iter()
-            .all(|item| matches!(target_family(&item.target), Ok(TargetFamily::File)));
-    if optimistic {
-        *epoch = ReplayEpoch::Unchecked;
-    }
-    // A recorded delivery owns its sealed answer, even if the branch or its
-    // declaration can no longer be prepared. It never interprets the patch again.
-    if has_file_targets {
-        if let Some(call) = write_call.as_ref() {
-            match replay::recorded_report_checked(&orch.db.local, call).await {
-                Ok(Some(_)) => {
-                    *epoch = ReplayEpoch::Checked;
-                    return replay::answer_file_replay(&orch.db.local, call).await;
+            .any(|item| matches!(target_family(&item.target), Ok(TargetFamily::File)));
+
+        // Resolve the provider call before either serialization boundary: file
+        // batches use the store lock, and any batch carrying a resource item also
+        // claims the replay ledger itself before dispatching any effects.
+        let write_call = replay::invoking_write_call(orch, request).await;
+        // `handle_write` registered a call its delivery named; one found in the
+        // transcript is registered here, under the id it was found as.
+        let _found_registration = write_call
+            .as_ref()
+            .filter(|_| request.tool_use_id.is_none())
+            .map(|call| call.register_found(orch));
+
+        // A generated draft spends one of its generation's bounded attempts, so it
+        // applies only under this ledger's resource claim: a delivery that cannot
+        // name its own call, or that rides a file batch's ledger, could be a second
+        // delivery spending a second attempt.
+        let draft_item = payload
+            .changes
+            .iter()
+            .position(crate::orchestrator::inference_generate::scope::submits_draft);
+        if let Some(index) = draft_item.filter(|_| has_file_targets || write_call.is_none()) {
+            return deny_change(
+                &payload.changes,
+                index,
+                crate::orchestrator::inference_generate::scope::UNGUARDED_DRAFT.to_string(),
+            );
+        }
+
+        // The logical coordinate and every anchor evaluation must belong to the
+        // same writer epoch as publication. A locked write holds the store lock
+        // from here to the seal. An optimistic one reads the head without it and
+        // takes the lock only to seal, re-reading the head, the replay ledger, and
+        // the branch's held work under it first (I3, I5): any of them changed, and
+        // the write runs again locked. Optimistic only where nothing before the
+        // seal has a side effect — every item a file edit, no host-path escape or
+        // authority prompt that a second run would raise again.
+        let optimistic = locking == WriteLocking::Optimistic
+            && has_file_targets
+            && !allow_escape
+            && !had_authority_request
+            && payload
+                .changes
+                .iter()
+                .all(|item| matches!(target_family(&item.target), Ok(TargetFamily::File)));
+        if optimistic {
+            *epoch = ReplayEpoch::Unchecked;
+        }
+        // A recorded delivery owns its sealed answer, even if the branch or its
+        // declaration can no longer be prepared. It never interprets the patch again.
+        if has_file_targets {
+            if let Some(call) = write_call.as_ref() {
+                match replay::recorded_report_checked(&orch.db.local, call).await {
+                    Ok(Some(_)) => {
+                        *epoch = ReplayEpoch::Checked;
+                        return replay::answer_file_replay(&orch.db.local, call).await;
+                    }
+                    Ok(None) => {}
+                    Err(error) => return preparation_failure(&payload, error),
                 }
-                Ok(None) => {}
-                Err(error) => return preparation_failure(&payload, error),
             }
         }
-    }
-    if has_file_targets && preparation_attempt >= PREPARATION_ATTEMPTS {
-        return preparation_failure(&payload, format!(
+        if has_file_targets && preparation_attempt >= PREPARATION_ATTEMPTS {
+            return preparation_failure(&payload, format!(
             "Branch preparation exhausted {PREPARATION_ATTEMPTS} write attempts because its head or base kept changing; no file changes were published."
         ));
-    }
-    let prepared_write = if has_file_targets {
-        match prepare_current_write(orch, request, write_call.as_ref()).await {
-            Ok(prepared) => prepared,
-            Err(error) => return preparation_failure(&payload, error),
         }
-    } else {
-        None
-    };
-    if has_file_targets && prepared_write.is_none() {
-        *epoch = ReplayEpoch::Checked;
-        let Some(call) = write_call.as_ref() else {
-            return preparation_failure(
-                &payload,
-                "A published write has no replay identity.".to_string(),
-            );
-        };
-        return replay::answer_file_replay(&orch.db.local, call).await;
-    }
-    let write_store = if has_file_targets {
-        crate::mcp::vcs::resolve_store_lock(orch, request).await
-    } else {
-        None
-    };
-    // Immutable preparation does not reserve the branch for the whole patch
-    // interpretation. Reserve only before taking the mutation guard.
-    let mut write_reservation = None;
-    let mut write_store_guard = if has_file_targets && !optimistic {
-        #[cfg(feature = "test-utils")]
-        test_pause::locking(request.tool_use_id.as_deref()).await;
-        write_reservation = match reserve_write_branch(orch, prepared_write.as_ref()).await {
-            Ok(reservation) => reservation,
-            Err(error) => return preparation_failure(&payload, error),
-        };
-        let store = write_store.clone();
-        match crate::mcp::vcs::acquire_store_lock(
-            orch,
-            store.as_deref(),
-            crate::orchestrator::StoreLockClass::Foreground,
-            "logical write transaction",
-            crate::mcp::vcs::STORE_LOCK_TIMEOUT,
-        )
-        .await
-        {
-            Ok(guard) => guard,
-            Err(error) => {
-                return serde_json::to_string(&empty_change_report(
-                    Vec::new(),
-                    vec![ChangeFailure {
-                        index: 0,
-                        target: payload
-                            .changes
-                            .first()
-                            .map(|change| change.target.clone())
-                            .unwrap_or_default(),
-                        mode: payload
-                            .changes
-                            .first()
-                            .map(|change| mode_name(change.mode))
-                            .unwrap_or("patch")
-                            .to_string(),
-                        kind: "file".to_string(),
-                        error,
-                    }],
-                    None,
-                    payload.atomic.unwrap_or(false),
-                    false,
-                ))
-                .unwrap_or_else(|serialize_error| serialize_error.to_string());
-            }
-        }
-    } else {
-        None
-    };
-    let mut store_trace = write_store_guard.as_ref().map(|guard| guard.trace());
-
-    // The replay guard. The lookup belongs inside the store-lock epoch that the
-    // matching record is written in: that is what serializes two deliveries of
-    // one call against each other, so the second cannot read an empty ledger
-    // while the first is still publishing.
-    if has_file_targets {
-        if let Some(call) = write_call.as_ref() {
-            let recorded = match replay::recorded_report_checked(&orch.db.local, call).await {
-                Ok(recorded) => recorded,
+        let prepared_write = if has_file_targets {
+            match prepare_current_write(orch, request, write_call.as_ref()).await {
+                Ok(prepared) => prepared,
                 Err(error) => return preparation_failure(&payload, error),
-            };
-            if recorded.is_some() {
-                // The row itself now owns completion. Release the repository-wide
-                // lock before waiting on or resuming remote work for this call.
-                drop(write_store_guard);
-                drop(write_reservation);
-                *epoch = ReplayEpoch::Checked;
-                return replay::answer_file_replay(&orch.db.local, call).await;
             }
-        }
-    }
-
-    if let (Some(prepared), Some(guard)) = (prepared_write.as_ref(), write_store_guard.as_ref()) {
-        if let Err(error) = prepared.revalidate_locked(guard).await {
-            drop(write_store_guard);
-            drop(write_reservation);
+        } else {
+            None
+        };
+        if has_file_targets && prepared_write.is_none() {
             *epoch = ReplayEpoch::Checked;
-            if matches!(
-                error,
-                crate::orchestrator::base_advance::preparation::PreparationRefusal::Moved { .. }
-            ) {
-                return Box::pin(handle_write_attempt(
-                    orch,
-                    request,
-                    drained,
-                    WriteLocking::Locked,
-                    epoch,
-                    preparation_attempt + 1,
-                    expected_hashes,
-                ))
-                .await;
-            }
-            return preparation_failure(&payload, error.to_string());
-        }
-    }
-    #[cfg(feature = "test-utils")]
-    if optimistic {
-        test_pause::reached(request.tool_use_id.as_deref()).await;
-    }
-
-    let revert_commit = payload.changes.first().and_then(|change| {
-        (change.mode == ChangeMode::Revert).then(|| {
-            change
-                .payload
-                .as_ref()
-                .and_then(|payload| payload.get("commit"))
-                .and_then(serde_json::Value::as_str)
-                .expect("validated revert carries payload.commit")
-                .to_string()
-        })
-    });
-
-    let mut logical_resolution = if has_file_targets {
-        match super::branch::resolve_current_for_read(orch, request).await {
-            Ok(resolution) => Some(resolution),
-            Err(error) => {
-                return serde_json::to_string(&empty_change_report(
-                    Vec::new(),
-                    vec![ChangeFailure {
-                        index: 0,
-                        target: payload
-                            .changes
-                            .first()
-                            .map(|change| change.target.clone())
-                            .unwrap_or_default(),
-                        mode: payload
-                            .changes
-                            .first()
-                            .map(|change| mode_name(change.mode))
-                            .unwrap_or("patch")
-                            .to_string(),
-                        kind: "file".to_string(),
-                        error: format!("Resolve authoritative logical head for write: {error}"),
-                    }],
-                    None,
-                    payload.atomic.unwrap_or(false),
-                    false,
-                ))
-                .unwrap_or_else(|serialize_error| {
-                    format!(
-                        "Failed to serialize logical-head resolution failure: {serialize_error}"
-                    )
-                });
-            }
-        }
-    } else {
-        None
-    };
-    // Held work lands ahead of this write, and landing it needs the lock.
-    if optimistic {
-        if let Some(resolution) = logical_resolution.as_ref() {
-            let held = super::run::held::held_rows(
-                &orch.db.local,
-                &resolution.project_id,
-                &resolution.rev,
-            )
-            .await;
-            if !held.is_ok_and(|rows| rows.is_empty()) {
-                *epoch = ReplayEpoch::Checked;
-                return Box::pin(handle_write_attempt(
-                    orch,
-                    request,
-                    drained,
-                    WriteLocking::Locked,
-                    epoch,
-                    preparation_attempt,
-                    expected_hashes,
-                ))
-                .await;
-            }
-        }
-    }
-    if !optimistic {
-        if let Some(resolution) = logical_resolution.as_mut() {
-            let (Some(prepared), Some(reservation), Some(guard)) = (
-                prepared_write.as_ref(),
-                write_reservation.as_ref(),
-                write_store_guard.as_ref(),
-            ) else {
+            let Some(call) = write_call.as_ref() else {
                 return preparation_failure(
                     &payload,
-                    "Publishing held work requires the prepared coordinate and its store guard."
-                        .to_string(),
+                    "A published write has no replay identity.".to_string(),
                 );
             };
-            match super::run::held::drain_held_publications(
+            return replay::answer_file_replay(&orch.db.local, call).await;
+        }
+        let write_store = if has_file_targets {
+            crate::mcp::vcs::resolve_store_lock(orch, request).await
+        } else {
+            None
+        };
+        // Immutable preparation does not reserve the branch for the whole patch
+        // interpretation. Reserve only before taking the mutation guard.
+        let mut write_reservation = None;
+        let mut write_store_guard = if has_file_targets && !optimistic {
+            #[cfg(feature = "test-utils")]
+            test_pause::locking(request.tool_use_id.as_deref()).await;
+            write_reservation = match reserve_write_branch(orch, prepared_write.as_ref()).await {
+                Ok(reservation) => reservation,
+                Err(error) => return preparation_failure(&payload, error),
+            };
+            let store = write_store.clone();
+            match crate::mcp::vcs::acquire_store_lock(
                 orch,
-                &prepared.coordinate,
-                &prepared.db,
-                reservation,
-                guard,
-                &resolution.commit_id,
-                crate::orchestrator::BatchAdmission::None,
+                store.as_deref(),
+                crate::orchestrator::StoreLockClass::Foreground,
+                "logical write transaction",
+                crate::mcp::vcs::STORE_LOCK_TIMEOUT,
             )
             .await
             {
-                Ok(drain) => {
-                    drained.extend(drain.drained);
-                    resolution.commit_id = drain.head;
-                }
-                Err(error) => {
-                    drop(write_store_guard);
-                    drop(write_reservation);
-                    *epoch = ReplayEpoch::Checked;
-                    if matches!(
-                        error,
-                        crate::orchestrator::base_advance::preparation::PreparationRefusal::Moved { .. }
-                    ) {
-                        return Box::pin(handle_write_attempt(
-                            orch,
-                            request,
-                            drained,
-                            WriteLocking::Locked,
-                            epoch,
-                            preparation_attempt + 1,
-                            expected_hashes,
-                        ))
-                        .await;
-                    }
-                    return preparation_failure(&payload, error.to_string());
-                }
-            }
-        }
-    }
-    let publication_base = match logical_resolution.as_ref() {
-        Some(_) if prepared_write.is_some() => Some(super::branch::PublicationBase::from_prepared(
-            &prepared_write.as_ref().expect("prepared write").coordinate,
-        )),
-        Some(resolution) => {
-            match super::branch::capture_publication_base(orch, request, resolution).await {
-                Ok(base) => Some(base),
-                Err(error) => {
-                    let index = payload
-                        .changes
-                        .iter()
-                        .position(|item| {
-                            matches!(target_family(&item.target), Ok(TargetFamily::File))
-                        })
-                        .expect("a logical resolution belongs to a file write");
-                    return deny_change(&payload.changes, index, error.to_string());
-                }
-            }
-        }
-        None => None,
-    };
-    if let (Some(prepared), Some(resolution), Some(base)) = (
-        prepared_write.as_ref(),
-        logical_resolution.as_ref(),
-        publication_base.as_ref(),
-    ) {
-        let coordinate_matches = prepared.coordinate.branch == resolution.rev
-            && prepared.coordinate.base_branch() == base.branch
-            && prepared.coordinate.base_commit == base.commit;
-        let coherent = if !coordinate_matches {
-            false
-        } else if let Some(guard) = write_store_guard.as_ref() {
-            match prepared
-                .coordinate
-                .revalidate_for_publication(&prepared.db, guard, &resolution.commit_id)
-                .await
-            {
-                Ok(()) => true,
-                Err(
-                    crate::orchestrator::base_advance::preparation::PreparationRefusal::Moved {
-                        ..
-                    },
-                ) => false,
-                Err(error) => return preparation_failure(&payload, error.to_string()),
-            }
-        } else {
-            prepared.coordinate.head_after == resolution.commit_id
-        };
-        if !coherent {
-            drop(write_store_guard);
-            drop(write_reservation);
-            *epoch = ReplayEpoch::Checked;
-            return Box::pin(handle_write_attempt(
-                orch,
-                request,
-                drained,
-                WriteLocking::Locked,
-                epoch,
-                preparation_attempt + 1,
-                expected_hashes,
-            ))
-            .await;
-        }
-    }
-    #[cfg(feature = "test-utils")]
-    if let (Some(resolution), Some(base)) = (logical_resolution.as_ref(), publication_base.as_ref())
-    {
-        test_pause::interpreting(request.tool_use_id.as_deref(), &resolution.commit_id, base);
-    }
-    let mut logical_snapshot = std::collections::HashMap::new();
-    if revert_commit.is_none() {
-        if let Some(resolution) = logical_resolution.as_ref() {
-            match logical_snapshot::load(resolution, request, &payload, allow_escape) {
-                Ok(snapshot) => logical_snapshot = snapshot,
+                Ok(guard) => guard,
                 Err(error) => {
                     return serde_json::to_string(&empty_change_report(
                         Vec::new(),
@@ -2035,7 +1780,103 @@ async fn handle_write_attempt(
                                 .unwrap_or("patch")
                                 .to_string(),
                             kind: "file".to_string(),
-                            error: format!("Read authoritative logical head for write: {error}"),
+                            error,
+                        }],
+                        None,
+                        payload.atomic.unwrap_or(false),
+                        false,
+                    ))
+                    .unwrap_or_else(|serialize_error| serialize_error.to_string());
+                }
+            }
+        } else {
+            None
+        };
+        let mut store_trace = write_store_guard.as_ref().map(|guard| guard.trace());
+
+        // The replay guard. The lookup belongs inside the store-lock epoch that the
+        // matching record is written in: that is what serializes two deliveries of
+        // one call against each other, so the second cannot read an empty ledger
+        // while the first is still publishing.
+        if has_file_targets {
+            if let Some(call) = write_call.as_ref() {
+                let recorded = match replay::recorded_report_checked(&orch.db.local, call).await {
+                    Ok(recorded) => recorded,
+                    Err(error) => return preparation_failure(&payload, error),
+                };
+                if recorded.is_some() {
+                    // The row itself now owns completion. Release the repository-wide
+                    // lock before waiting on or resuming remote work for this call.
+                    drop(write_store_guard);
+                    drop(write_reservation);
+                    *epoch = ReplayEpoch::Checked;
+                    return replay::answer_file_replay(&orch.db.local, call).await;
+                }
+            }
+        }
+
+        if let (Some(prepared), Some(guard)) = (prepared_write.as_ref(), write_store_guard.as_ref())
+        {
+            if let Err(error) = prepared.revalidate_locked(guard).await {
+                drop(write_store_guard);
+                drop(write_reservation);
+                *epoch = ReplayEpoch::Checked;
+                if matches!(
+                    error,
+                    crate::orchestrator::base_advance::preparation::PreparationRefusal::Moved { .. }
+                ) {
+                    return Box::pin(handle_write_attempt(
+                        orch,
+                        request,
+                        drained,
+                        WriteLocking::Locked,
+                        epoch,
+                        preparation_attempt + 1,
+                        expected_hashes,
+                    ))
+                    .await;
+                }
+                return preparation_failure(&payload, error.to_string());
+            }
+        }
+        #[cfg(feature = "test-utils")]
+        if optimistic {
+            test_pause::reached(request.tool_use_id.as_deref()).await;
+        }
+
+        let revert_commit = payload.changes.first().and_then(|change| {
+            (change.mode == ChangeMode::Revert).then(|| {
+                change
+                    .payload
+                    .as_ref()
+                    .and_then(|payload| payload.get("commit"))
+                    .and_then(serde_json::Value::as_str)
+                    .expect("validated revert carries payload.commit")
+                    .to_string()
+            })
+        });
+
+        let mut logical_resolution = if has_file_targets {
+            match super::branch::resolve_current_for_read(orch, request).await {
+                Ok(resolution) => Some(resolution),
+                Err(error) => {
+                    return serde_json::to_string(&empty_change_report(
+                        Vec::new(),
+                        vec![ChangeFailure {
+                            index: 0,
+                            target: payload
+                                .changes
+                                .first()
+                                .map(|change| change.target.clone())
+                                .unwrap_or_default(),
+                            mode: payload
+                                .changes
+                                .first()
+                                .map(|change| mode_name(change.mode))
+                                .unwrap_or("patch")
+                                .to_string(),
+                            kind: "file".to_string(),
+                            error: format!("Resolve authoritative logical head for write: {error}"),
                         }],
                         None,
                         payload.atomic.unwrap_or(false),
@@ -2043,114 +1884,302 @@ async fn handle_write_attempt(
                     ))
                     .unwrap_or_else(|serialize_error| {
                         format!(
-                            "Failed to serialize logical-head snapshot failure: {serialize_error}"
-                        )
+                        "Failed to serialize logical-head resolution failure: {serialize_error}"
+                    )
                     });
                 }
             }
-        }
-    }
-
-    // Preparation may replay or adopt held work after the preview's initial
-    // drift check. Validate the exact snapshot this attempt will interpret;
-    // an optimistic seal retries here if that immutable head moves.
-    for expected in expected_hashes
-        .iter()
-        .filter(|hash| matches!(hash.kind.as_str(), "file" | "logical-tree"))
-    {
-        let actual = if expected.kind == "logical-tree" {
-            Ok(logical_snapshot::hash_namespace(&logical_snapshot))
-        } else if expected
-            .target
-            .strip_prefix("file:")
-            .is_some_and(|path| std::path::Path::new(path).is_absolute())
-        {
-            file_mutations::hash_file_target_uri(
-                std::path::Path::new(&request.cwd),
-                &expected.target,
-            )
         } else {
-            logical_snapshot::hash_target(&logical_snapshot, &expected.target)
+            None
         };
-        if !actual.is_ok_and(|actual| actual == *expected) {
-            return preparation_failure(
-                &payload,
-                format!(
-                    "Preview is stale; no changes applied: {} changed before interpretation",
-                    expected.target
-                ),
-            );
-        }
-    }
-
-    // Blocking appends (task/question collections) are deferred to the end of the
-    // call and run as a single group; everything else applies first in order.
-    let mut blocking_indices: Vec<usize> = payload
-        .changes
-        .iter()
-        .enumerate()
-        .filter(|(_, item)| blocking_append_kind(item).is_some())
-        .map(|(index, _)| index)
-        .collect();
-    let blocking_kind = match validate_blocking_group(&payload.changes, &blocking_indices) {
-        Ok(kind) => kind,
-        Err(error) => {
-            let index = blocking_indices.first().copied().unwrap_or(0);
-            return serde_json::to_string(&empty_change_report(
-                Vec::new(),
-                vec![ChangeFailure {
-                    index,
-                    target: payload
-                        .changes
-                        .get(index)
-                        .map(|item| item.target.clone())
-                        .unwrap_or_default(),
-                    mode: "append".to_string(),
-                    kind: "resource".to_string(),
-                    error,
-                }],
-                None,
-                false,
-                false,
-            ))
-            .unwrap_or_else(|e| format!("Failed to serialize change report: {e}"));
-        }
-    };
-
-    let atomic = payload.atomic.unwrap_or(false);
-    // A file-only batch has no effect before its commit, and records its row at
-    // that seal. A batch carrying a resource item has effects before it, so it
-    // claims its row here, before dispatching anything. For a mixed batch this
-    // runs under the store lock, so the locked replay check above already saw
-    // any row a previous delivery claimed.
-    let has_resource_items = payload
-        .changes
-        .iter()
-        .any(|item| matches!(target_family(&item.target), Ok(TargetFamily::Resource)));
-    // A claimed write's progress: checkpointed after each resource item and at
-    // its commit, stopped between items or before the commit by an operator
-    // Stop, and sealed if this future is dropped before it finalizes (see
-    // `replay::ResourceWriteProgress`). Every return past the claim settles it
-    // through `settle_claim`.
-    let mut resource_progress: Option<replay::ResourceWriteProgress> = None;
-    if let Some(call) = write_call
-        .as_ref()
-        .filter(|_| !has_file_targets || has_resource_items)
-    {
-        // The claim is this write's first effect: from here a dropped
-        // callback lets it reach its next boundary instead of aborting it.
-        if !crate::dispatch::begin_delivery_effect() {
-            return replay::stopped_unclaimed_report(&payload, &[], &[], atomic);
-        }
-        match replay::claim_resource_call(&orch.db.local, call).await {
-            replay::ResourceClaim::Claimed => {
-                resource_progress = Some(replay::ResourceWriteProgress::claimed(
-                    orch, call, &payload, atomic,
-                ));
+        // Held work lands ahead of this write, and landing it needs the lock.
+        if optimistic {
+            if let Some(resolution) = logical_resolution.as_ref() {
+                let held = super::run::held::held_rows(
+                    &orch.db.local,
+                    &resolution.project_id,
+                    &resolution.rev,
+                )
+                .await;
+                if !held.is_ok_and(|rows| rows.is_empty()) {
+                    *epoch = ReplayEpoch::Checked;
+                    return Box::pin(handle_write_attempt(
+                        orch,
+                        request,
+                        drained,
+                        WriteLocking::Locked,
+                        epoch,
+                        preparation_attempt,
+                        expected_hashes,
+                    ))
+                    .await;
+                }
             }
-            replay::ResourceClaim::Replayed(report) => return replay::mark_as_replay(&report),
-            replay::ResourceClaim::Stalled => {
-                return change_report_json(
+        }
+        if !optimistic {
+            if let Some(resolution) = logical_resolution.as_mut() {
+                let (Some(prepared), Some(reservation), Some(guard)) = (
+                    prepared_write.as_ref(),
+                    write_reservation.as_ref(),
+                    write_store_guard.as_ref(),
+                ) else {
+                    return preparation_failure(
+                    &payload,
+                    "Publishing held work requires the prepared coordinate and its store guard."
+                        .to_string(),
+                );
+                };
+                match super::run::held::drain_held_publications(
+                    orch,
+                    &prepared.coordinate,
+                    &prepared.db,
+                    reservation,
+                    guard,
+                    &resolution.commit_id,
+                    crate::orchestrator::BatchAdmission::None,
+                )
+                .await
+                {
+                    Ok(drain) => {
+                        drained.extend(drain.drained);
+                        resolution.commit_id = drain.head;
+                    }
+                    Err(error) => {
+                        drop(write_store_guard);
+                        drop(write_reservation);
+                        *epoch = ReplayEpoch::Checked;
+                        if matches!(
+                        error,
+                        crate::orchestrator::base_advance::preparation::PreparationRefusal::Moved { .. }
+                    ) {
+                        return Box::pin(handle_write_attempt(
+                            orch,
+                            request,
+                            drained,
+                            WriteLocking::Locked,
+                            epoch,
+                            preparation_attempt + 1,
+                            expected_hashes,
+                        ))
+                        .await;
+                    }
+                        return preparation_failure(&payload, error.to_string());
+                    }
+                }
+            }
+        }
+        let publication_base = match logical_resolution.as_ref() {
+            Some(_) if prepared_write.is_some() => {
+                Some(super::branch::PublicationBase::from_prepared(
+                    &prepared_write.as_ref().expect("prepared write").coordinate,
+                ))
+            }
+            Some(resolution) => {
+                match super::branch::capture_publication_base(orch, request, resolution).await {
+                    Ok(base) => Some(base),
+                    Err(error) => {
+                        let index = payload
+                            .changes
+                            .iter()
+                            .position(|item| {
+                                matches!(target_family(&item.target), Ok(TargetFamily::File))
+                            })
+                            .expect("a logical resolution belongs to a file write");
+                        return deny_change(&payload.changes, index, error.to_string());
+                    }
+                }
+            }
+            None => None,
+        };
+        if let (Some(prepared), Some(resolution), Some(base)) = (
+            prepared_write.as_ref(),
+            logical_resolution.as_ref(),
+            publication_base.as_ref(),
+        ) {
+            let coordinate_matches = prepared.coordinate.branch == resolution.rev
+                && prepared.coordinate.base_branch() == base.branch
+                && prepared.coordinate.base_commit == base.commit;
+            let coherent = if !coordinate_matches {
+                false
+            } else if let Some(guard) = write_store_guard.as_ref() {
+                match prepared
+                    .coordinate
+                    .revalidate_for_publication(&prepared.db, guard, &resolution.commit_id)
+                    .await
+                {
+                    Ok(()) => true,
+                    Err(
+                        crate::orchestrator::base_advance::preparation::PreparationRefusal::Moved {
+                            ..
+                        },
+                    ) => false,
+                    Err(error) => return preparation_failure(&payload, error.to_string()),
+                }
+            } else {
+                prepared.coordinate.head_after == resolution.commit_id
+            };
+            if !coherent {
+                drop(write_store_guard);
+                drop(write_reservation);
+                *epoch = ReplayEpoch::Checked;
+                return Box::pin(handle_write_attempt(
+                    orch,
+                    request,
+                    drained,
+                    WriteLocking::Locked,
+                    epoch,
+                    preparation_attempt + 1,
+                    expected_hashes,
+                ))
+                .await;
+            }
+        }
+        #[cfg(feature = "test-utils")]
+        if let (Some(resolution), Some(base)) =
+            (logical_resolution.as_ref(), publication_base.as_ref())
+        {
+            test_pause::interpreting(request.tool_use_id.as_deref(), &resolution.commit_id, base);
+        }
+        let mut logical_snapshot = std::collections::HashMap::new();
+        if revert_commit.is_none() {
+            if let Some(resolution) = logical_resolution.as_ref() {
+                match logical_snapshot::load(resolution, request, &payload, allow_escape) {
+                    Ok(snapshot) => logical_snapshot = snapshot,
+                    Err(error) => {
+                        return serde_json::to_string(&empty_change_report(
+                            Vec::new(),
+                            vec![ChangeFailure {
+                                index: 0,
+                                target: payload
+                                    .changes
+                                    .first()
+                                    .map(|change| change.target.clone())
+                                    .unwrap_or_default(),
+                                mode: payload
+                                    .changes
+                                    .first()
+                                    .map(|change| mode_name(change.mode))
+                                    .unwrap_or("patch")
+                                    .to_string(),
+                                kind: "file".to_string(),
+                                error: format!(
+                                    "Read authoritative logical head for write: {error}"
+                                ),
+                            }],
+                            None,
+                            payload.atomic.unwrap_or(false),
+                            false,
+                        ))
+                        .unwrap_or_else(|serialize_error| {
+                            format!(
+                            "Failed to serialize logical-head snapshot failure: {serialize_error}"
+                        )
+                        });
+                    }
+                }
+            }
+        }
+
+        // Preparation may replay or adopt held work after the preview's initial
+        // drift check. Validate the exact snapshot this attempt will interpret;
+        // an optimistic seal retries here if that immutable head moves.
+        for expected in expected_hashes
+            .iter()
+            .filter(|hash| matches!(hash.kind.as_str(), "file" | "logical-tree"))
+        {
+            let actual = if expected.kind == "logical-tree" {
+                Ok(logical_snapshot::hash_namespace(&logical_snapshot))
+            } else if expected
+                .target
+                .strip_prefix("file:")
+                .is_some_and(|path| std::path::Path::new(path).is_absolute())
+            {
+                file_mutations::hash_file_target_uri(
+                    std::path::Path::new(&request.cwd),
+                    &expected.target,
+                )
+            } else {
+                logical_snapshot::hash_target(&logical_snapshot, &expected.target)
+            };
+            if !actual.is_ok_and(|actual| actual == *expected) {
+                return preparation_failure(
+                    &payload,
+                    format!(
+                        "Preview is stale; no changes applied: {} changed before interpretation",
+                        expected.target
+                    ),
+                );
+            }
+        }
+
+        // Blocking appends (task/question collections) are deferred to the end of the
+        // call and run as a single group; everything else applies first in order.
+        let mut blocking_indices: Vec<usize> = payload
+            .changes
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| blocking_append_kind(item).is_some())
+            .map(|(index, _)| index)
+            .collect();
+        let blocking_kind = match validate_blocking_group(&payload.changes, &blocking_indices) {
+            Ok(kind) => kind,
+            Err(error) => {
+                let index = blocking_indices.first().copied().unwrap_or(0);
+                return serde_json::to_string(&empty_change_report(
+                    Vec::new(),
+                    vec![ChangeFailure {
+                        index,
+                        target: payload
+                            .changes
+                            .get(index)
+                            .map(|item| item.target.clone())
+                            .unwrap_or_default(),
+                        mode: "append".to_string(),
+                        kind: "resource".to_string(),
+                        error,
+                    }],
+                    None,
+                    false,
+                    false,
+                ))
+                .unwrap_or_else(|e| format!("Failed to serialize change report: {e}"));
+            }
+        };
+
+        let atomic = payload.atomic.unwrap_or(false);
+        // A file-only batch has no effect before its commit, and records its row at
+        // that seal. A batch carrying a resource item has effects before it, so it
+        // claims its row here, before dispatching anything. For a mixed batch this
+        // runs under the store lock, so the locked replay check above already saw
+        // any row a previous delivery claimed.
+        let has_resource_items = payload
+            .changes
+            .iter()
+            .any(|item| matches!(target_family(&item.target), Ok(TargetFamily::Resource)));
+        // A claimed write's progress: checkpointed after each resource item and at
+        // its commit, stopped between items or before the commit by an operator
+        // Stop, and sealed if this future is dropped before it finalizes (see
+        // `replay::ResourceWriteProgress`). Every return past the claim settles it
+        // through `settle_claim`.
+        let mut resource_progress: Option<replay::ResourceWriteProgress> = None;
+        if let Some(call) = write_call
+            .as_ref()
+            .filter(|_| !has_file_targets || has_resource_items)
+        {
+            // The claim is this write's first effect: from here a dropped
+            // callback lets it reach its next boundary instead of aborting it.
+            if !crate::dispatch::begin_delivery_effect() {
+                return replay::stopped_unclaimed_report(&payload, &[], &[], atomic);
+            }
+            match replay::claim_resource_call(&orch.db.local, call).await {
+                replay::ResourceClaim::Claimed => {
+                    resource_progress = Some(replay::ResourceWriteProgress::claimed(
+                        orch, call, &payload, atomic,
+                    ));
+                }
+                replay::ResourceClaim::Replayed(report) => return replay::mark_as_replay(&report),
+                replay::ResourceClaim::Stalled => {
+                    return change_report_json(
                     Vec::new(),
                     vec![ChangeFailure {
                         index: 0,
@@ -2172,152 +2201,183 @@ async fn handle_write_attempt(
                     None,
                     atomic,
                 );
-            }
-            replay::ResourceClaim::Unguarded => {
-                if let Some(index) = draft_item {
-                    return deny_change(
-                        &payload.changes,
-                        index,
-                        crate::orchestrator::inference_generate::scope::UNGUARDED_DRAFT.to_string(),
-                    );
                 }
-            }
-        }
-    }
-    let mut applied: Vec<AppliedChange> = Vec::new();
-    let mut failures: Vec<ChangeFailure> = Vec::new();
-    let mut commit: Option<CommitReport> = None;
-    let mut affected_paths: Vec<String> = Vec::new();
-    let mut recorded_changes = Vec::new();
-    let mut logical_mutations = Vec::new();
-    let mut first_file_change: Option<IndexedChange<'_>> = None;
-    // create-pr artifacts stored under this batch's store guard; their pull
-    // requests are synced in completion, after the guard is released.
-    let mut deferred_pr_syncs: Vec<(
-        usize,
-        String,
-        String,
-        crate::pr_data::actions::DeferredPrSync,
-    )> = Vec::new();
-    let mut index = 0;
-
-    while index < payload.changes.len() {
-        let item = &payload.changes[index];
-
-        // An item whose `cairn:~` shorthand never reached a real resource — the
-        // home lookup failed, or the rename it resolved through did not apply —
-        // is refused here, in the vocabulary of the shorthand the caller wrote.
-        // Dispatching it would instead fail downstream against a canonical URI
-        // the caller never typed, in whatever terms that dispatcher happens to
-        // use. A refused item also leaves the deferred blocking group, so a
-        // target that resolves to nothing is not run at the end of the call.
-        if let Some(error) = home_targets.blocked(index, &applied) {
-            blocking_indices.retain(|blocked| *blocked != index);
-            let IndexedFailure { failure, .. } = *build_failure(index, item, error);
-            if atomic {
-                return settle_claim(
-                    &mut resource_progress,
-                    atomic_stop_report(&payload.changes, applied, failure, commit),
-                )
-                .await;
-            }
-            failures.push(failure);
-            index += 1;
-            continue;
-        }
-
-        if item.mode == ChangeMode::Revert {
-            first_file_change = Some(IndexedChange { index, item });
-            applied.push(AppliedChange {
-                index,
-                target: item.target.clone(),
-                mode: mode_name(item.mode).to_string(),
-                kind: "file".to_string(),
-                summary: format!(
-                    "Revert {}",
-                    revert_commit.as_deref().expect("revert item has commit")
-                ),
-                data: None,
-            });
-            index += 1;
-            continue;
-        }
-
-        // Rename is its own branch: its target is a file URI (so the contiguous
-        // File slice below would otherwise swallow it), but the edit set is
-        // computed out of band by the structural engine, not the textual file path.
-        // A `cairn://` resource target with mode=rename is not a structural rename;
-        // let it fall through to the resource dispatch, which rejects it through the
-        // contract gate as an unsupported mutation rather than a rename-payload error.
-        if item.mode == ChangeMode::Rename
-            && matches!(target_family(&item.target), Ok(TargetFamily::File))
-        {
-            let worktree = std::path::Path::new(&request.cwd);
-            let rename_result = match file_mutations::parse_rename_spec(worktree, item) {
-                Ok((_route_file, spec, new_name)) => {
-                    let files = logical_snapshot
-                        .iter()
-                        .filter_map(|(target, content)| {
-                            content.as_ref().map(|content| {
-                                (
-                                    worktree.join(target.strip_prefix("file:").unwrap_or(target)),
-                                    content.clone(),
-                                )
-                            })
-                        })
-                        .collect::<Vec<_>>();
-                    crate::symbols::rename::compute_plan_from_files(&files, spec, &new_name)
-                }
-                Err(error) => Err(error),
-            };
-            match rename_result {
-                Ok(plan) => {
-                    let (prepared, rename_applied, summaries) =
-                        file_mutations::prepare_rename_changes(worktree, index, &plan);
-                    let synthetic = [IndexedChange { index, item }];
-                    match apply_prepared_logical(
-                        &synthetic,
-                        &prepared,
-                        &summaries,
-                        &logical_snapshot,
-                    ) {
-                        Ok(success) => {
-                            if first_file_change.is_none() {
-                                first_file_change = Some(IndexedChange { index, item });
-                            }
-                            applied.extend(rename_applied);
-                            affected_paths.extend(success.affected_paths);
-                            recorded_changes.extend(success.recorded_changes);
-                            apply_snapshot_mutations(
-                                &mut logical_snapshot,
-                                &success.logical_mutations,
-                            );
-                            logical_mutations.extend(success.logical_mutations);
-                        }
-                        Err(failure) => {
-                            let IndexedFailure {
-                                failure,
-                                commit: failure_commit,
-                            } = *failure;
-                            if atomic {
-                                return settle_claim(
-                                    &mut resource_progress,
-                                    atomic_stop_report(
-                                        &payload.changes,
-                                        applied,
-                                        failure,
-                                        failure_commit.or(commit),
-                                    ),
-                                )
-                                .await;
-                            }
-                            if let Some(failure_commit) = failure_commit {
-                                commit = Some(failure_commit);
-                            }
-                            failures.push(failure);
-                        }
+                replay::ResourceClaim::Unguarded => {
+                    if let Some(index) = draft_item {
+                        return deny_change(
+                            &payload.changes,
+                            index,
+                            crate::orchestrator::inference_generate::scope::UNGUARDED_DRAFT
+                                .to_string(),
+                        );
                     }
                 }
+            }
+        }
+        let mut applied: Vec<AppliedChange> = Vec::new();
+        let mut failures: Vec<ChangeFailure> = Vec::new();
+        let mut commit: Option<CommitReport> = None;
+        let mut affected_paths: Vec<String> = Vec::new();
+        let mut recorded_changes = Vec::new();
+        let mut logical_mutations = Vec::new();
+        let mut first_file_change: Option<IndexedChange<'_>> = None;
+        // create-pr artifacts stored under this batch's store guard; their pull
+        // requests are synced in completion, after the guard is released.
+        let mut deferred_pr_syncs: Vec<(
+            usize,
+            String,
+            String,
+            crate::pr_data::actions::DeferredPrSync,
+        )> = Vec::new();
+        let mut index = 0;
+
+        while index < payload.changes.len() {
+            let item = &payload.changes[index];
+
+            // An item whose `cairn:~` shorthand never reached a real resource — the
+            // home lookup failed, or the rename it resolved through did not apply —
+            // is refused here, in the vocabulary of the shorthand the caller wrote.
+            // Dispatching it would instead fail downstream against a canonical URI
+            // the caller never typed, in whatever terms that dispatcher happens to
+            // use. A refused item also leaves the deferred blocking group, so a
+            // target that resolves to nothing is not run at the end of the call.
+            if let Some(error) = home_targets.blocked(index, &applied) {
+                blocking_indices.retain(|blocked| *blocked != index);
+                let IndexedFailure { failure, .. } = *build_failure(index, item, error);
+                if atomic {
+                    return settle_claim(
+                        &mut resource_progress,
+                        atomic_stop_report(&payload.changes, applied, failure, commit),
+                    )
+                    .await;
+                }
+                failures.push(failure);
+                index += 1;
+                continue;
+            }
+
+            if item.mode == ChangeMode::Revert {
+                first_file_change = Some(IndexedChange { index, item });
+                applied.push(AppliedChange {
+                    index,
+                    target: item.target.clone(),
+                    mode: mode_name(item.mode).to_string(),
+                    kind: "file".to_string(),
+                    summary: format!(
+                        "Revert {}",
+                        revert_commit.as_deref().expect("revert item has commit")
+                    ),
+                    data: None,
+                });
+                index += 1;
+                continue;
+            }
+
+            // Rename is its own branch: its target is a file URI (so the contiguous
+            // File slice below would otherwise swallow it), but the edit set is
+            // computed out of band by the structural engine, not the textual file path.
+            // A `cairn://` resource target with mode=rename is not a structural rename;
+            // let it fall through to the resource dispatch, which rejects it through the
+            // contract gate as an unsupported mutation rather than a rename-payload error.
+            if item.mode == ChangeMode::Rename
+                && matches!(target_family(&item.target), Ok(TargetFamily::File))
+            {
+                let worktree = std::path::Path::new(&request.cwd);
+                let rename_result = match file_mutations::parse_rename_spec(worktree, item) {
+                    Ok((_route_file, spec, new_name)) => {
+                        let files = logical_snapshot
+                            .iter()
+                            .filter_map(|(target, content)| {
+                                content.as_ref().map(|content| {
+                                    (
+                                        worktree
+                                            .join(target.strip_prefix("file:").unwrap_or(target)),
+                                        content.clone(),
+                                    )
+                                })
+                            })
+                            .collect::<Vec<_>>();
+                        crate::symbols::rename::compute_plan_from_files(&files, spec, &new_name)
+                    }
+                    Err(error) => Err(error),
+                };
+                match rename_result {
+                    Ok(plan) => {
+                        let (prepared, rename_applied, summaries) =
+                            file_mutations::prepare_rename_changes(worktree, index, &plan);
+                        let synthetic = [IndexedChange { index, item }];
+                        match apply_prepared_logical(
+                            &synthetic,
+                            &prepared,
+                            &summaries,
+                            &logical_snapshot,
+                        ) {
+                            Ok(success) => {
+                                if first_file_change.is_none() {
+                                    first_file_change = Some(IndexedChange { index, item });
+                                }
+                                applied.extend(rename_applied);
+                                affected_paths.extend(success.affected_paths);
+                                recorded_changes.extend(success.recorded_changes);
+                                apply_snapshot_mutations(
+                                    &mut logical_snapshot,
+                                    &success.logical_mutations,
+                                );
+                                logical_mutations.extend(success.logical_mutations);
+                            }
+                            Err(failure) => {
+                                let IndexedFailure {
+                                    failure,
+                                    commit: failure_commit,
+                                } = *failure;
+                                if atomic {
+                                    return settle_claim(
+                                        &mut resource_progress,
+                                        atomic_stop_report(
+                                            &payload.changes,
+                                            applied,
+                                            failure,
+                                            failure_commit.or(commit),
+                                        ),
+                                    )
+                                    .await;
+                                }
+                                if let Some(failure_commit) = failure_commit {
+                                    commit = Some(failure_commit);
+                                }
+                                failures.push(failure);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        let IndexedFailure {
+                            failure,
+                            commit: failure_commit,
+                        } = *build_failure(index, item, error);
+                        if atomic {
+                            return settle_claim(
+                                &mut resource_progress,
+                                atomic_stop_report(
+                                    &payload.changes,
+                                    applied,
+                                    failure,
+                                    failure_commit.or(commit),
+                                ),
+                            )
+                            .await;
+                        }
+                        if let Some(failure_commit) = failure_commit {
+                            commit = Some(failure_commit);
+                        }
+                        failures.push(failure);
+                    }
+                }
+                index += 1;
+                continue;
+            }
+
+            let family = match target_family(&item.target) {
+                Ok(family) => family,
                 Err(error) => {
                     let IndexedFailure {
                         failure,
@@ -2339,283 +2399,264 @@ async fn handle_write_attempt(
                         commit = Some(failure_commit);
                     }
                     failures.push(failure);
+                    index += 1;
+                    continue;
                 }
-            }
-            index += 1;
-            continue;
-        }
+            };
 
-        let family = match target_family(&item.target) {
-            Ok(family) => family,
-            Err(error) => {
-                let IndexedFailure {
-                    failure,
-                    commit: failure_commit,
-                } = *build_failure(index, item, error);
-                if atomic {
-                    return settle_claim(
-                        &mut resource_progress,
-                        atomic_stop_report(
-                            &payload.changes,
-                            applied,
-                            failure,
-                            failure_commit.or(commit),
-                        ),
+            if family == TargetFamily::Resource {
+                // Blocking appends run after all other changes, as one group.
+                if blocking_append_kind(item).is_some() {
+                    index += 1;
+                    continue;
+                }
+                #[cfg(feature = "test-utils")]
+                if let Some(call) = write_call.as_ref().filter(|_| resource_progress.is_some()) {
+                    replay::hold_resource_item(call, index, replay::ItemPhase::BeforeDispatch)
+                        .await;
+                } else if let Some(run_id) =
+                    request.run_id.as_deref().filter(|_| write_call.is_none())
+                {
+                    replay::hold_unclaimed_resource_item(
+                        run_id,
+                        index,
+                        replay::ItemPhase::BeforeDispatch,
                     )
                     .await;
                 }
-                if let Some(failure_commit) = failure_commit {
-                    commit = Some(failure_commit);
-                }
-                failures.push(failure);
-                index += 1;
-                continue;
-            }
-        };
-
-        if family == TargetFamily::Resource {
-            // Blocking appends run after all other changes, as one group.
-            if blocking_append_kind(item).is_some() {
-                index += 1;
-                continue;
-            }
-            #[cfg(feature = "test-utils")]
-            if let Some(call) = write_call.as_ref().filter(|_| resource_progress.is_some()) {
-                replay::hold_resource_item(call, index, replay::ItemPhase::BeforeDispatch).await;
-            } else if let Some(run_id) = request.run_id.as_deref().filter(|_| write_call.is_none())
-            {
-                replay::hold_unclaimed_resource_item(
-                    run_id,
-                    index,
-                    replay::ItemPhase::BeforeDispatch,
-                )
-                .await;
-            }
-            // A stopped write stops here, between items: an item already
-            // dispatching runs to completion.
-            if let Some(progress) = resource_progress.as_mut() {
-                if progress.stop_requested() {
-                    return seal_stopped_before_commit(
-                        progress,
+                // A stopped write stops here, between items: an item already
+                // dispatching runs to completion.
+                if let Some(progress) = resource_progress.as_mut() {
+                    if progress.stop_requested() {
+                        return seal_stopped_before_commit(
+                            progress,
+                            &deferred_pr_syncs,
+                            &mut applied,
+                            &failures,
+                        )
+                        .await;
+                    }
+                    progress.begin(index, &applied, &failures);
+                } else if !crate::dispatch::delivery_may_take_effect() {
+                    // No ledger claim (the call could not be named), but the item is
+                    // still an effect: its delivery's stop and abandonment hold here
+                    // exactly as a claimed write's do.
+                    return stop_unclaimed(
+                        &payload,
                         &deferred_pr_syncs,
                         &mut applied,
                         &failures,
+                        atomic,
                     )
                     .await;
                 }
-                progress.begin(index, &applied, &failures);
-            } else if !crate::dispatch::delivery_may_take_effect() {
-                // No ledger claim (the call could not be named), but the item is
-                // still an effect: its delivery's stop and abandonment hold here
-                // exactly as a claimed write's do.
-                return stop_unclaimed(
-                    &payload,
-                    &deferred_pr_syncs,
-                    &mut applied,
-                    &failures,
-                    atomic,
-                );
-            }
-            // A batch with file targets holds its store guard through here; a
-            // resource item on that store runs under it.
-            let dispatched = off_frame(|| {
-                orch.resources().dispatch_change(
-                    orch,
-                    request,
-                    index,
-                    item,
-                    false,
-                    write_store_guard.as_ref(),
-                )
-            })
-            .await;
-            #[cfg(feature = "test-utils")]
-            if let Some(call) = write_call.as_ref().filter(|_| resource_progress.is_some()) {
-                replay::hold_resource_item(call, index, replay::ItemPhase::AfterDispatch).await;
-            }
-            match dispatched {
-                Ok(change) => {
-                    if let Some(deferral) = change.deferred_pr_sync.clone() {
-                        deferred_pr_syncs.push((
-                            change.index,
-                            change.target.clone(),
-                            change.mode.clone(),
-                            deferral,
-                        ));
-                    }
-                    applied.push(change.into());
-                }
-                Err(mut failure) => {
-                    failure.error = home_targets.annotate(index, failure.error);
-                    let IndexedFailure {
-                        failure,
-                        commit: failure_commit,
-                    } = *resource_failure(failure);
-                    if atomic {
-                        return settle_claim(
-                            &mut resource_progress,
-                            atomic_stop_report(
-                                &payload.changes,
-                                applied,
-                                failure,
-                                failure_commit.or(commit),
-                            ),
-                        )
-                        .await;
-                    }
-                    if let Some(failure_commit) = failure_commit {
-                        commit = Some(failure_commit);
-                    }
-                    failures.push(failure);
-                }
-            }
-            if let Some(progress) = resource_progress.as_mut() {
-                progress.settled(&applied, &failures).await;
-            }
-            index += 1;
-            continue;
-        }
-
-        let start = index;
-        while index < payload.changes.len()
-            && matches!(
-                target_family(&payload.changes[index].target),
-                Ok(TargetFamily::File)
-            )
-            && payload.changes[index].mode != ChangeMode::Rename
-        {
-            index += 1;
-        }
-        let batch = payload.changes[start..index]
-            .iter()
-            .enumerate()
-            .map(|(offset, item)| IndexedChange {
-                index: start + offset,
-                item,
-            })
-            .collect::<Vec<_>>();
-        let batch_results =
-            apply_file_changes(request, &batch, allow_escape, atomic, &mut logical_snapshot);
-        for result in batch_results {
-            match result {
-                Ok(success) => {
-                    if first_file_change.is_none() && !success.applied.is_empty() {
-                        let first_index = success.applied[0].index;
-                        if let Some(change) =
-                            batch.iter().find(|change| change.index == first_index)
-                        {
-                            first_file_change = Some(IndexedChange {
-                                index: change.index,
-                                item: change.item,
-                            });
-                        }
-                    }
-                    applied.extend(success.applied);
-                    affected_paths.extend(success.affected_paths);
-                    recorded_changes.extend(success.recorded_changes);
-                    logical_mutations.extend(success.logical_mutations);
-                }
-                Err(failure) => {
-                    let IndexedFailure {
-                        failure,
-                        commit: failure_commit,
-                    } = *failure;
-                    if atomic {
-                        return settle_claim(
-                            &mut resource_progress,
-                            atomic_stop_report(
-                                &payload.changes,
-                                applied,
-                                failure,
-                                failure_commit.or(commit),
-                            ),
-                        )
-                        .await;
-                    }
-                    if let Some(failure_commit) = failure_commit {
-                        commit = Some(failure_commit);
-                    }
-                    failures.push(failure);
-                }
-            }
-        }
-    }
-
-    let first_file_change_index = first_file_change.as_ref().map(|change| change.index);
-    let had_file_change = first_file_change.is_some();
-    let mut publication_requirement =
-        crate::merge_requests::queries::PublicationRequirement::DeferredUntilPublication;
-    // The publication ladder's second rung, carried out of the transaction:
-    // `Err` means the commit reached the jj bookmark but not the branch ref.
-    let mut export = Ok(());
-    let mut ordinary_ledger_claim = replay::LedgerClaim::NotClaimed;
-    if optimistic && first_file_change.is_some() {
-        #[cfg(feature = "test-utils")]
-        test_pause::sealing(request.tool_use_id.as_deref()).await;
-        write_reservation = match reserve_write_branch(orch, prepared_write.as_ref()).await {
-            Ok(reservation) => reservation,
-            Err(error) => return preparation_failure(&payload, error),
-        };
-        let guard = match crate::mcp::vcs::acquire_store_lock(
-            orch,
-            write_store.as_deref(),
-            crate::orchestrator::StoreLockClass::Foreground,
-            "logical write transaction",
-            crate::mcp::vcs::STORE_LOCK_TIMEOUT,
-        )
-        .await
-        {
-            Ok(guard) => guard,
-            Err(error) => {
-                return serde_json::to_string(&empty_change_report(
-                    Vec::new(),
-                    vec![ChangeFailure {
-                        index: 0,
-                        target: payload
-                            .changes
-                            .first()
-                            .map(|change| change.target.clone())
-                            .unwrap_or_default(),
-                        mode: payload
-                            .changes
-                            .first()
-                            .map(|change| mode_name(change.mode))
-                            .unwrap_or("patch")
-                            .to_string(),
-                        kind: "file".to_string(),
-                        error,
-                    }],
-                    None,
-                    payload.atomic.unwrap_or(false),
-                    false,
-                ))
-                .unwrap_or_else(|serialize_error| serialize_error.to_string());
-            }
-        };
-        let resolution = logical_resolution
-            .as_ref()
-            .expect("file writes require a resolved logical head");
-        let replayed = match write_call.as_ref() {
-            Some(call) => replay::recorded_report(&orch.db.local, call)
-                .await
-                .is_some(),
-            None => false,
-        };
-        let head = cairn_vcs::resolve_coordinate(&resolution.repository_path, &resolution.rev)
-            .await
-            .ok();
-        let held =
-            super::run::held::held_rows(&orch.db.local, &resolution.project_id, &resolution.rev)
+                // A batch with file targets holds its store guard through here; a
+                // resource item on that store runs under it.
+                let dispatched = off_frame(|| {
+                    orch.resources().dispatch_change(
+                        orch,
+                        request,
+                        index,
+                        item,
+                        false,
+                        write_store_guard.as_ref(),
+                    )
+                })
                 .await;
-        let base = match prepared_write.as_ref() {
-            Some(prepared) => Ok(super::branch::PublicationBase::from_prepared(
-                &prepared.coordinate,
-            )),
-            None => super::branch::capture_publication_base(orch, request, resolution).await,
-        };
-        let prepared_unchanged = match (prepared_write.as_ref(), guard.as_ref()) {
-            (Some(prepared), Some(guard)) => {
-                match prepared.coordinate.revalidate(&prepared.db, guard).await {
+                #[cfg(feature = "test-utils")]
+                if let Some(call) = write_call.as_ref().filter(|_| resource_progress.is_some()) {
+                    replay::hold_resource_item(call, index, replay::ItemPhase::AfterDispatch).await;
+                }
+                match dispatched {
+                    Ok(change) => {
+                        if let Some(deferral) = change.deferred_pr_sync.clone() {
+                            deferred_pr_syncs.push((
+                                change.index,
+                                change.target.clone(),
+                                change.mode.clone(),
+                                deferral,
+                            ));
+                        }
+                        applied.push(change.into());
+                    }
+                    Err(mut failure) => {
+                        failure.error = home_targets.annotate(index, failure.error);
+                        let IndexedFailure {
+                            failure,
+                            commit: failure_commit,
+                        } = *resource_failure(failure);
+                        if atomic {
+                            return settle_claim(
+                                &mut resource_progress,
+                                atomic_stop_report(
+                                    &payload.changes,
+                                    applied,
+                                    failure,
+                                    failure_commit.or(commit),
+                                ),
+                            )
+                            .await;
+                        }
+                        if let Some(failure_commit) = failure_commit {
+                            commit = Some(failure_commit);
+                        }
+                        failures.push(failure);
+                    }
+                }
+                if let Some(progress) = resource_progress.as_mut() {
+                    progress.settled(&applied, &failures).await;
+                }
+                index += 1;
+                continue;
+            }
+
+            let start = index;
+            while index < payload.changes.len()
+                && matches!(
+                    target_family(&payload.changes[index].target),
+                    Ok(TargetFamily::File)
+                )
+                && payload.changes[index].mode != ChangeMode::Rename
+            {
+                index += 1;
+            }
+            let batch = payload.changes[start..index]
+                .iter()
+                .enumerate()
+                .map(|(offset, item)| IndexedChange {
+                    index: start + offset,
+                    item,
+                })
+                .collect::<Vec<_>>();
+            let batch_results =
+                apply_file_changes(request, &batch, allow_escape, atomic, &mut logical_snapshot);
+            for result in batch_results {
+                match result {
+                    Ok(success) => {
+                        if first_file_change.is_none() && !success.applied.is_empty() {
+                            let first_index = success.applied[0].index;
+                            if let Some(change) =
+                                batch.iter().find(|change| change.index == first_index)
+                            {
+                                first_file_change = Some(IndexedChange {
+                                    index: change.index,
+                                    item: change.item,
+                                });
+                            }
+                        }
+                        applied.extend(success.applied);
+                        affected_paths.extend(success.affected_paths);
+                        recorded_changes.extend(success.recorded_changes);
+                        logical_mutations.extend(success.logical_mutations);
+                    }
+                    Err(failure) => {
+                        let IndexedFailure {
+                            failure,
+                            commit: failure_commit,
+                        } = *failure;
+                        if atomic {
+                            return settle_claim(
+                                &mut resource_progress,
+                                atomic_stop_report(
+                                    &payload.changes,
+                                    applied,
+                                    failure,
+                                    failure_commit.or(commit),
+                                ),
+                            )
+                            .await;
+                        }
+                        if let Some(failure_commit) = failure_commit {
+                            commit = Some(failure_commit);
+                        }
+                        failures.push(failure);
+                    }
+                }
+            }
+        }
+
+        crate::execution::placement::filing::finish().await;
+        for change in &mut applied {
+            change.summary = crate::execution::placement::filing::resolve(&change.summary);
+        }
+        let first_file_change_index = first_file_change.as_ref().map(|change| change.index);
+        let had_file_change = first_file_change.is_some();
+        let mut publication_requirement =
+            crate::merge_requests::queries::PublicationRequirement::DeferredUntilPublication;
+        // The publication ladder's second rung, carried out of the transaction:
+        // `Err` means the commit reached the jj bookmark but not the branch ref.
+        let mut export = Ok(());
+        let mut ordinary_ledger_claim = replay::LedgerClaim::NotClaimed;
+        if optimistic && first_file_change.is_some() {
+            #[cfg(feature = "test-utils")]
+            test_pause::sealing(request.tool_use_id.as_deref()).await;
+            write_reservation = match reserve_write_branch(orch, prepared_write.as_ref()).await {
+                Ok(reservation) => reservation,
+                Err(error) => return preparation_failure(&payload, error),
+            };
+            let guard = match crate::mcp::vcs::acquire_store_lock(
+                orch,
+                write_store.as_deref(),
+                crate::orchestrator::StoreLockClass::Foreground,
+                "logical write transaction",
+                crate::mcp::vcs::STORE_LOCK_TIMEOUT,
+            )
+            .await
+            {
+                Ok(guard) => guard,
+                Err(error) => {
+                    return serde_json::to_string(&empty_change_report(
+                        Vec::new(),
+                        vec![ChangeFailure {
+                            index: 0,
+                            target: payload
+                                .changes
+                                .first()
+                                .map(|change| change.target.clone())
+                                .unwrap_or_default(),
+                            mode: payload
+                                .changes
+                                .first()
+                                .map(|change| mode_name(change.mode))
+                                .unwrap_or("patch")
+                                .to_string(),
+                            kind: "file".to_string(),
+                            error,
+                        }],
+                        None,
+                        payload.atomic.unwrap_or(false),
+                        false,
+                    ))
+                    .unwrap_or_else(|serialize_error| serialize_error.to_string());
+                }
+            };
+            let resolution = logical_resolution
+                .as_ref()
+                .expect("file writes require a resolved logical head");
+            let replayed = match write_call.as_ref() {
+                Some(call) => replay::recorded_report(&orch.db.local, call)
+                    .await
+                    .is_some(),
+                None => false,
+            };
+            let head = cairn_vcs::resolve_coordinate(&resolution.repository_path, &resolution.rev)
+                .await
+                .ok();
+            let held = super::run::held::held_rows(
+                &orch.db.local,
+                &resolution.project_id,
+                &resolution.rev,
+            )
+            .await;
+            let base = match prepared_write.as_ref() {
+                Some(prepared) => Ok(super::branch::PublicationBase::from_prepared(
+                    &prepared.coordinate,
+                )),
+                None => super::branch::capture_publication_base(orch, request, resolution).await,
+            };
+            let prepared_unchanged = match (prepared_write.as_ref(), guard.as_ref()) {
+                (Some(prepared), Some(guard)) => {
+                    match prepared.coordinate.revalidate(&prepared.db, guard).await {
                     Ok(()) => true,
                     Err(
                         crate::orchestrator::base_advance::preparation::PreparationRefusal::Moved {
@@ -2624,234 +2665,235 @@ async fn handle_write_attempt(
                     ) => false,
                     Err(error) => return preparation_failure(&payload, error.to_string()),
                 }
-            }
-            (Some(_), None) => false,
-            (None, _) => true,
-        };
-        let unchanged = !replayed
-            && prepared_unchanged
-            && head.as_deref() == Some(resolution.commit_id.as_str())
-            && base.as_ref().ok() == publication_base.as_ref()
-            && held.is_ok_and(|rows| rows.is_empty());
-        if !unchanged {
-            log::info!(
+                }
+                (Some(_), None) => false,
+                (None, _) => true,
+            };
+            let unchanged = !replayed
+                && prepared_unchanged
+                && head.as_deref() == Some(resolution.commit_id.as_str())
+                && base.as_ref().ok() == publication_base.as_ref()
+                && held.is_ok_and(|rows| rows.is_empty());
+            if !unchanged {
+                log::info!(
                 "logical write on `{}`: the head, base, held work, or replay ledger changed after \
                  preparation (prepared on {}, now {head:?}); writing again under the store lock",
                 resolution.rev,
                 resolution.commit_id
             );
-            drop(guard);
-            drop(write_reservation);
-            *epoch = ReplayEpoch::Checked;
-            return Box::pin(handle_write_attempt(
-                orch,
-                request,
-                drained,
-                WriteLocking::Locked,
-                epoch,
-                preparation_attempt + 1,
-                expected_hashes,
-            ))
-            .await;
-        }
-        *epoch = ReplayEpoch::Checked;
-        store_trace = guard.as_ref().map(|guard| guard.trace());
-        write_store_guard = guard;
-    }
-    if let Some(first_file_change) = first_file_change {
-        // Nothing is committed yet, so the commit is one more step a Stop can
-        // land before, exactly like a resource item. Past this point the
-        // commit is this write's effect, and a dropped callback lets it finish
-        // and record its row rather than cutting it off between the two.
-        if let Some(progress) = resource_progress.as_mut() {
-            if progress.stop_requested() || !crate::dispatch::begin_delivery_effect() {
-                return seal_stopped_before_commit(
-                    progress,
-                    &deferred_pr_syncs,
-                    &mut applied,
-                    &failures,
-                )
+                drop(guard);
+                drop(write_reservation);
+                *epoch = ReplayEpoch::Checked;
+                return Box::pin(handle_write_attempt(
+                    orch,
+                    request,
+                    drained,
+                    WriteLocking::Locked,
+                    epoch,
+                    preparation_attempt + 1,
+                    expected_hashes,
+                ))
                 .await;
             }
-            progress.committing(&applied, &failures);
-        } else if !crate::dispatch::delivery_may_take_effect() {
-            // Unclaimed: no row is recorded, so a file-only write stays freely
-            // retryable, exactly as one that published nothing always was.
-            return stop_unclaimed(
-                &payload,
-                &deferred_pr_syncs,
-                &mut applied,
-                &failures,
-                atomic,
-            );
+            *epoch = ReplayEpoch::Checked;
+            store_trace = guard.as_ref().map(|guard| guard.trace());
+            write_store_guard = guard;
         }
-        let _seal_phase = write_store_guard
-            .as_ref()
-            .map(|guard| guard.phase("logical tree publication"));
-        match finalize_file_commit(
-            orch,
-            request,
-            payload.commit_msg.as_deref(),
-            &affected_paths,
-            &recorded_changes,
-            &first_file_change,
-            logical_resolution
-                .as_ref()
-                .expect("file writes require a resolved logical head"),
-            publication_base
-                .as_ref()
-                .expect("file writes require a resolved base"),
-            prepared_write.as_ref(),
-            write_reservation.as_ref(),
-            write_store_guard.as_ref(),
-            match revert_commit.as_ref() {
-                Some(commit) => crate::jj::ProposedPublication::Revert(commit.clone()),
-                None => crate::jj::ProposedPublication::Mutations(logical_mutations.clone()),
-            },
-            payload
-                .conflict_markers_reason
-                .as_deref()
-                .map(str::trim)
-                .filter(|reason| !reason.is_empty()),
-        )
-        .await
-        {
-            Ok(CommitOutcome::Done(mut completed)) => {
-                if revert_commit.is_some() {
-                    affected_paths = completed.affected_paths.clone();
-                    if let Some(report) = completed.report.as_ref() {
-                        if let Some(sha) = report.sha.as_deref() {
-                            match reverted_file_changes(
-                                logical_resolution.as_ref().expect("revert has resolution"),
-                                sha,
-                                &affected_paths,
-                            ) {
-                                Ok(changes) => recorded_changes = changes,
-                                Err(error) => {
-                                    log::warn!("Failed to build revert file ledger: {error}")
-                                }
-                            }
-                        }
-                    }
-                    if let Some(change) = applied.first_mut() {
-                        change.summary = format!(
-                            "Reverted {} ({} paths)",
-                            revert_commit.as_deref().expect("revert has commit"),
-                            affected_paths.len()
-                        );
-                    }
-                }
-                commit = completed.report.take();
-                export = completed.export;
-                publication_requirement = completed.publication_requirement;
-            }
-            Err(failure) => {
-                let IndexedFailure {
-                    failure,
-                    commit: failure_commit,
-                } = *failure;
-                if revert_commit.is_some() {
-                    applied.retain(|change| change.index != failure.index);
-                }
-                if atomic {
-                    return settle_claim(
-                        &mut resource_progress,
-                        atomic_stop_report(&payload.changes, applied, failure, failure_commit),
+        if let Some(first_file_change) = first_file_change {
+            // Nothing is committed yet, so the commit is one more step a Stop can
+            // land before, exactly like a resource item. Past this point the
+            // commit is this write's effect, and a dropped callback lets it finish
+            // and record its row rather than cutting it off between the two.
+            if let Some(progress) = resource_progress.as_mut() {
+                if progress.stop_requested() || !crate::dispatch::begin_delivery_effect() {
+                    return seal_stopped_before_commit(
+                        progress,
+                        &deferred_pr_syncs,
+                        &mut applied,
+                        &failures,
                     )
                     .await;
                 }
-                if revert_commit.is_some() {
-                    applied.clear();
-                } else if let Some(failure_commit) = failure_commit {
-                    commit = Some(failure_commit);
-                }
-                failures.push(failure);
-            }
-        }
-        #[cfg(feature = "test-utils")]
-        test_pause::published(request.tool_use_id.as_deref()).await;
-
-        // Record the publication against the call that produced it, still inside
-        // the epoch that published it, so a crash cannot leave a landed commit
-        // with no ledger row for a later delivery to find. A claimed write
-        // checkpoints its row, still behind the pending marker. An unclaimed
-        // file-only one records only if it actually sealed a commit: a write that
-        // published nothing has no application to suppress and should stay
-        // freely retryable.
-        if let Some(progress) = resource_progress.as_mut() {
-            progress.resolved(&applied, &failures, commit.clone()).await;
-        } else if let (Some(call), Some(_)) = (
-            write_call.as_ref(),
-            commit.as_ref().and_then(|report| report.sha.as_ref()),
-        ) {
-            let report = serde_json::to_string(&empty_change_report(
-                applied.clone(),
-                failures.clone(),
-                commit.clone(),
-                !applied.is_empty() && !failures.is_empty(),
-                atomic,
-            ))
-            .unwrap_or_else(|error| format!("Failed to serialize change report: {error}"));
-            ordinary_ledger_claim = replay::record_report(&orch.db.local, call, &report).await;
-        }
-        drop(_seal_phase);
-    }
-    // Local publication and its crash-resumable replay claim are durable. Remote
-    // origin, cloud, GitHub, artifact, and check work must not serialize every
-    // repository writer behind this call.
-    drop(write_store_guard);
-    drop(write_reservation);
-    // Boxed so a resource-only write does not carry the whole completion future
-    // on its poll stack.
-    let completion = Box::pin(async {
-        if commit
-            .as_ref()
-            .and_then(|report| report.sha.as_ref())
-            .is_some()
-        {
-            for change in &recorded_changes {
-                if let Err(error) = record_agent_file_change(
-                    orch,
-                    request,
-                    &change.path,
-                    change.status,
-                    change.additions,
-                    change.deletions,
-                    None,
+                progress.committing(&applied, &failures);
+            } else if !crate::dispatch::delivery_may_take_effect() {
+                // Unclaimed: no row is recorded, so a file-only write stays freely
+                // retryable, exactly as one that published nothing always was.
+                return stop_unclaimed(
+                    &payload,
+                    &deferred_pr_syncs,
+                    &mut applied,
+                    &failures,
+                    atomic,
                 )
-                .await
-                {
-                    log::warn!("Failed to record file change: {error}");
+                .await;
+            }
+            let _seal_phase = write_store_guard
+                .as_ref()
+                .map(|guard| guard.phase("logical tree publication"));
+            match finalize_file_commit(
+                orch,
+                request,
+                payload.commit_msg.as_deref(),
+                &affected_paths,
+                &recorded_changes,
+                &first_file_change,
+                logical_resolution
+                    .as_ref()
+                    .expect("file writes require a resolved logical head"),
+                publication_base
+                    .as_ref()
+                    .expect("file writes require a resolved base"),
+                prepared_write.as_ref(),
+                write_reservation.as_ref(),
+                write_store_guard.as_ref(),
+                match revert_commit.as_ref() {
+                    Some(commit) => crate::jj::ProposedPublication::Revert(commit.clone()),
+                    None => crate::jj::ProposedPublication::Mutations(logical_mutations.clone()),
+                },
+                payload
+                    .conflict_markers_reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|reason| !reason.is_empty()),
+            )
+            .await
+            {
+                Ok(CommitOutcome::Done(mut completed)) => {
+                    if revert_commit.is_some() {
+                        affected_paths = completed.affected_paths.clone();
+                        if let Some(report) = completed.report.as_ref() {
+                            if let Some(sha) = report.sha.as_deref() {
+                                match reverted_file_changes(
+                                    logical_resolution.as_ref().expect("revert has resolution"),
+                                    sha,
+                                    &affected_paths,
+                                ) {
+                                    Ok(changes) => recorded_changes = changes,
+                                    Err(error) => {
+                                        log::warn!("Failed to build revert file ledger: {error}")
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(change) = applied.first_mut() {
+                            change.summary = format!(
+                                "Reverted {} ({} paths)",
+                                revert_commit.as_deref().expect("revert has commit"),
+                                affected_paths.len()
+                            );
+                        }
+                    }
+                    commit = completed.report.take();
+                    export = completed.export;
+                    publication_requirement = completed.publication_requirement;
+                }
+                Err(failure) => {
+                    let IndexedFailure {
+                        failure,
+                        commit: failure_commit,
+                    } = *failure;
+                    if revert_commit.is_some() {
+                        applied.retain(|change| change.index != failure.index);
+                    }
+                    if atomic {
+                        return settle_claim(
+                            &mut resource_progress,
+                            atomic_stop_report(&payload.changes, applied, failure, failure_commit),
+                        )
+                        .await;
+                    }
+                    if revert_commit.is_some() {
+                        applied.clear();
+                    } else if let Some(failure_commit) = failure_commit {
+                        commit = Some(failure_commit);
+                    }
+                    failures.push(failure);
                 }
             }
-        }
+            #[cfg(feature = "test-utils")]
+            test_pause::published(request.tool_use_id.as_deref()).await;
 
-        let append_commit_warning = |commit: &mut Option<CommitReport>, warning: String| {
-            if let Some(report) = commit.as_mut() {
-                report.message = Some(match report.message.take() {
-                    Some(message) => format!("{message}; {warning}"),
-                    None => warning,
-                });
+            // Record the publication against the call that produced it, still inside
+            // the epoch that published it, so a crash cannot leave a landed commit
+            // with no ledger row for a later delivery to find. A claimed write
+            // checkpoints its row, still behind the pending marker. An unclaimed
+            // file-only one records only if it actually sealed a commit: a write that
+            // published nothing has no application to suppress and should stay
+            // freely retryable.
+            if let Some(progress) = resource_progress.as_mut() {
+                progress.resolved(&applied, &failures, commit.clone()).await;
+            } else if let (Some(call), Some(_)) = (
+                write_call.as_ref(),
+                commit.as_ref().and_then(|report| report.sha.as_ref()),
+            ) {
+                let report = serde_json::to_string(&empty_change_report(
+                    applied.clone(),
+                    failures.clone(),
+                    commit.clone(),
+                    !applied.is_empty() && !failures.is_empty(),
+                    atomic,
+                ))
+                .unwrap_or_else(|error| format!("Failed to serialize change report: {error}"));
+                ordinary_ledger_claim = replay::record_report(&orch.db.local, call, &report).await;
             }
-        };
-        // The branch the origin push below publishes, when it runs: a deferred
-        // create-pr sync on that branch does not push it a second time.
-        let pushed_branch = matches!(
-            publication_requirement,
-            crate::merge_requests::queries::PublicationRequirement::RequiredForOpenPr
-        )
-        .then(|| {
-            logical_resolution
+            drop(_seal_phase);
+        }
+        // Local publication and its crash-resumable replay claim are durable. Remote
+        // origin, cloud, GitHub, artifact, and check work must not serialize every
+        // repository writer behind this call.
+        drop(write_store_guard);
+        drop(write_reservation);
+        // Boxed so a resource-only write does not carry the whole completion future
+        // on its poll stack.
+        let completion = Box::pin(async {
+            if commit
                 .as_ref()
-                .map(|resolution| resolution.rev.clone())
-        })
-        .flatten();
-        // The publication ladder past the store transaction: the export already ran
-        // under the store lock inside it, and the origin push runs here because it is
-        // network I/O that must not hold the lock. Both legs report the same way,
-        // because both leave the same state behind — a commit that exists only where
-        // Cairn can see it.
-        let published = match (export, publication_requirement) {
+                .and_then(|report| report.sha.as_ref())
+                .is_some()
+            {
+                for change in &recorded_changes {
+                    if let Err(error) = record_agent_file_change(
+                        orch,
+                        request,
+                        &change.path,
+                        change.status,
+                        change.additions,
+                        change.deletions,
+                        None,
+                    )
+                    .await
+                    {
+                        log::warn!("Failed to record file change: {error}");
+                    }
+                }
+            }
+
+            let append_commit_warning = |commit: &mut Option<CommitReport>, warning: String| {
+                if let Some(report) = commit.as_mut() {
+                    report.message = Some(match report.message.take() {
+                        Some(message) => format!("{message}; {warning}"),
+                        None => warning,
+                    });
+                }
+            };
+            // The branch the origin push below publishes, when it runs: a deferred
+            // create-pr sync on that branch does not push it a second time.
+            let pushed_branch = matches!(
+                publication_requirement,
+                crate::merge_requests::queries::PublicationRequirement::RequiredForOpenPr
+            )
+            .then(|| {
+                logical_resolution
+                    .as_ref()
+                    .map(|resolution| resolution.rev.clone())
+            })
+            .flatten();
+            // The publication ladder past the store transaction: the export already ran
+            // under the store lock inside it, and the origin push runs here because it is
+            // network I/O that must not hold the lock. Both legs report the same way,
+            // because both leave the same state behind — a commit that exists only where
+            // Cairn can see it.
+            let published = match (export, publication_requirement) {
             (Err(error), _) => Err(error),
             (Ok(()), crate::merge_requests::queries::PublicationRequirement::RequiredForOpenPr) => {
                 let _phase = store_trace.as_ref().map(|trace| trace.phase("origin push"));
@@ -2882,87 +2924,31 @@ async fn handle_write_attempt(
                 Ok(())
             }
         };
-        if let Err(error) = published {
-            let index = first_file_change_index.unwrap_or(0);
-            let sealed_sha = commit.as_ref().and_then(|report| report.sha.clone());
-            let error = super::unpublished_commit_message(
-                sealed_sha.as_deref().unwrap_or("(unknown)"),
-                &error,
-            );
-            failures.push(ChangeFailure {
-                index,
-                target: payload
-                    .changes
-                    .get(index)
-                    .map(|c| c.target.clone())
-                    .unwrap_or_else(|| "file:".to_string()),
-                mode: payload
-                    .changes
-                    .get(index)
-                    .map(|c| mode_name(c.mode).to_string())
-                    .unwrap_or_else(|| "patch".to_string()),
-                kind: "publication".to_string(),
-                error: error.clone(),
-            });
-            // The branch these pull requests present did not reach origin, so
-            // none of them is synced, and none is pushed again here.
-            for (index, target, mode, deferral) in &deferred_pr_syncs {
-                settle_deferred_pr_sync(&mut applied, *index, "pull request not synced");
+            if let Err(error) = published {
+                let index = first_file_change_index.unwrap_or(0);
+                let sealed_sha = commit.as_ref().and_then(|report| report.sha.clone());
+                let error = super::unpublished_commit_message(
+                    sealed_sha.as_deref().unwrap_or("(unknown)"),
+                    &error,
+                );
                 failures.push(ChangeFailure {
-                    index: *index,
-                    target: target.clone(),
-                    mode: mode.clone(),
-                    kind: "resource".to_string(),
-                    error: format!(
-                        "The create-pr artifact (version {}) was stored, but its pull request \
-                         was not synced: this write's branch push failed first (see the \
-                         publication failure). Patch the artifact with action:\"publish\" once \
-                         the push can succeed.",
-                        deferral.version
-                    ),
+                    index,
+                    target: payload
+                        .changes
+                        .get(index)
+                        .map(|c| c.target.clone())
+                        .unwrap_or_else(|| "file:".to_string()),
+                    mode: payload
+                        .changes
+                        .get(index)
+                        .map(|c| mode_name(c.mode).to_string())
+                        .unwrap_or_else(|| "patch".to_string()),
+                    kind: "publication".to_string(),
+                    error: error.clone(),
                 });
-            }
-            commit = Some(CommitReport {
-                status: "sealed locally; unpublished".to_string(),
-                sha: sealed_sha,
-                pr_number: commit.as_ref().and_then(|report| report.pr_number),
-                message: Some(error),
-            });
-            let report = change_report_json(applied, failures, commit, atomic);
-            // The ledger recorded `committed` inside the store lock, before the
-            // export and push could say otherwise. Correct it here or a redelivery of
-            // this same call is answered, durably, with a success that did not happen.
-            if let (Some(call), replay::LedgerClaim::Claimed) =
-                (write_call.as_ref(), ordinary_ledger_claim)
-            {
-                replay::finalize_report(&orch.db.local, call, &report).await;
-            }
-            return settle_claim(&mut resource_progress, report).await;
-        }
-        // No store guard or branch reservation is held from here on.
-        for (index, target, mode, deferral) in &deferred_pr_syncs {
-            use crate::pr_data::actions::DeferredPrSyncOutcome;
-            match crate::pr_data::actions::complete_deferred_pr_sync(
-                orch,
-                deferral,
-                pushed_branch.as_deref(),
-            )
-            .await
-            {
-                Ok(DeferredPrSyncOutcome::Synced) => settle_deferred_pr_sync(
-                    &mut applied,
-                    *index,
-                    "pull request synced after this write released its store lock",
-                ),
-                Ok(DeferredPrSyncOutcome::NoPullRequest) => {
-                    settle_deferred_pr_sync(&mut applied, *index, "no pull request to sync yet")
-                }
-                Ok(DeferredPrSyncOutcome::Superseded { by_version }) => settle_deferred_pr_sync(
-                    &mut applied,
-                    *index,
-                    &format!("pull request sync left to the newer version {by_version}"),
-                ),
-                Err(error) => {
+                // The branch these pull requests present did not reach origin, so
+                // none of them is synced, and none is pushed again here.
+                for (index, target, mode, deferral) in &deferred_pr_syncs {
                     settle_deferred_pr_sync(&mut applied, *index, "pull request not synced");
                     failures.push(ChangeFailure {
                         index: *index,
@@ -2970,223 +2956,288 @@ async fn handle_write_attempt(
                         mode: mode.clone(),
                         kind: "resource".to_string(),
                         error: format!(
-                            "The create-pr artifact (version {}) was stored, but its pull \
-                             request was not synced: {error}",
+                            "The create-pr artifact (version {}) was stored, but its pull request \
+                         was not synced: this write's branch push failed first (see the \
+                         publication failure). Patch the artifact with action:\"publish\" once \
+                         the push can succeed.",
                             deferral.version
                         ),
                     });
                 }
+                commit = Some(CommitReport {
+                    status: "sealed locally; unpublished".to_string(),
+                    sha: sealed_sha,
+                    pr_number: commit.as_ref().and_then(|report| report.pr_number),
+                    message: Some(error),
+                });
+                let report = change_report_json(applied, failures, commit, atomic);
+                // The ledger recorded `committed` inside the store lock, before the
+                // export and push could say otherwise. Correct it here or a redelivery of
+                // this same call is answered, durably, with a success that did not happen.
+                if let (Some(call), replay::LedgerClaim::Claimed) =
+                    (write_call.as_ref(), ordinary_ledger_claim)
+                {
+                    replay::finalize_report(&orch.db.local, call, &report).await;
+                }
+                return settle_claim(&mut resource_progress, report).await;
             }
-        }
+            // No store guard or branch reservation is held from here on.
+            for (index, target, mode, deferral) in &deferred_pr_syncs {
+                use crate::pr_data::actions::DeferredPrSyncOutcome;
+                match crate::pr_data::actions::complete_deferred_pr_sync(
+                    orch,
+                    deferral,
+                    pushed_branch.as_deref(),
+                )
+                .await
+                {
+                    Ok(DeferredPrSyncOutcome::Synced) => settle_deferred_pr_sync(
+                        &mut applied,
+                        *index,
+                        "pull request synced after this write released its store lock",
+                    ),
+                    Ok(DeferredPrSyncOutcome::NoPullRequest) => {
+                        settle_deferred_pr_sync(&mut applied, *index, "no pull request to sync yet")
+                    }
+                    Ok(DeferredPrSyncOutcome::Superseded { by_version }) => {
+                        settle_deferred_pr_sync(
+                            &mut applied,
+                            *index,
+                            &format!("pull request sync left to the newer version {by_version}"),
+                        )
+                    }
+                    Err(error) => {
+                        settle_deferred_pr_sync(&mut applied, *index, "pull request not synced");
+                        failures.push(ChangeFailure {
+                            index: *index,
+                            target: target.clone(),
+                            mode: mode.clone(),
+                            kind: "resource".to_string(),
+                            error: format!(
+                                "The create-pr artifact (version {}) was stored, but its pull \
+                             request was not synced: {error}",
+                                deferral.version
+                            ),
+                        });
+                    }
+                }
+            }
 
-        if let (Some(resolution), Some(new_tip)) = (
-            logical_resolution.as_ref(),
-            commit.as_ref().and_then(|report| report.sha.as_deref()),
-        ) {
-            let sync_failures = crate::dev_instances::sync_live_branch_instances(
-                orch,
-                &resolution.project_id,
-                &resolution.rev,
-                new_tip,
-            )
-            .await;
-            if !sync_failures.is_empty() {
-                append_commit_warning(
+            if let (Some(resolution), Some(new_tip)) = (
+                logical_resolution.as_ref(),
+                commit.as_ref().and_then(|report| report.sha.as_deref()),
+            ) {
+                let sync_failures = crate::dev_instances::sync_live_branch_instances(
+                    orch,
+                    &resolution.project_id,
+                    &resolution.rev,
+                    new_tip,
+                )
+                .await;
+                if !sync_failures.is_empty() {
+                    append_commit_warning(
                 &mut commit,
                 format!(
                     "live dev instance sync blocked ({} instance(s)); the owner received a blocking notice",
                     sync_failures.len()
                 ),
             );
+                }
             }
-        }
 
-        // when:write check runner: a write that sealed a source-touching commit
-        // fires the affected when:write checks against that sealed commit, streams
-        // their output live into this tool's transcript, and appends a compact
-        // pass/fail line to the change report — or a pending line once the bounded
-        // inline wait elapses, with the wave finishing in the background. Gated on
-        // an actual file change that produced a real commit sha — a
-        // cairn://-resource-only write has no file change and never triggers.
-        let sealed_sha = commit.as_ref().and_then(|report| report.sha.clone());
-        let check_summary: Option<String> =
-            if let (true, Some(sealed_sha)) = (had_file_change, sealed_sha.as_deref()) {
-                let run_context =
-                    crate::mcp::handlers::run_context::lookup_run(&orch.db.local, request)
-                        .await
-                        .ok();
-                let tool_use_id = request
-                    .tool_use_id
-                    .clone()
-                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-                // This write sealed a source-touching commit → the branch advanced.
-                // Cancel any in-flight when:review suite for this job so the write-cadence
-                // checks below and the agent's next manual run inherit the freed CPU
-                // rather than competing with a dying suite. See
-                // cancel_stale_review_on_branch_advance for the rationale and job-id scoping.
-                if let Some(ctx) = run_context.as_ref() {
-                    crate::execution::checks::cancel_stale_review_on_branch_advance(
-                        orch,
-                        &ctx.job_id,
-                        crate::execution::checks::BranchAdvance::Commit,
-                    )
-                    .await;
-                }
-                // `logical_resolution` was resolved before this write applied, so its
-                // commit is the parent; the wave evaluates the commit just sealed.
-                let target = match logical_resolution.as_ref() {
-                    Some(branch) => crate::execution::checks::WriteCheckTarget::Sealed {
-                        branch,
-                        commit: sealed_sha,
-                    },
-                    None => crate::execution::checks::WriteCheckTarget::CurrentHead,
-                };
-                off_frame(|| {
-                    crate::execution::checks::run_write_checks_after_seal(
-                        orch,
-                        run_context.as_ref(),
-                        &request.cwd,
-                        &tool_use_id,
-                        target,
-                    )
-                })
-                .await
-            } else {
-                None
-            };
-
-        let mut report = empty_change_report(applied, failures, commit, false, atomic);
-        report.partial_success = !report.applied.is_empty() && !report.failures.is_empty();
-        if report.commit.is_some() {
-            report.advance_pending = prepared_write
-                .as_ref()
-                .and_then(|prepared| prepared.coordinate.advance_pending.clone());
-        }
-        // From here the carrier settles the row itself: the blocking group
-        // through its own checkpoints, everything else just below.
-        if let Some(progress) = resource_progress.as_mut() {
-            progress.disarm();
-        }
-        let mut blocking_checkpointed = false;
-        // The group is an effect too, and may be this delivery's first. An
-        // abandoned delivery skips it: its task is being aborted, and no one
-        // waits for this report.
-        if let Some(kind) = blocking_kind
-            .filter(|_| !blocking_indices.is_empty() && crate::dispatch::begin_delivery_effect())
-        {
-            let mut blocking_request = request.clone();
-            let checkpoint = if let Some(call) = write_call.as_ref() {
-                blocking_request.tool_use_id = Some(call.tool_use_id().to_string());
-                let outer = append_check_summary(
-                    serde_json::to_string(&report).expect("write report serializes"),
-                    &check_summary,
-                );
-                if resource_progress.is_some() {
-                    // This delivery holds the resource claim, and its per-item
-                    // checkpoints already follow the marker: update behind it.
-                    replay::update_blocking_checkpoint(
-                        &orch.db.local,
-                        call,
-                        replay::LedgerClaim::NotClaimed,
-                        &outer,
-                    )
-                    .await
-                } else {
-                    replay::checkpoint_blocking_report(
-                        &orch.db.local,
-                        call,
-                        ordinary_ledger_claim,
-                        &outer,
-                    )
-                    .await
-                }
-            } else {
-                Ok(())
-            };
-            match checkpoint {
-                Ok(()) => {
-                    blocking_checkpointed = write_call.is_some();
-                    let outcome = orch
-                        .resources()
-                        .run_blocking_group(
+            // when:write check runner: a write that sealed a source-touching commit
+            // fires the affected when:write checks against that sealed commit, streams
+            // their output live into this tool's transcript, and appends a compact
+            // pass/fail line to the change report — or a pending line once the bounded
+            // inline wait elapses, with the wave finishing in the background. Gated on
+            // an actual file change that produced a real commit sha — a
+            // cairn://-resource-only write has no file change and never triggers.
+            let sealed_sha = commit.as_ref().and_then(|report| report.sha.clone());
+            let check_summary: Option<String> =
+                if let (true, Some(sealed_sha)) = (had_file_change, sealed_sha.as_deref()) {
+                    let run_context =
+                        crate::mcp::handlers::run_context::lookup_run(&orch.db.local, request)
+                            .await
+                            .ok();
+                    let tool_use_id = request
+                        .tool_use_id
+                        .clone()
+                        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                    // This write sealed a source-touching commit → the branch advanced.
+                    // Cancel any in-flight when:review suite for this job so the write-cadence
+                    // checks below and the agent's next manual run inherit the freed CPU
+                    // rather than competing with a dying suite. See
+                    // cancel_stale_review_on_branch_advance for the rationale and job-id scoping.
+                    if let Some(ctx) = run_context.as_ref() {
+                        crate::execution::checks::cancel_stale_review_on_branch_advance(
                             orch,
-                            &blocking_request,
-                            &payload.changes,
-                            &blocking_indices,
-                            kind,
+                            &ctx.job_id,
+                            crate::execution::checks::BranchAdvance::Commit,
                         )
                         .await;
-                    let lists_effects = !outcome.applied.is_empty() || !outcome.failures.is_empty();
-                    for applied in outcome.applied {
-                        let item = &payload.changes[applied.index];
-                        report.applied.push(AppliedChange {
-                            index: applied.index,
-                            target: item.target.clone(),
-                            mode: types::mode_name(item.mode).to_string(),
-                            kind: "resource".to_string(),
-                            summary: applied.summary,
-                            data: Some(applied.data),
-                        });
                     }
-                    for (index, error) in outcome.failures {
-                        let IndexedFailure { failure, .. } =
-                            *build_failure(index, &payload.changes[index], error);
-                        report.failures.push(failure);
-                    }
-                    report.partial_success =
-                        !report.applied.is_empty() && !report.failures.is_empty();
-                    // The checkpoint above was taken before the group created
-                    // anything. Re-save it so the report a parked parent resumes
-                    // into, and the one a redelivery replays, list the tasks this
-                    // call created even if the final report is never written.
-                    if let (Some(call), true) = (write_call.as_ref(), lists_effects) {
-                        let outer = append_check_summary(
-                            serde_json::to_string(&report).expect("write report serializes"),
-                            &check_summary,
-                        );
-                        if let Err(error) = replay::update_blocking_checkpoint(
+                    // `logical_resolution` was resolved before this write applied, so its
+                    // commit is the parent; the wave evaluates the commit just sealed.
+                    let target = match logical_resolution.as_ref() {
+                        Some(branch) => crate::execution::checks::WriteCheckTarget::Sealed {
+                            branch,
+                            commit: sealed_sha,
+                        },
+                        None => crate::execution::checks::WriteCheckTarget::CurrentHead,
+                    };
+                    off_frame(|| {
+                        crate::execution::checks::run_write_checks_after_seal(
+                            orch,
+                            run_context.as_ref(),
+                            &request.cwd,
+                            &tool_use_id,
+                            target,
+                        )
+                    })
+                    .await
+                } else {
+                    None
+                };
+
+            let mut report = empty_change_report(applied, failures, commit, false, atomic);
+            report.partial_success = !report.applied.is_empty() && !report.failures.is_empty();
+            if report.commit.is_some() {
+                report.advance_pending = prepared_write
+                    .as_ref()
+                    .and_then(|prepared| prepared.coordinate.advance_pending.clone());
+            }
+            // From here the carrier settles the row itself: the blocking group
+            // through its own checkpoints, everything else just below.
+            if let Some(progress) = resource_progress.as_mut() {
+                progress.disarm();
+            }
+            let mut blocking_checkpointed = false;
+            // The group is an effect too, and may be this delivery's first. An
+            // abandoned delivery skips it: its task is being aborted, and no one
+            // waits for this report.
+            if let Some(kind) = blocking_kind.filter(|_| {
+                !blocking_indices.is_empty() && crate::dispatch::begin_delivery_effect()
+            }) {
+                let mut blocking_request = request.clone();
+                let checkpoint = if let Some(call) = write_call.as_ref() {
+                    blocking_request.tool_use_id = Some(call.tool_use_id().to_string());
+                    let outer = append_check_summary(
+                        serde_json::to_string(&report).expect("write report serializes"),
+                        &check_summary,
+                    );
+                    if resource_progress.is_some() {
+                        // This delivery holds the resource claim, and its per-item
+                        // checkpoints already follow the marker: update behind it.
+                        replay::update_blocking_checkpoint(
+                            &orch.db.local,
+                            call,
+                            replay::LedgerClaim::NotClaimed,
+                            &outer,
+                        )
+                        .await
+                    } else {
+                        replay::checkpoint_blocking_report(
                             &orch.db.local,
                             call,
                             ordinary_ledger_claim,
                             &outer,
                         )
                         .await
-                        {
-                            log::warn!("{error}");
+                    }
+                } else {
+                    Ok(())
+                };
+                match checkpoint {
+                    Ok(()) => {
+                        blocking_checkpointed = write_call.is_some();
+                        let outcome = orch
+                            .resources()
+                            .run_blocking_group(
+                                orch,
+                                &blocking_request,
+                                &payload.changes,
+                                &blocking_indices,
+                                kind,
+                            )
+                            .await;
+                        let lists_effects =
+                            !outcome.applied.is_empty() || !outcome.failures.is_empty();
+                        for applied in outcome.applied {
+                            let item = &payload.changes[applied.index];
+                            report.applied.push(AppliedChange {
+                                index: applied.index,
+                                target: item.target.clone(),
+                                mode: types::mode_name(item.mode).to_string(),
+                                kind: "resource".to_string(),
+                                summary: applied.summary,
+                                data: Some(applied.data),
+                            });
                         }
+                        for (index, error) in outcome.failures {
+                            let IndexedFailure { failure, .. } =
+                                *build_failure(index, &payload.changes[index], error);
+                            report.failures.push(failure);
+                        }
+                        report.partial_success =
+                            !report.applied.is_empty() && !report.failures.is_empty();
+                        // The checkpoint above was taken before the group created
+                        // anything. Re-save it so the report a parked parent resumes
+                        // into, and the one a redelivery replays, list the tasks this
+                        // call created even if the final report is never written.
+                        if let (Some(call), true) = (write_call.as_ref(), lists_effects) {
+                            let outer = append_check_summary(
+                                serde_json::to_string(&report).expect("write report serializes"),
+                                &check_summary,
+                            );
+                            if let Err(error) = replay::update_blocking_checkpoint(
+                                &orch.db.local,
+                                call,
+                                ordinary_ledger_claim,
+                                &outer,
+                            )
+                            .await
+                            {
+                                log::warn!("{error}");
+                            }
+                        }
+                        report.blocking = outcome.blocking;
                     }
-                    report.blocking = outcome.blocking;
-                }
-                Err(error) => {
-                    for &index in &blocking_indices {
-                        let IndexedFailure { failure, .. } =
-                            *build_failure(index, &payload.changes[index], error.clone());
-                        report.failures.push(failure);
+                    Err(error) => {
+                        for &index in &blocking_indices {
+                            let IndexedFailure { failure, .. } =
+                                *build_failure(index, &payload.changes[index], error.clone());
+                            report.failures.push(failure);
+                        }
+                        report.partial_success =
+                            !report.applied.is_empty() && !report.failures.is_empty();
                     }
-                    report.partial_success =
-                        !report.applied.is_empty() && !report.failures.is_empty();
                 }
             }
-        }
-        let result = append_check_summary(
-            serde_json::to_string(&report)
-                .unwrap_or_else(|e| format!("Failed to serialize change report: {e}")),
-            &check_summary,
-        );
-        if resource_progress.is_some() {
-            return settle_claim(&mut resource_progress, result).await;
-        }
-        if ordinary_ledger_claim == replay::LedgerClaim::Claimed || blocking_checkpointed {
-            replay::finalize_report(
-                &orch.db.local,
-                write_call.as_ref().expect("guarded write call"),
-                &result,
-            )
-            .await;
-        }
-        result
+            let result = append_check_summary(
+                serde_json::to_string(&report)
+                    .unwrap_or_else(|e| format!("Failed to serialize change report: {e}")),
+                &check_summary,
+            );
+            if resource_progress.is_some() {
+                return settle_claim(&mut resource_progress, result).await;
+            }
+            if ordinary_ledger_claim == replay::LedgerClaim::Claimed || blocking_checkpointed {
+                replay::finalize_report(
+                    &orch.db.local,
+                    write_call.as_ref().expect("guarded write call"),
+                    &result,
+                )
+                .await;
+            }
+            result
+        });
+        completion.await
     });
-    completion.await
+    if filing_batch {
+        crate::execution::placement::filing::scope(mutation).await
+    } else {
+        mutation.await
+    }
 }
 
 /// Settle the replay row this delivery claimed, if it holds one, with the
@@ -3197,6 +3248,7 @@ async fn settle_claim(
     progress: &mut Option<replay::ResourceWriteProgress>,
     report: String,
 ) -> String {
+    let report = crate::execution::placement::filing::resolve_report(report).await;
     if let Some(progress) = progress.as_mut() {
         progress.finish(&report).await;
     }
@@ -3224,6 +3276,10 @@ async fn seal_stopped_before_commit(
             "pull request not synced: the write was stopped before its commit",
         );
     }
+    crate::execution::placement::filing::finish().await;
+    for change in applied.iter_mut() {
+        change.summary = crate::execution::placement::filing::resolve(&change.summary);
+    }
     progress.seal_stopped(applied, failures).await
 }
 
@@ -3231,7 +3287,7 @@ async fn seal_stopped_before_commit(
 /// [`seal_stopped_before_commit`] stops a claimed one, recording nothing: its
 /// deferred pull-request syncs never run, and its report lists what it
 /// dispatched.
-fn stop_unclaimed(
+async fn stop_unclaimed(
     payload: &ChangePayload,
     deferred_pr_syncs: &[(
         usize,
@@ -3249,6 +3305,10 @@ fn stop_unclaimed(
             *index,
             "pull request not synced: the write was stopped before its commit",
         );
+    }
+    crate::execution::placement::filing::finish().await;
+    for change in applied.iter_mut() {
+        change.summary = crate::execution::placement::filing::resolve(&change.summary);
     }
     replay::stopped_unclaimed_report(payload, applied, failures, atomic)
 }

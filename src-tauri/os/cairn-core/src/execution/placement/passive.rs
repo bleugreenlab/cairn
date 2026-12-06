@@ -1,0 +1,254 @@
+//! Queue application owns the obligation; attention owns proof of delivery.
+use super::projection::Owner;
+use crate::orchestrator::Orchestrator;
+use crate::storage::{LocalDb, RowExt};
+use cairn_attention::push::{self, QueuePlacementSummary};
+use cairn_db::turso::params;
+use std::sync::Arc;
+
+/// Resolve only an existing session. Passive completion must not create one or
+/// wake a dormant owner. The obligation survives until its next session exists.
+pub async fn recipient_for_owner(
+    orch: &Orchestrator,
+    owner_key: &str,
+) -> Result<Option<(Arc<LocalDb>, String)>, String> {
+    let owner: Owner = serde_json::from_str(owner_key).map_err(|e| e.to_string())?;
+    let Some(thread_id) = owner.thread_id else {
+        return Ok(None);
+    };
+    for db in orch.db.all_dbs().await {
+        let thread_id = thread_id.clone();
+        let project_id = owner.project_id.clone();
+        let recipient = db
+            .read(move |conn| {
+                let thread_id = thread_id.clone();
+                let project_id = project_id.clone();
+                Box::pin(async move {
+                    let mut rows = conn.query(
+                    "SELECT 1 FROM threads WHERE id=?1 AND project_id=?2 AND status='active'",
+                    params![thread_id.as_str(), project_id.as_str()],
+                ).await?;
+                    if rows.next().await?.is_none() {
+                        return Ok(None);
+                    }
+                    cairn_attention::wakes::thread_session_conn(conn, &thread_id).await
+                })
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some(recipient) = recipient {
+            return Ok(Some((db, recipient)));
+        }
+    }
+    Ok(None)
+}
+
+const SUMMARY_PAGE_SIZE: i64 = 16;
+
+type SummaryCarrier = (String, String, i64, i64);
+
+async fn summary_page(db: &LocalDb, pending: bool) -> Result<Vec<SummaryCarrier>, String> {
+    db.write(move |conn| {
+        Box::pin(async move {
+            let lane = if pending { "pending" } else { "reconcile" };
+            let mut cursor_rows = conn
+                .query(
+                    "SELECT after_id FROM queue_summary_cursors WHERE lane=?1",
+                    params![lane],
+                )
+                .await?;
+            let cursor = match cursor_rows.next().await? {
+                Some(row) => row.text(0)?,
+                None => String::new(),
+            };
+            drop(cursor_rows);
+            let predicate = if pending {
+                " AND summary_delivered_generation < summary_generation"
+            } else {
+                ""
+            };
+            let sql = format!(
+                "SELECT id, owner_key, summary_generation, summary_delivered_generation
+            FROM queue_placement_jobs WHERE kind='rescore' AND summary_generation > 0
+            {predicate} AND id > ?1 ORDER BY id LIMIT ?2"
+            );
+            let mut rows = conn.query(&sql, params![cursor, SUMMARY_PAGE_SIZE]).await?;
+            let mut result = Vec::new();
+            while let Some(row) = rows.next().await? {
+                result.push((row.text(0)?, row.text(1)?, row.i64(2)?, row.i64(3)?));
+            }
+            drop(rows);
+            let after = result.last().map(|row| row.0.as_str()).unwrap_or("");
+            conn.execute(
+                "INSERT INTO queue_summary_cursors(lane,after_id) VALUES(?1,?2)
+            ON CONFLICT(lane) DO UPDATE SET after_id=excluded.after_id",
+                params![lane, after],
+            )
+            .await?;
+            Ok(result)
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// Call after application, on recovery/sweep, and before rebuilding a seed.
+/// Application atomically increments a single owner carrier row's
+/// summary_generation and merges payload.queue_summary = {"text":"..."}.
+/// Delivered generation is only a projection of the reversible carrying receipt.
+/// Even fully acknowledged carriers must be reconciled: failed handoffs can
+/// reverse that receipt after its projection was written. Enumeration uses only
+/// the partial covering carrier index; payload is fetched separately by identity.
+pub async fn publish_pending_summaries(orch: &Orchestrator) -> Result<usize, String> {
+    // Independent cursors reserve capacity for pending work without starving
+    // receipt reversals on acknowledged carriers. Advance before external I/O:
+    // a missing session or failing destination cannot monopolize a page.
+    let mut summaries = summary_page(&orch.db.local, true).await?;
+    for row in summary_page(&orch.db.local, false).await? {
+        if !summaries.iter().any(|pending| pending.0 == row.0) {
+            summaries.push(row);
+        }
+    }
+    publish_summaries(orch, summaries).await
+}
+
+/// Targeted seed publication cannot wait for a fleet reconciliation page.
+pub async fn publish_summary_for_owner(
+    orch: &Orchestrator,
+    owner: &Owner,
+) -> Result<usize, String> {
+    let id = format!("rescore:{}", owner.key());
+    let summaries = orch
+        .db
+        .local
+        .query_all(
+            "SELECT id,owner_key,summary_generation,summary_delivered_generation
+         FROM queue_placement_jobs WHERE id=?1 AND summary_generation > 0",
+            params![id],
+            |row| Ok((row.text(0)?, row.text(1)?, row.i64(2)?, row.i64(3)?)),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    publish_summaries(orch, summaries).await
+}
+
+async fn publish_summaries(
+    orch: &Orchestrator,
+    summaries: Vec<SummaryCarrier>,
+) -> Result<usize, String> {
+    let mut published = 0;
+    for (job_id, owner_key, generation, _delivered_generation) in summaries {
+        // A newer application may commit between enumeration and this lookup.
+        // Its payload must never be published under the older generation.
+        let Some(payload) = orch
+            .db
+            .local
+            .query_opt_text(
+                "SELECT payload FROM queue_placement_jobs WHERE id=?1 AND summary_generation=?2",
+                params![job_id.as_str(), generation],
+            )
+            .await
+            .map_err(|e| e.to_string())?
+        else {
+            continue;
+        };
+        let payload: serde_json::Value =
+            serde_json::from_str(&payload).map_err(|e| e.to_string())?;
+        let Some(text) = payload
+            .pointer("/queue_summary/text")
+            .and_then(|v| v.as_str())
+        else {
+            continue;
+        };
+        let Some((db, recipient)) = recipient_for_owner(orch, &owner_key).await? else {
+            continue;
+        };
+        let summary = QueuePlacementSummary {
+            job_id: job_id.clone(),
+            generation,
+            text: text.into(),
+        };
+        let (created, delivered) = crate::orchestrator::attention_delivery::publish_queue_summary(
+            &db, &recipient, &owner_key, &summary,
+        )
+        .await?;
+        published += usize::from(created);
+        let acknowledged = if delivered { generation } else { 0 };
+        orch.db
+            .local
+            .write(move |conn| {
+                let job_id = job_id.clone();
+                Box::pin(async move {
+                    conn.execute(
+                        "UPDATE queue_placement_jobs SET summary_delivered_generation=?1
+                     WHERE id=?2 AND summary_generation=?3",
+                        params![acknowledged, job_id, generation],
+                    )
+                    .await?;
+                    Ok(())
+                })
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(published)
+}
+
+/// Read the already published obligation without consuming it.
+pub async fn pending_summary_for_owner(
+    orch: &Orchestrator,
+    owner_key: &str,
+) -> Result<Option<String>, String> {
+    let Some((db, recipient)) = recipient_for_owner(orch, owner_key).await? else {
+        return Ok(None);
+    };
+    let text = push::pending_queue_placement_text(&db, &recipient)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok((!text.is_empty()).then_some(text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pages_are_bounded_fair_and_resume_after_reopen() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("summary-pages.db");
+        let db = LocalDb::open_migrated_for_test(&path).await.unwrap();
+        db.write(|conn| Box::pin(async move {
+            for at in 0..40 {
+                let id = format!("rescore:{at:03}");
+                conn.execute(
+                    "INSERT INTO queue_placement_jobs(id,owner_key,kind,summary_generation,summary_delivered_generation)
+                     VALUES(?1,?1,'rescore',1,?2)",
+                    params![id, if at < 20 { 0 } else { 1 }],
+                ).await?;
+            }
+            Ok(())
+        })).await.unwrap();
+        let first = summary_page(&db, true).await.unwrap();
+        assert_eq!(first.len(), 16);
+        assert_eq!(first[0].0, "rescore:000");
+        drop(db);
+        let db = LocalDb::open_migrated_for_test(&path).await.unwrap();
+        let second = summary_page(&db, true).await.unwrap();
+        assert_eq!(second.len(), 4);
+        assert_eq!(second[0].0, "rescore:016");
+        assert!(summary_page(&db, true).await.unwrap().is_empty());
+        assert_eq!(summary_page(&db, true).await.unwrap()[0].0, "rescore:000");
+        let mut all = Vec::new();
+        for _ in 0..3 {
+            all.extend(summary_page(&db, false).await.unwrap());
+        }
+        assert_eq!(all.len(), 40);
+        assert_eq!(
+            all.last().unwrap().0,
+            "rescore:039",
+            "acknowledged carriers are revisited independently of pending backlog"
+        );
+        assert!(summary_page(&db, false).await.unwrap().is_empty());
+        assert_eq!(summary_page(&db, false).await.unwrap()[0].0, "rescore:000");
+    }
+}

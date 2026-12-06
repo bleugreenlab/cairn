@@ -1684,6 +1684,55 @@ async fn only_resolved_notifications_past_the_window_are_evicted() {
 async fn run_queue_rows_go_an_hour_after_their_execution_settles() {
     let (_temp, db) = private_db().await;
     seed_owners(&db).await;
+    // These are the production lifecycle statements, not SELECT-id stand-ins.
+    let terminal_plan = query_plan(&db, super::super::queue_evidence::TERMINAL_JOBS_SQL, 2).await;
+    println!("QUEUE TERMINAL JOBS EXPLAIN: {terminal_plan:?}");
+    assert!(
+        terminal_plan
+            .iter()
+            .any(|p| p.contains("COVERING INDEX idx_queue_jobs_prune")),
+        "{terminal_plan:?}"
+    );
+    assert!(
+        !terminal_plan
+            .iter()
+            .any(|p| p.contains("SORTER") || p.contains("TEMP B-TREE")),
+        "{terminal_plan:?}"
+    );
+    let retirement_plan =
+        query_plan(&db, super::super::queue_evidence::RETIRE_INSERTION_SQL, 3).await;
+    println!("QUEUE RETIRE INSERTION EXPLAIN: {retirement_plan:?}");
+    assert!(
+        retirement_plan
+            .iter()
+            .any(|p| p.contains("idx_queue_jobs_insertion")),
+        "{retirement_plan:?}"
+    );
+    for (sql, binds, expected) in [
+        ("UPDATE queue_placements SET terminal_at=COALESCE(terminal_at,?3) WHERE execution_id=?1 AND membership_id=?2", 3, "idx_queue_placements_membership"),
+        ("SELECT context_version FROM queue_placements WHERE job_id=?1 AND status='applied' ORDER BY sequence DESC LIMIT 1", 1, "COVERING INDEX idx_queue_placements_job"),
+        ("UPDATE queue_placements SET payload=json_set(payload,'$.cost_known_usd',(SELECT json_extract(payload,'$.cost_known_usd') FROM queue_placement_jobs WHERE id=?1),'$.cost_unknown_calls',(SELECT json_extract(payload,'$.cost_unknown_calls') FROM queue_placement_jobs WHERE id=?1)) WHERE job_id=?1", 1, "idx_queue_placements_job"),
+        ("UPDATE queue_placements SET payload=json_set(payload,'$.decide_calls',(SELECT decide_calls FROM queue_placement_jobs WHERE id=?1),'$.input_tokens',(SELECT input_tokens FROM queue_placement_jobs WHERE id=?1),'$.output_tokens',(SELECT output_tokens FROM queue_placement_jobs WHERE id=?1)) WHERE job_id=?1", 1, "idx_queue_placements_job"),
+        ("SELECT json_extract(payload,'$.forecast') FROM queue_placements WHERE execution_id=?1 AND membership_id=?2 AND json_type(payload,'$.forecast') IS NOT NULL ORDER BY sequence DESC LIMIT 1", 2, "idx_queue_placements_membership"),
+        ("SELECT id,owner_key,summary_generation,summary_delivered_generation FROM queue_placement_jobs WHERE kind='rescore' AND summary_generation > 0 AND id > ?1 ORDER BY id LIMIT ?2", 2, "COVERING INDEX idx_queue_jobs_summary_page"),
+        ("SELECT id,owner_key,summary_generation,summary_delivered_generation FROM queue_placement_jobs WHERE kind='rescore' AND summary_generation > 0 AND summary_delivered_generation < summary_generation AND id > ?1 ORDER BY id LIMIT ?2", 2, "COVERING INDEX idx_queue_jobs_summary_pending_page"),
+        ("SELECT payload FROM queue_placement_jobs WHERE id=?1 AND summary_generation=?2", 2, "sqlite_autoindex_queue_placement_jobs_1"),
+    ] {
+        let plan = query_plan(&db, sql, binds).await;
+        println!("QUEUE ACTUAL EXPLAIN {sql}: {plan:?}");
+        assert!(plan.iter().any(|p| p.contains(expected)), "{sql}: {plan:?}");
+        assert!(!plan.iter().any(|p| p.contains("SORTER") || p.contains("TEMP B-TREE")), "{sql}: {plan:?}");
+    }
+    for (sql, binds) in [
+        ("SELECT p.id,p.membership_id,p.status,p.reason FROM queue_placements p WHERE p.execution_id=?1 AND p.membership_id=(SELECT membership_id FROM run_queue WHERE execution_id=?1) ORDER BY p.sequence DESC LIMIT 1", 1),
+        ("SELECT p.reason FROM queue_placements p WHERE p.execution_id=?1 AND p.membership_id=(SELECT membership_id FROM run_queue WHERE execution_id=?1) AND p.status='applied' ORDER BY p.sequence DESC LIMIT 1", 1),
+        ("UPDATE queue_placements SET payload=json_set(payload,'$.forecast_accounting',json(?2),'$.cost_known_usd',(SELECT json_extract(payload,'$.cost_known_usd') FROM queue_placement_jobs WHERE id=?1),'$.cost_unknown_calls',(SELECT json_extract(payload,'$.cost_unknown_calls') FROM queue_placement_jobs WHERE id=?1)) WHERE execution_id=(SELECT execution_id FROM queue_placement_jobs WHERE id=?1) AND membership_id=(SELECT membership_id FROM queue_placement_jobs WHERE id=?1)", 2),
+    ] {
+        let plan = query_plan(&db, sql, binds).await;
+        println!("QUEUE SCALAR MEMBERSHIP EXPLAIN {sql}: {plan:?}");
+        assert!(plan.iter().any(|p| p.contains("idx_queue_placements_membership")), "{sql}: {plan:?}");
+        assert!(!plan.iter().any(|p| p.starts_with("SCAN") || p.contains("SORTER") || p.contains("TEMP B-TREE")), "{sql}: {plan:?}");
+    }
     let (old, recent) = (NOW - 2 * HOUR, NOW - HOUR / 6);
     db.execute_script(format!(
         "INSERT INTO issues (id,project_id,number,title,status,attention,created_at,updated_at,merged_at)
@@ -1708,6 +1757,13 @@ async fn run_queue_rows_go_an_hour_after_their_execution_settles() {
     .await
     .unwrap();
 
+    db.execute_script(
+        "INSERT INTO queue_comparisons(id, execution_id, membership_id, payload) VALUES
+            ('removed-replay','withdrawn-old','','{\"input\":\"sanitized pair\"}'),
+            ('team-replay','in-another-database','','{\"input\":\"team\"}');
+         INSERT INTO queue_position_locks(execution_id,membership_id,actor_json,created_at) VALUES ('withdrawn-old','','{}',1);
+         INSERT INTO queue_placement_jobs(id,execution_id,membership_id,state,payload) VALUES ('retiring','withdrawn-old','','pending','{\"work\":true}');"
+    ).await.unwrap();
     let report = run(&db, UNBOUNDED, &[Eviction::FinishedRunQueueEntries]).await;
 
     assert_eq!(report.rules[0].rows, 3, "{report}");
@@ -1723,6 +1779,106 @@ async fn run_queue_rows_go_an_hour_after_their_execution_settles() {
             "on-merged-recent",
             "withdrawn-recent"
         ]
+    );
+    assert_eq!(
+        db.query_opt_i64(
+            "SELECT terminal_at FROM queue_comparisons WHERE id='removed-replay'",
+            ()
+        )
+        .await
+        .unwrap(),
+        Some(NOW)
+    );
+    assert_eq!(
+        db.query_opt_i64(
+            "SELECT terminal_at FROM queue_comparisons WHERE id='team-replay'",
+            ()
+        )
+        .await
+        .unwrap(),
+        None
+    );
+    assert_eq!(
+        db.query_opt_i64("SELECT count(*) FROM queue_position_locks", ())
+            .await
+            .unwrap(),
+        Some(0)
+    );
+    assert_eq!(
+        db.query_opt_i64(
+            "SELECT count(*) FROM queue_overrides WHERE operation='membership_removed'",
+            ()
+        )
+        .await
+        .unwrap(),
+        Some(1)
+    );
+
+    if db.content_store().is_none() {
+        assert!(db
+            .set_private_content_store(std::sync::Arc::new(
+                super::super::content_store::InMemoryContentStore::new()
+            ))
+            .is_ok());
+    }
+    // A team execution needs no corresponding private execution row. Only its
+    // owning queue authority can establish that this incarnation ended.
+    db.write(|conn| {
+        Box::pin(async move {
+            super::super::queue_evidence::retire_membership_conn(
+                conn,
+                "in-another-database",
+                "",
+                NOW,
+            )
+            .await
+        })
+    })
+    .await
+    .unwrap();
+    db.execute("INSERT INTO queue_overrides(id,execution_id,membership_id,actor_json,operation,comparison_ids_json,created_at) VALUES ('authored','in-another-database','','{}','move','[\"team-replay\"]',1)", ()).await.unwrap();
+    db.execute("INSERT INTO queue_placement_jobs(id,kind,state,completed_at,last_rescore_started_at,decide_calls,payload,progress) VALUES ('throttle','rescore','completed',?1,?1,7,'{\"work\":true}','{\"cursor\":3}')", (NOW,)).await.unwrap();
+    db.execute("INSERT INTO queue_placement_jobs(id,state,completed_at,summary_generation,payload) VALUES ('undelivered','completed',?1,1,'{\"summary\":true}')", (NOW,)).await.unwrap();
+    db.execute(r#"INSERT INTO queue_placement_jobs(id,owner_key,kind,state,completed_at,summary_generation,summary_delivered_generation,payload) VALUES ('carrier','carrier-owner','rescore','completed',?1,1,1,'{"queue_summary":{"text":"placed"},"work":true}')"#, (NOW,)).await.unwrap();
+    let future = NOW + 40 * 86400;
+    let changed = super::super::queue_evidence::maintain_page(&db, future, future - 30 * 86400)
+        .await
+        .unwrap();
+    assert!(changed >= 5);
+    assert_eq!(db.query_opt_text("SELECT json_extract(payload,'$.queue_summary.text') FROM queue_placement_jobs WHERE id='carrier' AND json_extract(payload,'$.work') IS NULL", ()).await.unwrap().as_deref(), Some("placed"));
+    assert_eq!(
+        super::super::queue_evidence::maintain_page(&db, future, future - 30 * 86400)
+            .await
+            .unwrap(),
+        0,
+        "retained carrier must not be repeatedly selected"
+    );
+    let (payload, hash) = db
+        .query_opt(
+            "SELECT payload,archive_hash FROM queue_comparisons WHERE id='team-replay'",
+            (),
+            |row| Ok((row.text(0)?, row.text(1)?)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(payload, "{}");
+    assert_eq!(
+        super::super::queue_evidence::replay_payload(&db, &payload, Some(&hash))
+            .await
+            .unwrap(),
+        "{\"input\":\"team\"}"
+    );
+    assert_eq!(db.query_opt_i64("SELECT count(*) FROM queue_overrides WHERE id='authored' AND comparison_ids_json='[\"team-replay\"]'", ()).await.unwrap(), Some(1));
+    assert_eq!(db.query_opt_i64("SELECT decide_calls FROM queue_placement_jobs WHERE id='throttle' AND payload='{}' AND progress='{}' AND last_rescore_started_at IS NOT NULL", ()).await.unwrap(), Some(7));
+    assert_eq!(
+        db.query_opt_i64(
+            "SELECT count(*) FROM queue_placement_jobs WHERE id='undelivered' AND payload != '{}'",
+            ()
+        )
+        .await
+        .unwrap(),
+        Some(1)
     );
 }
 
@@ -2497,6 +2653,9 @@ async fn seed_past_age(db: &LocalDb, eviction: Eviction) {
             .await
             .map(drop)
             .unwrap(),
+        Eviction::QueueEvidence => {
+            db.execute("INSERT INTO queue_placement_jobs(id,state,completed_at,payload) VALUES ('old-queue-job','completed',?1,'{\"work\":true}')", (days(8),)).await.unwrap();
+        }
         Eviction::FinishedRunQueueEntries => {
             seed_owners(db).await;
             let old = NOW - 2 * HOUR;

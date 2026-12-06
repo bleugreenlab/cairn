@@ -463,13 +463,16 @@ pub async fn start_execution_from_collection(
     }
     let superseded = superseded.map(|(_, seq)| seq);
 
-    if let Some(evaluation) = evaluation.filter(|evaluation| !evaluation.released) {
+    if let Some(evaluation) = evaluation
+        .as_ref()
+        .filter(|evaluation| !evaluation.released)
+    {
         let held = held_filing_summary(
             &format!("{key}/{number} \"{title}\""),
             seq,
             &execution.recipe_id,
             &issue_uri,
-            &evaluation,
+            evaluation,
             matches!(intent, crate::execution::recipe::LaunchIntent::NewAttempt)
                 .then_some(superseded),
         );
@@ -495,7 +498,18 @@ pub async fn start_execution_from_collection(
         }
         None => String::new(),
     };
-    let queued = queue_standing(orch, &execution.id).await;
+    let snapshot = if evaluation
+        .as_ref()
+        .is_some_and(|evaluation| evaluation.released)
+    {
+        crate::execution::placement::filing::filed(orch, &execution.id, &project_id).await
+    } else {
+        launched.filing
+    };
+    let queued = match snapshot {
+        Some(snapshot) => format!(" {}", snapshot.line()),
+        None => queue_standing(orch, &execution.id).await,
+    };
     Ok(format!(
         "Started execution {} for {}/{} \"{}\" (recipe '{}').{}{} Watch {} for attention.\n{}",
         seq, key, number, title, execution.recipe_id, standing, queued, issue_uri, resolved

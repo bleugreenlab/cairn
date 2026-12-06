@@ -186,6 +186,9 @@ const EXPORT_KEYED: &[(&str, &str)] = &[];
 /// A manifest entry named here is dropped from the plan, so the sweep keeps it
 /// while the export does not.
 const EXPORT_EXCLUDED: &[(&str, &str)] = &[
+    ("run_queue", "runner-local membership and rank keys, not portable queue authority"),
+    ("queue_placement_jobs", "runner-local leases and throttle state; durable results are in placements"),
+    ("queue_position_locks", "runner-local membership protection, not portable ordering authority"),
     ("session_skyline_cache", "derived skyline data stamped with the source database clock; rebuild from imported events and vibes"),
     ("session_skyline_watermarks", "database-local event/vibe summaries and ABA tombstones; destination inserts maintain their own summaries"),
     ("skyline_vibe_mutations", "database-local vibe mutation journal including deletion tombstones; destination vibe inserts maintain their own journal"),
@@ -1410,6 +1413,16 @@ async fn export_table(
                     if name == "executions" {
                         inline_snapshot(db, &mut object).await?;
                     }
+                    if matches!(name, "queue_placements" | "queue_comparisons") {
+                        let hash = object.get("archive_hash").and_then(Json::as_str);
+                        let payload = object.get("payload").and_then(Json::as_str).unwrap_or("{}");
+                        let replay =
+                            cairn_db::storage::queue_evidence::replay_payload(db, payload, hash)
+                                .await
+                                .map_err(err)?;
+                        object["payload"] = Json::String(replay);
+                        object["archive_hash"] = Json::Null;
+                    }
                     sink.push(&object).await?;
                     written.rows += 1;
                 }
@@ -1796,6 +1809,9 @@ mod tests {
         use crate::storage::quarantine::{quarantine, QuarantineSet, TRANSCRIPT_EVENT_SINK};
 
         let (db, out) = archived_fixture("export-archived").await;
+        let replay = r#"{"input":"sanitized pair","result":"b first"}"#;
+        db.execute("INSERT INTO queue_comparisons(id,project_id,execution_id,membership_id,payload,terminal_at) VALUES ('replay','p','exec-1','membership',?1,1)", (replay,)).await.unwrap();
+        db.execute("INSERT INTO queue_overrides(id,project_id,execution_id,membership_id,actor_json,operation,comparison_ids_json,created_at) VALUES ('override','p','exec-1','membership','{}','move','[\"replay\"]',1)", ()).await.unwrap();
         let export = |dir: &'static str| {
             let (db, destination) = (db.clone(), out.path().join(dir));
             async move {
@@ -1818,6 +1834,18 @@ mod tests {
         }
 
         archive_for_test(&db).await;
+        let hash = content_hash(replay.as_bytes());
+        db.content_store()
+            .unwrap()
+            .put(&hash, replay.as_bytes())
+            .await
+            .unwrap();
+        db.execute(
+            "UPDATE queue_comparisons SET payload='{}',archive_hash=?1 WHERE id='replay'",
+            (hash,),
+        )
+        .await
+        .unwrap();
         for table in hot_tables.keys() {
             let left = db
                 .query_opt_i64(format!("SELECT COUNT(*) FROM {table}"), ())
@@ -1831,6 +1859,22 @@ mod tests {
         }
         let (archived, manifest, archived_tables) = export("archived").await;
         assert_eq!(archived_tables, hot_tables);
+        for table in ["queue_comparisons", "queue_overrides"] {
+            let hot = read_jsonl(&out.path().join("hot/tables").join(format!("{table}.jsonl")));
+            let cold = read_jsonl(
+                &out.path()
+                    .join("archived/tables")
+                    .join(format!("{table}.jsonl")),
+            );
+            assert_eq!(
+                hot, cold,
+                "queue replay export must be independent of hot/cold storage"
+            );
+            assert_eq!(cold.len(), 1);
+        }
+        let exported = read_jsonl(&out.path().join("archived/tables/queue_comparisons.jsonl"));
+        assert_eq!(exported[0]["payload"], replay);
+        assert_eq!(exported[0]["archive_hash"], Json::Null);
         assert_eq!(archived.events.rows, hot.events.rows);
         assert_eq!(archived.events.packed, 8);
         assert_eq!(

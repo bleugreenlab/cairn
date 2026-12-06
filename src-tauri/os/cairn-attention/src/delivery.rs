@@ -1686,6 +1686,9 @@ async fn pushed_direct_message(
 /// push made user messages wait tens of seconds. The URI remains the canonical
 /// route to the live content through the read tool.
 pub async fn render_push_resolved(runtime: &AttentionRuntime, push: &crate::push::Push) -> String {
+    if crate::push::queue_placement_summary(push).is_some() {
+        return crate::push::render_push(push);
+    }
     let header = format!(
         "Attention update ({}): {}",
         push.wake.as_str(),

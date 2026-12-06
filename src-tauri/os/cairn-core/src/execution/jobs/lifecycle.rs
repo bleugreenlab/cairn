@@ -6211,7 +6211,16 @@ fn compose_thread_seed_blocking(
     let now = orch.services.clock.now();
     let policy = seed_policy_for_job(orch, owning_db, job);
     let orch = orch.clone();
+    let owner = crate::execution::placement::projection::Owner {
+        project_id: job.project_id.clone(),
+        thread_id: job.thread_id.clone(),
+    };
     run_db(async move {
+        if let Err(error) =
+            crate::execution::placement::passive::publish_summary_for_owner(&orch, &owner).await
+        {
+            log::warn!("queue placement summary deferred during seed rebuild: {error}");
+        }
         let observer = crate::execution::jobs::liveness::WorkObserver::read(&orch).await?;
         orch.resources()
             .compose_thread_seed_with_policy(&db, &job_id, now, policy, &observer)
