@@ -7339,6 +7339,13 @@ pub struct LearnedResourceEstimate {
 /// `None` as it always has. The number moves as a rollout trigger, as 137 and
 /// 151 did: without it no attached machine would run the corrected forecast.
 ///
+/// cairn/8424 does not move the number. A compile held behind a lane that
+/// runs alone is now described by its hold alone, both in a runner's
+/// placement diagnostic and in `describe_memory_short`, whenever the memory
+/// figures fit; neither printed a false shortfall any longer. Only rendered
+/// text changes; no frame, field or variant does, and an older peer sends
+/// and reads the same `MemoryAvailable`.
+///
 /// cairn/8386 does not move the number. Dropping an executor's launch broker
 /// now also removes the test-only root-helper fixture from its private
 /// directory, so test runs stop leaking `cairn-launch-*` directories. Only
@@ -15737,6 +15744,27 @@ mod room_tests {
         assert_eq!(fits(&room, &other), Ok(()));
     }
 
+    /// Behind a lane that runs alone, the shortfall's inequality is printed
+    /// only when it holds; otherwise the hold is the whole reason.
+    #[test]
+    fn a_memory_short_behind_a_lone_lane_never_prints_a_false_inequality() {
+        let hold = AloneHold {
+            request_id: "r1".into(),
+            reason: AloneReason::CommandSetsJobs,
+        };
+        assert_eq!(
+            describe_memory_short(63 * GIB, Some(64 * GIB), 0, &[], 2 * GIB, Some(&hold)),
+            hold.describe()
+        );
+        assert_eq!(
+            describe_memory_short(10 * GIB, None, 4 * GIB, &[], 8 * GIB, Some(&hold)),
+            format!(
+                "memory short: {}; owed 4.0 GiB + 8.0 GiB for this request > available 10.0 GiB",
+                hold.describe()
+            )
+        );
+    }
+
     #[test]
     fn the_drained_room_is_capacity_with_every_running_job_ended() {
         let mut room = idle();
@@ -17104,7 +17132,9 @@ impl OwingWork {
 ///
 /// A compile held behind a lane that runs alone says so first: `memory short:
 /// request r1 runs alone: ...; owed ...`, the request's figure then counting
-/// that lane's charge too.
+/// that lane's charge too. When the figures, that charge included, still fit
+/// what is available, the hold alone is the reason and only it is named: the
+/// inequality would be false.
 pub fn describe_memory_short(
     available_bytes: u64,
     total_bytes: Option<u64>,
@@ -17113,7 +17143,9 @@ pub fn describe_memory_short(
     floor_bytes: u64,
     alone_beside: Option<&AloneHold>,
 ) -> String {
+    let memory_short = owed_bytes.saturating_add(floor_bytes) > available_bytes;
     let mut out = match alone_beside {
+        Some(hold) if !memory_short => return hold.describe(),
         Some(hold) => format!(
             "memory short: {}; owed {} + {} for this request > available {}",
             hold.describe(),

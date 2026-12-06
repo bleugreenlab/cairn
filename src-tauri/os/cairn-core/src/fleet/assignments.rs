@@ -218,6 +218,13 @@ fn describe_room_short(short: &RoomShort, need: &Need, room: &AnnouncedRoom) -> 
             }
             parts.join("; ")
         }
+        // `fits` words a compile held behind a lane that runs alone as a
+        // memory shortfall whose floor counts that lane's charge; the hold,
+        // not the memory figures, is what the request waits on.
+        RoomShort::Memory(HostPressureCondition::MemoryAvailable {
+            alone_beside: Some(hold),
+            ..
+        }) => format!("its alone hold to clear ({})", hold.describe()),
         RoomShort::Memory(HostPressureCondition::MemoryAvailable {
             available_bytes,
             floor_bytes,
@@ -2910,7 +2917,8 @@ mod shared_grant_tests {
 mod room_short_tests {
     use super::describe_room_short;
     use cairn_common::executor_protocol::{
-        fits, Allowance, AnnouncedRoom, CompileSlots, MemoryRoom, Need, RoomShort,
+        fits, Allowance, AloneHold, AloneReason, AloneRoom, AnnouncedRoom, CompileSlots,
+        MemoryRoom, Need, RoomShort,
     };
     use cairn_common::pipe_health::PipeFloorWork;
 
@@ -2994,5 +3002,27 @@ mod room_short_tests {
         room.test_cores = 3;
         // Of 12 committed, 3 are test phases a compile does not pay for.
         assert_eq!(describe(&room, &compile()), "8 unit(s), 5 of 14 free");
+    }
+
+    #[test]
+    fn a_lane_running_alone_is_named_not_a_memory_shortfall() {
+        let mut room = room();
+        room.alone = Some(AloneRoom {
+            hold: AloneHold {
+                request_id: "ab9af0a3".into(),
+                reason: AloneReason::CommandSetsJobs,
+            },
+            charge_bytes: 0,
+        });
+        let need = compile();
+        let short = fits(&room, &need).unwrap_err();
+        assert!(matches!(short, RoomShort::Memory(_)));
+        let words = describe_room_short(&short, &need, &room);
+        assert_eq!(
+            words,
+            "its alone hold to clear (request ab9af0a3 runs alone: it sets its own build jobs, \
+             which nothing priced; compile-class work waits until it ends)"
+        );
+        assert!(!words.contains("of memory"));
     }
 }
