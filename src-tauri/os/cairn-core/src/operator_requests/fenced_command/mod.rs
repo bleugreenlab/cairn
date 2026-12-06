@@ -102,11 +102,6 @@ impl OperatorAct {
 /// still read every byte of it.
 const MAX_COMMAND_BYTES: usize = 16 * 1024;
 
-/// The one sentence of consequence the card adds to what its other lines say
-/// (the machine, the commit and `$TMPDIR` are on them already).
-pub(crate) const CONSEQUENCE: &str =
-    "Runs once as you; the agent wrote the code at this commit, which is not shown here.";
-
 /// The containment a `fenced_command` executor must prove: an agent process
 /// there is measured unable to read Cairn's operator credential.
 pub(crate) fn credential_floor_envelope() -> WorkloadEnvelope {
@@ -695,15 +690,40 @@ pub(crate) async fn facts(orch: &Orchestrator, target: Option<&str>) -> Result<A
     let scratch_head = scratch
         .as_ref()
         .and_then(|scratch| scratch.head_commit.clone());
-    let consequence = match &act.declaration {
-        Some(declared) => declared::card_consequence(&act, declared, &floor.name),
-        None => CONSEQUENCE.to_string(),
-    };
-    let document = FencedCommandFacts {
-        scratch: scratch.as_ref().map(|scratch| FencedCommandScratchFacts {
+    let document = card(
+        &act,
+        &floor,
+        scratch.as_ref().map(|scratch| FencedCommandScratchFacts {
             head: scratch.head_commit.clone(),
             bytes: scratch.head_bytes,
         }),
+    );
+    Ok(ActorFacts {
+        document: serde_json::to_value(document)
+            .map_err(|error| format!("fenced_command facts are unencodable: {error}"))?,
+        running_version: None,
+        main_commit: None,
+        candidate_commit: None,
+        base_commit: None,
+        policy_project_id: None,
+        drain: None,
+        fenced_command: Some(FencedCommandAcceptance {
+            act,
+            witness: floor.witness,
+            scratch_head,
+        }),
+    })
+}
+
+/// The card for `act` on `floor`. A raw command's card carries no consequence
+/// sentence: its command, machine and commit lines are the whole of it.
+fn card(
+    act: &FencedCommandAct,
+    floor: &ExecutorFloor,
+    scratch: Option<FencedCommandScratchFacts>,
+) -> FencedCommandFacts {
+    FencedCommandFacts {
+        scratch,
         executor: FencedCommandExecutorFacts {
             name: floor.name.clone(),
             os: floor.os.clone(),
@@ -726,24 +746,12 @@ pub(crate) async fn facts(orch: &Orchestrator, target: Option<&str>) -> Result<A
         sandbox: Some(crate::fleet::operator_act::OPERATOR_ACT_SANDBOX),
         timeout_ms: act.timeout_ms,
         node: act.node.clone(),
-        consequence,
+        consequence: act
+            .declaration
+            .as_ref()
+            .map(|declared| declared::card_consequence(act, declared, &floor.name)),
         declaration: act.declaration.clone(),
-    };
-    Ok(ActorFacts {
-        document: serde_json::to_value(document)
-            .map_err(|error| format!("fenced_command facts are unencodable: {error}"))?,
-        running_version: None,
-        main_commit: None,
-        candidate_commit: None,
-        base_commit: None,
-        policy_project_id: None,
-        drain: None,
-        fenced_command: Some(FencedCommandAcceptance {
-            act,
-            witness: floor.witness,
-            scratch_head,
-        }),
-    })
+    }
 }
 
 pub(crate) const SCRATCH_MOVED: &str = "the requesting node's $TMPDIR changed since this was accepted (a batch of that node wrote to it); nothing ran. Refresh the card and accept again to run what it holds now";
@@ -863,6 +871,34 @@ mod tests {
         let mut empty = accepted_act();
         empty.scratch_head = None;
         assert!(check_live(&empty, &live(&empty), None).is_ok());
+    }
+
+    /// A raw command's card says nothing beyond its command, machine and
+    /// commit; only a declared command's card carries a consequence sentence.
+    #[test]
+    fn only_a_declared_card_carries_a_consequence() {
+        let accepted = accepted_act();
+        let raw = card(&accepted.act, &live(&accepted), None);
+        assert_eq!(raw.consequence, None);
+        let encoded = serde_json::to_value(&raw).unwrap();
+        assert!(encoded.get("consequence").is_none(), "{encoded}");
+
+        let mut declared = accepted.act.clone();
+        declared.declaration = Some(cairn_common::requests::DeclaredAct {
+            name: "bump".into(),
+            label: "Bump the version".into(),
+            consequence: "Lands 1.2.4.".into(),
+            params: vec![],
+            defined_by_commit: "b".repeat(40),
+            declaration_digest: "e".repeat(64),
+            lands: None,
+            then: None,
+        });
+        let consequence = card(&declared, &live(&accepted), None).consequence.unwrap();
+        assert!(
+            consequence.starts_with("Lands 1.2.4. Runs agent/x's own `bump` once on mac"),
+            "{consequence}"
+        );
     }
 
     #[test]

@@ -347,8 +347,11 @@ pub struct FencedCommandFacts {
     pub sandbox: Option<crate::wire_vocabulary::ProcessSandboxMode>,
     pub timeout_ms: u64,
     pub node: String,
-    /// What the act can reach, in the operator's words.
-    pub consequence: String,
+    /// What a declared command does and can reach, in the operator's words.
+    /// Absent on a raw command. Facts stored before it was dropped from raw
+    /// cards still carry a sentence here, which the card does not show.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consequence: Option<String>,
     /// The declared command this card is, when it is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declaration: Option<DeclaredAct>,
