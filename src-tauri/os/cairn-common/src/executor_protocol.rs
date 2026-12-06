@@ -10628,6 +10628,12 @@ pub struct LearnedResourceEstimate {
 /// Windows operator-environment overlay names its element type. No frame,
 /// variant, field or serialized value changes.
 ///
+/// cairn/8320 does not move the number. The executor's launch broker creates
+/// its private socket directory under `/tmp` as before and, only when that is
+/// denied (a Landlock-fenced executor), under its own `$TMPDIR` instead. The
+/// socket path reaches only the executor's own children through their
+/// environment; no frame, variant, field or serialized value changes.
+///
 /// Version 190 (cairn/8244) gives a [`ProcessBatchItem`] a defaulted
 /// `environment` ([`ProcessEnvironment`]) and its outcome an
 /// `operatorEnvironment` naming the variables passed. The runner sets
