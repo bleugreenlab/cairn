@@ -379,3 +379,79 @@ fn planned_paths_parse_coordinates_and_resolve_exact_or_unique_suffix() {
         vec!["src/a.rs", "src/b.rs"]
     );
 }
+
+#[test]
+fn large_receipt_persists_with_cairn_settings_at_capacity() {
+    futures::executor::block_on(async {
+        use jj_lib::backend::CommitId;
+        use jj_lib::object_id::ObjectId;
+        use jj_lib::op_store::RefTarget;
+        use jj_lib::ref_name::RefName;
+        use jj_lib::repo::Repo;
+        let fixture = fixture().await;
+        fn bytes(path: &Path) -> u64 {
+            std::fs::read_dir(path)
+                .unwrap()
+                .map(|entry| {
+                    let path = entry.unwrap().path();
+                    if path.is_dir() {
+                        bytes(&path)
+                    } else {
+                        std::fs::metadata(path).unwrap().len()
+                    }
+                })
+                .sum()
+        }
+        let extras = fixture.dir.path().join(".jj/repo/store/extra");
+        for count in [300 * 65, 32_768] {
+            let extras_before = bytes(&extras);
+            let started = std::time::Instant::now();
+            let repo = crate::load_repo_at_head(fixture.dir.path()).await.unwrap();
+            let parent = repo
+                .store()
+                .get_commit(&CommitId::try_from_hex(&fixture.merge).unwrap())
+                .unwrap();
+            let expected = (1..=count)
+                .map(|n| CommitId::try_from_hex(format!("{n:040x}")).unwrap())
+                .collect::<Vec<_>>();
+            let mut tx = repo.start_transaction();
+            let commit = tx
+                .repo_mut()
+                .new_commit(vec![parent.id().clone()], parent.tree())
+                .set_description(format!("capacity {count}"))
+                .set_predecessors(expected.clone())
+                .write()
+                .await
+                .unwrap();
+            let id = commit.id().clone();
+            tx.repo_mut()
+                .set_local_bookmark_target(RefName::new("capacity"), RefTarget::normal(id.clone()));
+            tx.commit("persist capacity receipt").await.unwrap();
+            drop(commit);
+            drop(repo);
+            let reopened = crate::load_repo_at_head(fixture.dir.path()).await.unwrap();
+            assert_eq!(
+                reopened
+                    .store()
+                    .get_commit(&id)
+                    .unwrap()
+                    .store_commit()
+                    .predecessors,
+                expected
+            );
+            use jj_lib::stacked_table::{TableSegment, TableStore};
+            let table = TableStore::load(extras.clone(), 20).get_head().unwrap();
+            let encoded_extras = table.get_value(id.as_bytes()).unwrap().len();
+            eprintln!("receipt count={count} encoded_extras_bytes={encoded_extras}");
+            let encoded = git(fixture.dir.path(), &["cat-file", "-s", &id.hex()]);
+            eprintln!(
+                "receipt count={count} extra_table_bytes_delta={}",
+                bytes(&extras) - extras_before
+            );
+            eprintln!(
+                "receipt count={count} git_commit_bytes={encoded} construct_and_reopen={:?}",
+                started.elapsed()
+            );
+        }
+    });
+}
