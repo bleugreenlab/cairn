@@ -210,8 +210,11 @@ const REBUILDS_CHILDREN: &[HomeEntry] = &[
         "tree",
         "scripts/rebuild-lib.ts release tree",
         "devops",
-        Undecided {
-            issue: "cairn://p/cairn/7023",
+        Budget {
+            enforcer:
+                "a verified rebuild's pruneReleaseTarget (scripts/rebuild-lib.ts): cargo units \
+                       its build did not use go past 7 days, then oldest first above 20 GiB, \
+                       and the target resets above 32 GiB",
         },
     ),
     dir(
