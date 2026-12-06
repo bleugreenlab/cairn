@@ -118,6 +118,11 @@ async fn deliver(orch: &Orchestrator, verification: &str) -> Result<(), String> 
     if generation.job_id.is_empty() {
         return Ok(());
     }
+    // Cancelled because its generation ended: the agent was stopped or gave
+    // up, and has nothing to do with the news but be woken by it.
+    if row.outcome == crate::orchestrator::inference_verify::CANCELLED && !generation.is_open() {
+        return Ok(());
+    }
     let run = crate::orchestrator::inference_run::run_of_verification(&orch.db.local, &row).await?;
     let content = notice(&row, &generation, run);
     let owning = crate::execution::routing::owning_db_for_job(&orch.db, &generation.job_id)

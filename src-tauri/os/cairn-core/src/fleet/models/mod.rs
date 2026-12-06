@@ -1104,7 +1104,26 @@ pub enum PinTarget {
 pub const NOTHING_PINNED: &str = "nothing it names is pinned";
 
 fn pinned_by(model: &str, holder: &str) -> String {
-    format!("{model} is pinned by {holder}; only they can release it, or revoke it explicitly")
+    match verification_holding(holder) {
+        Some(verification) => held_by_verification(model, verification),
+        None => format!(
+            "{model} is pinned by {holder}; only they can release it, or revoke it explicitly"
+        ),
+    }
+}
+
+/// The verification a pin's holder is, when a verification holds it.
+fn verification_holding(holder: &str) -> Option<&str> {
+    holder.strip_prefix("verify:")
+}
+
+/// Why a running verification's pin is not released, revoked or stopped on
+/// its own: the verification would keep its pool claimed and go on measuring a
+/// deployment taken from under it. Cancelling it ends both.
+fn held_by_verification(model: &str, verification: &str) -> String {
+    format!(
+        "{model} is held by verification {verification} while it runs; its pin is not released, revoked or stopped on its own, since the verification would keep the pool. Cancel the verification instead, which unloads its deployment and frees the pool: write({{changes:[{{target:\"cairn://inference/verifications/{verification}\",mode:\"patch\",payload:{{action:\"cancel\"}}}}]}})"
+    )
 }
 
 /// Pin a model for `holder`: a standing lease that acquires it if it is
@@ -1273,28 +1292,37 @@ pub async fn release_with(
     let inventory = load_inventory(db).await?;
     let (_, catalog) = catalog_now(db, &inventory, host).await?;
     let pins = store::load_pins(db).await?;
+    // A deployment placement may no longer start (an ended generation's
+    // draft) has no pool in the catalog while it is still resident on one.
+    let on_pool = |id: &DeploymentId, pool: &PoolKey| {
+        catalog.get(id).and_then(|a| a.pool.as_ref()) == Some(pool)
+            || book
+                .state
+                .residents
+                .get(id)
+                .is_some_and(|r| &r.pool == pool)
+    };
     let matching: Vec<(&DeploymentId, &StoredPin)> = pins
         .iter()
         .filter(|(id, stored)| match &target {
             PinTarget::Deployment(wanted) => *id == wanted,
             PinTarget::Model { name, pool } => {
                 stored.model.eq_ignore_ascii_case(name)
-                    && pool.as_ref().is_none_or(|pool| {
-                        catalog.get(*id).and_then(|a| a.pool.as_ref()) == Some(pool)
-                    })
+                    && pool.as_ref().is_none_or(|pool| on_pool(*id, pool))
             }
-            PinTarget::Pool(pool) => {
-                catalog.get(*id).and_then(|a| a.pool.as_ref()) == Some(pool)
-                    || book
-                        .state
-                        .residents
-                        .get(*id)
-                        .is_some_and(|r| &r.pool == pool)
-            }
+            PinTarget::Pool(pool) => on_pool(*id, pool),
         })
         .collect();
     if matching.is_empty() {
         return Err(NOTHING_PINNED.to_string());
+    }
+    // Not even a revocation takes a running verification's pin: that is its
+    // cancel's to do.
+    if let Some((_, stored)) = matching
+        .iter()
+        .find(|(_, s)| s.pin.holder != holder && verification_holding(&s.pin.holder).is_some())
+    {
+        return Err(pinned_by(&stored.model, &stored.pin.holder));
     }
     if !revoke {
         if let Some((_, stored)) = matching.iter().find(|(_, s)| s.pin.holder != holder) {
@@ -1539,10 +1567,16 @@ pub async fn by_hand(
         ));
     }
     if let Some(stored) = store::load_pins(db).await?.get(&id) {
-        return Err(format!(
-            "Cairn did not stop {id}: {} is pinned by {}; release or revoke the pin first",
-            stored.model, stored.pin.holder
-        ));
+        return Err(match verification_holding(&stored.pin.holder) {
+            Some(verification) => format!(
+                "Cairn did not stop {id}: {}",
+                held_by_verification(&stored.model, verification)
+            ),
+            None => format!(
+                "Cairn did not stop {id}: {} is pinned by {}; release or revoke the pin first",
+                stored.model, stored.pin.holder
+            ),
+        });
     }
     let phases = deployment_phases(db).await?;
     let occupies = phases.get(&id).is_some_and(Phase::reserves);

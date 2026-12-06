@@ -504,10 +504,29 @@ pub(crate) async fn end(
     Ok(row)
 }
 
-/// What follows a generation's ending, whatever ended it: its agent's
-/// questions are withdrawn, Settings and the catalog are told, and a run
-/// waiting on it moves on (loads what it verified, or fails with its why).
-pub(crate) async fn ended_here(orch: &Orchestrator, row: &GenerationRow) {
+/// What follows a generation's ending, whatever ended it: a verification of
+/// its draft still running is cancelled (a draft that ended unverified can no
+/// longer be saved, so it would only hold the pool), its agent's questions are
+/// withdrawn, Settings and the catalog are told, and a run waiting on it moves
+/// on (loads what it verified, or fails with its why).
+pub async fn ended_here(orch: &Orchestrator, row: &GenerationRow) {
+    if row.state != VERIFIED {
+        if let Some(verification) = row.verification_id.as_deref() {
+            let reason = format!("its generation {} ended {}", row.id, row.state);
+            if let Err(error) = crate::orchestrator::inference_verify::cancel_if_running(
+                orch,
+                verification,
+                &reason,
+            )
+            .await
+            {
+                log::warn!(
+                    "inference: cancelling generation {}'s verification {verification} failed: {error}",
+                    row.id
+                );
+            }
+        }
+    }
     if !row.job_id.is_empty() {
         withdraw_questions(orch, &row.job_id).await;
     }

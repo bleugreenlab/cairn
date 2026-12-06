@@ -288,7 +288,11 @@ struct SearchFields {
 pub struct SearchIndex {
     index: Index,
     reader: IndexReader,
-    writer: Mutex<IndexWriter<TantivyDocument>>,
+    /// Opened by the first write (see [`SearchIndex::with_writer`]): a writer
+    /// takes the directory's `.tantivy-writer.lock`, reserves its memory
+    /// budget and spawns indexing and merge threads, which an index that is
+    /// only ever read never needs.
+    writer: Mutex<Option<IndexWriter<TantivyDocument>>>,
     // Serialize source reads through commit and acknowledgement: a stale
     // snapshot must never overwrite a newer, already-acknowledged outbox drain.
     operation_gate: tokio::sync::Mutex<()>,
@@ -357,12 +361,11 @@ impl SearchIndex {
             .reader_builder()
             .reload_policy(ReloadPolicy::Manual)
             .try_into()?;
-        let writer = open_writer_with_retry(&index)?;
 
         Ok(Self {
             index,
             reader,
-            writer: Mutex::new(writer),
+            writer: Mutex::new(None),
             operation_gate: tokio::sync::Mutex::new(()),
             fields,
             needs_rebuild: AtomicBool::new(needs_rebuild),
@@ -374,6 +377,24 @@ impl SearchIndex {
 
     pub fn needs_rebuild(&self) -> bool {
         self.needs_rebuild.load(Ordering::SeqCst)
+    }
+
+    /// Run `write` against the index writer, opening it on first use. Only
+    /// the paths that change the index come through here, so an index that is
+    /// only searched never holds the directory's writer lock.
+    fn with_writer<R>(
+        &self,
+        write: impl FnOnce(&mut IndexWriter<TantivyDocument>) -> DbResult<R>,
+    ) -> DbResult<R> {
+        let mut slot = self
+            .writer
+            .lock()
+            .map_err(|error| DbError::Search(format!("search writer lock poisoned: {error}")))?;
+        let writer = match &mut *slot {
+            Some(writer) => writer,
+            empty => empty.insert(open_writer_with_retry(&self.index)?),
+        };
+        write(writer)
     }
 
     /// Register the reader of thread databases. The first registration wins.
@@ -485,10 +506,7 @@ impl SearchIndex {
         let mut indexed_count = 0;
         let mut rows = Vec::new();
         let mut pending = Vec::with_capacity(parts.len());
-        {
-            let mut writer = self.writer.lock().map_err(|error| {
-                DbError::Search(format!("search writer lock poisoned: {error}"))
-            })?;
+        self.with_writer(|writer| {
             writer.delete_all_documents()?;
             for part in parts {
                 indexed_count += part.documents.len();
@@ -501,7 +519,8 @@ impl SearchIndex {
                 pending.push(part.pending_outbox_ids);
             }
             writer.commit()?;
-        }
+            Ok(())
+        })?;
         self.reader.reload()?;
         documents::rewrite_all(metadata, rows).await?;
         Ok((indexed_count, pending))
@@ -722,11 +741,7 @@ impl SearchIndex {
         let retags = issue_subtree_threads(db, retagged_issues).await?;
 
         let mut changes = Vec::with_capacity(actions.len());
-        {
-            let mut writer = self.writer.lock().map_err(|error| {
-                DbError::Search(format!("search writer lock poisoned: {error}"))
-            })?;
-
+        self.with_writer(|writer| {
             for action in actions {
                 match action {
                     Action::DeleteJobEvents(job_id) => {
@@ -751,7 +766,8 @@ impl SearchIndex {
             }
 
             writer.commit()?;
-        }
+            Ok(())
+        })?;
 
         self.reader.reload()?;
         if !retags.is_empty() {
@@ -878,10 +894,7 @@ impl SearchIndex {
             return Ok(Vec::new());
         }
         let mut changes = Vec::with_capacity(retagged.len());
-        {
-            let mut writer = self.writer.lock().map_err(|error| {
-                DbError::Search(format!("search writer lock poisoned: {error}"))
-            })?;
+        self.with_writer(|writer| {
             for document in retagged {
                 let key = source_key(&document.content_type, &document.source_id);
                 writer.delete_term(Term::from_field_text(self.fields.source_key, &key));
@@ -892,7 +905,8 @@ impl SearchIndex {
                 writer.add_document(self.tantivy_document(document))?;
             }
             writer.commit()?;
-        }
+            Ok(())
+        })?;
         self.reader.reload()?;
         Ok(changes)
     }
@@ -2790,6 +2804,44 @@ mod tests {
             assert!(fixture.index.rebuild(&fixture.db).await.is_err());
             assert_eq!(found(&fixture.index), before);
         }
+    }
+
+    #[tokio::test]
+    async fn the_writer_opens_on_the_first_write_not_on_open() {
+        let db_dir = tempfile::tempdir().unwrap();
+        let index_dir = tempfile::tempdir().unwrap();
+        let lock = index_dir.path().join(".tantivy-writer.lock");
+        let db = LocalDb::open_migrated_for_test(db_dir.path().join("lazy.db"))
+            .await
+            .unwrap();
+        db.execute_script(
+            "INSERT INTO workspaces (id,name,created_at,updated_at) VALUES ('w','W',1,1);
+             INSERT INTO projects (id,workspace_id,name,key,repo_path,created_at,updated_at)
+               VALUES ('p','w','P','prj','/tmp/p',1,1);
+             INSERT INTO issues (id,project_id,number,title,status,attention,created_at,updated_at)
+               VALUES ('i','p',1,'Lazy writer probe','active','none',1,1);",
+        )
+        .await
+        .unwrap();
+
+        let index = SearchIndex::open_or_create(index_dir.path()).unwrap();
+        index.prepare().await.unwrap();
+        assert!(index.needs_rebuild());
+        assert!(index.search("probe", None).unwrap().is_empty());
+        assert!(index
+            .document_metadata(&["issue:i".to_string()])
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(!lock.exists(), "reads must not open the writer");
+
+        assert_eq!(index.rebuild(&db).await.unwrap(), 1);
+        assert!(lock.exists(), "the first write opens the writer");
+        let hits = index.search("probe", None).unwrap();
+        assert_eq!(
+            hits.iter().map(|hit| hit.id.as_str()).collect::<Vec<_>>(),
+            ["i"]
+        );
     }
 
     #[test]

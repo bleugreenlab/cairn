@@ -852,7 +852,7 @@ pub use launch::{
     issue_uri, launch, reconcile_starting, LaunchedGeneration, LAUNCH_FAILED, RECIPE, STARTING,
 };
 pub use lifecycle::{
-    after_job_ended, after_operator_stop, finalize_generation, issue_resolved,
+    after_job_ended, after_operator_stop, ended_here, finalize_generation, issue_resolved,
     verification_settled, withdraw_questions, RETIRED_WORKFLOW,
 };
 pub use lifecycle::{

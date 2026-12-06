@@ -2582,6 +2582,9 @@ fn sample_resource(kind: cairn_uri::ResourceKind, mode: ChangeMode) -> CairnReso
         K::InferenceGeneration => "cairn://inference/generations/g1",
         K::InferenceRuns => "cairn://inference/runs",
         K::InferenceRun => "cairn://inference/runs/7",
+        K::InferenceVerification => {
+            "cairn://inference/verifications/4f0c1a2b-0000-4000-8000-000000000001"
+        }
         K::ProjectAttachment => "cairn://p/cairn/4647/attachments/1",
         K::ProjectImage => "cairn://p/cairn/4647/images/1",
         K::ProjectEventEndpoints => "cairn://p/cairn/events/endpoints",

@@ -1034,10 +1034,12 @@ async fn begin(
 }
 
 /// Cancel run `id` for `by`: its generation's agent is stopped and the
-/// generation ends cancelled, a request still waiting is cancelled, and the
-/// run ends `cancelled`. A request already answered ready has nothing left to
-/// cancel: what it loaded stays under placement's ordinary rules, as any
-/// load's does, and unloading it is its own act.
+/// generation ends cancelled, a verification it started that is still running
+/// is cancelled (its deployment unloaded and its pool freed), a request still
+/// waiting is cancelled, and the run ends `cancelled`. A request already
+/// answered ready has nothing left to cancel: what it loaded stays under
+/// placement's ordinary rules, as any load's does, and unloading it is its
+/// own act.
 pub async fn cancel(orch: &Orchestrator, id: i64, by: &str) -> Result<String, String> {
     let db = &orch.db.local;
     let run = get_run(db, id)
@@ -1050,6 +1052,16 @@ pub async fn cancel(orch: &Orchestrator, id: i64, by: &str) -> Result<String, St
     if let Some(generation) = facts.generation.as_ref().filter(|g| g.is_open()) {
         if let Err(error) = generate::cancel(orch, &generation.id).await {
             log::warn!("inference: cancelling run {id}'s generation failed: {error}");
+        }
+    }
+    // Ending the generation cancels its verification; this covers one the
+    // generation's ending did not reach.
+    if let Some(verification) = run.verification_id.as_deref() {
+        let reason = format!("its run {id} was cancelled by {by}");
+        if let Err(error) =
+            super::inference_verify::cancel_if_running(orch, verification, &reason).await
+        {
+            log::warn!("inference: cancelling run {id}'s verification failed: {error}");
         }
     }
     if let Some((request, _)) = facts

@@ -675,6 +675,43 @@ pub(super) async fn dispatch(
                 .map(Some)
                 .map_err(fail)
         }
+        (CairnResource::InferenceVerification { id }, ChangeMode::Patch) => {
+            match item
+                .payload
+                .as_ref()
+                .and_then(|payload| payload_str(payload, "action", &[]))
+            {
+                Some("cancel") => {}
+                _ => return Err(fail("payload.action must be \"cancel\"".into())),
+            }
+            if dry_run {
+                return Ok(Some(format!("Would cancel verification {id}")));
+            }
+            let by = actor(orch, request, None).await;
+            let row = inference_verify::load_verification(&orch.db.local, id)
+                .await
+                .map_err(fail)?
+                .ok_or_else(|| {
+                    fail(format!(
+                        "there is no verification {id}; cairn://inference/verifications lists them"
+                    ))
+                })?;
+            if !inference_verify::may_cancel(&orch.db.local, &row, &by)
+                .await
+                .map_err(fail)?
+            {
+                return Err(fail(format!(
+                    "verification {id} was requested by {}; only they, the requester of the run or generation it verifies for, or the operator may cancel it",
+                    row.requested_by
+                )));
+            }
+            let live = inference_verify::Live::new(orch.clone()).map_err(fail)?;
+            let said =
+                inference_verify::cancel(&orch.db.local, &live, id, &format!("cancelled by {by}"))
+                    .await
+                    .map_err(fail)?;
+            Ok(Some(said))
+        }
         (CairnResource::InferenceRequests, ChangeMode::Patch) => {
             let payload = item
                 .payload
@@ -958,10 +995,7 @@ pub(super) async fn dispatch(
                 generation::record_outcome(&orch.db.local, &agent.job_id, id, outcome)
                     .await
                     .map_err(fail)?;
-            generation::withdraw_questions(orch, &ended.job_id).await;
-            refresh_offers(orch);
-            orch.notifier.emit_change("inference_generations");
-            cairn_core::internal::orchestrator::inference_run::spawn_reconcile(orch);
+            generation::ended_here(orch, &ended).await;
             *applied_data =
                 Some(serde_json::json!({ "generation": ended.id, "state": ended.state }));
             Ok(Some(said))

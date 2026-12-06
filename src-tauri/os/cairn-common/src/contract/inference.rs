@@ -357,12 +357,20 @@ pub(crate) const INFERENCE_VERIFICATION_CONTRACT: ResourceContract = ResourceCon
     kind: ResourceKind::InferenceVerification,
     uri_template: "cairn://inference/verifications/{id}",
     name: "Inference verification",
-    description: "One verification: its profile, pool and machines, who asked, when it started and finished, the stage it reached, its outcome and reason, and everything it measured.",
+    description: "One verification: its profile, pool and machines, who asked, when it started and finished, the stage it reached, its outcome (running, passed, failed or cancelled) and reason, and everything it measured. A running verification holds its pool: its deployment is pinned for it, so its deployment cannot be stopped and the pin cannot be released or revoked on their own. A patch with action cancel, by whoever requested it, the requester of the run or generation it verifies for, or the operator, ends it cancelled with the reason, unloads its deployment (aborting a weight download in progress) and frees its pool at once. Cancelling the run or generation that started it does the same.",
     read_projections: &[FORMAT_JSON],
     related: INFERENCE_BACK,
     cross_actions: NO_CROSS_ACTIONS,
-    mutations: NO_MUTATIONS,
+    mutations: &[MutationSpec {
+        mode: ChangeMode::Patch,
+        required: &[VERIFICATION_ACTION],
+        optional: &[],
+        label: "cancel the running verification and free its pool",
+        example: r#"write({changes:[{target:"cairn://inference/verifications/ID",mode:"patch",payload:{action:"cancel"}}]})"#,
+    }],
 };
+
+const VERIFICATION_ACTION: KeySpec = KeySpec::new("action", KeyType::Str, "cancel");
 
 pub(crate) const INFERENCE_MODEL_FILES_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::InferenceModelFiles,
@@ -494,7 +502,7 @@ pub(crate) const INFERENCE_RUN_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::InferenceRun,
     uri_template: "cairn://inference/runs/{id}",
     name: "Inference run",
-    description: "One run of a model on a pool: its stage, read from the generation, its profile, verification, deployment and request it links (never stored), what that stage waits on, and how it ended. Ready means its ordinary deployment is healthy under its request, not merely that a verification passed. A patch with action cancel stops its generation's agent and ends the generation, cancels a request still waiting, and ends the run cancelled; what a ready request loaded stays loaded under placement's ordinary rules.",
+    description: "One run of a model on a pool: its stage, read from the generation, its profile, verification, deployment and request it links (never stored), what that stage waits on, and how it ended. Ready means its ordinary deployment is healthy under its request, not merely that a verification passed. A patch with action cancel stops its generation's agent and ends the generation, cancels a verification it started that is still running (unloading its deployment and freeing its pool), cancels a request still waiting, and ends the run cancelled; what a ready request loaded stays loaded under placement's ordinary rules.",
     read_projections: &[FORMAT_JSON],
     related: INFERENCE_BACK,
     cross_actions: NO_CROSS_ACTIONS,

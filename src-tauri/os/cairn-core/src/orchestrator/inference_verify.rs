@@ -44,6 +44,15 @@
 //!
 //! A verification left running when the orch stops is failed at the next boot
 //! with "orch restarted", and its deployment is unloaded.
+//!
+//! A running verification can be cancelled ([`cancel`]): by its requester, its
+//! generation's requester or the operator on its own resource, and by Cairn
+//! whenever the run or generation that started it ends without keeping its
+//! draft. Cancelling ends its row `cancelled` with the reason and unloads its
+//! deployment at once (the pin revoked and its stop sent, which aborts a start
+//! still fetching weights), so the pool is free for the next verification as
+//! soon as the call returns. The background task notices at its next poll and
+//! stops without writing anything further.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -367,7 +376,7 @@ pub async fn load_verifications(db: &LocalDb) -> Result<Vec<VerificationRow>, St
 
 async fn set_stage(db: &LocalDb, id: &str, stage: Stage) -> Result<(), String> {
     db.execute(
-        "UPDATE inference_verifications SET stage = ?2 WHERE id = ?1",
+        "UPDATE inference_verifications SET stage = ?2 WHERE id = ?1 AND outcome = 'running'",
         params![id, stage.as_str()],
     )
     .await
@@ -375,22 +384,42 @@ async fn set_stage(db: &LocalDb, id: &str, stage: Stage) -> Result<(), String> {
     .map_err(|error| format!("write inference_verifications: {error}"))
 }
 
+/// Store verification `id`'s outcome unless it already ended (a cancel got
+/// there first); whether this stored it.
 async fn finish(
     db: &LocalDb,
     id: &str,
     passed: bool,
     reason: Option<String>,
     at: i64,
-) -> Result<(), String> {
+) -> Result<bool, String> {
+    end_as(db, id, if passed { "passed" } else { "failed" }, reason, at).await
+}
+
+async fn end_as(
+    db: &LocalDb,
+    id: &str,
+    outcome: &str,
+    reason: Option<String>,
+    at: i64,
+) -> Result<bool, String> {
     db.execute(
         "UPDATE inference_verifications SET outcome = ?2, reason = ?3, finished_at = ?4,
                 stage = CASE WHEN ?2 = 'passed' THEN 'done' ELSE stage END
-          WHERE id = ?1",
-        params![id, if passed { "passed" } else { "failed" }, reason, at],
+          WHERE id = ?1 AND outcome = 'running'",
+        params![id, outcome, reason, at],
     )
     .await
-    .map(|_| ())
+    .map(|changed| changed > 0)
     .map_err(|error| format!("write inference_verifications: {error}"))
+}
+
+/// Whether verification `id` is still running: nothing has ended or
+/// cancelled it.
+async fn still_running(db: &LocalDb, id: &str) -> Result<bool, String> {
+    Ok(load_verification(db, id)
+        .await?
+        .is_some_and(|row| row.outcome == "running"))
 }
 
 /// The context a verification records for `profile`, whose endpoint reported
@@ -441,7 +470,7 @@ async fn record(db: &LocalDb, id: &str, m: &Measured) -> Result<(), String> {
                 kv_tokens = ?5, ttft_ms = ?6, decode_tps = ?7, prefill_tps = ?8, embed_tps = ?9,
                 engine_version = ?10, footprint_source = ?11, endpoint_max_tokens = ?12,
                 timing_json = ?13, decide_ms = ?14
-          WHERE id = ?1",
+          WHERE id = ?1 AND outcome = 'running'",
         params![
             id,
             m.load_ms.map(|v| v as i64),
@@ -901,6 +930,9 @@ async fn remove_deployment(db: &LocalDb, id: &DeploymentId) {
 pub enum Outcome {
     Passed,
     Failed(String),
+    /// It was cancelled while it ran, for this reason; [`cancel`] stored and
+    /// settled it, and nothing after it in the same sequence runs.
+    Cancelled(String),
     /// It failed because the context did not fit; the profile was clamped and
     /// should be verified again.
     Clamped {
@@ -916,11 +948,14 @@ async fn phase(db: &LocalDb, deployment: &DeploymentId) -> Result<Option<Phase>,
         .map(|row| row.phase.clone()))
 }
 
+/// Poll `deployment`'s phase until `done`, the bound passes, or, with
+/// `while_running`, that verification stops running (it was cancelled).
 async fn wait_for(
     db: &LocalDb,
     act: &dyn Act,
     deployment: &DeploymentId,
     bound_secs: u64,
+    while_running: Option<&str>,
     done: impl Fn(&Phase) -> bool,
 ) -> Result<Option<Phase>, String> {
     let deadline = act.now_ms() + bound_secs as i64 * 1_000;
@@ -931,6 +966,11 @@ async fn wait_for(
         }
         if act.now_ms() >= deadline {
             return Ok(current);
+        }
+        if let Some(id) = while_running {
+            if !still_running(db, id).await? {
+                return Ok(current);
+            }
         }
         act.sleep(POLL_MS).await;
     }
@@ -946,9 +986,14 @@ async fn release(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Vec<String> {
     {
         problems.push(why);
     }
-    let _ = wait_for(db, act, &plan.deployment, STOP_REPORT_BOUND_SECS, |p| {
-        !p.reserves()
-    })
+    let _ = wait_for(
+        db,
+        act,
+        &plan.deployment,
+        STOP_REPORT_BOUND_SECS,
+        None,
+        |p| !p.reserves(),
+    )
     .await;
     problems
 }
@@ -1008,7 +1053,7 @@ async fn hand_over(
         if let Err(why) = act.unload(deployment.to_string(), holder(id)).await {
             problems.push(why);
         }
-        let _ = wait_for(db, act, deployment, STOP_REPORT_BOUND_SECS, |p| {
+        let _ = wait_for(db, act, deployment, STOP_REPORT_BOUND_SECS, None, |p| {
             !p.reserves()
         })
         .await;
@@ -1078,12 +1123,18 @@ pub async fn run(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Result<Outcome,
         .await?
         .contains_key(plan.profile.as_str())
         || super::inference_reverify::approved_candidate(db, plan.profile.as_str()).await?;
-    let trial = load_verification(db, &plan.id)
-        .await?
-        .is_some_and(|row| row.generation_id.is_some());
+    let Some(claimed) = load_verification(db, &plan.id).await? else {
+        return Err(format!("verification {} is gone", plan.id));
+    };
+    if claimed.outcome != "running" {
+        return Ok(cancelled(db, act, plan).await);
+    }
+    let trial = claimed.generation_id.is_some();
     set_stage(db, &plan.id, Stage::Start).await?;
     if let Err(why) = act.pin(plan.deployment.to_string(), holder(&plan.id)).await {
-        finish(db, &plan.id, false, Some(why.clone()), act.now_ms()).await?;
+        if !finish(db, &plan.id, false, Some(why.clone()), act.now_ms()).await? {
+            return Ok(cancelled(db, act, plan).await);
+        }
         if plan.run.is_some() && plan.created_deployment {
             remove_deployment(db, &plan.deployment).await;
         }
@@ -1092,6 +1143,12 @@ pub async fn run(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Result<Outcome,
         return Ok(Outcome::Failed(why));
     }
     let mut measured = measure(db, act, plan).await;
+    // A cancel ended it while it measured: whatever measuring came to (most
+    // often a load that stopped answering because the cancel stopped it) is
+    // not its outcome.
+    if !still_running(db, &plan.id).await? {
+        return Ok(cancelled(db, act, plan).await);
+    }
     if generated {
         if let Ok(m) = &measured {
             if let Some(kv) = m.kv.filter(|kv| m.context.is_some_and(|c| c > *kv)) {
@@ -1140,14 +1197,17 @@ pub async fn run(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Result<Outcome,
         (Some(reason), false) => Some(format!("{reason}; afterwards: {}", problems.join("; "))),
         (None, false) => Some(format!("passed; afterwards: {}", problems.join("; "))),
     };
-    finish(
+    if !finish(
         db,
         &plan.id,
         outcome == Outcome::Passed,
         reason.clone(),
         act.now_ms(),
     )
-    .await?;
+    .await?
+    {
+        return Ok(cancelled(db, act, plan).await);
+    }
     act.settled(plan.id.clone()).await;
     match keeping {
         Some(requester) if outcome == Outcome::Passed => {
@@ -1171,6 +1231,114 @@ pub async fn run(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Result<Outcome,
     }
     act.runs_changed().await;
     Ok(outcome)
+}
+
+/// The task's side of a cancel [`cancel`] already stored and unloaded: unload
+/// again (which changes nothing unless the task pinned its deployment after
+/// the cancel unloaded it) and wait for the stop, then remove the deployment
+/// record its claim wrote for a run and settle it, as a failure is settled.
+/// Settling after the stop is what lets an ended generation's draft be
+/// removed, which is refused while its engine still occupies the machines.
+async fn cancelled(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Outcome {
+    let _ = release(db, act, plan).await;
+    if plan.run.is_some() && plan.created_deployment {
+        remove_deployment(db, &plan.deployment).await;
+    }
+    act.settled(plan.id.clone()).await;
+    act.runs_changed().await;
+    let reason = load_verification(db, &plan.id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|row| row.reason)
+        .unwrap_or_else(|| CANCELLED.to_string());
+    Outcome::Cancelled(reason)
+}
+
+/// Cancel running verification `id` for `reason`: end it `cancelled` and
+/// unload its deployment (its pin revoked, a request waiting on it cancelled,
+/// and its stop sent, which aborts a start still fetching weights), so its
+/// pool takes another verification as soon as this returns. Its background
+/// task notices at its next poll, waits for the stop and settles it
+/// ([`cancelled`]). A verification that already ended is refused, naming how.
+pub async fn cancel(db: &LocalDb, act: &dyn Act, id: &str, reason: &str) -> Result<String, String> {
+    let row = load_verification(db, id).await?.ok_or_else(|| {
+        format!("there is no verification {id}; cairn://inference/verifications lists them")
+    })?;
+    if !end_as(db, id, CANCELLED, Some(reason.to_string()), act.now_ms()).await? {
+        let ended = load_verification(db, id)
+            .await?
+            .map_or(row.outcome, |row| row.outcome);
+        return Err(format!(
+            "verification {id} already ended {ended}; there is nothing to cancel"
+        ));
+    }
+    let mut problems = Vec::new();
+    if let Err(why) = act.unload(row.deployment.clone(), holder(id)).await {
+        // Nothing was pinned, waiting or running: it was cancelled before
+        // placement acted on it.
+        if phase(db, &DeploymentId::from(row.deployment.as_str()))
+            .await?
+            .is_some_and(|phase| phase.reserves())
+        {
+            problems.push(why);
+        }
+    }
+    add_afterwards(db, id, Some(reason.to_string()), &problems).await?;
+    act.runs_changed().await;
+    let mut said = format!(
+        "Cancelled verification {id} of profile {} on pool {}: {reason}. Its deployment {} is unloaded (its pin revoked and its stop sent, which ends a weight download in progress), so pool {} is free for another verification.",
+        row.profile, row.pool, row.deployment, row.pool
+    );
+    if !problems.is_empty() {
+        said.push_str(&format!(" Unloading it said: {}", problems.join("; ")));
+    }
+    Ok(said)
+}
+
+/// The outcome a cancelled verification is stored with.
+pub const CANCELLED: &str = "cancelled";
+
+/// Whether `actor` may cancel verification `row`: whoever requested it, the
+/// agent bound to the generation whose draft it verifies, whoever requested
+/// the run that started that generation, or the operator.
+pub async fn may_cancel(db: &LocalDb, row: &VerificationRow, actor: &str) -> Result<bool, String> {
+    if actor == super::inference_overview::OPERATOR || actor == row.requested_by {
+        return Ok(true);
+    }
+    if let Some(generation) = row.generation_id.as_deref() {
+        if super::inference_generate::get_generation(db, generation)
+            .await?
+            .is_some_and(|generation| generation.node_uri == actor)
+        {
+            return Ok(true);
+        }
+    }
+    let Some(run) = super::inference_run::run_of_verification(db, row).await? else {
+        return Ok(false);
+    };
+    Ok(super::inference_run::get_run(db, run)
+        .await?
+        .is_some_and(|run| run.requested_by == actor))
+}
+
+/// [`cancel`] verification `id` if it is still running, from a path that ends
+/// what started it; `None` when it had already ended.
+pub async fn cancel_if_running(
+    orch: &super::Orchestrator,
+    id: &str,
+    reason: &str,
+) -> Result<Option<String>, String> {
+    if !still_running(&orch.db.local, id).await? {
+        return Ok(None);
+    }
+    let live = Live::new(orch.clone())?;
+    match cancel(&orch.db.local, &live, id, reason).await {
+        Ok(said) => Ok(Some(said)),
+        // It ended on its own between the read and the cancel.
+        Err(_) if !still_running(&orch.db.local, id).await? => Ok(None),
+        Err(why) => Err(why),
+    }
 }
 
 async fn set_digest(db: &LocalDb, id: &str, digest: &str) -> Result<(), String> {
@@ -1222,6 +1390,7 @@ async fn measure(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Result<Measured
         act,
         &plan.deployment,
         START_REPORT_BOUND_SECS,
+        Some(&plan.id),
         |p| match p {
             Phase::Healthy { since_ms, .. } => *since_ms >= started,
             Phase::Failed { at_ms, .. } => *at_ms >= started,
@@ -1282,7 +1451,10 @@ async fn measure(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Result<Measured
                 .as_ref()
                 .and(load.footprint_source.or(Some(FootprintSource::GpuReading)));
         }
-        if measured.footprint.is_some() || act.now_ms() >= footprint_by {
+        if measured.footprint.is_some()
+            || act.now_ms() >= footprint_by
+            || !still_running(db, &plan.id).await?
+        {
             break;
         }
         act.sleep(POLL_MS).await;
@@ -1363,14 +1535,17 @@ pub async fn recover(db: &LocalDb, act: &dyn Act) -> Result<Vec<String>, String>
         rows.iter().filter(|row| row.outcome == "running").collect();
     let mut recovered = Vec::new();
     for row in &running {
-        finish(
+        if !finish(
             db,
             &row.id,
             false,
             Some("orch restarted".into()),
             act.now_ms(),
         )
-        .await?;
+        .await?
+        {
+            continue;
+        }
         let _ = act.unload(row.deployment.clone(), holder(&row.id)).await;
         if row.run_id.is_some() && row.created_deployment {
             remove_deployment(db, &DeploymentId::from(row.deployment.as_str())).await;
@@ -1526,6 +1701,9 @@ pub async fn verify_in_order(
             let outcome = run(db, act, &plan).await?;
             results.push((plan.id.clone(), outcome.clone()));
             match outcome {
+                // Cancelling one verification of a sequence cancels the
+                // sequence: whoever cancelled it wants the pool back.
+                Outcome::Cancelled(_) => return Ok(results),
                 Outcome::Clamped { .. } if clamps == 0 => clamps += 1,
                 Outcome::Passed if !all || plan.then_keep.is_some() => return Ok(results),
                 _ => break,
@@ -2028,11 +2206,20 @@ machines:
     }
 
     /// A world where placement acts at once, through the same stored phases
-    /// the act side writes: a pinned deployment comes up on placement's next
-    /// pass (the next sleep), an unloaded one stops.
+    /// and pins the act side writes: a pinned deployment comes up on
+    /// placement's next pass (the next sleep), an unloaded one stops and its
+    /// pin is gone.
     pub(crate) struct Fake<'a> {
         db: &'a LocalDb,
         pub(crate) calls: Mutex<Vec<String>>,
+        /// A pinned deployment's start never finishes (its weights are still
+        /// downloading), and the operator cancels its verification on the
+        /// first poll that finds it starting.
+        cancel_while_starting: Mutex<bool>,
+        /// The verification whose start is in progress, to be cancelled.
+        starting: Mutex<Option<String>>,
+        /// What that cancel answered.
+        cancel_said: Mutex<Option<Result<String, String>>>,
         /// The reasons the next loads fail with, in order.
         failures: Mutex<Vec<String>>,
         now: Mutex<i64>,
@@ -2061,6 +2248,9 @@ machines:
             Self {
                 db,
                 calls: Mutex::default(),
+                cancel_while_starting: Mutex::default(),
+                starting: Mutex::default(),
+                cancel_said: Mutex::default(),
                 failures: Mutex::default(),
                 now: Mutex::new(1_000_000),
                 refuse_pin: Mutex::default(),
@@ -2089,6 +2279,30 @@ machines:
 
         fn calls(&self) -> Vec<String> {
             self.calls.lock().unwrap().clone()
+        }
+
+        /// Record `holder`'s pin on `deployment`, as placement's pin does.
+        async fn save_pin(&self, deployment: &str, holder: &str) {
+            let inventory = load_inventory(self.db).await.unwrap();
+            let model = inventory
+                .deployments
+                .get(&DeploymentId::from(deployment))
+                .and_then(|d| inventory.profiles.get(&d.profile))
+                .map(|profile| profile.model.name.clone())
+                .unwrap_or_default();
+            save_pin(
+                self.db,
+                &DeploymentId::from(deployment),
+                &StoredPin {
+                    model,
+                    pin: Pin {
+                        holder: holder.to_string(),
+                        at: self.now_ms(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
         }
 
         /// The deployment loads: healthy now, or failed with the next queued
@@ -2145,7 +2359,22 @@ machines:
                 if let Some(why) = self.refuse_pin.lock().unwrap().clone() {
                     return Err(why);
                 }
-                *self.pending.lock().unwrap() = Some(deployment);
+                self.save_pin(&deployment, &holder).await;
+                if *self.cancel_while_starting.lock().unwrap() {
+                    let now = self.now_ms();
+                    self.set(
+                        &deployment,
+                        Phase::Starting {
+                            since_ms: now,
+                            requested_ms: now,
+                        },
+                    )
+                    .await;
+                    *self.starting.lock().unwrap() =
+                        holder.strip_prefix("verify:").map(str::to_string);
+                } else {
+                    *self.pending.lock().unwrap() = Some(deployment);
+                }
                 Ok("pinned".into())
             })
         }
@@ -2160,6 +2389,9 @@ machines:
                     .lock()
                     .unwrap()
                     .push(format!("unload {deployment} {holder}"));
+                delete_pin(self.db, &DeploymentId::from(deployment.as_str()))
+                    .await
+                    .unwrap();
                 self.set(
                     &deployment,
                     Phase::Stopped {
@@ -2196,6 +2428,9 @@ machines:
                     .lock()
                     .unwrap()
                     .push(format!("unpin {deployment} {holder}"));
+                delete_pin(self.db, &DeploymentId::from(deployment.as_str()))
+                    .await
+                    .unwrap();
                 Ok("released".into())
             })
         }
@@ -2279,9 +2514,14 @@ machines:
         fn sleep(&self, ms: u64) -> Pending<'_, ()> {
             *self.now.lock().unwrap() += ms as i64;
             let pending = self.pending.lock().unwrap().take();
+            let cancelling = self.starting.lock().unwrap().take();
             Box::pin(async move {
                 if let Some(deployment) = pending {
                     self.come_up(deployment).await;
+                }
+                if let Some(id) = cancelling {
+                    let said = cancel(self.db, self, &id, "cancelled by operator").await;
+                    *self.cancel_said.lock().unwrap() = Some(said);
                 }
             })
         }
@@ -3066,6 +3306,189 @@ machines:
                 first.id
             )
         );
+    }
+
+    /// The live case: a verification still downloading its weights is
+    /// cancelled. It ends cancelled with the reason and records nothing it
+    /// did not measure, its deployment is unloaded and its pin gone, and the
+    /// pool takes another verification at once. A second cancel is refused,
+    /// naming how it ended.
+    #[tokio::test]
+    async fn a_verification_cancelled_mid_download_ends_and_frees_its_pool() {
+        let db = seeded("inference-verify-cancel").await;
+        let fake = Fake::new(&db);
+        *fake.cancel_while_starting.lock().unwrap() = true;
+        let plan = begin(&db, "embed", &solo(), &Network::default(), "operator", 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            run(&db, &fake, &plan).await.unwrap(),
+            Outcome::Cancelled("cancelled by operator".into())
+        );
+        let said = fake.cancel_said.lock().unwrap().clone().unwrap().unwrap();
+        assert!(said.contains("so pool box is free"), "{said}");
+        let holder = format!("verify:{}", plan.id);
+        assert_eq!(
+            fake.calls()[..2],
+            [
+                format!("pin verify-embed-box {holder}"),
+                format!("unload verify-embed-box {holder}"),
+            ],
+            "the cancel itself unloads it"
+        );
+        let row = load_verification(&db, &plan.id).await.unwrap().unwrap();
+        assert_eq!(
+            (
+                row.outcome.as_str(),
+                row.stage.as_str(),
+                row.reason.as_deref()
+            ),
+            ("cancelled", "start", Some("cancelled by operator"))
+        );
+        assert!(row.finished_at.is_some());
+        assert_eq!((row.load_ms, row.embed_tps), (None, None));
+        assert!(
+            load_pins(&db).await.unwrap().is_empty(),
+            "its lease is gone"
+        );
+        assert!(matches!(
+            phase(&db, &plan.deployment).await.unwrap(),
+            Some(Phase::Stopped { .. })
+        ));
+
+        let next = begin(
+            &db,
+            "chat",
+            &solo(),
+            &Network::default(),
+            "operator",
+            fake.now_ms(),
+        )
+        .await
+        .unwrap();
+        assert!(!next.replayed);
+        assert_eq!(
+            cancel(&db, &fake, &plan.id, "again").await.unwrap_err(),
+            format!(
+                "verification {} already ended cancelled; there is nothing to cancel",
+                plan.id
+            )
+        );
+    }
+
+    /// Cancelling one verification of a sequence ends the sequence.
+    #[tokio::test]
+    async fn a_cancel_ends_a_sequence_of_verifications() {
+        let db = seeded("inference-verify-cancel-sequence").await;
+        let fake = Fake::new(&db);
+        *fake.cancel_while_starting.lock().unwrap() = true;
+        let results = verify_in_order(
+            &db,
+            &fake,
+            vec!["embed".into(), "chat".into()],
+            &solo(),
+            "operator",
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert!(matches!(results[0].1, Outcome::Cancelled(_)));
+    }
+
+    fn orchestrator(db: LocalDb) -> crate::orchestrator::Orchestrator {
+        use std::sync::Arc;
+        let root = tempfile::tempdir().unwrap().keep();
+        let state = Arc::new(crate::db::DbState::new(
+            Arc::new(db),
+            Arc::new(crate::storage::SearchIndex::open_or_create(root.join("search.db")).unwrap()),
+        ));
+        crate::orchestrator::Orchestrator::builder(
+            state,
+            Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
+            root,
+            crate::resource_support::testing::port(),
+        )
+        .build()
+    }
+
+    /// Cancelling a run whose generation's draft is mid-download cancels that
+    /// verification through the live world: its pin is revoked, its row ends
+    /// cancelled naming why, and the pool takes another verification.
+    #[tokio::test]
+    async fn cancelling_a_run_cancels_its_verification_and_frees_the_pool() {
+        let orch = orchestrator(seeded("inference-verify-run-cancel").await);
+        let db = orch.db.local.clone();
+        own(&db, "embed").await;
+        let run_id = wanted(&db).await;
+        let plan = begin(&db, "embed", &solo(), &Network::default(), "agent", 1)
+            .await
+            .unwrap();
+        // Placement pinned it for the verification and its start is fetching
+        // weights.
+        let fake = Fake::new(&db);
+        fake.save_pin(plan.deployment.as_str(), &holder(&plan.id))
+            .await;
+        fake.set(
+            plan.deployment.as_str(),
+            Phase::Starting {
+                since_ms: 2,
+                requested_ms: 1,
+            },
+        )
+        .await;
+        let refusal = begin(&db, "chat", &solo(), &Network::default(), "operator", 3)
+            .await
+            .unwrap_err();
+        assert!(refusal.contains("already being verified"), "{refusal}");
+
+        crate::orchestrator::inference_run::cancel(&orch, run_id, "operator")
+            .await
+            .unwrap();
+        let row = load_verification(&db, &plan.id).await.unwrap().unwrap();
+        assert_eq!(
+            (row.outcome.as_str(), row.reason.as_deref()),
+            ("cancelled", Some("its generation g ended cancelled"))
+        );
+        assert!(
+            load_pins(&db).await.unwrap().is_empty(),
+            "its lease is gone"
+        );
+        assert!(
+            begin(&db, "chat", &solo(), &Network::default(), "operator", 4)
+                .await
+                .is_ok()
+        );
+    }
+
+    /// Who may cancel: its requester, the generation's bound agent, the
+    /// requester of the run it verifies for, and the operator; nobody else.
+    #[tokio::test]
+    async fn only_its_requesters_and_the_operator_may_cancel_a_verification() {
+        let db = seeded("inference-verify-may-cancel").await;
+        own(&db, "embed").await;
+        wanted(&db).await;
+        let plan = begin(
+            &db,
+            "embed",
+            &solo(),
+            &Network::default(),
+            "cairn://p/x/9/1/profiler",
+            1,
+        )
+        .await
+        .unwrap();
+        let row = load_verification(&db, &plan.id).await.unwrap().unwrap();
+        for (actor, may) in [
+            ("cairn://p/x/9/1/profiler", true),
+            ("cairn://p/x/1/1/agent", true),
+            ("operator", true),
+            ("cairn://p/x/2/1/builder", false),
+        ] {
+            assert_eq!(may_cancel(&db, &row, actor).await.unwrap(), may, "{actor}");
+        }
     }
 
     #[test]

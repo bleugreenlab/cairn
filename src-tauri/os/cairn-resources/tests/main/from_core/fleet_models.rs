@@ -674,6 +674,88 @@ mod host {
         assert!(!host.published.lock().unwrap()[SP1][0].pinned);
     }
 
+    /// A running verification's pin is ended only by cancelling the
+    /// verification: a stop, a release, a revocation and another holder's pin
+    /// are each refused naming the verification and its cancel action, never
+    /// advising a release or revocation that cannot free the pool.
+    #[tokio::test]
+    async fn a_verification_s_pin_is_refused_naming_its_cancel_action() {
+        let db = sparks_db("models-host-verification-pin").await;
+        let host = sparks();
+        host.heads.attach(SP1, 110, 0);
+        host.heads.attach(SP2, 110, 0);
+        pin_with(
+            &db,
+            &host,
+            PinTarget::Deployment(DSV4F.into()),
+            "verify:v1",
+            1_000,
+        )
+        .await
+        .unwrap();
+        let cancel = r#"write({changes:[{target:"cairn://inference/verifications/v1",mode:"patch",payload:{action:"cancel"}}]})"#;
+
+        let stop = by_hand(&db, &host, DSV4F, "operator", false, 2_000)
+            .await
+            .unwrap_err();
+        assert!(
+            stop.starts_with(&format!(
+                "Cairn did not stop {DSV4F}: {DSV4F} is held by verification v1 while it runs"
+            )),
+            "{stop}"
+        );
+        assert!(stop.ends_with(cancel), "{stop}");
+        assert!(!stop.contains("release or revoke the pin first"), "{stop}");
+
+        for (target, revoke) in [
+            (
+                PinTarget::Model {
+                    name: DSV4F.into(),
+                    pool: Some(SPARKS.into()),
+                },
+                true,
+            ),
+            (PinTarget::Pool(SPARKS.into()), true),
+            (PinTarget::Deployment(DSV4F.into()), false),
+        ] {
+            let refused = release_with(&db, &host, target.clone(), "operator", revoke, 3_000)
+                .await
+                .unwrap_err();
+            assert!(refused.ends_with(cancel), "{target:?}: {refused}");
+        }
+        let pinned = pin_with(
+            &db,
+            &host,
+            PinTarget::Model {
+                name: QWEN.into(),
+                pool: None,
+            },
+            "operator",
+            4_000,
+        )
+        .await
+        .unwrap_err();
+        assert!(pinned.ends_with(cancel), "{pinned}");
+        assert_eq!(
+            store::load_pins(&db).await.unwrap()[&DeploymentId::from(DSV4F)]
+                .pin
+                .holder,
+            "verify:v1",
+            "nothing took it"
+        );
+        // The verification releases its own pin.
+        release_with(
+            &db,
+            &host,
+            PinTarget::Deployment(DSV4F.into()),
+            "verify:v1",
+            false,
+            5_000,
+        )
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn a_pool_s_warm_model_must_run_there_and_the_idle_window_reports_its_origin() {
         let db = sparks_db("models-host-preferences").await;
