@@ -5838,6 +5838,7 @@ mod tests {
                     waiting_on_turn: false,
                 }),
                 terminal_reason: None,
+                wave_state: None,
                 retired: None,
             };
             let pr = snapshot.lane_lines().join("\n");

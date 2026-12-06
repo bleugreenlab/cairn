@@ -746,6 +746,19 @@ pub(crate) fn resolve_terminal_locked<'a>(
         .await;
         // And its handoff-cadence lanes, which run as check requests.
         crate::execution::checks::handoff::cancel_for_issue(orch, owning_db, issue_id).await;
+        // Retirement settles every node's lanes for good. A node whose wave
+        // was just cancelled announces it when that wave releases; the rest
+        // have no wave to announce anything, so the edge is routed for them.
+        {
+            let edge_orch = orch.clone();
+            let issue_id = issue_id.to_string();
+            orch.spawn_detached(async move {
+                crate::orchestrator::wakes::route_checks_settled_edges_for_issue(
+                    &edge_orch, &issue_id,
+                )
+                .await;
+            });
+        }
 
         report.resources.extend(
             settle_work_left_on_closed_sessions(

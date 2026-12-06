@@ -175,7 +175,7 @@ async fn route_targeted(
         return Ok(WakeRouteAction::Dropped);
     };
     let one_shot = subscription.one_shot.then(|| subscription.id.clone());
-    if let Some(action) = recipient_screen(runtime, subscriber_job_id, one_shot.as_deref()).await? {
+    if let Some(action) = recipient_screen(runtime, subscriber_job_id, one_shot.as_slice()).await? {
         return Ok(action);
     }
     let (urgency, prefix, action) = match subscription.state {
@@ -302,12 +302,7 @@ async fn route_broadcast_to(
     let Some(job_id) = broadcast_job(runtime, &candidate.recipient).await? else {
         return Ok(WakeRouteAction::Dropped);
     };
-    if let Some(action) = recipient_screen(runtime, &job_id, None).await? {
-        // A fenced recipient never becomes canonical again: its one-shots are
-        // spent rather than left armed against it.
-        if action == WakeRouteAction::Dropped && recipient_is_fenced(runtime, &job_id).await {
-            consume_one_shots(runtime, &one_shots).await?;
-        }
+    if let Some(action) = recipient_screen(runtime, &job_id, &one_shots).await? {
         return Ok(action);
     }
     let message = format_message_with_prefix(prefix, message);
@@ -475,32 +470,38 @@ async fn one_shot_ids(
 /// A closed thread's session is not a deliverable recipient, and closure
 /// consumes nothing: a one-shot subscription held by a thread closed mid-wait
 /// survives to fire on reopen. A superseded execution's node is not one
-/// either (CAIRN-4665), and that DOES spend `one_shot`: it never becomes
-/// canonical again except by explicit operator transfer. A merged or closed
-/// issue's jobs take no more work; like dormancy, that leaves a one-shot
-/// armed, because a resolved issue can reopen.
+/// either (CAIRN-4665), and that spends `one_shots`: it never becomes
+/// canonical again except by explicit operator transfer. A merged, closed or
+/// done issue's jobs take no more work and the issue is never reopened
+/// (tenet 1465), so that spends them too. These two are the facts the schema's
+/// `wake_subscriptions_one_shots_end_with_*` triggers end one-shots on; this
+/// is the same rule applied to a row the triggers have not reached.
 async fn recipient_screen(
     runtime: &AttentionRuntime,
     job_id: &str,
-    one_shot: Option<&str>,
+    one_shots: &[String],
 ) -> Result<Option<WakeRouteAction>, String> {
     if cairn_db::lineage::is_dormant_thread_session(&runtime.private_db, job_id).await {
         return Ok(Some(WakeRouteAction::Dropped));
     }
     if recipient_is_fenced(runtime, job_id).await {
-        if let Some(one_shot) = one_shot {
-            consume_one_shots(runtime, &[one_shot.to_string()]).await?;
+        consume_one_shots(runtime, one_shots).await?;
+        return Ok(Some(WakeRouteAction::Dropped));
+    }
+    match recipient_issue_is_resolved(runtime, job_id).await {
+        Some(false) => Ok(None),
+        Some(true) => {
+            log::info!(
+                "dropping wake: recipient {} is on a resolved issue",
+                &job_id[..job_id.len().min(8)]
+            );
+            consume_one_shots(runtime, one_shots).await?;
+            Ok(Some(WakeRouteAction::Dropped))
         }
-        return Ok(Some(WakeRouteAction::Dropped));
+        // Unread: dropped, but only a resolution that was actually read
+        // spends a one-shot, so a transient fault never ends a watch.
+        None => Ok(Some(WakeRouteAction::Dropped)),
     }
-    if recipient_issue_is_resolved(runtime, job_id).await {
-        log::info!(
-            "dropping wake: recipient {} is on a resolved issue",
-            &job_id[..job_id.len().min(8)]
-        );
-        return Ok(Some(WakeRouteAction::Dropped));
-    }
-    Ok(None)
 }
 
 /// Whether the job belongs to a superseded execution.
@@ -533,13 +534,14 @@ async fn recipient_is_fenced(runtime: &AttentionRuntime, job_id: &str) -> bool {
     }
 }
 
-/// Whether the job belongs to a merged or closed issue.
+/// Whether the job belongs to a merged, closed or done issue; `None` when that
+/// could not be read.
 ///
-/// Fails CLOSED on a read error, like the fence: not delivering a wake is
+/// The caller fails CLOSED on `None`, like the fence: not delivering a wake is
 /// recoverable, while waking work on a resolved issue is what relaunched merged
-/// builders. Kept a separate predicate from the fence because the two differ in
-/// what a drop does to a one-shot subscription.
-async fn recipient_issue_is_resolved(runtime: &AttentionRuntime, job_id: &str) -> bool {
+/// builders. It is kept apart from a read `true` because only a resolution
+/// actually observed may spend a one-shot subscription.
+async fn recipient_issue_is_resolved(runtime: &AttentionRuntime, job_id: &str) -> Option<bool> {
     let db = match runtime.host.database_for_job(job_id).await {
         Ok(db) => db,
         Err(error) => {
@@ -547,7 +549,7 @@ async fn recipient_issue_is_resolved(runtime: &AttentionRuntime, job_id: &str) -
                 "resolved-issue screen: could not route wake recipient {}; dropping the wake: {error}",
                 &job_id[..job_id.len().min(8)]
             );
-            return true;
+            return None;
         }
     };
     let host = runtime.host.clone();
@@ -560,14 +562,14 @@ async fn recipient_issue_is_resolved(runtime: &AttentionRuntime, job_id: &str) -
         })
         .await;
     match resolved {
-        Ok(resolved) => resolved,
+        Ok(resolved) => Some(resolved),
         Err(error) => {
             log::warn!(
                 "resolved-issue screen: could not read the issue of wake recipient {}; dropping \
                  the wake rather than waking work on a resolved issue: {error}",
                 &job_id[..job_id.len().min(8)]
             );
-            true
+            None
         }
     }
 }

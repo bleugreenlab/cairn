@@ -106,6 +106,7 @@ fn waited_on_lanes(
         statuses,
         settlement,
         terminal_reason: None,
+        wave_state: None,
         retired: None,
     }
 }

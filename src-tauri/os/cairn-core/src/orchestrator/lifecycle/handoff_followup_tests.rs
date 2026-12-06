@@ -230,6 +230,7 @@ pub async fn route_own_checks_settled(
         settlement: classify(&[], crate::messages::delivery::HeadTurn::Idle, false),
         statuses: Vec::new(),
         terminal_reason: None,
+        wave_state: None,
         retired: None,
     };
     crate::orchestrator::wakes::route_checks_settled(orch, "builder", OWN_CHECKS, &snapshot)

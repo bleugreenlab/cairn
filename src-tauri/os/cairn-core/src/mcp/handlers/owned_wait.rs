@@ -1821,6 +1821,7 @@ mod tests {
             settlement: classify(&statuses, HeadTurn::Idle, false),
             statuses,
             terminal_reason: Some("issue merged before submission".to_string()),
+            wave_state: None,
             retired: None,
         };
         let uri = "cairn://p/cairn/3427/1/builder/checks";
@@ -1849,6 +1850,7 @@ mod tests {
             settlement: classify(&statuses, HeadTurn::Idle, false),
             statuses,
             terminal_reason: None,
+            wave_state: None,
             retired: None,
         };
         let value: serde_json::Value =

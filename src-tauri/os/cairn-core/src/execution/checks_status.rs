@@ -4765,6 +4765,7 @@ pub(crate) mod complete_input_projection_tests {
                 settlement: classify(&statuses, HeadTurn::Idle, running),
                 statuses,
                 terminal_reason: None,
+                wave_state: None,
                 retired: None,
             }
         }

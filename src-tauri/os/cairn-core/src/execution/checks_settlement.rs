@@ -153,6 +153,10 @@ pub(crate) struct ChecksSnapshot {
     pub(crate) statuses: Vec<NodeCheckStatus>,
     pub(crate) settlement: Settlement,
     pub(crate) terminal_reason: Option<String>,
+    /// The terminal state of the node's current review wave (`completed`,
+    /// `cancelled`, `withdrawn`, `skipped`, `failed`, ...); `None` while it is
+    /// moving or when the node never had one.
+    pub(crate) wave_state: Option<String>,
     /// Set once the node's issue has resolved and its branch retired. Its lanes
     /// are then the ones recorded for its last planned head, and nothing will
     /// move them again.
@@ -225,6 +229,26 @@ impl ChecksSnapshot {
             )
         } else {
             format!("This node was {outcome}; these are the verdicts recorded for its last head, {head}.")
+        })
+    }
+
+    /// One sentence on how the node's review wave ended when it ended without
+    /// answering for its head: cancelled (a merge, a newer commit, a user),
+    /// withdrawn before it ran, skipped because nothing applied, or failed.
+    /// `None` for a wave that completed, one still moving, or no wave at all.
+    pub(crate) fn wave_ending(&self) -> Option<String> {
+        let state = self.wave_state.as_deref()?;
+        let verb = match state {
+            "completed" | "cache_covered" => return None,
+            "cancelled" => "was cancelled".to_string(),
+            "withdrawn" => "was withdrawn before it ran".to_string(),
+            "skipped" => "was skipped".to_string(),
+            "failed" => "failed".to_string(),
+            other => format!("ended {}", other.replace('_', " ")),
+        };
+        Some(match self.terminal_reason.as_deref() {
+            Some(reason) if reason != state => format!("The review wave {verb}: {reason}."),
+            _ => format!("The review wave {verb}."),
         })
     }
 
@@ -502,18 +526,15 @@ pub(crate) async fn node_checks_settlement(
         .await
         .map_err(|error| error.to_string())?;
     let attempt = crate::execution::checks_turn_end::current_turn_end_attempt(&db, job_id).await?;
-    let durable_moving = attempt.as_ref().is_some_and(|attempt| {
-        matches!(
-            attempt.state.as_str(),
-            "requested" | "claimed" | "runtime_started" | "submitted"
-        )
-    });
+    let durable_moving = attempt
+        .as_ref()
+        .is_some_and(|attempt| durable_moving_state(&attempt.state));
+    let wave_state = attempt
+        .as_ref()
+        .filter(|attempt| !durable_moving_state(&attempt.state))
+        .map(|attempt| attempt.state.clone());
     let terminal_reason = attempt.as_ref().and_then(|attempt| {
-        (!matches!(
-            attempt.state.as_str(),
-            "requested" | "claimed" | "runtime_started" | "submitted"
-        ))
-        .then(|| {
+        (!durable_moving_state(&attempt.state)).then(|| {
             attempt
                 .reason
                 .clone()
@@ -531,8 +552,19 @@ pub(crate) async fn node_checks_settlement(
         statuses,
         settlement,
         terminal_reason,
+        wave_state,
         retired: retired.as_ref().map(Retirement::from),
     })
+}
+
+/// The attempt states in which a review wave is still expected to move its
+/// lanes. `deferred` is not among them: a deferred wave is waiting on the
+/// node's own work, which the turn reading already holds open.
+fn durable_moving_state(state: &str) -> bool {
+    matches!(
+        state,
+        "requested" | "claimed" | "runtime_started" | "submitted"
+    )
 }
 
 /// Whether a settled reading leaves a review lane without a verdict: a lane a
@@ -877,6 +909,7 @@ mod tests {
             statuses,
             settlement,
             terminal_reason: None,
+            wave_state: None,
             retired: None,
         }
     }
@@ -985,6 +1018,7 @@ mod tests {
                 statuses,
                 settlement,
                 terminal_reason: None,
+                wave_state: None,
                 retired: None,
             }
         };

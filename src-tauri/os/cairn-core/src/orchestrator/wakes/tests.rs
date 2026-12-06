@@ -939,6 +939,7 @@ async fn one_checks_settlement_is_one_message_per_watcher_however_often_routed()
             settlement: classify(&statuses, HeadTurn::Idle, false),
             statuses,
             terminal_reason: None,
+            wave_state: None,
             retired: None,
         }
     };
@@ -1035,6 +1036,7 @@ async fn checks_settled_wake_fires_once_for_its_own_node_then_is_consumed() {
         settlement: classify(&statuses, HeadTurn::Idle, false),
         statuses,
         terminal_reason: None,
+        wave_state: None,
         retired: None,
     };
     assert!(matches!(snapshot.settlement, Settlement::Settled { .. }));
@@ -1188,6 +1190,7 @@ fn checks_settled_message_carries_verdict_tally_lanes_and_gaps() {
         settlement: classify(&statuses, HeadTurn::Idle, false),
         statuses,
         terminal_reason: Some("issue merged before submission".to_string()),
+        wave_state: None,
         retired: None,
     };
     let uri = "cairn://p/p/1/1/builder/checks";
@@ -1253,6 +1256,7 @@ fn checks_settled_message_leads_with_attention_and_rolls_up_lanes_that_did_not_r
         settlement: classify(&statuses, HeadTurn::Idle, false),
         statuses,
         terminal_reason: Some("the wave was withdrawn".to_string()),
+        wave_state: None,
         retired: None,
     };
     let message =
@@ -3402,5 +3406,510 @@ mod rebuild {
                 assert_eq!(messages.len(), 1, "n{n} of {threads}: {messages:?}");
             }
         }
+    }
+}
+
+/// cairn/8350: every way a watched node's lanes stop for good wakes a
+/// checks-settled subscriber once, in words that say how; a finished
+/// subscriber holds no armed one-shot.
+mod settled_endings {
+    use super::*;
+    use crate::orchestrator::TurnEndCancelReason;
+
+    /// The watched node, `cairn://p/p/1/1/builder`, on issue `i`.
+    const WATCHED: &str = "cairn://p/p/1/1/builder/checks";
+    const TARGET: &str = "target";
+    const WATCHER: &str = "watcher";
+
+    /// A builder node with a branch on issue `i`, and a watcher on another
+    /// issue holding a run, so a delivery to it persists a message rather
+    /// than launching anything.
+    async fn fixture() -> Orchestrator {
+        let db = migrated_db().await;
+        db.execute_script(
+            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
+             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
+               VALUES('p','w','P','p','/nonexistent/p',1,1);
+             INSERT INTO issues(id,project_id,number,title,status,progress,attention,created_at,updated_at)
+               VALUES('i','p',1,'Target','active','active','none',1,1);
+             INSERT INTO issues(id,project_id,number,title,status,progress,attention,created_at,updated_at)
+               VALUES('iw','p',2,'Watcher','active','active','none',1,1);
+             INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq)
+               VALUES('e','r','i','p','running',1,1);
+             INSERT INTO jobs(id,execution_id,issue_id,project_id,status,uri_segment,node_name,branch,created_at,updated_at)
+               VALUES('target','e','i','p','idle','builder','builder','cairn/1',1,1);
+             INSERT INTO jobs(id,project_id,issue_id,status,current_session_id,created_at,updated_at)
+               VALUES('watcher','p','iw','complete','s-watcher',1,1);
+             INSERT INTO runs(id,project_id,job_id,issue_id,created_at,updated_at)
+               VALUES('watcher-run','p','watcher','iw',1,1);",
+        )
+        .await
+        .unwrap();
+        test_orchestrator(db)
+    }
+
+    async fn watch(orch: &Orchestrator) {
+        subscribe_one_shot(
+            &orch.db.local,
+            WATCHER,
+            "condition",
+            Some(WATCHED),
+            Some(&["checks_settled".to_string()]),
+            "agent",
+        )
+        .await
+        .unwrap();
+    }
+
+    /// Point the watched node at a review wave that ended `state`.
+    async fn wave_ended(orch: &Orchestrator, state: &str, reason: &str) {
+        orch.db
+            .local
+            .execute(
+                "INSERT INTO turn_end_check_attempts(id,job_id,state,reason,created_at,updated_at)
+                 VALUES('wave','target',?1,?2,2,2)",
+                params![state, reason],
+            )
+            .await
+            .unwrap();
+        orch.db
+            .local
+            .execute(
+                "UPDATE jobs SET turn_end_check_attempt_id='wave' WHERE id='target'",
+                (),
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn merge(orch: &Orchestrator) {
+        orch.db
+            .local
+            .execute("UPDATE issues SET status='merged' WHERE id='i'", ())
+            .await
+            .unwrap();
+    }
+
+    /// Every settled-checks message the watcher was told.
+    async fn told(orch: &Orchestrator) -> Vec<String> {
+        orch.db
+            .local
+            .query_all(
+                "SELECT content FROM messages WHERE id IN (
+                   SELECT message_id FROM message_recipients WHERE recipient_run_id = 'watcher-run')
+                   AND content LIKE '[Checks%'",
+                (),
+                |row| row.text(0),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn armed(orch: &Orchestrator) -> i64 {
+        orch.db
+            .local
+            .query_one(
+                "SELECT COUNT(*) FROM wake_subscriptions WHERE job_id = 'watcher' AND one_shot = 1",
+                (),
+                |row| row.i64(0),
+            )
+            .await
+            .unwrap()
+    }
+
+    /// The node finished its turn and its wave (skipped here, as the live
+    /// self-suspended rows were) long before the merge, so no wave announces
+    /// the retirement. The resolution routes it, once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_resolution_with_no_wave_in_flight_wakes_the_watcher_once() {
+        let orch = fixture().await;
+        watch(&orch).await;
+        wave_ended(
+            &orch,
+            "skipped",
+            "it is self-suspended on its own pending work",
+        )
+        .await;
+        merge(&orch).await;
+
+        for _replay in 0..2 {
+            route_checks_settled_edges_for_issue(&orch, "i").await;
+        }
+        let told = told(&orch).await;
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("This node was merged"), "{}", told[0]);
+        assert!(
+            told[0].contains(
+                "The review wave was skipped: it is self-suspended on its own pending work."
+            ),
+            "{}",
+            told[0]
+        );
+        assert_eq!(armed(&orch).await, 0);
+    }
+
+    /// A wave the merge cancels is left to its own release, which routes the
+    /// edge with the cancellation in its words; the resolution edge does not
+    /// fire ahead of it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_wave_cancelled_by_the_merge_wakes_the_watcher_once_on_release() {
+        let orch = fixture().await;
+        watch(&orch).await;
+        let attempt =
+            crate::execution::checks_turn_end::request_turn_end_attempt(&orch, TARGET).unwrap();
+        let slot = orch.try_begin_turn_end_checks(TARGET, &attempt).unwrap();
+        crate::execution::checks_turn_end::transition_turn_end_attempt(
+            &orch,
+            TARGET,
+            &attempt,
+            "submitted",
+            None,
+        )
+        .unwrap();
+        merge(&orch).await;
+
+        route_checks_settled_edges_for_issue(&orch, "i").await;
+        assert!(
+            told(&orch).await.is_empty(),
+            "the wave in flight owns the edge"
+        );
+
+        assert!(orch.cancel_turn_end_checks(TARGET, TurnEndCancelReason::IssueResolved));
+        slot.finish(
+            "cancelled",
+            "cancelled while the check wave was submitted because its issue resolved",
+        )
+        .await;
+        let told = told(&orch).await;
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(
+            told[0].starts_with("[Checks merged before settlement]"),
+            "{}",
+            told[0]
+        );
+        assert!(
+            told[0].contains(
+                "The review wave was cancelled: cancelled while the check wave was submitted \
+                 because its issue resolved."
+            ),
+            "{}",
+            told[0]
+        );
+        assert_eq!(armed(&orch).await, 0);
+    }
+
+    /// A subscription a restart stranded (its wave was withdrawn, and the edge
+    /// that would have fired is gone with the old process) is fired by the
+    /// startup sweep. Sweeping again after another restart fires nothing more.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_startup_sweep_fires_a_stranded_watch_once_across_restarts() {
+        let orch = fixture().await;
+        watch(&orch).await;
+        wave_ended(&orch, "withdrawn", "its issue is already merged").await;
+        merge(&orch).await;
+
+        let first = sweep_checks_settled_subscriptions(&orch).await;
+        assert_eq!(
+            first,
+            ChecksWakeSweep {
+                targets: 1,
+                fired: 1,
+                ..ChecksWakeSweep::default()
+            }
+        );
+        let second = sweep_checks_settled_subscriptions(&orch).await;
+        assert_eq!(second, ChecksWakeSweep::default());
+        let told = told(&orch).await;
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(
+            told[0].contains(
+                "The review wave was withdrawn before it ran: its issue is already merged."
+            ),
+            "{}",
+            told[0]
+        );
+    }
+
+    /// A node that can never settle further answers the subscribe itself.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn subscribing_to_a_resolved_node_fires_at_once() {
+        let orch = fixture().await;
+        wave_ended(
+            &orch,
+            "completed",
+            "check wave completed and delivery was persisted",
+        )
+        .await;
+        merge(&orch).await;
+
+        let outcome =
+            subscribe_checks_settled_once(&orch, WATCHER, TARGET, "builder", WATCHED, "agent")
+                .await
+                .unwrap();
+        assert_eq!(outcome, ChecksSubscribeOutcome::AlreadySettled);
+        assert_eq!(told(&orch).await.len(), 1);
+        assert_eq!(armed(&orch).await, 0);
+    }
+
+    /// A subscribe whose settlement read fails is refused, and leaves no row
+    /// armed behind the refusal.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_subscribe_leaves_nothing_armed() {
+        let orch = fixture().await;
+        // Live, with no repository at its path: the read cannot resolve.
+        subscribe_checks_settled_once(&orch, WATCHER, TARGET, "builder", WATCHED, "agent")
+            .await
+            .unwrap_err();
+        assert_eq!(armed(&orch).await, 0);
+    }
+
+    async fn one_shots_of(orch: &Orchestrator, job: &str) -> i64 {
+        orch.db
+            .local
+            .query_one(
+                "SELECT COUNT(*) FROM wake_subscriptions WHERE job_id = ?1 AND one_shot = 1",
+                params![job.to_string()],
+                |row| row.i64(0),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn arm_one_shot(orch: &Orchestrator, job: &str, source: &str) {
+        subscribe_one_shot(
+            &orch.db.local,
+            job,
+            "condition",
+            Some(source),
+            Some(&["checks_settled".to_string()]),
+            "agent",
+        )
+        .await
+        .unwrap();
+    }
+
+    /// A builder that has handed off reads `complete` between turns for as
+    /// long as its PR is in review, and is resumed on a wake in that state. The
+    /// checks wake it arms on its own node and the settle wake filing a check
+    /// request arms for it both survive its turn ending, and each wakes it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_handed_off_builder_is_woken_by_the_settle_wakes_it_armed() {
+        use crate::execution::checks_settlement::{classify, ChecksSnapshot};
+        const REQUEST: &str = "cairn://p/p/check-requests/7";
+        let orch = fixture().await;
+        orch.db
+            .local
+            .execute_script(
+                "UPDATE issues SET status='waiting' WHERE id='i';
+                 UPDATE jobs SET status='running' WHERE id='target';
+                 INSERT INTO runs(id,project_id,job_id,issue_id,created_at,updated_at)
+                   VALUES('target-run','p','target','i',1,1);",
+            )
+            .await
+            .unwrap();
+        arm_one_shot(&orch, TARGET, WATCHED).await;
+        subscribe_settle_wake(&orch, TARGET, REQUEST, NOT_PLACED_SETTLE_WAKE_BY)
+            .await
+            .unwrap();
+        // Its turn ends with the PR in review.
+        orch.db
+            .local
+            .execute("UPDATE jobs SET status='complete' WHERE id='target'", ())
+            .await
+            .unwrap();
+        assert_eq!(
+            one_shots_of(&orch, TARGET).await,
+            2,
+            "ending a turn ends no wake"
+        );
+
+        let snapshot = ChecksSnapshot {
+            settlement: classify(&[], crate::messages::delivery::HeadTurn::Idle, false),
+            statuses: Vec::new(),
+            terminal_reason: None,
+            wave_state: Some("completed".to_string()),
+            retired: None,
+        };
+        assert_eq!(
+            route_checks_settled(&orch, "builder", WATCHED, &snapshot)
+                .await
+                .unwrap(),
+            WakeRouteAction::Delivered
+        );
+        route_check_request_settled(
+            &orch,
+            REQUEST,
+            format!("[Check request settled] `rust-lint` \u{2014} passed. Read {REQUEST}."),
+        )
+        .await;
+
+        let told = orch
+            .db
+            .local
+            .query_all(
+                "SELECT content FROM messages WHERE id IN (
+                   SELECT message_id FROM message_recipients WHERE recipient_run_id = 'target-run')
+                   AND (content LIKE '[Checks%' OR content LIKE '[Check request%')",
+                (),
+                |row| row.text(0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert_eq!(one_shots_of(&orch, TARGET).await, 0, "each fired once");
+    }
+
+    /// The facts that end delivery for good end a job's one-shots in the same
+    /// write: its issue resolving, or its execution being fenced. A standing
+    /// subscription stays, and so does the one-shot of a job a thread owns,
+    /// which the router never treats as on a resolved issue.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_job_whose_issue_resolves_or_execution_is_fenced_holds_no_one_shot() {
+        const ELSEWHERE: &str = "cairn://p/p/9/1/builder/checks";
+        let orch = fixture().await;
+        orch.db
+            .local
+            .execute_script(
+                "INSERT INTO threads(id,project_id,name,status,attention,created_at,updated_at)
+                   VALUES('t','p','t','active','none',1,1);
+                 INSERT INTO jobs(id,project_id,issue_id,status,thread_id,created_at,updated_at)
+                   VALUES('thread-task','p','i','idle','t',1,1);
+                 INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq)
+                   VALUES('e2','r','iw','p','running',1,1);
+                 INSERT INTO jobs(id,execution_id,issue_id,project_id,status,uri_segment,created_at,updated_at)
+                   VALUES('fenced','e2','iw','p','idle','builder',1,1);",
+            )
+            .await
+            .unwrap();
+        for job in [TARGET, "thread-task", "fenced"] {
+            arm_one_shot(&orch, job, ELSEWHERE).await;
+        }
+        subscribe(
+            &orch.db.local,
+            TARGET,
+            "issue",
+            Some("cairn://p/p/9"),
+            None,
+            "agent",
+        )
+        .await
+        .unwrap();
+
+        merge(&orch).await;
+        assert_eq!(one_shots_of(&orch, TARGET).await, 0, "resolution ends it");
+        assert_eq!(
+            one_shots_of(&orch, "thread-task").await,
+            1,
+            "a thread's stays"
+        );
+        let standing = orch
+            .db
+            .local
+            .query_one(
+                "SELECT COUNT(*) FROM wake_subscriptions
+                  WHERE job_id = 'target' AND one_shot = 0 AND source_kind = 'issue'",
+                (),
+                |row| row.i64(0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(standing, 1, "a standing subscription stays");
+
+        assert_eq!(one_shots_of(&orch, "fenced").await, 1);
+        orch.db
+            .local
+            .execute(
+                "UPDATE executions SET lifecycle='superseded' WHERE id='e2'",
+                (),
+            )
+            .await
+            .unwrap();
+        assert_eq!(one_shots_of(&orch, "fenced").await, 0, "a fence ends it");
+    }
+
+    /// Settled lanes on a live node say how its wave ended when it did not
+    /// answer for the head: skipped with nothing to run, withdrawn with lanes
+    /// that never got a verdict.
+    #[test]
+    fn a_wave_that_did_not_answer_says_how_it_ended() {
+        use crate::execution::checks_settlement::{classify, ChecksSnapshot};
+        use crate::execution::checks_status::NodeCheckState;
+        use crate::messages::delivery::HeadTurn;
+
+        let snapshot = |state: NodeCheckState, wave: &str, reason: &str| {
+            let lane = crate::execution::checks_status::NodeCheckStatus {
+                observation_id: None,
+                job_id: TARGET.to_string(),
+                request_id: None,
+                name: "rust-lint".to_string(),
+                state,
+                policy: "advisory".to_string(),
+                when: "review".to_string(),
+                cached: None,
+                duration_ms: None,
+                ran_at: None,
+                passed: None,
+                failed: None,
+                skipped: None,
+                deferred: None,
+                parser: None,
+                complete: None,
+                selection: None,
+                suite_failures: None,
+                failure_names: Vec::new(),
+                output_tail: None,
+                failure_kind: None,
+                suppressed_after: None,
+                executor: None,
+                verified_on: None,
+                notice: None,
+                declared_unverified: None,
+                progress: None,
+                base_attribution: None,
+                evidence: None,
+                plan_audit_note: None,
+            };
+            let statuses = vec![lane];
+            ChecksSnapshot {
+                settlement: classify(&statuses, HeadTurn::Idle, false),
+                statuses,
+                terminal_reason: Some(reason.to_string()),
+                wave_state: Some(wave.to_string()),
+                retired: None,
+            }
+        };
+
+        let skipped = format_checks_settled_message(
+            "builder",
+            WATCHED,
+            &snapshot(
+                NodeCheckState::NotApplicable,
+                "skipped",
+                "no review check applies to the changed files",
+            ),
+        );
+        assert!(
+            skipped.ends_with(
+                "\n\nThe review wave was skipped: no review check applies to the changed files."
+            ),
+            "{skipped}"
+        );
+
+        let withdrawn = format_checks_settled_message(
+            "builder",
+            WATCHED,
+            &snapshot(
+                NodeCheckState::Pending,
+                "withdrawn",
+                "the job was cancelled",
+            ),
+        );
+        assert!(
+            withdrawn.ends_with(
+                "\n\nThese lanes had no verdict: rust-lint. The review wave was withdrawn \
+                 before it ran: the job was cancelled."
+            ),
+            "{withdrawn}"
+        );
     }
 }

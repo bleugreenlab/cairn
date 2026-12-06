@@ -173,7 +173,7 @@ async fn closed_thread_preserves_one_shot_but_fenced_execution_consumes_it() {
     assert_eq!(*host.delivered.lock().unwrap(), ["job"]);
 }
 #[tokio::test]
-async fn resolved_issue_drops_wake_and_keeps_one_shot_armed() {
+async fn resolved_issue_drops_wake_and_spends_its_one_shot() {
     let (runtime, host) = fixture().await;
     let db = &host.db;
     for job in ["resolved", "unreadable", "active"] {
@@ -185,18 +185,25 @@ async fn resolved_issue_drops_wake_and_keeps_one_shot_armed() {
         route_wake(&runtime, event("resolved")).await.unwrap(),
         WakeRouteAction::Dropped
     );
-    assert_eq!(
+    assert!(
         list_subscriptions_for_job(db, "resolved")
             .await
             .unwrap()
-            .len(),
-        1,
-        "a resolved issue can reopen, so its one-shot watch must survive the drop"
+            .is_empty(),
+        "a resolved issue is never reopened (tenet 1465), so its one-shot is spent"
     );
     assert_eq!(
         route_wake(&runtime, event("unreadable")).await.unwrap(),
         WakeRouteAction::Dropped,
         "a read error fails closed"
+    );
+    assert_eq!(
+        list_subscriptions_for_job(db, "unreadable")
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "an unread resolution spends nothing"
     );
     assert_eq!(
         route_wake(&runtime, event("active")).await.unwrap(),
