@@ -1329,6 +1329,9 @@ pub struct Fleet {
     /// Where deployment reports go; see [`Fleet::subscribe_deployment_reports`].
     deployment_reports:
         Arc<Mutex<Option<mpsc::UnboundedSender<inference::DeploymentReportReceived>>>>,
+    /// What each machine's weight cache holds and the blob grants in flight
+    /// (cairn/8318).
+    peer_weights: Arc<inference::PeerWeights>,
     /// Every recorded preparation refusal, by executor id then project id.
     ///
     /// The in-memory face of `executor_preparation_refusals`, hydrated when the

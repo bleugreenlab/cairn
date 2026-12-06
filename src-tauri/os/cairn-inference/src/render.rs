@@ -476,8 +476,10 @@ fn mounts_cache(container: &Container) -> bool {
 /// machine's token when it has one (`$HF_TOKEN`, else the cache's `token`
 /// file), so a gated repository's files arrive without the container ever
 /// seeing the token. The header travels through a file descriptor, never
-/// argv, and curl drops it on a redirect to another host.
-const HF_GET: &str = r#"hf_get() { if [ -z "${HF_TOKEN:-}" ] && [ -s "$hf/token" ]; then HF_TOKEN="$(cat "$hf/token")"; fi; if [ -n "${HF_TOKEN:-}" ]; then curl -fsSL --retry 3 -H @<(printf 'Authorization: Bearer %s\n' "$HF_TOKEN") -o "$2" "$1"; else curl -fsSL --retry 3 -o "$2" "$1"; fi; }"#;
+/// argv, and curl drops it on a redirect to another host. It resumes a partial
+/// file another source left (`-C -`): the bytes are the same file's by
+/// construction, and the pin is checked over the whole.
+const HF_GET: &str = r#"hf_get() { if [ -z "${HF_TOKEN:-}" ] && [ -s "$hf/token" ]; then HF_TOKEN="$(cat "$hf/token")"; fi; if [ -n "${HF_TOKEN:-}" ]; then curl -fsSL --retry 3 -C - -H @<(printf 'Authorization: Bearer %s\n' "$HF_TOKEN") -o "$2" "$1"; else curl -fsSL --retry 3 -C - -o "$2" "$1"; fi; }"#;
 
 const RUNTIME: &str = r#"if command -v docker >/dev/null 2>&1; then rt=docker; elif command -v podman >/dev/null 2>&1; then rt=podman; else echo "neither docker nor podman is installed on $(hostname)" >&2; exit 1; fi"#;
 
@@ -504,10 +506,27 @@ cairn_size() {{ stat -c %s "$1" 2>/dev/null || stat -f %z "$1" 2>/dev/null || ec
 
 /// `cairn_fetch <rank> <file> <expected|-> <url> <dest> <sha256|blob> <pin>`:
 /// fetch one pinned file into `dest` unless it is there, verified against its
-/// pin and landing whole or not at all, saying so as it goes. While the
+/// pin and landing whole or not at all, saying so as it goes. While a
 /// transfer runs it samples the partial file's size every
-/// `cairn_progress_every` ticks of 0.2s. A transfer or verification that
-/// fails says why, removes the partial file and ends the start.
+/// `cairn_progress_every` ticks of 0.2s.
+///
+/// On the head (rank 0), when its executor was granted LAN peers that hold
+/// some of the start's files, `$CAIRN_BLOB_SOURCES` names a private file of
+/// lines `<sha256> <label> <url> <spki-pin|-> <token|->`, in preference
+/// order. A file pinned by sha256 is tried from each of its peer lines before
+/// Hugging Face, each attempt resuming the partial file the last one left; a
+/// peer that is unreachable, busy, stalls, fails or serves bytes that miss
+/// the pin is given up on with a `fetchFallback` event naming why. A peer's
+/// token reaches curl through a file descriptor, never argv, and never the
+/// Hugging Face request; a peer request never carries the Hugging Face token
+/// and follows no redirect. Peer ranks reach their machines over ssh without
+/// the file, so they fetch from Hugging Face. `source` rides on the fetch
+/// events only when the file is set, so an executor that predates peer
+/// sources reads the events it always read.
+///
+/// A Hugging Face transfer or verification that fails says why, removes the
+/// partial file and ends the start; a checksum miss on bytes resumed from a
+/// peer's partial file is retried once from scratch first.
 const CAIRN_FETCH: &str = r#"cairn_progress_every=10
 cairn_verify() {
   case "$2" in
@@ -516,20 +535,8 @@ cairn_verify() {
     *) return 1 ;;
   esac
 }
-cairn_fetch() {
-  local rank="$1" id="$2" expected="$3" url="$4" f="$5" kind="$6" pin="$7" pid ticks=0
-  if [ -f "$f" ]; then
-    cairn_event cached "$rank" ",\"file\":\"$id\",\"bytes\":$(cairn_size "$f")"
-    return 0
-  fi
-  mkdir -p "$(dirname "$f")"
-  if [ "$expected" = - ]; then
-    cairn_event fetchBegin "$rank" ",\"file\":\"$id\""
-  else
-    cairn_event fetchBegin "$rank" ",\"file\":\"$id\",\"expected\":$expected"
-  fi
-  hf_get "$url" "$f.part" &
-  pid=$!
+cairn_watch() {
+  local rank="$1" id="$2" f="$3" pid="$4" ticks=0
   while kill -0 "$pid" 2>/dev/null; do
     sleep 0.2
     ticks=$((ticks + 1))
@@ -537,19 +544,120 @@ cairn_fetch() {
       cairn_event fetchProgress "$rank" ",\"file\":\"$id\",\"bytes\":$(cairn_size "$f.part")"
     fi
   done
-  if ! wait "$pid"; then
-    cairn_event fetchFailed "$rank" ",\"file\":\"$id\",\"reason\":\"transfer\""
-    rm -f "$f.part"
-    exit 1
+  wait "$pid"
+}
+cairn_fresh_part() {
+  if [ "$2" = - ]; then
+    rm -f "$1.part"
+  elif [ -f "$1.part" ] && [ "$(cairn_size "$1.part")" -ge "$2" ]; then
+    rm -f "$1.part"
   fi
-  if ! cairn_verify "$f.part" "$kind" "$pin"; then
-    echo "$id does not match its pinned $kind" >&2
-    cairn_event fetchFailed "$rank" ",\"file\":\"$id\",\"reason\":\"checksum\""
-    rm -f "$f.part"
-    exit 1
+}
+cairn_peer_get() {
+  local url="$1" pin="$2" token="$3" out="$4"
+  set -- -fsS --connect-timeout 5 --speed-limit 5000000 --speed-time 20 -C - -o "$out" -w '%{http_code}'
+  if [ "$pin" != - ]; then
+    set -- "$@" -k --pinnedpubkey "sha256//$pin"
+  fi
+  if [ "$token" != - ]; then
+    curl "$@" -H @<(printf 'Authorization: Bearer %s\n' "$token") "$url"
+  else
+    curl "$@" "$url"
+  fi
+}
+cairn_fetch() {
+  local rank="$1" id="$2" expected="$3" url="$4" f="$5" kind="$6" pin="$7"
+  local tagged=0 sources="" first=hf by="" rc code codes reason retried s label purl ppin ptoken
+  if [ -f "$f" ]; then
+    cairn_event cached "$rank" ",\"file\":\"$id\",\"bytes\":$(cairn_size "$f")"
+    return 0
+  fi
+  mkdir -p "$(dirname "$f")"
+  if [ "$rank" = 0 ] && [ -n "${CAIRN_BLOB_SOURCES:-}" ] && [ -r "$CAIRN_BLOB_SOURCES" ]; then
+    tagged=1
+    if [ "$kind" = sha256 ]; then
+      sources="$(grep -F "$pin " "$CAIRN_BLOB_SOURCES" || true)"
+    fi
+    if [ -n "$sources" ]; then
+      first="$(printf '%s\n' "$sources" | head -n 1 | cut -d ' ' -f 2)"
+    fi
+  fi
+  local more=""
+  if [ "$expected" != - ]; then
+    more=",\"expected\":$expected"
+  fi
+  if [ "$tagged" = 1 ]; then
+    more="$more,\"source\":\"$first\""
+  fi
+  cairn_event fetchBegin "$rank" ",\"file\":\"$id\"$more"
+  if [ -n "$sources" ]; then
+    while read -r s label purl ppin ptoken <&3; do
+      [ "$s" = "$pin" ] || continue
+      retried=0
+      while :; do
+        cairn_fresh_part "$f" "$expected"
+        codes="$(mktemp "${TMPDIR:-/tmp}/cairn-fetch.XXXXXX")"
+        cairn_peer_get "$purl" "$ppin" "$ptoken" "$f.part" >"$codes" &
+        if cairn_watch "$rank" "$id" "$f" $!; then rc=0; else rc=$?; fi
+        code="$(cat "$codes" 2>/dev/null || true)"
+        rm -f "$codes"
+        if [ "$rc" != 0 ] && [ "$code" = 416 ] && [ "$retried" = 0 ]; then
+          rm -f "$f.part"
+          retried=1
+          continue
+        fi
+        break
+      done
+      ptoken=""
+      if [ "$rc" = 0 ]; then
+        if cairn_verify "$f.part" "$kind" "$pin"; then
+          by="$label"
+          break
+        fi
+        reason=checksum
+        rm -f "$f.part"
+      elif [ "$code" = 503 ]; then
+        reason=busy
+      elif [ "$rc" = 6 ] || [ "$rc" = 7 ] || { [ "$rc" = 28 ] && [ "$code" = 000 ]; }; then
+        reason=unreachable
+      else
+        reason=transfer
+      fi
+      cairn_event fetchFallback "$rank" ",\"file\":\"$id\",\"from\":\"$label\",\"reason\":\"$reason\""
+    done 3<<<"$sources"
+  fi
+  if [ -z "$by" ]; then
+    retried=0
+    while :; do
+      cairn_fresh_part "$f" "$expected"
+      local resumed=0
+      if [ -s "$f.part" ]; then resumed=1; fi
+      hf_get "$url" "$f.part" &
+      if ! cairn_watch "$rank" "$id" "$f" $!; then
+        cairn_event fetchFailed "$rank" ",\"file\":\"$id\",\"reason\":\"transfer\""
+        rm -f "$f.part"
+        exit 1
+      fi
+      if cairn_verify "$f.part" "$kind" "$pin"; then
+        break
+      fi
+      rm -f "$f.part"
+      if [ "$resumed" = 1 ] && [ "$retried" = 0 ]; then
+        retried=1
+        continue
+      fi
+      echo "$id does not match its pinned $kind" >&2
+      cairn_event fetchFailed "$rank" ",\"file\":\"$id\",\"reason\":\"checksum\""
+      exit 1
+    done
+    by=hf
   fi
   mv "$f.part" "$f"
-  cairn_event fetchEnd "$rank" ",\"file\":\"$id\",\"bytes\":$(cairn_size "$f")"
+  more=""
+  if [ "$tagged" = 1 ]; then
+    more=",\"source\":\"$by\""
+  fi
+  cairn_event fetchEnd "$rank" ",\"file\":\"$id\",\"bytes\":$(cairn_size "$f")$more"
 }
 "#;
 
@@ -560,6 +668,16 @@ fn cache_prelude(out: &mut String) {
     out.push_str(HF_GET);
     out.push('\n');
     out.push_str(CAIRN_FETCH);
+}
+
+/// The event and fetch helpers exactly as a start renders them, for tests
+/// that run `cairn_fetch` against real servers.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn fetch_helpers() -> String {
+    let mut out = String::new();
+    events_prelude(&mut out);
+    cache_prelude(&mut out);
+    out
 }
 
 /// A pinned file as its events name it, `repo@revision/path`. It is printed
@@ -2482,7 +2600,8 @@ mod tests {
                 Some(&StartEvent::FetchBegin {
                     rank: 2,
                     file: file(),
-                    expected: None
+                    expected: None,
+                    source: None,
                 })
             );
             assert_eq!(
@@ -2490,7 +2609,8 @@ mod tests {
                 Some(&StartEvent::FetchEnd {
                     rank: 2,
                     file: file(),
-                    bytes: 5000
+                    bytes: 5000,
+                    source: None,
                 })
             );
             let samples = samples(&ran.events);
@@ -2516,7 +2636,8 @@ mod tests {
                 Some(&StartEvent::FetchBegin {
                     rank: 0,
                     file: "o/m@r/a".into(),
-                    expected: Some(5000)
+                    expected: Some(5000),
+                    source: None,
                 })
             );
             let begins = ran
@@ -2531,7 +2652,8 @@ mod tests {
                     StartEvent::FetchEnd {
                         rank: 0,
                         file: "o/m@r/a".into(),
-                        bytes: 5000
+                        bytes: 5000,
+                        source: None,
                     },
                     StartEvent::Cached {
                         rank: 0,
@@ -2597,6 +2719,184 @@ mod tests {
                 ran.events.last(),
                 Some(StartEvent::FetchEnd { bytes: 5000, .. })
             ));
+        }
+
+        /// A stub peer per URL: `busy` answers 503, `dead` never connects,
+        /// `good` serves `$src`, `bad` serves the wrong bytes, `cut` serves
+        /// 2000 bytes then fails, `range` answers 416 once and then serves.
+        /// Each call records the partial file's size when it began, and
+        /// whether it saw the Hugging Face token, in `$d/calls`.
+        const PEERS: &str = r#"
+cairn_peer_get() {
+  echo "$1 $(cairn_size "$4" 2>/dev/null || echo 0) token=$3 hf=${HF_TOKEN:-none}" >>"$d/calls"
+  case "$1" in
+    busy) printf 503; return 22 ;;
+    dead) printf 000; return 7 ;;
+    good) cat "$src" >"$4"; printf 200 ;;
+    bad) head -c 5000 /dev/urandom >"$4"; printf 200 ;;
+    cut) head -c 2000 /dev/zero >"$4"; printf 200; return 18 ;;
+    range) if [ -e "$d/ranged" ]; then cat "$src" >"$4"; printf 206; else touch "$d/ranged"; printf 416; return 22; fi ;;
+  esac
+}
+hf_get() { echo "hf $(cairn_size "$2" 2>/dev/null || echo 0)" >>"$d/calls"; size=$(cairn_size "$2" 2>/dev/null || echo 0); head -c $((5000 - size)) /dev/zero >>"$2"; }
+export CAIRN_BLOB_SOURCES="$d/sources"
+"#;
+
+        fn sources(dir: &std::path::Path, peers: &[&str]) -> String {
+            let lines: String = peers
+                .iter()
+                .map(|peer| format!("$pin peer:{peer} {peer} pinpin tok-{peer}\\n"))
+                .collect();
+            let _ = dir;
+            format!("printf \"{lines}\" >\"$d/sources\"\n")
+        }
+
+        fn calls(dir: &std::path::Path) -> Vec<String> {
+            std::fs::read_to_string(dir.join("calls"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+
+        fn fallbacks(events: &[StartEvent]) -> Vec<(String, PeerSourceFailure)> {
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    StartEvent::FetchFallback { from, reason, .. } => Some((from.clone(), *reason)),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn ended_by(events: &[StartEvent]) -> Option<String> {
+            events.iter().find_map(|event| match event {
+                StartEvent::FetchEnd { source, .. } => source.clone(),
+                _ => None,
+            })
+        }
+
+        use cairn_common::inference_start_events::FallbackReason as PeerSourceFailure;
+
+        #[test]
+        fn peers_are_tried_in_order_and_each_given_up_on_says_why() {
+            let dir = tempfile::tempdir().unwrap();
+            let body = format!(
+                "{PEERS}{}cairn_fetch 0 'o/m@r/w' 5000 unused \"$d/hf/w\" sha256 \"$pin\"\n",
+                sources(dir.path(), &["busy", "dead", "good"])
+            );
+            let ran = run(dir.path(), &body);
+            assert!(ran.ok, "{:?}", ran.events);
+            assert!(matches!(
+                ran.events.first(),
+                Some(StartEvent::FetchBegin { source: Some(source), .. }) if source == "peer:busy"
+            ));
+            assert_eq!(
+                fallbacks(&ran.events),
+                [
+                    ("peer:busy".to_string(), PeerSourceFailure::Busy),
+                    ("peer:dead".to_string(), PeerSourceFailure::Unreachable),
+                ]
+            );
+            assert_eq!(ended_by(&ran.events).as_deref(), Some("peer:good"));
+            let calls = calls(dir.path());
+            assert!(
+                calls.iter().all(|call| !call.starts_with("hf ")),
+                "{calls:?}"
+            );
+            assert!(dir.path().join("hf/w").exists());
+        }
+
+        #[test]
+        fn a_peer_that_dies_mid_body_is_resumed_from_hugging_face() {
+            let dir = tempfile::tempdir().unwrap();
+            let body = format!(
+                "{PEERS}{}cairn_fetch 0 'o/m@r/w' 5000 unused \"$d/hf/w\" sha256 \"$pin\"\n",
+                sources(dir.path(), &["cut"])
+            );
+            let ran = run(dir.path(), &body);
+            assert!(ran.ok, "{:?}", ran.events);
+            assert_eq!(
+                fallbacks(&ran.events),
+                [("peer:cut".to_string(), PeerSourceFailure::Transfer)]
+            );
+            assert_eq!(ended_by(&ran.events).as_deref(), Some("hf"));
+            assert!(calls(dir.path()).contains(&"hf 2000".to_string()));
+        }
+
+        #[test]
+        fn wrong_bytes_from_a_peer_fall_back_to_hugging_face_from_scratch() {
+            let dir = tempfile::tempdir().unwrap();
+            let body = format!(
+                "{PEERS}{}cairn_fetch 0 'o/m@r/w' 5000 unused \"$d/hf/w\" sha256 \"$pin\"\n",
+                sources(dir.path(), &["bad"])
+            );
+            let ran = run(dir.path(), &body);
+            assert!(ran.ok, "{:?}", ran.events);
+            assert_eq!(
+                fallbacks(&ran.events),
+                [("peer:bad".to_string(), PeerSourceFailure::Checksum)]
+            );
+            assert!(calls(dir.path()).contains(&"hf 0".to_string()));
+            assert_eq!(ended_by(&ran.events).as_deref(), Some("hf"));
+        }
+
+        #[test]
+        fn a_stale_whole_part_is_refetched_from_zero_and_a_416_is_retried_once() {
+            let dir = tempfile::tempdir().unwrap();
+            let body = format!(
+                "{PEERS}{}mkdir -p \"$d/hf\"; head -c 6000 /dev/zero >\"$d/hf/w.part\"\ncairn_fetch 0 'o/m@r/w' 5000 unused \"$d/hf/w\" sha256 \"$pin\"\n",
+                sources(dir.path(), &["range"])
+            );
+            let ran = run(dir.path(), &body);
+            assert!(ran.ok, "{:?}", ran.events);
+            let calls = calls(dir.path());
+            assert_eq!(calls.len(), 2, "{calls:?}");
+            assert!(
+                calls.iter().all(|call| call.starts_with("range 0 ")),
+                "{calls:?}"
+            );
+            assert!(fallbacks(&ran.events).is_empty());
+            assert_eq!(ended_by(&ran.events).as_deref(), Some("peer:range"));
+        }
+
+        #[test]
+        fn tokens_stay_with_their_own_source() {
+            let dir = tempfile::tempdir().unwrap();
+            let body = format!(
+                "{PEERS}{}export HF_TOKEN=hf-secret\nhf_get() {{ echo \"hf peer=${{ptoken:-none}}\" >>\"$d/calls\"; cat \"$src\" >\"$2\"; }}\ncairn_fetch 0 'o/m@r/w' 5000 unused \"$d/hf/w\" sha256 \"$pin\"\n",
+                sources(dir.path(), &["busy"])
+            );
+            let ran = run(dir.path(), &body);
+            assert!(ran.ok, "{:?}", ran.events);
+            let calls = calls(dir.path());
+            assert_eq!(
+                calls,
+                ["busy 0 token=tok-busy hf=hf-secret", "hf peer=none"],
+                "the stub peer sees the variable, which the real request never sends"
+            );
+        }
+
+        #[test]
+        fn without_a_sources_file_or_off_the_head_events_keep_their_old_shape() {
+            let dir = tempfile::tempdir().unwrap();
+            let body = format!(
+                "{PEERS}{}cairn_fetch 1 'o/m@r/x' 5000 unused \"$d/hf/x\" sha256 \"$pin\"\nunset CAIRN_BLOB_SOURCES\ncairn_fetch 0 'o/m@r/y' 5000 unused \"$d/hf/y\" sha256 \"$pin\"\n",
+                sources(dir.path(), &["good"])
+            );
+            let ran = run(dir.path(), &body);
+            assert!(ran.ok, "{:?}", ran.events);
+            assert!(ran.events.iter().all(|event| !matches!(
+                event,
+                StartEvent::FetchBegin {
+                    source: Some(_),
+                    ..
+                } | StartEvent::FetchEnd {
+                    source: Some(_),
+                    ..
+                }
+            )));
+            assert!(calls(dir.path()).iter().all(|call| call.starts_with("hf ")));
         }
     }
 

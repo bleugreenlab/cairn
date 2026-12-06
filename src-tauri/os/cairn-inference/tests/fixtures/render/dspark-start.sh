@@ -13,7 +13,7 @@ cairn_begin() { cairn_event prepareBegin "$1" ",\"step\":\"$2\""; }
 cairn_end() { cairn_event prepareEnd "$1" ",\"step\":\"$2\",\"cached\":$3"; }
 cairn_size() { stat -c %s "$1" 2>/dev/null || stat -f %z "$1" 2>/dev/null || echo 0; }
 hf="${HF_HOME:-$HOME/.cache/huggingface}"
-hf_get() { if [ -z "${HF_TOKEN:-}" ] && [ -s "$hf/token" ]; then HF_TOKEN="$(cat "$hf/token")"; fi; if [ -n "${HF_TOKEN:-}" ]; then curl -fsSL --retry 3 -H @<(printf 'Authorization: Bearer %s\n' "$HF_TOKEN") -o "$2" "$1"; else curl -fsSL --retry 3 -o "$2" "$1"; fi; }
+hf_get() { if [ -z "${HF_TOKEN:-}" ] && [ -s "$hf/token" ]; then HF_TOKEN="$(cat "$hf/token")"; fi; if [ -n "${HF_TOKEN:-}" ]; then curl -fsSL --retry 3 -C - -H @<(printf 'Authorization: Bearer %s\n' "$HF_TOKEN") -o "$2" "$1"; else curl -fsSL --retry 3 -C - -o "$2" "$1"; fi; }
 cairn_progress_every=10
 cairn_verify() {
   case "$2" in
@@ -22,20 +22,8 @@ cairn_verify() {
     *) return 1 ;;
   esac
 }
-cairn_fetch() {
-  local rank="$1" id="$2" expected="$3" url="$4" f="$5" kind="$6" pin="$7" pid ticks=0
-  if [ -f "$f" ]; then
-    cairn_event cached "$rank" ",\"file\":\"$id\",\"bytes\":$(cairn_size "$f")"
-    return 0
-  fi
-  mkdir -p "$(dirname "$f")"
-  if [ "$expected" = - ]; then
-    cairn_event fetchBegin "$rank" ",\"file\":\"$id\""
-  else
-    cairn_event fetchBegin "$rank" ",\"file\":\"$id\",\"expected\":$expected"
-  fi
-  hf_get "$url" "$f.part" &
-  pid=$!
+cairn_watch() {
+  local rank="$1" id="$2" f="$3" pid="$4" ticks=0
   while kill -0 "$pid" 2>/dev/null; do
     sleep 0.2
     ticks=$((ticks + 1))
@@ -43,19 +31,120 @@ cairn_fetch() {
       cairn_event fetchProgress "$rank" ",\"file\":\"$id\",\"bytes\":$(cairn_size "$f.part")"
     fi
   done
-  if ! wait "$pid"; then
-    cairn_event fetchFailed "$rank" ",\"file\":\"$id\",\"reason\":\"transfer\""
-    rm -f "$f.part"
-    exit 1
+  wait "$pid"
+}
+cairn_fresh_part() {
+  if [ "$2" = - ]; then
+    rm -f "$1.part"
+  elif [ -f "$1.part" ] && [ "$(cairn_size "$1.part")" -ge "$2" ]; then
+    rm -f "$1.part"
   fi
-  if ! cairn_verify "$f.part" "$kind" "$pin"; then
-    echo "$id does not match its pinned $kind" >&2
-    cairn_event fetchFailed "$rank" ",\"file\":\"$id\",\"reason\":\"checksum\""
-    rm -f "$f.part"
-    exit 1
+}
+cairn_peer_get() {
+  local url="$1" pin="$2" token="$3" out="$4"
+  set -- -fsS --connect-timeout 5 --speed-limit 5000000 --speed-time 20 -C - -o "$out" -w '%{http_code}'
+  if [ "$pin" != - ]; then
+    set -- "$@" -k --pinnedpubkey "sha256//$pin"
+  fi
+  if [ "$token" != - ]; then
+    curl "$@" -H @<(printf 'Authorization: Bearer %s\n' "$token") "$url"
+  else
+    curl "$@" "$url"
+  fi
+}
+cairn_fetch() {
+  local rank="$1" id="$2" expected="$3" url="$4" f="$5" kind="$6" pin="$7"
+  local tagged=0 sources="" first=hf by="" rc code codes reason retried s label purl ppin ptoken
+  if [ -f "$f" ]; then
+    cairn_event cached "$rank" ",\"file\":\"$id\",\"bytes\":$(cairn_size "$f")"
+    return 0
+  fi
+  mkdir -p "$(dirname "$f")"
+  if [ "$rank" = 0 ] && [ -n "${CAIRN_BLOB_SOURCES:-}" ] && [ -r "$CAIRN_BLOB_SOURCES" ]; then
+    tagged=1
+    if [ "$kind" = sha256 ]; then
+      sources="$(grep -F "$pin " "$CAIRN_BLOB_SOURCES" || true)"
+    fi
+    if [ -n "$sources" ]; then
+      first="$(printf '%s\n' "$sources" | head -n 1 | cut -d ' ' -f 2)"
+    fi
+  fi
+  local more=""
+  if [ "$expected" != - ]; then
+    more=",\"expected\":$expected"
+  fi
+  if [ "$tagged" = 1 ]; then
+    more="$more,\"source\":\"$first\""
+  fi
+  cairn_event fetchBegin "$rank" ",\"file\":\"$id\"$more"
+  if [ -n "$sources" ]; then
+    while read -r s label purl ppin ptoken <&3; do
+      [ "$s" = "$pin" ] || continue
+      retried=0
+      while :; do
+        cairn_fresh_part "$f" "$expected"
+        codes="$(mktemp "${TMPDIR:-/tmp}/cairn-fetch.XXXXXX")"
+        cairn_peer_get "$purl" "$ppin" "$ptoken" "$f.part" >"$codes" &
+        if cairn_watch "$rank" "$id" "$f" $!; then rc=0; else rc=$?; fi
+        code="$(cat "$codes" 2>/dev/null || true)"
+        rm -f "$codes"
+        if [ "$rc" != 0 ] && [ "$code" = 416 ] && [ "$retried" = 0 ]; then
+          rm -f "$f.part"
+          retried=1
+          continue
+        fi
+        break
+      done
+      ptoken=""
+      if [ "$rc" = 0 ]; then
+        if cairn_verify "$f.part" "$kind" "$pin"; then
+          by="$label"
+          break
+        fi
+        reason=checksum
+        rm -f "$f.part"
+      elif [ "$code" = 503 ]; then
+        reason=busy
+      elif [ "$rc" = 6 ] || [ "$rc" = 7 ] || { [ "$rc" = 28 ] && [ "$code" = 000 ]; }; then
+        reason=unreachable
+      else
+        reason=transfer
+      fi
+      cairn_event fetchFallback "$rank" ",\"file\":\"$id\",\"from\":\"$label\",\"reason\":\"$reason\""
+    done 3<<<"$sources"
+  fi
+  if [ -z "$by" ]; then
+    retried=0
+    while :; do
+      cairn_fresh_part "$f" "$expected"
+      local resumed=0
+      if [ -s "$f.part" ]; then resumed=1; fi
+      hf_get "$url" "$f.part" &
+      if ! cairn_watch "$rank" "$id" "$f" $!; then
+        cairn_event fetchFailed "$rank" ",\"file\":\"$id\",\"reason\":\"transfer\""
+        rm -f "$f.part"
+        exit 1
+      fi
+      if cairn_verify "$f.part" "$kind" "$pin"; then
+        break
+      fi
+      rm -f "$f.part"
+      if [ "$resumed" = 1 ] && [ "$retried" = 0 ]; then
+        retried=1
+        continue
+      fi
+      echo "$id does not match its pinned $kind" >&2
+      cairn_event fetchFailed "$rank" ",\"file\":\"$id\",\"reason\":\"checksum\""
+      exit 1
+    done
+    by=hf
   fi
   mv "$f.part" "$f"
-  cairn_event fetchEnd "$rank" ",\"file\":\"$id\",\"bytes\":$(cairn_size "$f")"
+  more=""
+  if [ "$tagged" = 1 ]; then
+    more=",\"source\":\"$by\""
+  fi
+  cairn_event fetchEnd "$rank" ",\"file\":\"$id\",\"bytes\":$(cairn_size "$f")$more"
 }
 src="${CAIRN_INFERENCE_DIR:-$HOME/.cairn/inference}/sources/f3d76450f3d76450f3d76450f3d76450f3d76450"
 cairn_begin 1 source
@@ -80,7 +169,7 @@ cairn_begin() { cairn_event prepareBegin "$1" ",\"step\":\"$2\""; }
 cairn_end() { cairn_event prepareEnd "$1" ",\"step\":\"$2\",\"cached\":$3"; }
 cairn_size() { stat -c %s "$1" 2>/dev/null || stat -f %z "$1" 2>/dev/null || echo 0; }
 hf="${HF_HOME:-$HOME/.cache/huggingface}"
-hf_get() { if [ -z "${HF_TOKEN:-}" ] && [ -s "$hf/token" ]; then HF_TOKEN="$(cat "$hf/token")"; fi; if [ -n "${HF_TOKEN:-}" ]; then curl -fsSL --retry 3 -H @<(printf 'Authorization: Bearer %s\n' "$HF_TOKEN") -o "$2" "$1"; else curl -fsSL --retry 3 -o "$2" "$1"; fi; }
+hf_get() { if [ -z "${HF_TOKEN:-}" ] && [ -s "$hf/token" ]; then HF_TOKEN="$(cat "$hf/token")"; fi; if [ -n "${HF_TOKEN:-}" ]; then curl -fsSL --retry 3 -C - -H @<(printf 'Authorization: Bearer %s\n' "$HF_TOKEN") -o "$2" "$1"; else curl -fsSL --retry 3 -C - -o "$2" "$1"; fi; }
 cairn_progress_every=10
 cairn_verify() {
   case "$2" in
@@ -89,20 +178,8 @@ cairn_verify() {
     *) return 1 ;;
   esac
 }
-cairn_fetch() {
-  local rank="$1" id="$2" expected="$3" url="$4" f="$5" kind="$6" pin="$7" pid ticks=0
-  if [ -f "$f" ]; then
-    cairn_event cached "$rank" ",\"file\":\"$id\",\"bytes\":$(cairn_size "$f")"
-    return 0
-  fi
-  mkdir -p "$(dirname "$f")"
-  if [ "$expected" = - ]; then
-    cairn_event fetchBegin "$rank" ",\"file\":\"$id\""
-  else
-    cairn_event fetchBegin "$rank" ",\"file\":\"$id\",\"expected\":$expected"
-  fi
-  hf_get "$url" "$f.part" &
-  pid=$!
+cairn_watch() {
+  local rank="$1" id="$2" f="$3" pid="$4" ticks=0
   while kill -0 "$pid" 2>/dev/null; do
     sleep 0.2
     ticks=$((ticks + 1))
@@ -110,19 +187,120 @@ cairn_fetch() {
       cairn_event fetchProgress "$rank" ",\"file\":\"$id\",\"bytes\":$(cairn_size "$f.part")"
     fi
   done
-  if ! wait "$pid"; then
-    cairn_event fetchFailed "$rank" ",\"file\":\"$id\",\"reason\":\"transfer\""
-    rm -f "$f.part"
-    exit 1
+  wait "$pid"
+}
+cairn_fresh_part() {
+  if [ "$2" = - ]; then
+    rm -f "$1.part"
+  elif [ -f "$1.part" ] && [ "$(cairn_size "$1.part")" -ge "$2" ]; then
+    rm -f "$1.part"
   fi
-  if ! cairn_verify "$f.part" "$kind" "$pin"; then
-    echo "$id does not match its pinned $kind" >&2
-    cairn_event fetchFailed "$rank" ",\"file\":\"$id\",\"reason\":\"checksum\""
-    rm -f "$f.part"
-    exit 1
+}
+cairn_peer_get() {
+  local url="$1" pin="$2" token="$3" out="$4"
+  set -- -fsS --connect-timeout 5 --speed-limit 5000000 --speed-time 20 -C - -o "$out" -w '%{http_code}'
+  if [ "$pin" != - ]; then
+    set -- "$@" -k --pinnedpubkey "sha256//$pin"
+  fi
+  if [ "$token" != - ]; then
+    curl "$@" -H @<(printf 'Authorization: Bearer %s\n' "$token") "$url"
+  else
+    curl "$@" "$url"
+  fi
+}
+cairn_fetch() {
+  local rank="$1" id="$2" expected="$3" url="$4" f="$5" kind="$6" pin="$7"
+  local tagged=0 sources="" first=hf by="" rc code codes reason retried s label purl ppin ptoken
+  if [ -f "$f" ]; then
+    cairn_event cached "$rank" ",\"file\":\"$id\",\"bytes\":$(cairn_size "$f")"
+    return 0
+  fi
+  mkdir -p "$(dirname "$f")"
+  if [ "$rank" = 0 ] && [ -n "${CAIRN_BLOB_SOURCES:-}" ] && [ -r "$CAIRN_BLOB_SOURCES" ]; then
+    tagged=1
+    if [ "$kind" = sha256 ]; then
+      sources="$(grep -F "$pin " "$CAIRN_BLOB_SOURCES" || true)"
+    fi
+    if [ -n "$sources" ]; then
+      first="$(printf '%s\n' "$sources" | head -n 1 | cut -d ' ' -f 2)"
+    fi
+  fi
+  local more=""
+  if [ "$expected" != - ]; then
+    more=",\"expected\":$expected"
+  fi
+  if [ "$tagged" = 1 ]; then
+    more="$more,\"source\":\"$first\""
+  fi
+  cairn_event fetchBegin "$rank" ",\"file\":\"$id\"$more"
+  if [ -n "$sources" ]; then
+    while read -r s label purl ppin ptoken <&3; do
+      [ "$s" = "$pin" ] || continue
+      retried=0
+      while :; do
+        cairn_fresh_part "$f" "$expected"
+        codes="$(mktemp "${TMPDIR:-/tmp}/cairn-fetch.XXXXXX")"
+        cairn_peer_get "$purl" "$ppin" "$ptoken" "$f.part" >"$codes" &
+        if cairn_watch "$rank" "$id" "$f" $!; then rc=0; else rc=$?; fi
+        code="$(cat "$codes" 2>/dev/null || true)"
+        rm -f "$codes"
+        if [ "$rc" != 0 ] && [ "$code" = 416 ] && [ "$retried" = 0 ]; then
+          rm -f "$f.part"
+          retried=1
+          continue
+        fi
+        break
+      done
+      ptoken=""
+      if [ "$rc" = 0 ]; then
+        if cairn_verify "$f.part" "$kind" "$pin"; then
+          by="$label"
+          break
+        fi
+        reason=checksum
+        rm -f "$f.part"
+      elif [ "$code" = 503 ]; then
+        reason=busy
+      elif [ "$rc" = 6 ] || [ "$rc" = 7 ] || { [ "$rc" = 28 ] && [ "$code" = 000 ]; }; then
+        reason=unreachable
+      else
+        reason=transfer
+      fi
+      cairn_event fetchFallback "$rank" ",\"file\":\"$id\",\"from\":\"$label\",\"reason\":\"$reason\""
+    done 3<<<"$sources"
+  fi
+  if [ -z "$by" ]; then
+    retried=0
+    while :; do
+      cairn_fresh_part "$f" "$expected"
+      local resumed=0
+      if [ -s "$f.part" ]; then resumed=1; fi
+      hf_get "$url" "$f.part" &
+      if ! cairn_watch "$rank" "$id" "$f" $!; then
+        cairn_event fetchFailed "$rank" ",\"file\":\"$id\",\"reason\":\"transfer\""
+        rm -f "$f.part"
+        exit 1
+      fi
+      if cairn_verify "$f.part" "$kind" "$pin"; then
+        break
+      fi
+      rm -f "$f.part"
+      if [ "$resumed" = 1 ] && [ "$retried" = 0 ]; then
+        retried=1
+        continue
+      fi
+      echo "$id does not match its pinned $kind" >&2
+      cairn_event fetchFailed "$rank" ",\"file\":\"$id\",\"reason\":\"checksum\""
+      exit 1
+    done
+    by=hf
   fi
   mv "$f.part" "$f"
-  cairn_event fetchEnd "$rank" ",\"file\":\"$id\",\"bytes\":$(cairn_size "$f")"
+  more=""
+  if [ "$tagged" = 1 ]; then
+    more=",\"source\":\"$by\""
+  fi
+  cairn_event fetchEnd "$rank" ",\"file\":\"$id\",\"bytes\":$(cairn_size "$f")$more"
 }
 src="${CAIRN_INFERENCE_DIR:-$HOME/.cairn/inference}/sources/f3d76450f3d76450f3d76450f3d76450f3d76450"
 cairn_begin 0 source

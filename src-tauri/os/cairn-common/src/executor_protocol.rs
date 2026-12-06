@@ -1181,9 +1181,12 @@ pub enum EdgeId {
     PageCallFilesystemRead,
     /// A page-call batch reaching any socket but its executor's relay.
     PageCallEgress,
+    /// A LAN peer reading a weight file from this executor's blob server,
+    /// with a bearer the runner granted for exactly that file.
+    ExecutorBlobServeIngress,
 }
 impl EdgeId {
-    pub const COUNT: usize = 76;
+    pub const COUNT: usize = 77;
     pub const fn definition(self) -> &'static EdgeDefinition {
         &CONTAINMENT_EDGE_DEFINITIONS[self as usize]
     }
@@ -1201,6 +1204,9 @@ pub enum EnvelopeId {
 pub enum Authentication {
     None,
     ExecutorEnrollment,
+    /// A short-lived bearer the runner minted for one resource and one
+    /// requester, checked against the grants the serving executor holds.
+    RunnerGrant,
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -3232,6 +3238,35 @@ pub const CONTAINMENT_EDGE_DEFINITIONS: [EdgeDefinition; EdgeId::COUNT] = [
         claim_revision: 1,
         supported_probe_versions: PROBE_VERSIONS,
     },
+    // A LAN peer reading one pinned weight file from this executor's blob
+    // server. The listener binds only LAN interface addresses, and only while
+    // the runner has granted a read; each request carries a per-file,
+    // per-requester bearer that expires with the start it serves and is revoked
+    // when that start ends. Reads resolve under the Hugging Face hub directory
+    // alone, so the cache's own credentials are never reachable.
+    EdgeDefinition {
+        id: EdgeId::ExecutorBlobServeIngress,
+        key: EdgeKey {
+            source: TrustDomain::ExternalNetwork,
+            destination: TrustDomain::ExecutorHost,
+            direction: Direction::GuestToDest,
+            carrier: Carrier::Socket,
+            process_class: ProcessClass::ExecutorItself,
+            effect: EffectClass::Read,
+            policy_mode: PolicyMode::NotApplicable,
+        },
+        authentication: Authentication::RunnerGrant,
+        declared_envelopes: NO_ENVELOPES,
+        mediation: MediationPoint::ExecutorLink,
+        scoping: EdgeScoping::Execution,
+        mutability: Mutability::Mutable,
+        persistence: Persistence::Execution,
+        audit_evidence: AuditEvidence::ProtocolJournal,
+        revocation: Revocation::ExecutionCompletion,
+        invalidation_inputs: LISTENER_INPUTS,
+        claim_revision: 1,
+        supported_probe_versions: PROBE_VERSIONS,
+    },
 ];
 // CONTAINMENT_INVENTORY_END
 
@@ -3316,6 +3351,7 @@ pub const CONTAINMENT_EDGE_IDS: [EdgeId; EdgeId::COUNT] = [
     EdgeId::DevInstanceHostSocketUnconfined,
     EdgeId::PageCallFilesystemRead,
     EdgeId::PageCallEgress,
+    EdgeId::ExecutorBlobServeIngress,
 ];
 const _: () = assert!(CONTAINMENT_EDGE_IDS.len() == EdgeId::COUNT);
 
@@ -10758,7 +10794,26 @@ pub struct LearnedResourceEstimate {
 /// which only the runner's own surfaces read. What a runner gets wrong talking
 /// to an older executor: nothing new; that executor omits the field, and its
 /// retained results hold a drain as they did. An older runner ignores it.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 190;
+///
+/// Version 191 (cairn/8318) lets an inference start pull pinned weight files
+/// from a LAN peer that already holds them, before Hugging Face. An executor
+/// reports the Hugging Face snapshot files it holds
+/// ([`ExecutorMessage::WeightHoldings`]). The runner grants a holder
+/// short-lived, per-file bearers ([`ExecutorMessage::BlobGrants`]), which the
+/// holder answers naming where it serves ([`ExecutorMessage::BlobGrantsAck`])
+/// and which are withdrawn when the start ends
+/// ([`ExecutorMessage::RevokeBlobGrants`]). [`DeploymentOperation::Start`]
+/// gains a defaulted `peer_sources` that the start's fetch tries before
+/// Hugging Face, the target names a peer it could not use
+/// ([`ExecutorMessage::PeerSourceFailed`]), and [`WeightTotals`] gains a
+/// defaulted `by_source`. The holder's listener is the new
+/// [`EdgeId::ExecutorBlobServeIngress`]. What a runner gets wrong talking to an
+/// older executor: that executor cannot decode a grant, so as a holder it
+/// would neither serve nor acknowledge, and as a target it drops
+/// `peer_sources` and fetches everything from Hugging Face. Neither role is
+/// given to it.
+/// Older executors: gated by [`PeerFeature::BlobPeerTransfer`].
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 191;
 
 /// The version `build.rs` derived from the paragraphs above
 /// [`EXECUTOR_PROTOCOL_VERSION`].
@@ -10885,16 +10940,21 @@ pub enum PeerFeature {
     /// environment. An older peer drops the field and runs an operator act
     /// without it, so such a batch is not placed there.
     OperatorLoginShell,
+    /// Peer weight transfer: the executor reports its weight holdings, serves
+    /// granted blobs, and fetches from peer sources. An older peer is never
+    /// chosen as a holder and is never given peer sources.
+    BlobPeerTransfer,
 }
 
 impl PeerFeature {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::WholeMemoryCharge,
         Self::ItemSandboxMode,
         Self::LiveStorageGuard,
         Self::BoundedBatchPreparation,
         Self::HealthOnlyUpdate,
         Self::OperatorLoginShell,
+        Self::BlobPeerTransfer,
     ];
 
     /// The ledger's version, including the number assigned to NEXT at landing.
@@ -10911,6 +10971,7 @@ impl PeerFeature {
             Self::BoundedBatchPreparation => "BoundedBatchPreparation",
             Self::HealthOnlyUpdate => "HealthOnlyUpdate",
             Self::OperatorLoginShell => "OperatorLoginShell",
+            Self::BlobPeerTransfer => "BlobPeerTransfer",
         }
     }
 
@@ -10925,6 +10986,7 @@ impl PeerFeature {
             }
             Self::HealthOnlyUpdate => "health updates without resending unchanged snapshots",
             Self::OperatorLoginShell => "an operator act in the operator's login-shell environment",
+            Self::BlobPeerTransfer => "weight files pulled from a LAN peer",
         }
     }
 }
@@ -29624,6 +29686,11 @@ pub enum DeploymentOperation {
         cleanup: Option<DeploymentScript>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         api_key: Option<DeploymentApiKey>,
+        /// LAN peers granted to serve some of the start's pinned files, which
+        /// its fetch tries, in order, before Hugging Face. Empty for a start
+        /// with no peer holding anything it lacks.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        peer_sources: Vec<PeerBlobSource>,
     },
     /// Run `script`, bounded by `timeout_secs`, then wait up to
     /// `stopped_health_wait_secs` for `health_url` to stop answering. A start
@@ -29727,8 +29794,10 @@ pub struct StepTiming {
     pub cached: bool,
 }
 
-/// The pinned files of a finished start.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+/// The pinned files of a finished start. `by_source` splits the fetched files
+/// by where they came from; empty from an executor that predates peer
+/// transfer, whose fetches all came from Hugging Face.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct WeightTotals {
     pub transferred: u64,
@@ -29737,6 +29806,157 @@ pub struct WeightTotals {
     pub total: Option<u64>,
     pub files_fetched: u32,
     pub files_cached: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub by_source: Vec<WeightSourceTotals>,
+}
+
+/// Where a fetched pinned file's bytes came from.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum WeightFetchSource {
+    /// A LAN peer, by its public machine name.
+    Peer {
+        holder: String,
+    },
+    HuggingFace,
+}
+
+impl WeightFetchSource {
+    /// The `source` a start event names: `peer:<holder>` or `hf`. Anything
+    /// else is not a source this build knows.
+    pub fn parse(label: &str) -> Option<Self> {
+        match label {
+            "hf" => Some(Self::HuggingFace),
+            _ => label
+                .strip_prefix("peer:")
+                .filter(|holder| !holder.is_empty())
+                .map(|holder| Self::Peer {
+                    holder: holder.to_string(),
+                }),
+        }
+    }
+}
+
+/// The files one source supplied to a finished start. `ms` is the wall-clock
+/// union of that source's fetches, as [`StartTiming::download_ms`] is of all.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WeightSourceTotals {
+    pub source: WeightFetchSource,
+    pub files: u32,
+    pub bytes: u64,
+    pub ms: u64,
+}
+
+/// One file an executor holds in its Hugging Face cache, as the cache's own
+/// layout names it: `hub/models--<repo>/snapshots/<revision>/<path>`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "camelCase")]
+pub struct HeldWeight {
+    pub repo: String,
+    /// The snapshot directory's name, a commit.
+    pub revision: String,
+    pub path: String,
+    pub size: u64,
+}
+
+/// A named ref of a cached repository (`refs/<name>`, e.g. `main`) and the
+/// snapshot it resolves to, so a profile pinned to the ref matches files held
+/// under the commit.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "camelCase")]
+pub struct HeldWeightRef {
+    pub repo: String,
+    pub name: String,
+    pub revision: String,
+}
+
+/// Which directory a granted blob is read from. Only the Hugging Face hub
+/// today; a grant never names a path outside its root.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub enum BlobRoot {
+    /// `$HF_HOME/hub`, never `$HF_HOME` itself, which holds the machine's
+    /// Hugging Face credentials.
+    WeightCache,
+}
+
+/// The bearer that authorizes one blob read. Secret: never logged, never
+/// rendered into a script.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(transparent)]
+pub struct BlobToken(String);
+
+impl BlobToken {
+    pub fn new(token: String) -> Self {
+        Self(token)
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for BlobToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BlobToken(<redacted>)")
+    }
+}
+
+/// The runner's leave for one requester to read one blob from one holder,
+/// until `expires_at_unix_ms` or until revoked. Addressed by content: the
+/// holder serves `sha256` from `rel_path` under `root`, at most `size` bytes,
+/// and only to a request bearing `token`. `requester` is the requesting
+/// machine's public name, for attribution; the token alone is the proof.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BlobGrant {
+    pub grant_id: String,
+    pub sha256: String,
+    pub token: BlobToken,
+    pub requester: String,
+    pub root: BlobRoot,
+    pub rel_path: String,
+    pub size: u64,
+    pub expires_at_unix_ms: u64,
+}
+
+/// Where a holder serves its granted blobs: `host:port` endpoints on its LAN
+/// interfaces, and the base64 SHA-256 of its certificate's public key, as
+/// `curl --pinnedpubkey sha256//` takes it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BlobServing {
+    pub endpoints: Vec<String>,
+    pub spki_sha256: String,
+}
+
+/// One granted peer source of one pinned file, as a start's target receives
+/// it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerBlobSource {
+    pub sha256: String,
+    /// The holder's public machine name.
+    pub holder: String,
+    pub endpoints: Vec<String>,
+    pub spki_sha256: String,
+    pub token: BlobToken,
+}
+
+/// Why a start's target did not take a file from a peer it was given.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub enum PeerSourceFailure {
+    /// No endpoint of the holder answered.
+    Unreachable,
+    /// The transfer failed or stalled.
+    Transfer,
+    /// The holder was serving as many transfers as it allows.
+    Busy,
+    /// The bytes it served did not match the file's pinned sha256.
+    Checksum,
 }
 
 /// How a start that ran spent its time, from the head receiving the command
@@ -30260,6 +30480,42 @@ pub enum ExecutorMessage {
         command_id: String,
         deployment: String,
         phase: DeploymentPhaseReport,
+    },
+    /// Executor → runner. Every pinned-weight file this machine's Hugging Face
+    /// cache holds, whole, replacing what it reported before. Sent after
+    /// Ready, after each start ends, and on a slow timer.
+    WeightHoldings {
+        files: Vec<HeldWeight>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        refs: Vec<HeldWeightRef>,
+    },
+    /// Runner → executor. Serve these blobs to the requesters they name.
+    /// Answered by [`Self::BlobGrantsAck`] with the same `correlation_id`.
+    BlobGrants {
+        correlation_id: String,
+        grants: Vec<BlobGrant>,
+    },
+    /// Executor → runner. The grants this machine accepted, and where it
+    /// serves them; `serving` is `None`, with nothing accepted, when it could
+    /// not serve at all.
+    BlobGrantsAck {
+        correlation_id: String,
+        accepted: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        serving: Option<BlobServing>,
+    },
+    /// Runner → executor. Stop honouring these grants.
+    RevokeBlobGrants {
+        grant_ids: Vec<String>,
+    },
+    /// Executor → runner. A start this machine heads could not use `holder`
+    /// for `file` (`repo@revision/path`), or for any file when `file` is
+    /// `None`.
+    PeerSourceFailed {
+        holder: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file: Option<String>,
+        reason: PeerSourceFailure,
     },
     ResidencyRequest {
         correlation_id: String,
@@ -31573,6 +31829,13 @@ mod tests {
                         timeout_secs: 600,
                     }),
                     api_key: None,
+                    peer_sources: vec![PeerBlobSource {
+                        sha256: "ab".repeat(32),
+                        holder: "local".into(),
+                        endpoints: vec!["192.168.1.20:3851".into()],
+                        spki_sha256: "q83vEjRWeJA=".into(),
+                        token: BlobToken::new("secret".into()),
+                    }],
                 },
             },
             ExecutorMessage::DeploymentCommand {
@@ -31651,6 +31914,22 @@ mod tests {
                             total: Some(16_800_000_000),
                             files_fetched: 4,
                             files_cached: 0,
+                            by_source: vec![
+                                WeightSourceTotals {
+                                    source: WeightFetchSource::Peer {
+                                        holder: "local".into(),
+                                    },
+                                    files: 3,
+                                    bytes: 16_000_000_000,
+                                    ms: 70_000,
+                                },
+                                WeightSourceTotals {
+                                    source: WeightFetchSource::HuggingFace,
+                                    files: 1,
+                                    bytes: 800_000_000,
+                                    ms: 9_000,
+                                },
+                            ],
                         },
                     }),
                 },
@@ -31689,6 +31968,48 @@ mod tests {
                 command_id: "stop-1".into(),
                 deployment: "dsv4f-tp2".into(),
                 phase: DeploymentPhaseReport::Stopped,
+            },
+            ExecutorMessage::WeightHoldings {
+                files: vec![HeldWeight {
+                    repo: "org/model".into(),
+                    revision: "c".repeat(40),
+                    path: "model-00001-of-00002.safetensors".into(),
+                    size: 4_000_000_000,
+                }],
+                refs: vec![HeldWeightRef {
+                    repo: "org/model".into(),
+                    name: "main".into(),
+                    revision: "c".repeat(40),
+                }],
+            },
+            ExecutorMessage::BlobGrants {
+                correlation_id: "grants-1".into(),
+                grants: vec![BlobGrant {
+                    grant_id: "g1".into(),
+                    sha256: "ab".repeat(32),
+                    token: BlobToken::new("secret".into()),
+                    requester: "fedora".into(),
+                    root: BlobRoot::WeightCache,
+                    rel_path: "models--org--model/snapshots/c/model.safetensors".into(),
+                    size: 4_000_000_000,
+                    expires_at_unix_ms: 1_800_000_000_000,
+                }],
+            },
+            ExecutorMessage::BlobGrantsAck {
+                correlation_id: "grants-1".into(),
+                accepted: vec!["g1".into()],
+                serving: Some(BlobServing {
+                    endpoints: vec!["192.168.1.20:3851".into()],
+                    spki_sha256: "q83vEjRWeJA=".into(),
+                }),
+            },
+            ExecutorMessage::RevokeBlobGrants {
+                grant_ids: vec!["g1".into()],
+            },
+            ExecutorMessage::PeerSourceFailed {
+                holder: "local".into(),
+                file: Some("org/model@main/model.safetensors".into()),
+                reason: PeerSourceFailure::Checksum,
             },
             ExecutorMessage::ResidencyRequest {
                 granted_entry_id: None,
@@ -31917,7 +32238,7 @@ mod tests {
     /// Every variant, by position. No wildcard arm, so a new variant does not
     /// compile here until it is counted, and `every_message_variant` is held
     /// to it by the tests below.
-    const MESSAGE_VARIANTS: usize = 60;
+    const MESSAGE_VARIANTS: usize = 65;
     fn message_variant_ordinal(message: &ExecutorMessage) -> usize {
         use ExecutorMessage::*;
         match message {
@@ -31981,6 +32302,11 @@ mod tests {
             HeadroomReleased { .. } => 57,
             Room { .. } => 58,
             HealthUpdated { .. } => 59,
+            WeightHoldings { .. } => 60,
+            BlobGrants { .. } => 61,
+            BlobGrantsAck { .. } => 62,
+            RevokeBlobGrants { .. } => 63,
+            PeerSourceFailed { .. } => 64,
         }
     }
 

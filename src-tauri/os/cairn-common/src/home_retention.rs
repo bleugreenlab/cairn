@@ -609,6 +609,12 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
         )
     },
     dir(
+        "blob-server",
+        "cairn-exec blob_server: the self-signed identity LAN peers pin to pull weight files",
+        "execution",
+        Singleton("one certificate and key, kept for the life of the home"),
+    ),
+    dir(
         "voice",
         "cairn-core voice installer engines",
         "voice",

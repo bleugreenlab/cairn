@@ -905,6 +905,26 @@ impl Fleet {
                 self.deliver_deployment_report(executor_id, command_id, deployment, phase);
                 false
             }
+            ExecutorMessage::WeightHoldings { files, refs } => {
+                self.record_weight_holdings(executor_id, files, refs);
+                false
+            }
+            ExecutorMessage::BlobGrantsAck {
+                correlation_id,
+                accepted,
+                serving,
+            } => {
+                self.deliver_blob_ack(&correlation_id, accepted, serving);
+                false
+            }
+            ExecutorMessage::PeerSourceFailed {
+                holder,
+                file,
+                reason,
+            } => {
+                self.note_peer_source_failed(executor_id, holder, file, reason);
+                false
+            }
             _ => false,
         }
     }

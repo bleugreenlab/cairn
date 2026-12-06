@@ -31,8 +31,27 @@ pub enum FetchFailure {
     Checksum,
 }
 
+/// Why a fetch gave up on one of its sources and tried the next.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum FallbackReason {
+    /// No connection was made.
+    Unreachable,
+    /// The transfer failed or stalled.
+    Transfer,
+    /// The source was serving as many transfers as it allows.
+    Busy,
+    /// The bytes it served did not match the pin.
+    Checksum,
+}
+
 /// One event of a rendered start. Every event names the rank that printed it;
 /// `file` is `repo@revision/path`.
+///
+/// `source` names where a fetch's bytes come from, `peer:<holder>` or `hf`,
+/// which the executor reads into its start's per-source totals. The helper prints
+/// it only when its executor gave it peer sources, so a start rendered for an
+/// executor that predates them prints the events that executor reads.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(
     tag = "event",
@@ -57,6 +76,16 @@ pub enum StartEvent {
         file: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
+    },
+    /// A source of a file was given up on and the next is tried, Hugging Face
+    /// last. `from` is the source given up on.
+    FetchFallback {
+        rank: u32,
+        file: String,
+        from: String,
+        reason: FallbackReason,
     },
     /// The partial file's size now. A sample smaller than the last one means
     /// the transfer restarted.
@@ -65,11 +94,14 @@ pub enum StartEvent {
         file: String,
         bytes: u64,
     },
-    /// The file was verified against its pin and moved into place.
+    /// The file was verified against its pin and moved into place. `source`
+    /// is the one whose transfer completed it.
     FetchEnd {
         rank: u32,
         file: String,
         bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
     },
     /// The fetch failed and the start exits.
     FetchFailed {
@@ -122,6 +154,7 @@ impl StartEvent {
             Self::FetchPlan { rank, .. }
             | Self::FetchBegin { rank, .. }
             | Self::FetchProgress { rank, .. }
+            | Self::FetchFallback { rank, .. }
             | Self::FetchEnd { rank, .. }
             | Self::FetchFailed { rank, .. }
             | Self::Cached { rank, .. }
@@ -159,6 +192,7 @@ pub fn fixtures() -> Vec<(&'static str, Option<StartEvent>)> {
                 rank: 0,
                 file: file(),
                 expected: Some(4_280_000_000),
+                source: None,
             }),
         ),
         (
@@ -167,6 +201,25 @@ pub fn fixtures() -> Vec<(&'static str, Option<StartEvent>)> {
                 rank: 1,
                 file: file(),
                 expected: None,
+                source: None,
+            }),
+        ),
+        (
+            r#"cairn-inference-event/1 {"event":"fetchBegin","rank":0,"file":"Qwen/Qwen3-Embedding-4B-GGUF@6821d6ad/Qwen3-Embedding-4B-Q8_0.gguf","expected":4280000000,"source":"peer:local"}"#,
+            Some(StartEvent::FetchBegin {
+                rank: 0,
+                file: file(),
+                expected: Some(4_280_000_000),
+                source: Some("peer:local".into()),
+            }),
+        ),
+        (
+            r#"cairn-inference-event/1 {"event":"fetchFallback","rank":0,"file":"Qwen/Qwen3-Embedding-4B-GGUF@6821d6ad/Qwen3-Embedding-4B-Q8_0.gguf","from":"peer:local","reason":"busy"}"#,
+            Some(StartEvent::FetchFallback {
+                rank: 0,
+                file: file(),
+                from: "peer:local".into(),
+                reason: FallbackReason::Busy,
             }),
         ),
         (
@@ -183,6 +236,16 @@ pub fn fixtures() -> Vec<(&'static str, Option<StartEvent>)> {
                 rank: 0,
                 file: file(),
                 bytes: 4_280_000_000,
+                source: None,
+            }),
+        ),
+        (
+            r#"cairn-inference-event/1 {"event":"fetchEnd","rank":0,"file":"Qwen/Qwen3-Embedding-4B-GGUF@6821d6ad/Qwen3-Embedding-4B-Q8_0.gguf","bytes":4280000000,"source":"hf"}"#,
+            Some(StartEvent::FetchEnd {
+                rank: 0,
+                file: file(),
+                bytes: 4_280_000_000,
+                source: Some("hf".into()),
             }),
         ),
         (

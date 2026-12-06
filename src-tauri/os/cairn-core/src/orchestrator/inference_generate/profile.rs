@@ -628,6 +628,7 @@ mod tests {
                     total: Some(16_800_000_000),
                     files_fetched: 4,
                     files_cached: 0,
+                    by_source: Vec::new(),
                 },
             }),
             context_tokens: Some(32_768),

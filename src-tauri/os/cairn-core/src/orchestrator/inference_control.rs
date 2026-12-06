@@ -23,8 +23,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cairn_common::executor_protocol::{
-    DeploymentApiKey, DeploymentOperation, DeploymentPhaseReport, DeploymentScript,
-    EngineMemoryReading, ExecutorHealthSnapshot, StartProgress, StartTiming,
+    BlobGrant, DeploymentApiKey, DeploymentOperation, DeploymentPhaseReport, DeploymentScript,
+    EngineMemoryReading, ExecutorHealthSnapshot, PeerBlobSource, StartProgress, StartTiming,
 };
 use cairn_common::wire_vocabulary::{Measurement, MeasurementReading};
 use cairn_db::turso::params;
@@ -44,7 +44,7 @@ use super::inference_generate::promotion::{self, Gate};
 use super::inference_keys;
 use super::inference_route;
 use super::Orchestrator;
-use crate::fleet::inference::Preemption;
+use crate::fleet::inference::{BlobAck, Holdings, PeerHolder, Preemption};
 use crate::fleet::models::room::{deployment_held, gpu_allocated_bytes, Attributed, RunningBatch};
 use crate::fleet::{DeploymentReportReceived, Fleet};
 use crate::storage::{LocalDb, RowExt};
@@ -166,6 +166,23 @@ pub trait Heads: Send + Sync {
     /// came from, and each pooled machine's address on the fast link joining
     /// its pool as placement detects the pools now.
     fn network(&self) -> Network;
+    /// The machines that may serve weights to a start headed by `target`,
+    /// and what `target` holds itself; `None` when it takes no peer sources.
+    fn peer_holders(&self, _target: &str) -> Option<(Option<Arc<Holdings>>, Vec<PeerHolder>)> {
+        None
+    }
+    /// Ask `holder` to serve `grants`; `None` when it cannot be asked.
+    fn grant_blobs(
+        &self,
+        _holder: &str,
+        _grants: Vec<BlobGrant>,
+    ) -> Option<tokio::sync::oneshot::Receiver<BlobAck>> {
+        None
+    }
+    /// Remember a start's grants, holder by holder, so its end revokes them.
+    fn remember_grants(&self, _command_id: &str, _grants: Vec<(String, Vec<String>)>) {}
+    /// The start `command_id` ended or was never sent: revoke its grants.
+    fn revoke_grants(&self, _command_id: &str) {}
 }
 
 impl Heads for Fleet {
@@ -200,6 +217,32 @@ impl Heads for Fleet {
 
     fn network(&self) -> Network {
         Fleet::network(self)
+    }
+
+    fn peer_holders(&self, target: &str) -> Option<(Option<Arc<Holdings>>, Vec<PeerHolder>)> {
+        Fleet::peer_holders(self, target)
+    }
+
+    fn grant_blobs(
+        &self,
+        holder: &str,
+        grants: Vec<BlobGrant>,
+    ) -> Option<tokio::sync::oneshot::Receiver<BlobAck>> {
+        match self.send_blob_grants(holder, grants) {
+            Ok(answer) => Some(answer),
+            Err(why) => {
+                log::info!("inference: weight grants not sent: {why}");
+                None
+            }
+        }
+    }
+
+    fn remember_grants(&self, command_id: &str, grants: Vec<(String, Vec<String>)>) {
+        self.remember_start_grants(command_id, grants);
+    }
+
+    fn revoke_grants(&self, command_id: &str) {
+        self.revoke_start_grants(command_id);
     }
 }
 
@@ -817,7 +860,7 @@ impl Plan {
         })
     }
 
-    fn start_operation(&self) -> DeploymentOperation {
+    fn start_operation(&self, peer_sources: Vec<PeerBlobSource>) -> DeploymentOperation {
         DeploymentOperation::Start {
             script: self.start.clone(),
             timeout_secs: START_TIMEOUT_SECS,
@@ -827,6 +870,7 @@ impl Plan {
                 timeout_secs: STOP_TIMEOUT_SECS,
             }),
             api_key: self.api_key.clone(),
+            peer_sources,
         }
     }
 
@@ -1631,12 +1675,38 @@ pub(crate) async fn launch(
         return Ok(());
     }
     log::info!("inference: starting {id} on {}", deployment.head);
+    let peer_sources = match inventory.profiles.get(&deployment.profile) {
+        Some(profile) => {
+            super::weight_peers::sources_for(
+                heads,
+                profile,
+                deployment.head.as_str(),
+                &starting_machines(db, &inventory, id).await,
+                &command,
+                START_TIMEOUT_SECS,
+                u64::try_from(now_ms).unwrap_or(0),
+            )
+            .await
+        }
+        None => Vec::new(),
+    };
+    if !peer_sources.is_empty() {
+        log::info!(
+            "inference: {id} may take {} pinned file(s) from LAN peers",
+            peer_sources
+                .iter()
+                .map(|source| &source.sha256)
+                .collect::<BTreeSet<_>>()
+                .len()
+        );
+    }
     if let Err(why) = heads.send(
         deployment.head.as_str(),
         &command,
         id.as_str(),
-        plan.start_operation(),
+        plan.start_operation(peer_sources),
     ) {
+        heads.revoke_grants(&command);
         apply(
             db,
             &inventory,
@@ -1651,6 +1721,29 @@ pub(crate) async fn launch(
         .await?;
     }
     Ok(())
+}
+
+/// The machines of every other deployment that is starting now: their disks
+/// and links are busy with their own load, and their files may be partial.
+async fn starting_machines(
+    db: &LocalDb,
+    inventory: &Inventory,
+    id: &DeploymentId,
+) -> BTreeSet<String> {
+    let Ok(states) = load_states(db).await else {
+        return BTreeSet::new();
+    };
+    states
+        .iter()
+        .filter(|(other, row)| *other != id && matches!(row.phase, Phase::Starting { .. }))
+        .filter_map(|(other, _)| inventory.deployments.get(other))
+        .flat_map(|deployment| {
+            deployment
+                .machines
+                .iter()
+                .map(|machine| machine.as_str().to_string())
+        })
+        .collect()
 }
 
 /// Everything the deployment pages render about what Cairn has done.
@@ -1690,6 +1783,12 @@ pub fn spawn_deployment_control(orch: Orchestrator) {
         loop {
             tokio::select! {
                 Some(report) = reports.recv() => {
+                    if matches!(
+                        report.phase,
+                        DeploymentPhaseReport::Healthy { .. } | DeploymentPhaseReport::Failed { .. }
+                    ) {
+                        orch.fleet.revoke_start_grants(&report.command_id);
+                    }
                     if let Err(error) = on_report(&orch.db.local, report, now_ms()).await {
                         log::warn!("inference: a deployment report was not applied: {error}");
                     }

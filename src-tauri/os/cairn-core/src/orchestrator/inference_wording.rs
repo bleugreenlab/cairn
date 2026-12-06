@@ -3,7 +3,7 @@
 //! inference resources render with it, and so does the notice a verification
 //! settles with, so an operator reads one phrasing for one measurement.
 
-use cairn_common::executor_protocol::StartTiming;
+use cairn_common::executor_protocol::{StartTiming, WeightFetchSource, WeightSourceTotals};
 
 /// A duration in the coarsest units that still say it: seconds, then minutes
 /// and seconds, then hours and minutes.
@@ -53,7 +53,20 @@ pub fn startup_phrase(total_ms: u64, timing: Option<&StartTiming>) -> String {
         },
     );
     let cached = timing.weights.cached;
-    let weights = if timing.weights.transferred > 0 || timing.download_ms > 0 {
+    let from_peer = timing
+        .weights
+        .by_source
+        .iter()
+        .any(|totals| matches!(totals.source, WeightFetchSource::Peer { .. }));
+    let weights = if from_peer {
+        let also = if cached > 0 {
+            format!("; {} were already there", bytes(cached))
+        } else {
+            String::new()
+        };
+        let parts: Vec<String> = timing.weights.by_source.iter().map(source_phrase).collect();
+        format!("{}, one-time: not part of a load{also}", parts.join("; "))
+    } else if timing.weights.transferred > 0 || timing.download_ms > 0 {
         let also = if cached > 0 {
             format!("; {} were already there", bytes(cached))
         } else {
@@ -76,6 +89,34 @@ pub fn startup_phrase(total_ms: u64, timing: Option<&StartTiming>) -> String {
         "{engine}; {weights}; other preparation {}; {total} from start to healthy in all",
         duration(timing.prepare_ms),
     )
+}
+
+/// What one source supplied to a start: `weights copied from local (13
+/// files, 28.6 GB in 2m 5s, 229.0 MB/s)`. A peer is named by its public
+/// machine name only.
+fn source_phrase(totals: &WeightSourceTotals) -> String {
+    let files = if totals.files == 1 {
+        "1 file".to_string()
+    } else {
+        format!("{} files", totals.files)
+    };
+    let rate = totals
+        .bytes
+        .saturating_mul(1_000)
+        .checked_div(totals.ms)
+        .map_or(String::new(), |per_second| {
+            format!(", {}/s", bytes(per_second))
+        });
+    let measured = format!(
+        "{files}, {} in {}{rate}",
+        bytes(totals.bytes),
+        duration(totals.ms)
+    );
+    match &totals.source {
+        WeightFetchSource::Peer { holder } => format!("weights copied from {holder} ({measured})"),
+        WeightFetchSource::HuggingFace => format!("downloaded from Hugging Face ({measured})"),
+        _ => format!("fetched ({measured})"),
+    }
 }
 
 #[cfg(test)]
@@ -118,6 +159,54 @@ mod tests {
             "engine load 13s (the load time: start to healthy with the weights already on the machines); \
              no weight download (5.1 GB already on the machines); other preparation 1s; 14s from start to healthy in all"
         );
+
+        let peer = |files, bytes, ms| WeightSourceTotals {
+            source: WeightFetchSource::Peer {
+                holder: "local".into(),
+            },
+            files,
+            bytes,
+            ms,
+        };
+        let copied = StartTiming {
+            total_ms: 140_000,
+            download_ms: 125_000,
+            prepare_ms: 2_000,
+            engine_load_ms: Some(13_000),
+            weights: WeightTotals {
+                transferred: 28_600_000_000,
+                files_fetched: 13,
+                by_source: vec![peer(13, 28_600_000_000, 125_000)],
+                ..Default::default()
+            },
+            ..StartTiming::default()
+        };
+        assert_eq!(
+            startup_phrase(140_000, Some(&copied)),
+            "engine load 13s (the load time: start to healthy with the weights already on the machines); \
+             weights copied from local (13 files, 28.6 GB in 2m 5s, 228.8 MB/s), one-time: not part of a load; \
+             other preparation 2s; 2m 20s from start to healthy in all"
+        );
+
+        let mixed = StartTiming {
+            weights: WeightTotals {
+                by_source: vec![
+                    peer(12, 26_000_000_000, 110_000),
+                    WeightSourceTotals {
+                        source: WeightFetchSource::HuggingFace,
+                        files: 1,
+                        bytes: 2_600_000_000,
+                        ms: 60_000,
+                    },
+                ],
+                ..Default::default()
+            },
+            ..copied
+        };
+        assert!(startup_phrase(140_000, Some(&mixed)).contains(
+            "weights copied from local (12 files, 26.0 GB in 1m 50s, 236.4 MB/s); \
+             downloaded from Hugging Face (1 file, 2.6 GB in 1m 0s, 43.3 MB/s), one-time"
+        ));
 
         assert_eq!(
             startup_phrase(524_000, None),

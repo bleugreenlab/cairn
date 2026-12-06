@@ -717,6 +717,9 @@ fn brokered_plaintext_is_unwrapped_only_where_it_is_injected() {
             // embed and chat requests to the deployment, and held in the
             // keychain (and registered for redaction) by the key registry.
             "cairn-exec/src/deployment.rs",
+            // A peer weight grant's bearer: hashed by the holder's blob server
+            // to check the requests that present it.
+            "cairn-exec/src/blob_server.rs",
             "backends/inference/adapter.rs",
             "orchestrator/inference_keys.rs",
         ],
