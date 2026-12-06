@@ -10712,6 +10712,20 @@ pub struct LearnedResourceEstimate {
 /// cancellation it was before, carrying only the cause's sentence as text; no
 /// field gains a value the executor parses, so an older executor reads every
 /// message exactly as it did.
+///
+/// cairn/8325 does not move the number. An idle cell's routine collection
+/// gains a hygiene pass, under the trigger `"hygiene"`, that bounds the cell
+/// by its own recent activity: the slot-target ladder's `coldUniverses` rung
+/// takes incremental universes beyond the newest two per crate and outside
+/// the last six hours, `staleUnits` takes Cargo units unread for 30 hours
+/// before the cell's newest use while the cell holds more than half the
+/// cold-build floor, and `wholeTarget` runs above twice the floor. A
+/// `staleUnits` trim forgets only the Rust completions old enough to have
+/// read a unit it took. [`CellTargetTrim::rung`] stays a free string that the
+/// runner only displays, and no frame, field or placement input changes: an
+/// older runner shows the two new rung names as they are, and an older
+/// executor simply never reports them. Attached executors pick the change up
+/// through the build-id update like any other executor-local change.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 190;
 
 /// The version `build.rs` derived from the paragraphs above
