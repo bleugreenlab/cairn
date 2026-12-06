@@ -178,6 +178,15 @@ pub(super) async fn dispatch(
                         "payload.action must be a string (merge|close|refresh|publish)",
                     )
                 })?;
+                if !matches!(action, "merge" | "close" | "refresh" | "publish") {
+                    return Err(build_failure(
+                        index,
+                        item,
+                        format!(
+                            "unknown PR action '{action}'; expected merge|close|refresh|publish"
+                        ),
+                    ));
+                }
                 let precondition = cairn_core::pr_data::actions::parse_merge_precondition(
                     payload.get("precondition"),
                     action,
@@ -193,28 +202,27 @@ pub(super) async fn dispatch(
                 )
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
-                let mr_context = cairn_core::pr_data::actions::try_resolve_mr_context_for_job(
-                    &orch.db.local,
-                    &job_id,
-                )
-                .await
-                .map_err(|error| build_failure(index, item, error))?;
-                let Some(mr_context) = mr_context else {
-                    return Err(build_failure(
-                        index,
-                        item,
-                        format!(
-                            "artifact {node_id}/{artifact_label} has no PR yet; merge/close/refresh/publish require a merge_requests row for the producing job"
-                        ),
-                    ));
-                };
+                let db = orch.db.for_project(project).await;
+                let (mr_context, waited) =
+                    cairn_core::pr_data::actions::resolve_artifact_pr_context(
+                        &db, &job_id, !dry_run,
+                    )
+                    .await
+                    .map_err(|error| build_failure(index, item, error))?;
                 // Merge/close/refresh through the PR's durable producing job id
                 // (`merge_requests.job_id`). A build recipe opens the child PR via
                 // a `pr` action_run, but the persisted owner is the builder job;
                 // PR action-run completion resolves through parent_job_id. Shadow
                 // to keep the arms below.
                 let job_id = mr_context.job_id;
-                match action {
+                let action_failure = |error: String| {
+                    let error = match waited.as_deref() {
+                        Some(note) => format!("{note}\n{error}"),
+                        None => error,
+                    };
+                    build_failure(index, item, error)
+                };
+                let action_summary = match action {
                     "merge" => {
                         let method =
                             payload_str(payload, "method", &[]).map(|value| value.to_string());
@@ -237,7 +245,7 @@ pub(super) async fn dispatch(
                                 request.run_id.as_deref(),
                             )
                             .await
-                            .map_err(|error| build_failure(index, item, error))?
+                            .map_err(action_failure)?
                         }
                     }
                     "close" => {
@@ -253,7 +261,7 @@ pub(super) async fn dispatch(
                                 resolution_attribution(orch, request).await,
                             )
                             .await
-                            .map_err(|error| build_failure(index, item, error))?
+                            .map_err(action_failure)?
                         }
                     }
                     "refresh" => {
@@ -268,9 +276,7 @@ pub(super) async fn dispatch(
                             let cache =
                                 cairn_core::pr_data::actions::refresh_pr_for_job(orch, &job_id)
                                     .await
-                                    .map_err(|error| {
-                                        build_failure(index, item, barrier.prefix(error))
-                                    })?;
+                                    .map_err(|error| action_failure(barrier.prefix(error)))?;
                             barrier.prefix(format!(
                                 "Refreshed {} for {node_id}/{artifact_label}",
                                 cairn_core::pr_data::publication::refreshed_summary(&cache)
@@ -283,7 +289,7 @@ pub(super) async fn dispatch(
                         } else {
                             cairn_core::pr_data::actions::publish_pr_branch_for_job(orch, &job_id)
                                 .await
-                                .map_err(|error| build_failure(index, item, error))?
+                                .map_err(action_failure)?
                         }
                     }
                     other => {
@@ -295,6 +301,10 @@ pub(super) async fn dispatch(
                             ),
                         ))
                     }
+                };
+                match waited {
+                    Some(note) => format!("{note}\n{action_summary}"),
+                    None => action_summary,
                 }
             } else if matches!(mode, ChangeMode::Patch) && payload.get("confirmed").is_some() {
                 // A `patch` carrying the reserved `confirmed` key resolves the

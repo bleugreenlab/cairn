@@ -319,7 +319,46 @@ async fn close_state(db: &LocalDb) -> (String, String) {
 async fn close_of_unmerged_live_work_proceeds_and_reports_what_it_retired() {
     let fixture = RetryFixture::new().await;
     fixture.repair_head();
-    insert_local_merge_request(&fixture.db, &fixture.project_id, &fixture.issue_id).await;
+    let result = artifact_action_during_opening(&fixture, "refresh", "blocked").await;
+    assert!(result.contains("Refreshed"), "{result}");
+    assert!(
+        result.contains("Waited for cairn://p/pra/1/1/pr")
+            && result.contains("local PR record mr-1"),
+        "{result}"
+    );
+    assert_eq!(
+        common::query_i64(&fixture.db,
+            "SELECT COUNT(*) FROM merge_requests WHERE id = 'mr-1' AND github_fetched_at > 0 AND additions > 0"
+        ).await.unwrap(),
+        1,
+        "refresh must persist the newly measured branch, not merely render a preview"
+    );
+    fixture
+        .db
+        .execute("DELETE FROM merge_requests", ())
+        .await
+        .unwrap();
+    let result = artifact_action_during_opening(&fixture, "publish", "blocked").await;
+    assert!(result.contains("nothing to publish"), "{result}");
+    assert!(
+        result.contains("Waited for cairn://p/pra/1/1/pr")
+            && result.contains("local PR record mr-1"),
+        "{result}"
+    );
+    assert!(
+        !result.contains("Would publish") && !result.contains("no PR yet"),
+        "{result}"
+    );
+    assert_eq!(
+        close_state(&fixture.db).await,
+        ("open".into(), "active".into())
+    );
+    fixture
+        .db
+        .execute("DELETE FROM merge_requests", ())
+        .await
+        .unwrap();
+
     fixture
         .db
         .execute(
@@ -331,7 +370,12 @@ async fn close_of_unmerged_live_work_proceeds_and_reports_what_it_retired() {
         .unwrap();
     let head = feature_head(&fixture).expect("the sealed branch has a head");
 
-    let result = change(&fixture.orch, json!({ "action": "close" }), false).await;
+    let result = artifact_action_during_opening(&fixture, "close", "blocked").await;
+    assert!(
+        result.contains("Waited for cairn://p/pra/1/1/pr")
+            && result.contains("local PR record mr-1"),
+        "{result}"
+    );
     let reported = format!(
         "Closed the local PR; resolved pra/1 as closed; retired branch feature at {}, which holds commits not on main (never published to GitHub, so no pull request ref holds its commits); stopped its live work: reviewer (queued, never started).",
         &head[..12]
@@ -375,6 +419,11 @@ async fn await_feature_retired(fixture: &RetryFixture) {
 async fn close_of_a_fully_merged_branch_reports_no_unmerged_work_retired() {
     let fixture = RetryFixture::new().await;
     insert_local_merge_request(&fixture.db, &fixture.project_id, &fixture.issue_id).await;
+    fixture
+        .db
+        .execute("UPDATE action_runs SET status = 'blocked'", ())
+        .await
+        .unwrap();
     let head = feature_head(&fixture).expect("the provisioned branch has a head");
 
     let result = change(&fixture.orch, json!({ "action": "close" }), false).await;
@@ -530,7 +579,8 @@ impl RetryFixture {
         .unwrap();
         db.execute("INSERT INTO turns (id, session_id, job_id, sequence, state, start_reason, created_at, ended_at, updated_at)
                     VALUES ('builder-turn', 'builder-session', 'job-builder', 1, 'complete', 'initial', 1, 2, 2)", ()).await.unwrap();
-        let orch = orchestrator(&temp, db.clone());
+        let mut orch = orchestrator(&temp, db.clone());
+        Arc::make_mut(&mut orch.services).git = Arc::new(cairn_platform::services::RealGitClient);
         write_handoff(&orch, "create", 1).await;
         assert_eq!(builder_status(&db).await, "complete");
         let ids = reduce_pr(&orch).await;
@@ -773,12 +823,27 @@ async fn failed_pr_action_retries_on_artifact_only_revision() {
     fixture.assert_retried_once().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn failed_pr_action_retries_on_head_only_revision() {
     let fixture = RetryFixture::new().await;
     fixture.fail().await;
     fixture.repair_head();
     fixture.assert_retried_once().await;
+    insert_local_merge_request(&fixture.db, &fixture.project_id, &fixture.issue_id).await;
+    let result = artifact_action_during_opening(&fixture, "merge", "failed").await;
+    assert!(
+        result.contains("merged") || result.contains("Merged"),
+        "{result}"
+    );
+    assert!(
+        result.contains("Waited for cairn://p/pra/1/1/pr")
+            && result.contains("local PR record mr-1"),
+        "{result}"
+    );
+    assert_eq!(
+        close_state(&fixture.db).await,
+        ("merged".into(), "merged".into())
+    );
 }
 
 #[tokio::test]
@@ -1010,4 +1075,103 @@ async fn legacy_failed_pr_action_requires_one_explicit_retry_to_establish_baseli
     assert!(reduce_pr(&fixture.orch).await.is_empty());
     write_handoff(&fixture.orch, "patch", 3).await;
     fixture.assert_retried_once().await;
+}
+
+/// Keep driving the actual write while publication crosses its two durable
+/// boundaries. The row can be visible before the action is blocked; once a
+/// caller has begun waiting, that intermediate row is not completion.
+async fn artifact_action_during_opening(
+    fixture: &RetryFixture,
+    action: &str,
+    settled_status: &str,
+) -> String {
+    fixture
+        .db
+        .execute("UPDATE action_runs SET status = 'running'", ())
+        .await
+        .unwrap();
+    let write = change_target(
+        &fixture.orch,
+        "cairn://p/pra/1/1/builder/create-pr",
+        json!({"action": action}),
+        false,
+    );
+    tokio::pin!(write);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut write)
+            .await
+            .is_err(),
+        "{action} must wait for the running opening action"
+    );
+
+    if common::query_i64(&fixture.db, "SELECT COUNT(*) FROM merge_requests")
+        .await
+        .unwrap()
+        == 0
+    {
+        insert_local_merge_request(&fixture.db, &fixture.project_id, &fixture.issue_id).await;
+    }
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(300), &mut write)
+            .await
+            .is_err(),
+        "{action} must not use an intermediate row while publication is still running"
+    );
+    assert_eq!(
+        fixture
+            .db
+            .query_text("SELECT status FROM merge_requests WHERE id = 'mr-1'", ())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("open"),
+        "waiting must not have applied {action}"
+    );
+    fixture
+        .db
+        .execute(
+            "UPDATE action_runs SET status = ?1",
+            params![settled_status],
+        )
+        .await
+        .unwrap();
+
+    tokio::time::timeout(std::time::Duration::from_secs(30), &mut write)
+        .await
+        .expect("the artifact action must resume after opening completes")
+}
+
+#[tokio::test]
+async fn artifact_action_after_failed_opening_names_retry_node() {
+    let (temp, db, project_id, issue_id) = pr_action_node_fixture().await;
+    insert_pr_action_run(&db, &project_id, &issue_id).await;
+    db.execute(
+        "UPDATE action_runs SET status = 'failed', error_message = 'push lease rejected'",
+        (),
+    )
+    .await
+    .unwrap();
+    let orch = orchestrator(&temp, db.clone());
+    for action in ["merge", "close", "refresh", "publish"] {
+        let result = change_target(
+            &orch,
+            "cairn://p/pra/1/1/builder/create-pr",
+            json!({"action": action}),
+            false,
+        )
+        .await;
+        assert!(
+            result.contains("cairn://p/pra/1/1/pr")
+                && result.contains("push lease rejected")
+                && result.contains("Retry"),
+            "{action}: {result}"
+        );
+    }
+    assert_eq!(
+        common::query_i64(&db, "SELECT COUNT(*) FROM merge_requests")
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(builder_status(&db).await, "complete");
 }
