@@ -7303,6 +7303,11 @@ pub struct LearnedResourceEstimate {
 /// `None` as it always has. The number moves as a rollout trigger, as 137 and
 /// 151 did: without it no attached machine would run the corrected forecast.
 ///
+/// cairn/8386 does not move the number. Dropping an executor's launch broker
+/// now also removes the test-only root-helper fixture from its private
+/// directory, so test runs stop leaking `cairn-launch-*` directories. Only
+/// test builds and local cleanup change; no frame, field or variant does.
+///
 /// cairn/8208 does not move the number. A runner now reads a resident start
 /// refused as `Admission`, or as a `Failed` result carrying a
 /// `CellOutcome::StorageFailure` (the storage guard refusing preparation), as
