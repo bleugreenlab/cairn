@@ -259,6 +259,12 @@ pub struct FactAudience {
     /// Triggers and direct addressees, resolved by the host.
     pub offered: Vec<(StableRecipient, Reason, Wake)>,
     pub exclude: Exclusions,
+    /// Jobs whose stable recipient takes the fact passively because something
+    /// that already woke it carries the same news: the fact rides along with
+    /// that wake, or with the next one, and never starts a turn of its own.
+    /// Mapped to stable recipients as [`Exclusions::jobs`] is, so a thread
+    /// reached on a session it has since rotated from is still matched.
+    pub ride_along_jobs: Vec<String>,
 }
 
 impl FactAudience {
@@ -274,6 +280,7 @@ impl FactAudience {
             parent_level,
             offered: Vec::new(),
             exclude: Exclusions::default(),
+            ride_along_jobs: Vec::new(),
         }
     }
 }
@@ -394,6 +401,18 @@ pub async fn resolve_recipients_conn(
         }
         !candidate.reasons.is_empty()
     });
+    let mut riding_along = BTreeSet::new();
+    for job in &audience.ride_along_jobs {
+        riding_along.insert(stable_recipient_for_job_conn(conn, job).await?);
+    }
+    for candidate in found.0.values_mut() {
+        if riding_along.contains(&candidate.recipient) {
+            for reached in &mut candidate.reasons {
+                reached.level = reached.level.min(Wake::Passive);
+            }
+            candidate.recompute();
+        }
+    }
     Ok(found)
 }
 

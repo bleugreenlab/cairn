@@ -1070,6 +1070,20 @@ enum PlanEditor {
 /// `j-watch` subscribes to it as a second watcher, and builder `j-prod` holds
 /// an unconfirmed plan that both have already been told about and read.
 async fn seed_reviewed_plan() -> Orchestrator {
+    let orch = seed_plan_under_parent().await;
+    run_review_push(&orch).await;
+    for recipient in ["j-coord", "j-watch"] {
+        let told = pending(&orch, recipient).await;
+        assert_eq!(told.len(), 1, "{recipient} is told of the builder's plan");
+        stamp_delivered(&orch.db.local, &[told[0].id.clone()], "ev-read")
+            .await
+            .unwrap();
+    }
+    orch
+}
+
+/// [`seed_reviewed_plan`] before any review of the plan exists.
+async fn seed_plan_under_parent() -> Orchestrator {
     let db = test_db().await;
     seed(&db, "initial").await;
     db.execute_script(
@@ -1092,16 +1106,7 @@ async fn seed_reviewed_plan() -> Orchestrator {
     )
     .await
     .unwrap();
-    let orch = test_orchestrator(db);
-    run_review_push(&orch).await;
-    for recipient in ["j-coord", "j-watch"] {
-        let told = pending(&orch, recipient).await;
-        assert_eq!(told.len(), 1, "{recipient} is told of the builder's plan");
-        stamp_delivered(&orch.db.local, &[told[0].id.clone()], "ev-read")
-            .await
-            .unwrap();
-    }
-    orch
+    test_orchestrator(db)
 }
 
 /// Patch the plan through the artifact write door as `editor`. The caller runs
@@ -1254,6 +1259,172 @@ async fn an_operator_edit_from_the_desktop_still_wakes_the_parent() {
             "{recipient} is woken for the operator's edit"
         );
     }
+}
+
+const PLAN_URI: &str = "cairn://p/prj/7/1/builder/plan";
+
+/// The builder's turn that makes the change: started at 100, ended at 300.
+async fn builder_turn(orch: &Orchestrator) {
+    orch.db
+        .local
+        .execute_script(
+            "INSERT INTO turns(id, session_id, job_id, sequence, state, start_reason,
+                               created_at, started_at, ended_at, updated_at)
+               VALUES('t-prod-2','s-prod','j-prod',2,'complete','initial',100,100,300,300);",
+        )
+        .await
+        .unwrap();
+}
+
+/// The builder's run sends the parent a steer direct at `at`, written as the
+/// send path writes it: the message, its recipient row, and the waking
+/// `direct:` push. Returns the push key.
+async fn builder_messages_parent(orch: &Orchestrator, id: &str, at: i64) -> String {
+    orch.db
+        .local
+        .execute_script(format!(
+            "INSERT INTO messages(id, channel_type, sender_run_id, sender_name, content,
+                                  created_at, urgency, wake_cause)
+               VALUES('{id}','direct','r-prod','cairn://p/prj/7/1/builder',
+                      'Revised the plan as asked; the PR body says what changed.',
+                      {at},'steer','addressed');
+             INSERT INTO message_recipients(message_id, position, recipient_job_id, created_at, wake)
+               VALUES('{id}',0,'j-coord',{at},'wake');"
+        ))
+        .await
+        .unwrap();
+    let key = crate::orchestrator::attention_push::direct_push_key(id, None);
+    crate::orchestrator::attention_push::push(
+        &orch.db.local,
+        "j-coord",
+        "cairn://p/prj/7/1/builder",
+        Wake::Wake,
+        crate::orchestrator::attention_push::Boundary::Event,
+        &key,
+    )
+    .await
+    .unwrap();
+    key
+}
+
+async fn waking_keys(orch: &Orchestrator, recipient: &str) -> Vec<String> {
+    crate::orchestrator::attention_push::pending_waking_keys(&orch.db.local, recipient)
+        .await
+        .unwrap()
+}
+
+/// A builder that messages its parent and revises its handed-off artifact in
+/// one turn wakes the parent once, in either order: the review rides along
+/// with the message, and the one delivery names the artifact. A watcher the
+/// builder did not message is still woken.
+#[tokio::test]
+async fn an_update_messaged_in_the_same_turn_rides_along_with_the_message() {
+    for message_first in [true, false] {
+        let orch = seed_reviewed_plan().await;
+        builder_turn(&orch).await;
+        let direct = if message_first {
+            let key = builder_messages_parent(&orch, "m-turn", 200).await;
+            edit_plan_as(&orch, PlanEditor::Builder).await;
+            key
+        } else {
+            edit_plan_as(&orch, PlanEditor::Builder).await;
+            builder_messages_parent(&orch, "m-turn", 200).await
+        };
+        run_review_push(&orch).await;
+
+        assert_eq!(
+            waking_keys(&orch, "j-coord").await,
+            vec![direct],
+            "the message is the parent's only wake (message first: {message_first})"
+        );
+        let delivery = pending(&orch, "j-coord").await;
+        let review = delivery
+            .iter()
+            .find(|push| push.key == REVIEW_KEY)
+            .expect("the update is still delivered to the parent");
+        assert_eq!(review.wake, Wake::Passive);
+        assert_eq!(
+            review.content_ref, PLAN_URI,
+            "the delivery that carries the message names the updated artifact"
+        );
+        assert_eq!(
+            delivery.len(),
+            2,
+            "the message and the update, nothing else"
+        );
+
+        let watcher = pending(&orch, "j-watch").await;
+        assert_eq!(watcher.len(), 1);
+        assert_eq!(
+            watcher[0].wake,
+            Wake::Wake,
+            "an unmessaged watcher is woken"
+        );
+    }
+}
+
+/// A builder that silently changes its PR is what a reviewer most needs to
+/// hear about: with no message in the turn that made the change (including
+/// one sent in an earlier turn), the parent is woken once.
+#[tokio::test]
+async fn an_update_without_a_message_in_its_turn_wakes_the_parent_once() {
+    let orch = seed_reviewed_plan().await;
+    let earlier = builder_messages_parent(&orch, "m-earlier", 50).await;
+    stamp_delivered(
+        &orch.db.local,
+        &[pending(&orch, "j-coord").await[0].id.clone()],
+        "ev-earlier",
+    )
+    .await
+    .unwrap();
+    builder_turn(&orch).await;
+    edit_plan_as(&orch, PlanEditor::Builder).await;
+    run_review_push(&orch).await;
+
+    assert!(!waking_keys(&orch, "j-coord").await.contains(&earlier));
+    assert_eq!(waking_keys(&orch, "j-coord").await, vec![REVIEW_KEY]);
+    let parent = pending(&orch, "j-coord").await;
+    assert_eq!(parent.len(), 1);
+    assert_eq!(parent[0].content_ref, PLAN_URI);
+}
+
+/// The first handoff always wakes its reviewer, even when the builder also
+/// messaged it in the same turn: the parent holds a waking review.
+#[tokio::test]
+async fn the_first_handoff_wakes_the_parent_even_beside_a_message() {
+    let orch = seed_plan_under_parent().await;
+    builder_turn(&orch).await;
+    let direct = builder_messages_parent(&orch, "m-handoff", 200).await;
+    run_review_push(&orch).await;
+
+    let mut waking = waking_keys(&orch, "j-coord").await;
+    waking.sort();
+    assert_eq!(waking, vec![direct, REVIEW_KEY.to_string()]);
+}
+
+/// The parent has already started the turn the message woke (the message is
+/// delivered) when the builder's update lands: the update waits for the
+/// parent's next tool boundary or resume and does not start a turn of its own.
+#[tokio::test]
+async fn an_update_landing_mid_turn_on_the_message_starts_no_second_turn() {
+    let orch = seed_reviewed_plan().await;
+    builder_turn(&orch).await;
+    builder_messages_parent(&orch, "m-turn", 200).await;
+    let message = pending(&orch, "j-coord").await;
+    stamp_delivered(&orch.db.local, &[message[0].id.clone()], "ev-parent-turn")
+        .await
+        .unwrap();
+    edit_plan_as(&orch, PlanEditor::Builder).await;
+    run_review_push(&orch).await;
+
+    assert!(
+        waking_keys(&orch, "j-coord").await.is_empty(),
+        "nothing pending wakes the parent again"
+    );
+    let parent = pending(&orch, "j-coord").await;
+    assert_eq!(parent.len(), 1, "the update is still owed to the parent");
+    assert_eq!(parent[0].key, REVIEW_KEY);
+    assert_eq!(parent[0].wake, Wake::Passive);
 }
 
 /// The cairn/4841 sequence end to end: the watcher is woken for the pending

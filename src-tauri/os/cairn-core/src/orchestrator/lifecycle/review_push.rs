@@ -1476,14 +1476,20 @@ async fn create_review_push_rows(
         content_ref,
         fingerprint,
     );
-    // Everyone the resolver finds for the issue except the producing node and,
-    // when every change since it was last told is its own, the job that wrote
-    // the reviewed artifact version: a reviewer that edited the artifact made
-    // that state and already knows it. A version someone else wrote in between
-    // (the builder's revision just before the reviewer's one-line patch) is
-    // news, so then the writer is told. Only an agent job is ever recorded as
-    // the writer, so an edit the operator made on a thread's behalf still
-    // reaches that thread.
+    // A review reaches each watcher at the level of what it does not already
+    // know. The producing node is never told. A watcher whose own edits are
+    // the whole change is not told either (below). A watcher the producer
+    // already woke with a direct message in the turn that made the change is
+    // told passively, so the update rides along with that message's wake, or
+    // the next one, instead of starting a second turn. Everyone else is woken.
+    //
+    // The writer exclusion: when every change since it was last told is its
+    // own, the job that wrote the reviewed artifact version made that state
+    // and already knows it. A version someone else wrote in between (the
+    // builder's revision just before the reviewer's one-line patch) is news,
+    // so then the writer is told. Only an agent job is ever recorded as the
+    // writer, so an edit the operator made on a thread's behalf still reaches
+    // that thread.
     let mut excluded = vec![producing_job_id.to_string()];
     if let Some(writer) = written_by_job_id.filter(|writer| writer != producing_job_id) {
         if changes_since_last_review_are_all_own(
@@ -1498,6 +1504,7 @@ async fn create_review_push_rows(
             excluded.push(writer);
         }
     }
+    let ride_along_jobs = messaged_in_the_changing_turn(db, producing_job_id, &key).await?;
     // The receipt key carries the change fingerprint, which names the
     // reviewed head (CAIRN-1889 change-trigger): an unchanged reviewable state
     // is the same fact and never re-fires, a new round on a new head is a new
@@ -1507,6 +1514,7 @@ async fn create_review_push_rows(
     let mut audience = cairn_attention::wakes::FactAudience::new("review", Wake::Wake, Wake::Wake);
     audience.source = Some(cairn_attention::wakes::SourceRef::issue(&issue_uri));
     audience.exclude.jobs = excluded;
+    audience.ride_along_jobs = ride_along_jobs;
     let push = cairn_attention::delivery::AudiencePush {
         fact_key: format!("{key}#{fingerprint}"),
         content: cairn_attention::delivery::PushContent::Fixed(content_ref),
@@ -1528,6 +1536,83 @@ async fn create_review_push_rows(
     .collect())
 }
 
+/// Every job of the principal that job `?1` is: the job itself, and every
+/// session job of its thread when it is one. A thread's pushes may sit on a
+/// later session's job than the one that wrote or was messaged.
+const SAME_PRINCIPAL: &str = "SELECT ?1 UNION SELECT j2.id FROM jobs j1
+     JOIN jobs j2 ON j2.thread_id = j1.thread_id
+     WHERE j1.id = ?1 AND j1.thread_id IS NOT NULL";
+
+/// The jobs a review update for `key` should reach passively: those the
+/// producing job woke with a direct message during its latest turn, whose
+/// principal has already taken delivery of a review of this issue and has none
+/// still pending.
+///
+/// The review is evaluated once the producer has stopped, so its latest started
+/// turn is the one that made the change, and a message sent in it already woke
+/// the watcher and names the PR. A watcher never yet delivered a review is
+/// hearing the first handoff, which always wakes; a message that reached the
+/// watcher passively (its sender's urgency, or the watcher's mute) woke
+/// nothing, so the review still does. A producer that changes its PR without
+/// messaging in that turn wakes its reviewers as before.
+async fn messaged_in_the_changing_turn(
+    db: &crate::storage::LocalDb,
+    producing_job_id: &str,
+    key: &str,
+) -> Result<Vec<String>, String> {
+    let (job_id, key) = (producing_job_id.to_string(), key.to_string());
+    db.read(move |conn| {
+        let (job_id, key) = (job_id.clone(), key.clone());
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    "SELECT DISTINCT mr.recipient_job_id
+                       FROM runs r
+                       JOIN messages m ON m.sender_run_id = r.id
+                       JOIN message_recipients mr ON mr.message_id = m.id
+                      WHERE r.job_id = ?1
+                        AND m.channel_type = 'direct'
+                        AND mr.recipient_job_id IS NOT NULL
+                        AND mr.recipient_job_id != ?1
+                        AND COALESCE(mr.wake, 'wake') != 'passive'
+                        AND m.created_at >= (SELECT MAX(t.started_at) FROM turns t
+                                              WHERE t.job_id = ?1)",
+                    (job_id.as_str(),),
+                )
+                .await?;
+            let mut messaged = Vec::new();
+            while let Some(row) = rows.next().await? {
+                messaged.push(row.text(0)?);
+            }
+            drop(rows);
+            let mut riding_along = Vec::new();
+            for recipient in messaged {
+                let mut rows = conn
+                    .query(
+                        &format!(
+                            "SELECT delivered_event_id IS NOT NULL FROM attention_pushes
+                              WHERE key = ?2 AND recipient IN ({SAME_PRINCIPAL})
+                              ORDER BY created_at DESC, rowid DESC
+                              LIMIT 1"
+                        ),
+                        (recipient.as_str(), key.as_str()),
+                    )
+                    .await?;
+                let last_review_delivered = match rows.next().await? {
+                    Some(row) => row.i64(0)? != 0,
+                    None => false,
+                };
+                if last_review_delivered {
+                    riding_along.push(recipient);
+                }
+            }
+            Ok::<_, DbError>(riding_along)
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
 /// Whether every version of the reviewed artifact chain `(job_id, output_name)`
 /// after the one `writer` was last pushed for `key` was written by `writer`.
 ///
@@ -1545,9 +1630,6 @@ async fn changes_since_last_review_are_all_own(
     writer: &str,
     key: &str,
 ) -> Result<bool, String> {
-    const SAME_PRINCIPAL: &str = "SELECT ?1 UNION SELECT j2.id FROM jobs j1
-         JOIN jobs j2 ON j2.thread_id = j1.thread_id
-         WHERE j1.id = ?1 AND j1.thread_id IS NOT NULL";
     let (job_id, output_name, writer, key) = (
         job_id.to_string(),
         output_name.map(str::to_string),
