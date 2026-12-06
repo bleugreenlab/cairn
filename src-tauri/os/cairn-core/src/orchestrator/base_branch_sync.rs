@@ -1064,6 +1064,20 @@ where
     fetch().await
 }
 
+/// The lock [`with_fetch_lock`] takes for the repository at `repo_path`, for
+/// blocking work outside this module that changes what a fetch reads.
+///
+/// A fetch's connectivity check walks every worktree's `HEAD`, and `git worktree
+/// add` writes an all-zero placeholder `HEAD` for the new worktree before it
+/// records the real commit. A fetch that runs in that window fails with `bad
+/// object worktrees/<name>/HEAD`, so adding or removing a worktree in the
+/// repository holds this lock too. Take it with `blocking_lock` from a blocking
+/// thread, and only around the worktree command itself.
+pub(crate) fn repository_lock(orch: &Orchestrator, repo_path: &Path) -> Arc<TokioMutex<()>> {
+    orch.base_branch_sync
+        .fetch_lock(&crate::jj::project_store_dir(&orch.config_dir, repo_path))
+}
+
 /// Fetch origin's `branch`, and only that branch, under the repository's fetch
 /// lock, recording what it learned when `record` names the project. For the
 /// default branch, whose authority is origin.
