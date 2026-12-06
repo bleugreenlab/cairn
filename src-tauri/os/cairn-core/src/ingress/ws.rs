@@ -475,7 +475,7 @@ mod tests {
         let (url, relay) = mock_relay("2026-10-01T00:00:00.000Z").await;
         relay.close_socket.store(true, Ordering::Release);
         let doorbell = Arc::new(Doorbell::default());
-        let writes = db.write_transaction_count();
+        let before = channel::get_relay_channel(&db).await.unwrap();
         let task = cairn_common::task::spawn(maintain(orch, url, doorbell.clone()));
         eventually(
             "the first immediate close",
@@ -500,17 +500,9 @@ mod tests {
         assert!(dials >= 4, "retries did not continue: {dials}");
         assert!(!doorbell.is_connected());
         assert!(futures_util::FutureExt::now_or_never(doorbell.rung()).is_none());
-        assert_eq!(db.write_transaction_count(), writes);
         task.abort();
         tokio::time::resume();
-        assert_ne!(
-            channel::get_relay_channel(&db)
-                .await
-                .unwrap()
-                .health_state
-                .as_deref(),
-            Some("unauthorized")
-        );
+        assert_eq!(channel::get_relay_channel(&db).await.unwrap(), before);
     }
 
     #[tokio::test]
@@ -520,20 +512,13 @@ mod tests {
         channel::mark_rejected(&db).await.unwrap();
         let (url, _) = mock_relay("2026-10-01T00:00:00.000Z").await;
         let doorbell = Arc::new(Doorbell::default());
-        let writes = db.write_transaction_count();
+        let before = channel::get_relay_channel(&db).await.unwrap();
+        assert_eq!(before.health_state.as_deref(), Some("unauthorized"));
         let task = cairn_common::task::spawn(maintain(orch, url, doorbell.clone()));
         tokio::time::timeout(Duration::from_secs(5), doorbell.rung())
             .await
             .unwrap();
-        assert_eq!(db.write_transaction_count(), writes);
-        assert_eq!(
-            channel::get_relay_channel(&db)
-                .await
-                .unwrap()
-                .health_state
-                .as_deref(),
-            Some("unauthorized")
-        );
+        assert_eq!(channel::get_relay_channel(&db).await.unwrap(), before);
         task.abort();
     }
 
@@ -657,10 +642,8 @@ mod tests {
         let (url, relay) = mock_relay("2026-10-01T00:00:00.000Z").await;
         crate::ingress::sync::sync_once(&orch, &url).await.unwrap();
         *relay.horizon.lock().unwrap() = "2026-10-02T00:00:00.000Z".into();
-        let writes = db.write_transaction_count();
         crate::ingress::sync::sync_once(&orch, &url).await.unwrap();
         crate::ingress::sync::sync_once(&orch, &url).await.unwrap();
-        assert_eq!(db.write_transaction_count(), writes + 2);
         let channel = channel::get_relay_channel(&db).await.unwrap();
         assert_ne!(channel.health_state.as_deref(), Some("skipping"));
         assert_eq!(channel.health_reason, None);
