@@ -225,6 +225,25 @@ const REBUILDS_CHILDREN: &[HomeEntry] = &[
     ),
 ];
 
+const INFERENCE_CHILDREN: &[HomeEntry] = &[
+    dir(
+        "engine-pins",
+        "cairn-core inference_pins (the orchestrator's followed engine pins)",
+        "models",
+        Replaced {
+            enforcer: "each follow replaces the last pin file that validated",
+        },
+    ),
+    dir(
+        crate::executor_paths::INFERENCE_SOURCES_DIR,
+        "cairn-inference render: container ranks' pinned source checkouts",
+        "models",
+        Undecided {
+            issue: "cairn://p/cairn/8359",
+        },
+    ),
+];
+
 const CLAUDE_PROFILES_CHILDREN: &[HomeEntry] = &[dir(
     "_transcripts",
     "the Claude CLI",
@@ -574,14 +593,21 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
         "models",
         Singleton("one lock file per credential scope"),
     ),
-    dir(
-        "inference",
-        "cairn-exec inference deployments",
-        "models",
-        Undecided {
-            issue: "cairn://p/cairn/7021",
-        },
-    ),
+    // The executor's inference directory in the default layout. Under a
+    // separate build root it moves there (`ExecutorPaths::inference_dir`), and
+    // the same pass prunes what is left here, never `engine-pins/`.
+    HomeEntry {
+        children: INFERENCE_CHILDREN,
+        ..dir(
+            crate::executor_paths::INFERENCE_DIR,
+            "cairn-exec inference deployments and the scripts cairn-inference renders for them",
+            "models",
+            Lifecycle {
+                keyed_on: "the native server, deployment command or runtime, kept a day after it was last used",
+                enforcer: "cairn-exec inference_retention (Deployments::retain, hourly)",
+            },
+        )
+    },
     dir(
         "voice",
         "cairn-core voice installer engines",

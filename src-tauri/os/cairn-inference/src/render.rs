@@ -32,14 +32,14 @@
 //! account: the only way to Apple silicon's GPU. Its start fetches and
 //! verifies the pinned files as a container's does, into the machine's own
 //! Hugging Face cache, which `{cache}`, `{snapshot}` and `{weights}` name.
-//! It fetches the pinned artifact into
-//! `~/.cairn/inference/artifacts/<sha256>`, checks it against its hash and
+//! It fetches the pinned artifact into `<inference>/artifacts/<sha256>`,
+//! checks it against its hash and
 //! makes it runnable there once: an archive unpacked whole, a wheel installed
 //! with its dependencies into an environment of its own by the `uv` Cairn
 //! provisions, resolving them only to releases published before the pin's
 //! cutoff. It then stops any server left under the deployment's name, starts
-//! the server detached with its pid and start time in
-//! `~/.cairn/inference/run/<name>.pid`, and waits for health, failing with
+//! the server detached with its pid, start time and artifact directory in
+//! `<inference>/run/<name>.pid`, and waits for health, failing with
 //! the server's error lines if it exits first. Stop sends that pid TERM, only
 //! while it is still the process that start launched, and waits for it to
 //! exit; it never kills it (see [`STOP_GRACE_SECS`]). The server runs offline
@@ -48,6 +48,11 @@
 //! token included, which is why its artifact is pinned by hash and its
 //! runnable surface approved before a generated profile runs. The scripts
 //! use nothing beyond what macOS's bash 3.2 has.
+//!
+//! `<inference>` is the directory the head's executor names in
+//! [`INFERENCE_DIR_ENV`] for every script it runs, on its build root, where
+//! it also prunes what stopped servers leave there. A peer reached over ssh
+//! is not given the variable and uses its account's `~/.cairn/inference`.
 //!
 //! A deployment's API key never appears in a script. The head runs every
 //! script with it in [`API_KEY_ENV`], and the scripts only name that
@@ -154,16 +159,23 @@ pub fn engine_names_on(deployment: &Deployment, machine: &str) -> Vec<String> {
         .collect()
 }
 
-/// Where the renderer checks out a profile's pinned source files, under the
-/// executor account's home.
-const SOURCES: &str = "$HOME/.cairn/inference/sources";
+/// The variable the head's executor runs every script of a deployment with,
+/// naming the directory the deployment's state goes in: cairn-common's
+/// `executor_paths::INFERENCE_DIR_ENV`, which this facet cannot depend on.
+pub const INFERENCE_DIR_ENV: &str = "CAIRN_INFERENCE_DIR";
+
+/// Where the renderer checks out a profile's pinned source files: under the
+/// executor's inference directory, or, on a peer, the account's
+/// `~/.cairn/inference` (cairn-common's `executor_paths::INFERENCE_SOURCES_DIR`).
+const SOURCES: &str = "${CAIRN_INFERENCE_DIR:-$HOME/.cairn/inference}/sources";
 
 /// Where a native profile's artifacts are made runnable, one directory per
-/// artifact hash, under the executor account's home.
-const ARTIFACTS: &str = "$HOME/.cairn/inference/artifacts";
+/// artifact hash (`executor_paths::INFERENCE_ARTIFACTS_DIR`).
+const ARTIFACTS: &str = "${CAIRN_INFERENCE_DIR:-$HOME/.cairn/inference}/artifacts";
 
-/// Where a native server's pid and output are kept, by its name.
-const RUN: &str = "$HOME/.cairn/inference/run";
+/// Where a native server's pid file, output and own state are kept, by its
+/// name (`executor_paths::INFERENCE_RUN_DIR`).
+const RUN: &str = "${CAIRN_INFERENCE_DIR:-$HOME/.cairn/inference}/run";
 
 /// What `{cache}` fills in for a native engine before quoting: a mark that
 /// [`native_word`] turns into the script's `"$hf"`, the machine's Hugging
@@ -1174,7 +1186,7 @@ fn native_start_script(
     ));
     let _ = writeln!(
         out,
-        "stop_server\nmkdir -p \"$run\"\ncd \"$run\"\n{setup}cairn_event engineStart 0\n{} >\"$run/$name.log\" 2>&1 </dev/null &\npid=$!\nprintf '%s\\n%s\\n' \"$pid\" \"$(launched_at \"$pid\")\" >\"$run/$name.pid\"",
+        "stop_server\nmkdir -p \"$run\"\ncd \"$run\"\n{setup}cairn_event engineStart 0\n{} >\"$run/$name.log\" 2>&1 </dev/null &\npid=$!\n{RECORD_PID}",
         command.join(" "),
     );
     let answered = match native.server {
@@ -1192,6 +1204,14 @@ fn native_start_script(
     );
     Ok(out)
 }
+
+/// What start records of the server it launched, in `$run/$name.pid`: its
+/// pid, its start time, and the artifact directory it runs from. The executor
+/// reads all three (`cairn-exec`'s `inference_engines::PidFile`): the first
+/// two identify the live process, and the third keeps its runtime from being
+/// pruned while it runs.
+const RECORD_PID: &str =
+    r#"printf '%s\n%s\n%s\n' "$pid" "$(launched_at "$pid")" "$art" >"$run/$name.pid""#;
 
 /// The server's last error lines from its log, else its last lines.
 const ERROR_LINES: &str = r#"grep -E 'Error|error|ERROR|Exception' "$run/$name.log" | tail -n 6 || tail -n 10 "$run/$name.log""#;
@@ -2063,7 +2083,8 @@ mod tests {
             !start.contains("$rt") && !start.contains("ssh "),
             "no container runtime and no peers"
         );
-        assert!(start.contains("art=\"$HOME/.cairn/inference/artifacts\"/'a83948492cf13df455170fb42885f5ef4db54fefe0feff0f841ecbff464ac9d8'"));
+        assert!(start.contains("art=\"${CAIRN_INFERENCE_DIR:-$HOME/.cairn/inference}/artifacts\"/'a83948492cf13df455170fb42885f5ef4db54fefe0feff0f841ecbff464ac9d8'"));
+        assert!(start.contains("run=\"${CAIRN_INFERENCE_DIR:-$HOME/.cairn/inference}/run\""));
         assert!(start.contains("| sha256sum -c --quiet -"));
         assert!(
             start.contains("cairn_fetch 0 'Qwen/Qwen3-Embedding-4B-GGUF@6821d6ad3681a4b137b066b76094fa82ebd0a380/Qwen3-Embedding-4B-Q8_0.gguf' 1073741824 'https://huggingface.co/Qwen/Qwen3-Embedding-4B-GGUF/resolve/6821d6ad3681a4b137b066b76094fa82ebd0a380/Qwen3-Embedding-4B-Q8_0.gguf'"),
@@ -2086,7 +2107,7 @@ mod tests {
         );
         assert!(start.contains("name='cairn-embed-r0'"));
         assert!(start.contains(
-            "printf '%s\\n%s\\n' \"$pid\" \"$(launched_at \"$pid\")\" >\"$run/$name.pid\""
+            "printf '%s\\n%s\\n%s\\n' \"$pid\" \"$(launched_at \"$pid\")\" \"$art\" >\"$run/$name.pid\""
         ));
         assert!(
             start.contains("--max-time 5 -H @<(printf 'Authorization: Bearer %s\\n' \"$CAIRN_INFERENCE_API_KEY\") 'http://127.0.0.1:8090/v1/models'")
@@ -2195,7 +2216,7 @@ mod tests {
         // and its start time is recorded beside it: the executor attributes
         // memory to the process this pid file names.
         assert!(
-            start.contains("'--no-hf-cache' >\"$run/$name.log\" 2>&1 </dev/null &\npid=$!\nprintf '%s\\n%s\\n' \"$pid\" \"$(launched_at \"$pid\")\" >\"$run/$name.pid\""),
+            start.contains("'--no-hf-cache' >\"$run/$name.log\" 2>&1 </dev/null &\npid=$!\nprintf '%s\\n%s\\n%s\\n' \"$pid\" \"$(launched_at \"$pid\")\" \"$art\" >\"$run/$name.pid\""),
             "{start}"
         );
         assert!(start.contains("nohup env -i "), "nohup and env both exec");
@@ -2279,6 +2300,32 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+    }
+
+    /// The renderer spells the executor's inference layout itself, since this
+    /// facet cannot depend on cairn-common; the two must agree.
+    #[test]
+    fn the_scripts_keep_their_state_where_the_executor_says() {
+        use cairn_common::executor_paths as executor;
+        assert_eq!(INFERENCE_DIR_ENV, executor::INFERENCE_DIR_ENV);
+        let inference = format!(
+            "${{{}:-$HOME/.cairn/{}}}",
+            executor::INFERENCE_DIR_ENV,
+            executor::INFERENCE_DIR
+        );
+        assert_eq!(
+            SOURCES,
+            format!("{inference}/{}", executor::INFERENCE_SOURCES_DIR)
+        );
+        assert_eq!(
+            ARTIFACTS,
+            format!("{inference}/{}", executor::INFERENCE_ARTIFACTS_DIR)
+        );
+        assert_eq!(RUN, format!("{inference}/{}", executor::INFERENCE_RUN_DIR));
+        assert_eq!(
+            executor::user_inference_dir(std::path::Path::new("/u")),
+            std::path::Path::new("/u/.cairn/inference")
+        );
     }
 
     #[test]

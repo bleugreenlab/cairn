@@ -10682,6 +10682,16 @@ pub struct LearnedResourceEstimate {
 /// `PlacementRejectionReason`, and `fits` and every capacity figure are
 /// unchanged, so both peers still admit exactly the same work.
 ///
+/// cairn/8327 does not move the number. An executor now runs every deployment
+/// script with `CAIRN_INFERENCE_DIR` (its build root's inference directory),
+/// and a newer runner renders native scripts that keep their state there and
+/// record a third line, the artifact directory, in their pid file. No frame or
+/// field changes. An older executor sets no variable, so the newer scripts it
+/// runs fall back to `~/.cairn/inference`, which is where that executor's own
+/// engine sampler reads pid files, and its parser ignores the third line. A
+/// newer executor running an older runner's scripts adopts their live pid
+/// files from `~/.cairn/inference` at startup.
+///
 /// Version 190 (cairn/8244) gives a [`ProcessBatchItem`] a defaulted
 /// `environment` ([`ProcessEnvironment`]) and its outcome an
 /// `operatorEnvironment` naming the variables passed. The runner sets

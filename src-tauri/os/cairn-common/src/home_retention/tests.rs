@@ -223,3 +223,17 @@ fn writerless_leftovers_stay_unclaimed() {
     expected.sort();
     assert_eq!(unclaimed_entries(home.path()).unwrap(), expected);
 }
+
+#[test]
+fn inference_is_enforced_and_its_orchestrator_cache_is_its_own() {
+    let inference = classify(crate::executor_paths::INFERENCE_DIR, None).unwrap();
+    assert!(matches!(inference.rule, HomeRule::Lifecycle { .. }));
+    // A stopped server's state under `run/` is the parent's rule.
+    assert_eq!(classify("inference", Some("run")), Some(inference));
+    assert!(matches!(
+        classify("inference", Some("engine-pins")).unwrap().rule,
+        HomeRule::Replaced { .. }
+    ));
+    // Never a former build root's: the orchestrator's engine pins live there.
+    assert!(!FORMER_BUILD_ROOT_ENTRIES.contains(&crate::executor_paths::INFERENCE_DIR));
+}

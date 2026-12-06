@@ -57,7 +57,7 @@ cairn_fetch() {
   mv "$f.part" "$f"
   cairn_event fetchEnd "$rank" ",\"file\":\"$id\",\"bytes\":$(cairn_size "$f")"
 }
-src="$HOME/.cairn/inference/sources/f3d76450f3d76450f3d76450f3d76450f3d76450"
+src="${CAIRN_INFERENCE_DIR:-$HOME/.cairn/inference}/sources/f3d76450f3d76450f3d76450f3d76450f3d76450"
 cairn_begin 1 source
 if [ ! -d "$src/.git" ]; then rm -rf "$src.part"; mkdir -p "$src.part"; git -C "$src.part" init -q; git -C "$src.part" fetch -q --depth 1 'https://github.com/MiaAI-Lab/DeepSeek-v4-Flash-DSpark-2x-DGX-Spark' 'f3d76450f3d76450f3d76450f3d76450f3d76450'; git -C "$src.part" checkout -q FETCH_HEAD; mv "$src.part" "$src"; cairn_end 1 source false; else cairn_end 1 source true; fi
 cairn_fetch 1 'deepseek-ai/DeepSeek-V4-Flash-Vision-Exp@6821d6ad3681a4b137b066b76094fa82ebd0a380/config.json' 727 'https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-Vision-Exp/resolve/6821d6ad3681a4b137b066b76094fa82ebd0a380/config.json' "$hf"/'hub/models--deepseek-ai--DeepSeek-V4-Flash-Vision-Exp/snapshots/6821d6ad3681a4b137b066b76094fa82ebd0a380/config.json' blob '8b4b87fc69023e7a224eb6563753aaf3223d8b98'
@@ -124,7 +124,7 @@ cairn_fetch() {
   mv "$f.part" "$f"
   cairn_event fetchEnd "$rank" ",\"file\":\"$id\",\"bytes\":$(cairn_size "$f")"
 }
-src="$HOME/.cairn/inference/sources/f3d76450f3d76450f3d76450f3d76450f3d76450"
+src="${CAIRN_INFERENCE_DIR:-$HOME/.cairn/inference}/sources/f3d76450f3d76450f3d76450f3d76450f3d76450"
 cairn_begin 0 source
 if [ ! -d "$src/.git" ]; then rm -rf "$src.part"; mkdir -p "$src.part"; git -C "$src.part" init -q; git -C "$src.part" fetch -q --depth 1 'https://github.com/MiaAI-Lab/DeepSeek-v4-Flash-DSpark-2x-DGX-Spark' 'f3d76450f3d76450f3d76450f3d76450f3d76450'; git -C "$src.part" checkout -q FETCH_HEAD; mv "$src.part" "$src"; cairn_end 0 source false; else cairn_end 0 source true; fi
 cairn_fetch 0 'deepseek-ai/DeepSeek-V4-Flash-Vision-Exp@6821d6ad3681a4b137b066b76094fa82ebd0a380/config.json' 727 'https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-Vision-Exp/resolve/6821d6ad3681a4b137b066b76094fa82ebd0a380/config.json' "$hf"/'hub/models--deepseek-ai--DeepSeek-V4-Flash-Vision-Exp/snapshots/6821d6ad3681a4b137b066b76094fa82ebd0a380/config.json' blob '8b4b87fc69023e7a224eb6563753aaf3223d8b98'
