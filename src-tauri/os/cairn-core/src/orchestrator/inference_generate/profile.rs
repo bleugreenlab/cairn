@@ -930,6 +930,7 @@ requirements:
                 rendered.to_string(),
                 false,
                 false,
+                None,
             )
             .await?;
             bind(orch, &binding, &stored.artifact_id).await?;
@@ -1061,6 +1062,7 @@ requirements:
                 "{}".into(),
                 false,
                 false,
+                None,
             )
             .await
             .unwrap()
@@ -1096,6 +1098,7 @@ requirements:
                 rendered.to_string(),
                 false,
                 false,
+                None,
             )
             .await
             .unwrap()

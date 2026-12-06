@@ -716,6 +716,7 @@ pub async fn write_artifact_change(
         && !is_patch
         && contract.addressed == AddressedArtifact::Terminal
         && matches!(policy, ConfirmPolicy::Auto);
+    let written_by_job_id = writing_agent_job(orch, request).await;
     let stored = store_artifact(
         orch,
         &job_id,
@@ -724,6 +725,7 @@ pub async fn write_artifact_change(
         data_json,
         confirmed,
         report_handoff,
+        written_by_job_id.as_deref(),
     )
     .await?;
     if let Some((_, binding)) = &profile_render {
@@ -1047,6 +1049,7 @@ pub(crate) async fn capture_call_structured_output(
         data_json,
         true,
         false,
+        Some(&job_id),
     )
     .await?;
 
@@ -1566,6 +1569,30 @@ async fn resolve_terminal_artifact_name(orch: &Orchestrator, job_id: &str) -> Op
         .and_then(|info| info.artifact_name)
 }
 
+/// The job whose authenticated agent run made this request, or `None` when no
+/// agent run did. A desktop operator's request carries no run, and a CLI
+/// request is attributed to the operator, as the pull-request resolution
+/// attribution reads it; when in doubt the answer is `None`, because a writer
+/// recorded here is a recipient the review push leaves out.
+async fn writing_agent_job(orch: &Orchestrator, request: &McpCallbackRequest) -> Option<String> {
+    if request
+        .payload
+        .get("_cairn_origin")
+        .and_then(|origin| origin.as_str())
+        == Some("cli")
+    {
+        return None;
+    }
+    request.run_id.as_deref().filter(|run| !run.is_empty())?;
+    super::run_context::lookup_run_routed(&orch.db, request)
+        .await
+        .ok()
+        .map(|(run, _)| run.job_id)
+}
+
+/// Store the next version of `(job_id, output_name)`. `written_by_job_id` is
+/// the agent job whose run wrote it (see [`writing_agent_job`]), or `None`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn store_artifact(
     orch: &Orchestrator,
     job_id: &str,
@@ -1574,14 +1601,17 @@ pub(crate) async fn store_artifact(
     data_json: String,
     confirmed: bool,
     report_handoff: bool,
+    written_by_job_id: Option<&str>,
 ) -> Result<StoredArtifact, String> {
     let job_id = job_id.to_string();
     let artifact_type = artifact_type.to_string();
     let output_name = output_name.to_string();
+    let written_by_job_id = written_by_job_id.map(str::to_string);
     let db = crate::execution::routing::owning_db_for_job(&orch.db, &job_id).await?;
     let written_at_commit = crate::artifacts::written_at_commit(orch, &db, &job_id).await;
     db.write(|conn| {
         let written_at_commit = written_at_commit.clone();
+        let written_by_job_id = written_by_job_id.clone();
         let job_id = job_id.clone();
         let data_json = data_json.clone();
         let artifact_type = artifact_type.clone();
@@ -1595,6 +1625,7 @@ pub(crate) async fn store_artifact(
                 &data_json,
                 confirmed,
                 written_at_commit.as_deref(),
+                written_by_job_id.as_deref(),
             )
             .await?;
             if report_handoff {
@@ -1651,6 +1682,7 @@ pub(crate) async fn append_restored_artifact_versions(
                             json,
                             *confirmed,
                             written_at_commit.as_deref(),
+                            None,
                         )
                         .await?,
                     );
@@ -1687,6 +1719,7 @@ pub(crate) async fn append_restored_artifact_versions(
 /// never bumps name B's version and links its parent only within its own chain.
 /// A node that only ever writes one name increments exactly as a per-job chain
 /// did.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn insert_next_artifact_version(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -1695,6 +1728,7 @@ pub(crate) async fn insert_next_artifact_version(
     data_json: &str,
     confirmed: bool,
     written_at_commit: Option<&str>,
+    written_by_job_id: Option<&str>,
 ) -> Result<StoredArtifact, DbError> {
     let mut rows = conn
         .query(
@@ -1725,9 +1759,10 @@ pub(crate) async fn insert_next_artifact_version(
         "
         INSERT INTO artifacts (
             id, job_id, artifact_type, schema_version, data, version,
-            parent_version_id, output_name, confirmed, created_at, updated_at, written_at_commit
+            parent_version_id, output_name, confirmed, created_at, updated_at, written_at_commit,
+            written_by_job_id
         )
-        VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10)
+        VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10, ?11)
         ",
         params![
             artifact_id.as_str(),
@@ -1739,7 +1774,8 @@ pub(crate) async fn insert_next_artifact_version(
             output_name,
             if confirmed { 1 } else { 0 },
             now,
-            written_at_commit
+            written_at_commit,
+            written_by_job_id
         ],
     )
     .await?;
@@ -2298,19 +2334,36 @@ mod capture_tests {
         .unwrap();
 
         // A producer without a branch still writes, with explicit unknown provenance.
-        let branchless =
-            super::store_artifact(&orch, "j-call", "notes", "notes", "{}".into(), true, false)
-                .await
-                .unwrap();
+        let branchless = super::store_artifact(
+            &orch,
+            "j-call",
+            "notes",
+            "notes",
+            "{}".into(),
+            true,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
         db.execute(
             "UPDATE jobs SET branch = 'producer' WHERE id = 'j-call'",
             (),
         )
         .await
         .unwrap();
-        let v1 = super::store_artifact(&orch, "j-call", "plan", "plan", "{}".into(), false, false)
-            .await
-            .unwrap();
+        let v1 = super::store_artifact(
+            &orch,
+            "j-call",
+            "plan",
+            "plan",
+            "{}".into(),
+            false,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
         db.execute(
             "UPDATE jobs SET uri_segment = 'builder', node_name = 'builder' WHERE id = 'j-call'",
             (),
@@ -2326,9 +2379,18 @@ mod capture_tests {
             false,
         ).await.unwrap();
         crate::jj::set_bookmark_at(&jj, &store, "producer", &checkout_head).unwrap();
-        let v2 = super::store_artifact(&orch, "j-call", "plan", "plan", "{}".into(), false, false)
-            .await
-            .unwrap();
+        let v2 = super::store_artifact(
+            &orch,
+            "j-call",
+            "plan",
+            "plan",
+            "{}".into(),
+            false,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             v2.parent_version_id.as_deref(),
             Some(v1.artifact_id.as_str())
@@ -2381,10 +2443,18 @@ mod capture_tests {
         db.execute("UPDATE jobs SET branch = 'missing' WHERE id = 'j-call'", ())
             .await
             .unwrap();
-        let unknown =
-            super::store_artifact(&orch, "j-call", "plan", "plan", "{}".into(), false, false)
-                .await
-                .unwrap();
+        let unknown = super::store_artifact(
+            &orch,
+            "j-call",
+            "plan",
+            "plan",
+            "{}".into(),
+            false,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(unknown.version, 4);
         let commit = db
             .query_opt_text(

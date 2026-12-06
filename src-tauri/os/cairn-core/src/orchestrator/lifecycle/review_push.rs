@@ -1448,7 +1448,12 @@ async fn create_review_push_rows(
     // The second arm is load-bearing at the node-idle edge: at the create-pr idle
     // the PR may not be open yet, but the artifact write is already observable.
     // Neither arm -> no push.
-    let Some((content_ref, fingerprint)) = reviewable_ref_and_fingerprint(
+    let Some(ReviewableRef {
+        content_ref,
+        fingerprint,
+        written_by_job_id,
+        output_name,
+    }) = reviewable_ref_and_fingerprint(
         db,
         &ctx.project_key,
         ctx.number,
@@ -1471,7 +1476,28 @@ async fn create_review_push_rows(
         content_ref,
         fingerprint,
     );
-    // Everyone the resolver finds for the issue except the producing node.
+    // Everyone the resolver finds for the issue except the producing node and,
+    // when every change since it was last told is its own, the job that wrote
+    // the reviewed artifact version: a reviewer that edited the artifact made
+    // that state and already knows it. A version someone else wrote in between
+    // (the builder's revision just before the reviewer's one-line patch) is
+    // news, so then the writer is told. Only an agent job is ever recorded as
+    // the writer, so an edit the operator made on a thread's behalf still
+    // reaches that thread.
+    let mut excluded = vec![producing_job_id.to_string()];
+    if let Some(writer) = written_by_job_id.filter(|writer| writer != producing_job_id) {
+        if changes_since_last_review_are_all_own(
+            db,
+            producing_job_id,
+            output_name.as_deref(),
+            &writer,
+            &key,
+        )
+        .await?
+        {
+            excluded.push(writer);
+        }
+    }
     // The receipt key carries the change fingerprint, which names the
     // reviewed head (CAIRN-1889 change-trigger): an unchanged reviewable state
     // is the same fact and never re-fires, a new round on a new head is a new
@@ -1480,7 +1506,7 @@ async fn create_review_push_rows(
     use cairn_attention::push::Wake;
     let mut audience = cairn_attention::wakes::FactAudience::new("review", Wake::Wake, Wake::Wake);
     audience.source = Some(cairn_attention::wakes::SourceRef::issue(&issue_uri));
-    audience.exclude.jobs = vec![producing_job_id.to_string()];
+    audience.exclude.jobs = excluded;
     let push = cairn_attention::delivery::AudiencePush {
         fact_key: format!("{key}#{fingerprint}"),
         content: cairn_attention::delivery::PushContent::Fixed(content_ref),
@@ -1500,6 +1526,94 @@ async fn create_review_push_rows(
     .filter(|delivery| delivery.fresh && delivery.wake.wakes_idle())
     .map(|delivery| delivery.job_id)
     .collect())
+}
+
+/// Whether every version of the reviewed artifact chain `(job_id, output_name)`
+/// after the one `writer` was last pushed for `key` was written by `writer`.
+///
+/// "Last pushed" is read from the writer's latest review push for the key,
+/// whose `artifact:{version}:{updated_at}` fingerprint names the version it was
+/// shown. A writer never pushed for this artifact (or last pushed an open-PR
+/// state, which names no version) is measured from the start of the chain. A
+/// thread's pushes may sit on a later session's job, so the writer's identity
+/// is every job of its thread. A version with no recorded writer is not the
+/// writer's own.
+async fn changes_since_last_review_are_all_own(
+    db: &crate::storage::LocalDb,
+    job_id: &str,
+    output_name: Option<&str>,
+    writer: &str,
+    key: &str,
+) -> Result<bool, String> {
+    const SAME_PRINCIPAL: &str = "SELECT ?1 UNION SELECT j2.id FROM jobs j1
+         JOIN jobs j2 ON j2.thread_id = j1.thread_id
+         WHERE j1.id = ?1 AND j1.thread_id IS NOT NULL";
+    let (job_id, output_name, writer, key) = (
+        job_id.to_string(),
+        output_name.map(str::to_string),
+        writer.to_string(),
+        key.to_string(),
+    );
+    db.read(move |conn| {
+        let (job_id, output_name, writer, key) = (
+            job_id.clone(),
+            output_name.clone(),
+            writer.clone(),
+            key.clone(),
+        );
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    &format!(
+                        "SELECT fingerprint FROM attention_pushes
+                          WHERE key = ?2 AND recipient IN ({SAME_PRINCIPAL})
+                          ORDER BY created_at DESC, rowid DESC
+                          LIMIT 1"
+                    ),
+                    (writer.as_str(), key.as_str()),
+                )
+                .await?;
+            let last_shown = match rows.next().await? {
+                Some(row) => row.opt_text(0)?,
+                None => None,
+            };
+            drop(rows);
+            let shown_version = last_shown
+                .as_deref()
+                .and_then(artifact_fingerprint_version)
+                .unwrap_or(0);
+            let mut rows = conn
+                .query(
+                    &format!(
+                        "SELECT 1 FROM artifacts
+                          WHERE job_id = ?2 AND output_name IS ?3 AND version > ?4
+                            AND (written_by_job_id IS NULL
+                                 OR written_by_job_id NOT IN ({SAME_PRINCIPAL}))
+                          LIMIT 1"
+                    ),
+                    cairn_db::turso::params![
+                        writer.as_str(),
+                        job_id.as_str(),
+                        output_name.as_deref(),
+                        shown_version
+                    ],
+                )
+                .await?;
+            Ok::<_, DbError>(rows.next().await?.is_none())
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// The version an `artifact:{version}:{updated_at}` review fingerprint names.
+fn artifact_fingerprint_version(fingerprint: &str) -> Option<i64> {
+    fingerprint
+        .strip_prefix("artifact:")?
+        .split(':')
+        .next()?
+        .parse()
+        .ok()
 }
 
 /// Wake each watcher that received a fresh review push so an already-idle one
@@ -1525,6 +1639,22 @@ fn wake_review_recipients(orch: &Orchestrator, recipients: &[String]) {
     }
 }
 
+/// What a review push points its watchers at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReviewableRef {
+    /// The URI the watcher follows for the current content.
+    pub(crate) content_ref: String,
+    /// The change key compared against each watcher's latest review push.
+    pub(crate) fingerprint: String,
+    /// The agent job that wrote the reviewed artifact version, when the ref is
+    /// an artifact and an agent run wrote it. An open pull request's state is
+    /// keyed on its head commit, which no artifact edit moves, so that arm
+    /// carries none.
+    pub(crate) written_by_job_id: Option<String>,
+    /// The artifact chain's name, when the ref is an artifact.
+    pub(crate) output_name: Option<String>,
+}
+
 /// The reviewable content_ref + change fingerprint at a work-turn idle, or `None`
 /// when nothing is reviewable (CAIRN-1889). The fingerprint is the change key the
 /// creator compares against the latest review push to decide whether to re-fire.
@@ -1542,15 +1672,20 @@ async fn reviewable_ref_and_fingerprint(
     number: i32,
     issue_id: &str,
     job_id: &str,
-) -> Result<Option<(String, String)>, String> {
+) -> Result<Option<ReviewableRef>, String> {
     // Arm 1 is scoped to this builder's own branch. Both edges pass the builder
     // job, whose `jobs.branch` is the PR's `source_branch`, so the open-PR lookup
     // is unambiguous even when an issue carries more than one branch/PR.
     if let Some(source_branch) = job_branch(db, job_id).await? {
-        if let Some(arm1) =
+        if let Some((content_ref, fingerprint)) =
             open_pr_review_arm(db, project_key, number, issue_id, &source_branch, job_id).await?
         {
-            return Ok(Some(arm1));
+            return Ok(Some(ReviewableRef {
+                content_ref,
+                fingerprint,
+                written_by_job_id: None,
+                output_name: None,
+            }));
         }
     }
     review_artifact_ref(db, project_key, number, job_id).await
@@ -1775,7 +1910,8 @@ async fn replay_invariant_head(
 
 /// The producing job's create-pr or unconfirmed plan artifact, resolved to its
 /// node-artifact URI plus an `artifact:{version}:{updated_at}` change fingerprint
-/// (CAIRN-1889), or `None` when the job has no such artifact. Arm 2 of the
+/// (CAIRN-1889) and the agent job that wrote that version, or `None` when the
+/// job has no such artifact. Arm 2 of the
 /// review-push reviewable predicate. `create-pr` remains reviewable even when it
 /// is already confirmed because the PR lifecycle auto-confirms that artifact
 /// before every deployment shape has observed the PR-open edge.
@@ -1784,10 +1920,18 @@ pub(crate) async fn review_artifact_ref(
     project_key: &str,
     number: i32,
     job_id: &str,
-) -> Result<Option<(String, String)>, String> {
+) -> Result<Option<ReviewableRef>, String> {
     let job_id = job_id.to_string();
     #[allow(clippy::type_complexity)]
-    let resolved: Option<(i64, String, Option<String>, Option<String>, i64, i64)> = db
+    let resolved: Option<(
+        i64,
+        String,
+        Option<String>,
+        Option<String>,
+        i64,
+        i64,
+        Option<String>,
+    )> = db
         .read(|conn| {
             let job_id = job_id.clone();
             Box::pin(async move {
@@ -1802,6 +1946,7 @@ pub(crate) async fn review_artifact_ref(
                         row.opt_text(3)?,
                         row.i64(4)?,
                         row.i64(5)?,
+                        row.opt_text(6)?,
                     ))),
                     None => Ok(None),
                 }
@@ -1813,7 +1958,7 @@ pub(crate) async fn review_artifact_ref(
     // (`.../{parent}/task/{task}/...`); a top-level node uses the flat node URI.
     // The flat form does not resolve for a sub-task (issue #143).
     Ok(resolved.map(
-        |(seq, node, parent_segment, output_name, version, updated_at)| {
+        |(seq, node, parent_segment, output_name, version, updated_at, written_by_job_id)| {
             let uri = match parent_segment {
                 Some(parent) => cairn_uri::build_task_artifact_uri_named(
                     project_key,
@@ -1831,17 +1976,23 @@ pub(crate) async fn review_artifact_ref(
                     output_name.as_deref(),
                 ),
             };
-            (uri, format!("artifact:{version}:{updated_at}"))
+            ReviewableRef {
+                content_ref: uri,
+                fingerprint: format!("artifact:{version}:{updated_at}"),
+                written_by_job_id,
+                output_name,
+            }
         },
     ))
 }
 
 /// [`review_artifact_ref`]'s statement; `?1` is the job id. It selects
-/// `updated_at`, which the index does not cover, so only the rows that pass the
-/// predicate (a job's chain heads) fetch their row.
+/// `updated_at` and `written_by_job_id`, which the index does not cover, so
+/// only the rows that pass the predicate (a job's chain heads) fetch their row.
 pub(super) fn review_artifact_ref_sql() -> String {
     format!(
-        "SELECT e.seq, j.uri_segment, parent.uri_segment, a.output_name, a.version, a.updated_at
+        "SELECT e.seq, j.uri_segment, parent.uri_segment, a.output_name, a.version, a.updated_at,
+                a.written_by_job_id
            FROM {REVIEW_ARTIFACTS}
            JOIN jobs j ON a.job_id = j.id
            JOIN executions e ON j.execution_id = e.id

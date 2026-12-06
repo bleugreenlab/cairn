@@ -336,7 +336,7 @@ async fn write_artifact(db: &LocalDb) {
     db.write(|conn| {
         Box::pin(async move {
             crate::mcp::handlers::comments_artifacts::insert_next_artifact_version(
-                conn, "j", "plan", "plan", "{}", false, None,
+                conn, "j", "plan", "plan", "{}", false, None, None,
             )
             .await
             .map(|_| ())

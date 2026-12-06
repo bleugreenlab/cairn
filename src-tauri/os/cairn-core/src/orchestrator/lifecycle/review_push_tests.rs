@@ -1034,11 +1034,14 @@ async fn an_unconfirmed_latest_plan_version_is_the_reviewable_ref() {
     insert_plan_chain(&db, 5, &[]).await;
     let orch = test_orchestrator(db);
 
-    let (content_ref, fingerprint) =
-        super::review_push::review_artifact_ref(&orch.db.local, "prj", 7, "j-prod")
-            .await
-            .unwrap()
-            .expect("an unconfirmed latest plan is reviewable");
+    let super::review_push::ReviewableRef {
+        content_ref,
+        fingerprint,
+        ..
+    } = super::review_push::review_artifact_ref(&orch.db.local, "prj", 7, "j-prod")
+        .await
+        .unwrap()
+        .expect("an unconfirmed latest plan is reviewable");
     assert_eq!(content_ref, "cairn://p/prj/7/1/builder/plan");
     assert_eq!(fingerprint, "artifact:5:50");
 
@@ -1052,6 +1055,205 @@ async fn an_unconfirmed_latest_plan_version_is_the_reviewable_ref() {
             .unwrap(),
         Some(Some("artifact:5:50".to_string()))
     );
+}
+
+/// Who edits the child's plan: the parent coordinator's run, the builder's own
+/// run, or the desktop operator, whose request carries no run.
+enum PlanEditor {
+    Parent,
+    Builder,
+    Operator,
+}
+
+/// The review fixture with a parent: issue `i-rev` hangs from coordinator
+/// `j-coord` (on its own issue, with run `r-coord`) through the parent edge,
+/// `j-watch` subscribes to it as a second watcher, and builder `j-prod` holds
+/// an unconfirmed plan that both have already been told about and read.
+async fn seed_reviewed_plan() -> Orchestrator {
+    let db = test_db().await;
+    seed(&db, "initial").await;
+    db.execute_script(
+        "INSERT INTO issues(id, project_id, number, title, status, progress, attention, created_at, updated_at)
+           VALUES('i-parent','p-rev',6,'Parent','active','active','none',1,1);
+         INSERT INTO jobs(id, project_id, issue_id, status, uri_segment, node_name,
+                          current_session_id, created_at, updated_at)
+           VALUES('j-coord','p-rev','i-parent','running','coordinator','coordinator',
+                  's-coord',1,1);
+         INSERT INTO sessions(id, job_id, backend, backend_id, status, sequence, created_at, updated_at)
+           VALUES('s-coord','j-coord','claude','claude-coord','open',1,1,1);
+         INSERT INTO runs(id, project_id, job_id, issue_id, session_id, created_at, updated_at)
+           VALUES('r-coord','p-rev','j-coord','i-parent','s-coord',1,1);
+         UPDATE issues SET parent_issue_id = 'i-parent', parent_job_id = 'j-coord' WHERE id = 'i-rev';
+         INSERT INTO artifacts
+           (id, job_id, artifact_type, schema_version, data, version, output_name, confirmed,
+            created_at, updated_at, written_by_job_id)
+           VALUES('a-plan-1','j-prod','plan',1,'{\"title\":\"Plan\",\"content\":\"Do it.\"}',1,
+                  'plan',0,10,10,'j-prod');",
+    )
+    .await
+    .unwrap();
+    let orch = test_orchestrator(db);
+    run_review_push(&orch).await;
+    for recipient in ["j-coord", "j-watch"] {
+        let told = pending(&orch, recipient).await;
+        assert_eq!(told.len(), 1, "{recipient} is told of the builder's plan");
+        stamp_delivered(&orch.db.local, &[told[0].id.clone()], "ev-read")
+            .await
+            .unwrap();
+    }
+    orch
+}
+
+/// Patch the plan through the artifact write door as `editor`. The caller runs
+/// the readiness edge, so two edits can land before any push for the first.
+async fn edit_plan_as(orch: &Orchestrator, editor: PlanEditor) {
+    let run_id = match editor {
+        PlanEditor::Parent => Some("r-coord".to_string()),
+        PlanEditor::Builder => Some("r-prod".to_string()),
+        PlanEditor::Operator => None,
+    };
+    let request = crate::mcp::types::McpCallbackRequest {
+        answer_bound_ms: None,
+        thread_id: None,
+        cwd: std::env::temp_dir().to_string_lossy().to_string(),
+        run_id,
+        tool: "write".to_string(),
+        payload: serde_json::json!({}),
+        tool_use_id: None,
+        origin: None,
+    };
+    crate::mcp::handlers::comments_artifacts::write_artifact_change(
+        orch,
+        &request,
+        "prj",
+        7,
+        1,
+        "builder",
+        None,
+        Some("plan"),
+        &serde_json::json!({"content": "Do it, and keep the merge gated on the base."}),
+        true,
+        false,
+        false,
+    )
+    .await
+    .expect("the plan patch is stored");
+}
+
+async fn plan_head_writer(db: &LocalDb) -> Option<String> {
+    db.read(|conn| {
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    "SELECT written_by_job_id FROM artifacts
+                      WHERE job_id = 'j-prod' AND output_name = 'plan'
+                      ORDER BY version DESC LIMIT 1",
+                    (),
+                )
+                .await?;
+            rows.next().await?.unwrap().opt_text(0)
+        })
+    })
+    .await
+    .unwrap()
+}
+
+/// A reviewer that writes into its child's artifact made the new reviewable
+/// state, so it is not woken with "ready for review" about its own edit. Every
+/// other watcher still is.
+#[tokio::test]
+async fn the_parent_that_edits_its_childs_artifact_is_not_told_of_its_own_edit() {
+    let orch = seed_reviewed_plan().await;
+
+    edit_plan_as(&orch, PlanEditor::Parent).await;
+    run_review_push(&orch).await;
+
+    assert_eq!(
+        plan_head_writer(&orch.db.local).await.as_deref(),
+        Some("j-coord"),
+        "the version records the job whose run wrote it"
+    );
+    assert!(
+        pending(&orch, "j-coord").await.is_empty(),
+        "the editing parent gets no review push for its own edit"
+    );
+    let watcher = pending(&orch, "j-watch").await;
+    assert_eq!(watcher.len(), 1, "the other watcher is told of the edit");
+    assert!(watcher[0].wake.wakes_idle());
+    assert_eq!(watcher[0].content_ref, "cairn://p/prj/7/1/builder/plan");
+}
+
+/// The builder revising its own artifact is the case the review push exists
+/// for: the parent is woken as it always was.
+#[tokio::test]
+async fn the_builder_revising_its_own_artifact_still_wakes_the_parent() {
+    let orch = seed_reviewed_plan().await;
+
+    edit_plan_as(&orch, PlanEditor::Builder).await;
+    run_review_push(&orch).await;
+
+    assert_eq!(
+        plan_head_writer(&orch.db.local).await.as_deref(),
+        Some("j-prod")
+    );
+    for recipient in ["j-coord", "j-watch"] {
+        assert_eq!(
+            pending(&orch, recipient).await.len(),
+            1,
+            "{recipient} is woken for the builder's revision"
+        );
+    }
+    assert!(pending(&orch, "j-prod").await.is_empty());
+}
+
+/// The builder revises its plan and, before any push for that revision exists,
+/// the parent patches one sentence. The head is the parent's, but the change
+/// since the parent was last told is not all its own: it has not been shown
+/// the builder's revision, so it is woken (to read the head, which holds both).
+#[tokio::test]
+async fn a_parent_edit_over_an_unseen_builder_revision_still_wakes_the_parent() {
+    let orch = seed_reviewed_plan().await;
+
+    edit_plan_as(&orch, PlanEditor::Builder).await;
+    edit_plan_as(&orch, PlanEditor::Parent).await;
+    run_review_push(&orch).await;
+
+    assert_eq!(
+        plan_head_writer(&orch.db.local).await.as_deref(),
+        Some("j-coord")
+    );
+    let parent = pending(&orch, "j-coord").await;
+    assert_eq!(
+        parent.len(),
+        1,
+        "the parent hears of the builder's revision it never saw"
+    );
+    assert_eq!(parent[0].content_ref, "cairn://p/prj/7/1/builder/plan");
+    assert_eq!(pending(&orch, "j-watch").await.len(), 1);
+}
+
+/// The operator editing from the desktop is a different principal from the
+/// parent, even when the edit is made on its behalf: the parent did not make
+/// the change and must hear of it.
+#[tokio::test]
+async fn an_operator_edit_from_the_desktop_still_wakes_the_parent() {
+    let orch = seed_reviewed_plan().await;
+
+    edit_plan_as(&orch, PlanEditor::Operator).await;
+    run_review_push(&orch).await;
+
+    assert_eq!(
+        plan_head_writer(&orch.db.local).await,
+        None,
+        "a write with no agent run records no writer"
+    );
+    for recipient in ["j-coord", "j-watch"] {
+        assert_eq!(
+            pending(&orch, recipient).await.len(),
+            1,
+            "{recipient} is woken for the operator's edit"
+        );
+    }
 }
 
 /// The cairn/4841 sequence end to end: the watcher is woken for the pending
