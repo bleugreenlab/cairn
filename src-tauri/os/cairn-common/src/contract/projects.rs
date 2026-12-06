@@ -84,7 +84,7 @@ pub(crate) const PROJECT_CHECK_REQUEST_CONTRACT: ResourceContract = ResourceCont
     uri_template: "cairn://p/{project}/check-requests/{n}",
     name: "Check request",
     description:
-        "One durable check request: one suite on one revision, filed with a write to a node's checks, addressed by the number it took within its project. Reads where it stands (queued since when, pinned to which machine, that machine's latest refusal in its own words; or running on which machine since when) and, once settled, its verdict with the ledger observation it recorded, or why it has none. Wait for it with run waitFor kind:\"checks\" ref:<this URI>; a patch with action:cancel withdraws it",
+        "One durable check request: one suite on one revision, filed with a write to a node's checks, addressed by the number it took within its project. Reads where it stands (queued since when, pinned to which machine, that machine's latest refusal in its own words; or running on which machine since when) and, once settled, its verdict with the ledger observation it recorded, or why it has none. Its outcome wakes its filer when it settles; the filer may instead stay in its turn with run waitFor kind:\"checks\" ref:<this URI>, and anyone else follows it with a cairn:~/wakes subscribe {kind:\"checks\", ref:<this URI>}. A patch with action:cancel withdraws it",
     read_projections: &[ProjectionSpec {
         key: "format",
         values: "json: the request's facts and answer as one JSON object",

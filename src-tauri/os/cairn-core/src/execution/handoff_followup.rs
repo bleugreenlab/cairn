@@ -59,11 +59,15 @@
 //! follow-up off. Kinds only a thread arms (schedules, condition SQL,
 //! measures) never reach here.
 //!
-//! A check request the node filed itself (`write cairn:~/checks`) does not
-//! count on its own: its settlement wakes only a `waitFor` held on it (already
-//! a pending wait) or a subscription on its URI (counted above). The
-//! handoff-cadence lanes that do deliver to the node are filed by writing the
-//! artifact this module is about, so they never apply.
+//! A check request the node filed itself (`write cairn:~/checks`) and that has
+//! not reached a terminal state counts too: filing arms its requester the
+//! one-shot settle wake above, and its outcome wakes the requester when it
+//! settles whether or not anything waits on it
+//! (`execution::checks::requests::delivery`). The predicate asks the request
+//! row directly, so it holds even before the wake row is read. Only the
+//! requested cadence does; the cadences' own requests report through their
+//! cadence, and the handoff-cadence lanes are filed by writing the artifact
+//! this module is about, so they never apply.
 //!
 //! A profile generation's agent that ended its turn while its draft's trial
 //! (its verification) runs owes nothing either: the trial's settlement wakes
@@ -207,7 +211,12 @@ static SELF_SUSPENDED_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::ne
                    WHERE task.parent_job_id = ?1
                      AND task.status NOT IN ('failed', 'cancelled', 'complete')
                      AND EXISTS (SELECT 1 FROM turns t WHERE t.job_id = task.id))
-     LIMIT 1"
+       OR EXISTS (SELECT 1 FROM check_requests
+                   WHERE requester_job_id = ?1 AND cadence = '{requested}'
+                     AND state IN {open})
+     LIMIT 1",
+        requested = crate::execution::checks::requests::REQUESTED_CADENCE,
+        open = crate::execution::checks::requests::OPEN_STATES,
     )
 });
 

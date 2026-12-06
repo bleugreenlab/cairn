@@ -286,7 +286,7 @@ async fn file(
                 request.suite, request.uri
             )),
             None => lines.push(format!(
-                "{} {} is {state}{joined}; nothing is placed for you but the check. Wait for its verdict: {wait}",
+                "{} {} is {state}{joined}; nothing is placed for you but the check. Either end your turn and its outcome wakes you when it settles (no call needed), or stay in this turn and wait for it: {wait}",
                 request.suite, request.uri
             )),
         }

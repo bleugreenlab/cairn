@@ -1207,3 +1207,277 @@ async fn a_running_request_never_resumes_its_waiter_early() {
     .is_none());
     assert_eq!(settle_wakes_told(&orch).await, 0);
 }
+
+/// Every settle notice delivered so far, by content.
+async fn settle_notices(orch: &Orchestrator) -> Vec<String> {
+    orch.db
+        .local
+        .query_all(
+            "SELECT content FROM messages WHERE content LIKE '[Check request settled]%'",
+            (),
+            |row| row.text(0),
+        )
+        .await
+        .unwrap()
+}
+
+/// A second node, `x`, a wake can reach: the subscriber that is not the
+/// requester.
+async fn seed_watching_node(orch: &Orchestrator) {
+    orch.db
+        .local
+        .execute_script(
+            "UPDATE jobs SET issue_id='i',execution_id='e',node_name='reviewer',uri_segment='reviewer' WHERE id='x';
+             INSERT INTO runs(id,project_id,job_id,issue_id,created_at,updated_at) VALUES('x-run','p','x','i',1,1);",
+        )
+        .await
+        .unwrap();
+}
+
+/// cairn/8322: a requester that files a check and ends its turn is woken with
+/// the outcome, once. Filing arms the wake; the notice carries the suite, the
+/// verdict, the test counts and the observation; replaying the settlement, or
+/// the boot pass that recovers a settlement a restart cut off, tells nothing
+/// more.
+#[tokio::test]
+async fn a_requester_that_ends_its_turn_is_woken_once_with_the_outcome() {
+    let (_root, orch) = row_fixture().await;
+    seed_waiting_node(&orch).await;
+    let filing = spec("rust-tests", None);
+    let key = open_key(&filing, "rust-tests", &Coordinate::Unresolved);
+    let id = insert_request(
+        &orch,
+        "running",
+        &format!("open_key='{key}', cadence='requested', context_json='{RECOVERY_CONTEXT}'"),
+    )
+    .await;
+    let filed = file_check_request(&orch, filing).await.unwrap();
+    assert_eq!(filed.id, id, "joined, so no driver races the test");
+    let armed = orch
+        .db
+        .local
+        .query_opt_text(
+            "SELECT created_by FROM wake_subscriptions WHERE job_id='j' AND source_ref=?1 AND one_shot=1",
+            (filed.uri.clone(),),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        armed.as_deref(),
+        Some("system"),
+        "filing armed the requester"
+    );
+
+    crate::execution::cache::attach_manual_check_observation(
+        &orch.db.local,
+        "p",
+        &id,
+        "source",
+        "evaluated-commit",
+        "evaluated-tree",
+        "input",
+        "fresh",
+    )
+    .await
+    .unwrap();
+    let open = row(&orch, &id).await;
+    let recorded = request_answer(&orch, orch.db.local.clone(), &open)
+        .await
+        .unwrap();
+    settle(&orch, &orch.db.local, &open, recorded.clone()).await;
+    let notices = settle_notices(&orch).await;
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    let notice = &notices[0];
+    for expected in [
+        "`rust-tests`",
+        "at `evaluated-co`",
+        "\u{2014} passed:",
+        "Tests: 9 passed, 0 failed, 0 skipped.",
+        "Observation: cairn://p/proj/check-observations/1.",
+        filed.uri.as_str(),
+    ] {
+        assert!(
+            notice.contains(expected),
+            "{expected} missing from {notice}"
+        );
+    }
+
+    settle(&orch, &orch.db.local, &open, recorded).await;
+    delivery::announce_cut_off_settlements(&orch).await;
+    // A restart between the settle write and its routing leaves the wake
+    // armed; the boot pass routes it, and the receipt keeps it one notice.
+    crate::orchestrator::wakes::hand_settle_wake_to(&orch, "j", &filed.uri)
+        .await
+        .unwrap();
+    delivery::announce_cut_off_settlements(&orch).await;
+    assert_eq!(settle_notices(&orch).await.len(), 1, "told once");
+}
+
+/// A requester parked in a `waitFor` on its request when it settles is
+/// answered by the wait, so it gets no notice; another node that subscribed
+/// to the request is told once. A cancelled request says it has no verdict.
+#[tokio::test]
+async fn a_parked_requester_is_answered_by_its_wait_and_a_subscriber_by_the_notice() {
+    let (_root, orch) = row_fixture().await;
+    seed_waiting_node(&orch).await;
+    seed_watching_node(&orch).await;
+    let id = insert_request(&orch, "queued", "cadence='requested', held_count=2").await;
+    let uri = row(&orch, &id).await.uri("proj");
+    crate::orchestrator::wakes::hand_settle_wake_to(&orch, "j", &uri)
+        .await
+        .unwrap();
+    let condition = serde_json::json!({
+        "kind": "check_requests", "uri": uri, "project_id": "p", "ids": [id],
+    })
+    .to_string();
+    orch.db
+        .local
+        .execute_script(
+            "INSERT INTO sessions(id,job_id,status,sequence,created_at,updated_at) VALUES('s','j','open',1,1,1);
+             INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,started_at,updated_at)
+               VALUES('t','s','j-run','j',1,'yielded','initial',1,1,1);",
+        )
+        .await
+        .unwrap();
+    orch.db
+        .local
+        .execute(
+            "INSERT INTO agent_waits(id,job_id,run_id,session_id,predecessor_turn_id,tool_use_id,condition_json,state,created_at,kind)
+             VALUES('w','j','j-run','s','t','tool',?1,'pending',1,'check_requests')",
+            (condition,),
+        )
+        .await
+        .unwrap();
+    let request = request_at(&orch, &uri).await.unwrap().unwrap();
+    assert_eq!(
+        watch_request(&orch, "x", "agent", &request).await.unwrap(),
+        RequestWatch::Armed
+    );
+
+    let cancelled = CheckRequestAnswer::Cancelled {
+        reason: "cancelled by operator before placement; no verdict".into(),
+    };
+    settle(
+        &orch,
+        &orch.db.local,
+        &row(&orch, &id).await,
+        cancelled.clone(),
+    )
+    .await;
+    let notices = settle_notices(&orch).await;
+    assert_eq!(notices.len(), 1, "the subscriber alone: {notices:?}");
+    assert!(
+        notices[0].contains("cancelled, no verdict"),
+        "{}",
+        notices[0]
+    );
+    assert!(
+        notices[0].contains("No machine took it: 2 refusals"),
+        "{}",
+        notices[0]
+    );
+    let requester_wakes = orch
+        .db
+        .local
+        .query_one(
+            "SELECT COUNT(*) FROM wake_subscriptions WHERE job_id='j' AND source_ref=?1",
+            (uri.clone(),),
+            |row| row.i64(0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(requester_wakes, 0, "the wait took the requester's wake");
+    settle(&orch, &orch.db.local, &row(&orch, &id).await, cancelled).await;
+    assert_eq!(settle_notices(&orch).await.len(), 1, "and only once");
+}
+
+/// Subscribing to a request that has already settled fires at once, and an
+/// address that names no request is refused, naming it.
+#[tokio::test]
+async fn a_subscription_to_a_settled_request_fires_at_once() {
+    let (_root, orch) = row_fixture().await;
+    seed_waiting_node(&orch).await;
+    seed_watching_node(&orch).await;
+    let id = insert_request(
+        &orch,
+        "failed",
+        r#"outcome_json='{"state":"failed","error":"runner refused"}',evidence='runner refused'"#,
+    )
+    .await;
+    let uri = row(&orch, &id).await.uri("proj");
+    let request = request_at(&orch, &uri).await.unwrap().unwrap();
+    assert_eq!(
+        watch_request(&orch, "x", "agent", &request).await.unwrap(),
+        RequestWatch::AlreadySettled
+    );
+    let notices = settle_notices(&orch).await;
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(
+        notices[0].contains("no verdict: failed without a verdict: runner refused"),
+        "{}",
+        notices[0]
+    );
+
+    let missing = request_at(&orch, "cairn://p/proj/check-requests/999")
+        .await
+        .err()
+        .expect("no such request");
+    assert!(
+        missing.contains("no check request 999 in proj"),
+        "{missing}"
+    );
+    assert!(request_at(&orch, "cairn://p/proj/7/1/builder/checks")
+        .await
+        .unwrap()
+        .is_none());
+}
+
+/// A requester that ends while its request is still open (its issue merges,
+/// or it is stopped) is told nothing, and no settle wake outlives it: the
+/// resolution and the stop take it back after cancelling the request.
+#[tokio::test]
+async fn an_ending_requester_leaves_no_settle_wake_behind() {
+    use crate::transitions::Resolution;
+    let (_root, orch) = row_fixture().await;
+    seed_waiting_node(&orch).await;
+    let armed = |uri: String| {
+        let orch = orch.clone();
+        async move {
+            orch.db
+                .local
+                .query_one(
+                    "SELECT COUNT(*) FROM wake_subscriptions WHERE job_id='j' AND source_ref=?1",
+                    (uri,),
+                    |row| row.i64(0),
+                )
+                .await
+                .unwrap()
+        }
+    };
+
+    let merged = insert_request(&orch, "queued", "cadence='requested'").await;
+    let merged_uri = row(&orch, &merged).await.uri("proj");
+    crate::orchestrator::wakes::hand_settle_wake_to(&orch, "j", &merged_uri)
+        .await
+        .unwrap();
+    orch.db
+        .local
+        .execute("UPDATE issues SET status='merged' WHERE id='i'", ())
+        .await
+        .unwrap();
+    settle_requests_for_resolution(&orch, &orch.db.local, &["j".into()], Resolution::Merged)
+        .await
+        .unwrap();
+    assert_eq!(row(&orch, &merged).await.state, "cancelled");
+    assert_eq!(armed(merged_uri).await, 0, "the merge took the wake back");
+
+    let stopped = insert_request(&orch, "queued", "cadence='requested'").await;
+    let stopped_uri = row(&orch, &stopped).await.uri("proj");
+    crate::orchestrator::wakes::hand_settle_wake_to(&orch, "j", &stopped_uri)
+        .await
+        .unwrap();
+    cancel_requests_of_stopped_job(&orch, "j").await;
+    assert_eq!(row(&orch, &stopped).await.state, "cancelled");
+    assert_eq!(armed(stopped_uri).await, 0, "the stop took the wake back");
+    assert!(settle_notices(&orch).await.is_empty(), "nothing was told");
+}

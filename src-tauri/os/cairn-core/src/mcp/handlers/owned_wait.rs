@@ -541,22 +541,17 @@ pub async fn check_requests_condition(
             "a check request already names its suite; drop suite from this wait".to_string()
         })
     };
-    if let Some(cairn_uri::CairnResource::ProjectCheckRequest { project, id }) =
-        cairn_uri::parse_uri(canonical)
+    if let Some(request) = requests::request_at(orch, canonical)
+        .await
+        .map_err(|error| format!("{error}; nothing to wait for"))?
     {
         if let Some(error) = refuse_suite() {
             return Err(error);
         }
-        let db = orch.db.for_project(&project).await;
-        let project_id = super::run_context::project_id_by_key(&db, &project).await?;
-        let request_db = requests::request_db(orch, &project_id).await?;
-        let (row, _) = requests::load_request_by_segment(&request_db, &project_id, &id)
-            .await?
-            .ok_or_else(|| format!("no check request {id} in {project}; nothing to wait for"))?;
         return Ok(Some(Condition::CheckRequests {
-            uri: row.uri(&project),
-            project_id,
-            ids: vec![row.id],
+            uri: request.uri,
+            project_id: request.project_id,
+            ids: vec![request.row.id],
         }));
     }
     // `<job>/checks/requests` as the grammar reads it, a thread's through its
@@ -828,6 +823,11 @@ async fn checks(
 /// Wait for check requests to settle, woken by each settlement rather than a
 /// poll. Level-triggered on the rows, so a restart re-arms it from the same
 /// ids; the slow heartbeat only notices a wait settled by someone else.
+///
+/// The settle wake filing (or an earlier `not_placed` answer) left the waiter
+/// stays armed while this waits: the settlement itself withdraws it when it
+/// finds this wait pending, so the agent is told once, and a wait abandoned
+/// first still leaves the outcome a way to arrive.
 async fn check_requests(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -848,16 +848,6 @@ async fn check_requests(
         .await
         .map_err(|error| error.to_string())?
         .unwrap_or_default();
-    for id in ids {
-        if let Some(row) = requests::load_request(&request_db, project_id, id).await? {
-            crate::orchestrator::wakes::take_settle_wake_back(
-                orch,
-                &wait.job_id,
-                &row.uri(&project_key),
-            )
-            .await;
-        }
-    }
     loop {
         stand_down_if_settled(db, wait_id).await?;
         // Subscribed before reading, so a settlement between the read and the

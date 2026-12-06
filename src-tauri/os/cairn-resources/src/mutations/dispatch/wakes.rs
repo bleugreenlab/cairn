@@ -618,10 +618,17 @@ async fn normalize_checks_filter(
         return Err(build_failure(
             index,
             item,
-            "a checks wake watches a whole node and does not accept suite",
+            "a checks wake watches a whole node or one check request, and does not accept suite",
         ));
     }
     let home = cairn_uri::build_node_uri(project, number, exec_seq, node_id);
+    if let Some(request) =
+        addressed_check_request(orch, index, item, filter.reference.as_deref(), &home).await?
+    {
+        filter.kind = "condition".to_string();
+        filter.reference = Some(request.uri);
+        return Ok(filter);
+    }
     let reference = filter.reference.as_deref().unwrap_or("cairn:~/checks");
     let target = cairn_core::internal::execution::checks_settlement::resolve_checks_target(
         orch,
@@ -633,6 +640,40 @@ async fn normalize_checks_filter(
     filter.kind = "condition".to_string();
     filter.reference = Some(target.uri);
     Ok(filter)
+}
+
+/// The check request a checks wake's ref names, when it names one
+/// (`cairn://p/<project>/check-requests/<n>`). A request address that names no
+/// request is refused, naming it.
+async fn addressed_check_request(
+    orch: &Orchestrator,
+    index: usize,
+    item: &ChangeItem,
+    reference: Option<&str>,
+    home: &str,
+) -> ResourceMutationResult<
+    Option<cairn_core::internal::execution::checks::requests::AddressedRequest>,
+> {
+    use cairn_core::internal::resource_support::home::{
+        is_home_relative_target, resolve_home_relative_against,
+    };
+    let Some(reference) = reference else {
+        return Ok(None);
+    };
+    let expanded = if is_home_relative_target(reference) {
+        resolve_home_relative_against(home, reference).unwrap_or_else(|| reference.to_string())
+    } else {
+        reference.to_string()
+    };
+    cairn_core::internal::execution::checks::requests::request_at(orch, &expanded)
+        .await
+        .map_err(|error| {
+            build_failure(
+                index,
+                item,
+                format!("Nothing was subscribed: {expanded} names {error}."),
+            )
+        })
 }
 
 /// Compile the agent-facing `kind:"posts"` watch to the fact clause it is:
@@ -1127,13 +1168,16 @@ pub(super) fn parse_wake_filter(
 }
 
 /// Subscribe an agent-facing `kind:"checks"` wake: resume this node when the
-/// referenced node's project check lanes stop moving.
+/// referenced node's project check lanes stop moving, or when the referenced
+/// check request reaches a terminal state.
 ///
 /// The elective, turn-boundary half of `run.waitFor {kind:"checks"}`. It is the
 /// only one of the two that can watch the subscriber's OWN node, and that is the
 /// point: a node's turn-end wave is armed by its turn ENDING, so "wake me when
 /// my own lanes settle" is expressible here and structurally impossible as an
-/// inline wait.
+/// inline wait. On a check request it is how anyone but the requester (whose
+/// filing already armed this) follows one, such as a thread following a
+/// request its builder filed.
 #[allow(clippy::too_many_arguments)]
 async fn subscribe_checks_wake(
     orch: &Orchestrator,
@@ -1160,6 +1204,28 @@ async fn subscribe_checks_wake(
     )
     .await?;
     let reference = filter.reference.as_deref().expect("checks alias has a URI");
+    if let Some(request) =
+        addressed_check_request(orch, index, item, Some(reference), reference).await?
+    {
+        use cairn_core::internal::execution::checks::requests::{watch_request, RequestWatch};
+        let (uri, suite) = (&request.uri, &request.row.suite);
+        if dry_run {
+            return Ok(format!(
+                "Would subscribe to check request {uri} ({suite}) settling"
+            ));
+        }
+        return match watch_request(orch, job_id, created_by, &request)
+            .await
+            .map_err(|error| build_failure(index, item, error))?
+        {
+            RequestWatch::Armed => Ok(format!(
+                "Subscribed to check request {uri} ({suite}); end your turn and its outcome wakes you once it settles"
+            )),
+            RequestWatch::AlreadySettled => Ok(format!(
+                "Check request {uri} ({suite}) has already settled; its outcome is queued for you now"
+            )),
+        };
+    }
     let target = cairn_core::internal::execution::checks_settlement::resolve_checks_target(
         orch, reference, None,
     )

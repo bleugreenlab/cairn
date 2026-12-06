@@ -1587,7 +1587,9 @@ fn build_project_checks_section(
          finished diff. When a suite verdict on another revision is genuinely the question — is \
          this red already on the base, is there a baseline for whoever comes next — \
          a check request answers it and records the observation through the same trusted \
-         path: `write` an append of `{suite, revision?, executor?}` to `cairn:~/checks`, then \
+         path: `write` an append of `{suite, revision?, executor?}` to `cairn:~/checks`. Then \
+         either end your turn and the request's outcome wakes you when it settles (no call \
+         needed), or stay in the turn with \
          `run({commands:[{waitFor:{kind:\"checks\",ref:\"<request URI>\",on:\"verdict\"}}]})`, \
          which holds no batch, slot or branch while it waits (`cairn check run` files the same \
          request from a shell and exits); a suite you run in a shell answers only for that shell. What checks \

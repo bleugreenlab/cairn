@@ -296,7 +296,7 @@ async fn a_node_that_wrote_its_handoff_is_untouched() {
 /// being steered with it in place.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_self_suspended_node_is_untouched() {
-    let cases: [(&str, &str); 5] = [
+    let cases: [(&str, &str); 6] = [
         (
             "an unanswered question",
             "INSERT INTO prompts(id, run_id, job_id, turn_id, questions, created_at)
@@ -325,6 +325,13 @@ async fn a_self_suspended_node_is_untouched() {
                VALUES ('session-explore', 'explore', 'claude', 'open', 1, 11, 11);
              INSERT INTO turns(id, session_id, job_id, sequence, state, start_reason, created_at, started_at, updated_at)
                VALUES ('explore-turn', 'session-explore', 'explore', 1, 'running', 'initial', 11, 11, 11)",
+        ),
+        (
+            "an open check request of its own, whose outcome wakes it",
+            "INSERT INTO check_requests(id, project_id, suite, subject_job_id, consumer, requester_ref, requester_job_id,
+                                        priority, state, accepted_at_ms, state_since_ms, updated_ms, cadence)
+               VALUES ('cr', 'p', 'rust-tests', 'j-builder', 'requested', 'cairn://p/prj/2/1/builder', 'j-builder',
+                       'review_check', 'queued', 11, 11, 11, 'requested')",
         ),
     ];
     for (index, (case, sql)) in cases.into_iter().enumerate() {

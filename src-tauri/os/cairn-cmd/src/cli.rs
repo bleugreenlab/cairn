@@ -653,7 +653,7 @@ fn filed_request_line(request: &serde_json::Value) -> String {
     match request["verdict"].as_str() {
         Some(verdict) => format!("{}: {uri}{joined}: {verdict}", text("suite")),
         None => format!(
-            "{}: {uri} is {}{joined}; nothing is placed for you but the check, and it runs to its verdict whatever this shell does.\n  wait for it: {}",
+            "{}: {uri} is {}{joined}; nothing is placed for you but the check, and it runs to its verdict whatever this shell does. End your turn and its outcome wakes you when it settles, or stay in the turn and\n  wait for it: {}",
             text("suite"),
             text("state"),
             wait_line(uri)

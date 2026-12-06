@@ -141,21 +141,21 @@ pub(crate) async fn route_checks_settled_edge(orch: &Orchestrator, job_id: &str)
     }
 }
 
-/// Who a settle wake left by a checks wait that resolved `not_placed` was
-/// created by, so the next wait on the same target takes back only that one.
+/// Who a settle wake Cairn armed on its own was created by: the one a checks
+/// wait that resolved `not_placed` leaves its waiter, and the one filing a
+/// check request leaves its requester. Taking one back takes back only these.
 /// `wake_subscriptions.created_by` admits only `agent`, `user` and `system`;
 /// subscriptions an agent or the operator files are `agent` or `user`, so a
 /// one-shot `system` subscription on a condition source is only ever this one.
 pub(crate) const NOT_PLACED_SETTLE_WAKE_BY: &str = "system";
 
-/// Leave `job_id` a one-shot wake for the moment the checks at `uri` (a node's
-/// `/checks`, or one check request) settle. A checks wait that resolves
-/// `not_placed` hands its delivery over to this, so the verdict that wait
-/// stopped waiting for still reaches the agent.
-pub(crate) async fn hand_settle_wake_to(
+/// Subscribe `job_id`, once, to the checks at `uri` settling: a node's
+/// `/checks`, or one check request reaching a terminal state.
+pub(crate) async fn subscribe_settle_wake(
     orch: &Orchestrator,
     job_id: &str,
     uri: &str,
+    created_by: &str,
 ) -> Result<(), String> {
     super::store::subscribe_one_shot(
         &orch.db.local,
@@ -163,15 +163,28 @@ pub(crate) async fn hand_settle_wake_to(
         SOURCE_KIND_CONDITION,
         Some(uri),
         Some(&[FACT_KIND_CHECKS_SETTLED.to_string()]),
-        NOT_PLACED_SETTLE_WAKE_BY,
+        created_by,
     )
     .await
     .map(|_| ())
 }
 
+/// Leave `job_id` a one-shot wake for the moment the checks at `uri` (a node's
+/// `/checks`, or one check request) settle. A checks wait that resolves
+/// `not_placed` hands its delivery over to this, so the verdict that wait
+/// stopped waiting for still reaches the agent, and filing a check request
+/// arms it for the requester.
+pub(crate) async fn hand_settle_wake_to(
+    orch: &Orchestrator,
+    job_id: &str,
+    uri: &str,
+) -> Result<(), String> {
+    subscribe_settle_wake(orch, job_id, uri, NOT_PLACED_SETTLE_WAKE_BY).await
+}
+
 /// Take back a settle wake [`hand_settle_wake_to`] left `job_id` on `uri`: a
-/// checks wait armed on the same target delivers that settlement itself, and
-/// the agent is told it once. A subscription the agent made itself stays.
+/// checks wait on the same target delivers that settlement itself, and the
+/// agent is told it once. A subscription the agent made itself stays.
 pub(crate) async fn take_settle_wake_back(orch: &Orchestrator, job_id: &str, uri: &str) {
     if let Err(error) = super::store::release_one_shot_created_by(
         &orch.db.local,
@@ -186,23 +199,24 @@ pub(crate) async fn take_settle_wake_back(orch: &Orchestrator, job_id: &str, uri
     }
 }
 
-/// Route a check request's settlement to every job watching its URI. The
-/// subscriber gate comes first: almost no settlement is watched, and the
-/// gate is one indexed read.
-pub(crate) async fn route_check_request_settled(
-    orch: &Orchestrator,
-    uri: &str,
-    suite: &str,
-    answer_words: &str,
-) {
+/// Whether any job is subscribed to the settlement of the check request at
+/// `uri`. Asked before a notice is composed: the gate is one indexed read,
+/// and a notice reads the request's recorded observation.
+pub(crate) async fn check_request_watched(orch: &Orchestrator, uri: &str) -> bool {
     match super::store::any_active_subscriber(&orch.db.local, SOURCE_KIND_CONDITION, uri).await {
-        Ok(true) => {}
-        Ok(false) => return,
+        Ok(watched) => watched,
         Err(error) => {
             log::warn!("check request {uri} settled: subscriber gate failed ({error})");
-            return;
+            false
         }
     }
+}
+
+/// Route a check request's settlement notice to every job watching its URI:
+/// its requester (unless a wait it is parked in answers it), and anyone who
+/// subscribed. Keyed by the request, so each recipient is told once however
+/// many times the settlement is routed.
+pub(crate) async fn route_check_request_settled(orch: &Orchestrator, uri: &str, notice: String) {
     let routed = route_wake(
         orch,
         WakeEvent {
@@ -211,11 +225,7 @@ pub(crate) async fn route_check_request_settled(
             },
             fact_kind: FACT_KIND_CHECKS_SETTLED.to_string(),
             detail_uri: Some(uri.to_string()),
-            delivery: WakeDelivery::Broadcast {
-                message: format!(
-                    "[Check request settled] `{suite}` \u{2014} {answer_words}. Read {uri} for its full answer."
-                ),
-            },
+            delivery: WakeDelivery::Broadcast { message: notice },
             urgency: DeliveryUrgency::Queue,
             muted: MutedDelivery::Drop,
             fact_key: Some(format!("condition:{uri}:settled")),

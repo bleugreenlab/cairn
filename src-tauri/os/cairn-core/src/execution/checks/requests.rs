@@ -17,9 +17,10 @@
 //! restart or a timer alone.
 //!
 //! An agent files a request with `write cairn:~/checks` (or `cairn check run`,
-//! which is that write) and waits for it with `run waitFor kind:"checks"` on
-//! the request's URI. Nothing is placed, charged or held on the requester's
-//! behalf except the check itself.
+//! which is that write), then either waits for it with `run waitFor
+//! kind:"checks"` on the request's URI or ends its turn and is woken with the
+//! outcome ([`delivery`]). Nothing is placed, charged or held on the
+//! requester's behalf except the check itself.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -32,7 +33,10 @@ use cairn_common::executor_protocol::{CheckSelectorSource, ExecutorSelector};
 
 use super::{ManualCheckError, ManualCheckProgressUpdate, ManualCheckRevision};
 
+mod delivery;
 mod planned;
+pub(crate) use delivery::REQUESTED_CADENCE;
+pub use delivery::{request_at, watch_request, AddressedRequest, RequestWatch};
 #[cfg(test)]
 pub(crate) use planned::install_granted_write_for_test;
 pub(crate) use planned::{
@@ -620,11 +624,13 @@ pub async fn file_check_request(
     };
     let db = request_db(orch, &spec.project_id).await?;
     let accepted = accept(&db, &spec, &suite, &coordinate).await?;
+    let uri = request_uri(&spec.project_key, accepted.number);
+    delivery::arm_requester_wake(orch, spec.cadence, spec.requester_job_id.as_deref(), &uri).await;
     if !accepted.joined {
         spawn_driver(orch, db, accepted.id.clone(), Some(revision));
     }
     Ok(FiledRequest {
-        uri: request_uri(&spec.project_key, accepted.number),
+        uri,
         id: accepted.id,
         suite,
         joined: accepted.joined,
@@ -1432,6 +1438,9 @@ pub async fn settle(
     let state = answer.settled_state();
     let evidence = answer.evidence();
     let outcome = serde_json::to_string(&answer).expect("a check request answer serializes");
+    // Asked on both sides of the write: a wait that wakes on the settlement can
+    // resolve before the routing below looks, and one can arm during the write.
+    let mut requester_parked = delivery::requester_parked(orch, row).await;
     for attempt in 0..5u32 {
         let (id, project_id) = (row.id.clone(), row.project_id.clone());
         let requester = row.requester_job_id.clone();
@@ -1486,32 +1495,10 @@ pub async fn settle(
             }
         }
     }
+    requester_parked = requester_parked || delivery::requester_parked(orch, row).await;
     SETTLED.send_modify(|generation| *generation += 1);
     super::handoff::on_settled(orch, row, &answer).await;
-    // A waiter told the request was not placed was promised its verdict as a
-    // wake; a wait armed on it since took that delivery back.
-    match db
-        .query_opt_text(
-            "SELECT key FROM projects WHERE id=?1",
-            (row.project_id.clone(),),
-        )
-        .await
-    {
-        Ok(Some(project_key)) => {
-            crate::orchestrator::wakes::route_check_request_settled(
-                orch,
-                &row.uri(&project_key),
-                &row.suite,
-                &verdict_words(&answer),
-            )
-            .await
-        }
-        Ok(None) => {}
-        Err(error) => log::warn!(
-            "check request {} settled: project key unreadable, no settle wake routed ({error})",
-            row.id
-        ),
-    }
+    delivery::announce(orch, db, row, &answer, requester_parked).await;
 }
 
 fn cancelled_answer(row: &CheckRequestRow, by: &str) -> CheckRequestAnswer {
@@ -1653,6 +1640,7 @@ pub(crate) async fn settle_requests_for_resolution(
                 }
             };
             let cancellation = cancel_check_request(orch, db, &row, by).await;
+            delivery::retire_requester_wake(orch, db, &row).await;
             let (outcome, diagnostic) = match load_request_by_id(db, &row.id).await {
                 Ok(Some(current)) if current.state == "cancelled" => {
                     (SettlementOutcome::Cancelled, current.evidence)
@@ -1702,6 +1690,7 @@ pub(crate) async fn cancel_requests_of_stopped_job(orch: &Orchestrator, job_id: 
             if let Err(error) = cancel_check_request(orch, &db, &row, &by).await {
                 log::warn!("stop of {job_id}: {error}");
             }
+            delivery::retire_requester_wake(orch, &db, &row).await;
         }
     }
 }
@@ -1748,6 +1737,7 @@ pub(crate) async fn rearm_at_boot(orch: &Orchestrator) {
         planned::rearm_deliveries(orch, &db).await;
     }
     withdraw_settled_request_adopters(orch).await;
+    delivery::announce_cut_off_settlements(orch).await;
     super::write_wave::rearm_at_boot(orch).await;
     cairn_common::task::spawn(planned::compact_settled_backlog(orch.clone()));
 }
