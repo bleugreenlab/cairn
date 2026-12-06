@@ -128,6 +128,7 @@ pub fn appearance(
         ),
         VerificationStrength::new("client-key").map_err(|error| error.to_string())?,
         at,
+        Vec::new(),
     )
     .map_err(|error| error.to_string())?;
     let evidence = AppearanceEvidence::new(

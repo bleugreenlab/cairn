@@ -243,6 +243,7 @@ mod tests {
             None,
             VerificationStrength::new("allowlisted").unwrap(),
             10,
+            Vec::new(),
         )
         .unwrap();
         let evidence = AppearanceEvidence::new(

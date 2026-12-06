@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::identity::{
-    Address, AppearanceSnapshot, AppearanceTransport, PrincipalRef, VerificationMethod,
-    VerificationStatus,
+    Address, AppearanceEvidence, AppearanceSnapshot, AppearanceTransport, PrincipalRef,
+    ProofAlgorithm, VerificationMethod, VerificationStatus,
 };
 
 const BASE_MERGE_DOMAIN_V2: &[u8] = b"cairn.approval.base_merge.v2\0";
@@ -52,6 +52,13 @@ pub enum ApprovalIntent {
 /// What it attributes is spent once, through the service's claim, after the
 /// runner revalidates every bound fact, so a lifetime would add a clock and no
 /// integrity. An `exp` claim fails decoding like any other unknown field.
+///
+/// `phone_proof_algorithm` is the service's signed statement of which phone
+/// signature it checked. The runner never sees the phone's signature, so this
+/// claim is the only source of the phone half of the record's `algorithms`.
+/// The service writes it, together with the appearance's `algorithms`, only for
+/// a challenge whose runner declared it reads them (`recordsProofAlgorithms`
+/// on issuance), so a runner from before the field never receives either.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceApprovalAssertion {
@@ -68,6 +75,26 @@ pub struct ServiceApprovalAssertion {
     pub principal: PrincipalRef,
     pub appearance: AppearanceSnapshot,
     pub residual_trust: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone_proof_algorithm: Option<ProofAlgorithm>,
+}
+
+/// The phone algorithm of an assertion minted before the service stated one.
+///
+/// Not a guess: until the hybrid phone key exists, the one phone-assertion
+/// domain (`cairn.approval.phone_assertion.v1`) signs the literal
+/// `p256_ecdsa_sha256_digest` into its bytes and admits no other algorithm.
+/// The phone-approval cutoff in `docs/security/post-quantum.md` ends this
+/// reading: from then an assertion without the claim is refused.
+pub const LEGACY_PHONE_PROOF_ALGORITHM: ProofAlgorithm = ProofAlgorithm::P256EcdsaSha256;
+
+/// Whether `algorithm` is one an approval phone can sign with: the Secure
+/// Enclave P-256 key, alone or beside its ML-DSA-65 key.
+fn is_phone_proof_algorithm(algorithm: ProofAlgorithm) -> bool {
+    matches!(
+        algorithm,
+        ProofAlgorithm::P256EcdsaSha256 | ProofAlgorithm::MlDsa65P256
+    )
 }
 
 impl ServiceApprovalAssertion {
@@ -137,7 +164,65 @@ impl ServiceApprovalAssertion {
         {
             return Err(ApprovalContractError::InvalidServiceAssertion);
         }
+        // The claim and the appearance's algorithms are written together, and
+        // the phone half of one is the other.
+        let stated = verification.algorithms();
+        let consistent = match self.phone_proof_algorithm {
+            None => stated.is_empty(),
+            Some(phone) => {
+                is_phone_proof_algorithm(phone) && stated.first().is_some_and(|&a| a == phone)
+            }
+        };
+        if !consistent {
+            return Err(ApprovalContractError::InvalidServiceAssertion);
+        }
         Ok(())
+    }
+
+    /// The phone half of the record: the signed claim, or the legacy reading
+    /// for an assertion minted before the claim existed.
+    pub fn phone_algorithm(&self) -> ProofAlgorithm {
+        self.phone_proof_algorithm
+            .unwrap_or(LEGACY_PHONE_PROOF_ALGORITHM)
+    }
+
+    /// This assertion with its appearance's `algorithms` stated as the runner
+    /// verified them: `[phone, assertion_algorithm]`, where
+    /// `assertion_algorithm` is the algorithm of the key that verified the
+    /// assertion's signature, never a value the claims name. When the service
+    /// already stated them, they must agree. Call after [`Self::validate`].
+    pub fn with_verified_algorithms(
+        self,
+        assertion_algorithm: ProofAlgorithm,
+    ) -> Result<Self, ApprovalContractError> {
+        let invalid = |_| ApprovalContractError::InvalidServiceAssertion;
+        let algorithms = vec![self.phone_algorithm(), assertion_algorithm];
+        let evidence = self.appearance.evidence();
+        let stated = evidence.verification.algorithms();
+        if !stated.is_empty() && stated != algorithms.as_slice() {
+            return Err(ApprovalContractError::InvalidServiceAssertion);
+        }
+        let verification = evidence
+            .verification
+            .clone()
+            .with_algorithms(algorithms)
+            .map_err(invalid)?;
+        let evidence = AppearanceEvidence::new(
+            evidence.transport,
+            evidence.address.clone(),
+            verification,
+            evidence.at,
+            evidence.sequence.clone(),
+        )
+        .map_err(invalid)?;
+        let appearance = AppearanceSnapshot::new(
+            self.appearance.principal().clone(),
+            evidence,
+            self.appearance.delegation().to_vec(),
+            self.appearance.terminal_represented().cloned(),
+        )
+        .map_err(invalid)?;
+        Ok(Self { appearance, ..self })
     }
 }
 

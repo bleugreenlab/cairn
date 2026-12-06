@@ -2051,6 +2051,7 @@ pub mod posts_testing {
             None,
             VerificationStrength::new("session-bound").unwrap(),
             900,
+            Vec::new(),
         )
         .unwrap();
         let evidence = AppearanceEvidence::new(
@@ -2082,6 +2083,7 @@ pub mod posts_testing {
             None,
             VerificationStrength::new("strong").unwrap(),
             900,
+            vec![cairn_common::identity::ProofAlgorithm::Ed25519],
         )
         .unwrap();
         let evidence = AppearanceEvidence::new(

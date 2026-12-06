@@ -217,6 +217,7 @@ fn operator() -> (PrincipalRef, AppearanceSnapshot) {
         Some(CredentialRef::new("desktop_operator_credential").unwrap()),
         VerificationStrength::new("local_shared_secret").unwrap(),
         1,
+        Vec::new(),
     )
     .unwrap();
     let evidence = AppearanceEvidence::new(
@@ -2521,6 +2522,7 @@ mod fenced_command_acceptance {
             Some(CredentialRef::new("desktop_operator_credential").unwrap()),
             VerificationStrength::new("device_owner_authentication").unwrap(),
             verified_at_ms,
+            Vec::new(),
         )
         .unwrap();
         let evidence = AppearanceEvidence::new(

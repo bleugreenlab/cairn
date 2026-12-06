@@ -39,6 +39,7 @@ fn thread_author(name: &str) -> (PrincipalRef, AppearanceSnapshot) {
             None,
             VerificationStrength::new("session-bound").unwrap(),
             900,
+            Vec::new(),
         )
         .unwrap(),
         AppearanceTransport::ResourcePatch,
@@ -62,6 +63,7 @@ fn operator() -> (PrincipalRef, AppearanceSnapshot) {
             None,
             VerificationStrength::new("strong").unwrap(),
             900,
+            vec![cairn_common::identity::ProofAlgorithm::Ed25519],
         )
         .unwrap(),
         AppearanceTransport::AuthenticatedOperator,

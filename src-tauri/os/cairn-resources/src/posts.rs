@@ -351,6 +351,7 @@ mod tests {
             None,
             VerificationStrength::new("session-bound").unwrap(),
             900,
+            Vec::new(),
         )
         .unwrap();
         let evidence = AppearanceEvidence::new(

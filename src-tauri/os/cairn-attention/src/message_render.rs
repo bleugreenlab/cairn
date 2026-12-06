@@ -362,6 +362,7 @@ mod tests {
             Some(CredentialRef::new("served-api-client:cli_00aa").unwrap()),
             VerificationStrength::new("client-key").unwrap(),
             1,
+            Vec::new(),
         )
         .unwrap();
         let evidence = AppearanceEvidence::new(

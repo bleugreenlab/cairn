@@ -31,6 +31,8 @@ pub enum IdentityValidationError {
     UnsafeCredentialRef,
     #[error("verification metadata is inconsistent with its method or status")]
     InvalidVerification,
+    #[error("verification proof algorithms are inconsistent with its method or status")]
+    InvalidProofAlgorithms,
     #[error("delegation exceeds {MAX_DELEGATION_HOPS} hops")]
     DelegationTooDeep,
     #[error("delegation chain is discontinuous")]
@@ -462,6 +464,31 @@ pub enum VerificationMethod {
     DeviceOwnerAuthentication,
 }
 
+/// The cryptography behind one proof a [`VerificationRecord`] rests on.
+///
+/// The method names the ceremony and this names the signature algorithm, so a
+/// ceremony can move to a post-quantum or hybrid algorithm without becoming a
+/// different method. A hybrid value means both halves were required and both
+/// verified. Every value is spelled out on the wire, because serde's
+/// `snake_case` would write `MlDsa65Ed25519` as `ml_dsa65_ed25519`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ProofAlgorithm {
+    #[serde(rename = "ed25519")]
+    Ed25519,
+    /// ECDSA on P-256 with SHA-256, including the Secure Enclave's
+    /// digest-form signature over the SHA-256 of the canonical bytes.
+    #[serde(rename = "p256_ecdsa_sha256")]
+    P256EcdsaSha256,
+    #[serde(rename = "ml_dsa_65")]
+    MlDsa65,
+    /// ML-DSA-65 and Ed25519, both required.
+    #[serde(rename = "ml_dsa_65_ed25519")]
+    MlDsa65Ed25519,
+    /// ML-DSA-65 and P-256 ECDSA, both required.
+    #[serde(rename = "ml_dsa_65_p256")]
+    MlDsa65P256,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VerificationStatus {
@@ -605,6 +632,15 @@ impl TryFrom<DurableSequenceWire> for DurableSequence {
     }
 }
 
+/// How one appearance was verified.
+///
+/// `algorithms` lists the cryptography each proof rests on, ordered from the
+/// human-facing proof outward: `[token]` for [`VerificationMethod::JwtOperator`],
+/// `[phone signature, service assertion]` for
+/// [`VerificationMethod::SecureEnclaveUserPresence`]. Methods that are not
+/// signature-backed carry none. Every record written now states its
+/// algorithms; a record written before the field existed decodes with an empty
+/// list, which means "classical, unrecorded" and never post-quantum.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, try_from = "VerificationRecordWire")]
 pub struct VerificationRecord {
@@ -616,6 +652,10 @@ pub struct VerificationRecord {
     credential_ref: Option<CredentialRef>,
     strength: VerificationStrength,
     verified_at: i64,
+    /// Omitted when empty, so a record with no signature behind it keeps the
+    /// exact shape it had before the field existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    algorithms: Vec<ProofAlgorithm>,
 }
 #[derive(Deserialize)]
 struct VerificationRecordWire {
@@ -627,8 +667,62 @@ struct VerificationRecordWire {
     credential_ref: Option<CredentialRef>,
     strength: VerificationStrength,
     verified_at: i64,
+    #[serde(default)]
+    algorithms: Vec<ProofAlgorithm>,
 }
+
+/// Whether a decoded record may be a legacy one: a signature-backed record
+/// stored before `algorithms` existed, which keeps its empty list forever.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AlgorithmsRule {
+    /// A record being written now must state what it verified.
+    Written,
+    /// A stored or received record may predate the field.
+    Decoded,
+}
+
+/// How many proofs a verified record of `method` rests on, or `None` for a
+/// method with no signature behind it.
+fn signature_proof_count(method: VerificationMethod) -> Option<usize> {
+    match method {
+        VerificationMethod::JwtOperator => Some(1),
+        VerificationMethod::SecureEnclaveUserPresence => Some(2),
+        VerificationMethod::DesktopCredential
+        | VerificationMethod::ChannelAllowlist
+        | VerificationMethod::NodeSession
+        | VerificationMethod::SourceCredential
+        | VerificationMethod::ApiClientCredential
+        | VerificationMethod::DeviceOwnerAuthentication => None,
+    }
+}
+
+fn validate_algorithms(
+    method: VerificationMethod,
+    status: VerificationStatus,
+    algorithms: &[ProofAlgorithm],
+    rule: AlgorithmsRule,
+) -> Result<(), IdentityValidationError> {
+    let expected = match status {
+        VerificationStatus::None => None,
+        VerificationStatus::Verified => signature_proof_count(method),
+    };
+    let valid = match expected {
+        None => algorithms.is_empty(),
+        Some(count) => {
+            algorithms.len() == count || (rule == AlgorithmsRule::Decoded && algorithms.is_empty())
+        }
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(IdentityValidationError::InvalidProofAlgorithms)
+    }
+}
+
 impl VerificationRecord {
+    /// A record being written now. A verified `JwtOperator` record names its
+    /// one token algorithm and a verified `SecureEnclaveUserPresence` record its
+    /// phone and service-assertion algorithms; every other record names none.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         method: VerificationMethod,
@@ -639,6 +733,49 @@ impl VerificationRecord {
         credential_ref: Option<CredentialRef>,
         strength: VerificationStrength,
         verified_at: i64,
+        algorithms: Vec<ProofAlgorithm>,
+    ) -> Result<Self, IdentityValidationError> {
+        Self::validated(
+            method,
+            status,
+            issuer,
+            subject,
+            session,
+            credential_ref,
+            strength,
+            verified_at,
+            algorithms,
+            AlgorithmsRule::Written,
+        )
+    }
+
+    /// This record with its proof algorithms stated, under the rule for a
+    /// record being written now.
+    pub fn with_algorithms(
+        self,
+        algorithms: Vec<ProofAlgorithm>,
+    ) -> Result<Self, IdentityValidationError> {
+        validate_algorithms(
+            self.method,
+            self.status,
+            &algorithms,
+            AlgorithmsRule::Written,
+        )?;
+        Ok(Self { algorithms, ..self })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validated(
+        method: VerificationMethod,
+        status: VerificationStatus,
+        issuer: Option<String>,
+        subject: Option<String>,
+        session: Option<String>,
+        credential_ref: Option<CredentialRef>,
+        strength: VerificationStrength,
+        verified_at: i64,
+        algorithms: Vec<ProofAlgorithm>,
+        rule: AlgorithmsRule,
     ) -> Result<Self, IdentityValidationError> {
         for (v, field) in [
             (&issuer, "issuer"),
@@ -701,6 +838,7 @@ impl VerificationRecord {
         if !method_fields_valid {
             return Err(IdentityValidationError::InvalidVerification);
         }
+        validate_algorithms(method, status, &algorithms, rule)?;
         Ok(Self {
             method,
             status,
@@ -710,6 +848,7 @@ impl VerificationRecord {
             credential_ref,
             strength,
             verified_at,
+            algorithms,
         })
     }
     pub fn method(&self) -> VerificationMethod {
@@ -736,11 +875,16 @@ impl VerificationRecord {
     pub fn verified_at(&self) -> i64 {
         self.verified_at
     }
+    /// The proof algorithms, human-facing proof first. Empty on a record that
+    /// predates the field, which trust code must read as classical.
+    pub fn algorithms(&self) -> &[ProofAlgorithm] {
+        &self.algorithms
+    }
 }
 impl TryFrom<VerificationRecordWire> for VerificationRecord {
     type Error = IdentityValidationError;
     fn try_from(v: VerificationRecordWire) -> Result<Self, Self::Error> {
-        Self::new(
+        Self::validated(
             v.method,
             v.status,
             v.issuer,
@@ -749,6 +893,8 @@ impl TryFrom<VerificationRecordWire> for VerificationRecord {
             v.credential_ref,
             v.strength,
             v.verified_at,
+            v.algorithms,
+            AlgorithmsRule::Decoded,
         )
     }
 }
@@ -949,6 +1095,7 @@ mod tests {
             None,
             VerificationStrength::new("session-bound").unwrap(),
             10,
+            Vec::new(),
         )
         .unwrap()
     }
@@ -1046,6 +1193,7 @@ mod tests {
             Some(CredentialRef::new("served-api-client:cli_0123456789abcdef").unwrap()),
             VerificationStrength::new("client-key").unwrap(),
             10,
+            Vec::new(),
         )
         .unwrap();
         let snapshot = AppearanceSnapshot::new(
@@ -1081,6 +1229,7 @@ mod tests {
             Some(CredentialRef::new("served-api-client:cli_0123456789abcdef").unwrap()),
             VerificationStrength::new("client-key").unwrap(),
             10,
+            Vec::new(),
         )
         .is_err());
     }
@@ -1132,6 +1281,7 @@ mod tests {
                 None,
                 VerificationStrength::new("none").unwrap(),
                 1,
+                Vec::new(),
             )
             .unwrap();
         }
@@ -1151,6 +1301,7 @@ mod tests {
                 credential.map(|value| CredentialRef::new(value).unwrap()),
                 VerificationStrength::new("device_owner_authentication").unwrap(),
                 10,
+                Vec::new(),
             )
         };
         let valid = record(
@@ -1264,6 +1415,7 @@ mod tests {
                 credential_ref,
                 strength(),
                 1,
+                Vec::new(),
             )
         };
         verified(
@@ -1337,6 +1489,7 @@ mod tests {
             None,
             VerificationStrength::new("mfa").unwrap(),
             1,
+            vec![ProofAlgorithm::Ed25519],
         )
         .unwrap();
         assert_eq!(
@@ -1352,7 +1505,8 @@ mod tests {
             None,
             None,
             VerificationStrength::new("x").unwrap(),
-            1
+            1,
+            vec![ProofAlgorithm::Ed25519]
         )
         .is_err());
         assert!(serde_json::from_value::<VerificationRecord>(json!({"method":"desktop_credential","status":"verified","issuer":null,"subject":null,"session":null,"credential_ref":"token:abc","strength":"device","verified_at":1})).is_err());
@@ -1366,6 +1520,7 @@ mod tests {
             Some(CredentialRef::new("approval-key-1").unwrap()),
             VerificationStrength::new("service-verified-phone-approval").unwrap(),
             1,
+            vec![ProofAlgorithm::P256EcdsaSha256, ProofAlgorithm::Ed25519],
         )
         .unwrap();
         assert_eq!(
@@ -1384,6 +1539,90 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn proof_algorithms_are_stated_when_written_and_empty_only_on_legacy_records() {
+        let jwt = |algorithms: Vec<ProofAlgorithm>| {
+            VerificationRecord::new(
+                VerificationMethod::JwtOperator,
+                VerificationStatus::Verified,
+                Some("iss".into()),
+                Some("sub".into()),
+                None,
+                None,
+                VerificationStrength::new("signed_jwt").unwrap(),
+                1,
+                algorithms,
+            )
+        };
+        let written = jwt(vec![ProofAlgorithm::MlDsa65Ed25519]).unwrap();
+        let encoded = serde_json::to_value(&written).unwrap();
+        assert_eq!(encoded["algorithms"], json!(["ml_dsa_65_ed25519"]));
+        assert_eq!(
+            serde_json::from_value::<VerificationRecord>(encoded).unwrap(),
+            written
+        );
+        assert_eq!(
+            jwt(Vec::new()).unwrap_err(),
+            IdentityValidationError::InvalidProofAlgorithms
+        );
+        assert_eq!(
+            jwt(vec![ProofAlgorithm::Ed25519, ProofAlgorithm::Ed25519]).unwrap_err(),
+            IdentityValidationError::InvalidProofAlgorithms
+        );
+
+        // A record stored before the field existed decodes with no algorithms.
+        let legacy: VerificationRecord = serde_json::from_value(json!({"method":"jwt_operator","status":"verified","issuer":"iss","subject":"sub","session":null,"credential_ref":null,"strength":"signed_jwt","verified_at":1})).unwrap();
+        assert!(legacy.algorithms().is_empty());
+        let legacy_phone: VerificationRecord = serde_json::from_value(json!({"method":"secure_enclave_user_presence","status":"verified","issuer":"iss","subject":"sub","session":"ceremony-1","credential_ref":"companion-enrollment/e-1","strength":"service-verified-phone-approval","verified_at":1})).unwrap();
+        assert!(legacy_phone.algorithms().is_empty());
+        // Stating it now is held to the rule for a written record.
+        assert!(legacy_phone.clone().with_algorithms(Vec::new()).is_err());
+        let stated = legacy_phone
+            .with_algorithms(vec![
+                ProofAlgorithm::P256EcdsaSha256,
+                ProofAlgorithm::Ed25519,
+            ])
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&stated).unwrap()["algorithms"],
+            json!(["p256_ecdsa_sha256", "ed25519"])
+        );
+
+        // No signature stands behind these, so no algorithm may be claimed,
+        // whether written or decoded, and an empty list is not serialized.
+        let session = |algorithms: Vec<ProofAlgorithm>| {
+            VerificationRecord::new(
+                VerificationMethod::NodeSession,
+                VerificationStatus::Verified,
+                None,
+                None,
+                Some("session-1".into()),
+                None,
+                VerificationStrength::new("session-bound").unwrap(),
+                1,
+                algorithms,
+            )
+        };
+        assert!(session(vec![ProofAlgorithm::Ed25519]).is_err());
+        assert!(serde_json::to_value(session(Vec::new()).unwrap())
+            .unwrap()
+            .get("algorithms")
+            .is_none());
+        assert!(serde_json::from_value::<VerificationRecord>(json!({"method":"node_session","status":"verified","issuer":null,"subject":null,"session":"s","credential_ref":null,"strength":"x","verified_at":1,"algorithms":["ed25519"]})).is_err());
+        assert!(serde_json::from_value::<VerificationRecord>(json!({"method":"jwt_operator","status":"none","issuer":null,"subject":null,"session":null,"credential_ref":null,"strength":"none","verified_at":1,"algorithms":["ed25519"]})).is_err());
+        assert!(serde_json::from_value::<VerificationRecord>(json!({"method":"jwt_operator","status":"verified","issuer":"iss","subject":"sub","session":null,"credential_ref":null,"strength":"x","verified_at":1,"algorithms":["rsa"]})).is_err());
+
+        for (value, wire) in [
+            (ProofAlgorithm::Ed25519, "ed25519"),
+            (ProofAlgorithm::P256EcdsaSha256, "p256_ecdsa_sha256"),
+            (ProofAlgorithm::MlDsa65, "ml_dsa_65"),
+            (ProofAlgorithm::MlDsa65Ed25519, "ml_dsa_65_ed25519"),
+            (ProofAlgorithm::MlDsa65P256, "ml_dsa_65_p256"),
+        ] {
+            assert_eq!(serde_json::to_value(value).unwrap(), wire);
+        }
+    }
+
     #[test]
     fn complete_snapshot_round_trips_without_secret_material() {
         let actor = node(Some("r"));

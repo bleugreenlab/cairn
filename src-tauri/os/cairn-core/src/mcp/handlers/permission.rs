@@ -4046,6 +4046,7 @@ pub mod testing {
             Some(CredentialRef::new("desktop_operator_credential").unwrap()),
             VerificationStrength::new("local_shared_secret").unwrap(),
             1,
+            Vec::new(),
         )
         .unwrap();
         let evidence = AppearanceEvidence::new(

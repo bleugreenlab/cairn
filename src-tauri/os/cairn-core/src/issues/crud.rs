@@ -71,6 +71,7 @@ pub fn installation_machine_authorship(
         VerificationStrength::new("local_process")
             .map_err(|e| db_internal(format!("invalid installation verification: {e}")))?,
         decided_at,
+        Vec::new(),
     )
     .map_err(|e| db_internal(format!("invalid installation verification: {e}")))?;
     let evidence = AppearanceEvidence::new(
@@ -1792,6 +1793,7 @@ mod tests {
             None,
             VerificationStrength::new("session-bound").unwrap(),
             1,
+            Vec::new(),
         )
         .unwrap();
         let evidence = AppearanceEvidence::new(

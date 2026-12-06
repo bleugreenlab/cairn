@@ -3491,6 +3491,7 @@ mod tests {
             Some(CredentialRef::new(credential).unwrap()),
             VerificationStrength::new("local_shared_secret").unwrap(),
             1,
+            Vec::new(),
         )
         .unwrap();
         let evidence = AppearanceEvidence::new(
@@ -3798,6 +3799,7 @@ mod tests {
             None,
             VerificationStrength::new("none").unwrap(),
             1,
+            Vec::new(),
         )
         .unwrap();
         let evidence = AppearanceEvidence::new(

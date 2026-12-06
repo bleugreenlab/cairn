@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use cairn_common::approvals::{
     ApprovalChallenge, ApprovalOutcome, BaseMergeIntentV2, ServiceApprovalAssertion,
 };
+use cairn_common::identity::ProofAlgorithm;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use serde::{Deserialize, Serialize};
 
@@ -75,6 +76,9 @@ pub struct IssuedChallenge {
     pub challenge: ApprovalChallenge,
     /// The `iss` the Human assertion for this challenge must carry.
     pub assertion_issuer: String,
+    /// The service confirmed it will state `phone_proof_algorithm` in this
+    /// challenge's assertion, so an assertion without it is refused.
+    pub records_proof_algorithms: bool,
 }
 
 /// The issuing runner's view of a challenge.
@@ -162,6 +166,10 @@ struct IssueDto {
     #[allow(dead_code)]
     advisory: Option<serde_json::Value>,
     assertion_issuer: String,
+    /// Present only when the service recorded this runner's
+    /// `recordsProofAlgorithms`; a service from before the field omits it.
+    #[serde(default)]
+    records_proof_algorithms: bool,
 }
 
 #[derive(Deserialize)]
@@ -358,7 +366,15 @@ impl<'a> ApprovalsClient<'a> {
         intent: &BaseMergeIntentV2,
         advisory: &ApprovalAdvisory,
     ) -> Result<IssuedChallenge, ApprovalsError> {
-        let body = serde_json::json!({ "intent": intent, "advisory": advisory });
+        // `recordsProofAlgorithms` tells the service this runner decodes the
+        // assertion's `phone_proof_algorithm` claim and the appearance's
+        // `algorithms`; without it the service mints the shape a runner from
+        // before those fields decodes. A service from before them ignores it.
+        let body = serde_json::json!({
+            "intent": intent,
+            "advisory": advisory,
+            "recordsProofAlgorithms": true,
+        });
         let response = self.send("challenges", Some(body)).await?;
         if response.status != 201 {
             return Err(Self::refused(&response));
@@ -379,6 +395,7 @@ impl<'a> ApprovalsClient<'a> {
         Ok(IssuedChallenge {
             challenge,
             assertion_issuer: dto.assertion_issuer,
+            records_proof_algorithms: dto.records_proof_algorithms,
         })
     }
 
@@ -588,6 +605,11 @@ pub struct AssertionExpectation<'a> {
     /// The enrollment the project's policy selected. An approval from any other
     /// phone in the organization is not this project's approval.
     pub enrollment_id: &'a str,
+    /// The service confirmed on issuance that it states the phone's proof
+    /// algorithm ([`IssuedChallenge::records_proof_algorithms`]). A missing
+    /// claim then means an altered assertion or a faulty service, never a
+    /// legacy one, so it is refused rather than read as P-256.
+    pub requires_phone_proof_algorithm: bool,
 }
 
 /// Why an assertion was not accepted, in the journal's vocabulary.
@@ -647,12 +669,22 @@ fn claims_rejected(error: serde_json::Error) -> AssertionRejection {
     AssertionRejection::ClaimsRejected(detail)
 }
 
+/// The algorithm of every key in an approvals key set: `keys` hold Ed25519
+/// public keys only, and the header must say `EdDSA`. The Human appearance
+/// names it as the service-assertion half of its proof algorithms. When the
+/// key set holds several algorithms, this must become the algorithm of the key
+/// that verified the signature.
+const ASSERTION_PROOF_ALGORITHM: ProofAlgorithm = ProofAlgorithm::Ed25519;
+
 /// Verify a `cairn_human_approval` assertion completely: the EdDSA signature
 /// under one of `keys`, the `cairn-approval+jwt` type, an issue time not in
 /// the future at `now`, the canonical claims
 /// ([`ServiceApprovalAssertion::validate`]), and that the approving enrollment
 /// is the one the policy selected. The assertion has no expiry to judge: it is
 /// attribution evidence, and the claim that follows spends it exactly once.
+///
+/// The returned appearance states its proof algorithms: the phone's from the
+/// signed `phone_proof_algorithm` claim, the assertion's from the verifying key.
 pub fn verify_service_assertion(
     token: &str,
     keys: &[String],
@@ -714,7 +746,14 @@ pub fn verify_service_assertion(
             "the assertion was approved on a phone other than the one this project selected",
         ));
     }
-    Ok(claims)
+    if expected.requires_phone_proof_algorithm && claims.phone_proof_algorithm.is_none() {
+        return Err(invalid(
+            "the assertion omits the phone proof algorithm its challenge was issued to carry",
+        ));
+    }
+    claims
+        .with_verified_algorithms(ASSERTION_PROOF_ALGORITHM)
+        .map_err(|_| invalid("the assertion's proof algorithms do not match its signature"))
 }
 
 #[cfg(test)]
@@ -771,6 +810,7 @@ mod tests {
             challenge_id: expected["challengeId"].as_str().unwrap(),
             intent_digest: digest,
             enrollment_id: expected["enrollmentId"].as_str().unwrap(),
+            requires_phone_proof_algorithm: false,
         }
     }
 
@@ -840,6 +880,140 @@ mod tests {
                     .unwrap()
             )
         );
+    }
+
+    #[test]
+    fn the_human_appearance_states_the_phone_and_assertion_algorithms() {
+        let fixture = fixture();
+        let digest = digest();
+        let expect = expectation(&fixture, &digest);
+        let now = verify_at(&fixture);
+        let stated = |claims: &ServiceApprovalAssertion| {
+            claims
+                .appearance
+                .evidence()
+                .verification
+                .algorithms()
+                .to_vec()
+        };
+        let both = vec![ProofAlgorithm::P256EcdsaSha256, ProofAlgorithm::Ed25519];
+
+        // The current shape: the service's signed claim names the phone half.
+        let claims = verify_service_assertion(
+            fixture["assertion"]["jwt"].as_str().unwrap(),
+            &keys(),
+            &expect,
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            claims.phone_proof_algorithm,
+            Some(ProofAlgorithm::P256EcdsaSha256)
+        );
+        assert_eq!(stated(&claims), both);
+        assert_eq!(
+            serde_json::to_value(&claims.appearance).unwrap()["verification"]["algorithms"],
+            serde_json::json!(["p256_ecdsa_sha256", "ed25519"])
+        );
+
+        // An assertion minted for a runner that did not declare it reads the
+        // claim carries neither; before the phone cutoff it reads as P-256.
+        let legacy = verify_service_assertion(
+            fixture["assertion"]["legacyJwt"].as_str().unwrap(),
+            &keys(),
+            &expect,
+            now,
+        )
+        .unwrap();
+        assert_eq!(legacy.phone_proof_algorithm, None);
+        assert_eq!(stated(&legacy), both);
+
+        // Once the service confirmed it states the claim for this challenge,
+        // its absence is not legacy: the assertion is refused.
+        let declared = AssertionExpectation {
+            requires_phone_proof_algorithm: true,
+            ..expect.clone()
+        };
+        verify_service_assertion(
+            fixture["assertion"]["jwt"].as_str().unwrap(),
+            &keys(),
+            &declared,
+            now,
+        )
+        .unwrap();
+        let rejection = verify_service_assertion(
+            fixture["assertion"]["legacyJwt"].as_str().unwrap(),
+            &keys(),
+            &declared,
+            now,
+        )
+        .unwrap_err();
+        assert_eq!(
+            rejection.journal_state(),
+            ApprovalOutcome::InvalidSignature,
+            "{rejection:?}"
+        );
+    }
+
+    #[test]
+    fn an_altered_or_stripped_phone_proof_algorithm_is_refused() {
+        use base64::Engine as _;
+        let fixture = fixture();
+        let digest = digest();
+        let expect = expectation(&fixture, &digest);
+        let now = verify_at(&fixture);
+        let refused = |token: &str| {
+            let rejection = verify_service_assertion(token, &keys(), &expect, now).unwrap_err();
+            assert_eq!(
+                rejection.journal_state(),
+                ApprovalOutcome::InvalidSignature,
+                "{rejection:?}"
+            );
+        };
+
+        // Altered without the service's key: the signature no longer verifies.
+        let jwt = fixture["assertion"]["jwt"].as_str().unwrap();
+        let parts: Vec<&str> = jwt.split('.').collect();
+        let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let mut claims: serde_json::Value =
+            serde_json::from_slice(&engine.decode(parts[1]).unwrap()).unwrap();
+        claims["phone_proof_algorithm"] = "ml_dsa_65_p256".into();
+        claims["appearance"]["verification"]["algorithms"][0] = "ml_dsa_65_p256".into();
+        let tampered = format!(
+            "{}.{}.{}",
+            parts[0],
+            engine.encode(serde_json::to_vec(&claims).unwrap()),
+            parts[2]
+        );
+        refused(&tampered);
+
+        // Signed, but inconsistent: each fails the gate.
+        for edit in [
+            // The claim no longer matches the phone half of the appearance.
+            (|c: &mut serde_json::Value| c["phone_proof_algorithm"] = "ml_dsa_65_p256".into())
+                as fn(&mut serde_json::Value),
+            // The claim is stripped while the appearance still states one.
+            |c| {
+                c.as_object_mut().unwrap().remove("phone_proof_algorithm");
+            },
+            // The appearance states algorithms with no claim behind them.
+            |c| {
+                c.as_object_mut().unwrap().remove("phone_proof_algorithm");
+                c["appearance"]["verification"]["algorithms"] =
+                    serde_json::json!(["ml_dsa_65_p256", "ed25519"]);
+            },
+            // Not an algorithm a phone signs with.
+            |c| {
+                c["phone_proof_algorithm"] = "ed25519".into();
+                c["appearance"]["verification"]["algorithms"][0] = "ed25519".into();
+            },
+            // The assertion half disagrees with the key that verified it.
+            |c| {
+                c["appearance"]["verification"]["algorithms"][1] = "ml_dsa_65_ed25519".into();
+            },
+        ] {
+            refused(&resign(edit, approval_header()));
+        }
     }
 
     #[test]
@@ -1014,6 +1188,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(issued.challenge.intent_digest_sha256, digest());
+        assert!(issued.records_proof_algorithms);
         assert_eq!(
             issued.assertion_issuer,
             fixture["assertion"]["expected"]["issuer"]

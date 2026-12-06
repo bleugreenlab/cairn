@@ -167,6 +167,7 @@ pub(crate) fn delivery_origin(
         Some(CredentialRef::new(super::custody::credential_ref(&endpoint.id)).ok()?),
         VerificationStrength::new(strength).ok()?,
         at,
+        Vec::new(),
     )
     .ok()?;
     let evidence = AppearanceEvidence::new(
