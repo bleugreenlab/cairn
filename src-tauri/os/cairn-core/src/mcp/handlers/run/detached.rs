@@ -1221,6 +1221,14 @@ pub(crate) fn steered_answer_text(handle: &str, from: &str) -> String {
     )
 }
 
+/// [`steered_answer_text`] for a batch no machine has yet: it keeps its place
+/// in the queue rather than running.
+pub(crate) fn steered_unplaced_answer_text(handle: &str, from: &str, waiting: &str) -> String {
+    format!(
+        "This batch has not started yet: it is {waiting}. This call answered early so an escalated message from {from} could reach you; it follows this result. Nothing was cancelled, and the batch keeps its place in the queue. When it settles, Cairn delivers its result to this job as a notice, and `{handle}` shows where it stands and its whole lifecycle. Do not re-run it; cancel it there if the message means you no longer need it."
+    )
+}
+
 /// What a call answers with when its batch finished after a sibling call
 /// suspended its turn and its carrier ended the call with it. Nobody reads this
 /// reply; the result itself went to the job as a notice.
@@ -1441,6 +1449,23 @@ pub(crate) async fn insert_converted(
     reason: &str,
     now_ms: i64,
 ) -> DbResult<()> {
+    insert_converted_as(c, wait_id, job_id, run_id, condition, reason, now_ms, None).await
+}
+
+/// [`insert_converted`] for a batch whose stage is known: `waiting_on` names
+/// what a batch no machine has yet waits for, and its row is written parked,
+/// for its live control to admit ([`super::BatchControl::adopt_converted_row`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn insert_converted_as(
+    c: &cairn_db::storage::TrackedConnection,
+    wait_id: &str,
+    job_id: &str,
+    run_id: &str,
+    condition: &crate::mcp::handlers::durable_suspend::Condition,
+    reason: &str,
+    now_ms: i64,
+    waiting_on: Option<&str>,
+) -> DbResult<()> {
     let crate::mcp::handlers::durable_suspend::Condition::RunBatch {
         request_id,
         commits,
@@ -1456,10 +1481,10 @@ pub(crate) async fn insert_converted(
         .as_ref()
         .and_then(|settlement| serde_json::to_string(settlement).ok());
     c.execute(
-        "INSERT OR IGNORE INTO run_batch_detached(request_id,job_id,run_id,label,identity,commits,holds_branch,state,reason,created_ms,settlement_json)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,'running',?8,?9,
+        "INSERT OR IGNORE INTO run_batch_detached(request_id,job_id,run_id,label,identity,commits,holds_branch,state,reason,created_ms,settlement_json,waiting_on)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,CASE WHEN ?12 IS NULL THEN 'running' ELSE 'parked' END,?8,?9,
            COALESCE((SELECT json_extract(condition_json,'$.settlement')
-             FROM agent_waits WHERE id=?11),?10))",
+             FROM agent_waits WHERE id=?11),?10),?12)",
         params![
             request_id.as_str(),
             job_id,
@@ -1471,7 +1496,8 @@ pub(crate) async fn insert_converted(
             reason,
             now_ms,
             settlement,
-            wait_id
+            wait_id,
+            waiting_on
         ],
     )
     .await?;

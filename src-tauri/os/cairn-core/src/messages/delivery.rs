@@ -1699,14 +1699,17 @@ pub enum NudgeOutcome {
     /// Content at `interrupt` reached a turn in the middle of its own calls
     /// (`calls`, by tool name or wait label). It is delivered at the turn's
     /// next tool boundary, once they have returned. For an escalated direct
-    /// message, each open `run` call whose batch runs on a machine was
-    /// answered early with its batch's handle; `detached` holds those batches'
-    /// addresses, and each keeps running and reports to the job as a notice.
-    /// Every other call returns in its own time, and a call that parks instead
-    /// is steered when its park lands. Nothing was cancelled.
+    /// message, each open `run` call whose batch is bound for a machine,
+    /// queued or running, was answered early with its batch's handle;
+    /// `detached` holds those batches' addresses, and each carries on where it
+    /// was and reports to the job as a notice. `kept` names each open `run`
+    /// call that could not be answered early and why. Every other call returns
+    /// in its own time, and a call that parks instead is steered when its park
+    /// lands. Nothing was cancelled.
     Steered {
         calls: Vec<String>,
         detached: Vec<String>,
+        kept: Vec<UnsteeredCall>,
     },
     /// A continuation was dispatched; it takes the content as it starts.
     Resumed,
@@ -1717,6 +1720,39 @@ pub enum NudgeOutcome {
     Held(Hold),
     /// The job was not resumed for some other reason, named in the sentence.
     Declined(String),
+}
+
+/// An open `run` call an escalated message could not answer early, as its
+/// sender is told: which call, why, and how long it has waited.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsteeredCall {
+    /// The batch's label, or `run` when it has none.
+    pub label: String,
+    /// Why the call keeps waiting, as a clause.
+    pub why: String,
+    /// Its batch is still waiting for a machine rather than running.
+    pub queued: bool,
+    /// When the call arrived, in unix milliseconds.
+    pub since_ms: i64,
+}
+
+impl UnsteeredCall {
+    /// One clause naming the call, how long it has been queued or running as
+    /// of `now_ms`, and why it was not answered early.
+    pub fn describe(&self, now_ms: i64) -> String {
+        let elapsed = crate::execution::checks_status::human_duration(
+            u64::try_from(now_ms.saturating_sub(self.since_ms)).unwrap_or(0),
+        );
+        let stage = if self.queued {
+            "queued for a machine"
+        } else {
+            "running"
+        };
+        format!(
+            "a `run` call (`{}`) whose batch has been {stage} for {elapsed}, which was not answered early because {}",
+            self.label, self.why
+        )
+    }
 }
 
 /// Nudge a job after a pending row has been durably persisted according to the
@@ -1857,12 +1893,17 @@ fn nudge_unobserved(
         if !calls.is_empty() {
             // An escalated direct message answers the turn's open `run`
             // calls early so it reaches the tool boundary that carries the
-            // message; their batches keep running detached. Every other
-            // call, and any other sender's interrupt, returns in its own time.
-            let detached = message
+            // message; their batches carry on detached, queued or running.
+            // Every other call, and any other sender's interrupt, returns in
+            // its own time.
+            let steering = message
                 .map(|message| crate::mcp::handlers::run::steer_open_calls(orch, &run_id, message))
                 .unwrap_or_default();
-            return Ok(NudgeOutcome::Steered { calls, detached });
+            return Ok(NudgeOutcome::Steered {
+                calls,
+                detached: steering.detached,
+                kept: steering.kept,
+            });
         }
         crate::orchestrator::lifecycle::interrupt_turn_for_message(orch, &run_id)?;
 
@@ -1906,6 +1947,7 @@ fn nudge_unobserved(
                 return Ok(NudgeOutcome::Steered {
                     calls,
                     detached: Vec::new(),
+                    kept: Vec::new(),
                 });
             }
             if let Some(labels) = crate::mcp::handlers::durable_suspend::steer_parked_waits(
@@ -2747,6 +2789,7 @@ mod tests {
             NudgeOutcome::Steered {
                 calls: vec!["run".into()],
                 detached: Vec::new(),
+                kept: Vec::new(),
             }
         );
     }
@@ -2775,6 +2818,7 @@ mod tests {
             NudgeOutcome::Steered {
                 calls: vec!["write".into()],
                 detached: Vec::new(),
+                kept: Vec::new(),
             }
         );
         assert_eq!(head_state(&db).await, "running", "the turn keeps its call");

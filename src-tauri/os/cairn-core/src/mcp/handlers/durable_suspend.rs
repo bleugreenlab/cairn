@@ -398,11 +398,13 @@ impl ParkClaim {
         }
     }
 
-    fn result_for(&self, condition: &Condition) -> String {
+    /// What the call is answered with. `waiting` is what its batch waits for
+    /// when no machine has it yet.
+    fn result_for(&self, condition: &Condition, waiting: Option<&str>) -> String {
         match (self, condition) {
             (Self::TimedWaits { result }, _) => result.clone(),
             (Self::Escalation(message), Condition::RunBatch { request_id, .. }) => {
-                detached_by_message_result(message, request_id)
+                detached_by_message_result(message, request_id, waiting)
             }
             (Self::Escalation(message), _) => superseded_by_message_result(message),
         }
@@ -505,22 +507,40 @@ pub const STEERED_WHILE_RUNNING: &str =
     "its call was answered early to deliver an escalated message while the batch ran";
 
 /// The result a parked `run` call returns when an escalated message steers its
-/// turn: the batch keeps running, and its result reaches the job as a notice.
+/// turn: the batch carries on where it was (still waiting for a machine when
+/// `waiting` says so), and its result reaches the job as a notice.
 pub(crate) fn detached_by_message_result(
     message: &crate::messages::delivery::DirectMessageRef,
     request_id: &str,
+    waiting: Option<&str>,
 ) -> String {
     let handle = super::run::detached::handle_uri(request_id);
+    let stands = match waiting {
+        Some(waiting) => format!(
+            "Its batch has not started yet: it is {waiting}, and it keeps its place in the queue."
+        ),
+        None => "Its batch keeps running.".to_string(),
+    };
     serde_json::json!({
         "outcome": DETACHED_FOR_MESSAGE_OUTCOME,
         "from": message.from,
         "messageId": message.message_id,
         "batch": handle,
         "note": format!(
-            "This call answered early so an escalated message could reach you. Its batch keeps running and nothing was cancelled. Cairn delivers its result to this job as a notice, and `{handle}` shows where it stands now. Do not re-run it; cancel it there if the message means you no longer need it."
+            "This call answered early so an escalated message could reach you. {stands} Nothing was cancelled. Cairn delivers its result to this job as a notice, and `{handle}` shows where it stands now. Do not re-run it; cancel it there if the message means you no longer need it."
         ),
     })
     .to_string()
+}
+
+/// What a parked run batch waits for while no machine has it, as its live
+/// control in this process says. `None` for any other condition, a batch
+/// already placed, or one whose task is not running here.
+fn unplaced_wait(condition: &Condition) -> Option<String> {
+    let Condition::RunBatch { request_id, .. } = condition else {
+        return None;
+    };
+    super::run::detached::live_control(request_id)?.unplaced_wait()
 }
 
 /// Whether a stored resolution is a `run` call answered early for a message,
@@ -586,6 +606,15 @@ pub(crate) fn steer_parked_waits(
         Ok(runtime) => {
             let (orch, db) = (orch.clone(), db.clone());
             cairn_common::task::spawn_on(&runtime, async move {
+                // A batch still running here takes its new detached row, so
+                // a parked one is admitted by its own placement.
+                for (record, _) in &records {
+                    if let Condition::RunBatch { request_id, .. } = &record.condition {
+                        if let Some(control) = super::run::detached::live_control(request_id) {
+                            control.adopt_converted_row(db.clone()).await;
+                        }
+                    }
+                }
                 // In order, so every sibling but the last stands down and the
                 // last one out drives the turn's single resume.
                 for (record, result) in records {
@@ -625,7 +654,11 @@ async fn claim_parked_waits(
                 if state != "pending" {
                     continue;
                 }
-                let result = claim.result_for(&record.condition);
+                let waiting = match claim {
+                    ParkClaim::Escalation(_) => unplaced_wait(&record.condition),
+                    ParkClaim::TimedWaits { .. } => None,
+                };
+                let result = claim.result_for(&record.condition, waiting.as_deref());
                 let changed = c
                     .execute(
                         "UPDATE agent_waits SET state='resolving',resolution_json=?2,resolving_at=?3,resume_cause='addressed' WHERE id=?1 AND state='pending'",
@@ -644,7 +677,7 @@ async fn claim_parked_waits(
                 )
                 .await?;
                 // A no-op for every condition but a run batch.
-                super::run::detached::insert_converted(
+                super::run::detached::insert_converted_as(
                     c,
                     &record.id,
                     &record.job_id,
@@ -652,6 +685,7 @@ async fn claim_parked_waits(
                     &record.condition,
                     STEERED_WHILE_RUNNING,
                     now,
+                    waiting.as_deref(),
                 )
                 .await?;
                 claimed.push((record, result));
