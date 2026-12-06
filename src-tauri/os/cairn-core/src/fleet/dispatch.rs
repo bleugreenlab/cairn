@@ -596,6 +596,7 @@ impl Fleet {
                     metadata.executor_connection_generation = bound_generation;
                     metadata.executor_protocol_version = self.queue.placed_protocol_of(&key);
                 }
+                self.shared_attempt_ended(&key, executor_id, bound_generation);
                 let direct = self.is_direct_check_result(&key, executor_id);
                 if direct {
                     self.receive_direct_check_result(&key, executor_id);
@@ -635,9 +636,12 @@ impl Fleet {
             // A machine takes responsibility for an entry it was offered. This
             // is the moment work binds; the placement pass waiting on the entry
             // sees the transition and sends the grant.
-            // The dispatcher forgets a hold when it sends the release, so the
-            // acknowledgement has nothing left to finish.
-            ExecutorMessage::HeadroomReleased { .. } => false,
+            // The local room forgets a released hold immediately, but a shared
+            // lifetime charge waits for the matching release acknowledgment.
+            ExecutorMessage::HeadroomReleased { entry_id } => {
+                self.shared_headroom_released(&entry_id, executor_id, generation);
+                false
+            }
             ExecutorMessage::Claim { entry_id } => {
                 match self
                     .queue
@@ -687,6 +691,10 @@ impl Fleet {
                 // lasts. The first answer of a kind is the news;
                 // its repeats are folded into the entry's recorded decline and
                 // logged quietly.
+                // A refusal after a grant is not proof that nothing ran.
+                let was_offered = matches!(self.queue.state_of(&entry_id),
+                    Some(queue::EntryState::Offered { executor_id: ref on, generation: link, .. })
+                        if on == executor_id && link == generation);
                 let recorded = self.queue.decline(
                     &entry_id,
                     executor_id,
@@ -704,6 +712,9 @@ impl Fleet {
                     }
                 }
                 if matches!(recorded, queue::DeclineRecord::Recorded { .. }) {
+                    if was_offered {
+                        self.shared_offer_refused(&entry_id, executor_id, generation);
+                    }
                     let room_seq = self
                         .lock_connections()
                         .get(executor_id)
@@ -961,7 +972,11 @@ impl Fleet {
         let _ = self.send_to(
             executor_id,
             generation,
-            ExecutorMessage::WaitingRequests { request_ids },
+            ExecutorMessage::WaitingRequests {
+                request_ids,
+                shared_memory_ack: self.shared_memory_settlement_ack(executor_id, generation),
+                shared_memory_tracking: Some(self.shared_memory_tracking(executor_id)),
+            },
         );
     }
 
@@ -3556,8 +3571,9 @@ impl Fleet {
         // The loop also yields whether the placement a machine claimed went
         // above that machine's memory ceiling, which the caller is owed
         // whatever the outcome.
-        let (selected, request, batch, profile_context, claimed_above_ceiling) = loop {
+        let (selected, request, batch, profile_context, claimed_above_ceiling, mut shared_grant) = loop {
             let Placement {
+                shared_charge_id,
                 selected,
                 reservation,
                 mut decision,
@@ -3601,6 +3617,7 @@ impl Fleet {
                     return outcome.into();
                 }
             };
+            let shared_grant = assignments::PendingSharedGrant::new(self, shared_charge_id);
             // Only now is the machine known. The compile daemon is this
             // machine's, reachable on loopback and named by its paths, so a
             // batch placed on a remote executor keeps whatever cache that host
@@ -3665,6 +3682,7 @@ impl Fleet {
                     &selected,
                     &mut decision,
                     headroom,
+                    shared_charge_id,
                 ) => answer,
             };
             match answer {
@@ -3675,6 +3693,7 @@ impl Fleet {
                         attempt_batch,
                         profile_context,
                         above_ceiling,
+                        shared_grant,
                     );
                 }
                 OfferAnswer::Requeued => continue,
@@ -3812,6 +3831,7 @@ impl Fleet {
         );
         let sent = admission.is_ok();
         if sent {
+            shared_grant.delivered();
             guard.granted_to = Some(selected.executor_id.clone());
             self.purposes.lock().unwrap().dispatched(
                 &key,
@@ -4618,6 +4638,7 @@ impl Fleet {
         let protected = self.protected_check_claims(executor_id);
         for key in &absent {
             self.account_witnessed_check_absence(executor_id, generation, key);
+            self.shared_attempt_ended(key, executor_id, generation);
             self.queue.settle(
                 key,
                 Some((executor_id, generation)),
@@ -4738,6 +4759,7 @@ impl Fleet {
                 now,
             );
             if settled {
+                self.shared_attempt_ended(key, executor_id, generation);
                 log::warn!(
                     "executor_id={executor_id} reattached at generation {generation} without request {} attempt {} (running at generation {})",
                     key.0,

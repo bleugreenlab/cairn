@@ -183,6 +183,22 @@ pub(crate) fn render_runner_pipe_floor(
     )
 }
 
+/// The persisted host-memory groups, read strictly from the fleet settings.
+pub(crate) fn render_host_memory_groups(config_dir: &std::path::Path) -> String {
+    let mut out = String::from("\n## Host-memory groups (persisted)\n\n");
+    match cairn_core::config::settings::read_fleet_strict(config_dir) {
+        Ok(config) => {
+            out.push_str("Stable enrolled executor IDs; disconnected members remain expected. Edit with an exclusive hostMemoryGroups collection patch; an empty object clears groups.\n\n");
+            match serde_json::to_string_pretty(&config.host_memory_groups) {
+                Ok(groups) => out.push_str(&format!("```json\n{groups}\n```\n")),
+                Err(error) => out.push_str(&format!("Unavailable: {error}\n")),
+            }
+        }
+        Err(error) => out.push_str(&format!("Unavailable: {error}\n")),
+    }
+    out
+}
+
 /// The identity a bootstrap writes into every resident executor.
 ///
 /// Kept at collection scope because it belongs to the runner, not to any one
@@ -2159,18 +2175,7 @@ pub(crate) fn render_executor_with_kills(
             render_io_pressure
         )
     ));
-    if let Some(standing) = health.memory_record.standing_bytes {
-        out.push_str(&format!(
-            "- Standing memory use: {} (the most over the last {} that was neither Cairn's work nor the executor); one process can have {} here\n",
-            bytes(standing),
-            duration_words(health.memory_record.standing_window_ms),
-            machine
-                .memory
-                .value()
-                .map(|memory| bytes(memory.total_bytes.saturating_sub(standing)))
-                .unwrap_or_else(|| "an unknown amount".into())
-        ));
-    }
+    out.push_str(&render_standing_memory(executor));
     out.push_str(
         "- Kernel I/O timeouts: not measured; the kernel log is their only source, and whether it is readable varies by host\n",
     );
@@ -3685,6 +3690,162 @@ fn render_node_storage(
             "  - and {} more\n",
             nodes.len() - NODE_STORAGE_LISTED
         ));
+    }
+}
+
+fn render_standing_memory(executor: &ExecutorInspection) -> String {
+    let health = &executor.health;
+    let capabilities = &executor.health.advertisement.capabilities;
+    let raw = health.memory_record.standing_bytes;
+    let standing = executor
+        .shared_host_memory
+        .as_ref()
+        .and_then(|shared| shared.effective_standing_bytes)
+        .or(raw);
+    let capacity = health.machine.memory.value().map(|memory| {
+        cairn_core::internal::fleet::single_process_capacity(
+            memory.total_bytes,
+            standing,
+            capabilities.memory_budget_bytes,
+            capabilities
+                .service_bounds
+                .and_then(|bounds| bounds.memory_max_bytes),
+        )
+    });
+    let mut out = format!(
+        "- One process can have: {} (including the executor service bound)\n",
+        capacity
+            .map(bytes)
+            .unwrap_or_else(|| "an unknown amount".into())
+    );
+    if let Some(shared) = &executor.shared_host_memory {
+        out.push_str(&format!("- Effective standing memory: {}; shared group `{}`; hourly coverage {}; newest grouped sample {}\n",
+            standing.map(bytes).unwrap_or_else(|| "unavailable".into()), shared.group_id,
+            duration_words(shared.coverage_ms),
+            shared.newest_sample_age_ms.map(|age| format!("{} ago", duration_words(age)))
+                .unwrap_or_else(|| "not yet collected".into())));
+        let members = shared
+            .member_executor_ids
+            .iter()
+            .map(|id| {
+                let name = shared.member_names.get(id).unwrap_or(id);
+                format!("[{name}](cairn://executors/{name})")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!(
+            "  - Participating executors: {members}\n  - Reconciliation basis: {}\n",
+            shared.basis
+        ));
+        if let Some(reason) = &shared.fallback_reason {
+            out.push_str(&format!("  - Conservative fallback: {reason}; raw account-local standing remains in force, and the group's shared commitment ceiling sets aside the largest member's raw standing, which may count sibling work twice and hold a busy group until the hour is warm\n"));
+        }
+    }
+    match (raw, &executor.shared_host_memory) {
+        (Some(raw), Some(_)) => out.push_str(&format!(
+            "- Standing memory use (raw account-local): {} over {}; may include sibling Cairn work\n",
+            bytes(raw),
+            duration_words(health.memory_record.standing_window_ms)
+        )),
+        (Some(raw), None) => out.push_str(&format!(
+            "- Standing memory use: {} (the most over the last {} that was neither Cairn's work nor the executor)\n",
+            bytes(raw),
+            duration_words(health.memory_record.standing_window_ms)
+        )),
+        (None, _) => {}
+    }
+    out
+}
+
+#[cfg(test)]
+mod shared_standing_tests {
+    use super::*;
+    use cairn_common::executor_protocol::{MachineMemory, SharedHostMemory};
+    use cairn_common::wire_vocabulary::{Measurement, ServiceBounds};
+    #[test]
+    fn rendered_effective_standing_uses_the_placement_capacity_and_bound() {
+        const GIB: u64 = 1 << 30;
+        let mut executor = super::tests::inspection("publisher", false);
+        executor.health.machine.memory = Measurement::measured(
+            1,
+            MachineMemory {
+                total_bytes: 128 * GIB,
+                available_bytes: 100 * GIB,
+            },
+        );
+        executor.health.memory_record.standing_bytes = Some(110 * GIB);
+        executor.health.advertisement.capabilities.service_bounds = Some(ServiceBounds {
+            memory_max_bytes: Some(64 * GIB),
+            ..Default::default()
+        });
+        executor.shared_host_memory = Some(SharedHostMemory {
+            group_id: "host".into(),
+            member_executor_ids: vec!["general-id".into(), "publisher-id".into()],
+            member_names: std::collections::BTreeMap::from([
+                ("general-id".into(), "general".into()),
+                ("publisher-id".into(), "publisher".into()),
+            ]),
+            effective_standing_bytes: Some(10 * GIB),
+            coverage_ms: 3_600_000,
+            newest_sample_age_ms: Some(20),
+            basis: "private anonymous sampled".into(),
+            fallback_reason: None,
+        });
+        let rendered = render_standing_memory(&executor);
+        let capacity = cairn_core::internal::fleet::single_process_capacity(
+            128 * GIB,
+            Some(10 * GIB),
+            None,
+            Some(64 * GIB),
+        );
+        assert!(
+            rendered.contains(&format!("One process can have: {}", bytes(capacity))),
+            "{rendered}"
+        );
+        assert!(rendered.contains("110.0 GiB"), "{rendered}");
+        assert!(
+            rendered.contains("[general](cairn://executors/general)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("may include sibling Cairn work"),
+            "{rendered}"
+        );
+        let shared = executor.shared_host_memory.as_mut().unwrap();
+        shared.effective_standing_bytes = Some(110 * GIB);
+        shared.fallback_reason = Some("member disconnected".into());
+        let rendered = render_standing_memory(&executor);
+        assert!(rendered.contains("member disconnected"), "{rendered}");
+        assert!(rendered.contains(&bytes(18 * GIB)), "{rendered}");
+    }
+
+    #[test]
+    fn ungrouped_standing_keeps_its_meaning_without_a_sibling_clause() {
+        const GIB: u64 = 1 << 30;
+        let mut executor = super::tests::inspection("solo", false);
+        executor.health.machine.memory = Measurement::measured(
+            1,
+            MachineMemory {
+                total_bytes: 64 * GIB,
+                available_bytes: 40 * GIB,
+            },
+        );
+        executor.health.memory_record.standing_bytes = Some(12 * GIB);
+        executor.shared_host_memory = None;
+        let rendered = render_standing_memory(&executor);
+        assert!(
+            rendered.contains(&format!("One process can have: {}", bytes(52 * GIB))),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("12.0 GiB (the most over the last"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("neither Cairn's work nor the executor"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("sibling"), "{rendered}");
     }
 }
 

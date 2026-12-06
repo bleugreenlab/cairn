@@ -19,10 +19,11 @@ use std::time::Instant as StdInstant;
 
 use cairn_common::executor_protocol::{
     Allowance, AnnouncedRoom, CompileSlots, CpuPressure, DiskRoom, GitObjectFormat,
-    GithubCredentialEvidence, GithubCredentialState, HostPressureCondition, MachineMemory,
-    MachineRole, MachineVolume, MemoryRoom, NestedSandboxProbeContext, ProjectCapability,
-    ProjectPlacementRequirements, ProvisioningRoomHold, RoomClosure, RoomScope,
-    SandboxCapabilityEvidence, SandboxLauncherClass,
+    GithubCredentialEvidence, GithubCredentialState, HostMemoryDomain, HostPressureCondition,
+    MachineMemory, MachineRole, MachineVolume, MemoryRoom, NestedSandboxProbeContext,
+    ProjectCapability, ProjectPlacementRequirements, ProvisioningRoomHold, RoomClosure, RoomScope,
+    SandboxCapabilityEvidence, SandboxLauncherClass, SharedMemoryCommitment,
+    SharedMemoryCommitments, SharedMemoryObservation,
 };
 use cairn_common::wire_vocabulary::{CellAdmissionKind, Measurement};
 
@@ -198,6 +199,7 @@ async fn wait_for_a_machine(
                 &placement.selected,
                 &mut decision,
                 placement.headroom,
+                placement.shared_charge_id,
             )
             .await
         {
@@ -1128,4 +1130,464 @@ async fn a_request_re_driven_at_boot_before_any_machine_attaches_lands_when_one_
         other => panic!("{other:?}"),
     }
     drop(frames);
+}
+
+const HOUR_MS: u64 = 60 * 60 * 1_000;
+
+/// A room with every core free, closed to non-interactive work by a CPU
+/// brake: a candidate the dispatcher keeps work waiting on, never assigns.
+fn braked() -> AnnouncedRoom {
+    let mut held = room(8, 500);
+    held.closures.push(RoomClosure {
+        scope: RoomScope::NonInteractive,
+        reason: DeclineReason::Pressure,
+        detail: None,
+        disk: None,
+        conditions: vec![HostPressureCondition::CpuUtilization {
+            attribution: None,
+            utilization: 0.97,
+            entry_utilization: 0.9,
+            clear_utilization: 0.8,
+            state_since_unix_ms: unix_time_ms(),
+            measured_at_unix_ms: unix_time_ms(),
+        }],
+    });
+    held
+}
+
+/// `member`'s census of the shared 128 GiB host at `boot_ms` on the host's
+/// boot clock: 110 GiB used, 100 GiB of it `general`'s own account (1000),
+/// none of it `publisher`'s (1002). A warm hour of these leaves 10 GiB
+/// standing.
+fn shared_census(member: &str, boot_ms: u64) -> SharedMemoryObservation {
+    let general = member == "general";
+    SharedMemoryObservation {
+        account_uid: Some(if general { 1000 } else { 1002 }),
+        sequence: boot_ms / host_memory::PERIOD_MS + 1,
+        start_boot_ms: boot_ms,
+        end_boot_ms: boot_ms + 10,
+        domain: HostMemoryDomain {
+            version: 1,
+            host_id_hash: "0".repeat(64),
+            boot_id: "boot".into(),
+            kind: "linux-host-memavailable".into(),
+            incarnation: member.into(),
+        },
+        total_bytes: 128 * GIB,
+        used_bytes: 110 * GIB,
+        attributed_bytes: if general { 100 * GIB } else { 0 },
+        daemon_bytes: 0,
+        complete: true,
+        basis: "linux-private-anonymous-resident-v1".into(),
+        gap: None,
+        preceding: Vec::new(),
+    }
+}
+
+/// Record `member`'s census at `boot_ms` straight into `history`, received at
+/// `at` on the runner's clock, as `observe_shared_memory` records a posted
+/// one, waking nothing.
+fn record_census(history: &Mutex<host_memory::History>, member: &str, boot_ms: u64, at: u64) {
+    observe_census(&mut history.lock().unwrap(), member, boot_ms, at);
+}
+
+/// [`record_census`] into a history the caller already holds.
+fn observe_census(history: &mut host_memory::History, member: &str, boot_ms: u64, at: u64) {
+    let census = shared_census(member, boot_ms);
+    history.observe(
+        member,
+        host_memory::Observation {
+            account_uid: census.account_uid.unwrap(),
+            domain: format!(
+                "{}:{}:{}",
+                census.domain.host_id_hash, census.domain.boot_id, census.domain.kind
+            ),
+            incarnation: census.domain.incarnation,
+            sequence: census.sequence,
+            start_ms: census.start_boot_ms,
+            end_ms: census.end_boot_ms,
+            total_bytes: census.total_bytes,
+            used_bytes: census.used_bytes,
+            attributed_bytes: census.attributed_bytes,
+            complete: census.complete,
+        },
+        at,
+    );
+}
+
+/// Both members' aligned censuses for every five-second slot before
+/// `until_boot_ms`, received over the hour ending now on the runner's clock.
+///
+/// The hour is replayed under one hold of the history's lock. Its receipts
+/// are backdated up to an hour, and the live runner projects the history at
+/// the real now: a projection between two of them would see the newest an
+/// hour stale and invalidate the hour half-built.
+fn census_hour(history: &Mutex<host_memory::History>, until_boot_ms: u64) {
+    let mut history = history.lock().unwrap();
+    let received_from = host_memory::elapsed_ms() - HOUR_MS;
+    for boot_ms in (0..until_boot_ms).step_by(host_memory::PERIOD_MS as usize) {
+        for member in ["general", "publisher"] {
+            observe_census(&mut history, member, boot_ms, received_from + boot_ms);
+        }
+    }
+}
+
+/// cairn/8291's host: `general` and `publisher` share a 128 GiB machine
+/// through `history`, and `publisher` posts a raw standing of 110 GiB, the
+/// sibling's work counted as its own. An unrelated 64 GiB `refuge` can hold
+/// the work. Every room is braked, so nothing is assigned, and `general`
+/// takes no batches: it is there to post the host's census. The returned
+/// compile was measured on the refuge with its named process, and so its
+/// cell, at 23.2 GiB: more than the publisher's raw single-process capacity
+/// (18 GiB), well within what a warm hour proves it has (118 GiB), and the
+/// figure a shared host is charged for it. Answers `general`'s link
+/// generation.
+async fn shared_host(
+    fleet: &Fleet,
+    db_name: &str,
+    history: &Arc<Mutex<host_memory::History>>,
+) -> (Arc<cairn_db::storage::LocalDb>, CellRequest, u64) {
+    history
+        .lock()
+        .unwrap()
+        .configure(std::collections::BTreeMap::from([(
+            "host".into(),
+            vec!["general".into(), "publisher".into()],
+        )]));
+    let shared = history.clone();
+    let (general, frames) = attach(fleet, "general", "linux", |entry| {
+        entry.host_memory_history = shared;
+        entry.machine_role = MachineRole::ServicesOnly;
+    });
+    announce(fleet, "general", braked());
+    answer_offers(fleet, "general", general, frames, Arc::default());
+    let shared = history.clone();
+    machine(
+        fleet,
+        "publisher",
+        "linux",
+        |entry| {
+            entry.host_memory_history = shared;
+            let health = Arc::make_mut(&mut entry.health);
+            health.machine.memory = Measurement::measured(
+                unix_time_ms(),
+                MachineMemory {
+                    total_bytes: 128 * GIB,
+                    available_bytes: 18 * GIB,
+                },
+            );
+            health.memory_record.standing_bytes = Some(110 * GIB);
+        },
+        braked(),
+    );
+    refusing(fleet, "refuge", "linux", braked());
+
+    let db = Arc::new(crate::storage::migrated_test_db(db_name).await);
+    let identity = CommandResourceIdentity {
+        version: 1,
+        key: "rust-tests:publish-sized".into(),
+        suite: Some("rust-tests".into()),
+    };
+    let mut request = compile("shared-standing", "unused");
+    request.command_resource_identity = Some(identity.clone());
+    let measured_on = {
+        let connections = fleet.lock_connections();
+        let refuge = &connections["refuge"];
+        ReservationPlan::context_for(
+            &refuge.identity.device_id,
+            &refuge.identity.executor_id,
+            &refuge.advertisement.capabilities,
+        )
+    };
+    let peak_bytes = 23 * GIB + GIB / 5;
+    let suite =
+        resource_profiles::suite_key(&request.project_id, Some(&identity), request.command_class);
+    resource_profiles::observe_suite(
+        db.clone(),
+        suite.as_deref(),
+        CellCommandClass::CargoTest,
+        &measured_on,
+        &cairn_common::executor_protocol::CellExecutionMeta {
+            stop: None,
+            peak_process: Some(cairn_common::executor_protocol::PeakProcess {
+                bytes: peak_bytes,
+                name: Some("rustc".into()),
+            }),
+            ..resource_profiles::oom_killed_for_test(peak_bytes, None, 0, 1)
+        },
+        resource_profiles::CompletionKind::Succeeded,
+        resource_profiles::MachineAdmission::default(),
+        resource_profiles::CompletedSource::default(),
+    )
+    .await;
+    (db, request, general)
+}
+
+/// The publisher's raw posted standing and announced compile slots, which
+/// the shared history must never move.
+fn publisher_raw(fleet: &Fleet) -> (Option<u64>, Option<CompileSlots>) {
+    let connections = fleet.lock_connections();
+    let publisher = &connections["publisher"];
+    (
+        publisher.health.memory_record.standing_bytes,
+        publisher.room.as_ref().map(|held| held.room.slots),
+    )
+}
+
+/// The entry is still the one queued at join, and nothing was assigned it.
+fn still_queued(
+    fleet: &Fleet,
+    entry_id: &str,
+    deliveries: &mut mpsc::UnboundedReceiver<super::assignments::Delivery>,
+) {
+    assert!(
+        matches!(
+            fleet.queue.state_of(entry_id),
+            Some(queue::EntryState::Queued)
+        ),
+        "the same entry waits"
+    );
+    while let Ok(delivery) = deliveries.try_recv() {
+        assert!(
+            !matches!(delivery, super::assignments::Delivery::Assigned(_)),
+            "every room is braked: {delivery:?}"
+        );
+    }
+}
+
+/// cairn/8291: work queued before the shared host's hour is warm, too big
+/// for the publisher's raw standing, waits on the refuge alone. The census
+/// that completes the hour arrives from the sibling, `general`, through
+/// `apply_machine_sample`, and that wakes the publisher: it becomes a
+/// candidate though nothing it posted moved. A census gap from the sibling
+/// takes the candidacy away again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sibling_census_warming_the_shared_hour_makes_the_publisher_a_candidate_until_a_gap() {
+    let fleet = Fleet::default();
+    let history = fleet.host_memory_history.clone();
+    let (db, request, general) =
+        shared_host(&fleet, "dispatcher-shared-standing.db", &history).await;
+    let plan = Arc::new(ReservationPlan::new(db, &request, None));
+    let (joined, deliveries) = join(&fleet, &request, Some(plan)).await;
+    let mut deliveries = match deliveries {
+        Ok(deliveries) => deliveries,
+        Err(outcome) => panic!("the braked refuge can hold it, so it waits: {outcome:?}"),
+    };
+    let entry_id = joined.entry_id.clone();
+    candidacy(&fleet, &entry_id, &["refuge"]).await;
+    let raw = publisher_raw(&fleet);
+    assert_eq!(raw.0, Some(110 * GIB));
+
+    // The hour but its last slot, and the publisher's half of that slot.
+    census_hour(&history, HOUR_MS);
+    record_census(&history, "publisher", HOUR_MS, host_memory::elapsed_ms());
+    assert_eq!(
+        fleet.dispatcher_candidates_for_test(&entry_id),
+        ["refuge"],
+        "a slot short of a warm hour"
+    );
+
+    assert!(fleet.apply_machine_sample(
+        "general",
+        general,
+        MachineSample {
+            shared_memory: Some(shared_census("general", HOUR_MS)),
+            ..Default::default()
+        },
+    ));
+    candidacy(&fleet, &entry_id, &["publisher", "refuge"]).await;
+    {
+        let connections = fleet.lock_connections();
+        assert_eq!(
+            super::selection::effective_standing_bytes(
+                &connections["publisher"],
+                host_memory::elapsed_ms()
+            ),
+            Some(10 * GIB)
+        );
+    }
+    assert_eq!(publisher_raw(&fleet), raw, "raw standing and slots");
+    still_queued(&fleet, &entry_id, &mut deliveries);
+
+    let mut gap = shared_census("general", HOUR_MS + host_memory::PERIOD_MS);
+    gap.complete = false;
+    gap.gap = Some("collector budget".into());
+    assert!(fleet.apply_machine_sample(
+        "general",
+        general,
+        MachineSample {
+            shared_memory: Some(gap),
+            ..Default::default()
+        },
+    ));
+    candidacy(&fleet, &entry_id, &["refuge"]).await;
+    assert_eq!(publisher_raw(&fleet), raw, "raw standing and slots");
+    still_queued(&fleet, &entry_id, &mut deliveries);
+}
+
+/// A figure taken before shared history warmed is not committed for the
+/// publisher, though everything it posted is as the snapshot saw it: the
+/// history is shared by `Arc`, so the figure is worked out against the warm
+/// hour while its snapshot is of the cold one. The wake that follows the
+/// change figures the publisher afresh. The history here is the
+/// publisher's own, which the runner's five-second walk does not visit, so
+/// nothing else wakes it in between.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_figure_from_before_the_shared_hour_warmed_is_not_committed() {
+    let fleet = Fleet::default();
+    let history: Arc<Mutex<host_memory::History>> = Arc::default();
+    let (db, request, _) = shared_host(&fleet, "dispatcher-shared-epoch.db", &history).await;
+    let plan = Arc::new(ReservationPlan::new(db, &request, None));
+    let (joined, deliveries) = join(&fleet, &request, Some(plan)).await;
+    assert!(deliveries.is_ok(), "parks on the refuge");
+    let entry_id = joined.entry_id.clone();
+    candidacy(&fleet, &entry_id, &["refuge"]).await;
+
+    let warmed = Arc::new(AtomicBool::new(false));
+    fleet.after_figure_snapshot_for_test(Box::new({
+        let history = history.clone();
+        let warmed = warmed.clone();
+        move |_| {
+            Box::pin(async move {
+                census_hour(&history, HOUR_MS + host_memory::PERIOD_MS);
+                warmed.store(true, Ordering::SeqCst);
+            })
+        }
+    }));
+    // A raw fact of the publisher moves, re-figuring its entries there.
+    Arc::make_mut(
+        &mut fleet
+            .lock_connections()
+            .get_mut("publisher")
+            .unwrap()
+            .advertisement,
+    )
+    .capabilities
+    .toolchains
+    .push("bun".into());
+    fleet.machine_facts_posted("publisher");
+    until("the hour to warm inside the re-figure", || {
+        warmed.load(Ordering::SeqCst)
+    })
+    .await;
+    settled(&fleet).await;
+    assert_eq!(
+        fleet.dispatcher_candidates_for_test(&entry_id),
+        ["refuge"],
+        "the figure's snapshot is of the cold hour"
+    );
+
+    fleet.machine_facts_posted("publisher");
+    candidacy(&fleet, &entry_id, &["publisher", "refuge"]).await;
+}
+
+/// Stamp `id` with what the runner's shared ledger needs to trust it now: a
+/// second snapshot, fresh progress and daemon size, its census of the last
+/// slot, and a complete commitment inventory of `rows`.
+fn ledger_ready(fleet: &Fleet, id: &str, rows: Vec<SharedMemoryCommitment>) {
+    let now = unix_time_ms();
+    let mut connections = fleet.lock_connections();
+    let entry = connections.get_mut(id).unwrap();
+    entry.snapshots_received = 2;
+    entry.last_progress_unix_ms = now;
+    entry
+        .live_usage
+        .adopt(&Measurement::measured(now, Vec::new()));
+    let health = Arc::make_mut(&mut entry.health);
+    health.machine.process.resident_bytes = Measurement::measured(now, 1 << 20);
+    health.host.shared_memory = Some(shared_census(id, HOUR_MS));
+    let sequence = health
+        .shared_memory_commitments
+        .as_ref()
+        .map_or(1, |inventory| inventory.sequence + 1);
+    health.shared_memory_commitments = Some(SharedMemoryCommitments {
+        settled_acquisitions: Vec::new(),
+        settlement_tracking_enabled: true,
+        adopted_keys: Vec::new(),
+        settled_keys: Vec::new(),
+        settlement_journal_id: None,
+        settlement_sequence: 0,
+        version: 1,
+        incarnation: id.into(),
+        sequence,
+        observed_at_unix_ms: now,
+        complete: true,
+        gap: None,
+        rows,
+    });
+}
+
+/// cairn/8291 end to end: the 23.2 GiB publication fits the publisher's warm
+/// hour (118 GiB), but while `general` runs 100 GiB of its own work the
+/// shared host's current commitments leave too little, so lifting the
+/// publisher's own brake assigns nothing. When `general`'s next sample shows
+/// that work gone, the publication is assigned to the publisher.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_publication_waits_for_shared_room_then_is_assigned_once_the_sibling_releases_it() {
+    let fleet = Fleet::default();
+    let history = fleet.host_memory_history.clone();
+    let (db, request, general) =
+        shared_host(&fleet, "dispatcher-shared-release.db", &history).await;
+    let plan = Arc::new(ReservationPlan::new(db, &request, None));
+    let (joined, deliveries) = join(&fleet, &request, Some(plan)).await;
+    let mut deliveries = match deliveries {
+        Ok(deliveries) => deliveries,
+        Err(outcome) => panic!("the braked refuge can hold it, so it waits: {outcome:?}"),
+    };
+    let entry_id = joined.entry_id.clone();
+    candidacy(&fleet, &entry_id, &["refuge"]).await;
+
+    census_hour(&history, HOUR_MS);
+    for member in ["general", "publisher"] {
+        record_census(&history, member, HOUR_MS, host_memory::elapsed_ms());
+    }
+    ledger_ready(
+        &fleet,
+        "general",
+        vec![SharedMemoryCommitment {
+            acquisitions: Vec::new(),
+            key: "physical-general-work".into(),
+            entry_id: None,
+            request_id: Some("work".into()),
+            attempt_id: Some("attempt".into()),
+            reservation_bytes: 100 * GIB,
+            actual_bytes: Some(100 * GIB),
+            actual_measured_at_unix_ms: Some(unix_time_ms()),
+            kind: "running".into(),
+            subject: Some(cairn_common::executor_protocol::LiveUsageSubject::Command {
+                request_id: "work".into(),
+                attempt_id: "attempt".into(),
+            }),
+        }],
+    );
+    ledger_ready(&fleet, "publisher", Vec::new());
+    for member in ["general", "publisher"] {
+        fleet.machine_facts_posted(member);
+    }
+    candidacy(&fleet, &entry_id, &["publisher", "refuge"]).await;
+
+    announce(&fleet, "publisher", room(8, 500));
+    settled(&fleet).await;
+    assert!(
+        deliveries.try_recv().is_err(),
+        "general's 100 GiB leaves the shared host too little for the publication"
+    );
+
+    ledger_ready(&fleet, "general", Vec::new());
+    ledger_ready(&fleet, "publisher", Vec::new());
+    assert!(fleet.apply_machine_sample(
+        "general",
+        general,
+        MachineSample {
+            shared_memory: Some(shared_census("general", HOUR_MS + host_memory::PERIOD_MS)),
+            live_usage: Measurement::measured(unix_time_ms(), Vec::new()),
+            ..Default::default()
+        },
+    ));
+    match next_delivery(&mut deliveries).await {
+        super::assignments::Delivery::Assigned(assignment) => {
+            assert_eq!(assignment.executor_id, "publisher")
+        }
+        other => panic!("{other:?}"),
+    }
 }

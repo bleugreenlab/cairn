@@ -3466,6 +3466,118 @@ async fn a_class_suites_build_jobs_never_price_an_ad_hoc_compile() {
     );
 }
 
+/// A caller's statement does not hide a measurement on any executor, grouped
+/// or not. `rust-tests` stated at 4 GiB, whose `rustc` was measured at 30 GiB
+/// here, would run under an ungrouped executor's 20 GiB service bound on its
+/// statement alone; resolved for placement it keeps the stated memory and is
+/// refused at the bound by its measured charge, where the kernel would kill it.
+#[tokio::test]
+async fn a_declared_reservation_is_refused_at_an_ungrouped_bound_by_its_measured_process() {
+    const GIB: u64 = 1 << 30;
+    let db = Arc::new(crate::storage::migrated_test_db("declared-bound.db").await);
+    let mut capabilities = capabilities_with_cores(16);
+    capabilities.memory_budget_bytes = Some(120 * GIB);
+    let context = ReservationPlan::context_for("device", "executor", &capabilities);
+    let mut request = provenance_request();
+    request.resource_reservation = ResourceReservation {
+        memory_bytes: 4 * GIB,
+        source: ResourceReservationSource::Declared,
+        ..ResourceReservation::default()
+    };
+    resource_profiles::observe_suite(
+        db.clone(),
+        Some(&format!("{}/rust-tests", request.project_id)),
+        CellCommandClass::CargoTest,
+        &context,
+        &CellExecutionMeta {
+            stop: None,
+            peak_process: Some(cairn_common::executor_protocol::PeakProcess {
+                bytes: 30 * GIB,
+                name: Some("rustc".into()),
+            }),
+            ..resource_profiles::oom_killed_for_test(GIB, None, 0, 1)
+        },
+        resource_profiles::CompletionKind::Succeeded,
+        resource_profiles::MachineAdmission::default(),
+        resource_profiles::CompletedSource::default(),
+    )
+    .await;
+    let batch = ProcessBatch {
+        files: Vec::new(),
+        runtime_packages: Vec::new(),
+        sequential: true,
+        stop_on_error: false,
+        sandbox_mode: ProcessSandboxMode::Unconfined,
+        timeout_bases: Vec::new(),
+        items: vec![ProcessBatchItem {
+            args: vec!["cargo test --workspace".into()],
+            command_resource_identity: Some(CommandResourceIdentity {
+                version: 1,
+                key: "rust-tests:cold".into(),
+                suite: Some("rust-tests".into()),
+            }),
+            ..cache_batch_item(Vec::new())
+        }],
+        runner_context_id: None,
+        execution_residency: None,
+        containment: None,
+        node_scratch: None,
+    };
+    let resolved = ReservationPlan::new(db, &request, Some(&batch))
+        .resolve_for(
+            &request,
+            "device",
+            "executor",
+            &capabilities,
+            0,
+            resource_profiles::DurationContext {
+                class: CellCommandClass::CargoTest,
+                warmth: ExecutionWarmth::Cold,
+                now_unix_ms: NOW,
+            },
+        )
+        .await;
+    assert_eq!(resolved.reservation.memory_bytes, 4 * GIB);
+    assert_eq!(
+        resolved.reservation.source,
+        ResourceReservationSource::Declared
+    );
+
+    // `fleet_entry` configures no shared host group: an ordinary executor.
+    let (_, mut bounded) = fleet_entry("bounded", "linux", 0, &[]);
+    assert!(bounded.health.host.shared_memory.is_none());
+    Arc::make_mut(&mut bounded.advertisement)
+        .capabilities
+        .service_bounds = Some(cairn_common::wire_vocabulary::ServiceBounds {
+        memory_max_bytes: Some(20 * GIB),
+        ..Default::default()
+    });
+    assert_eq!(
+        super::selection::executor_bound_rejection(&bounded, &request.resource_reservation),
+        None,
+        "the 4 GiB statement alone runs under the bound"
+    );
+    let Some(PlacementRejectionReason::ExceedsExecutorMemoryBound {
+        charge_bytes,
+        bound_bytes,
+    }) = super::selection::executor_bound_rejection(&bounded, &resolved.reservation)
+    else {
+        panic!(
+            "the measured 30 GiB process is refused at the 20 GiB bound: {:?}",
+            resolved.reservation
+        );
+    };
+    assert_eq!(bound_bytes, 20 * GIB);
+    assert!(charge_bytes >= 30 * GIB, "{charge_bytes}");
+
+    // Without a bound the same charge has nothing to exceed.
+    let (_, unbounded) = fleet_entry("unbounded", "linux", 0, &[]);
+    assert_eq!(
+        super::selection::executor_bound_rejection(&unbounded, &resolved.reservation),
+        None
+    );
+}
+
 /// A reservation has two independent halves, and the record must carry both.
 ///
 /// Concurrency comes from the caller and memory/disk come from the learned
@@ -6886,6 +6998,7 @@ pub(super) fn fleet_entry_at(
     (
         id.into(),
         ExecutorConnectionState {
+            host_memory_history: Arc::default(),
             drained: false,
             drain_blockers: Vec::new(),
             drain_state: Default::default(),
@@ -11810,6 +11923,7 @@ fn fleet_residency(
 ) -> CellResidency {
     let request = fleet_residency_request(holder.clone());
     CellResidency {
+        shared_memory_acquisitions: Vec::new(),
         holder,
         repository: request.repository,
         owner_ref,
@@ -20904,4 +21018,636 @@ fn health_only_records_process_telemetry_and_legacy_snapshots_still_refresh_heal
         fleet.lock_connections()["health-remote"].snapshots_received,
         3
     );
+}
+
+#[test]
+fn grouped_history_changes_capacity_without_mutating_raw_memory() {
+    const GIB: u64 = 1 << 30;
+    const HOUR: u64 = 3_600_000;
+    let (_, mut publisher) = fleet_entry("publisher", "linux", 0, &[]);
+    let history = publisher.host_memory_history.clone();
+    history
+        .lock()
+        .unwrap()
+        .configure(std::collections::BTreeMap::from([(
+            "host".into(),
+            vec!["general".into(), "publisher".into()],
+        )]));
+    let health = Arc::make_mut(&mut publisher.health);
+    health.machine.memory = Measurement::measured(
+        NOW,
+        MachineMemory {
+            total_bytes: 128 * GIB,
+            available_bytes: 100 * GIB,
+        },
+    );
+    health.memory_record.standing_bytes = Some(110 * GIB);
+    assert_eq!(
+        super::selection::entry_process_capacity(&publisher),
+        Some(18 * GIB)
+    );
+    let start = super::host_memory::elapsed_ms() - HOUR;
+    let slot = |boot_ms: u64, used: u64, general: u64, published: u64| {
+        for (id, own) in [("general", general), ("publisher", published)] {
+            history.lock().unwrap().observe(
+                id,
+                super::host_memory::Observation {
+                    account_uid: if id == "general" { 1000 } else { 1002 },
+                    domain: "host/boot/linux-host-memavailable".into(),
+                    incarnation: id.into(),
+                    sequence: boot_ms / 5_000 + 1,
+                    start_ms: boot_ms,
+                    end_ms: boot_ms + 10,
+                    total_bytes: 128 * GIB,
+                    used_bytes: used,
+                    attributed_bytes: own,
+                    complete: true,
+                },
+                start + boot_ms,
+            );
+        }
+    };
+    for boot_ms in (0..=HOUR).step_by(5_000) {
+        slot(boot_ms, 110 * GIB, 100 * GIB, 0);
+    }
+    assert_eq!(
+        super::selection::entry_process_capacity(&publisher),
+        Some(118 * GIB)
+    );
+    // Both siblings busy: 30 and 20 GiB of their own on 100 GiB used leaves
+    // 50 GiB that is neither's. It outlives their work as the hour's peak,
+    // and placement sees 128 - 50 before any bound.
+    slot(HOUR + 5_000, 100 * GIB, 30 * GIB, 20 * GIB);
+    slot(HOUR + 10_000, 10 * GIB, 0, 0);
+    assert_eq!(
+        super::selection::entry_process_capacity(&publisher),
+        Some(78 * GIB)
+    );
+    assert_eq!(
+        publisher.health.memory_record.standing_bytes,
+        Some(110 * GIB)
+    );
+    Arc::make_mut(&mut publisher.advertisement)
+        .capabilities
+        .service_bounds = Some(cairn_common::wire_vocabulary::ServiceBounds {
+        memory_max_bytes: Some(64 * GIB),
+        ..Default::default()
+    });
+    assert_eq!(
+        super::selection::entry_process_capacity(&publisher),
+        Some(64 * GIB)
+    );
+    history
+        .lock()
+        .unwrap()
+        .invalidate_member("general", "disconnected");
+    assert_eq!(
+        super::selection::entry_process_capacity(&publisher),
+        Some(18 * GIB)
+    );
+}
+
+#[test]
+fn shared_group_recovers_busy_work_then_waits_for_real_commitment_room() {
+    use cairn_common::executor_protocol::{
+        HostMemoryDomain, SharedMemoryCommitment, SharedMemoryCommitments, SharedMemoryObservation,
+    };
+    const GIB: u64 = 1 << 30;
+    const HOUR: u64 = 3_600_000;
+    let now = unix_time_ms();
+    let history = Arc::new(Mutex::new(super::host_memory::History::default()));
+    history
+        .lock()
+        .unwrap()
+        .configure(std::collections::BTreeMap::from([(
+            "host".into(),
+            vec!["general".into(), "publisher".into()],
+        )]));
+    let base = super::host_memory::elapsed_ms() - HOUR;
+    for at in (0..=HOUR).step_by(5_000) {
+        for (id, own) in [("general", 100 * GIB), ("publisher", 0)] {
+            history.lock().unwrap().observe(
+                id,
+                super::host_memory::Observation {
+                    account_uid: if id == "general" { 1000 } else { 1002 },
+                    domain: "host/boot/source".into(),
+                    incarnation: id.into(),
+                    sequence: at / 5_000 + 1,
+                    start_ms: at,
+                    end_ms: at + 10,
+                    total_bytes: 128 * GIB,
+                    used_bytes: 110 * GIB,
+                    attributed_bytes: own,
+                    complete: true,
+                },
+                base + at,
+            );
+        }
+    }
+    let mut connections = HashMap::new();
+    for id in ["general", "publisher"] {
+        let (_, mut entry) = fleet_entry(id, "linux", 0, &[]);
+        entry.host_memory_history = history.clone();
+        entry.snapshots_received = 2;
+        entry.last_progress_unix_ms = now;
+        entry
+            .live_usage
+            .adopt(&Measurement::measured(now, Vec::new()));
+        let health = Arc::make_mut(&mut entry.health);
+        health.machine.process.resident_bytes = Measurement::measured(now, 1 << 20);
+        health.host.shared_memory = Some(SharedMemoryObservation {
+            account_uid: Some(if id == "general" { 1000 } else { 1002 }),
+            sequence: 721,
+            start_boot_ms: HOUR,
+            end_boot_ms: HOUR + 10,
+            domain: HostMemoryDomain {
+                version: 1,
+                host_id_hash: "0".repeat(64),
+                boot_id: "boot".into(),
+                kind: "linux-host-memavailable".into(),
+                incarnation: id.into(),
+            },
+            total_bytes: 128 * GIB,
+            used_bytes: 110 * GIB,
+            attributed_bytes: if id == "general" { 100 * GIB } else { 0 },
+            daemon_bytes: 0,
+            complete: true,
+            basis: "linux-private-anonymous-resident-v1".into(),
+            gap: None,
+            preceding: Vec::new(),
+        });
+        health.shared_memory_commitments = Some(SharedMemoryCommitments {
+            settled_acquisitions: Vec::new(),
+            settlement_tracking_enabled: true,
+            adopted_keys: Vec::new(),
+            settled_keys: Vec::new(),
+            settlement_journal_id: None,
+            settlement_sequence: 0,
+            version: 1,
+            incarnation: id.into(),
+            sequence: 1,
+            observed_at_unix_ms: now,
+            complete: true,
+            gap: None,
+            rows: if id == "general" {
+                vec![SharedMemoryCommitment {
+                    acquisitions: Vec::new(),
+                    key: "physical-general-work".into(),
+                    entry_id: None,
+                    request_id: Some("work".into()),
+                    attempt_id: Some("attempt".into()),
+                    reservation_bytes: 100 * GIB,
+                    actual_bytes: Some(100 * GIB),
+                    actual_measured_at_unix_ms: Some(now),
+                    kind: "running".into(),
+                    subject: Some(cairn_common::executor_protocol::LiveUsageSubject::Command {
+                        request_id: "work".into(),
+                        attempt_id: "attempt".into(),
+                    }),
+                }]
+            } else {
+                Vec::new()
+            },
+        });
+        connections.insert(id.to_string(), entry);
+    }
+    let fleet = Fleet {
+        host_memory_history: history,
+        ..Default::default()
+    };
+    let mut dispatcher = super::dispatcher::Dispatcher::default();
+    fleet.refresh_shared_host_budgets(&connections, &mut dispatcher, now);
+    let publication = 23 * GIB + GIB / 5;
+    assert!(!dispatcher
+        .shared_memory
+        .can_charge("publish", "publisher", 1, publication, now));
+    let general = connections.get_mut("general").unwrap();
+    let inventory = Arc::make_mut(&mut general.health)
+        .shared_memory_commitments
+        .as_mut()
+        .unwrap();
+    inventory.sequence += 1;
+    inventory.rows[0] = SharedMemoryCommitment {
+        acquisitions: Vec::new(),
+        key: "next-physical-attempt".into(),
+        entry_id: None,
+        request_id: Some("next".into()),
+        attempt_id: Some("next-attempt".into()),
+        reservation_bytes: 60 * GIB,
+        actual_bytes: None,
+        actual_measured_at_unix_ms: None,
+        kind: "preparing".into(),
+        subject: Some(cairn_common::executor_protocol::LiveUsageSubject::Command {
+            request_id: "next".into(),
+            attempt_id: "next-attempt".into(),
+        }),
+    };
+    fleet.refresh_shared_host_budgets(&connections, &mut dispatcher, now);
+    assert!(dispatcher
+        .shared_memory
+        .can_charge("publish", "publisher", 1, publication, now));
+    let inventory = Arc::make_mut(&mut connections.get_mut("general").unwrap().health)
+        .shared_memory_commitments
+        .as_mut()
+        .unwrap();
+    inventory.sequence += 1;
+    inventory.rows[0].kind = "running".into();
+    inventory.rows[0].actual_bytes = Some(100 * GIB);
+    inventory.rows[0].actual_measured_at_unix_ms = Some(now);
+    fleet.refresh_shared_host_budgets(&connections, &mut dispatcher, now);
+    assert!(!dispatcher
+        .shared_memory
+        .can_charge("publish", "publisher", 1, publication, now));
+    let inventory = Arc::make_mut(&mut connections.get_mut("general").unwrap().health)
+        .shared_memory_commitments
+        .as_mut()
+        .unwrap();
+    inventory.sequence += 1;
+    inventory.rows.clear();
+    fleet.refresh_shared_host_budgets(&connections, &mut dispatcher, now);
+    assert!(dispatcher
+        .shared_memory
+        .can_charge("publish", "publisher", 1, publication, now));
+}
+
+/// `id` as a member of a 128 GiB shared host the runner's ledger trusts now:
+/// fresh, its census complete, its commitment inventory complete and empty,
+/// posting `raw` as its account-local standing.
+fn ledger_member(
+    id: &str,
+    history: &Arc<Mutex<super::host_memory::History>>,
+    now: u64,
+    raw: u64,
+) -> ExecutorConnectionState {
+    use cairn_common::executor_protocol::{
+        HostMemoryDomain, SharedMemoryCommitments, SharedMemoryObservation,
+    };
+    let (_, mut entry) = fleet_entry(id, "linux", 0, &[]);
+    entry.host_memory_history = history.clone();
+    entry.snapshots_received = 2;
+    entry.last_progress_unix_ms = now;
+    entry
+        .live_usage
+        .adopt(&Measurement::measured(now, Vec::new()));
+    let health = Arc::make_mut(&mut entry.health);
+    health.memory_record.standing_bytes = Some(raw);
+    health.machine.process.resident_bytes = Measurement::measured(now, 0);
+    health.host.shared_memory = Some(SharedMemoryObservation {
+        account_uid: Some(if id == "general" { 1000 } else { 1002 }),
+        sequence: 1,
+        start_boot_ms: 0,
+        end_boot_ms: 10,
+        domain: HostMemoryDomain {
+            version: 1,
+            host_id_hash: "0".repeat(64),
+            boot_id: "boot".into(),
+            kind: "linux-host-memavailable".into(),
+            incarnation: id.into(),
+        },
+        total_bytes: 128 << 30,
+        used_bytes: 0,
+        attributed_bytes: 0,
+        daemon_bytes: 0,
+        complete: true,
+        basis: "linux-private-anonymous-resident-v1".into(),
+        gap: None,
+        preceding: Vec::new(),
+    });
+    health.shared_memory_commitments = Some(SharedMemoryCommitments {
+        settled_acquisitions: Vec::new(),
+        settlement_tracking_enabled: true,
+        adopted_keys: Vec::new(),
+        settled_keys: Vec::new(),
+        settlement_journal_id: None,
+        settlement_sequence: 0,
+        version: 1,
+        incarnation: id.into(),
+        sequence: 1,
+        observed_at_unix_ms: now,
+        complete: true,
+        gap: None,
+        rows: Vec::new(),
+    });
+    entry
+}
+
+/// cairn/8291's live numbers through warm-up. `general` ran 100 GiB of its own
+/// work earlier in the publisher's raw window and has finished it, so the
+/// publisher still posts 110 GiB raw standing. Until the reconciled hour is
+/// warm the shared ceiling sets that aside (128 - 110 = 18 GiB): a small job
+/// fits, the 23.2 GiB publication leg waits. The warm hour proves only 10 GiB
+/// is ambient, and the same leg then fits.
+#[test]
+fn a_poisoned_raw_standing_holds_the_publication_until_the_shared_hour_warms() {
+    const GIB: u64 = 1 << 30;
+    const HOUR: u64 = 3_600_000;
+    let now = unix_time_ms();
+    let history = Arc::new(Mutex::new(super::host_memory::History::default()));
+    history
+        .lock()
+        .unwrap()
+        .configure(std::collections::BTreeMap::from([(
+            "host".into(),
+            vec!["general".into(), "publisher".into()],
+        )]));
+    let base = super::host_memory::elapsed_ms() - HOUR;
+    let slot = |boot_ms: u64| {
+        // General's 100 GiB ends ten minutes into the hour; 10 GiB is ambient.
+        let busy = boot_ms < 600_000;
+        for id in ["general", "publisher"] {
+            history.lock().unwrap().observe(
+                id,
+                super::host_memory::Observation {
+                    account_uid: if id == "general" { 1000 } else { 1002 },
+                    domain: "host/boot/source".into(),
+                    incarnation: id.into(),
+                    sequence: boot_ms / 5_000 + 1,
+                    start_ms: boot_ms,
+                    end_ms: boot_ms + 10,
+                    total_bytes: 128 * GIB,
+                    used_bytes: if busy { 110 * GIB } else { 10 * GIB },
+                    attributed_bytes: if busy && id == "general" {
+                        100 * GIB
+                    } else {
+                        0
+                    },
+                    complete: true,
+                },
+                base + boot_ms,
+            );
+        }
+    };
+    for boot_ms in (0..HOUR).step_by(5_000) {
+        slot(boot_ms);
+    }
+    let connections: HashMap<String, ExecutorConnectionState> =
+        [("general", 10 * GIB), ("publisher", 110 * GIB)]
+            .into_iter()
+            .map(|(id, raw)| (id.to_string(), ledger_member(id, &history, now, raw)))
+            .collect();
+    let generation = connections["general"].generation;
+    let fleet = Fleet {
+        host_memory_history: history.clone(),
+        ..Default::default()
+    };
+    let mut dispatcher = super::dispatcher::Dispatcher::default();
+    let publication = 23 * GIB + GIB / 5;
+
+    fleet.refresh_shared_host_budgets(&connections, &mut dispatcher, now);
+    assert!(dispatcher
+        .shared_memory
+        .can_charge("small", "general", generation, 4 * GIB, now));
+    assert!(dispatcher
+        .shared_memory
+        .can_charge("leg", "publisher", generation, 18 * GIB, now));
+    assert!(
+        !dispatcher
+            .shared_memory
+            .can_charge("leg", "publisher", generation, publication, now),
+        "one slot short of a warm hour, the poisoned raw standing still bounds it"
+    );
+
+    slot(HOUR);
+    fleet.refresh_shared_host_budgets(&connections, &mut dispatcher, now);
+    assert!(dispatcher
+        .shared_memory
+        .can_charge("leg", "publisher", generation, publication, now));
+    assert!(dispatcher
+        .shared_memory
+        .can_charge("leg", "publisher", generation, 118 * GIB, now));
+    assert!(!dispatcher
+        .shared_memory
+        .can_charge("leg", "publisher", generation, 119 * GIB, now));
+}
+
+/// A shared host whose hour is not yet warm, with every member fresh and its
+/// accounting complete, still admits fitting work: the ceiling sets aside the
+/// largest member's raw standing rather than closing the group. Charges made
+/// then survive a census gap, the siblings still cannot spend the same bytes,
+/// and missing raw standing, incomplete inventory or staleness still hold.
+#[test]
+fn a_warming_shared_group_admits_fitting_work_on_raw_standing_and_keeps_its_charges() {
+    const GIB: u64 = 1 << 30;
+    let now = unix_time_ms();
+    let history = Arc::new(Mutex::new(super::host_memory::History::default()));
+    history
+        .lock()
+        .unwrap()
+        .configure(std::collections::BTreeMap::from([(
+            "host".into(),
+            vec!["general".into(), "publisher".into()],
+        )]));
+    // 20 GiB used, 8 GiB general's and 2 GiB the publisher's: 10 GiB residual.
+    let slot = |boot_ms: u64, at: u64| {
+        for (id, own) in [("general", 8 * GIB), ("publisher", 2 * GIB)] {
+            history.lock().unwrap().observe(
+                id,
+                super::host_memory::Observation {
+                    account_uid: if id == "general" { 1000 } else { 1002 },
+                    domain: "host/boot/source".into(),
+                    incarnation: id.into(),
+                    sequence: boot_ms / 5_000 + 1,
+                    start_ms: boot_ms,
+                    end_ms: boot_ms + 10,
+                    total_bytes: 128 * GIB,
+                    used_bytes: 20 * GIB,
+                    attributed_bytes: own,
+                    complete: true,
+                },
+                at,
+            );
+        }
+    };
+    let base = super::host_memory::elapsed_ms() - 10_000;
+    for boot_ms in [0, 5_000, 10_000] {
+        slot(boot_ms, base + boot_ms);
+    }
+    let mut connections: HashMap<String, ExecutorConnectionState> =
+        [("general", 14 * GIB), ("publisher", 18 * GIB)]
+            .into_iter()
+            .map(|(id, raw)| (id.to_string(), ledger_member(id, &history, now, raw)))
+            .collect();
+    let generation = connections["general"].generation;
+    let fleet = Fleet {
+        host_memory_history: history.clone(),
+        ..Default::default()
+    };
+    let mut dispatcher = super::dispatcher::Dispatcher::default();
+    let ledger = |d: &super::dispatcher::Dispatcher, entry: &str, member: &str, bytes: u64| {
+        d.shared_memory
+            .can_charge(entry, member, generation, bytes, now)
+    };
+
+    // Startup warm-up: fifteen seconds of history. The ceiling is 128 less
+    // the publisher's 18 GiB raw standing, its sibling's work counted in it.
+    fleet.refresh_shared_host_budgets(&connections, &mut dispatcher, now);
+    let projection = history
+        .lock()
+        .unwrap()
+        .projection("general", super::host_memory::elapsed_ms())
+        .unwrap();
+    assert_eq!(projection.standing_bytes, None, "the hour is warming");
+    assert!(
+        dispatcher
+            .shared_memory
+            .charge("small", "general", generation, 4 * GIB, false, now)
+            .unwrap()
+            .is_some(),
+        "the general member takes small fitting work while warming"
+    );
+    assert!(ledger(&dispatcher, "leg", "publisher", 106 * GIB));
+    assert!(
+        !ledger(&dispatcher, "leg", "publisher", 107 * GIB),
+        "the sibling cannot spend the general member's charge"
+    );
+
+    // One five-second slot goes missing; the next aligned slot restarts
+    // coverage. The group stays open and the earlier charge stays owed.
+    slot(20_000, super::host_memory::elapsed_ms());
+    fleet.refresh_shared_host_budgets(&connections, &mut dispatcher, now);
+    let projection = history
+        .lock()
+        .unwrap()
+        .projection("general", super::host_memory::elapsed_ms())
+        .unwrap();
+    assert_eq!(projection.coverage_ms, 0, "the gap restarted coverage");
+    assert!(ledger(&dispatcher, "more", "general", 2 * GIB));
+    assert!(ledger(&dispatcher, "leg", "publisher", 106 * GIB));
+    assert!(!ledger(&dispatcher, "leg", "publisher", 107 * GIB));
+
+    // The reconciled residual since warm-up began bounds small raw figures.
+    for id in ["general", "publisher"] {
+        Arc::make_mut(&mut connections.get_mut(id).unwrap().health)
+            .memory_record
+            .standing_bytes = Some(GIB);
+    }
+    fleet.refresh_shared_host_budgets(&connections, &mut dispatcher, now);
+    assert!(ledger(&dispatcher, "leg", "publisher", 114 * GIB));
+    assert!(!ledger(&dispatcher, "leg", "publisher", 115 * GIB));
+
+    // A member with no raw standing gives the warming group no ceiling.
+    Arc::make_mut(&mut connections.get_mut("publisher").unwrap().health)
+        .memory_record
+        .standing_bytes = None;
+    fleet.refresh_shared_host_budgets(&connections, &mut dispatcher, now);
+    assert!(!ledger(&dispatcher, "more", "general", 2 * GIB));
+    assert!(!dispatcher
+        .shared_memory
+        .can_offer("chat", "general", generation, GIB, GIB, true, now));
+    Arc::make_mut(&mut connections.get_mut("publisher").unwrap().health)
+        .memory_record
+        .standing_bytes = Some(GIB);
+
+    // Incomplete obligation accounting holds whether or not history is warm.
+    let inventory = Arc::make_mut(&mut connections.get_mut("publisher").unwrap().health)
+        .shared_memory_commitments
+        .as_mut()
+        .unwrap();
+    inventory.sequence += 1;
+    inventory.complete = false;
+    fleet.refresh_shared_host_budgets(&connections, &mut dispatcher, now);
+    assert!(!ledger(&dispatcher, "more", "general", 2 * GIB));
+    let inventory = Arc::make_mut(&mut connections.get_mut("publisher").unwrap().health)
+        .shared_memory_commitments
+        .as_mut()
+        .unwrap();
+    inventory.sequence += 1;
+    inventory.complete = true;
+    fleet.refresh_shared_host_budgets(&connections, &mut dispatcher, now);
+    assert!(ledger(&dispatcher, "more", "general", 2 * GIB));
+
+    // Stale members hold too, and the charge outlives the hold.
+    let later = now + 60_000;
+    fleet.refresh_shared_host_budgets(&connections, &mut dispatcher, later);
+    assert!(!dispatcher
+        .shared_memory
+        .can_charge("more", "general", generation, 2 * GIB, later));
+    assert_eq!(dispatcher.shared_memory.obligations().count(), 1);
+}
+
+#[test]
+fn shared_settlement_prefix_is_acknowledged_without_opening_warming_admission() {
+    let fleet = Fleet::default();
+    fleet.hydrate_host_memory_groups(std::collections::BTreeMap::from([(
+        "host".into(),
+        cairn_config::fleet::HostMemoryGroup {
+            member_executor_ids: vec!["general".into(), "publisher".into()],
+            this_runner_is_admission_authority: true,
+        },
+    )]));
+    let now = unix_time_ms();
+    let (_, mut general) = fleet_entry("general", "linux", 0, &[]);
+    let health = Arc::make_mut(&mut general.health);
+    health.host.shared_memory = Some(
+        serde_json::from_value(serde_json::json!({
+            "sequence": 1, "startBootMs": 0, "endBootMs": 1,
+            "domain": { "version": 1, "hostIdHash": "0".repeat(64), "bootId": "boot",
+                "kind": "linux-host-memavailable", "incarnation": "daemon" },
+            "accountUid": 1000, "totalBytes": 128_u64 << 30, "usedBytes": 10_u64 << 30,
+            "attributedBytes": 0, "daemonBytes": 0, "complete": false,
+            "basis": "linux-private-anonymous-resident-v1", "gap": "collector budget"
+        }))
+        .unwrap(),
+    );
+    health.shared_memory_commitments = Some(
+        serde_json::from_value(serde_json::json!({
+            "version": 1, "incarnation": "daemon", "sequence": 1,
+            "observedAtUnixMs": now, "complete": false, "rows": [],
+            "gap": "cannot append next receipt", "settlementTrackingEnabled": true,
+            "settledKeys": ["verified-ended-generation"], "adoptedKeys": [],
+            "settlementJournalId": "journal", "settlementSequence": 1
+        }))
+        .unwrap(),
+    );
+    fleet.lock_connections().insert("general".into(), general);
+    assert!(fleet.apply_machine_sample("general", 1, MachineSample::default()));
+    let ack = fleet
+        .shared_memory_settlement_ack("general", 1)
+        .expect("valid durable prefix must progress independently");
+    assert_eq!(ack.journal_id, "journal");
+    assert_eq!(ack.through_sequence, 1);
+    assert_eq!(
+        fleet
+            .host_memory_history
+            .lock()
+            .unwrap()
+            .projection("general", super::host_memory::elapsed_ms())
+            .unwrap()
+            .standing_bytes,
+        None
+    );
+    assert!(fleet.shared_memory_tracking("general"));
+}
+
+#[tokio::test]
+async fn only_grouped_machine_samples_wake_placement() {
+    let fleet = Fleet::default();
+    fleet.hydrate_host_memory_groups(std::collections::BTreeMap::from([(
+        "host".into(),
+        cairn_config::fleet::HostMemoryGroup {
+            member_executor_ids: vec!["general".into(), "publisher".into()],
+            this_runner_is_admission_authority: true,
+        },
+    )]));
+    for id in ["solo", "general", "publisher"] {
+        let (_, entry) = fleet_entry(id, "linux", 0, &[]);
+        fleet.lock_connections().insert(id.into(), entry);
+    }
+    fleet.hold_pending_for_test(provenance_request());
+    for id in ["solo", "general", "publisher"] {
+        fleet.mark_admit_refused_for_test(id);
+    }
+
+    // Instantaneous room reaches placement through the room announcement.
+    assert!(fleet.apply_machine_sample("solo", 1, MachineSample::default()));
+    assert!(fleet.admit_refused_for_test("solo"));
+    assert!(!fleet.placement_facts_recorded_for_test("solo"));
+
+    // A grouped sample moves shared history, so both members are refigured.
+    assert!(fleet.apply_machine_sample("general", 1, MachineSample::default()));
+    for id in ["general", "publisher"] {
+        assert!(!fleet.admit_refused_for_test(id), "{id}");
+        assert!(fleet.placement_facts_recorded_for_test(id), "{id}");
+    }
+    assert!(fleet.admit_refused_for_test("solo"));
 }

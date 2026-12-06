@@ -164,9 +164,9 @@ impl Fleet {
     /// Only the readings in it move. Cells, queues, reservations, and the rest
     /// of the posted health stay as the last snapshot or beat left them, and
     /// may be minutes older; the executor page already says so when they are.
-    /// A sample never wakes placement: what a machine has room for arrives in
-    /// its own announcement (cairn/7303), which its executor sends when the
-    /// room moves.
+    /// An ungrouped sample never wakes placement: instantaneous room arrives
+    /// in the executor's own announcement. Configured shared-host samples also
+    /// refresh member fit and the runner-owned commitment budget.
     ///
     /// Link progress is deliberately not stamped. The beat stamps it, and what
     /// reads it judges whether the machine is accounting for its work, which a
@@ -190,6 +190,16 @@ impl Fleet {
             entry.publishes_machine_samples = true;
             entry.live_usage.adopt(&sample.live_usage);
             Arc::make_mut(&mut entry.health).adopt_newer_readings(&sample);
+            self.observe_shared_memory(entry, super::host_memory::elapsed_ms());
+        }
+        let grouped = self
+            .host_memory_history
+            .lock()
+            .unwrap()
+            .projection(executor_id, super::host_memory::elapsed_ms())
+            .is_some();
+        if grouped {
+            self.shared_memory_facts_posted(executor_id);
         }
         true
     }
@@ -218,6 +228,7 @@ impl Fleet {
         entry.advertisement = Arc::new(advertisement);
         entry.last_progress_unix_ms = unix_time_ms();
         update(entry);
+        self.observe_shared_memory(entry, super::host_memory::elapsed_ms());
         drop(connections);
         if let Some(replicas) = replicas {
             self.emit_node_scratch_event(NodeScratchEvent::Advertised {
@@ -226,7 +237,7 @@ impl Fleet {
                 replicas,
             });
         }
-        self.machine_facts_posted(executor_id);
+        self.shared_memory_facts_posted(executor_id);
         true
     }
 
@@ -507,6 +518,7 @@ impl Fleet {
             std::mem::replace(&mut entry.snapshot, Arc::new(snapshot)),
             std::mem::replace(&mut entry.health, Arc::new(health)),
         );
+        self.observe_shared_memory(entry, super::host_memory::elapsed_ms());
         let connected = connections.keys().cloned().collect::<HashSet<_>>();
         drop(connections);
         drop(replaced);
@@ -589,7 +601,7 @@ impl Fleet {
             self.publish_resident_process_event(event);
         }
         self.note_reported_job_residencies(executor_id, reported_jobs);
-        self.machine_facts_posted(executor_id);
+        self.shared_memory_facts_posted(executor_id);
         snapshot_changed
     }
 
@@ -824,6 +836,12 @@ impl Fleet {
         let mut values: Vec<_> = connections
             .values()
             .map(|entry| ExecutorInspection {
+                shared_host_memory: shared_host_projection(
+                    entry,
+                    &connections,
+                    &enrolled_remotes,
+                    super::host_memory::elapsed_ms(),
+                ),
                 reach_history: self
                     .runner_events
                     .reach_history(&entry.identity.executor_id),
@@ -1567,6 +1585,434 @@ pub(super) fn executor_link_status(
         link_clock::LinkJudgement::PeerSilent { .. } => ExecutorHealthStatus::Stale,
         link_clock::LinkJudgement::Fresh | link_clock::LinkJudgement::JudgeAbsent { .. } => {
             ExecutorHealthStatus::Online
+        }
+    }
+}
+
+fn shared_host_projection(
+    entry: &ExecutorConnectionState,
+    connections: &HashMap<String, ExecutorConnectionState>,
+    enrolled: &HashMap<String, super::listener::EnrolledRemoteRecord>,
+    now: u64,
+) -> Option<cairn_common::executor_protocol::SharedHostMemory> {
+    let projection = entry
+        .host_memory_history
+        .lock()
+        .unwrap()
+        .projection(&entry.identity.executor_id, now)?;
+    Some(cairn_common::executor_protocol::SharedHostMemory {
+        group_id: projection.group_id,
+        member_names: projection
+            .member_ids
+            .iter()
+            .map(|id| {
+                (
+                    id.clone(),
+                    connections
+                        .get(id)
+                        .map(executor_public_name)
+                        .or_else(|| enrolled.get(id).map(|record| record.name.clone()))
+                        .unwrap_or_else(|| id.clone()),
+                )
+            })
+            .collect(),
+        member_executor_ids: projection.member_ids,
+        effective_standing_bytes: projection
+            .standing_bytes
+            .or(entry.health.memory_record.standing_bytes),
+        coverage_ms: projection.coverage_ms,
+        newest_sample_age_ms: projection.newest_age_ms,
+        basis:
+            "sampled Linux private-anonymous resident attribution; not an atomic ownership census"
+                .into(),
+        fallback_reason: projection.fallback_reason,
+    })
+}
+
+impl Fleet {
+    pub fn hydrate_host_memory_groups(
+        &self,
+        groups: std::collections::BTreeMap<String, cairn_config::fleet::HostMemoryGroup>,
+    ) {
+        // Settings validation is the write boundary; recheck authority here
+        // rather than enabling relief from a partial programmatic declaration.
+        let members: std::collections::BTreeMap<String, Vec<String>> = groups
+            .into_iter()
+            .filter(|(_, group)| group.this_runner_is_admission_authority)
+            .map(|(id, group)| (id, group.member_executor_ids))
+            .collect();
+        let ledger_groups = members
+            .iter()
+            .map(|(id, members)| (id.clone(), members.iter().cloned().collect()))
+            .collect();
+        if let Err(error) = self.configure_shared_memory_groups(ledger_groups) {
+            log::error!("invalid shared-memory group adoption: {error}");
+            return;
+        }
+        self.host_memory_history.lock().unwrap().configure(members);
+        self.machine_facts_posted_all();
+    }
+
+    fn shared_memory_facts_posted(&self, executor_id: &str) {
+        let members = self
+            .host_memory_history
+            .lock()
+            .unwrap()
+            .projection(executor_id, super::host_memory::elapsed_ms())
+            .map(|p| p.member_ids)
+            .unwrap_or_else(|| vec![executor_id.to_owned()]);
+        if members.len() > 1 {
+            self.rewalk_shared_memory_members(&members);
+        }
+        for member in members {
+            self.machine_facts_posted(&member);
+        }
+    }
+
+    pub(super) fn shared_memory_history_tick(&self) {
+        let members: HashSet<_> = self
+            .host_memory_history
+            .lock()
+            .unwrap()
+            .projections(super::host_memory::elapsed_ms())
+            .into_iter()
+            .flat_map(|projection| projection.member_ids)
+            .collect();
+        for member in members {
+            self.machine_facts_posted(&member);
+        }
+    }
+
+    fn observe_shared_memory(&self, entry: &ExecutorConnectionState, now: u64) {
+        self.observe_shared_settlements(entry, unix_time_ms());
+        let mut history = self.host_memory_history.lock().unwrap();
+        let id = &entry.identity.executor_id;
+        let Some(sample) = &entry.health.host.shared_memory else {
+            history.invalidate_member(
+                id,
+                "member has no shared-memory observation (legacy or unavailable)",
+            );
+            return;
+        };
+        let Some(account_uid) = supported_shared_account(entry, sample) else {
+            history.invalidate_member(
+                id,
+                "member has no verified own-account or memory-domain evidence",
+            );
+            return;
+        };
+        history.observe_census(id, account_uid, sample, now);
+    }
+}
+
+impl Fleet {
+    pub(super) fn refresh_shared_host_budgets(
+        &self,
+        connections: &HashMap<String, ExecutorConnectionState>,
+        dispatcher: &mut super::dispatcher::Dispatcher,
+        now: u64,
+    ) {
+        use super::dispatcher::shared_room::SharedBudget;
+        use super::host_memory::STALE_MS;
+        let projections = self
+            .host_memory_history
+            .lock()
+            .unwrap()
+            .projections(super::host_memory::elapsed_ms());
+        let configured = projections
+            .iter()
+            .map(|p| (p.group_id.clone(), p.member_ids.iter().cloned().collect()))
+            .collect();
+        if dispatcher.shared_memory.configure(configured).is_err() {
+            return;
+        }
+        for projection in projections {
+            // Whether the hour is warm decides only which ambient figure the
+            // ceiling sets aside, never whether obligations are reconciled:
+            // every member's identity, census and inventory is validated here
+            // during warm-up and after gaps alike, so charges stay tracked.
+            let mut unmatched = 0_u64;
+            let mut valid = true;
+            let mut raw_member_standing = Some(0_u64);
+            for id in &projection.member_ids {
+                let Some(entry) = connections.get(id) else {
+                    valid = false;
+                    break;
+                };
+                if entry.snapshots_received < 2
+                    || now.saturating_sub(entry.last_progress_unix_ms) > STALE_MS
+                {
+                    valid = false;
+                    break;
+                }
+                let Some(inventory) = &entry.health.shared_memory_commitments else {
+                    valid = false;
+                    break;
+                };
+                let Some(observation) = &entry.health.host.shared_memory else {
+                    valid = false;
+                    break;
+                };
+                let Some(account_uid) = supported_shared_account(entry, observation) else {
+                    valid = false;
+                    break;
+                };
+                if !observation.complete
+                    || !inventory.complete
+                    || !inventory.settlement_tracking_enabled
+                    || inventory.version != 1
+                    || inventory.sequence == 0
+                    || inventory.rows.len() > 4096
+                    || inventory.incarnation != observation.domain.incarnation
+                    || now.saturating_sub(inventory.observed_at_unix_ms) > STALE_MS
+                    || inventory.observed_at_unix_ms > now.saturating_add(1_000)
+                {
+                    valid = false;
+                    break;
+                }
+                let mut associated = HashSet::new();
+                let mut rows = Vec::with_capacity(inventory.rows.len());
+                for row in &inventory.rows {
+                    let latest = row
+                        .subject
+                        .as_ref()
+                        .and_then(|s| entry.live_usage.get(s))
+                        .filter(|s| {
+                            now.saturating_sub(s.measured_at_unix_ms) <= STALE_MS
+                                && s.measured_at_unix_ms <= now.saturating_add(1_000)
+                        });
+                    let from_inventory = row
+                        .actual_bytes
+                        .zip(row.actual_measured_at_unix_ms)
+                        .filter(|(_, at)| {
+                            now.saturating_sub(*at) <= STALE_MS && *at <= now.saturating_add(1_000)
+                        });
+                    let actual = match (latest, from_inventory) {
+                        (Some(sample), Some((bytes, at))) if at > sample.measured_at_unix_ms => {
+                            Some(bytes)
+                        }
+                        (Some(sample), _) => sample.resident_bytes,
+                        (None, earlier) => earlier.map(|(bytes, _)| bytes),
+                    };
+                    if let (Some(subject), Some(_)) = (&row.subject, actual) {
+                        if !associated.insert(subject.clone()) {
+                            valid = false;
+                            break;
+                        }
+                    } else if row.subject.is_some()
+                        && !matches!(
+                            row.kind.as_str(),
+                            "claimed" | "preparing" | "provisioning" | "headroom"
+                        )
+                    {
+                        valid = false;
+                        break;
+                    }
+                    rows.push(super::dispatcher::shared_room::InventoryRow {
+                        acquisitions: row
+                            .acquisitions
+                            .iter()
+                            .map(|acquisition| {
+                                super::dispatcher::shared_room::AcquisitionIdentity {
+                                    entry_id: acquisition.entry_id.clone(),
+                                    request_id: acquisition.request_id.clone(),
+                                    attempt_id: acquisition.attempt_id.clone(),
+                                    grant_id: acquisition.grant_id.clone(),
+                                }
+                            })
+                            .collect(),
+                        key: row.key.clone(),
+                        entry_id: row.entry_id.clone(),
+                        request_id: row.request_id.clone(),
+                        attempt_id: row.attempt_id.clone(),
+                        reservation_bytes: row.reservation_bytes,
+                        actual_bytes: actual.unwrap_or(0),
+                        headroom: row.kind == "headroom",
+                    });
+                }
+                if !valid {
+                    break;
+                }
+                let Some(usage) =
+                    entry
+                        .live_usage
+                        .unmatched_resident_bytes(now, STALE_MS, &associated)
+                else {
+                    valid = false;
+                    break;
+                };
+                let daemon = &entry.health.machine.process.resident_bytes;
+                let Some(daemon_bytes) = daemon.value() else {
+                    valid = false;
+                    break;
+                };
+                if now.saturating_sub(daemon.measured_at_unix_ms) > STALE_MS {
+                    valid = false;
+                    break;
+                }
+                raw_member_standing = raw_member_standing
+                    .zip(entry.health.memory_record.standing_bytes)
+                    .map(|(largest, raw)| largest.max(raw));
+                if dispatcher
+                    .shared_memory
+                    .confirm_host_boot(
+                        id,
+                        &observation.domain.host_id_hash,
+                        &observation.domain.boot_id,
+                        entry.generation,
+                    )
+                    .is_err()
+                {
+                    valid = false;
+                    break;
+                }
+                if dispatcher
+                    .shared_memory
+                    .confirm_account_identity(id, entry.generation, account_uid)
+                    .is_err()
+                {
+                    valid = false;
+                    break;
+                }
+                if dispatcher
+                    .shared_memory
+                    .reconcile_inventory(
+                        id,
+                        entry.generation,
+                        &inventory.incarnation,
+                        inventory.sequence,
+                        &rows,
+                        &inventory.adopted_keys,
+                        &inventory.settled_keys,
+                    )
+                    .is_err()
+                {
+                    valid = false;
+                    break;
+                }
+                // Associated usage was charged per physical obligation. Only
+                // genuinely unmatched trees and the daemon are additive.
+                unmatched = unmatched
+                    .saturating_add(usage)
+                    .saturating_add(*daemon_bytes);
+            }
+            if !valid {
+                dispatcher.shared_memory.invalidate(&projection.group_id);
+                continue;
+            }
+            dispatcher.shared_memory.recover(&projection.group_id);
+            let (Some(total), Some(ambient)) = (
+                projection.total_bytes,
+                shared_ambient_bytes(&projection, raw_member_standing),
+            ) else {
+                dispatcher.shared_memory.invalidate(&projection.group_id);
+                continue;
+            };
+            let ceiling = total.saturating_sub(ambient);
+            dispatcher.shared_memory.refresh(
+                &projection.group_id,
+                SharedBudget {
+                    ceiling_bytes: ceiling,
+                    unmatched_owned_bytes: unmatched,
+                    valid_until_unix_ms: now.saturating_add(
+                        STALE_MS.saturating_sub(projection.newest_age_ms.unwrap_or(STALE_MS)),
+                    ),
+                },
+            );
+        }
+    }
+}
+
+/// Memory a shared group's commitment ceiling sets aside as not Cairn's.
+///
+/// A warm hour supplies the reconciled hourly standing. Until then, or after a
+/// gap, the ceiling falls back to the largest member's raw account-local
+/// standing: each member's raw figure is the host's use less only its own
+/// work, so every one of them already covers the ambient peak it sampled and
+/// the largest covers them all. It also counts sibling work, which the ledger
+/// charges again, so the fallback over-constrains while a sibling has been
+/// busy within its raw window; it never under-counts. The reconciled peak
+/// since warm-up began joins it, and the fresh current residual bounds both.
+/// A member without a raw figure or a group without a fresh aligned residual
+/// gives no ceiling, and the group holds.
+fn shared_ambient_bytes(
+    projection: &super::host_memory::Projection,
+    raw_member_standing: Option<u64>,
+) -> Option<u64> {
+    let current = projection.current_residual_bytes?;
+    let historical = match projection.standing_bytes {
+        Some(warm) => warm,
+        None => raw_member_standing?.max(projection.observed_peak_bytes.unwrap_or(0)),
+    };
+    Some(historical.max(current))
+}
+
+fn supported_shared_account(
+    entry: &ExecutorConnectionState,
+    sample: &cairn_common::executor_protocol::SharedMemoryObservation,
+) -> Option<u32> {
+    if entry.colocated
+        || entry.advertisement.capabilities.os != "linux"
+        || sample.domain.version != 1
+        || sample.domain.kind != "linux-host-memavailable"
+        || sample.domain.host_id_hash.len() != 64
+        || !sample
+            .domain
+            .host_id_hash
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit())
+        || sample.domain.boot_id.is_empty()
+        || sample.domain.boot_id.len() > 128
+        || sample.domain.incarnation.is_empty()
+        || sample.domain.incarnation.len() > 128
+        || sample.basis != "linux-private-anonymous-resident-v1"
+        || sample.daemon_bytes > sample.attributed_bytes
+    {
+        return None;
+    }
+    sample.account_uid
+}
+
+impl Fleet {
+    /// Durable exits must be acknowledged even while standing is warming or a
+    /// process census has a gap; acknowledgment does not open admission.
+    fn observe_shared_settlements(&self, entry: &ExecutorConnectionState, now: u64) {
+        let id = &entry.identity.executor_id;
+        if !self.tracks_shared_memory_executor(id) {
+            return;
+        }
+        let Some(sample) = &entry.health.host.shared_memory else {
+            return;
+        };
+        let Some(uid) = supported_shared_account(entry, sample) else {
+            return;
+        };
+        let Some(inventory) = &entry.health.shared_memory_commitments else {
+            return;
+        };
+        if inventory.version != 1
+            || inventory.sequence == 0
+            || inventory.incarnation != sample.domain.incarnation
+            || inventory.rows.len() > 4096
+            || inventory.settled_keys.len() > 4096
+            || now.saturating_sub(inventory.observed_at_unix_ms) > super::host_memory::STALE_MS
+            || inventory.observed_at_unix_ms > now.saturating_add(1_000)
+            || inventory
+                .settlement_journal_id
+                .as_ref()
+                .is_none_or(|id| id.is_empty() || id.len() > 128)
+        {
+            return;
+        }
+        if let Err(error) = self.process_shared_settlement_prefix(
+            id,
+            entry.generation,
+            &sample.domain.host_id_hash,
+            &sample.domain.boot_id,
+            uid,
+            inventory,
+        ) {
+            log::debug!("shared-memory settlement prefix for {id} remains held: {error}");
         }
     }
 }

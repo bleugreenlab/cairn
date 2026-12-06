@@ -154,6 +154,7 @@ fn parse_fleet_block(slots: &serde_yaml::Value) -> Result<crate::fleet::FleetCon
     let config: crate::fleet::FleetConfig = serde_yaml::from_str(&yaml)
         .map_err(|error| format!("Failed to parse buildSlots: {error}"))?;
     config.drains.validate()?;
+    config.validate_host_memory_groups()?;
     Ok(config)
 }
 
@@ -197,6 +198,8 @@ fn insert_fleet(
 /// legacy desktop toggles. Selection edits and machine renames/removals go
 /// through [`mutate_fleet`]. A whole-config snapshot can neither plant nor
 /// restore one, nor undo a selection made after the snapshot was read.
+/// Host-memory groups retain the current disk authority; use
+/// [`set_host_memory_groups`] for changes with ordered runtime adoption.
 /// A malformed fleet block is refused, not replaced with defaults.
 pub fn set_fleet(
     config_dir: &std::path::Path,
@@ -220,10 +223,30 @@ pub fn set_fleet(
         let mut next = config.clone();
         next.carry_machine_roles(held_roles);
         next.colocated_build_root = held_build_root;
+        next.host_memory_groups = held.host_memory_groups;
         next.machine_services = held.machine_services;
         next.drains = held.drains;
         insert_fleet(root, &next)
     })
+}
+
+/// Replace explicit shared-host membership under the fleet mutation lock.
+/// The caller must adopt membership and invalidate changed group history in
+/// `publish`, without I/O, awaits or settings re-entry. Whole-fleet snapshots
+/// cannot change these declarations or silently shrink expected membership.
+pub fn set_host_memory_groups(
+    config_dir: &std::path::Path,
+    groups: std::collections::BTreeMap<String, crate::fleet::HostMemoryGroup>,
+    publish: impl FnOnce(&crate::fleet::FleetConfig),
+) -> Result<(), String> {
+    mutate_fleet(
+        config_dir,
+        |config| {
+            config.host_memory_groups = groups;
+            config.validate_host_memory_groups()
+        },
+        publish,
+    )
 }
 
 /// Read the fleet block, change it, write it, and publish the result, as one
@@ -3429,6 +3452,70 @@ backends:
 
 #[cfg(test)]
 mod fleet_settings_tests {
+    #[test]
+    fn host_memory_group_settings_preserve_authority_and_publish_valid_changes_only() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir = temp.path();
+        let mut inventory = crate::fleet::FleetConfig::default();
+        for id in ["account-a", "account-b"] {
+            inventory.remote_executors.insert(
+                id.into(),
+                serde_json::from_value(serde_json::json!({
+                    "host": "host.example", "sshUser": id,
+                    "binaryPath": "/opt/cairn-exec", "cairnHome": "/home/account/.cairn",
+                    "executorId": id, "deviceId": format!("{id}-device"),
+                    "displayName": id, "projectIds": []
+                }))
+                .unwrap(),
+            );
+        }
+        super::set_fleet(dir, &inventory).unwrap();
+        let groups = std::collections::BTreeMap::from([(
+            "shared-host".into(),
+            crate::fleet::HostMemoryGroup {
+                member_executor_ids: vec!["account-a".into(), "account-b".into()],
+                this_runner_is_admission_authority: true,
+            },
+        )]);
+        let published = std::cell::Cell::new(false);
+        super::set_host_memory_groups(dir, groups.clone(), |config| {
+            assert_eq!(config.host_memory_groups, groups);
+            published.set(true);
+        })
+        .unwrap();
+        assert!(published.get());
+        super::set_fleet(dir, &inventory).unwrap();
+        assert_eq!(
+            super::read_fleet_strict(dir).unwrap().host_memory_groups,
+            groups
+        );
+        let mut removal = inventory.clone();
+        removal.remote_executors.remove("account-a");
+        assert!(super::set_fleet(dir, &removal).is_err());
+        let mut invalid = groups.clone();
+        invalid
+            .get_mut("shared-host")
+            .unwrap()
+            .member_executor_ids
+            .push("unknown".into());
+        assert!(
+            super::set_host_memory_groups(dir, invalid, |_| panic!("invalid change adopted"))
+                .is_err()
+        );
+        assert_eq!(
+            super::read_fleet_strict(dir).unwrap().host_memory_groups,
+            groups
+        );
+        super::set_host_memory_groups(dir, Default::default(), |_| {}).unwrap();
+        let mut forged = inventory;
+        forged.host_memory_groups = groups;
+        super::set_fleet(dir, &forged).unwrap();
+        assert!(super::read_fleet_strict(dir)
+            .unwrap()
+            .host_memory_groups
+            .is_empty());
+    }
+
     use super::SettingsFile;
 
     #[test]

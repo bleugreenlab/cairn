@@ -4680,6 +4680,7 @@ mod tests {
             last_affinity_key: None,
             preparation_fingerprint: None,
             residency: Some(CellResidency {
+                shared_memory_acquisitions: Vec::new(),
                 holder,
                 repository: RepositoryLocator::ColocatedPath {
                     project_id: "p".into(),

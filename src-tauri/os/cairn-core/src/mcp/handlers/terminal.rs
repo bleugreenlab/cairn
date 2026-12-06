@@ -6343,6 +6343,7 @@ mod terminal_finalize_tests {
 
     fn test_terminal_slot(fence: &ResidencyFence) -> PersistentCellState {
         let residency = CellResidency {
+            shared_memory_acquisitions: Vec::new(),
             holder: fence.holder.clone(),
             repository: RepositoryLocator::ExistingCheckout {
                 project_id: "p".into(),

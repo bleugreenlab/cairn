@@ -62,6 +62,7 @@ pub mod testing {
             display_name: name.into(),
         };
         ExecutorInspection {
+            shared_host_memory: None,
             drain_state: Default::default(),
             name: name.into(),
             link_path: None,

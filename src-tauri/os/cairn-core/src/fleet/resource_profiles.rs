@@ -411,16 +411,7 @@ impl ResolvedResourceProfile {
         memory_budget_bytes: Option<u64>,
         slot_width: u32,
     ) {
-        let slot = self
-            .process_evidence
-            .slot_tree
-            .filter(|tree| tree.jobs == slot_width);
-        let own_tree_peak = match slot {
-            Some(tree) => Some(tree.tree_bytes),
-            None => self.reservation.measured_peak_bytes,
-        };
-        let measured =
-            measured_peak_bytes(own_tree_peak, &self.process_evidence, memory_budget_bytes);
+        let (slot, measured) = self.measured_figure(memory_budget_bytes, slot_width);
         self.reservation.measured_peak_bytes = measured;
         self.reservation.test_phase = self.process_evidence.test_phase;
         let Some(tree) = slot else {
@@ -447,6 +438,48 @@ impl ResolvedResourceProfile {
         if let MemoryFit::Exceeds(ceiling) = &mut self.memory_fit {
             ceiling.killed_here = self.rationale.memory_kill;
         }
+    }
+
+    /// Stamp a caller-stated reservation with what the work was measured to
+    /// hold, as [`Self::charge_measured_peak`] figures it. The caller's
+    /// memory, source and test phase stand: a statement is not replaced by a
+    /// slot price, and a test phase measured here never steps a stated charge
+    /// down. But a statement does not hide a measurement either (tenet 946): a
+    /// compile stated at 4 GiB whose `rustc` was measured at 23 GiB is charged
+    /// the measurement wherever its reservation is, by the executor's own
+    /// admission, a shared host's ledger, and the commitment inventory that
+    /// ledger is rebuilt from after a runner restart. A figure the caller
+    /// stated is never lowered.
+    pub(super) fn stamp_measured_peak(
+        &mut self,
+        memory_budget_bytes: Option<u64>,
+        slot_width: u32,
+    ) {
+        let (_, measured) = self.measured_figure(memory_budget_bytes, slot_width);
+        self.reservation.measured_peak_bytes = self.reservation.measured_peak_bytes.max(measured);
+    }
+
+    /// The slot tree this machine measured at `slot_width`, if any, and the
+    /// most the work was measured to hold here: that tree, or else the
+    /// reservation's own peak, against the largest single process measured
+    /// ([`measured_peak_bytes`]).
+    fn measured_figure(
+        &self,
+        memory_budget_bytes: Option<u64>,
+        slot_width: u32,
+    ) -> (Option<SlotTree>, Option<u64>) {
+        let slot = self
+            .process_evidence
+            .slot_tree
+            .filter(|tree| tree.jobs == slot_width);
+        let own_tree_peak = match slot {
+            Some(tree) => Some(tree.tree_bytes),
+            None => self.reservation.measured_peak_bytes,
+        };
+        (
+            slot,
+            measured_peak_bytes(own_tree_peak, &self.process_evidence, memory_budget_bytes),
+        )
     }
 }
 
@@ -4102,6 +4135,73 @@ mod process_peak_tests {
         });
         killed_large.charge_measured_peak(Some(budget), 10);
         assert_eq!(killed_large.reservation.memory_bytes, 95 * GIB);
+    }
+
+    /// A caller-stated reservation keeps its memory, source and test phase,
+    /// and is charged the largest process measured of the work: never a class
+    /// prior, and never lowered below a peak it stated.
+    #[test]
+    fn a_stated_reservation_is_charged_its_measured_process() {
+        let spark = context("bginf-sp1:bginf-sp1");
+        let stated = ResourceReservation {
+            memory_bytes: 4 * GIB,
+            source: ResourceReservationSource::Declared,
+            ..ResourceReservation::default()
+        };
+        let resolved = |basis, test_phase| ResolvedResourceProfile {
+            reservation: stated.clone(),
+            learned_estimate: None,
+            rationale: declared_rationale(&spark, stated.clone()),
+            duration: unmeasured_duration(
+                CellCommandClass::CargoTest,
+                &spark,
+                None,
+                ExecutionWarmth::default(),
+                DurationFallback::NoCommandIdentity,
+            ),
+            memory_fit: MemoryFit::Unknown,
+            process_evidence: ProcessEvidence {
+                demand: Some(ProcessDemand {
+                    peak_bytes: 23 * GIB,
+                    name: Some("rustc".into()),
+                    suite: None,
+                    measured_on: Some("refuge:refuge".into()),
+                    kills_here: None,
+                    basis,
+                }),
+                slot_tree: Some(SlotTree {
+                    jobs: 10,
+                    tree_bytes: 30 * GIB,
+                }),
+                test_phase,
+                ..ProcessEvidence::default()
+            },
+        };
+        let phase = TestPhaseEvidence {
+            peak_bytes: GIB,
+            bytes_per_concurrent_test: GIB / 8,
+        };
+        let mut measured = resolved(ProcessDemandBasis::ThisPlatform, Some(phase));
+        measured.stamp_measured_peak(Some(100 * GIB), 10);
+        assert_eq!(measured.reservation.memory_bytes, 4 * GIB);
+        assert_eq!(
+            measured.reservation.source,
+            ResourceReservationSource::Declared
+        );
+        assert_eq!(measured.reservation.test_phase, None);
+        assert_eq!(measured.rationale.slot_price, None);
+        // The slot tree measured here (30 GiB) is above the process with
+        // headroom, and is the figure.
+        assert_eq!(measured.reservation.memory_charge_bytes(), 30 * GIB);
+
+        let mut prior = resolved(ProcessDemandBasis::ClassPrior { platform: None }, None);
+        prior.stamp_measured_peak(Some(100 * GIB), 8);
+        assert_eq!(prior.reservation.measured_peak_bytes, None);
+
+        let mut higher = resolved(ProcessDemandBasis::ThisPlatform, None);
+        higher.reservation.measured_peak_bytes = Some(80 * GIB);
+        higher.stamp_measured_peak(Some(100 * GIB), 10);
+        assert_eq!(higher.reservation.measured_peak_bytes, Some(80 * GIB));
     }
 
     /// A completion teaches its identity and its suite the largest single

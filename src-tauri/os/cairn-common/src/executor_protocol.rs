@@ -10813,6 +10813,11 @@ pub struct LearnedResourceEstimate {
 /// `peer_sources` and fetches everything from Hugging Face. Neither role is
 /// given to it.
 /// Older executors: gated by [`PeerFeature::BlobPeerTransfer`].
+///
+/// cairn/8291 does not move the number. Shared-memory observations and the
+/// inspection projection are optional additive evidence. Older peers omit them,
+/// preserving conservative account-local standing and disabling reconciliation;
+/// newer peers do not change command execution or infer membership from absence.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 191;
 
 /// The version `build.rs` derived from the paragraphs above
@@ -14169,6 +14174,9 @@ impl HeadroomReservation {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct OfferSummary {
+    /// Immutable runner obligation identity, preserved across offer delivery retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_memory_grant_id: Option<String>,
     /// Only the one machine selected by the runner may protect this entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headroom: Option<HeadroomAuthorization>,
@@ -18511,6 +18519,9 @@ pub struct ResidencyEvent {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CellResidency {
+    /// Exact admission grants carried by this physical footprint until its retirement.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_memory_acquisitions: Vec<SharedMemoryAcquisition>,
     pub holder: ResidencyHolder,
     pub repository: RepositoryLocator,
     /// Attribution for infrastructure views. Descriptive only, never identity:
@@ -21052,9 +21063,133 @@ impl MachineTelemetry {
 /// What this is *not* is machine capacity: the numbers placement reads live on
 /// [`MachineTelemetry`], timestamped, where a missing one is a named gap rather
 /// than a null.
+/// Corroborating host-memory identity, never authentication.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HostMemoryDomain {
+    pub version: u32,
+    pub host_id_hash: String,
+    pub boot_id: String,
+    pub kind: String,
+    pub incarnation: String,
+}
+
+/// Sampled private-anonymous estimate, not a temporal ownership lower bound.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedMemoryObservation {
+    /// Separate from host domain identity; distinct accounts establish disjoint attribution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_uid: Option<u32>,
+    pub sequence: u64,
+    pub start_boot_ms: u64,
+    pub end_boot_ms: u64,
+    pub domain: HostMemoryDomain,
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+    /// Includes the daemon once.
+    pub attributed_bytes: u64,
+    pub daemon_bytes: u64,
+    pub complete: bool,
+    pub basis: String,
+    pub gap: Option<String>,
+    /// The collector's observations published immediately before this one,
+    /// oldest first: at most [`SHARED_MEMORY_REPLAY_DEPTH`]` - 1`, none with a
+    /// `preceding` of its own. A carrier forwards whichever observation is
+    /// newest when it ticks, on a clock of its own whose phase drifts against
+    /// the collector's, so a tick that slips past a publication would
+    /// otherwise lose that observation, and with it the runner's continuous
+    /// hour. Additive: an older executor sends none and an older runner
+    /// ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preceding: Vec<SharedMemoryObservation>,
+}
+
+/// How many of its newest observations a shared-memory collector publishes
+/// together: the newest and the two before it. A carrier loses nothing so long
+/// as it reads again within three collection periods, which a five-second
+/// carrier keeps through multi-second scheduling stalls.
+pub const SHARED_MEMORY_REPLAY_DEPTH: usize = 3;
+
+impl SharedMemoryObservation {
+    /// This observation's replay followed by itself, oldest first: the order
+    /// the runner ingests them in. A replay that is over-long, nested, not
+    /// strictly ascending, or not from this observation's collector and
+    /// account is ignored whole, which leaves exactly what a legacy executor
+    /// sends: the newest observation alone.
+    pub fn in_order(&self) -> impl Iterator<Item = &SharedMemoryObservation> {
+        let chain = || self.preceding.iter().chain(std::iter::once(self));
+        let replayable = self.preceding.len() < SHARED_MEMORY_REPLAY_DEPTH
+            && chain()
+                .zip(chain().skip(1))
+                .all(|(a, b)| a.sequence < b.sequence && a.end_boot_ms < b.end_boot_ms)
+            && self.preceding.iter().all(|earlier| {
+                earlier.preceding.is_empty()
+                    && earlier.domain == self.domain
+                    && earlier.account_uid == self.account_uid
+                    && earlier.basis == self.basis
+                    && earlier.daemon_bytes <= earlier.attributed_bytes
+            });
+        let replay = if replayable {
+            self.preceding.as_slice()
+        } else {
+            &[]
+        };
+        replay.iter().chain(std::iter::once(self))
+    }
+}
+
+/// The collector's side of the replay: its newest
+/// [`SHARED_MEMORY_REPLAY_DEPTH`] observations.
+#[derive(Debug, Default)]
+pub struct SharedMemoryCensusLog {
+    recent: std::collections::VecDeque<SharedMemoryObservation>,
+}
+
+impl SharedMemoryCensusLog {
+    pub const fn new() -> Self {
+        Self {
+            recent: std::collections::VecDeque::new(),
+        }
+    }
+
+    pub fn publish(&mut self, mut observation: SharedMemoryObservation) {
+        observation.preceding.clear();
+        self.recent.push_back(observation);
+        while self.recent.len() > SHARED_MEMORY_REPLAY_DEPTH {
+            self.recent.pop_front();
+        }
+    }
+
+    /// The newest observation, carrying the ones published before it.
+    pub fn latest(&self) -> Option<SharedMemoryObservation> {
+        let mut recent: Vec<_> = self.recent.iter().cloned().collect();
+        let mut newest = recent.pop()?;
+        newest.preceding = recent;
+        Some(newest)
+    }
+}
+
+/// Runner-owned projection; raw executor facts remain unchanged.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedHostMemory {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub member_names: std::collections::BTreeMap<String, String>,
+    pub group_id: String,
+    pub member_executor_ids: Vec<String>,
+    pub effective_standing_bytes: Option<u64>,
+    pub coverage_ms: u64,
+    pub newest_sample_age_ms: Option<u64>,
+    pub basis: String,
+    pub fallback_reason: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct HostHealth {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_memory: Option<SharedMemoryObservation>,
     pub pressure: Option<HostPressureEvidence>,
     /// The host-stall brake's CPU utilisation arm ([`CpuArm::Utilization`]),
     /// under the name it carried while it was the whole CPU instrument. The
@@ -21484,6 +21619,8 @@ impl InterconnectKind {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct MachineSample {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_memory: Option<SharedMemoryObservation>,
     #[serde(default)]
     pub outside_cpu: Measurement<OutsideCpu>,
     pub cpu: Measurement<CpuPressure>,
@@ -21535,6 +21672,7 @@ impl MachineSample {
     /// The readings `report` carries that a sample carries too.
     pub fn of_report(report: &ExecutorSubstrateReport) -> Self {
         Self {
+            shared_memory: report.host.shared_memory.clone(),
             outside_cpu: report.machine.outside_cpu.clone(),
             cpu: report.machine.cpu.clone(),
             memory: report.machine.memory.clone(),
@@ -21784,7 +21922,20 @@ impl ExecutorSubstrateReport {
         }
         let machine = &mut self.machine;
         let host = &mut self.host;
-        let mut adopted = newer(&mut machine.cpu, &sample.cpu);
+        let mut adopted = false;
+        if let Some(candidate) = &sample.shared_memory {
+            let take = host.shared_memory.as_ref().is_none_or(|current| {
+                candidate.domain.boot_id == current.domain.boot_id
+                    && candidate.end_boot_ms > current.end_boot_ms
+                    && (candidate.domain.incarnation != current.domain.incarnation
+                        || candidate.sequence > current.sequence)
+            });
+            if take {
+                host.shared_memory = Some(candidate.clone());
+                adopted = true;
+            }
+        }
+        adopted |= newer(&mut machine.cpu, &sample.cpu);
         adopted |= newer(&mut machine.outside_cpu, &sample.outside_cpu);
         adopted |= newer(&mut machine.memory, &sample.memory);
         adopted |= newer(&mut machine.volume, &sample.volume);
@@ -23724,6 +23875,9 @@ pub struct DrainHold {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecutorSubstrateReport {
+    /// Complete coherent commitment inventory; absent legacy evidence holds shared admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_memory_commitments: Option<SharedMemoryCommitments>,
     /// Explicit, bounded development comparison; never admission or accounting evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_diagnostic: Option<MemoryDiagnosticEvidence>,
@@ -24523,6 +24677,8 @@ impl ReachHistory {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecutorInspection {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_host_memory: Option<SharedHostMemory>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reach_history: Option<ReachHistory>,
     #[serde(default)]
@@ -30244,6 +30400,10 @@ pub enum ExecutorMessage {
     /// reap window is derivable from [`EXECUTOR_HEARTBEAT_INTERVAL_MS`] rather
     /// than from a second clock. An empty set is a legitimate report.
     WaitingRequests {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shared_memory_ack: Option<SharedMemorySettlementAck>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shared_memory_tracking: Option<bool>,
         request_ids: Vec<String>,
     },
     AdvertisementUpdated {
@@ -31751,6 +31911,7 @@ mod tests {
             ExecutorMessage::Offer {
                 entry_id: "entry".into(),
                 summary: OfferSummary {
+                    shared_memory_grant_id: None,
                     headroom: None,
                     request_id: request.request_id.clone(),
                     attempt_id: request.attempt_id.clone(),
@@ -32162,9 +32323,13 @@ mod tests {
                 diagnostic: "lost".into(),
             },
             ExecutorMessage::WaitingRequests {
+                shared_memory_ack: None,
+                shared_memory_tracking: None,
                 request_ids: vec!["r1".into(), "r2".into()],
             },
             ExecutorMessage::WaitingRequests {
+                shared_memory_ack: None,
+                shared_memory_tracking: None,
                 request_ids: Vec::new(),
             },
             ExecutorMessage::UpdateDirected {
@@ -32448,6 +32613,7 @@ mod tests {
     #[test]
     fn a_residency_is_its_holder_and_its_repository_and_nothing_else() {
         let residency = CellResidency {
+            shared_memory_acquisitions: Vec::new(),
             holder: ResidencyHolder::Job {
                 job_id: "job".into(),
             },
@@ -32641,6 +32807,7 @@ mod tests {
     fn an_offer_names_its_execution_residency_and_an_older_offer_decodes_without_one() {
         let request = sample_request();
         let fresh = OfferSummary {
+            shared_memory_grant_id: None,
             headroom: None,
             request_id: request.request_id.clone(),
             attempt_id: request.attempt_id.clone(),
@@ -33646,6 +33813,7 @@ mod tests {
         PersistentCellState {
             cell_id: cell_id.into(),
             residency: Some(CellResidency {
+                shared_memory_acquisitions: Vec::new(),
                 holder: ResidencyHolder::DevInstance {
                     instance_id: format!("project:{selector}"),
                 },
@@ -33686,6 +33854,7 @@ mod tests {
         PersistentCellState {
             cell_id: cell_id.into(),
             residency: Some(CellResidency {
+                shared_memory_acquisitions: Vec::new(),
                 holder: ResidencyHolder::Service {
                     service_id: "channel-imessage".into(),
                 },
@@ -33866,6 +34035,7 @@ mod tests {
             last_reclaimed_bytes: Some(5),
         };
         let host = HostHealth {
+            shared_memory: None,
             pressure: Some(HostPressureEvidence {
                 conditions: vec![
                     HostPressureCondition::MemoryAvailable {
@@ -34337,6 +34507,7 @@ mod tests {
             subscriber_count: 1,
         };
         let residency = CellResidency {
+            shared_memory_acquisitions: Vec::new(),
             holder: ResidencyHolder::Job {
                 job_id: "job".into(),
             },
@@ -38255,4 +38426,292 @@ mod storage_stop_wire_tests {
             CellOutcome::StorageFailure { evidence: None, .. }
         ));
     }
+}
+
+#[cfg(test)]
+mod shared_memory_protocol_tests {
+    use super::*;
+
+    fn observation(sequence: u64) -> SharedMemoryObservation {
+        SharedMemoryObservation {
+            account_uid: Some(1000),
+            sequence,
+            start_boot_ms: sequence * 5000,
+            end_boot_ms: sequence * 5000 + 10,
+            domain: HostMemoryDomain {
+                version: 1,
+                host_id_hash: "hash".into(),
+                boot_id: "boot".into(),
+                kind: "linux-host-memavailable".into(),
+                incarnation: "daemon".into(),
+            },
+            total_bytes: 128,
+            used_bytes: 100,
+            attributed_bytes: 80,
+            daemon_bytes: 1,
+            complete: true,
+            basis: "linux-private-anonymous-resident-v1".into(),
+            gap: None,
+            preceding: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_collector_replays_its_last_observations_oldest_first() {
+        let mut log = SharedMemoryCensusLog::new();
+        assert!(log.latest().is_none());
+        for sequence in 1..=5 {
+            log.publish(observation(sequence));
+        }
+        let latest = log.latest().unwrap();
+        assert_eq!(latest.sequence, 5);
+        let order: Vec<_> = latest.in_order().map(|o| o.sequence).collect();
+        assert_eq!(order, [3, 4, 5]);
+        assert!(latest.preceding.iter().all(|o| o.preceding.is_empty()));
+        // A republished frame does not nest its replay.
+        log.publish(latest.clone());
+        assert!(log
+            .latest()
+            .unwrap()
+            .preceding
+            .iter()
+            .all(|o| o.preceding.is_empty()));
+
+        let wire: SharedMemoryObservation =
+            serde_json::from_slice(&serde_json::to_vec(&latest).unwrap()).unwrap();
+        assert_eq!(wire, latest);
+        let mut legacy = serde_json::to_value(&latest).unwrap();
+        legacy.as_object_mut().unwrap().remove("preceding");
+        let legacy: SharedMemoryObservation = serde_json::from_value(legacy).unwrap();
+        assert_eq!(
+            legacy.in_order().map(|o| o.sequence).collect::<Vec<_>>(),
+            [5]
+        );
+
+        let malformed = |change: fn(&mut SharedMemoryObservation)| {
+            let mut frame = latest.clone();
+            change(&mut frame);
+            frame.in_order().map(|o| o.sequence).collect::<Vec<_>>()
+        };
+        assert_eq!(malformed(|f| f.preceding.reverse()), [5]);
+        assert_eq!(
+            malformed(|f| f.preceding[0].domain.incarnation = "other".into()),
+            [5]
+        );
+        assert_eq!(malformed(|f| f.preceding[1].account_uid = Some(1002)), [5]);
+        assert_eq!(malformed(|f| f.preceding.insert(0, observation(2))), [5]);
+        assert_eq!(
+            malformed(|f| f.preceding[0].preceding.push(observation(1))),
+            [5]
+        );
+    }
+
+    #[test]
+    fn shared_memory_is_optional_and_legacy_samples_stay_conservative() {
+        let legacy = serde_json::to_value(MachineSample::default()).unwrap();
+        assert!(legacy.get("sharedMemory").is_none());
+        let decoded: MachineSample = serde_json::from_value(legacy).unwrap();
+        assert!(decoded.shared_memory.is_none());
+        let sample = MachineSample {
+            shared_memory: Some(observation(1)),
+            ..MachineSample::default()
+        };
+        let encoded = serde_json::to_vec(&sample).unwrap();
+        let decoded: MachineSample = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded, sample);
+    }
+
+    #[test]
+    fn account_uid_is_optional_and_not_part_of_host_domain_identity() {
+        let first = observation(1);
+        let mut second = first.clone();
+        second.account_uid = Some(1002);
+        assert_eq!(first.domain, second.domain);
+        assert_ne!(first.account_uid, second.account_uid);
+        let mut legacy = serde_json::to_value(&first).unwrap();
+        legacy.as_object_mut().unwrap().remove("accountUid");
+        let decoded: SharedMemoryObservation = serde_json::from_value(legacy).unwrap();
+        assert!(decoded.account_uid.is_none());
+        assert_eq!(decoded.domain, first.domain);
+    }
+
+    #[test]
+    fn heartbeat_fallback_never_replaces_newer_shared_observation() {
+        let mut report = ExecutorSubstrateReport::default();
+        report.host.shared_memory = Some(observation(2));
+        let older = MachineSample {
+            shared_memory: Some(observation(1)),
+            ..MachineSample::default()
+        };
+        report.adopt_newer_readings(&older);
+        assert_eq!(report.host.shared_memory, Some(observation(2)));
+        let mut gap = observation(3);
+        gap.complete = false;
+        gap.gap = Some("permission denied".into());
+        let newer = MachineSample {
+            shared_memory: Some(gap.clone()),
+            ..MachineSample::default()
+        };
+        assert!(report.adopt_newer_readings(&newer));
+        assert_eq!(MachineSample::of_report(&report).shared_memory, Some(gap));
+        report.adopt_newer_readings(&MachineSample::default());
+        assert_eq!(report.host.shared_memory.as_ref().unwrap().sequence, 3);
+    }
+}
+
+/// Full-lifetime reservations, from the same pool snapshot as allocation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedMemoryCommitments {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settled_acquisitions: Vec<SharedMemoryAcquisition>,
+    #[serde(default)]
+    pub settlement_tracking_enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settled_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adopted_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement_journal_id: Option<String>,
+    #[serde(default)]
+    pub settlement_sequence: u64,
+    pub version: u32,
+    pub incarnation: String,
+    pub sequence: u64,
+    pub observed_at_unix_ms: u64,
+    pub complete: bool,
+    pub rows: Vec<SharedMemoryCommitment>,
+    pub gap: Option<String>,
+}
+
+/// Exact runner admission identity, independent of acquisition response delivery.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedMemoryAcquisition {
+    /// Empty legacy identities cannot certify a runner obligation.
+    #[serde(default)]
+    pub grant_id: String,
+    pub entry_id: String,
+    pub request_id: String,
+    pub attempt_id: String,
+}
+
+/// One physical obligation, not a queue candidate or sampled reservation credit.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedMemoryCommitment {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acquisitions: Vec<SharedMemoryAcquisition>,
+    pub key: String,
+    pub entry_id: Option<String>,
+    pub request_id: Option<String>,
+    pub attempt_id: Option<String>,
+    pub reservation_bytes: u64,
+    pub actual_bytes: Option<u64>,
+    pub actual_measured_at_unix_ms: Option<u64>,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<LiveUsageSubject>,
+}
+
+#[cfg(test)]
+mod shared_commitment_protocol_tests {
+    use super::*;
+
+    #[test]
+    fn acquisition_lineage_is_additive_and_exact() {
+        let legacy = serde_json::json!({"key":"physical", "entryId":null, "requestId":null, "attemptId":null, "reservationBytes":1, "actualBytes":null, "actualMeasuredAtUnixMs":null, "kind":"residency"});
+        let mut row: SharedMemoryCommitment = serde_json::from_value(legacy).unwrap();
+        assert!(row.acquisitions.is_empty());
+        let legacy: SharedMemoryAcquisition = serde_json::from_value(
+            serde_json::json!({"entryId":"entry", "requestId":"request", "attemptId":"attempt"}),
+        )
+        .unwrap();
+        assert!(legacy.grant_id.is_empty());
+        row.acquisitions.push(SharedMemoryAcquisition {
+            grant_id: "immutable-grant".into(),
+            entry_id: "entry".into(),
+            request_id: "request".into(),
+            attempt_id: "attempt".into(),
+        });
+        let decoded: SharedMemoryCommitment =
+            serde_json::from_value(serde_json::to_value(&row).unwrap()).unwrap();
+        assert_eq!(decoded, row);
+    }
+
+    #[test]
+    fn waiting_controls_are_optional_and_roundtrip_without_new_variants() {
+        let legacy = ExecutorMessage::WaitingRequests {
+            request_ids: Vec::new(),
+            shared_memory_ack: None,
+            shared_memory_tracking: None,
+        };
+        let encoded = serde_json::to_value(&legacy).unwrap();
+        let decoded: ExecutorMessage = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, legacy);
+        let controlled = ExecutorMessage::WaitingRequests {
+            request_ids: vec!["request".into()],
+            shared_memory_ack: Some(SharedMemorySettlementAck {
+                boot_id: "boot".into(),
+                journal_id: "journal".into(),
+                through_sequence: 7,
+            }),
+            shared_memory_tracking: Some(true),
+        };
+        let encoded = serde_json::to_vec(&controlled).unwrap();
+        let decoded: ExecutorMessage = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded, controlled);
+    }
+
+    #[test]
+    fn inventory_is_optional_on_legacy_reports_and_roundtrips_complete_rows() {
+        let legacy = serde_json::to_value(ExecutorSubstrateReport::default()).unwrap();
+        assert!(legacy.get("sharedMemoryCommitments").is_none());
+        let decoded: ExecutorSubstrateReport = serde_json::from_value(legacy).unwrap();
+        assert!(decoded.shared_memory_commitments.is_none());
+        let inventory = SharedMemoryCommitments {
+            settled_acquisitions: Vec::new(),
+            settlement_tracking_enabled: false,
+            settled_keys: Vec::new(),
+            adopted_keys: Vec::new(),
+            settlement_journal_id: None,
+            settlement_sequence: 0,
+            version: 1,
+            incarnation: "daemon".into(),
+            sequence: 2,
+            observed_at_unix_ms: 10,
+            complete: true,
+            rows: vec![SharedMemoryCommitment {
+                acquisitions: Vec::new(),
+                key: "physical-attempt".into(),
+                entry_id: Some("entry".into()),
+                request_id: Some("request".into()),
+                attempt_id: Some("attempt".into()),
+                reservation_bytes: 100,
+                actual_bytes: Some(200),
+                actual_measured_at_unix_ms: Some(9),
+                kind: "running".into(),
+                subject: Some(LiveUsageSubject::Command {
+                    request_id: "request".into(),
+                    attempt_id: "attempt".into(),
+                }),
+            }],
+            gap: None,
+        };
+        let report = ExecutorSubstrateReport {
+            shared_memory_commitments: Some(inventory.clone()),
+            ..Default::default()
+        };
+        let encoded = serde_json::to_vec(&report).unwrap();
+        let decoded: ExecutorSubstrateReport = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded.shared_memory_commitments, Some(inventory));
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedMemorySettlementAck {
+    pub boot_id: String,
+    pub journal_id: String,
+    pub through_sequence: u64,
 }

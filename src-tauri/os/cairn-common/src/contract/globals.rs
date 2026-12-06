@@ -267,11 +267,12 @@ pub(crate) const EXECUTORS_CONTRACT: ResourceContract =
                 mode: ChangeMode::Patch,
                 required: &[],
                 optional: &[
+                    KeySpec::new("hostMemoryGroups", KeyType::Object, "supply alone: replaces persisted groups {key:{memberExecutorIds:[stable enrolled executor IDs],thisRunnerIsAdmissionAuthority:true}}; key matches ^[a-z][a-z0-9-]{0,62}$, at least two distinct members, no overlap; confirm common host-level memory source and sole runner admission authority first; {} clears groups; changes reset warm-up; enrollment removal requires explicit group reconfiguration"),
                     KeySpec::new("regenerateExecutorListenerCertificate", KeyType::Bool, "stage a new certificate and wait for every enrolled machine"),
                     KeySpec::new("forceListenerRotationCutover", KeyType::Bool, "promote despite unacknowledged machines"),
                     KeySpec::new("confirm", KeyType::Bool, "required for force cutover when machines would be stranded"),
                 ],
-                label: "rotate the executor listener certificate",
+                label: "configure host-memory groups or rotate the executor listener certificate",
                 example: r#"regenerate: write({changes:[{target:"cairn://executors",mode:"patch",payload:{regenerateExecutorListenerCertificate:true}}]}); force after naming casualties: write({changes:[{target:"cairn://executors",mode:"patch",payload:{forceListenerRotationCutover:true,confirm:true}}]})"#,
             },
         ],

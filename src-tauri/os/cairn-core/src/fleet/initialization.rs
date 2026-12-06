@@ -29,6 +29,7 @@ fn load(
             Ok(config.clone())
         },
         |config| {
+            fleet.hydrate_host_memory_groups(config.host_memory_groups.clone());
             fleet.hydrate_machine_roles(config.role_executor_ids());
             fleet.hydrate_publisher_hosts(config.publisher_hosts());
             fleet.publish_drain_projection(config);

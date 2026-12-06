@@ -141,6 +141,8 @@ pub(super) struct SelectedExecutor {
 /// complete account of how it was chosen.
 #[derive(Debug)]
 pub(super) struct Placement {
+    /// Exact runner-local obligation, retained independently of queue retries.
+    pub(super) shared_charge_id: Option<u64>,
     pub(super) selected: SelectedExecutor,
     pub(super) reservation: Option<resource_profiles::ResolvedResourceProfile>,
     pub(super) decision: PlacementDecision,
@@ -815,6 +817,7 @@ impl Fleet {
         selected: &SelectedExecutor,
         decision: &mut PlacementDecision,
         headroom: Option<cairn_common::executor_protocol::HeadroomAuthorization>,
+        shared_charge_id: Option<u64>,
     ) -> OfferAnswer {
         let executor_name = self
             .executor_public_name(&selected.executor_id)
@@ -846,9 +849,16 @@ impl Fleet {
                     .and_then(|estimate| estimate.upper_duration_ms),
             )
         });
-        let summary = summary.map(|mut summary| {
+        let grant_id = shared_charge_id.and_then(|id| {
+            self.shared_memory_grant_id(id, entry_id, &selected.executor_id, selected.generation)
+        });
+        let summary = summary.and_then(|mut summary| {
+            if shared_charge_id.is_some() && grant_id.is_none() {
+                return None;
+            }
             summary.headroom = headroom;
-            summary
+            summary.shared_memory_grant_id = grant_id;
+            Some(summary)
         });
         let reserving = summary
             .as_ref()
@@ -2195,7 +2205,7 @@ pub(super) fn process_fit(
     judge_process_evidence(
         evidence,
         entry.health.machine.memory.value()?.total_bytes,
-        entry.health.memory_record.standing_bytes,
+        effective_standing_bytes(entry, super::host_memory::elapsed_ms()),
         entry.advertisement.capabilities.memory_budget_bytes,
         executor_memory_bound(entry),
         &format!(
@@ -2309,7 +2319,7 @@ pub(super) fn judge_process_fit(
 /// free (cairn/6994). A 15.4 GiB machine whose executor is bound at 11.25 GiB
 /// cannot finish a 21.6 GiB rustc, and saying 13 GiB would admit one that
 /// cannot fit there and is killed.
-pub(super) fn single_process_capacity(
+pub fn single_process_capacity(
     total_bytes: u64,
     standing_bytes: Option<u64>,
     memory_budget_bytes: Option<u64>,
@@ -2349,12 +2359,21 @@ pub(super) fn executor_bound_rejection(
     })
 }
 
-/// [`single_process_capacity`] for a connected machine, `None` while its
-/// total is unread.
+/// A warmed runner projection or the untouched account-local record.
+pub(super) fn effective_standing_bytes(entry: &ExecutorConnectionState, now: u64) -> Option<u64> {
+    entry
+        .host_memory_history
+        .lock()
+        .unwrap()
+        .projection(&entry.identity.executor_id, now)
+        .and_then(|projection| projection.standing_bytes)
+        .or(entry.health.memory_record.standing_bytes)
+}
+
 pub(super) fn entry_process_capacity(entry: &ExecutorConnectionState) -> Option<u64> {
     Some(single_process_capacity(
         entry.health.machine.memory.value()?.total_bytes,
-        entry.health.memory_record.standing_bytes,
+        effective_standing_bytes(entry, super::host_memory::elapsed_ms()),
         entry.advertisement.capabilities.memory_budget_bytes,
         executor_memory_bound(entry),
     ))
@@ -3233,7 +3252,8 @@ impl ReservationPlan {
             // about how fast any particular host is.
             //
             // Whether one process fits is the machine's size, which no
-            // caller's statement changes.
+            // caller's statement changes, and what the work was measured to
+            // hold is charged whatever it states.
             let process_evidence = self.process_evidence(&context).await;
             let mut reservation = self.stated.clone();
             if let Some(units) = self.declared_concurrency {
@@ -3242,7 +3262,7 @@ impl ReservationPlan {
             if compile {
                 reservation.concurrency_units = reservation.concurrency_units.max(slot_width);
             }
-            return resource_profiles::ResolvedResourceProfile {
+            let mut resolved = resource_profiles::ResolvedResourceProfile {
                 reservation,
                 learned_estimate: request.learned_estimate.clone(),
                 rationale: resource_profiles::declared_rationale(&context, self.stated.clone()),
@@ -3252,6 +3272,8 @@ impl ReservationPlan {
                 memory_fit: resource_profiles::MemoryFit::Unknown,
                 process_evidence,
             };
+            resolved.stamp_measured_peak(capabilities.memory_budget_bytes, slot_width);
+            return resolved;
         }
         // Whether the caller declared concurrency is decided here, before the
         // learned lookup, because the two answers must both survive onto the

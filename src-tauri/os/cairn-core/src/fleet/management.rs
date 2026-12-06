@@ -2250,6 +2250,17 @@ impl BuildRootOutcome {
     }
 }
 
+/// Change explicit shared-host membership and publish it in disk order.
+pub fn set_host_memory_groups(
+    orch: &Orchestrator,
+    groups: std::collections::BTreeMap<String, cairn_config::fleet::HostMemoryGroup>,
+) -> Result<(), String> {
+    crate::config::settings::set_host_memory_groups(&orch.config_dir, groups, |config| {
+        orch.fleet
+            .hydrate_host_memory_groups(config.host_memory_groups.clone());
+    })
+}
+
 /// Change the fleet settings as one serialized step: read the current block,
 /// apply `mutate`, write it, and have placement adopt the roles it now holds
 /// before any other fleet write can run.

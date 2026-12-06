@@ -253,6 +253,7 @@ mod tests {
         };
         let report = ExecutorSubstrateReport::default();
         ExecutorInspection {
+            shared_host_memory: None,
             reach_history: None,
             drain_state: Default::default(),
             name: name.to_string(),

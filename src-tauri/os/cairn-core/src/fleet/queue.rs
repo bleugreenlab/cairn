@@ -441,6 +441,7 @@ impl QueueEntry {
             "an offer describes an attempt of this entry"
         );
         OfferSummary {
+            shared_memory_grant_id: None,
             request_id: attempt.request_id.clone(),
             attempt_id: attempt.attempt_id.clone(),
             project_id: attempt.project_id.clone(),

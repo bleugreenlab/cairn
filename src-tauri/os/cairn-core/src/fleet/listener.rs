@@ -424,8 +424,13 @@ impl Fleet {
                 .store(true, std::sync::atomic::Ordering::Release);
         }
         let advertised_scratches = advertisement.node_scratches.clone();
+        self.host_memory_history
+            .lock()
+            .unwrap()
+            .invalidate_member(&executor_id, "executor link attached or replaced");
         let mut connection = ExecutorConnectionState {
             identity,
+            host_memory_history: self.host_memory_history.clone(),
             advertisement: Arc::new(advertisement),
             warm_roots: Arc::new(warm_roots::WarmRootSet::from_inventory(warm_roots)),
             warm_roots_resync_requested: false,
@@ -675,6 +680,10 @@ impl Fleet {
                 .is_some_and(|entry| entry.generation == generation)
             {
                 connections.remove(executor_id);
+                self.host_memory_history
+                    .lock()
+                    .unwrap()
+                    .invalidate_member(executor_id, "configured member disconnected");
                 true
             } else {
                 false

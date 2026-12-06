@@ -591,6 +591,7 @@ fn terminal_cell(
         last_affinity_key: None,
         preparation_fingerprint: None,
         residency: Some(CellResidency {
+            shared_memory_acquisitions: Vec::new(),
             holder: ResidencyHolder::Job { job_id: job.into() },
             repository: RepositoryLocator::ExistingCheckout {
                 project_id: "p".into(),

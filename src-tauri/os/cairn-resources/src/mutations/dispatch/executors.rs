@@ -277,6 +277,43 @@ pub(super) async fn dispatch(
             }
         }
         (CairnResource::Executors, ChangeMode::Patch) => {
+            if let Some(groups) = item
+                .payload
+                .as_ref()
+                .and_then(|p| p.get("hostMemoryGroups"))
+            {
+                if item
+                    .payload
+                    .as_ref()
+                    .and_then(|p| p.as_object())
+                    .is_none_or(|p| p.len() != 1)
+                {
+                    return Err(build_failure(
+                        index,
+                        item,
+                        "hostMemoryGroups must be supplied alone",
+                    ));
+                }
+                let groups = serde_json::from_value::<
+                    std::collections::BTreeMap<String, cairn_config::fleet::HostMemoryGroup>,
+                >(groups.clone())
+                .map_err(|error| {
+                    build_failure(index, item, format!("invalid hostMemoryGroups: {error}"))
+                })?;
+                if dry_run {
+                    let mut config =
+                        cairn_core::config::settings::read_fleet_strict(&orch.config_dir)
+                            .map_err(|error| build_failure(index, item, error))?;
+                    config.host_memory_groups = groups;
+                    config
+                        .validate()
+                        .map_err(|error| build_failure(index, item, error))?;
+                    return Ok(Some("Would replace explicit host-memory groups; changed membership requires reconciliation warm-up".into()));
+                }
+                management::set_host_memory_groups(orch, groups)
+                    .map_err(|error| build_failure(index, item, error))?;
+                return Ok(Some("Replaced explicit host-memory groups; changed membership requires reconciliation warm-up".into()));
+            }
             let request: ListenerRotationRequest = serde_json::from_value(
                 item.payload
                     .clone()
@@ -971,5 +1008,61 @@ mod machine_service_door_tests {
         }
         write(&orch, &run_id, &item).await.unwrap_err();
         assert!(held(&orch).is_none());
+    }
+}
+
+#[cfg(test)]
+mod host_memory_group_tests {
+    use super::super::issue_mutation_tests::change_item;
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn host_memory_group_collection_patch_validates_before_writing() {
+        let orch = crate::test_support::seeded_orchestrator().await;
+        let callback: McpCallbackRequest = serde_json::from_value(json!({
+            "cwd":"/tmp", "tool":"change", "payload":{}
+        }))
+        .unwrap();
+        let path = cairn_core::config::settings::get_settings_path(&orch.config_dir);
+        let before = std::fs::read(&path).ok();
+        for payload in [
+            json!({"hostMemoryGroups":null}),
+            json!({"hostMemoryGroups":{}, "confirm":true}),
+            json!({"hostMemoryGroups":{"shared":{"memberExecutorIds":["missing-a","missing-b"],"thisRunnerIsAdmissionAuthority":true}}}),
+        ] {
+            let item = change_item("cairn://executors", ChangeMode::Patch, Some(payload));
+            assert!(
+                dispatch(&orch, &callback, 0, &item, true, &CairnResource::Executors)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(std::fs::read(&path).ok(), before);
+        }
+        let item = change_item(
+            "cairn://executors",
+            ChangeMode::Patch,
+            Some(json!({"hostMemoryGroups":{}})),
+        );
+        assert!(
+            dispatch(&orch, &callback, 0, &item, true, &CairnResource::Executors)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            std::fs::read(&path).ok(),
+            before,
+            "preview must not initialize or rewrite settings"
+        );
+        dispatch(&orch, &callback, 0, &item, false, &CairnResource::Executors)
+            .await
+            .unwrap();
+        assert!(
+            cairn_core::config::settings::read_fleet_strict(&orch.config_dir)
+                .unwrap()
+                .host_memory_groups
+                .is_empty()
+        );
     }
 }

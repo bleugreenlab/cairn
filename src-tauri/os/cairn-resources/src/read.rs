@@ -4443,6 +4443,9 @@ async fn executors_fleet_page(orch: &Orchestrator, params: &[QueryParam]) -> Str
                     "\n## Session admission\n\nUnavailable: could not read the admission queue ({error}).\n"
                 )),
             }
+            rendered.push_str(&crate::executors::render_host_memory_groups(
+                &orch.config_dir,
+            ));
             let listener = orch.fleet.executor_listener();
             rendered.push_str(&crate::executors::render_listener_identity(
                 listener.as_ref(),

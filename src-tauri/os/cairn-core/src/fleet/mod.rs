@@ -127,6 +127,7 @@ use cairn_platform::stack::off_frame;
 mod colocated;
 mod dispatch;
 mod health;
+mod host_memory;
 mod listener;
 mod relay_authority;
 mod requirements;
@@ -195,6 +196,7 @@ use residency_routes::{HomePrices, WithdrawnHome, ENVIRONMENT_LEASE_GRACE_MS};
 #[cfg(test)]
 use residency_routes::{MaterializationReadCandidate, HOME_WITHDRAWAL_MS};
 pub use selection::publisher_ineligibility;
+pub use selection::single_process_capacity;
 #[cfg(test)]
 use selection::{
     account_from_journal, aggregate_batch_learned_estimates, clamp_declared_concurrency,
@@ -1264,6 +1266,7 @@ pub struct Fleet {
     /// keeps the machine's history: the ring is the runner's account of the
     /// machine, not the link's.
     load_rings: Arc<Mutex<HashMap<String, load::LoadRing>>>,
+    host_memory_history: Arc<Mutex<host_memory::History>>,
     disconnect_origins: Arc<Mutex<HashMap<(String, u64), ExecutorDisconnectOrigin>>>,
     /// Woken when a machine attaches or its link ends, for what waits for a
     /// machine to be present (enrollment, a named executor, a residency
@@ -1886,6 +1889,7 @@ fn note_slow_section(section: &str, caller: &std::panic::Location<'_>, elapsed: 
 #[derive(Clone)]
 struct ExecutorConnectionState {
     identity: ExecutorIdentity,
+    host_memory_history: Arc<Mutex<host_memory::History>>,
     /// Shared for the reason `snapshot` is: every placement pass copies the
     /// connection table, and each copy would otherwise clone every machine's
     /// capabilities and scratch replicas.

@@ -52,6 +52,9 @@
 //! assigned (a link gone stale, a pipe floor), which costs one call per
 //! assignment rather than one per waiting entry.
 
+#[path = "dispatcher/shared_room.rs"]
+pub(crate) mod shared_room;
+
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -201,6 +204,8 @@ pub(crate) struct Assignment {
     /// machine judges an authorized offer's precedence over its protected
     /// hold by it, and keeps the entry's hold standing if it refuses.
     pub(crate) authorized: bool,
+    /// Runner-local lifetime obligation; never sent as wire vocabulary.
+    pub(crate) shared_charge_id: Option<u64>,
 }
 
 /// What a mutator decided, for the caller to carry out.
@@ -439,6 +444,8 @@ pub(crate) struct Dispatcher {
     /// machine it may run on announces new figures.
     entitled: HashSet<EntryId>,
     work: Work,
+    /// Guarded by the same mutex as matching and assignment.
+    pub(crate) shared_memory: shared_room::SharedRoomLedger,
 }
 
 /// What is left of `room` for other work once `need` is placed there: free
@@ -1399,6 +1406,14 @@ impl Dispatcher {
     /// until new figures count it. The claim is the machine running work
     /// under these figures, so the refusals before it no longer run on.
     fn keep_claimed(&mut self, entry_id: &str, standing: Standing) {
+        if let Standing::Assigned {
+            executor_id,
+            generation,
+        } = &standing
+        {
+            self.shared_memory
+                .mark_granted(entry_id, executor_id, *generation);
+        }
         let Standing::Assigned {
             executor_id,
             generation,
@@ -1782,7 +1797,27 @@ impl Dispatcher {
             Some((_, hold_need)) => Precedence::Passes(hold_need),
             None => Precedence::Behind,
         };
-        fits_offer(left, need, precedence)
+        fits_offer(left, need, precedence)?;
+        if self.shared_memory.can_offer(
+            &entry.waiting.entry_id,
+            executor_id,
+            self.machines.get(executor_id).map_or(0, |m| m.generation),
+            need.budget_memory_bytes,
+            need.memory_bytes,
+            need.interactive && !need.compile,
+            now_unix_ms,
+        ) {
+            return Ok(());
+        }
+        Err(RoomShort::Closed(
+            cairn_common::executor_protocol::RoomClosure {
+                scope: cairn_common::executor_protocol::RoomScope::Everything,
+                reason: cairn_common::executor_protocol::DeclineReason::Capacity,
+                detail: Some(self.shared_memory.hold_detail(executor_id, now_unix_ms)),
+                disk: None,
+                conditions: Vec::new(),
+            },
+        ))
     }
 
     /// Match one waiting entry against every room it may use, and when none
@@ -1814,7 +1849,17 @@ impl Dispatcher {
         );
         let mut fitting: Vec<Fitting> = Vec::new();
         for (executor_id, candidate) in &entry.waiting.candidates {
-            if candidate.away {
+            if candidate.away
+                || !self.shared_memory.can_offer(
+                    entry_id,
+                    executor_id,
+                    self.machines.get(executor_id).map_or(0, |m| m.generation),
+                    candidate.need.budget_memory_bytes,
+                    candidate.need.memory_bytes,
+                    candidate.need.interactive && !candidate.need.compile,
+                    now_unix_ms,
+                )
+            {
                 continue;
             }
             let Some(machine) = self.machines.get(executor_id) else {
@@ -1955,7 +2000,17 @@ impl Dispatcher {
             });
         let mut choices: Vec<HoldChoice> = Vec::new();
         for (executor_id, candidate) in &entry.waiting.candidates {
-            if candidate.away {
+            if candidate.away
+                || !self.shared_memory.can_offer(
+                    entry_id,
+                    executor_id,
+                    self.machines.get(executor_id).map_or(0, |m| m.generation),
+                    candidate.need.budget_memory_bytes,
+                    candidate.need.memory_bytes,
+                    candidate.need.interactive && !candidate.need.compile,
+                    now_unix_ms,
+                )
+            {
                 continue;
             }
             let Some(machine) = self.machines.get(executor_id) else {
@@ -2035,6 +2090,18 @@ impl Dispatcher {
         now_unix_ms: u64,
     ) -> Effects {
         let mut effects = Effects::default();
+        let Ok(shared_charge_id) = self.shared_memory.charge_offer(
+            entry_id,
+            executor_id,
+            generation,
+            need.budget_memory_bytes,
+            need.memory_bytes,
+            need.interactive && !need.compile,
+            reserve,
+            now_unix_ms,
+        ) else {
+            return effects;
+        };
         let share = if reserve {
             None
         } else {
@@ -2088,6 +2155,7 @@ impl Dispatcher {
             seq,
             reserve,
             authorized,
+            shared_charge_id,
         });
         effects
     }
@@ -2206,6 +2274,15 @@ impl Dispatcher {
                     continue;
                 };
                 if candidate.away
+                    || !self.shared_memory.can_offer(
+                        entry_id,
+                        executor_id,
+                        self.machines[executor_id].generation,
+                        candidate.need.budget_memory_bytes,
+                        candidate.need.memory_bytes,
+                        candidate.need.interactive && !candidate.need.compile,
+                        now_unix_ms,
+                    )
                     || entry.refused_under(executor_id, announced.figures_seq)
                     || entry.turned_away_under(executor_id, announced.figures_seq)
                     || self.blocker(entry, executor_id, now_unix_ms).is_some()
@@ -2247,6 +2324,100 @@ mod tests {
 
     const GIB: u64 = 1 << 30;
     const HOUR: u64 = 3_600_000;
+
+    fn grouped_dispatcher() -> Dispatcher {
+        let mut d = Dispatcher::default();
+        d.shared_memory
+            .configure(std::collections::BTreeMap::from([(
+                "host".into(),
+                BTreeSet::from(["a".into(), "b".into()]),
+            )]))
+            .unwrap();
+        d.shared_memory.recover("host");
+        d.shared_memory.refresh(
+            "host",
+            shared_room::SharedBudget {
+                ceiling_bytes: 64 * GIB,
+                unmatched_owned_bytes: 0,
+                valid_until_unix_ms: HOUR,
+            },
+        );
+        for id in ["a", "b"] {
+            d.attach(id, 1);
+            d.set_room(id, 1, 1, room(32, 128), 0, &mut yes());
+        }
+        d
+    }
+
+    #[test]
+    fn shared_sibling_offers_keep_debt_through_claim_new_room_and_disconnect() {
+        for (first, second) in [("a", "b"), ("b", "a")] {
+            let mut d = grouped_dispatcher();
+            let offered = d.enqueue(waiting(0, &[first], &need(1, 40)), 0, &mut yes());
+            let debt = offered.assigned[0].shared_charge_id.unwrap();
+            assert!(d
+                .enqueue(waiting(1, &[second], &need(1, 40)), 0, &mut yes())
+                .assigned
+                .is_empty());
+            let short = d.shortfall("e1", second, 0).unwrap().unwrap_err();
+            assert!(matches!(short, RoomShort::Closed(closure)
+                if closure.detail.as_deref().is_some_and(|text| text.contains("shared-host group host"))));
+            d.claimed("e0", first);
+            assert!(d
+                .set_room(first, 1, 2, room(32, 127), 1, &mut yes())
+                .assigned
+                .is_empty());
+            d.detach(first, 1, 2, &mut yes());
+            assert!(d.rewalk(second, 2, &mut yes()).assigned.is_empty());
+            assert!(d.shared_memory.resolve(debt)); // matching definitive completion
+            assert_eq!(offered_ids(&d.rewalk(second, 3, &mut yes())), ["e1"]);
+        }
+    }
+
+    fn offered_ids(effects: &Effects) -> Vec<&str> {
+        effects
+            .assigned
+            .iter()
+            .map(|a| a.entry_id.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn shared_requeue_and_cancel_keep_uncertain_offer_until_matching_end() {
+        let mut d = grouped_dispatcher();
+        let first = d.enqueue(waiting(0, &["a"], &need(1, 40)), 0, &mut yes());
+        let debt = first.assigned[0].shared_charge_id.unwrap();
+        assert!(d.requeue("e0", 1, &mut yes()).assigned.is_empty());
+        assert!(d.withdraw("e0", 2, &mut yes()).assigned.is_empty());
+        assert!(d
+            .enqueue(waiting(1, &["b"], &need(1, 40)), 2, &mut yes())
+            .assigned
+            .is_empty());
+        assert!(d.shared_memory.obligations().any(|o| o.id == debt));
+        d.shared_memory.resolve(debt); // definitive no-grant/exit evidence
+        assert_eq!(offered_ids(&d.rewalk("b", 3, &mut yes())), ["e1"]);
+    }
+
+    #[test]
+    fn shared_budget_does_not_propagate_sibling_compile_closures() {
+        use cairn_common::executor_protocol::{DeclineReason, RoomClosure, RoomScope};
+        for braked in ["a", "b"] {
+            let mut d = grouped_dispatcher();
+            let mut closed = room(32, 128);
+            closed.closures.push(RoomClosure {
+                scope: RoomScope::NonInteractiveCompile,
+                reason: DeclineReason::Pressure,
+                detail: None,
+                disk: None,
+                conditions: Vec::new(),
+            });
+            d.set_room(braked, 1, 2, closed, 0, &mut yes());
+            let mut compile = need(1, 8);
+            compile.compile = true;
+            let assigned = d.enqueue(waiting(0, &["b"], &compile), 0, &mut yes());
+            assert_eq!(assigned.assigned.is_empty(), braked == "b");
+        }
+    }
 
     fn room(cores: u64, memory_gib: u64) -> AnnouncedRoom {
         AnnouncedRoom {

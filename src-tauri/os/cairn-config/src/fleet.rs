@@ -189,9 +189,22 @@ pub fn built_in_placement_profiles() -> BTreeMap<String, PlacementProfile> {
     .collect()
 }
 
+/// Operator-confirmed shared memory domain, referencing enrolled stable IDs.
+/// Telemetry must corroborate this declaration before accounting grants relief.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostMemoryGroup {
+    pub member_executor_ids: Vec<String>,
+    /// Explicit acknowledgement that no other runner admits work to this group.
+    pub this_runner_is_admission_authority: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct FleetConfig {
+    /// Explicit shared-host membership; disconnects never shrink this set.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub host_memory_groups: BTreeMap<String, HostMemoryGroup>,
     #[serde(default = "default_active_placement_profile")]
     pub active_placement_profile: String,
     /// Operator-authored profiles only. Code-owned built-ins are merged through
@@ -950,6 +963,7 @@ impl FleetConfig {
         executor_id: &str,
         principal: &cairn_common::identity::PrincipalRef,
     ) -> Result<FrozenRemoval, String> {
+        self.refuse_grouped_member_removal(executor_id)?;
         let enrollment = self
             .remote_executors
             .get(executor_id)
@@ -980,6 +994,7 @@ impl FleetConfig {
             };
         }
         let frozen = &application.frozen;
+        self.refuse_grouped_member_removal(&frozen.executor_id)?;
         let enrollment = self
             .remote_executors
             .get(&frozen.executor_id)
@@ -1004,6 +1019,7 @@ impl FleetConfig {
     /// Remove non-drain facts only after exact drain cleanup has committed in
     /// the same serialized mutation. Retained counters and receipts survive.
     pub fn forget_machine(&mut self, executor_id: &str) -> Result<(), String> {
+        self.refuse_grouped_member_removal(executor_id)?;
         if self.is_machine_drained(executor_id) {
             return Err("machine has standing owned drains; checked removal is required".into());
         }
@@ -1247,7 +1263,55 @@ impl FleetConfig {
         self.capacity_wait_horizon_seconds.saturating_mul(1_000)
     }
 
+    /// Validate explicit membership without inferring identity from host names.
+    pub fn validate_host_memory_groups(&self) -> Result<(), String> {
+        let mut members = HashSet::new();
+        for (key, group) in &self.host_memory_groups {
+            if !is_machine_service_segment(key) {
+                return Err(format!(
+                    "invalid host-memory group key {key:?}: expected ^[a-z][a-z0-9-]{{0,62}}$"
+                ));
+            }
+            if !group.this_runner_is_admission_authority {
+                return Err(format!(
+                    "host-memory group {key} requires thisRunnerIsAdmissionAuthority: true"
+                ));
+            }
+            if group.member_executor_ids.len() < 2 {
+                return Err(format!(
+                    "host-memory group {key} requires at least two enrolled members"
+                ));
+            }
+            for id in &group.member_executor_ids {
+                if !self.remote_executors.contains_key(id) {
+                    return Err(format!(
+                        "host-memory group {key} names unknown enrolled executor ID {id}"
+                    ));
+                }
+                if !members.insert(id) {
+                    return Err(format!(
+                        "host-memory group {key} repeats or overlaps executor ID {id}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Membership must change explicitly before enrollment teardown.
+    fn refuse_grouped_member_removal(&self, executor_id: &str) -> Result<(), String> {
+        if let Some((key, _)) = self
+            .host_memory_groups
+            .iter()
+            .find(|(_, group)| group.member_executor_ids.iter().any(|id| id == executor_id))
+        {
+            return Err(format!("executor {executor_id} belongs to host-memory group {key}; explicitly reconfigure or remove the group before removing its enrollment"));
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_host_memory_groups()?;
         self.drains.validate()?;
         self.cpu_admission
             .validate(cairn_common::executor_protocol::StallGauge::Cpu(
@@ -1323,6 +1387,7 @@ impl FleetConfig {
 impl Default for FleetConfig {
     fn default() -> Self {
         Self {
+            host_memory_groups: BTreeMap::new(),
             active_placement_profile: default_active_placement_profile(),
             placement_profiles: BTreeMap::new(),
             capacity_wait_horizon_seconds: default_capacity_wait_horizon_seconds(),
@@ -1372,6 +1437,110 @@ fn default_timeout_seconds() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(super) fn host_memory_fixture() -> FleetConfig {
+        let mut config = FleetConfig::default();
+        for id in ["account-a", "account-b", "account-c"] {
+            let remote = serde_json::from_value(serde_json::json!({
+                "host": "host.example", "sshUser": id,
+                "binaryPath": "/opt/cairn-exec", "cairnHome": "/home/account/.cairn",
+                "executorId": id, "deviceId": format!("{id}-device"),
+                "displayName": id, "projectIds": []
+            }))
+            .unwrap();
+            config.remote_executors.insert(id.into(), remote);
+        }
+        config.host_memory_groups.insert(
+            "shared-host".into(),
+            HostMemoryGroup {
+                member_executor_ids: vec!["account-a".into(), "account-b".into()],
+                this_runner_is_admission_authority: true,
+            },
+        );
+        config
+    }
+
+    #[test]
+    fn host_memory_groups_validate_explicit_enrolled_membership() {
+        let valid = host_memory_fixture();
+        valid.validate().unwrap();
+        let mut bad = valid.clone();
+        bad.host_memory_groups
+            .get_mut("shared-host")
+            .unwrap()
+            .this_runner_is_admission_authority = false;
+        assert!(bad.validate().unwrap_err().contains("AdmissionAuthority"));
+        for ids in [
+            vec![],
+            vec!["account-a"],
+            vec!["account-a", "account-a"],
+            vec!["account-a", "display-name"],
+            vec!["account-a", "colocated"],
+        ] {
+            let mut bad = valid.clone();
+            bad.host_memory_groups
+                .get_mut("shared-host")
+                .unwrap()
+                .member_executor_ids = ids.into_iter().map(String::from).collect();
+            assert!(bad.validate().is_err());
+        }
+        let mut bad = valid.clone();
+        bad.host_memory_groups.insert(
+            "other-host".into(),
+            HostMemoryGroup {
+                member_executor_ids: vec!["account-b".into(), "account-c".into()],
+                this_runner_is_admission_authority: true,
+            },
+        );
+        assert!(bad.validate().unwrap_err().contains("overlaps"));
+        for key in [
+            "",
+            " shared",
+            "UPPER",
+            "host/name",
+            "host.name",
+            &"a".repeat(64),
+        ] {
+            let mut bad = valid.clone();
+            let group = bad.host_memory_groups.remove("shared-host").unwrap();
+            bad.host_memory_groups.insert(key.into(), group);
+            assert!(bad.validate().is_err(), "{key:?}");
+        }
+        assert!(
+            serde_json::from_value::<HostMemoryGroup>(serde_json::json!({
+                "memberExecutorIds": ["account-a", "account-b"]
+            }))
+            .is_err(),
+            "authority must be explicitly acknowledged"
+        );
+    }
+
+    #[test]
+    fn host_memory_groups_roundtrip_legacy_defaults_and_refuse_implicit_removal() {
+        let legacy: FleetConfig = serde_yaml::from_str("{}").unwrap();
+        assert!(legacy.host_memory_groups.is_empty());
+        assert!(!serde_yaml::to_string(&legacy)
+            .unwrap()
+            .contains("hostMemoryGroups"));
+        let mut config = host_memory_fixture();
+        let encoded = serde_yaml::to_string(&config).unwrap();
+        assert_eq!(
+            serde_yaml::from_str::<FleetConfig>(&encoded).unwrap(),
+            config
+        );
+        assert!(config
+            .forget_machine("account-a")
+            .unwrap_err()
+            .contains("explicitly"));
+        config.remote_executors.remove("account-a");
+        assert!(config.validate().unwrap_err().contains("unknown enrolled"));
+        assert_eq!(
+            config.host_memory_groups["shared-host"]
+                .member_executor_ids
+                .len(),
+            2
+        );
+    }
 
     #[test]
     fn machine_roles_are_keyed_like_drains_and_general_is_absence() {

@@ -1257,6 +1257,7 @@ impl Fleet {
                 selected,
                 mut decision,
                 headroom,
+                shared_charge_id,
                 ..
             } = match self
                 .await_assignment(
@@ -1277,6 +1278,8 @@ impl Fleet {
                     )
                 }
             };
+            let mut shared_grant =
+                super::assignments::PendingSharedGrant::new(self, shared_charge_id);
             // Each attempt starts from the submitted coordinate. A remote
             // decline must not erase a colocated path for the next candidate.
             let mut acquisition = original.clone();
@@ -1314,6 +1317,7 @@ impl Fleet {
                     &selected,
                     &mut decision,
                     headroom,
+                    shared_charge_id,
                 )
                 .await
             {
@@ -1467,6 +1471,7 @@ impl Fleet {
                     None,
                 );
             }
+            shared_grant.delivered();
             entry_guard.granted_to = Some(selected.executor_id.clone());
             let mut response = rx;
             let mut dispatched_generation = selected.generation;

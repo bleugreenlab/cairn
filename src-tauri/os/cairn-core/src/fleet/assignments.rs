@@ -590,7 +590,7 @@ struct Figured {
 /// generation and its placement facts as last recorded. Either moving
 /// re-figures every waiting entry there, so figures from an older epoch are
 /// never committed over a newer one's.
-type Epoch = (u64, Option<u64>, Option<CompileSlots>);
+type Epoch = (u64, Option<u64>, Option<CompileSlots>, u64);
 
 fn epoch(
     connections: &HashMap<String, ExecutorConnectionState>,
@@ -602,6 +602,7 @@ fn epoch(
             machine.generation,
             facts.get(executor_id).copied(),
             machine.room.as_ref().map(|held| held.room.slots),
+            placement_facts(machine),
         )
     })
 }
@@ -723,6 +724,10 @@ fn placement_facts(entry: &ExecutorConnectionState) -> u64 {
         entry.sender.is_closed(),
     )
     .hash(&mut hasher);
+    // Shared history can change fit while every raw posted fact stays equal.
+    super::selection::effective_standing_bytes(entry, super::host_memory::elapsed_ms())
+        .hash(&mut hasher);
+    entry_process_capacity(entry).hash(&mut hasher);
     hasher.finish()
 }
 
@@ -798,6 +803,22 @@ fn carry_out(
     let mut gone = Vec::new();
     for assignment in effects.assigned {
         let entry_id = assignment.entry_id.clone();
+        let charge_id = assignment.shared_charge_id;
+        if let Some(id) = charge_id {
+            placing
+                .core
+                .shared_memory
+                .bind_grant_id(id, uuid::Uuid::new_v4().to_string());
+        }
+        if let (Some(id), Some(pending)) = (charge_id, placing.pending.get(&entry_id)) {
+            placing.core.shared_memory.bind_attempt(
+                id,
+                (
+                    pending.request.request_id.clone(),
+                    pending.request.attempt_id.clone(),
+                ),
+            );
+        }
         let delivered = placing.pending.get(&entry_id).is_some_and(|pending| {
             pending
                 .deliveries
@@ -805,6 +826,10 @@ fn carry_out(
                 .is_ok()
         });
         if !delivered {
+            // The assignment never reached a sender: definitive no-offer proof.
+            if let Some(id) = charge_id {
+                abandon_shared_assignment(&mut placing.core, id);
+            }
             placing.pending.remove(&entry_id);
             gone.push(entry_id);
         }
@@ -816,6 +841,10 @@ fn carry_out(
         }
     }
     for (entry_id, executor_id, generation) in effects.released {
+        placing
+            .core
+            .shared_memory
+            .release_headroom(&entry_id, &executor_id, generation);
         release_headroom(connections, &entry_id, &executor_id, Some(generation));
     }
     gone
@@ -873,6 +902,48 @@ fn needs_nesting(request: &CellRequest) -> bool {
 /// The admit closure every mutator is handed.
 pub(super) type Admit<'a> = &'a mut dyn FnMut(&str, &str) -> bool;
 
+fn abandon_shared_assignment(core: &mut Dispatcher, id: u64) {
+    let designated = core
+        .shared_memory
+        .obligations()
+        .find(|o| o.id == id)
+        .is_some_and(|o| core.reserved_on(&o.entry_id) == Some(o.executor_id.as_str()));
+    if designated {
+        core.shared_memory.set_headroom(id, true);
+    }
+    core.shared_memory.abandon_ungranted(id);
+}
+
+/// The only sender of this assignment's grant owns this guard until a grant is
+/// actually queued. Drop therefore proves no execution permission was delivered,
+/// including on cancellation or unwinding, and resolves only this exact token.
+pub(super) struct PendingSharedGrant {
+    pool: Fleet,
+    charge_id: Option<u64>,
+}
+
+impl PendingSharedGrant {
+    pub(super) fn new(pool: &Fleet, charge_id: Option<u64>) -> Self {
+        Self {
+            pool: pool.clone(),
+            charge_id,
+        }
+    }
+
+    pub(super) fn delivered(&mut self) {
+        self.charge_id = None;
+    }
+}
+
+impl Drop for PendingSharedGrant {
+    fn drop(&mut self) {
+        if let Some(id) = self.charge_id {
+            let mut placing = self.pool.lock_placing();
+            abandon_shared_assignment(&mut placing.core, id);
+        }
+    }
+}
+
 /// Leaves the dispatcher when the task waiting for a machine ends, on every
 /// path out of it.
 pub(super) struct JoinedDispatcher {
@@ -903,6 +974,7 @@ impl Fleet {
         act: impl FnOnce(&mut Dispatcher, Admit<'_>, u64) -> Effects,
     ) {
         let now = unix_time_ms();
+        self.refresh_shared_host_budgets(connections, &mut placing.core, now);
         let mut room_refusals = Vec::new();
         let mut refused_on = Vec::new();
         let mut effects = decide(
@@ -1040,6 +1112,8 @@ impl Fleet {
     /// The one task that sleeps to the earliest deadline: an entry becoming
     /// entitled to hold room, or its horizon.
     async fn run_placing_deadlines(self) {
+        let mut shared_history = tokio::time::interval(Duration::from_secs(5));
+        shared_history.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let next = self.lock_placing().core.next_deadline();
             let deadline = async {
@@ -1055,6 +1129,7 @@ impl Fleet {
                 biased;
                 _ = self.runner_stop.stopped() => return,
                 () = self.placing_deadline.notified() => {}
+                _ = shared_history.tick() => self.shared_memory_history_tick(),
                 () = deadline => {
                     #[cfg(test)]
                     if std::mem::take(&mut self.lock_placing().panic_at_deadline) {
@@ -1700,7 +1775,13 @@ impl Fleet {
                         Some(placement) => return Ok(placement),
                         // The link it was assigned on is gone or closed:
                         // nothing was sent, and the entry waits again.
-                        None => self.dispatcher_declined(entry_id, &assignment.executor_id),
+                        None => {
+                            // No wire offer was sent for this assignment.
+                            if let Some(id) = assignment.shared_charge_id {
+                                abandon_shared_assignment(&mut self.lock_placing().core, id);
+                            }
+                            self.dispatcher_declined(entry_id, &assignment.executor_id);
+                        }
                     }
                 }
                 Some(Delivery::Expired(rejected)) => {
@@ -1863,6 +1944,7 @@ impl Fleet {
             rejected,
         );
         Some(Placement {
+            shared_charge_id: assignment.shared_charge_id,
             selected,
             reservation: resolved,
             decision,
@@ -2042,15 +2124,182 @@ impl Fleet {
         );
     }
 
-    /// A machine refused this entry, its link closed with the offer unsent,
-    /// or it never answered. The refusal stands under the figures the
-    /// machine last announced, and the entry is matched against the other
-    /// machines. What the offer took is given back on the machine's first
-    /// refusal since its last claim under those figures and kept after that
-    /// ([`super::dispatcher::Dispatcher::decline`]), so a closed link, whose
-    /// room goes with it when it detaches, is assigned at most one more
-    /// entry before then. A requeue here would assign the same closed link
-    /// again every time, since admission does not read the link's liveness.
+    /// Hydration configures groups before the first health or placement event.
+    pub(super) fn configure_shared_memory_groups(
+        &self,
+        groups: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    ) -> Result<(), &'static str> {
+        self.lock_placing().core.shared_memory.configure(groups)
+    }
+
+    pub(super) fn tracks_shared_memory_executor(&self, executor: &str) -> bool {
+        self.lock_placing()
+            .core
+            .shared_memory
+            .tracks_executor(executor)
+    }
+
+    /// Caller authenticates the current link and validates fresh domain/UID and
+    /// committed-prefix metadata before this independent admission-free path.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn process_shared_settlement_prefix(
+        &self,
+        executor: &str,
+        generation: u64,
+        host_hash: &str,
+        boot_id: &str,
+        account_uid: u32,
+        inventory: &cairn_common::executor_protocol::SharedMemoryCommitments,
+    ) -> Result<(), &'static str> {
+        let mut placing = self.lock_placing();
+        let ledger = &mut placing.core.shared_memory;
+        if !ledger.tracks_executor(executor) {
+            return Ok(());
+        }
+        ledger.confirm_host_boot(executor, host_hash, boot_id, generation)?;
+        ledger.confirm_account_identity(executor, generation, account_uid)?;
+        let present: Vec<_> = inventory.rows.iter().map(|row| row.key.clone()).collect();
+        let identity = |a: &cairn_common::executor_protocol::SharedMemoryAcquisition| {
+            super::dispatcher::shared_room::AcquisitionIdentity {
+                grant_id: a.grant_id.clone(),
+                entry_id: a.entry_id.clone(),
+                request_id: a.request_id.clone(),
+                attempt_id: a.attempt_id.clone(),
+            }
+        };
+        let settled_acquisitions: Vec<_> = inventory
+            .settled_acquisitions
+            .iter()
+            .map(identity)
+            .collect();
+        let present_acquisitions: Vec<_> = inventory
+            .rows
+            .iter()
+            .flat_map(|row| row.acquisitions.iter())
+            .map(identity)
+            .collect();
+        ledger.accept_settlement_prefix(
+            executor,
+            generation,
+            &super::dispatcher::shared_room::SettlementPrefix {
+                incarnation: &inventory.incarnation,
+                inventory_sequence: inventory.sequence,
+                boot_id,
+                journal_id: inventory
+                    .settlement_journal_id
+                    .as_deref()
+                    .ok_or("no valid durable settlement prefix")?,
+                through_sequence: inventory.settlement_sequence,
+                settled_keys: &inventory.settled_keys,
+                present_keys: &present,
+                settled_acquisitions: &settled_acquisitions,
+                present_acquisitions: &present_acquisitions,
+            },
+        )
+    }
+
+    pub(super) fn shared_memory_grant_id(
+        &self,
+        id: u64,
+        entry_id: &str,
+        executor_id: &str,
+        generation: u64,
+    ) -> Option<String> {
+        self.lock_placing()
+            .core
+            .shared_memory
+            .obligations()
+            .find(|o| {
+                o.id == id
+                    && o.entry_id == entry_id
+                    && o.executor_id == executor_id
+                    && o.generation == generation
+            })
+            .and_then(|o| o.grant_id.clone())
+    }
+
+    pub(super) fn shared_memory_tracking(&self, executor: &str) -> bool {
+        self.lock_placing()
+            .core
+            .shared_memory
+            .tracking_required(executor)
+    }
+
+    /// Clone under placement only; release the guard before taking connections.
+    pub(super) fn shared_memory_settlement_ack(
+        &self,
+        executor: &str,
+        generation: u64,
+    ) -> Option<cairn_common::executor_protocol::SharedMemorySettlementAck> {
+        let ack = self
+            .lock_placing()
+            .core
+            .shared_memory
+            .accepted_settlement_ack(executor, generation)?;
+        Some(cairn_common::executor_protocol::SharedMemorySettlementAck {
+            boot_id: ack.boot_id,
+            journal_id: ack.journal_id,
+            through_sequence: ack.through_sequence,
+        })
+    }
+
+    pub(super) fn shared_headroom_released(
+        &self,
+        entry_id: &str,
+        executor_id: &str,
+        generation: u64,
+    ) {
+        self.lock_placing()
+            .core
+            .shared_memory
+            .headroom_released(entry_id, executor_id, generation);
+    }
+
+    /// A truthful, queue-validated refusal before grant, unlike timeout routing.
+    pub(super) fn shared_offer_refused(&self, entry_id: &str, executor_id: &str, generation: u64) {
+        let mut placing = self.lock_placing();
+        let Some(id) = placing
+            .core
+            .shared_memory
+            .matching(entry_id, executor_id, generation)
+        else {
+            return;
+        };
+        if placing.core.reserved_on(entry_id) == Some(executor_id) {
+            // The executor retains this designated hold after refusing its offer.
+            placing.core.shared_memory.set_headroom(id, true);
+        } else {
+            placing.core.shared_memory.resolve(id);
+        }
+    }
+
+    /// Result or causally witnessed absence for this physical execution attempt.
+    /// Disconnect, local timeout and cancellation requests must never call this.
+    pub(super) fn shared_attempt_ended(
+        &self,
+        key: &(String, String),
+        executor_id: &str,
+        generation: u64,
+    ) {
+        let mut placing = self.lock_placing();
+        let ids: Vec<u64> = placing
+            .core
+            .shared_memory
+            .obligations()
+            .filter(|o| {
+                o.attempt.as_ref() == Some(key)
+                    && o.executor_id == executor_id
+                    && o.generation <= generation
+            })
+            .map(|o| o.id)
+            .collect();
+        for id in ids {
+            placing.core.shared_memory.resolve(id);
+        }
+    }
+
+    /// A truthful refusal or uncertain timeout routes locally, but only the
+    /// separate causal hooks above may release a shared lifetime charge.
     pub(super) fn dispatcher_declined(&self, entry_id: &str, executor_id: &str) {
         let connections = self.lock_connections();
         let mut placing = self.lock_placing();
@@ -2282,6 +2531,22 @@ impl Fleet {
         }
     }
 
+    /// Shared commitments can free room without changing a candidate's local
+    /// room or its historical fit. Reconsider every sibling under one refreshed
+    /// budget, not only machines the candidate-local admission hook refused.
+    pub(super) fn rewalk_shared_memory_members(&self, members: &[String]) {
+        if members.is_empty() {
+            return;
+        }
+        self.dispatch(|core, mut admit, now| {
+            let mut effects = Effects::default();
+            for member in members {
+                effects.absorb(core.rewalk(member, now, &mut admit));
+            }
+            effects
+        });
+    }
+
     /// [`Self::machine_facts_posted`] for every attached machine, after a
     /// stamp that may have touched several (drains, roles, model residents).
     pub(super) fn machine_facts_posted_all(&self) {
@@ -2496,6 +2761,42 @@ impl Fleet {
         self.lock_placing().panic_at_deadline = true;
     }
 
+    /// Hold `request` waiting, so a posted fact reaches `admit_refused` and
+    /// the facts table rather than only recording the machine's facts.
+    pub(super) fn hold_pending_for_test(&self, request: CellRequest) {
+        let (deliveries, _) = mpsc::unbounded_channel();
+        self.lock_placing().pending.insert(
+            request.request_id.clone(),
+            Pending {
+                restart_dependent: false,
+                restart: None,
+                request: Arc::new(request),
+                plan: None,
+                interactive: false,
+                execution_residency: None,
+                resolved: HashMap::new(),
+                stamp: None,
+                reserve_from_unix_ms: 0,
+                excluded: Vec::new(),
+                deliveries,
+            },
+        );
+    }
+
+    pub(super) fn mark_admit_refused_for_test(&self, executor_id: &str) {
+        self.lock_placing()
+            .admit_refused
+            .insert(executor_id.to_owned());
+    }
+
+    pub(super) fn admit_refused_for_test(&self, executor_id: &str) -> bool {
+        self.lock_placing().admit_refused.contains(executor_id)
+    }
+
+    pub(super) fn placement_facts_recorded_for_test(&self, executor_id: &str) -> bool {
+        self.lock_placing().facts.contains_key(executor_id)
+    }
+
     /// The machines the dispatcher holds `entry_id` a candidate on, sorted.
     pub(super) fn dispatcher_candidates_for_test(&self, entry_id: &str) -> Vec<String> {
         let mut machines: Vec<String> = self
@@ -2506,6 +2807,102 @@ impl Fleet {
             .unwrap_or_default();
         machines.sort();
         machines
+    }
+}
+
+#[cfg(test)]
+mod shared_grant_tests {
+    use super::super::dispatcher::shared_room::SharedBudget;
+    use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn charged_retry() -> (Fleet, u64, u64) {
+        let fleet = Fleet::default();
+        let (older, current) = {
+            let mut placing = fleet.lock_placing();
+            let ledger = &mut placing.core.shared_memory;
+            ledger
+                .configure(BTreeMap::from([(
+                    "host".into(),
+                    BTreeSet::from(["a".into(), "b".into()]),
+                )]))
+                .unwrap();
+            ledger.recover("host");
+            ledger.refresh(
+                "host",
+                SharedBudget {
+                    ceiling_bytes: 100,
+                    unmatched_owned_bytes: 0,
+                    valid_until_unix_ms: 1000,
+                },
+            );
+            let older = ledger
+                .charge_offer("entry", "a", 1, 20, 20, false, false, 0)
+                .unwrap()
+                .unwrap();
+            ledger.mark_granted("entry", "a", 1);
+            let current = ledger
+                .charge_offer("entry", "a", 1, 20, 20, false, false, 0)
+                .unwrap()
+                .unwrap();
+            (older, current)
+        };
+        (fleet, older, current)
+    }
+
+    fn ids(fleet: &Fleet) -> Vec<u64> {
+        fleet
+            .lock_placing()
+            .core
+            .shared_memory
+            .obligations()
+            .map(|o| o.id)
+            .collect()
+    }
+
+    #[test]
+    fn cancellation_before_grant_releases_only_the_current_exact_token() {
+        let (fleet, older, current) = charged_retry();
+        let pending = PendingSharedGrant::new(&fleet, Some(current));
+        drop(pending); // same Drop path as cancellation or future abort
+        assert_eq!(ids(&fleet), [older]);
+    }
+
+    #[test]
+    fn rejected_send_releases_current_but_queued_grant_retains_debt() {
+        for reject in [true, false] {
+            let (fleet, older, current) = charged_retry();
+            let (sender, receiver) = mpsc::unbounded_channel::<()>();
+            let receiver = (!reject).then_some(receiver);
+            let mut pending = PendingSharedGrant::new(&fleet, Some(current));
+            let sent = sender.send(()).is_ok();
+            assert_eq!(sent, !reject);
+            if sent {
+                pending.delivered();
+            }
+            drop(pending);
+            assert_eq!(
+                ids(&fleet),
+                if reject {
+                    vec![older]
+                } else {
+                    vec![older, current]
+                }
+            );
+            drop(receiver);
+        }
+    }
+
+    #[test]
+    fn requeued_designated_headroom_charge_is_not_released_by_grant_guard() {
+        let (fleet, older, current) = charged_retry();
+        fleet
+            .lock_placing()
+            .core
+            .shared_memory
+            .set_headroom(current, true);
+        drop(PendingSharedGrant::new(&fleet, Some(current)));
+        assert_eq!(ids(&fleet), [older, current]);
     }
 }
 
