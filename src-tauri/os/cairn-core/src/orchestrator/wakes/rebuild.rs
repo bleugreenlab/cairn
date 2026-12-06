@@ -314,7 +314,7 @@ fn short(commit: &str) -> &str {
 }
 
 /// The commit an issue's merge wrote, when it has merged.
-async fn issue_merge_commit(
+pub(super) async fn issue_merge_commit(
     orch: &Orchestrator,
     project: &str,
     number: i32,

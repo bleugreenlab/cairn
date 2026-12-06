@@ -3885,6 +3885,7 @@ impl Orchestrator {
             // from and the ancestry read can answer. Last, and paced, because
             // each delivery can launch a thread's turn.
             crate::orchestrator::wakes::evaluate_pending_rebuild_wakes(&orch).await;
+            crate::orchestrator::wakes::measures::validate_pending_measures_at_boot(&orch).await;
         });
     }
 

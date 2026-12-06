@@ -160,11 +160,17 @@ pub(super) async fn dispatch(
                         format!("A measurement belongs to a durable thread home: {error}"),
                     )
                 })?;
-                let spec = resolve_measure(orch, index, item, parsed, project).await?;
+                let (spec, deferred) = resolve_measure(orch, index, item, parsed, project).await?;
                 let due = cairn_core::internal::clock::stamp(spec.due_at)
                     .unwrap_or_else(|| spec.due_at.to_string());
+                let pending = deferred
+                    .map(|deferred| format!(" {}", deferred.describe()))
+                    .unwrap_or_default();
                 if dry_run {
-                    format!("Would schedule measurement for {due}: {}", spec.reason)
+                    format!(
+                        "Would schedule measurement for {due}: {}.{pending}",
+                        spec.reason
+                    )
                 } else {
                     let source = spec.source.clone();
                     let created =
@@ -177,7 +183,7 @@ pub(super) async fn dispatch(
                         .await
                         .map_err(|error| build_failure(index, item, error))?;
                     format!(
-                        "Scheduled measurement {id} for {due}: {reason} — runs on {source} and wakes this thread with the result{issue}; cancel with delete {{unsubscribe:{{kind:\"measure\",ref:\"{id}\"}}}}",
+                        "Scheduled measurement {id} for {due}: {reason} — runs on {source} and wakes this thread with the result{issue}; cancel with delete {{unsubscribe:{{kind:\"measure\",ref:\"{id}\"}}}}.{pending}",
                         id = created.id,
                         reason = created.reason,
                         issue = created
@@ -967,7 +973,10 @@ async fn resolve_measure(
     item: &ChangeItem,
     parsed: MeasureCreate,
     project: &str,
-) -> ResourceMutationResult<cairn_core::internal::orchestrator::wakes::measures::MeasureSpec> {
+) -> ResourceMutationResult<(
+    cairn_core::internal::orchestrator::wakes::measures::MeasureSpec,
+    Option<cairn_core::internal::orchestrator::wakes::measures::DeferredValidation>,
+)> {
     use cairn_core::internal::orchestrator::wakes::measures;
     let fail = |error: String| build_failure(index, item, error);
     let due_at = measures::parse_due(
@@ -977,9 +986,6 @@ async fn resolve_measure(
     )
     .map_err(fail)?;
     let source = measures::canonical_source(&parsed.source, project).map_err(fail)?;
-    measures::validate_measure_sql(orch, &source, &parsed.sql)
-        .await
-        .map_err(|error| fail(format!("payload.measure.sql is refused: {error}")))?;
     let issue_uri = match parsed.issue.as_deref() {
         Some(issue) => Some(
             measures::validate_measure_issue(orch, issue)
@@ -988,13 +994,32 @@ async fn resolve_measure(
         ),
         None => None,
     };
-    Ok(measures::MeasureSpec {
-        due_at,
-        source,
-        sql: parsed.sql,
-        reason: parsed.reason,
-        issue_uri,
-    })
+    let deferred = measures::validate_measure_filing(
+        orch,
+        &source,
+        &parsed.sql,
+        issue_uri.as_deref(),
+        cairn_core::internal::orchestrator::wakes::current_boot(),
+        &cairn_core::internal::orchestrator::wakes::StoreContainment::new(orch),
+    )
+    .await
+    .map_err(fail)?;
+    let validation = if deferred.is_some() {
+        measures::MeasureValidation::Pending
+    } else {
+        measures::MeasureValidation::Validated
+    };
+    Ok((
+        measures::MeasureSpec {
+            due_at,
+            source,
+            sql: parsed.sql,
+            reason: parsed.reason,
+            issue_uri,
+            validation,
+        },
+        deferred,
+    ))
 }
 
 struct ConditionCreate {

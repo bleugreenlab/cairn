@@ -9,7 +9,18 @@
 //! bound and paging all apply) and wakes the thread with the reason, the query,
 //! the rows or the error, and a link that re-runs it. A measurement that names
 //! an issue also lands there as a comment, beside the change it judges.
+//!
+//! A change that adds a table or column merges before it is deployed, so its
+//! own measurement names schema the running build lacks. When that is the only
+//! reason the statement does not prepare, and the measure's `issue` is merged
+//! but not contained in the running build (the rebuild wake's store-ancestry
+//! test), the filing is accepted with its validation pending. The boot pass
+//! ([`validate_pending_measures`]) prepares it at the first boot whose build
+//! contains the issue: silently recorded `validated`, or `failed` with one wake
+//! to the thread so it can re-file long before the due time. A due time that
+//! arrives first simply runs the query, as any measurement does.
 
+use super::rebuild::{current_boot, issue_merge_commit, Containment, RunnerBoot, StoreContainment};
 use crate::mcp::types::McpCallbackRequest;
 use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;
@@ -57,6 +68,43 @@ pub struct WakeMeasure {
     pub fired_at: Option<i64>,
     pub created_by: String,
     pub created_at: i64,
+    pub validation: MeasureValidation,
+    /// Why the boot pass found the statement still does not prepare.
+    pub validation_error: Option<String>,
+}
+
+/// Whether a measurement's statement has prepared against a schema holding
+/// everything it names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeasureValidation {
+    /// Prepared at filing, or at the first boot containing its issue.
+    Validated,
+    /// Filed naming schema its undeployed `issue` adds; the first boot whose
+    /// build contains the issue prepares it.
+    Pending,
+    /// That boot found it still does not prepare; the thread was told once.
+    Failed,
+}
+
+impl MeasureValidation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Validated => "validated",
+            Self::Pending => "pending",
+            Self::Failed => "failed",
+        }
+    }
+
+    fn parse(raw: &str) -> Result<Self, DbError> {
+        match raw {
+            "validated" => Ok(Self::Validated),
+            "pending" => Ok(Self::Pending),
+            "failed" => Ok(Self::Failed),
+            other => Err(DbError::Internal(format!(
+                "unknown wake measure validation '{other}'"
+            ))),
+        }
+    }
 }
 
 impl WakeMeasure {
@@ -84,6 +132,7 @@ pub struct MeasureSpec {
     pub sql: String,
     pub reason: String,
     pub issue_uri: Option<String>,
+    pub validation: MeasureValidation,
 }
 
 /// The due instant `at` (RFC 3339) or `in` (a compact duration) names, which
@@ -150,20 +199,54 @@ pub fn canonical_source(raw: &str, project: &str) -> Result<String, String> {
     }
 }
 
+/// Why a statement was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeasureSqlError {
+    pub message: String,
+    /// The table or column the statement names but the schema lacks, when
+    /// that is why it does not prepare; `None` for every other refusal.
+    pub missing: Option<String>,
+}
+
+impl std::fmt::Display for MeasureSqlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// The name in a prepare error's `no such column: X` or `no such table: X`.
+fn missing_schema_name(error: &str) -> Option<String> {
+    ["no such column: ", "no such table: "]
+        .iter()
+        .find_map(|marker| {
+            let at = error.find(marker)? + marker.len();
+            let name: String = error[at..]
+                .chars()
+                .take_while(|c| !c.is_whitespace() && !matches!(c, ',' | ';' | ')'))
+                .collect();
+            let name = name.trim_matches(|c| matches!(c, '"' | '\'' | '`'));
+            (!name.is_empty()).then(|| name.to_string())
+        })
+}
+
 /// Refuse now what would fail at the due time: the read-only policy
 /// `cairn://db?sql=` and search `sql=` apply, and, for the application
 /// database, a statement that does not prepare (a parse error, an unknown
-/// table or column).
+/// table or column, the last named in [`MeasureSqlError::missing`]).
 pub async fn validate_measure_sql(
     orch: &Orchestrator,
     source: &str,
     sql: &str,
-) -> Result<(), String> {
+) -> Result<(), MeasureSqlError> {
+    let refused = |message: String| MeasureSqlError {
+        message,
+        missing: None,
+    };
     let statement = sql.trim().trim_end_matches(';').trim().to_string();
     if source != APP_DB_SOURCE {
-        return crate::search::validate_sql(&statement);
+        return crate::search::validate_sql(&statement).map_err(refused);
     }
-    crate::resource_support::sql_policy::validate_read_only_sql(&statement)?;
+    crate::resource_support::sql_policy::validate_read_only_sql(&statement).map_err(refused)?;
     orch.db
         .local
         .read_ad_hoc(
@@ -179,7 +262,130 @@ pub async fn validate_measure_sql(
             },
         )
         .await
-        .map_err(|error| format!("SQL does not prepare against cairn://db: {error}"))
+        .map_err(|error| {
+            let message = format!("SQL does not prepare against cairn://db: {error}");
+            MeasureSqlError {
+                missing: missing_schema_name(&message),
+                message,
+            }
+        })
+}
+
+/// `cairn://p/cairn/8251` as `cairn/8251`.
+fn issue_label(issue_uri: &str) -> String {
+    match cairn_uri::classify_uri(issue_uri) {
+        Ok(CairnResource::Issue { project, number }) => {
+            format!("{}/{number}", cairn_uri::canonical_project(&project))
+        }
+        _ => issue_uri.to_string(),
+    }
+}
+
+/// Whether the running build contains an issue's merge, by the rebuild
+/// wake's test: the issue's recorded merge commit against the boot's source
+/// commit, in the issue's project store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IssueDeployment {
+    Deployed,
+    /// Merged, and the running build does not contain the merge commit.
+    Undeployed,
+    /// Neither can be established; why.
+    Unknown(String),
+}
+
+pub async fn issue_deployment(
+    orch: &Orchestrator,
+    issue_uri: &str,
+    boot: Option<&RunnerBoot>,
+    containment: &dyn Containment,
+) -> Result<IssueDeployment, String> {
+    let Ok(CairnResource::Issue { project, number }) = cairn_uri::classify_uri(issue_uri) else {
+        return Err(format!("{issue_uri} is not an issue URI"));
+    };
+    let project = cairn_uri::canonical_project(&project);
+    let label = format!("{project}/{number}");
+    let Some(merge) = issue_merge_commit(orch, &project, number).await? else {
+        return Ok(IssueDeployment::Unknown(format!("{label} has not merged")));
+    };
+    let Some(boot) = boot else {
+        return Ok(IssueDeployment::Unknown(
+            "this host recorded no runner boot to compare against".to_string(),
+        ));
+    };
+    let Some(boot_commit) = boot.source_commit.as_deref() else {
+        return Ok(IssueDeployment::Unknown(
+            "the running build records no source commit".to_string(),
+        ));
+    };
+    Ok(
+        match containment.contains(&project, &merge, boot_commit).await {
+            Ok(true) => IssueDeployment::Deployed,
+            Ok(false) => IssueDeployment::Undeployed,
+            Err(error) => IssueDeployment::Unknown(format!(
+                "the store could not answer whether the running build contains {label}'s merge ({error})"
+            )),
+        },
+    )
+}
+
+/// A filing accepted before the schema its query names is deployed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeferredValidation {
+    pub missing: String,
+    pub issue_uri: String,
+}
+
+impl DeferredValidation {
+    pub fn describe(&self) -> String {
+        let label = issue_label(&self.issue_uri);
+        format!(
+            "Its query names `{}`, which the running build lacks because it predates {label}'s merge, so the query is validated at the first boot whose build contains {label}.",
+            self.missing
+        )
+    }
+}
+
+const DEFER_HINT: &str = "naming in issue the merged issue that adds it lets the measure be accepted while the running build predates that merge, validated at the first boot whose build contains it";
+
+/// Validate a filing's statement: `Ok(None)` when it prepares,
+/// `Ok(Some(..))` when it is accepted with validation pending because the
+/// one thing it lacks is schema its undeployed `issue` adds, and otherwise
+/// the refusal.
+pub async fn validate_measure_filing(
+    orch: &Orchestrator,
+    source: &str,
+    sql: &str,
+    issue_uri: Option<&str>,
+    boot: Option<&RunnerBoot>,
+    containment: &dyn Containment,
+) -> Result<Option<DeferredValidation>, String> {
+    let error = match validate_measure_sql(orch, source, sql).await {
+        Ok(()) => return Ok(None),
+        Err(error) => error,
+    };
+    let refused =
+        |detail: String| format!("payload.measure.sql is refused: {}{detail}", error.message);
+    let Some(missing) = error.missing.clone() else {
+        return Err(refused(String::new()));
+    };
+    let Some(issue) = issue_uri else {
+        return Err(refused(format!(
+            ". If `{missing}` comes from a change that is merged but not yet deployed, {DEFER_HINT}"
+        )));
+    };
+    let label = issue_label(issue);
+    match issue_deployment(orch, issue, boot, containment).await? {
+        IssueDeployment::Undeployed => Ok(Some(DeferredValidation {
+            missing,
+            issue_uri: issue.to_string(),
+        })),
+        IssueDeployment::Deployed => Err(refused(format!(
+            ". The running build already contains {label}, so its schema is what the query runs against; if `{missing}` comes from another change that is merged but not yet deployed, {DEFER_HINT}"
+        ))),
+        IssueDeployment::Unknown(why) => Err(refused(format!(
+            ". It cannot be accepted pending deployment of {label} because {why}; {DEFER_HINT}"
+        ))),
+    }
 }
 
 /// The canonical issue `raw` names, refused unless it exists.
@@ -209,7 +415,7 @@ pub async fn validate_measure_issue(orch: &Orchestrator, raw: &str) -> Result<St
 }
 
 const SELECT_MEASURE: &str = "SELECT id, home_id, due_at, source, sql, reason, issue_uri, state, \
-     outcome, fired_at, created_by, created_at FROM wake_measures";
+     outcome, fired_at, created_by, created_at, validation, validation_error FROM wake_measures";
 
 fn measure_from_row(row: &cairn_db::turso::Row) -> Result<WakeMeasure, DbError> {
     Ok(WakeMeasure {
@@ -225,6 +431,8 @@ fn measure_from_row(row: &cairn_db::turso::Row) -> Result<WakeMeasure, DbError> 
         fired_at: row.opt_i64(9)?,
         created_by: row.text(10)?,
         created_at: row.i64(11)?,
+        validation: MeasureValidation::parse(&row.text(12)?)?,
+        validation_error: row.opt_text(13)?,
     })
 }
 
@@ -287,6 +495,8 @@ pub async fn create_wake_measure(
         fired_at: None,
         created_by: created_by.to_string(),
         created_at: chrono::Utc::now().timestamp(),
+        validation: spec.validation,
+        validation_error: None,
     };
     let saved = measure.clone();
     db.write(move |conn| {
@@ -308,8 +518,8 @@ pub async fn create_wake_measure(
             }
             conn.execute(
                 "INSERT INTO wake_measures (id, home_kind, home_id, due_at, source, sql, reason, \
-                 issue_uri, state, created_by, created_at, updated_at) \
-                 VALUES (?1, 'thread', ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9, ?9)",
+                 issue_uri, state, created_by, created_at, updated_at, validation) \
+                 VALUES (?1, 'thread', ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9, ?9, ?10)",
                 params![
                     m.id.as_str(),
                     m.home_id.as_str(),
@@ -319,7 +529,8 @@ pub async fn create_wake_measure(
                     m.reason.as_str(),
                     m.issue_uri.as_deref(),
                     m.created_by.as_str(),
-                    m.created_at
+                    m.created_at,
+                    m.validation.as_str()
                 ],
             )
             .await?;
@@ -393,6 +604,37 @@ enum Recipient {
     Gone,
 }
 
+/// The run a thread home's measurement message is addressed to: its latest,
+/// or `Waiting` before its first, or `Closed` when the thread is not active.
+async fn thread_recipient_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    thread_id: &str,
+) -> Result<Recipient, DbError> {
+    let mut rows = conn
+        .query(
+            "SELECT status FROM threads WHERE id = ?1",
+            params![thread_id],
+        )
+        .await?;
+    let status = rows.next().await?.map(|row| row.text(0)).transpose()?;
+    drop(rows);
+    if status.as_deref() != Some("active") {
+        return Ok(Recipient::Closed);
+    }
+    let job_id = crate::threads::ensure_thread_session_conn(conn, thread_id, None).await?;
+    let mut runs = conn
+        .query(
+            "SELECT id FROM runs WHERE job_id = ?1 ORDER BY created_at DESC LIMIT 1",
+            params![job_id.as_str()],
+        )
+        .await?;
+    let run_id = runs.next().await?.map(|row| row.text(0)).transpose()?;
+    Ok(match run_id {
+        Some(run_id) => Recipient::Run { job_id, run_id },
+        None => Recipient::Waiting,
+    })
+}
+
 /// Fire every due measurement. `Ok(true)` when one is still waiting for its
 /// thread's first run, which the scheduler retries after a pause.
 pub async fn fire_due_measures(orch: &Orchestrator, now: i64) -> Result<bool, String> {
@@ -443,36 +685,16 @@ pub async fn fire_wake_measure(
                 if state.as_deref() != Some("pending") {
                     return Ok(Recipient::Gone);
                 }
-                let mut rows = conn
-                    .query(
-                        "SELECT status FROM threads WHERE id = ?1",
-                        params![thread_id.as_str()],
-                    )
-                    .await?;
-                let status = rows.next().await?.map(|row| row.text(0)).transpose()?;
-                drop(rows);
-                if status.as_deref() != Some("active") {
+                let recipient = thread_recipient_conn(conn, &thread_id).await?;
+                if matches!(recipient, Recipient::Closed) {
                     conn.execute(
                         "UPDATE wake_measures SET state = 'fired', outcome = 'closed', \
                          fired_at = ?1, updated_at = ?1 WHERE id = ?2",
                         params![now, id.as_str()],
                     )
                     .await?;
-                    return Ok(Recipient::Closed);
                 }
-                let job_id =
-                    crate::threads::ensure_thread_session_conn(conn, &thread_id, None).await?;
-                let mut runs = conn
-                    .query(
-                        "SELECT id FROM runs WHERE job_id = ?1 ORDER BY created_at DESC LIMIT 1",
-                        params![job_id.as_str()],
-                    )
-                    .await?;
-                let run_id = runs.next().await?.map(|row| row.text(0)).transpose()?;
-                Ok(match run_id {
-                    Some(run_id) => Recipient::Run { job_id, run_id },
-                    None => Recipient::Waiting,
-                })
+                Ok(recipient)
             })
         })
         .await
@@ -554,6 +776,238 @@ pub async fn fire_wake_measure(
         );
     }
     Ok(MeasureFiring::Delivered)
+}
+
+/// Pending measurements whose validation waits for a build containing their
+/// issue.
+async fn validation_pending_measures(db: &LocalDb) -> Result<Vec<WakeMeasure>, String> {
+    query_measures(
+        db,
+        format!(
+            "{SELECT_MEASURE} WHERE state = 'pending' AND validation = 'pending' \
+             ORDER BY due_at, id"
+        ),
+        Vec::new(),
+    )
+    .await
+}
+
+/// What one boot's validation pass did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct MeasureValidationPass {
+    /// Prepared now that the build contains their issue.
+    pub validated: usize,
+    /// Still did not prepare; their thread was told.
+    pub failed: usize,
+    /// This boot does not contain their issue (or cannot say).
+    pub waiting: usize,
+}
+
+/// Prepare every measurement filed ahead of its issue's deployment whose
+/// issue `boot` contains. One that prepares is recorded validated without a
+/// word; one that does not is recorded failed and its thread woken once with
+/// the error, so a typo surfaces at deployment rather than at the due time.
+pub async fn validate_pending_measures(
+    orch: &Orchestrator,
+    boot: &RunnerBoot,
+    containment: &dyn Containment,
+) -> Result<MeasureValidationPass, String> {
+    let mut pass = MeasureValidationPass::default();
+    for measure in validation_pending_measures(&orch.db.local).await? {
+        let Some(issue) = measure.issue_uri.as_deref() else {
+            pass.waiting += 1;
+            continue;
+        };
+        match issue_deployment(orch, issue, Some(boot), containment).await? {
+            IssueDeployment::Deployed => {}
+            IssueDeployment::Undeployed => {
+                pass.waiting += 1;
+                continue;
+            }
+            IssueDeployment::Unknown(why) => {
+                log::info!("wake measure '{}' stays unvalidated: {why}", measure.id);
+                pass.waiting += 1;
+                continue;
+            }
+        }
+        match validate_measure_sql(orch, &measure.source, &measure.sql).await {
+            Ok(()) => {
+                orch.db
+                    .local
+                    .execute(
+                        "UPDATE wake_measures SET validation = 'validated', updated_at = ?1 \
+                         WHERE id = ?2 AND validation = 'pending'",
+                        params![chrono::Utc::now().timestamp(), measure.id.as_str()],
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                pass.validated += 1;
+            }
+            Err(error) => {
+                if report_validation_failure(orch, &measure, &error.message).await? {
+                    pass.failed += 1;
+                } else {
+                    pass.waiting += 1;
+                }
+            }
+        }
+    }
+    Ok(pass)
+}
+
+enum ValidationReport {
+    /// Another pass settled it, or it fired or was deleted meanwhile.
+    Settled,
+    /// The thread has no run to address yet; left pending for the next boot.
+    Waiting,
+    /// Recorded failed; the thread is closed, so nobody is told.
+    RecordedClosed,
+    /// Recorded failed and pushed to this job.
+    Told(String),
+}
+
+/// Record `measure` failed and wake its thread with `error`, once. `false`
+/// when the thread has no run to address yet, leaving it for the next boot.
+async fn report_validation_failure(
+    orch: &Orchestrator,
+    measure: &WakeMeasure,
+    error: &str,
+) -> Result<bool, String> {
+    let content = render_validation_failure(measure, error);
+    let (id, thread_id, error) = (
+        measure.id.clone(),
+        measure.home_id.clone(),
+        error.to_string(),
+    );
+    let outcome = orch
+        .db
+        .local
+        .write(move |conn| {
+            let (id, thread_id, error, content) = (
+                id.clone(),
+                thread_id.clone(),
+                error.clone(),
+                content.clone(),
+            );
+            Box::pin(async move {
+                let mut rows = conn
+                    .query(
+                        "SELECT validation FROM wake_measures WHERE id = ?1 AND state = 'pending'",
+                        params![id.as_str()],
+                    )
+                    .await?;
+                let validation = rows.next().await?.map(|row| row.text(0)).transpose()?;
+                drop(rows);
+                if validation.as_deref() != Some("pending") {
+                    return Ok(ValidationReport::Settled);
+                }
+                let recipient = thread_recipient_conn(conn, &thread_id).await?;
+                if matches!(recipient, Recipient::Waiting) {
+                    return Ok(ValidationReport::Waiting);
+                }
+                conn.execute(
+                    "UPDATE wake_measures SET validation = 'failed', validation_error = ?1, \
+                     updated_at = ?2 WHERE id = ?3",
+                    params![error.as_str(), chrono::Utc::now().timestamp(), id.as_str()],
+                )
+                .await?;
+                let Recipient::Run { job_id, run_id } = recipient else {
+                    return Ok(ValidationReport::RecordedClosed);
+                };
+                cairn_attention::direct::insert_system_direct_push_with_key_conn(
+                    conn,
+                    &job_id,
+                    &run_id,
+                    &content,
+                    DeliveryUrgency::Steer,
+                    Some(&format!("measure-validation:{id}")),
+                )
+                .await?;
+                Ok(ValidationReport::Told(job_id))
+            })
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    match outcome {
+        ValidationReport::Settled | ValidationReport::RecordedClosed => Ok(true),
+        ValidationReport::Waiting => Ok(false),
+        ValidationReport::Told(job_id) => {
+            if let Err(error) = crate::messages::delivery::nudge_job_for_urgency(
+                orch,
+                &job_id,
+                DeliveryUrgency::Steer,
+            ) {
+                log::warn!(
+                    "Wake measure '{}' validation failure delivered but not nudged: {error}",
+                    measure.id
+                );
+            }
+            Ok(true)
+        }
+    }
+}
+
+fn render_validation_failure(measure: &WakeMeasure, error: &str) -> String {
+    let issue = measure
+        .issue_uri
+        .as_deref()
+        .map(issue_label)
+        .unwrap_or_else(|| "its issue".to_string());
+    let due = crate::clock::stamp(measure.due_at).unwrap_or_else(|| measure.due_at.to_string());
+    format!(
+        "Scheduled measurement `{id}` ({reason}) was accepted before {issue} was deployed, and the running build contains {issue} now, but its query still does not prepare:\n```\n{error}\n```\n\nQuery on {source}:\n```sql\n{sql}\n```\n\nIt stays scheduled for {due} and would deliver this error then. Re-file it corrected and cancel this one with delete {{unsubscribe:{{kind:\"measure\",ref:\"{id}\"}}}}.",
+        id = measure.id,
+        reason = measure.reason,
+        source = measure.source,
+        sql = measure.sql,
+    )
+}
+
+/// The runner's boot-time validation of measurements filed ahead of their
+/// issue's deployment. Called after the startup catch-up, beside the rebuild
+/// wakes, so the store holds the commit this build came from.
+pub async fn validate_pending_measures_at_boot(orch: &Orchestrator) {
+    let Some(boot) = current_boot() else {
+        return;
+    };
+    if boot.source_commit.is_none() {
+        return;
+    }
+    match validate_pending_measures(orch, boot, &StoreContainment::new(orch)).await {
+        Ok(pass) if pass == MeasureValidationPass::default() => {}
+        Ok(pass) => log::info!(
+            "pending wake measures this boot: {} validated, {} failed, {} waiting",
+            pass.validated,
+            pass.failed,
+            pass.waiting
+        ),
+        Err(error) => log::warn!("pending wake measures were not validated this boot: {error}"),
+    }
+}
+
+/// The `cairn:~/wakes` state of a measurement.
+pub fn describe_measure_state(measure: &WakeMeasure) -> String {
+    if measure.state != "pending" {
+        return measure.state.clone();
+    }
+    let issue = measure
+        .issue_uri
+        .as_deref()
+        .map(issue_label)
+        .unwrap_or_else(|| "its issue".to_string());
+    match measure.validation {
+        MeasureValidation::Validated => measure.state.clone(),
+        MeasureValidation::Pending => {
+            format!("pending, unvalidated until a build contains {issue}")
+        }
+        MeasureValidation::Failed => format!(
+            "pending, does not prepare on a build containing {issue}: {}",
+            measure
+                .validation_error
+                .as_deref()
+                .unwrap_or("unknown error")
+        ),
+    }
 }
 
 /// A model-facing read on behalf of the thread's run, so the measurement is
@@ -736,8 +1190,27 @@ mod tests {
             let error = validate_measure_sql(&orch, APP_DB_SOURCE, sql)
                 .await
                 .unwrap_err();
-            assert!(error.contains(expected), "{sql}: {error}");
+            assert!(error.message.contains(expected), "{sql}: {error}");
         }
+        let missing = |sql: &'static str| {
+            let orch = &orch;
+            async move {
+                validate_measure_sql(orch, APP_DB_SOURCE, sql)
+                    .await
+                    .unwrap_err()
+                    .missing
+            }
+        };
+        assert_eq!(
+            missing("SELECT * FROM no_such_table").await.as_deref(),
+            Some("no_such_table")
+        );
+        assert_eq!(
+            missing("SELECT s.done_at FROM samples s").await.as_deref(),
+            Some("s.done_at")
+        );
+        assert_eq!(missing("SELECT label FROM samples WHERE").await, None);
+        assert_eq!(missing("DELETE FROM samples").await, None);
         let search = canonical_source("cairn:@/search", "p").unwrap();
         assert_eq!(search, "cairn://p/p/search");
         validate_measure_sql(&orch, &search, "SELECT count(*) FROM documents")
@@ -751,6 +1224,210 @@ mod tests {
         validate_measure_issue(&orch, "cairn://p/p/8")
             .await
             .unwrap_err();
+    }
+
+    const MERGED: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const CONTAINING: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const OLDER: &str = "cccccccccccccccccccccccccccccccccccccccc";
+    const UNDEPLOYED_SQL: &str = "SELECT s.done_at FROM samples s";
+
+    /// `CONTAINING` contains `MERGED`; `OLDER` contains nothing.
+    struct Graph;
+
+    impl Containment for Graph {
+        fn contains<'a>(
+            &'a self,
+            _project: &'a str,
+            target_commit: &'a str,
+            boot_commit: &'a str,
+        ) -> futures_util::future::BoxFuture<'a, Result<bool, String>> {
+            let answer = target_commit == boot_commit
+                || (target_commit == MERGED && boot_commit == CONTAINING);
+            Box::pin(async move { Ok(answer) })
+        }
+    }
+
+    fn boot(source_commit: &str) -> RunnerBoot {
+        RunnerBoot {
+            booted_at: 1_800_000_000,
+            version: "0.13.9".to_string(),
+            build_id: "content-v2:test".to_string(),
+            source_commit: Some(source_commit.to_string()),
+            build_change: None,
+        }
+    }
+
+    /// The fixture, with issue 7 merged as `MERGED` and issue 8 unmerged.
+    async fn merged_fixture(name: &str) -> (Orchestrator, String) {
+        let (db, job_id) = fixture(name).await;
+        db.local
+            .execute_script(format!(
+                "INSERT INTO issues(id, project_id, number, title, status, created_at, updated_at)
+                   VALUES('issue-8','p',8,'Unmerged','active',1,1);
+                 INSERT INTO merge_requests(id, job_id, project_id, issue_id, title, source_branch,
+                                            target_branch, status, opened_at, updated_at,
+                                            merged_commit, merged_at)
+                   VALUES ('mr', '{job_id}', 'p', 'issue-7', 'Judged', 'agent/b', 'main',
+                           'merged', 1, 5, '{MERGED}', 5);"
+            ))
+            .await
+            .unwrap();
+        (orchestrator_over(db), job_id)
+    }
+
+    async fn file_pending(orch: &Orchestrator) -> WakeMeasure {
+        let deferred = validate_measure_filing(
+            orch,
+            APP_DB_SOURCE,
+            UNDEPLOYED_SQL,
+            Some("cairn://p/p/7"),
+            Some(&boot(OLDER)),
+            &Graph,
+        )
+        .await
+        .unwrap()
+        .expect("accepted pending validation");
+        assert_eq!(deferred.missing, "s.done_at");
+        let reply = deferred.describe();
+        for expected in ["`s.done_at`", "predates p/7's merge", "first boot"] {
+            assert!(reply.contains(expected), "{expected:?} in {reply}");
+        }
+        create_wake_measure(
+            &orch.db.local,
+            "thread",
+            MeasureSpec {
+                due_at: chrono::Utc::now().timestamp() + 14 * 86_400,
+                source: APP_DB_SOURCE.to_string(),
+                sql: UNDEPLOYED_SQL.to_string(),
+                reason: "adoption of done_at".to_string(),
+                issue_uri: Some("cairn://p/p/7".to_string()),
+                validation: MeasureValidation::Pending,
+            },
+            "agent",
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn listed(orch: &Orchestrator) -> WakeMeasure {
+        let mut measures = list_wake_measures(&orch.db.local, "thread").await.unwrap();
+        assert_eq!(measures.len(), 1);
+        measures.remove(0)
+    }
+
+    async fn validation_pushes(orch: &Orchestrator) -> Vec<String> {
+        orch.db
+            .local
+            .query_all(
+                "SELECT m.content FROM attention_pushes ap
+                   JOIN message_recipients mr ON mr.recipient_job_id = ap.recipient
+                   JOIN messages m ON m.id = mr.message_id
+                  WHERE ap.key LIKE 'measure-validation:%'",
+                (),
+                |row| row.text(0),
+            )
+            .await
+            .unwrap()
+    }
+
+    /// A query naming a column its merged issue adds is accepted while the
+    /// running build predates the merge; a boot that does not contain the
+    /// merge leaves it pending, and the first that does validates it without
+    /// a word once the column exists.
+    #[tokio::test]
+    async fn an_undeployed_issue_s_column_is_accepted_pending_and_validated_silently() {
+        let (orch, _) = merged_fixture("measure-pending-ok.db").await;
+        file_pending(&orch).await;
+        assert_eq!(
+            describe_measure_state(&listed(&orch).await),
+            "pending, unvalidated until a build contains p/7"
+        );
+
+        let pass = validate_pending_measures(&orch, &boot(OLDER), &Graph)
+            .await
+            .unwrap();
+        assert_eq!(pass.waiting, 1, "{pass:?}");
+        assert_eq!(listed(&orch).await.validation, MeasureValidation::Pending);
+
+        orch.db
+            .local
+            .execute("ALTER TABLE samples ADD COLUMN done_at INTEGER", ())
+            .await
+            .unwrap();
+        let pass = validate_pending_measures(&orch, &boot(CONTAINING), &Graph)
+            .await
+            .unwrap();
+        assert_eq!(pass.validated, 1, "{pass:?}");
+        let measure = listed(&orch).await;
+        assert_eq!(measure.validation, MeasureValidation::Validated);
+        assert_eq!(describe_measure_state(&measure), "pending");
+        assert!(validation_pushes(&orch).await.is_empty());
+    }
+
+    /// At the first boot containing its issue, a query that still does not
+    /// prepare wakes the filing thread once, with the error and the id.
+    #[tokio::test]
+    async fn a_pending_query_that_still_fails_at_its_boot_wakes_the_filer_once() {
+        let (orch, _) = merged_fixture("measure-pending-fail.db").await;
+        let measure = file_pending(&orch).await;
+        for _ in 0..2 {
+            validate_pending_measures(&orch, &boot(CONTAINING), &Graph)
+                .await
+                .unwrap();
+        }
+        let pushes = validation_pushes(&orch).await;
+        assert_eq!(pushes.len(), 1, "{pushes:?}");
+        for expected in [measure.id.as_str(), "no such column", "p/7", UNDEPLOYED_SQL] {
+            assert!(
+                pushes[0].contains(expected),
+                "{expected:?} in {}",
+                pushes[0]
+            );
+        }
+        let listed = listed(&orch).await;
+        assert_eq!(listed.validation, MeasureValidation::Failed);
+        assert_eq!(listed.state, "pending", "still runs at its due time");
+        assert!(
+            describe_measure_state(&listed).starts_with("pending, does not prepare"),
+            "{}",
+            describe_measure_state(&listed)
+        );
+    }
+
+    /// Only a missing name with a merged, undeployed issue is deferred; every
+    /// other refusal stands, and a missing name says how to be accepted.
+    #[tokio::test]
+    async fn every_other_unprepared_query_is_refused_as_before() {
+        let (orch, _) = merged_fixture("measure-pending-refuse.db").await;
+        let refusal = |sql: &'static str, issue: Option<&'static str>, at: &'static str| {
+            let orch = &orch;
+            async move {
+                validate_measure_filing(orch, APP_DB_SOURCE, sql, issue, Some(&boot(at)), &Graph)
+                    .await
+                    .unwrap_err()
+            }
+        };
+        let hint = "naming in issue the merged issue that adds it";
+
+        let no_issue = refusal(UNDEPLOYED_SQL, None, OLDER).await;
+        assert!(no_issue.contains("no such column"), "{no_issue}");
+        assert!(no_issue.contains(hint), "{no_issue}");
+
+        let deployed = refusal(UNDEPLOYED_SQL, Some("cairn://p/p/7"), CONTAINING).await;
+        assert!(deployed.contains("already contains p/7"), "{deployed}");
+        assert!(deployed.contains(hint), "{deployed}");
+
+        let unmerged = refusal(UNDEPLOYED_SQL, Some("cairn://p/p/8"), OLDER).await;
+        assert!(unmerged.contains("p/8 has not merged"), "{unmerged}");
+
+        for sql in ["SELECT label FROM samples WHERE", "DELETE FROM samples"] {
+            let error = refusal(sql, Some("cairn://p/p/7"), OLDER).await;
+            assert!(
+                error.starts_with("payload.measure.sql is refused"),
+                "{error}"
+            );
+            assert!(!error.contains(hint), "{sql}: {error}");
+        }
     }
 
     #[test]
