@@ -1,13 +1,12 @@
-//! Cross-process leases over the credentials in the credential store.
+//! Cross-process leases over stored credentials.
 //!
-//! A rotating OAuth refresh token is a single-use secret: spending it mints a
-//! replacement and destroys the original. Exactly one refresher may hold it at a
-//! time, and "one" has to mean one on the machine, not one per process. Cairn
-//! runs several processes over a single `CAIRN_HOME` — the runner, the desktop
-//! app, agent invocations, usage probes — and every one of them resolves the
-//! same `credentials.yaml`. A `Mutex` inside any of them is invisible to the rest,
-//! so the token gets spent twice and the provider answers `refresh_token_reused`
-//! to whichever process lost.
+//! Cairn runs several processes over a single `CAIRN_HOME` — the runner, the
+//! desktop app, agent invocations, usage probes — and they share its stores.
+//! Two kinds of work there must happen once on the machine, not once per
+//! process: a write to a store file (the secret store, `credentials.yaml`),
+//! where two unserialized writers lose one update; and spending a single-use
+//! rotating credential, which a second spender finds already destroyed. A
+//! `Mutex` inside any one process is invisible to the rest.
 //!
 //! The kernel's advisory file lock is the one mutual exclusion primitive all of
 //! them can see. It is also self-healing in the way this problem needs: the lock

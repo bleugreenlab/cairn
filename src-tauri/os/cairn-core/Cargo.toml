@@ -88,6 +88,7 @@ cairn-tokenize = { path = "../cairn-tokenize" }
 # extraction and HTML to markdown, shared by web reads and the browser read.
 cairn-web = { path = "../cairn-web" }
 cairn-sandbox = { path = "../cairn-sandbox" }
+cairn-secret-store = { path = "../cairn-secret-store" }
 ignore = "0.4"
 globset = "0.4"
 # The line merge the ordered-set landing merge re-runs around merged lists.
@@ -164,6 +165,7 @@ cairn-build-id = { path = "../cairn-build-id" }
 cairn-checkenv = { path = "../cairn-checkenv", features = ["test-utils"] }
 cairn-procmem = { path = "../cairn-procmem", features = ["test-utils"] }
 cairn-common = { path = "../cairn-common", features = ["test-utils"] }
+cairn-secret-store = { path = "../cairn-secret-store", features = ["test-utils"] }
 cairn-config = { path = "../cairn-config", features = ["test-utils"] }
 cairn-vcs = { path = "../cairn-vcs", features = ["test-utils"] }
 cairn-platform = { path = "../cairn-platform", features = ["test-utils"] }

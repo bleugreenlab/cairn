@@ -500,6 +500,142 @@ fn credential_stores_are_reached_only_through_the_broker() {
     );
 }
 
+/// Every non-test `path:line` in workspace Rust whose line contains `needle`.
+fn sites_of(files: &[(PathBuf, String)], needle: &str) -> Vec<String> {
+    offenders_outside(files, &[needle], &[])
+}
+
+/// A stored secret becomes plaintext in one place: the broker, which registers
+/// what it unseals before returning it.
+///
+/// The secret store's only plaintext read demands a `BrokerKey`, so the ban is
+/// on making one and on calling `unseal`: exactly one construction, and every
+/// call, inside `security/broker.rs`. A `use` that names `unseal_slot` elsewhere is
+/// caught too, so an imported free-standing call cannot slip past the `.`
+/// form. `BrokeredSecret::registered` is the carrier's constructor, and a
+/// carrier made outside the broker would look brokered without having been
+/// registered. Each needle must also be found where it belongs, so the test
+/// cannot pass by matching nothing.
+#[test]
+fn secrets_are_unsealed_only_by_the_broker() {
+    let files = workspace_rust_files();
+    let in_broker = |sites: &[String]| {
+        sites
+            .iter()
+            .filter(|site| site.contains("cairn-core/src/security/broker.rs:"))
+            .count()
+    };
+    for needle in [
+        "BrokerKey::new",
+        ".unseal_slot(",
+        "BrokeredSecret::registered(",
+    ] {
+        let sites = sites_of(&files, needle);
+        let outside: Vec<_> = sites
+            .iter()
+            .filter(|site| !site.contains("cairn-core/src/security/broker.rs:"))
+            .collect();
+        assert!(
+            outside.is_empty(),
+            "{needle} belongs only in the broker, which registers what it unseals: {outside:?}"
+        );
+        assert!(
+            in_broker(&sites) > 0,
+            "{needle} no longer appears in the broker"
+        );
+    }
+    assert_eq!(
+        in_broker(&sites_of(&files, "BrokerKey::new")),
+        1,
+        "the broker holds exactly one BrokerKey"
+    );
+    let imports: Vec<String> = sites_of(&files, "unseal_slot")
+        .into_iter()
+        .filter(|site| {
+            let Some((path, number)) = site
+                .rsplit_once(" (")
+                .and_then(|(location, _)| location.rsplit_once(':'))
+            else {
+                return false;
+            };
+            let Ok(number) = number.parse::<usize>() else {
+                return false;
+            };
+            files
+                .iter()
+                .find(|(file, _)| file.to_string_lossy() == path)
+                .and_then(|(_, source)| source.lines().nth(number - 1))
+                .is_some_and(|line| {
+                    let line = line.trim_start();
+                    line.starts_with("use ") || line.starts_with("pub use ")
+                })
+        })
+        .collect();
+    assert!(
+        imports.is_empty(),
+        "unseal_slot is called by its method path, never imported: {imports:?}"
+    );
+}
+
+/// One secret store, one AEAD. The store's sealing and its data key's holder
+/// each have a single home, so a second at-rest secret scheme cannot be born
+/// beside them unnoticed. (The legacy stores this replaces are retired family
+/// by family; their needles join this test as each one goes.)
+#[test]
+fn one_secret_store() {
+    assert_only_in(
+        &["XChaCha20Poly1305"],
+        &["cairn-secret-store/src/seal.rs"],
+        "secret store values are sealed in one place",
+    );
+    assert_only_in(
+        &["computer.cairn.secret-store"],
+        &["cairn-secret-store/src/custody/mod.rs"],
+        "the data key's keychain name has one home",
+    );
+    let files = workspace_rust_files();
+    for (home, needle) in [
+        ("cairn-secret-store/src/seal.rs", "XChaCha20Poly1305"),
+        (
+            "cairn-secret-store/src/custody/mod.rs",
+            "computer.cairn.secret-store",
+        ),
+    ] {
+        assert!(
+            files
+                .iter()
+                .any(|(path, source)| path.ends_with(home) && source.contains(needle)),
+            "{needle} no longer appears in {home}"
+        );
+    }
+}
+
+/// The secret store is written from desktop mutation routes, Cairn's own
+/// minting and refresh code, and the migrator, never from an agent's tool
+/// call: `put` records whatever provenance its caller passes, so the origin
+/// restriction is structural.
+#[test]
+fn the_secret_store_is_never_written_from_tool_dispatch() {
+    let files: Vec<_> = workspace_rust_files()
+        .into_iter()
+        .filter(|(path, _)| {
+            let path = path.to_string_lossy();
+            path.contains("cairn-core/src/mcp/handlers/") || path.contains("dispatch_tool")
+        })
+        .collect();
+    assert!(
+        !files.is_empty(),
+        "the tool dispatch handlers moved; update this test"
+    );
+    for needle in ["store::put(", "store::delete(", "secret_store::backend("] {
+        let sites = sites_of(&files, needle);
+        assert!(
+            sites.is_empty(),
+            "tool dispatch must not write the secret store ({needle}): {sites:?}"
+        );
+    }
+}
+
 /// The GitHub App's private key is signed with in exactly one place.
 ///
 /// This is the structural half of "provider operations are broker-performed".

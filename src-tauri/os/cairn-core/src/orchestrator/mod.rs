@@ -4107,6 +4107,9 @@ impl Orchestrator {
         self.register_hold_source(crate::config::keychain_read::health_source(
             self.services.emitter.clone(),
         ));
+        self.register_hold_source(crate::security::secret_store::start(
+            self.services.emitter.clone(),
+        ));
         self.spawn_pipe_floor();
         cairn_common::task::spawn(async move {
             {

@@ -68,12 +68,17 @@
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
-use cairn_common::auth::{MCP_SECRET_FILE, OPERATOR_SECRET_FILE};
+use cairn_common::auth::{MCP_SECRET_FILE, OPERATOR_SECRET_FILE, SECRET_STORE_FILE};
 
 use crate::SandboxPolicy;
 
 /// The files in a Cairn home this boundary keeps from every agent process.
-const CREDENTIAL_FILES: [&str; 2] = [OPERATOR_SECRET_FILE, MCP_SECRET_FILE];
+///
+/// The sealed secret store is here although every value in it is sealed: its
+/// key on macOS is a keychain item whose access list a run's binaries cannot
+/// pass silently, and refusing the ciphertext too means a run holds neither
+/// half.
+const CREDENTIAL_FILES: [&str; 3] = [OPERATOR_SECRET_FILE, MCP_SECRET_FILE, SECRET_STORE_FILE];
 
 /// The name every Cairn home directly inside the OS user's home begins with.
 const HOME_FAMILY_PREFIX: &str = ".cairn";
@@ -102,7 +107,8 @@ pub const OPERATOR_CREDENTIAL_REFUSAL: &str = concat!(
     "(in ~/.cairn, a dev-instance home such as ~/.cairn-dev-<branch>, or any other Cairn home) ",
     "and a runner's own `mcp_auth_secret` are the credentials of the person at the desktop and of ",
     "the runner itself, so a process holding one could approve its own escalation or act outside ",
-    "its run. No agent process may read, copy, link, rename, or write them, and the kernel refuses ",
+    "its run; `secrets.sealed` holds every stored credential, sealed. No agent process may read, ",
+    "copy, link, rename, or write them, and the kernel refuses ",
     "the access below the tool layer. This is not a file permission or a containment crossing: no fence answer, ",
     "`allowAll`, or permission response changes it. A run calls back with the credential Cairn ",
     "gave it, and authority requests are answered by the operator in the desktop app."
@@ -314,6 +320,7 @@ impl OperatorCredentialFloor {
             return false;
         }
         same_name(name, OPERATOR_SECRET_FILE)
+            || same_name(name, SECRET_STORE_FILE)
             || (same_name(name, MCP_SECRET_FILE) && !self.is_another_installs_dev_home(dir))
     }
 
@@ -471,6 +478,10 @@ impl OperatorCredentialFloor {
                     })
                     .map(|home| literal_rule(&home.join(MCP_SECRET_FILE))),
             );
+            // Every home's sealed store, dev instances' included, like the
+            // operator credential.
+            let store = regex_literal(SECRET_STORE_FILE);
+            credentials.push(format!("(regex #\"^{base}/{family}[^/]*/{store}$\")"));
             home_nodes.push(format!("(regex #\"^{base}/{family}[^/]*$\")"));
             // A symlink planted at a family name would relocate a future home
             // outside every rule above before its install ever wrote a credential.
@@ -575,6 +586,8 @@ impl HeldCredentials {
 fn credential_label(file: &str) -> &'static str {
     if file == OPERATOR_SECRET_FILE {
         "the operator credential operator_auth_secret"
+    } else if file == SECRET_STORE_FILE {
+        "the sealed secret store secrets.sealed"
     } else {
         "the machine secret mcp_auth_secret"
     }
@@ -1133,8 +1146,11 @@ mod tests {
             r#"(deny file-read-data file-write* (regex #"^/Users/x/\.cairn[^/]*/operator_auth_secret$") (regex #"^/Users/x/\.cairn("#
         ));
         assert!(rules.contains(
-            r#"(literal "/opt/cairn/home/operator_auth_secret") (literal "/opt/cairn/home/mcp_auth_secret"))"#
+            r#"(literal "/opt/cairn/home/operator_auth_secret") (literal "/opt/cairn/home/mcp_auth_secret") (literal "/opt/cairn/home/secrets.sealed"))"#
         ));
+        assert!(rules.contains(r#"(regex #"^/Users/x/\.cairn[^/]*/secrets\.sealed$")"#));
+        assert!(floor.names_credential(Path::new("/Users/x/.cairn-dev-feature/secrets.sealed")));
+        assert!(floor.names_credential(Path::new("/opt/cairn/home/secrets.sealed")));
         assert!(rules.contains(r#"(deny file-write-unlink (regex #"^/Users/x/\.cairn[^/]*$")"#));
         for node in ["/opt/cairn/home", "/opt/cairn", "/opt"] {
             assert!(rules.contains(&format!("(literal \"{node}\")")), "{node}");

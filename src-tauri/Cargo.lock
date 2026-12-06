@@ -1100,6 +1100,7 @@ dependencies = [
  "cairn-platform",
  "cairn-procmem",
  "cairn-sandbox",
+ "cairn-secret-store",
  "cairn-session",
  "cairn-symbols",
  "cairn-tls",
@@ -1165,13 +1166,14 @@ name = "cairn-credentials"
 version = "0.14.0"
 dependencies = [
  "base64 0.22.1",
+ "cairn-common",
  "cairn-domain",
  "cairn-models-types",
+ "cairn-secret-store",
  "chacha20poly1305",
  "chrono",
  "hostname",
  "http",
- "libc",
  "log",
  "rand 0.8.5",
  "serde",
@@ -1182,7 +1184,6 @@ dependencies = [
  "url",
  "uuid",
  "whoami",
- "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1451,6 +1452,30 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "uuid",
+]
+
+[[package]]
+name = "cairn-secret-store"
+version = "0.14.0"
+dependencies = [
+ "base64 0.22.1",
+ "cairn-common",
+ "chacha20poly1305",
+ "chrono",
+ "hex",
+ "hkdf",
+ "keyring",
+ "libc",
+ "log",
+ "rand 0.8.5",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2 0.10.9",
+ "tempfile",
+ "uuid",
+ "windows-sys 0.59.0",
+ "zeroize",
 ]
 
 [[package]]

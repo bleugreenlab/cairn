@@ -38,7 +38,7 @@ const SESSION_RESUME_WINDOW: Duration = Duration::from_secs(5 * 60);
 
 fn channel_token_error(
     channel: &str,
-    token: &Result<Option<crate::security::broker::BrokeredSecret>, String>,
+    token: &Result<Option<crate::security::BrokeredSecret>, String>,
 ) -> Option<String> {
     match token {
         Err(error) => Some(error.clone()),
@@ -1471,7 +1471,7 @@ pub fn telegram_identity_error(
 pub(crate) fn telegram_identity_error_for_brokered_token(
     chat_id: &str,
     allow_from: &[String],
-    token: &crate::security::broker::BrokeredSecret,
+    token: &crate::security::BrokeredSecret,
 ) -> Option<String> {
     telegram_identity_error(chat_id, allow_from, token.expose())
 }

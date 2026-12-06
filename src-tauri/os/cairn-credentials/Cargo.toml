@@ -6,6 +6,8 @@ description = "Provider accounts, credential storage, leases, and selection"
 license = "BUSL-1.1"
 
 [dependencies]
+cairn-common = { path = "../cairn-common" }
+cairn-secret-store = { path = "../cairn-secret-store" }
 cairn-models-types = { path = "../cairn-models-types" }
 cairn-domain = { path = "../cairn-domain" }
 serde = { version = "1.0", features = ["derive"] }
@@ -23,11 +25,6 @@ sha2 = "0.10"
 hostname = "0.4"
 whoami = "1"
 
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem", "Win32_System_IO"] }
 
 [dev-dependencies]
 tempfile = "3"

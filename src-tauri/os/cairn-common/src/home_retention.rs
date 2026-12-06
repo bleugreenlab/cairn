@@ -677,6 +677,12 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
         Authored("stored credentials"),
     ),
     file(
+        "secrets.sealed",
+        "cairn-secret-store",
+        "identity",
+        Authored("sealed secrets; a reset after a lost key keeps the old file beside it as secrets.sealed.orphaned-<time>"),
+    ),
+    file(
         "mcp_tools.json",
         "cairn-core MCP tool catalog",
         "performance",

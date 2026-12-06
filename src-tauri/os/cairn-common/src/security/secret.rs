@@ -365,6 +365,49 @@ impl SecretMaterial {
     }
 }
 
+/// A credential the broker resolved and registered.
+///
+/// Lives here, beside [`SecretMaterial`], so crates below `cairn-core` (the
+/// provider credential and model crates) can receive a brokered value; only
+/// the broker produces one.
+///
+/// Deliberately missing: `Debug`, `Display`, `Serialize`, `Deserialize`,
+/// `Clone`, and `PartialEq`. There is exactly one way to reach the bytes,
+/// [`Self::expose`], so every place plaintext leaves the broker is a named,
+/// greppable call rather than an incidental `{:?}` or `to_string`.
+pub struct BrokeredSecret {
+    value: Zeroizing<String>,
+    id: SecretId,
+}
+
+impl BrokeredSecret {
+    /// Wrap a value already registered with the scrubbing registry under `id`.
+    ///
+    /// The broker's constructor. A structural test keeps every call inside
+    /// `cairn-core`'s `security/broker.rs`, because a carrier made anywhere
+    /// else would look brokered without having been registered.
+    pub fn registered(value: String, id: SecretId) -> Self {
+        Self {
+            value: Zeroizing::new(value),
+            id,
+        }
+    }
+
+    /// The credential's plaintext, for injection into a transport.
+    ///
+    /// The deliberate exposure. The returned borrow belongs in an HTTP header,
+    /// a child process environment, or a request body, never in a log line, a
+    /// serializer, a database row, or anything a model observes.
+    pub fn expose(&self) -> &str {
+        &self.value
+    }
+
+    /// Non-secret identity, safe in logs and detection reports.
+    pub fn id(&self) -> &SecretId {
+        &self.id
+    }
+}
+
 /// Every recognized encoding of one registered credential.
 pub(crate) struct DerivedForms {
     forms: Vec<(MatchRule, Zeroizing<Vec<u8>>)>,

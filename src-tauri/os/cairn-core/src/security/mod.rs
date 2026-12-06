@@ -106,6 +106,7 @@ pub mod lease;
 pub mod prose_scrub;
 pub mod remediation;
 pub mod sanitize;
+pub mod secret_store;
 
 // The registry, the secret material, and the streaming scrubber live in
 // `cairn-common`: the remote executor scrubs its own output against the same
@@ -114,7 +115,7 @@ pub mod sanitize;
 // friends stay the one path callers name.
 pub use cairn_common::security::{registry, secret, stream};
 
-pub use broker::{BrokeredMcpConfig, BrokeredSecret, CredentialSource, Declared};
+pub use broker::{BrokeredMcpConfig, CredentialSource, Declared};
 pub use cairn_common::security::{REDACTED, REDACTION_MARKER_BYTES};
 pub use crossing::{
     CheckedInvocation, Crossing, DetectionReport, ModelInvocation, ObservedSafe,
@@ -132,7 +133,7 @@ pub use registry::{
 };
 pub use remediation::{Disclosure, Response as DisclosureResponse, SinkKind};
 pub use sanitize::{redaction_policy, RedactionPolicy, SanitizeMode, Sanitizer};
-pub use secret::{MatchRule, SecretCategory, SecretId, SecretMaterial};
+pub use secret::{BrokeredSecret, MatchRule, SecretCategory, SecretId, SecretMaterial};
 pub use stream::StreamingScrubber;
 
 /// How much of the system the secret invariant actually covers.

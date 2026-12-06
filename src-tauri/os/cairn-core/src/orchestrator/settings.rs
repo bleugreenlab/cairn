@@ -10,7 +10,7 @@ use super::Orchestrator;
 // token can open a keychain authorization dialog and block headless runners.
 fn validate_telegram_channel_update(
     channels: Option<&ChannelsConfig>,
-    token: impl FnOnce() -> Result<Option<crate::security::broker::BrokeredSecret>, String>,
+    token: impl FnOnce() -> Result<Option<crate::security::BrokeredSecret>, String>,
 ) -> Result<(), String> {
     let Some(channels) = channels else {
         return Ok(());

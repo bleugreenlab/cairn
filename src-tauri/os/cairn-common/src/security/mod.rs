@@ -26,7 +26,7 @@ pub use registry::{
     registry, Detection, Detections, RegistrationRefused, RegistrySnapshot, SecretGuard,
     SecretMetadata, SecretRegistry,
 };
-pub use secret::{MatchRule, SecretCategory, SecretId, SecretMaterial};
+pub use secret::{BrokeredSecret, MatchRule, SecretCategory, SecretId, SecretMaterial};
 pub use stream::StreamingScrubber;
 
 /// What replaces a redacted value. One marker for every rule: the marker itself

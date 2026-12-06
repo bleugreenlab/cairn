@@ -24,6 +24,55 @@ pub const MCP_SECRET_FILE: &str = "mcp_auth_secret";
 /// `cairn_core::authorization::protected` refuses it to the structured verbs.
 pub const OPERATOR_SECRET_FILE: &str = "operator_auth_secret";
 
+/// File name of the sealed secret store, under a Cairn home.
+///
+/// Every value in it is sealed, but a run is refused even the ciphertext: on
+/// macOS the operator credential floor names this file beside the two above
+/// (`cairn_sandbox::operator_credential`). See the `cairn-secret-store` crate.
+pub const SECRET_STORE_FILE: &str = "secrets.sealed";
+
+/// Where Linux keeps the secret store's data key for one mode (`dev`, `prod`):
+/// `$XDG_CONFIG_HOME/cairn/secret-store-{env}.key`, defaulting to
+/// `~/.config/cairn/`.
+///
+/// Deliberately outside every Cairn home, so copying or backing up a home does
+/// not carry the key that opens it. `None` when no config directory resolves.
+pub fn secret_store_key_path(env: &str) -> Option<std::path::PathBuf> {
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| dirs::home_dir().map(|home| home.join(".config")))?;
+    Some(config.join("cairn").join(format!("secret-store-{env}.key")))
+}
+
+/// Where the lock that serializes minting a keychain-held secret store key
+/// lives: the per-user local data directory (`~/Library/Application
+/// Support/cairn` on macOS, `%LOCALAPPDATA%\cairn` on Windows).
+///
+/// Outside every Cairn home on purpose: one key serves every home of a mode,
+/// so only a lock every home resolves to can serialize minting it.
+pub fn secret_store_lock_dir() -> Option<std::path::PathBuf> {
+    dirs::data_local_dir().map(|dir| dir.join("cairn"))
+}
+
+/// Every secret store data-key file this machine may hold: both modes' Linux
+/// key files. Empty elsewhere, where the key lives in the platform keychain.
+///
+/// A refusal list for anything that would read files on an agent's behalf: the
+/// key sits outside the Cairn home, so a rule that covers only home paths does
+/// not cover it.
+pub fn secret_store_key_paths() -> Vec<std::path::PathBuf> {
+    if cfg!(target_os = "linux") {
+        ["dev", "prod"]
+            .into_iter()
+            .filter_map(secret_store_key_path)
+            .collect()
+    } else {
+        Vec::new()
+    }
+}
+
 /// The HTTP header the desktop operator credential is presented in.
 ///
 /// A wire contract between the native desktop shell that sends it and the

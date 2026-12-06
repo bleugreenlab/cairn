@@ -82,7 +82,7 @@ use zeroize::Zeroizing;
 use crate::config::mcp_servers::McpServerConfig;
 
 use super::registry::registry;
-use super::secret::{SecretCategory, SecretId, SecretMaterial};
+use super::secret::{BrokeredSecret, SecretCategory, SecretId, SecretMaterial};
 
 /// The workspace every brokered credential is scoped to.
 ///
@@ -271,34 +271,6 @@ impl CredentialSource {
                 SecretCategory::CallbackCredential
             }
         }
-    }
-}
-
-/// A credential the broker resolved.
-///
-/// Deliberately missing: `Debug`, `Display`, `Serialize`, `Deserialize`,
-/// `Clone`, and `PartialEq`. There is exactly one way to reach the bytes —
-/// [`Self::expose`] — so every place plaintext leaves the broker is a named,
-/// greppable call rather than an incidental `{:?}` or `to_string`.
-/// `security::crossing` proves the absence of those impls at compile time.
-pub struct BrokeredSecret {
-    value: Zeroizing<String>,
-    id: SecretId,
-}
-
-impl BrokeredSecret {
-    /// The credential's plaintext, for injection into a transport.
-    ///
-    /// The deliberate exposure. The returned borrow belongs in an HTTP header,
-    /// a child process environment, or a request body — never in a log line, a
-    /// serializer, a database row, or anything a model observes.
-    pub fn expose(&self) -> &str {
-        &self.value
-    }
-
-    /// Non-secret identity, safe in logs and detection reports.
-    pub fn id(&self) -> &SecretId {
-        &self.id
     }
 }
 
@@ -640,10 +612,7 @@ pub async fn mcp_oauth_token(
         credential_key: credential_key.to_string(),
     };
     register(&source, Declared::Secret, purpose, value.clone());
-    Ok(Some(BrokeredSecret {
-        value: Zeroizing::new(value),
-        id: source.secret_id(),
-    }))
+    Ok(Some(BrokeredSecret::registered(value, source.secret_id())))
 }
 
 /// A credential a pack declares, for that pack's provider to send.
@@ -668,10 +637,7 @@ pub fn pack_credential(
         var: var.to_string(),
     };
     register(&source, Declared::Secret, purpose, value.clone());
-    Ok(Some(BrokeredSecret {
-        value: Zeroizing::new(value),
-        id: source.secret_id(),
-    }))
+    Ok(Some(BrokeredSecret::registered(value, source.secret_id())))
 }
 
 /// The access token of a pack's `oauth` credential, refreshed when the store
@@ -693,10 +659,7 @@ pub async fn pack_oauth_token(
         credential: credential.to_string(),
     };
     register(&source, Declared::Secret, purpose, value.clone());
-    Ok(Some(BrokeredSecret {
-        value: Zeroizing::new(value),
-        id: source.secret_id(),
-    }))
+    Ok(Some(BrokeredSecret::registered(value, source.secret_id())))
 }
 
 /// What [`adopt_legacy_key`] did.
@@ -758,10 +721,7 @@ pub fn web_provider_key(
         var: var.to_string(),
     };
     register(&source, Declared::Secret, purpose, value.clone());
-    Ok(Some(BrokeredSecret {
-        value: Zeroizing::new(value),
-        id: source.secret_id(),
-    }))
+    Ok(Some(BrokeredSecret::registered(value, source.secret_id())))
 }
 
 /// GitHub App authentication, performed by the broker rather than handed out.
@@ -1423,6 +1383,294 @@ pub mod backend {
             "agent process credential (unleased injection)",
             value.to_string(),
         );
+    }
+}
+
+/// The secret store, brokered.
+///
+/// Metadata (`presence`, `lookup`, group generations) needs no plaintext and
+/// registers nothing. A value leaves the store only through [`resolve`], which
+/// unseals with this process's one [`BrokerKey`] and registers what it unseals
+/// before returning it. [`put`] registers an incoming secret before sealing
+/// it, so a value is a scrub target from the moment Cairn holds it.
+///
+/// Nothing here is reachable from an agent's tool call: the writers are
+/// desktop mutation routes, Cairn's own minting and refresh code, and the
+/// migrator. A structural test keeps `store::put` out of tool dispatch.
+pub mod store {
+    use std::sync::{Arc, OnceLock};
+
+    use cairn_secret_store::{
+        BrokerKey, Locator, Presence, Provenance, SecretBackend, SecretRef, SlotKind, SlotMeta,
+        SlotValue, SlotWrite, StoreError, Unavailable,
+    };
+
+    use super::{register, CredentialSource, Declared};
+    use crate::security::BrokeredSecret;
+
+    /// This process's capability to unseal. The only construction in the
+    /// workspace; see `cairn_secret_store::BrokerKey`.
+    fn broker_key() -> &'static BrokerKey {
+        static KEY: OnceLock<BrokerKey> = OnceLock::new();
+        KEY.get_or_init(BrokerKey::new)
+    }
+
+    fn backend() -> Result<Arc<dyn SecretBackend>, Unavailable> {
+        crate::security::secret_store::backend()
+            .ok_or_else(|| Unavailable::new("the secret store has not been opened yet"))
+    }
+
+    fn declared(kind: SlotKind) -> Declared {
+        match kind {
+            SlotKind::Secret => Declared::Secret,
+            SlotKind::Configuration => Declared::Configuration,
+        }
+    }
+
+    pub fn presence(locator: &Locator) -> Result<Presence, Unavailable> {
+        backend()?.presence(locator)
+    }
+
+    pub fn lookup(locator: &Locator) -> Result<Option<SlotMeta>, Unavailable> {
+        backend()?.lookup(locator)
+    }
+
+    pub fn group_generation(group: &str) -> Result<u64, Unavailable> {
+        backend()?.group_generation(group)
+    }
+
+    /// Create or rotate a slot, bumping each named witness group in the same
+    /// write. `source` names the credential for registration.
+    pub fn put(
+        source: &CredentialSource,
+        write: SlotWrite,
+        groups: &[&str],
+    ) -> Result<SlotMeta, StoreError> {
+        put_with(&*backend()?, source, write, groups)
+    }
+
+    pub fn delete(locator: &Locator, groups: &[&str]) -> Result<bool, StoreError> {
+        backend()?.delete(locator, groups)
+    }
+
+    /// One field of a slot, registered under `source` before it is returned.
+    /// An unavailable store is an error, never an absent value.
+    pub fn resolve(
+        source: &CredentialSource,
+        slot: &SecretRef,
+        field: &str,
+        purpose: &str,
+    ) -> Result<Option<BrokeredSecret>, Unavailable> {
+        resolve_with(&*backend()?, source, slot, field, purpose)
+    }
+
+    fn put_with(
+        backend: &dyn SecretBackend,
+        source: &CredentialSource,
+        write: SlotWrite,
+        groups: &[&str],
+    ) -> Result<SlotMeta, StoreError> {
+        let declared = declared(write.kind);
+        for name in write.value.field_names() {
+            if let Some(value) = write.value.field(name) {
+                register(source, declared, "secret store write", value.to_string());
+            }
+        }
+        backend.put(write, groups)
+    }
+
+    fn resolve_with(
+        backend: &dyn SecretBackend,
+        source: &CredentialSource,
+        slot: &SecretRef,
+        field: &str,
+        purpose: &str,
+    ) -> Result<Option<BrokeredSecret>, Unavailable> {
+        let Some(unsealed) = backend.unseal_slot(broker_key(), slot)? else {
+            return Ok(None);
+        };
+        let Some(value) = unsealed.value.field(field) else {
+            return Ok(None);
+        };
+        let value = value.to_string();
+        register(source, declared(unsealed.meta.kind), purpose, value.clone());
+        Ok(Some(BrokeredSecret::registered(value, source.secret_id())))
+    }
+
+    /// The broker as the provider-account resolver for the crates below
+    /// `cairn-core`. Installed at startup by `security::secret_store::start`.
+    pub struct BrokerAccountSecrets;
+
+    impl cairn_models::accounts::AccountSecrets for BrokerAccountSecrets {
+        fn resolve(
+            &self,
+            slot: &SecretRef,
+            field: &str,
+            provider: &str,
+            account_id: &str,
+            purpose: &str,
+        ) -> Result<Option<BrokeredSecret>, Unavailable> {
+            let source = CredentialSource::ModelBackend {
+                provider: provider.to_string(),
+                account_id: account_id.to_string(),
+            };
+            resolve(&source, slot, field, purpose)
+        }
+
+        fn put(
+            &self,
+            provider: &str,
+            locator: Locator,
+            label: String,
+            value: SlotValue,
+            provenance: Provenance,
+        ) -> Result<SlotMeta, StoreError> {
+            let source = CredentialSource::ModelBackend {
+                provider: provider.to_string(),
+                account_id: locator.owner.clone(),
+            };
+            let write = SlotWrite {
+                locator,
+                kind: SlotKind::Secret,
+                label,
+                provenance,
+                audience: None,
+                value,
+            };
+            put(&source, write, &[])
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::time::Duration;
+
+        use cairn_common::identity::PrincipalRef;
+        use cairn_secret_store::custody::MemoryCustody;
+        use cairn_secret_store::{Dek, Family, Scope, SealedFileStore, Via};
+        use zeroize::Zeroizing;
+
+        use super::*;
+        use crate::security::registry;
+
+        fn is_registered(id: &str) -> bool {
+            registry()
+                .metadata()
+                .iter()
+                .any(|entry| entry.id.as_str() == id)
+        }
+
+        fn source(account: &str) -> CredentialSource {
+            CredentialSource::ModelBackend {
+                provider: "anthropic".into(),
+                account_id: account.into(),
+            }
+        }
+
+        fn write(account: &str, value: &str, kind: SlotKind) -> SlotWrite {
+            let machine = PrincipalRef::Machine {
+                device_id: "dev_test".into(),
+            };
+            SlotWrite {
+                locator: Locator::new(Family::Provider, Scope::Workspace, account, "apiKey")
+                    .unwrap(),
+                kind,
+                label: "API key".into(),
+                provenance: Provenance {
+                    requester: None,
+                    supplier: Some(machine.clone()),
+                    supplier_appearance: None,
+                    writer: machine,
+                    supplied_at: 0,
+                    via: Via::Settings,
+                },
+                audience: None,
+                value: SlotValue::single("apiKey", Zeroizing::new(value.to_string())),
+            }
+        }
+
+        #[test]
+        fn a_stored_secret_is_registered_on_write_and_on_resolve() {
+            let home = tempfile::tempdir().unwrap();
+            let store = SealedFileStore::open(
+                home.path(),
+                Arc::new(MemoryCustody::new()),
+                Duration::from_secs(10),
+            );
+            let account = "acct-broker-store-write";
+            let meta = put_with(
+                &store,
+                &source(account),
+                write(account, "sk-ant-broker-store-9Qw2Er7Ty4", SlotKind::Secret),
+                &[],
+            )
+            .unwrap();
+            let id = format!("model-backend:anthropic:{account}");
+            assert!(is_registered(&id), "registered before it was sealed");
+
+            let resolved = resolve_with(&store, &source(account), &meta.slot_ref, "apiKey", "test")
+                .unwrap()
+                .unwrap();
+            assert_eq!(resolved.expose(), "sk-ant-broker-store-9Qw2Er7Ty4");
+            assert_eq!(resolved.id().as_str(), id);
+            assert!(
+                resolve_with(&store, &source(account), &meta.slot_ref, "other", "test")
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        #[test]
+        fn configuration_slots_resolve_without_registering() {
+            let home = tempfile::tempdir().unwrap();
+            let store = SealedFileStore::open(
+                home.path(),
+                Arc::new(MemoryCustody::new()),
+                Duration::from_secs(10),
+            );
+            let account = "acct-broker-store-config";
+            let meta = put_with(
+                &store,
+                &source(account),
+                write(
+                    account,
+                    "/Users/someone/Applications/tool",
+                    SlotKind::Configuration,
+                ),
+                &[],
+            )
+            .unwrap();
+            let resolved = resolve_with(&store, &source(account), &meta.slot_ref, "apiKey", "test")
+                .unwrap()
+                .unwrap();
+            assert_eq!(resolved.expose(), "/Users/someone/Applications/tool");
+            assert!(!is_registered(&format!(
+                "model-backend:anthropic:{account}"
+            )));
+        }
+
+        #[test]
+        fn a_locked_store_refuses_and_registers_nothing() {
+            let home = tempfile::tempdir().unwrap();
+            let custody = Arc::new(MemoryCustody::holding(Dek::generate()));
+            custody.stall();
+            let store =
+                SealedFileStore::open(home.path(), custody.clone(), Duration::from_millis(50));
+            let account = "acct-broker-store-locked";
+            let slot =
+                SecretRef::parse("secret-store/sl_0123456789abcdef0123456789abcdef").unwrap();
+            assert!(resolve_with(&store, &source(account), &slot, "apiKey", "test").is_err());
+            assert!(matches!(
+                put_with(
+                    &store,
+                    &source(account),
+                    write(account, "sk-ant-never-stored-3Fg6Hj8Kl1", SlotKind::Secret),
+                    &[]
+                ),
+                Err(StoreError::Unavailable(_))
+            ));
+            custody.release();
+        }
     }
 }
 
@@ -2233,21 +2481,21 @@ mod tests {
 
         absence_probe!(
             secret_debug,
-            crate::security::broker::BrokeredSecret,
+            crate::security::BrokeredSecret,
             std::fmt::Debug,
             brokered_secret_has_no_debug,
             "BrokeredSecret must not be formattable"
         );
         absence_probe!(
             secret_serialize,
-            crate::security::broker::BrokeredSecret,
+            crate::security::BrokeredSecret,
             serde::Serialize,
             brokered_secret_has_no_serde,
             "BrokeredSecret must not be serializable"
         );
         absence_probe!(
             secret_clone,
-            crate::security::broker::BrokeredSecret,
+            crate::security::BrokeredSecret,
             Clone,
             brokered_secret_cannot_be_cloned,
             "BrokeredSecret must not be cloneable into an un-zeroized copy"
