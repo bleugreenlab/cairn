@@ -1241,12 +1241,7 @@ fn render_record_segment<'t>(
     meta.shown_units = shown;
     let head = header(&meta, shown, truncated);
     let rendered_body = if blocked_oversized_record {
-        serde_json::json!({
-            "type": "error",
-            "error": "record exceeds read budget; select fewer columns or shorter values",
-            "offset": meta.offset,
-        })
-        .to_string()
+        oversized_record_refusal(&meta, body, body_budget, &|text: &str| meter.count(text))
     } else {
         kept_body.to_string()
     };
@@ -1270,6 +1265,201 @@ fn render_record_segment<'t>(
 
     meta.truncated = truncated;
     RenderedSegment { text, meta, images }
+}
+
+/// One column of a record too large to read: its name, its size in bytes, and
+/// the top-level keys of its value when that value is a JSON object.
+struct RecordColumn {
+    name: String,
+    bytes: usize,
+    keys: Vec<String>,
+}
+
+/// The columns of the first record of a line-framed SQL page, read from its
+/// `columns` line and `row` line (`format=json`) or its TSV header and row.
+fn record_columns(prelude: &[&str], record: &str, json: bool) -> Vec<RecordColumn> {
+    let object_keys = |text: &str| match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(serde_json::Value::Object(map)) => map.keys().take(6).cloned().collect(),
+        _ => Vec::new(),
+    };
+    let (names, cells): (Vec<String>, Vec<(usize, Vec<String>)>) = if json {
+        let names = prelude
+            .first()
+            .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .and_then(|head| {
+                head["columns"].as_array().map(|columns| {
+                    columns
+                        .iter()
+                        .map(|name| name.as_str().unwrap_or_default().to_string())
+                        .collect()
+                })
+            })
+            .unwrap_or_default();
+        let cells = serde_json::from_str::<serde_json::Value>(record)
+            .ok()
+            .and_then(|row| row["values"].as_array().cloned())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|value| match value {
+                serde_json::Value::String(text) => (text.len(), object_keys(&text)),
+                other => (other.to_string().len(), Vec::new()),
+            })
+            .collect();
+        (names, cells)
+    } else {
+        let names = prelude
+            .last()
+            .map(|header| header.split('\t').map(str::to_string).collect())
+            .unwrap_or_default();
+        let cells = record
+            .split('\t')
+            .map(|cell| (cell.len(), object_keys(cell)))
+            .collect();
+        (names, cells)
+    };
+    cells
+        .into_iter()
+        .enumerate()
+        .map(|(index, (bytes, keys))| RecordColumn {
+            name: names
+                .get(index)
+                .filter(|name| !name.is_empty())
+                .cloned()
+                .unwrap_or_else(|| format!("column_{}", index + 1)),
+            bytes,
+            keys,
+        })
+        .collect()
+}
+
+/// A slice length that fits `bytes` with room to spare, rounded down to a
+/// figure a reader can type.
+fn round_slice(bytes: usize) -> usize {
+    let spare = bytes * 4 / 5;
+    match spare {
+        0..=199 => 100,
+        200..=9_999 => spare / 100 * 100,
+        _ => spare / 1_000 * 1_000,
+    }
+}
+
+/// The home `@cairn/sdk`'s `db(home)` opens for the database root `root`:
+/// `cairn://db` itself, or the thread whose `<home>/db` it is.
+fn sdk_db_home(root: &str) -> &str {
+    if root == "cairn://db" {
+        root
+    } else {
+        root.strip_suffix("/db").unwrap_or(root)
+    }
+}
+
+/// The reply for a page whose first record alone outgrows the read budget
+/// (`budget` tokens for the body): how large the record is against that
+/// budget, which columns make it so, and, for a `?sql=` read, the three ways
+/// to get it — from code, which is not budgeted; a `substr` slice sized to
+/// fit; or `json_extract` of the fields wanted. One JSON error object under
+/// `format=json`, one line of text otherwise.
+fn oversized_record_refusal(
+    meta: &SegmentMeta,
+    body: &str,
+    budget: u32,
+    count: &dyn Fn(&str) -> u32,
+) -> String {
+    let split = split_target_query(&meta.uri).ok();
+    let param = |key: &str| {
+        split
+            .as_ref()
+            .and_then(|split| split.params.iter().find(|param| param.key == key))
+            .map(|param| param.value.clone())
+    };
+    let json = param("format").as_deref() == Some("json");
+    let prelude_count = meta.record_prelude_lines.unwrap_or(0);
+    let mut lines = body.lines();
+    let prelude: Vec<&str> = lines.by_ref().take(prelude_count).collect();
+    let record = lines.next().unwrap_or_default();
+    let (unit, measured) = if record.is_empty() {
+        ("the columns line".to_string(), prelude.join("\n"))
+    } else {
+        (format!("record {}", meta.offset + 1), record.to_string())
+    };
+    let bytes = measured.len();
+    let tokens = count(&measured);
+    let mut columns = if record.is_empty() {
+        Vec::new()
+    } else {
+        record_columns(&prelude, record, json)
+    };
+    columns.sort_by_key(|column| std::cmp::Reverse(column.bytes));
+    let large: Vec<&RecordColumn> = columns
+        .iter()
+        .enumerate()
+        .take_while(|(rank, column)| *rank == 0 || column.bytes * 4 >= bytes)
+        .take(3)
+        .map(|(_, column)| column)
+        .collect();
+
+    let mut message = format!(
+        "{unit} is {bytes} bytes (~{tokens} tokens), over this read's {budget}-token budget"
+    );
+    if !large.is_empty() {
+        let named: Vec<String> = large
+            .iter()
+            .map(|column| format!("`{}` ({} bytes)", column.name, column.bytes))
+            .collect();
+        message.push_str(&format!("; largest column: {}", named.join(", ")));
+    }
+    let sql = param("sql");
+    let routes = match (&sql, split.as_ref(), large.first()) {
+        (Some(sql), Some(split), Some(largest)) => {
+            let home = sdk_db_home(&split.identity);
+            let code = format!(
+                "import {{ db }} from \"@cairn/sdk\"; const {{ rows }} = await db({}).query({}); console.log(JSON.stringify(rows));",
+                serde_json::to_string(home).unwrap_or_default(),
+                serde_json::to_string(sql.trim()).unwrap_or_default(),
+            );
+            let bytes_per_token = bytes as f64 / f64::from(tokens.max(1));
+            let room = (f64::from(budget) * bytes_per_token) as usize;
+            let slice = round_slice(room.saturating_sub(bytes - largest.bytes));
+            let mut routes = vec![
+                format!(
+                    "read it whole from code, which is not budgeted: `run` an inline TypeScript item: {code}"
+                ),
+                format!(
+                    "slice it: select substr({}, 1, {slice}) in its place, then from {} for the next slice",
+                    largest.name,
+                    slice + 1
+                ),
+            ];
+            if !largest.keys.is_empty() {
+                routes.push(format!(
+                    "pick fields: json_extract({}, '$.{}') (its keys include {})",
+                    largest.name,
+                    largest.keys[0],
+                    largest.keys.join(", ")
+                ));
+            }
+            routes
+        }
+        _ => vec!["select fewer columns or shorter values".to_string()],
+    };
+    message.push_str(&format!(". {}.", routes.join("; or ")));
+
+    if !json {
+        return message;
+    }
+    serde_json::json!({
+        "type": "error",
+        "error": message,
+        "offset": meta.offset,
+        "recordBytes": bytes,
+        "recordTokens": tokens,
+        "budgetTokens": budget,
+        "largestColumns": large
+            .iter()
+            .map(|column| serde_json::json!({ "name": column.name, "bytes": column.bytes }))
+            .collect::<Vec<_>>(),
+    })
+    .to_string()
 }
 
 /// Render a standalone segment under the calling backend's client delivery
@@ -2596,6 +2786,70 @@ mod tests {
         let error_line = out.text.lines().find(|line| line.starts_with('{')).unwrap();
         let error: serde_json::Value = serde_json::from_str(error_line).unwrap();
         assert_eq!(error["type"], "error");
+    }
+
+    /// A `?sql=` row over the budget is refused with what a reader needs to
+    /// get it anyway: the record's size, the budget, the column that makes it
+    /// large, and each way out (code, a slice, a field) as text to copy.
+    #[test]
+    fn an_oversized_sql_row_names_its_column_the_budget_and_the_routes() {
+        let report = serde_json::json!({ "summary": "s", "rows": "x".repeat(3_000) }).to_string();
+        let body = format!(
+            "{}\n{}",
+            serde_json::json!({ "type": "columns", "columns": ["id", "report_json"] }),
+            serde_json::json!({ "type": "row", "values": [26, report] }),
+        );
+        let sql = "SELECT id, report_json FROM storage_census WHERE id = 26";
+        let mut segment = record_seg(
+            &format!("cairn://db?sql={sql}&format=json"),
+            &body,
+            Some(1),
+            1,
+            Some("rows"),
+            0,
+        );
+        segment.meta.record_prelude_lines = Some(1);
+
+        let out = render_segment(segment, 400);
+
+        let line = out.text.lines().find(|line| line.starts_with('{')).unwrap();
+        let error: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(error["type"], "error");
+        assert_eq!(error["largestColumns"][0]["name"], "report_json");
+        assert_eq!(error["largestColumns"][0]["bytes"], report.len());
+        assert!(error["budgetTokens"].as_u64().unwrap() < 400);
+        let message = error["error"].as_str().unwrap();
+        for needle in [
+            format!("`report_json` ({} bytes)", report.len()),
+            "-token budget".to_string(),
+            "db(\"cairn://db\").query(".to_string(),
+            format!("{:?}", sql),
+            "substr(report_json, 1, ".to_string(),
+            "json_extract(report_json, '$.".to_string(),
+        ] {
+            assert!(message.contains(&needle), "{needle} missing: {message}");
+        }
+
+        // Without format=json the same account is one line of text, and a
+        // thread database's code route opens the thread, not `<db>/db`.
+        let tsv = format!("id\treport_json\n26\t{report}");
+        let mut segment = record_seg(
+            &format!("cairn://p/proj/notes/db?sql={sql}"),
+            &tsv,
+            Some(1),
+            1,
+            Some("rows"),
+            0,
+        );
+        segment.meta.record_prelude_lines = Some(1);
+        let out = render_segment(segment, 400);
+        let line = out
+            .text
+            .lines()
+            .find(|line| line.starts_with("record 1 is "))
+            .unwrap_or_else(|| panic!("{}", out.text));
+        assert!(line.contains("`report_json`"), "{line}");
+        assert!(line.contains("db(\"cairn://p/proj/notes\")"), "{line}");
     }
 
     #[test]

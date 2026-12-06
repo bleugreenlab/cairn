@@ -320,13 +320,32 @@ pub fn windowed_grep_adjustment_for(
     Some(windowed_grep_adjustment(offset, limit))
 }
 
+/// `text` with every `%` not followed by two hex digits written as `%25`.
+fn escape_malformed_percents(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut fixed = String::with_capacity(text.len() + 4);
+    for (index, ch) in text.char_indices() {
+        let escape = ch == '%'
+            && bytes.len() > index + 2
+            && bytes[index + 1].is_ascii_hexdigit()
+            && bytes[index + 2].is_ascii_hexdigit();
+        if ch == '%' && !escape {
+            fixed.push_str("%25");
+        } else {
+            fixed.push(ch);
+        }
+    }
+    fixed
+}
+
 /// Bring a read target to the form its reader accepts wherever the request
 /// can mean exactly one thing, and return what was changed. A read mutates
 /// nothing and shows what it returned, so a definite rewrite is carried out
 /// and named rather than refused (tenet 1463). The target is returned
 /// unchanged, byte for byte, when nothing applies.
 ///
-/// - A `%` not followed by two hex digits is a literal `%`.
+/// - A `%` not followed by two hex digits is a literal `%`, repaired in its own
+///   parameter; a `sql=`/`q=` value is taken verbatim and never rewritten.
 /// - Empty segments (`//`, a trailing `/`) in a `cairn://` address are dropped.
 /// - `cairn://p/P/N/E` reads that execution at `cairn://p/P/N/executions/E`;
 ///   an unknown family close to exactly one known one reads that one.
@@ -351,19 +370,20 @@ pub fn normalize_read_target(
     let mut raw_query = raw_query;
     if let Some(query) = raw_query.as_deref() {
         if parse_query_params(query).is_err_and(|error| error.contains("percent")) {
-            let bytes = query.as_bytes();
-            let mut fixed = String::with_capacity(query.len() + 4);
-            for (index, ch) in query.char_indices() {
-                let escape = ch == '%'
-                    && bytes.len() > index + 2
-                    && bytes[index + 1].is_ascii_hexdigit()
-                    && bytes[index + 2].is_ascii_hexdigit();
-                if ch == '%' && !escape {
-                    fixed.push_str("%25");
-                } else {
-                    fixed.push(ch);
-                }
-            }
+            // Repaired a segment at a time: a `sql=`/`q=` value is taken
+            // verbatim, so its `%` is already literal and escaping it would
+            // change the statement or query it carries.
+            let fixed = cairn_uri::query::split_query_segments(query, is_query_key)
+                .into_iter()
+                .map(|segment| {
+                    if cairn_uri::query::is_raw_value_segment(segment) {
+                        segment.to_string()
+                    } else {
+                        escape_malformed_percents(segment)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("&");
             adjustments.push(Adjustment::new(
                 "?",
                 "a `%` not followed by two hex digits",
@@ -705,6 +725,19 @@ mod normalize_read_target_tests {
             "SELECT key FROM hits('x', 'kind=post&since=2026-01-01')"
         );
         assert_eq!(reparsed.params[1].value, "5");
+    }
+
+    #[test]
+    fn a_malformed_percent_elsewhere_leaves_raw_sql_verbatim() {
+        let sql = "SELECT * FROM issues WHERE title LIKE '%bug%'";
+        let (target, said) = normalized(&format!("cairn://db?sql={sql}&grep=50%"));
+        let params = split_target_query(&target).unwrap().params;
+        assert_eq!(params[0].value, sql, "{target}");
+        assert_eq!(params[1].value, "50%", "{target}");
+        assert!(
+            said.iter().any(|line| line.contains("literal `%`")),
+            "{said:?}"
+        );
     }
 
     #[test]

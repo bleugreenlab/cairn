@@ -28,6 +28,51 @@ pub fn refuse_retired_rulings(sql: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// What a reader is told when its `sql=` value looks URL-encoded.
+pub const SQL_IS_LITERAL: &str = "`sql=` takes literal unencoded SQL; do not URL-encode it";
+
+/// Whether `sql` carries a `%XX` escape, the mark of a URL-encoded value.
+pub fn has_percent_escape(sql: &str) -> bool {
+    sql.as_bytes()
+        .windows(3)
+        .any(|w| w[0] == b'%' && w[1].is_ascii_hexdigit() && w[2].is_ascii_hexdigit())
+}
+
+/// The statement a URL-encoded `sql=` value spells, when decoding it changes
+/// it. `sql=` is a raw value and is never decoded on the way in; a caller
+/// tries this only after the raw statement failed, so a valid statement that
+/// holds a literal `%20` keeps meaning what it says. `+` is left alone: it is
+/// SQL's addition operator, and `encodeURIComponent` never writes it for a
+/// space.
+pub fn url_decoded_sql(sql: &str) -> Option<String> {
+    if !has_percent_escape(sql) {
+        return None;
+    }
+    cairn_uri::percent::decode_component(sql)
+        .ok()
+        .filter(|decoded| decoded != sql)
+}
+
+/// The `Adjusted:` line a read carries when it ran the decoded statement.
+pub fn url_decoded_sql_adjustment() -> cairn_common::adjustment::Adjustment {
+    cairn_common::adjustment::Adjustment::new(
+        "?sql",
+        "URL-encoded SQL",
+        "the decoded statement",
+        "the encoded text is not valid SQL and its decoding is; `sql=` takes literal unencoded SQL, so send it unencoded",
+    )
+}
+
+/// `error` for a statement that failed as sent, with [`SQL_IS_LITERAL`] added
+/// when the value carried `%XX` escapes.
+pub fn with_encoding_hint(error: String, sql: &str) -> String {
+    if has_percent_escape(sql) {
+        format!("{error}. {SQL_IS_LITERAL}.")
+    } else {
+        error
+    }
+}
+
 /// The table one write statement targets and what it does there, for
 /// attributing a SQL write's `db-change` events: `insert`, `update`, or
 /// `delete`, with DDL on a table counted as `update`. Recognized forms are

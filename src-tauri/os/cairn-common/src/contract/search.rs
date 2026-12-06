@@ -56,7 +56,7 @@ macro_rules! search_projections {
             },
             ProjectionSpec {
                 key: "sql",
-                values: "one read-only SELECT/WITH over documents, thread_rows and hits(); cut after 5 s",
+                values: "one read-only SELECT/WITH over documents, thread_rows and hits() (literal and unencoded: do not URL-encode it); cut after 5 s",
             },
             ProjectionSpec {
                 key: "kind",

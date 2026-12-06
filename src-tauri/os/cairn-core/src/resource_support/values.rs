@@ -47,6 +47,10 @@ pub struct RenderedResource {
     /// The read failed and `content` is its error: the read batch renders it
     /// as an `[error]` segment rather than a body.
     pub failed: bool,
+    /// What the producer changed in the request to carry it out, one rendered
+    /// `Adjusted:` line each (`cairn_common::adjustment`); the read batch shows
+    /// them under the segment's header.
+    pub adjustments: Vec<String>,
 }
 
 impl RenderedResource {
@@ -73,6 +77,7 @@ impl RenderedResource {
             affordance,
             images: Vec::new(),
             failed: false,
+            adjustments: Vec::new(),
         }
     }
 
@@ -108,6 +113,7 @@ impl RenderedResource {
             affordance,
             images: Vec::new(),
             failed: false,
+            adjustments: Vec::new(),
         }
     }
 
@@ -130,6 +136,7 @@ impl RenderedResource {
             affordance,
             images: Vec::new(),
             failed: false,
+            adjustments: Vec::new(),
         }
     }
 
@@ -158,6 +165,7 @@ impl RenderedResource {
             affordance,
             images: Vec::new(),
             failed: false,
+            adjustments: Vec::new(),
         }
     }
 }

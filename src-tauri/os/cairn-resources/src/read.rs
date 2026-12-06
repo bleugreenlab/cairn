@@ -339,7 +339,7 @@ async fn produce_schema_overview(
             .map_err(|_| format!("Invalid integer for query parameter 'offset': {value}"))
     }) {
         Ok(value) => value,
-        Err(error) => return RenderedResource::line(error, affordance, None, None),
+        Err(error) => return sql_read_failure(error, wants_json(params), affordance),
     };
     let limit = match limits.parse_limit(
         params,
@@ -347,7 +347,7 @@ async fn produce_schema_overview(
         Some(cairn_core::internal::resource_support::sql_schema::OVERVIEW_MAX_TABLES),
     ) {
         Ok(value) => value,
-        Err(error) => return RenderedResource::line(error, affordance, None, None),
+        Err(error) => return sql_read_failure(error, wants_json(params), affordance),
     };
     let json = match find_query_value(params, "format") {
         None => false,
@@ -383,11 +383,10 @@ async fn produce_schema_overview(
     let overview = match overview {
         Ok(overview) => overview,
         Err(error) => {
-            return RenderedResource::line(
+            return sql_read_failure(
                 format!("Failed to inspect database schema: {error}"),
+                json,
                 affordance,
-                None,
-                None,
             )
         }
     };
@@ -407,6 +406,7 @@ async fn produce_schema_overview(
         affordance,
         images: Vec::new(),
         failed: false,
+        adjustments: Vec::new(),
     }
 }
 
@@ -425,12 +425,24 @@ async fn produce_sql_resource(
     if find_query_value(params, "sql").is_none() {
         return produce_schema_overview(db, params, affordance, resource, writable, limits).await;
     }
-    let projection = match parse_db_sql_projection_with(params, &[], resource, limits) {
-        Ok(projection) => projection,
-        Err(error) => return RenderedResource::line(error, affordance, None, None),
-    };
-    match run_sql_projection(db, &projection, read).await {
-        Ok(page) => RenderedResource {
+    let json = wants_json(params);
+    let raw_sql = find_query_value(params, "sql").unwrap_or_default();
+    let mut adjustments = Vec::new();
+    let mut outcome = attempt_sql_read(db, params, resource, read.clone(), limits).await;
+    if matches!(
+        outcome,
+        Err(SqlReadFailure::Refused(_) | SqlReadFailure::Failed(_))
+    ) {
+        if let Some(decoded) = sql_policy::url_decoded_sql(raw_sql) {
+            let decoded_params = with_query_value(params, "sql", &decoded);
+            if let Ok(ran) = attempt_sql_read(db, &decoded_params, resource, read, limits).await {
+                adjustments.push(sql_policy::url_decoded_sql_adjustment().to_string());
+                outcome = Ok(ran);
+            }
+        }
+    }
+    match outcome {
+        Ok((projection, page)) => RenderedResource {
             content: page.body,
             natural_unit: NaturalUnit::Record,
             unit_noun: Some("rows"),
@@ -446,19 +458,98 @@ async fn produce_sql_resource(
             affordance,
             images: Vec::new(),
             failed: false,
+            adjustments,
         },
+        Err(SqlReadFailure::Refused(error)) => sql_read_failure(
+            sql_policy::with_encoding_hint(error, raw_sql),
+            json,
+            affordance,
+        ),
+        Err(SqlReadFailure::Failed(error)) => sql_read_failure(
+            sql_policy::with_encoding_hint(format!("SQL query failed: {error}"), raw_sql),
+            json,
+            affordance,
+        ),
+        Err(SqlReadFailure::Cut { bound, elapsed }) => sql_read_failure(
+            sql_read_bound_refusal(resource, raw_sql, bound, elapsed),
+            json,
+            affordance,
+        ),
+    }
+}
+
+use cairn_core::internal::resource_support::sql_policy;
+
+/// Why one SQL read produced no page.
+enum SqlReadFailure {
+    /// The request was refused before it ran: a bad parameter, or a statement
+    /// the read-only policy does not admit.
+    Refused(String),
+    /// The statement ran past its bound and was cut.
+    Cut {
+        bound: std::time::Duration,
+        elapsed: std::time::Duration,
+    },
+    /// The database refused or failed the statement.
+    Failed(cairn_core::internal::storage::DbError),
+}
+
+/// Parse `params` into a projection and run it.
+async fn attempt_sql_read(
+    db: &LocalDb,
+    params: &[QueryParam],
+    resource: &str,
+    read: AdHocRead,
+    limits: ReadLimits,
+) -> Result<(DbSqlProjection, SqlPage), SqlReadFailure> {
+    let projection = parse_db_sql_projection_with(params, &[], resource, limits)
+        .map_err(SqlReadFailure::Refused)?;
+    match run_sql_projection(db, &projection, read).await {
+        Ok(page) => Ok((projection, page)),
         Err(cairn_core::internal::storage::DbError::ReadBoundExceeded {
             bound, elapsed, ..
-        }) => RenderedResource::line(
-            sql_read_bound_refusal(resource, &projection.sql, bound, elapsed),
-            affordance,
-            None,
-            None,
-        ),
-        Err(error) => {
-            RenderedResource::line(format!("SQL query failed: {error}"), affordance, None, None)
-        }
+        }) => Err(SqlReadFailure::Cut { bound, elapsed }),
+        Err(error) => Err(SqlReadFailure::Failed(error)),
     }
+}
+
+/// `params` with `key`'s value replaced by `value`.
+fn with_query_value(params: &[QueryParam], key: &str, value: &str) -> Vec<QueryParam> {
+    params
+        .iter()
+        .map(|param| QueryParam {
+            key: param.key.clone(),
+            value: if param.key == key {
+                value.to_string()
+            } else {
+                param.value.clone()
+            },
+        })
+        .collect()
+}
+
+/// Whether a database read asked for `format=json`.
+fn wants_json(params: &[QueryParam]) -> bool {
+    find_query_value(params, "format") == Some("json")
+}
+
+/// A database read's failure as its reader parses it: under `format=json`
+/// one `{"type":"error","error":...}` line, so a JSON-lines reader that skips
+/// what it cannot parse still sees the failure rather than zero rows; the
+/// sentence otherwise. An unsupported-parameter refusal stays a sentence
+/// whatever the format: the read batch recognizes it by that text, sets the
+/// key aside and reads again, so it is never the reply a reader gets.
+fn sql_read_failure(
+    message: String,
+    json: bool,
+    affordance: Option<Affordance>,
+) -> RenderedResource {
+    let content = if json && !message.starts_with("Unsupported query parameter") {
+        serde_json::json!({ "type": "error", "error": message }).to_string()
+    } else {
+        message
+    };
+    RenderedResource::line(content, affordance, None, None)
 }
 
 /// What a reader gets when its SQL ran past its bound: what happened, why the
@@ -558,11 +649,10 @@ async fn produce_thread_db_resource(
     params: &[QueryParam],
     affordance: Option<Affordance>,
 ) -> RenderedResource {
+    let json = wants_json(params);
     if let Some(sql) = find_query_value(params, "sql") {
-        if let Err(refusal) =
-            cairn_core::internal::resource_support::sql_policy::refuse_retired_rulings(sql)
-        {
-            return RenderedResource::line(refusal, affordance, None, None);
+        if let Err(refusal) = sql_policy::refuse_retired_rulings(sql) {
+            return sql_read_failure(refusal, json, affordance);
         }
     }
     let db = match open_thread_store(orch, project, name).await {
@@ -573,9 +663,9 @@ async fn produce_thread_db_resource(
             } else {
                 "(thread database not created; write CREATE TABLE SQL to this resource to create it)"
             };
-            return RenderedResource::line(message.to_string(), affordance, None, None);
+            return sql_read_failure(message.to_string(), json, affordance);
         }
-        Err(error) => return RenderedResource::line(error, affordance, None, None),
+        Err(error) => return sql_read_failure(error, json, affordance),
     };
     let read = agent_sql_read(orch, request, params).await;
     produce_sql_resource(
@@ -1729,6 +1819,7 @@ pub async fn produce_cairn_resource(
                 affordance,
                 images: Vec::new(),
                 failed: false,
+                adjustments: Vec::new(),
             },
             Err(error) => RenderedResource::line(error, affordance, view_offset, view_limit),
         };
@@ -5179,9 +5270,9 @@ line2', X'0001020AFF', 2.5),
             "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 1000000) \
                    SELECT count(*) FROM n a, n b";
         let bound = std::time::Duration::from_millis(200);
-        produce_sql_resource(
+        let cut = produce_sql_resource(
             &db,
-            &db_params(&format!("sql={sql}")),
+            &db_params(&format!("sql={sql}&format=json")),
             None,
             "cairn://db",
             false,
@@ -5194,6 +5285,10 @@ line2', X'0001020AFF', 2.5),
         .await;
 
         assert_eq!(db.live_connections(), 0);
+        // Under format=json the cut is one JSON error line, naming the bound.
+        let error: serde_json::Value = serde_json::from_str(&cut.content).unwrap();
+        assert_eq!(error["type"], "error");
+        assert!(error["error"].as_str().unwrap().contains("bounded at"));
 
         // The bare overview is not an ad hoc read and is unaffected.
         let overview = produce_sql_resource(
@@ -5241,6 +5336,123 @@ line2', X'0001020AFF', 2.5),
         body.lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
+    }
+
+    /// `sql=` is literal: a valid statement runs as written even when it holds
+    /// `%XX`; URL-encoded SQL that is not valid as written runs decoded and
+    /// says so; and a statement invalid both ways says not to encode it.
+    #[tokio::test]
+    async fn url_encoded_sql_runs_decoded_only_when_the_raw_text_is_not_sql() {
+        let (orch, _db_dir) = db_projection_orch().await;
+        let read = |query: &'static str| {
+            let orch = &orch;
+            async move { produce_db_sql_resource(orch, &read_request(), &db_params(query), None).await }
+        };
+
+        let encoded = read("sql=SELECT%201%20AS%20one&format=json").await;
+        let lines = parse_db_json_lines(&encoded.content);
+        assert_eq!(lines[0]["columns"], serde_json::json!(["one"]));
+        assert_eq!(lines[1]["values"], serde_json::json!([1]));
+        assert_eq!(encoded.adjustments.len(), 1, "{:?}", encoded.adjustments);
+        assert!(encoded.adjustments[0].contains("URL-encoded SQL"));
+
+        let literal = read("sql=SELECT '%41'&format=json").await;
+        assert_eq!(
+            parse_db_json_lines(&literal.content)[1]["values"],
+            serde_json::json!(["%41"])
+        );
+        assert!(literal.adjustments.is_empty(), "{:?}", literal.adjustments);
+
+        let neither = read("sql=SELEC%201").await;
+        assert!(
+            neither.content.contains(sql_policy::SQL_IS_LITERAL),
+            "{}",
+            neither.content
+        );
+        assert!(neither.adjustments.is_empty());
+    }
+
+    /// Search's `sql=` follows the same rule, and having no adjustments field
+    /// on its record page, says so in a note after the rows.
+    #[tokio::test]
+    async fn search_sql_runs_url_encoded_sql_decoded_only_when_the_raw_text_is_not_sql() {
+        let orch = crate::test_support::bare_orchestrator().await;
+        let note = sql_policy::url_decoded_sql_adjustment().to_string();
+        let read = |query: &'static str| {
+            let orch = &orch;
+            async move {
+                cairn_core::search::resource::page(
+                    orch,
+                    &read_request(),
+                    &CairnResource::WorkspaceSearch,
+                    &db_params(query),
+                )
+                .await
+            }
+        };
+
+        let encoded = read("sql=SELECT%201%20AS%20one").await.unwrap().body;
+        let row = encoded
+            .find("one\n1")
+            .unwrap_or_else(|| panic!("{encoded}"));
+        let adjusted = encoded.find(&note).unwrap_or_else(|| panic!("{encoded}"));
+        assert!(row < adjusted, "the note follows the rows: {encoded}");
+
+        let literal = read("sql=SELECT '%41' AS v").await.unwrap().body;
+        assert!(literal.contains("v\n%41"), "{literal}");
+        assert!(!literal.contains("URL-encoded SQL"), "{literal}");
+
+        let Err(neither) = read("sql=SELEC%201").await else {
+            panic!("a statement invalid both ways must fail");
+        };
+        assert!(neither.contains(sql_policy::SQL_IS_LITERAL), "{neither}");
+    }
+
+    /// Under `format=json` every way a SQL read can fail is one parseable
+    /// `{"type":"error"}` line, so a JSON-lines reader never mistakes a
+    /// failure for zero rows; without it the sentence stays.
+    #[tokio::test]
+    async fn every_json_sql_failure_is_one_json_error_line() {
+        let (orch, _db_dir) = db_projection_orch().await;
+        for (query, says) in [
+            (
+                "sql=SELECT * FROM no_such_table&format=json",
+                "no_such_table",
+            ),
+            ("sql=SELECT FROM WHERE&format=json", "SQL query failed"),
+            ("sql=DELETE FROM db_projection_rows&format=json", ""),
+            ("sql=SELECT 1; SELECT 2&format=json", "one statement"),
+            ("sql=SELECT 1&offset=x&format=json", "offset"),
+            ("sql=SELEC%201&format=json", sql_policy::SQL_IS_LITERAL),
+        ] {
+            let rendered =
+                produce_db_sql_resource(&orch, &read_request(), &db_params(query), None).await;
+            assert_eq!(
+                rendered.content.lines().count(),
+                1,
+                "{query}: {}",
+                rendered.content
+            );
+            let error: serde_json::Value = serde_json::from_str(&rendered.content)
+                .unwrap_or_else(|_| panic!("{query}: {}", rendered.content));
+            assert_eq!(error["type"], "error", "{query}");
+            assert!(
+                error["error"].as_str().unwrap().contains(says),
+                "{query}: {error}"
+            );
+        }
+        let text = produce_db_sql_resource(
+            &orch,
+            &read_request(),
+            &db_params("sql=SELECT * FROM no_such_table"),
+            None,
+        )
+        .await;
+        assert!(
+            text.content.starts_with("SQL query failed"),
+            "{}",
+            text.content
+        );
     }
 
     #[tokio::test]
