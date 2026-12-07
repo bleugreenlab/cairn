@@ -161,6 +161,7 @@ async fn accepted_with(
         retry: false,
         requester_ref: "wave".into(),
         requester_job_id: Some("j".into()),
+        selection: super::super::RequestedSelection::Related,
     };
     let id = filing_id("p", key);
     accept_with_context(

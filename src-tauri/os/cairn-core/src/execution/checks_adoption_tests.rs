@@ -200,6 +200,7 @@ fn contract(orch: &Orchestrator, home: &Path) -> CheckContractSnapshot {
             verdict_platforms: vec!["linux".into()],
             verdict_runtime: vec![],
         },
+        related: None,
         timeout_ms: 1000,
         capture: None,
     }
@@ -1493,6 +1494,7 @@ async fn shared_manual_grant(
         commit.clone(),
         "second",
         None,
+        crate::execution::selection::RequestedSelection::Full,
     )
     .await
     .expect("the original manual contract is resolved from the real sealed commit");

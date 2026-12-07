@@ -32,6 +32,7 @@ use crate::storage::{LocalDb, RowExt};
 use cairn_common::executor_protocol::{CheckSelectorSource, ExecutorSelector};
 
 use super::{ManualCheckError, ManualCheckProgressUpdate, ManualCheckRevision};
+pub use crate::execution::selection::RequestedSelection;
 
 mod delivery;
 mod planned;
@@ -64,7 +65,7 @@ pub(crate) const OPEN_STATES: &str = "('accepted','queued','granted','running')"
 const ROW_COLUMNS: &str = "id,project_id,suite,revision_spec,subject_job_id,selector_json,retry,consumer,
     requester_ref,requester_job_id,state,commit_sha,request_id,executor,diagnostic,held_by,held_at_ms,
     held_count,pinned_executor,waiting_to_learn,observation_id,outcome_json,evidence,cancel_requested_by,
-    accepted_at_ms,queued_at_ms,state_since_ms,updated_ms,publication_id,cadence,number";
+    accepted_at_ms,queued_at_ms,state_since_ms,updated_ms,publication_id,cadence,number,selection";
 
 /// This runner's identity on the rows it drives, the one the team admission
 /// authority leases ordinary work to.
@@ -108,6 +109,8 @@ pub struct CheckRequestRow {
     pub cadence: Option<String>,
     /// The number it took within its project when it was filed: its address.
     pub number: u64,
+    /// How much of the suite it asked for.
+    pub selection: RequestedSelection,
 }
 
 impl CheckRequestRow {
@@ -144,6 +147,7 @@ impl CheckRequestRow {
             publication_id: row.opt_text(28)?,
             cadence: row.opt_text(29)?,
             number: u64::try_from(row.i64(30)?).unwrap_or_default(),
+            selection: RequestedSelection::from_stored(row.opt_text(31)?.as_deref()),
         })
     }
 
@@ -360,6 +364,9 @@ pub struct CheckRequestSpec {
     /// Explicit filing cadence: write, main_cadence, handoff, carried, or requested.
     /// Requester labels are attribution only, never cadence authority.
     pub cadence: Option<&'static str>,
+    /// How much of the suite to run: the change's related selection by
+    /// default, the whole suite only when named (tenet 1498).
+    pub selection: RequestedSelection,
 }
 
 /// A filed request, as its requester is answered.
@@ -748,6 +755,7 @@ pub(crate) fn open_key(spec: &CheckRequestSpec, suite: &str, coordinate: &Coordi
         spec.placement.as_ref().map(stored_placement),
         spec.retry,
         coordinate,
+        spec.selection.stored(),
     ])
     .to_string()
 }
@@ -820,6 +828,7 @@ async fn accept_with_context(
             },
             context.map(str::to_string),
             spec.cadence,
+            spec.selection.stored(),
         ]
         .into_iter()
         .collect::<Result<_, _>>()
@@ -833,8 +842,8 @@ async fn accept_with_context(
                         .execute(
                             "INSERT INTO check_requests(id,project_id,suite,revision_spec,subject_job_id,selector_json,retry,
                                 consumer,requester_ref,requester_job_id,priority,state,commit_sha,pinned_executor,
-                                open_key,driven_by,accepted_at_ms,state_since_ms,updated_ms,context_json,cadence)
-                             VALUES(?1,?2,?3,?4,?5,?6,?7,?15,?8,?9,?16,'accepted',?10,?11,?12,?13,?14,?14,?14,?17,?18)
+                                open_key,driven_by,accepted_at_ms,state_since_ms,updated_ms,context_json,cadence,selection)
+                             VALUES(?1,?2,?3,?4,?5,?6,?7,?15,?8,?9,?16,'accepted',?10,?11,?12,?13,?14,?14,?14,?17,?18,?19)
                              ON CONFLICT DO NOTHING",
                             values,
                         )
@@ -1090,6 +1099,7 @@ async fn drive_fresh(
             revision,
             placement: row.placement(),
             retry: row.retry,
+            selection: row.selection,
             check_request: Some(super::ManualCheckRequestRow {
                 id,
                 number: row.number,
@@ -2063,10 +2073,15 @@ pub fn verdict_words(answer: &CheckRequestAnswer) -> String {
                 format!("no verdict for the requested placement: {unmet}")
             } else if let Some(no_verdict) = &result.no_verdict {
                 format!("no verdict ({}): {}", no_verdict.kind, no_verdict.cause)
-            } else if result.passed {
-                format!("recorded passed ({}), {reference}", result.disposition)
             } else {
-                format!("recorded failed ({}), {reference}", result.disposition)
+                // A related run names its selection in the verdict itself, so
+                // its green never reads as the whole suite's.
+                let how = match &result.selection {
+                    Some(selection) => format!("{}; {selection}", result.disposition),
+                    None => result.disposition.clone(),
+                };
+                let verdict = if result.passed { "passed" } else { "failed" };
+                format!("recorded {verdict} ({how}), {reference}")
             }
         }
         A::Failed { error } => format!("failed without a verdict: {error}"),
@@ -2195,6 +2210,7 @@ pub mod testing {
             retry: false,
             requester_ref: NODE_URI.into(),
             requester_job_id: Some(SUBJECT_JOB.into()),
+            selection: RequestedSelection::Related,
         }
     }
 

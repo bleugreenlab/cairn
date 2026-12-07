@@ -3009,6 +3009,7 @@ async fn run_pin_bump_lane(
         scope.head.clone(),
         &lane.check,
         Some(&placement),
+        crate::execution::selection::RequestedSelection::Full,
     )
     .await?;
     let result = execute_check_contract(

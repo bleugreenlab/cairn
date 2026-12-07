@@ -140,6 +140,7 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
         a.clone(),
         "smoke",
         None,
+        crate::execution::selection::RequestedSelection::Full,
     )
     .await
     .unwrap();
@@ -150,6 +151,7 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
         b.clone(),
         "smoke",
         None,
+        crate::execution::selection::RequestedSelection::Full,
     )
     .await
     .unwrap();

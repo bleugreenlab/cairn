@@ -108,6 +108,41 @@ pub enum CheckScope {
     Partial,
 }
 
+/// How much of a suite a check request asks to run.
+///
+/// The default is the change's own selection: a request on a branch revision
+/// plans what that branch's review lane would run, against the merge-base of
+/// the judged commit with its integration target, and runs only that. A
+/// revision its target already contains has no change to select from, so it
+/// runs the whole suite, as does a request that names `Full`. The planner's
+/// own widening (a check whose inputs the change misses, a placeholder it
+/// cannot narrow) still lands on the whole suite, by the plan's decision.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RequestedSelection {
+    #[default]
+    Related,
+    Full,
+}
+
+impl RequestedSelection {
+    /// The stored form: `None` for the default, so a row filed before the
+    /// column existed reads as the default it was filed under.
+    pub fn stored(self) -> Option<&'static str> {
+        match self {
+            Self::Related => None,
+            Self::Full => Some("full"),
+        }
+    }
+
+    pub fn from_stored(stored: Option<&str>) -> Self {
+        match stored {
+            Some("full") => Self::Full,
+            _ => Self::Related,
+        }
+    }
+}
+
 /// The decision for a single check: whether it applies to this change set and,
 /// if so, the concrete command to run and whether that run is full or partial.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -308,10 +343,7 @@ fn plan_one(
     // invalid glob, an underivable closure) cannot prove non-application, so it
     // applies and runs its whole-suite command.
     let matched: Vec<String> = if selector.narrows() {
-        let matched: Vec<String> = all_candidate_paths(changed_files)
-            .into_iter()
-            .filter(|path| selector.matches(path))
-            .collect();
+        let matched = matched_change_paths(selector, changed_files);
         if matched.is_empty() {
             return full_plan(CheckScope::Full, false);
         }
@@ -322,7 +354,7 @@ fn plan_one(
         if changed_files.is_empty() {
             return full_plan(CheckScope::Full, false);
         }
-        all_candidate_paths(changed_files)
+        matched_change_paths(selector, changed_files)
     };
 
     // The check applies. Selectivity is expressed by a placeholder inside the
@@ -407,6 +439,23 @@ fn plan_one(
     } else {
         // No placeholder → run the command as-is (a full run).
         full_plan(CheckScope::Full, true)
+    }
+}
+
+/// The changed paths a check's selection is planned from: every candidate path
+/// its inputs match, or every one for a check whose inputs do not narrow.
+pub(crate) fn matched_change_paths(
+    selector: &InputSelector,
+    changed_files: &[GraphFileChange],
+) -> Vec<String> {
+    let paths = all_candidate_paths(changed_files);
+    if selector.narrows() {
+        paths
+            .into_iter()
+            .filter(|path| selector.matches(path))
+            .collect()
+    } else {
+        paths
     }
 }
 

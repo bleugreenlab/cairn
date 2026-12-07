@@ -45,6 +45,10 @@ struct FilePayload {
     /// Who chose `executor`. Explicit when omitted.
     #[serde(default)]
     selector_source: Option<CheckSelectorSource>,
+    /// `full` runs the whole suite on a branch revision too; the default runs
+    /// the change's related selection there (tenet 1498).
+    #[serde(default)]
+    selection: requests::RequestedSelection,
 }
 
 impl FilePayload {
@@ -236,6 +240,7 @@ async fn file(
             retry: payload.retry,
             requester_ref: requester_ref.clone(),
             requester_job_id: requester_job_id.clone(),
+            selection: payload.selection,
         };
         filed.push(
             requests::file_check_request(orch, spec)

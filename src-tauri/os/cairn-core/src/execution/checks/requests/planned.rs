@@ -556,6 +556,8 @@ pub(super) async fn file(
         retry: false,
         requester_ref: request.producer.consumer_ref.clone(),
         requester_job_id: Some(snapshot.requesting_job_id.clone()),
+        // A planned lane carries its own command; nothing is selected here.
+        selection: super::RequestedSelection::Related,
     };
     let serialized = serde_json::to_string(&Context {
         write_lane: snapshot.clone(),

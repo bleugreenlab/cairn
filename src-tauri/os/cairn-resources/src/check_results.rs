@@ -240,6 +240,7 @@ pub(super) fn render_answer_lines(value: &serde_json::Value) -> Vec<String> {
                 ("Commit", "commitSha"),
                 ("Tree", "treeHash"),
                 ("Tier", "tier"),
+                ("Selection", "selection"),
                 ("Verdict platform", "verdictPlatform"),
                 ("Runtime", "runtime"),
                 ("Ran at", "ranAt"),

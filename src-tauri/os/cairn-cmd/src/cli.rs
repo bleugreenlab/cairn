@@ -551,6 +551,7 @@ fn check_request_filing(
     suites: &[String],
     branch: Option<String>,
     retry: bool,
+    full: bool,
     placement: Option<&CheckPlacement>,
 ) -> CallbackRequest {
     let mut filing = serde_json::json!({ "suites": suites });
@@ -559,6 +560,9 @@ fn check_request_filing(
     }
     if retry {
         filing["retry"] = serde_json::Value::Bool(true);
+    }
+    if full {
+        filing["selection"] = serde_json::Value::String("full".into());
     }
     if let Some(placement) = placement {
         filing["executor"] =
@@ -916,13 +920,13 @@ fn render_check_run_response(raw: &str) -> Result<(String, bool), String> {
         }
         (None, _) => String::new(),
     };
-    // A fast-tier verdict names its population on the verdict line itself, so a
-    // green there never reads as a whole-suite one.
-    let tier = result
-        .get("tier")
-        .and_then(serde_json::Value::as_str)
-        .map(|tier| format!(" · {tier}"))
-        .unwrap_or_default();
+    // A fast-tier or related-selection verdict names its population on the
+    // verdict line itself, so a green there never reads as a whole-suite one.
+    let tier = ["tier", "selection"]
+        .iter()
+        .filter_map(|key| result.get(*key).and_then(serde_json::Value::as_str))
+        .map(|population| format!(" · {population}"))
+        .collect::<String>();
     Ok((
         format!(
             "{cache}\n{suite} {} on {short_commit} ({disposition}){machine}{tier} · {observation}{reuse}",
@@ -939,6 +943,7 @@ pub(crate) async fn run_cli_check(
     suites: Vec<String>,
     branch: Option<String>,
     retry: bool,
+    full: bool,
     os: Option<String>,
     executor: Option<String>,
 ) -> i32 {
@@ -963,6 +968,7 @@ pub(crate) async fn run_cli_check(
             &suites,
             branch,
             retry,
+            full,
             placement.as_ref(),
         ))
         .await;
@@ -1493,6 +1499,7 @@ mod tests {
             &["rust-tests".into(), "lint".into()],
             None,
             false,
+            false,
             None,
         );
         assert_eq!(request.tool, "write");
@@ -1509,11 +1516,24 @@ mod tests {
             &["rust-tests".into()],
             Some("main@origin".into()),
             true,
+            false,
             None,
         );
         assert_eq!(
             retried.payload["changes"][0]["payload"],
             serde_json::json!({ "suites": ["rust-tests"], "revision": "main@origin", "retry": true })
+        );
+        let full = check_request_filing(
+            &filing_client(),
+            &["rust-tests".into()],
+            None,
+            false,
+            true,
+            None,
+        );
+        assert_eq!(
+            full.payload["changes"][0]["payload"],
+            serde_json::json!({ "suites": ["rust-tests"], "selection": "full" })
         );
     }
 
@@ -1597,8 +1617,14 @@ mod tests {
     fn check_run_filing_carries_the_selector_and_its_source() {
         let suites = ["rust-tests".to_string()];
         let placement = check_placement(Some("linux".into()), None, None).unwrap();
-        let request =
-            check_request_filing(&filing_client(), &suites, None, false, Some(&placement));
+        let request = check_request_filing(
+            &filing_client(),
+            &suites,
+            None,
+            false,
+            false,
+            Some(&placement),
+        );
         assert_eq!(
             request.payload["changes"][0]["payload"],
             serde_json::json!({
@@ -1608,8 +1634,14 @@ mod tests {
             })
         );
         let inherited = check_placement(None, None, Some(r#"{"name":"fedora"}"#.into())).unwrap();
-        let request =
-            check_request_filing(&filing_client(), &suites, None, false, Some(&inherited));
+        let request = check_request_filing(
+            &filing_client(),
+            &suites,
+            None,
+            false,
+            false,
+            Some(&inherited),
+        );
         let filing = &request.payload["changes"][0]["payload"];
         assert_eq!(filing["selectorSource"], "inherited");
         assert_eq!(filing["executor"], serde_json::json!({ "name": "fedora" }));

@@ -2413,6 +2413,8 @@ async fn resolve_lane_contract(
         context.commit.to_string(),
         &lane.check,
         Some(&placement),
+        // Main's row is the whole suite: the baseline every branch reads against.
+        crate::execution::selection::RequestedSelection::Full,
     )
     .await
 }

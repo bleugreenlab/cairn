@@ -375,6 +375,7 @@ async fn an_own_head_request_behind_its_base_judges_the_carried_head() {
         revision,
         None,
         Some(accepted.number),
+        RequestedSelection::Related,
     )
     .await
     .unwrap();
@@ -815,6 +816,7 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer)
                     .0,
                 None,
                 None,
+                RequestedSelection::Related,
             )
             .await
             .unwrap();

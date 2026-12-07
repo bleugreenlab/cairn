@@ -52,6 +52,9 @@ pub(crate) struct CheckContractSnapshot {
     /// check itself stays untouched: it is what the cache key is computed from.
     pub(super) placement: crate::execution::check_placement::EffectiveCheckPlacement,
     pub(super) plan: CheckPlan,
+    /// Set when `plan` is the change's related selection rather than the
+    /// whole suite: what it was selected from, which every reply names.
+    pub(super) related: Option<RelatedSelection>,
     pub(super) timeout_ms: u64,
     /// How a manual run captured the commit it judges. `None` for the main
     /// cadence and the pinBump lanes, which are handed an exact commit.
@@ -117,6 +120,36 @@ impl CheckCapture {
 /// by design (see [`crate::threads`]). So this is a structural refusal, not a
 /// lookup failure — and the reader can act on it, because naming a coordinate
 /// explicitly supplies the sealed commit the job cannot.
+/// What a related-selection run was selected from: the changed files its
+/// inputs matched, since the base it was measured against.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RelatedSelection {
+    pub(crate) files: usize,
+    pub(crate) base: String,
+}
+
+impl RelatedSelection {
+    /// The population a related run judged, as every verdict surface names
+    /// it, so its green never reads as a whole-suite one.
+    pub(crate) fn label(&self, parsed: Option<&ParsedCheckResult>) -> String {
+        let base: String = self.base.chars().take(12).collect();
+        let files = match self.files {
+            1 => "1 changed file".to_string(),
+            n => format!("{n} changed files"),
+        };
+        let scope = format!("related selection from {files} since {base}");
+        match parsed {
+            Some(parsed) if parsed.selection == "full" => format!(
+                "{scope}, widened by its planner to every test ({} ran)",
+                parsed.tests_run()
+            ),
+            Some(parsed) => format!("{scope}: {} ran, not the whole suite", parsed.tests_run()),
+            None => format!("{scope}, not the whole suite"),
+        }
+    }
+}
+
 pub(super) fn thread_session_coordinate_refusal(check_name: &str) -> String {
     format!(
         "cairn check run records {check_name:?} against the sealed commit of the branch whose \
@@ -373,6 +406,7 @@ pub(super) async fn resolve_manual_check_contract_snapshot(
     revision: ManualCheckRevision,
     placement_override: Option<&crate::execution::check_placement::CheckPlacementOverride>,
     request_number: Option<u64>,
+    selection: RequestedSelection,
 ) -> Result<CheckContractSnapshot, ManualCheckError> {
     let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
@@ -404,6 +438,7 @@ pub(super) async fn resolve_manual_check_contract_snapshot(
         coordinate.commit,
         check_name,
         placement_override,
+        selection,
     )
     .await?;
     snapshot.capture = coordinate.capture;
@@ -490,9 +525,11 @@ pub(crate) struct CheckRunTarget {
 }
 
 /// Resolve every mutable input to one configured check at one already-resolved
-/// commit: the definition that commit declares, its placement, its whole-suite
-/// plan, and its input key. This is the run-independent half of the trusted
-/// manual producer, shared with the main cadence so both record the same shape.
+/// commit: the definition that commit declares, its placement, its plan (the
+/// change's related selection unless `selection` names the full suite or there
+/// is no change to select from; see `manual_check_plan`), and its input key.
+/// This is the run-independent half of the trusted manual producer, shared
+/// with the main cadence so both record the same shape.
 pub(crate) async fn resolve_check_contract_at_commit(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
@@ -500,6 +537,7 @@ pub(crate) async fn resolve_check_contract_at_commit(
     commit: String,
     check_name: &str,
     placement_override: Option<&crate::execution::check_placement::CheckPlacementOverride>,
+    selection: RequestedSelection,
 ) -> Result<CheckContractSnapshot, String> {
     let CheckRunTarget {
         job_id,
@@ -578,7 +616,16 @@ pub(crate) async fn resolve_check_contract_at_commit(
         check_name,
         &repository,
         change.basis(),
+        (selection == RequestedSelection::Related).then_some(change.changed.as_slice()),
     )?;
+    let related = (plan.scope == CheckScope::Partial).then(|| RelatedSelection {
+        files: crate::execution::selection::matched_change_paths(
+            inputs.for_check(check_name),
+            &change.changed,
+        )
+        .len(),
+        base: change.base.clone(),
+    });
     // Reuse answers only what this request may count: the narrowed platforms,
     // and for a named machine, that machine's own observations.
     plan.verdict_platforms = placement.verdict_platforms.clone();
@@ -615,6 +662,7 @@ pub(crate) async fn resolve_check_contract_at_commit(
         configured_check,
         placement,
         plan,
+        related,
         timeout_ms: timeout_ms.into(),
         capture: None,
     })
@@ -899,6 +947,7 @@ pub async fn manual_check_cache_context(
         ManualCheckRevision::OwnHeadLiteral,
         None,
         None,
+        RequestedSelection::Related,
     )
     .await
     .map_err(|error| error.to_string())?
@@ -954,6 +1003,10 @@ pub struct ManualConfiguredCheckResult {
     /// `fast tier: N ran, D deferred` when the run was the rust-tests fast
     /// tier, so a reader never takes its green for a whole-suite one.
     pub tier: Option<String>,
+    /// Set when the run judged the change's related selection rather than the
+    /// whole suite: what it was selected from and how many tests ran, so a
+    /// reader never takes its verdict for a whole-suite one.
+    pub selection: Option<String>,
     pub exit_code: Option<i32>,
     /// Set when the run produced NO VERDICT about the tree.
     pub no_verdict: Option<ManualCheckNoVerdict>,
@@ -1107,6 +1160,7 @@ pub(super) fn manual_configured_check_result(
         verified,
         unverified_reason,
         tier,
+        selection: None,
         exit_code: outcome.exit_code,
         no_verdict,
         left_running: outcome.left_running,
@@ -1228,6 +1282,8 @@ pub(crate) struct ManualCheckRequest<'a> {
     pub revision: ManualCheckRevision,
     pub placement: Option<crate::execution::check_placement::CheckPlacementOverride>,
     pub retry: bool,
+    /// How much of the suite the request asked for.
+    pub selection: RequestedSelection,
     /// The `check_requests` row this run resolves and records under.
     pub check_request: Option<ManualCheckRequestRow<'a>>,
 }
@@ -1257,6 +1313,7 @@ pub(super) async fn record_request_resolution(
         command: Some(contract.plan.command.clone()),
         placement: contract.placement.clone(),
         capture: contract.capture.clone(),
+        related: contract.related.clone(),
         runtime_instruments: contract
             .plan
             .verdict_runtime
@@ -1328,6 +1385,7 @@ pub(crate) async fn run_manual_configured_check_with_progress(
         revision,
         placement,
         retry,
+        selection,
         check_request,
     } = request;
     let contract = resolve_manual_check_contract_snapshot(
@@ -1337,6 +1395,7 @@ pub(crate) async fn run_manual_configured_check_with_progress(
         revision,
         placement.as_ref(),
         check_request.map(|request| request.number),
+        selection,
     )
     .await?;
     let check_request = check_request.map(|request| request.id);
@@ -1638,6 +1697,7 @@ pub(crate) async fn execute_check_contract(
             );
         }
         let mut result = execute_adopted_check_item(orch, db, &claim, adopt.item_index).await?;
+        result.selection = contract.related.as_ref().map(|related| related.label(None));
         // The claim is matched by suite and input hash, not commit, so the
         // contract's capture is reported only when it names the judged head.
         result.capture = contract
@@ -1648,6 +1708,7 @@ pub(crate) async fn execute_check_contract(
     let check_name = contract.plan.name.clone();
     let check_name = check_name.as_str();
     let capture = contract.capture;
+    let related = contract.related;
     let placement = contract.placement;
     let context = contract.context;
     let repository_path = contract.repository_path;
@@ -1861,6 +1922,9 @@ pub(crate) async fn execute_check_contract(
             }
         }
     }
+    let selection = related
+        .as_ref()
+        .map(|related| related.label(outcome.parsed.as_ref()));
     let mut result = manual_configured_check_result(
         check_name,
         &context.project_key,
@@ -1870,6 +1934,7 @@ pub(crate) async fn execute_check_contract(
         Some(plan.command.as_str()),
         outcome,
     );
+    result.selection = selection;
     let machine = result.observation_id.as_deref().and_then(|id| {
         crate::execution::cache::get_check_observation_machine(db.clone(), &project_id, id)
             .ok()
@@ -1900,6 +1965,10 @@ pub(super) struct ManualCheckRecoveryContext {
     /// recorded before it was kept.
     #[serde(default)]
     pub(super) capture: Option<CheckCapture>,
+    /// What a related-selection run was selected from, so a recovered reply
+    /// names its selection as the live one did. Absent for a whole-suite run.
+    #[serde(default)]
+    pub(super) related: Option<RelatedSelection>,
     pub(super) runtime_instruments: Vec<String>,
 }
 
@@ -1978,6 +2047,10 @@ pub(crate) async fn recover_manual_check_result(
             .filter(|empty| *empty)
             .map(|_| "the selected legacy executor did not report a complete verdict environment identity".to_string());
         let check_name = row.text(7)?;
+        let selection = context
+            .related
+            .as_ref()
+            .map(|related| related.label(parsed.as_ref()));
         let outcome = CheckOutcome {
             left_running: None,
             consumer_guard: None,
@@ -1997,10 +2070,11 @@ pub(crate) async fn recover_manual_check_result(
             }),
             not_recorded,
         };
-        let result = manual_configured_check_result(
+        let mut result = manual_configured_check_result(
             &check_name, &context.project_key, row.text(0)?, row.text(1)?, row.text(2)?,
             context.command.as_deref(), outcome,
         );
+        result.selection = selection;
         let machine = crate::execution::cache::ObservationMachine {
             executor_id, verdict_platform: row.opt_text(18)?, toolchain_fingerprint: row.opt_text(19)?,
         };
@@ -2071,6 +2145,7 @@ impl CheckContractSnapshot {
                 verdict_executor_ids: None,
                 config_error: None,
             },
+            related: None,
             timeout_ms: 1000,
             capture: None,
         }

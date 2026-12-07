@@ -1435,6 +1435,7 @@ async fn dirty_checkout_cannot_change_a_sealed_check_coordinate() {
             "sealed",
             repo,
             ChangeBasis::Unknown,
+            None,
         )
         .expect("sealed check is planned from the sealed contract");
         (defined_by_commit, tree_hash, input_hash, plan)
@@ -1606,6 +1607,7 @@ async fn manual_selector_check_executes_its_whole_suite_with_nonzero_tests() {
         "selected",
         &repo,
         ChangeBasis::Unknown,
+        None,
     )
     .expect("a selector check is runnable manually");
 
@@ -1685,10 +1687,12 @@ fn rust_tests_shaped_checks() -> HashMap<String, CheckCommand> {
     HashMap::from([("rust-tests".to_string(), configured)])
 }
 
-/// A manual run evaluates a sealed tree the way main-health does: it runs the
-/// whole suite and keys the verdict by the command it executed, so a manual
-/// `--branch main` run and a main-health run of the same tree answer each
-/// other, while a turn-end partial verdict never answers for either.
+/// A manual run with no change to select from (a request that named the full
+/// suite, or a revision its target already contains, whose diff is empty)
+/// evaluates a sealed tree the way main-health does: it runs the whole suite
+/// and keys the verdict by the command it executed, so a manual `--branch main`
+/// run and a main-health run of the same tree answer each other, while a
+/// turn-end partial verdict never answers for either.
 #[test]
 fn manual_rust_tests_plan_runs_the_whole_suite() {
     let checks = rust_tests_shaped_checks();
@@ -1698,18 +1702,28 @@ fn manual_rust_tests_plan_runs_the_whole_suite() {
         "blob".to_string(),
     )];
     let temp = TempDir::new().unwrap();
-    let (plan, key) = manual_check_plan(
-        &checks,
-        &resolved,
-        Some(&entries),
-        "tree",
-        "rust-tests",
-        temp.path(),
-        ChangeBasis::Unknown,
-    )
-    .expect("rust-tests is runnable manually");
+    let plan_for = |related: Option<&[GraphFileChange]>| {
+        manual_check_plan(
+            &checks,
+            &resolved,
+            Some(&entries),
+            "tree",
+            "rust-tests",
+            temp.path(),
+            ChangeBasis::Unknown,
+            related,
+        )
+        .expect("rust-tests is runnable manually")
+    };
+    let (plan, key) = plan_for(None);
     assert_eq!(plan.scope, CheckScope::Full);
+    assert_eq!(plan.command, "bun run test:rust:full");
     assert!(plan.config_error.is_none());
+    assert_eq!(
+        plan_for(Some(&[])),
+        (plan.clone(), key.clone()),
+        "a main revision's empty diff runs and keys the whole suite"
+    );
 
     let (_, main_health_key) = key_review_tree_plans(
         vec![plan.clone()],
@@ -1724,6 +1738,140 @@ fn manual_rust_tests_plan_runs_the_whole_suite() {
     .pop()
     .unwrap();
     assert_eq!(key, main_health_key, "one sealed-tree evaluation, one key");
+}
+
+/// A request on a branch revision runs the change's related selection, the
+/// plan the branch's review lane makes from the same change set, under the
+/// review lane's key. That key names the selected changed files, so the
+/// verdict answers only that change set at that tree: a different base whose
+/// diff differs, or another change set, keys apart, and none of them is ever
+/// the whole suite's key.
+#[test]
+fn manual_rust_tests_plan_on_a_branch_runs_the_related_selection() {
+    let checks = rust_tests_shaped_checks();
+    let resolved = inputs(&checks);
+    let entries = [
+        (
+            "src-tauri/os/cairn-core/src/execution/selection.rs".to_string(),
+            "blob-a".to_string(),
+        ),
+        (
+            "src-tauri/os/cairn-core/src/lib.rs".to_string(),
+            "blob-b".to_string(),
+        ),
+    ];
+    let temp = TempDir::new().unwrap();
+    let plan_for = |related: Option<&[GraphFileChange]>| {
+        manual_check_plan(
+            &checks,
+            &resolved,
+            Some(&entries),
+            "tree",
+            "rust-tests",
+            temp.path(),
+            ChangeBasis::Unknown,
+            related,
+        )
+        .expect("rust-tests is runnable manually")
+    };
+    let one_module = [change("src-tauri/os/cairn-core/src/execution/selection.rs")];
+    let (plan, key) = plan_for(Some(&one_module));
+    assert_eq!(plan.scope, CheckScope::Partial);
+    assert_eq!(
+        plan.command,
+        "bun run test:rust src-tauri/os/cairn-core/src/execution/selection.rs"
+    );
+
+    let (_, review_key) = key_review_tree_plans(
+        plan_checks(&checks, &resolved, &one_module, temp.path()),
+        &checks,
+        &resolved,
+        &entries,
+        "tree",
+        &check_platform_identity(),
+        check_toolchain_identity(),
+        ChangeBasis::Unknown,
+    )
+    .pop()
+    .unwrap();
+    assert_eq!(key, review_key, "the review lane's plan, under its key");
+
+    let (_, full_key) = plan_for(None);
+    assert_ne!(
+        key, full_key,
+        "a related verdict never answers for the suite"
+    );
+
+    // The same head measured against an older base also changed lib.rs.
+    let older_base = [
+        change("src-tauri/os/cairn-core/src/execution/selection.rs"),
+        change("src-tauri/os/cairn-core/src/lib.rs"),
+    ];
+    let (wider, wider_key) = plan_for(Some(&older_base));
+    assert_eq!(wider.scope, CheckScope::Partial);
+    assert_ne!(key, wider_key, "another base's change set keys apart");
+    let (_, other_key) = plan_for(Some(&[change("src-tauri/os/cairn-core/src/lib.rs")]));
+    assert_ne!(key, other_key, "another change set keys apart");
+    assert_ne!(full_key, wider_key);
+}
+
+/// A branch change the check's inputs do not reach is not the check's
+/// question: the request runs nothing and answers with no verdict naming the
+/// full-suite opt-in, never the whole suite and never a green.
+#[test]
+fn manual_plan_whose_change_misses_the_inputs_runs_nothing() {
+    let checks = rust_tests_shaped_checks();
+    let resolved = inputs(&checks);
+    let temp = TempDir::new().unwrap();
+    let plan_for = |related: Option<&[GraphFileChange]>| {
+        manual_check_plan(
+            &checks,
+            &resolved,
+            None,
+            "tree",
+            "rust-tests",
+            temp.path(),
+            ChangeBasis::Unknown,
+            related,
+        )
+    };
+    let refusal = plan_for(Some(&[change("web/src/page.tsx")]))
+        .expect_err("a change outside the inputs plans nothing");
+    assert_eq!(refusal, not_applicable_to_change("rust-tests"));
+    assert!(refusal.starts_with("no tests selected"), "{refusal}");
+    assert!(refusal.contains("selection:\"full\""), "{refusal}");
+    let (full, _) = plan_for(None).expect("an explicit full request still runs");
+    assert_eq!(full.command, "bun run test:rust:full");
+}
+
+/// The selection a related run names: it says what it was selected from and
+/// never reads as the whole suite, even when its planner widened it to every
+/// test.
+#[test]
+fn related_selection_label_never_reads_as_the_whole_suite() {
+    let related = super::manual::RelatedSelection {
+        files: 2,
+        base: "0123456789abcdef0123".into(),
+    };
+    let parsed = |selection: &str, passed: usize| -> ParsedCheckResult {
+        serde_json::from_value(serde_json::json!({
+            "parser": "nextest", "complete": true, "selection": selection,
+            "passed": passed, "failed": 0, "skipped": 0, "failures": [],
+        }))
+        .unwrap()
+    };
+    assert_eq!(
+        related.label(Some(&parsed("filtered", 41))),
+        "related selection from 2 changed files since 0123456789ab: 41 ran, not the whole suite"
+    );
+    assert_eq!(
+        related.label(Some(&parsed("full", 900))),
+        "related selection from 2 changed files since 0123456789ab, widened by its planner to every test (900 ran)"
+    );
+    assert_eq!(
+        related.label(None),
+        "related selection from 2 changed files since 0123456789ab, not the whole suite"
+    );
 }
 
 /// A command with two selectors has no whole-suite form, so a manual run
@@ -1745,6 +1893,7 @@ fn manual_run_refuses_a_command_with_two_selectors() {
         "mixed",
         temp.path(),
         ChangeBasis::Unknown,
+        None,
     )
     .expect_err("two selectors have no whole-suite form");
 }
@@ -1796,6 +1945,7 @@ fn manual_key_is_unchanged_for_placeholder_free_checks() {
             "rust",
             temp.path(),
             ChangeBasis::Unknown,
+            None,
         )
         .expect("a placeholder-free check is runnable manually");
         assert_eq!(plan.command, "cargo test");

@@ -69,6 +69,11 @@ const FILE_CHECK_REQUEST: MutationSpec = MutationSpec {
             KeyType::Bool,
             "run afresh even when a reusable verdict is recorded",
         ),
+        KeySpec::new(
+            "selection",
+            KeyType::Str,
+            "related (default) | full: on a branch revision the default runs the change's related selection, as its review lane does; full runs the whole suite. A revision its target already contains (main's) always runs the whole suite",
+        ),
     ],
     label: "file a check request (nothing is placed for you but the check; end your turn and its outcome wakes you when it settles, or stay in the turn with run waitFor on the request URI it returns)",
     example: "write({changes:[{target:\"cairn:~/checks\",mode:\"append\",payload:{suite:\"rust-lint\",revision:\"main\"}}]})",

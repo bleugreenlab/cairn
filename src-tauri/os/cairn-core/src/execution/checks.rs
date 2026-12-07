@@ -241,16 +241,26 @@ fn resolve_full_tree_plans(
 /// The plan a manual run of `check_name` executes at a sealed tree, and the key
 /// its verdict is looked up, reused, and recorded under.
 ///
-/// A manual run evaluates a sealed tree, not a change set, so it runs the
-/// check's WHOLE suite and keys the verdict by the command it executed — the
-/// same rule main-health applies (see [`key_review_tree_plans`]). A narrower,
-/// diff-derived selection cannot be keyed honestly here: the key is the tree's
-/// input content, which names no base, so a partial verdict recorded under it
-/// would later answer for the same content measured against a different base.
-/// And a `--branch main` baseline diffs main against itself, which selects
-/// nothing. For a placeholder-free check the executed command is the configured
-/// one, so its key equals [`check_input_hash`]; for a selector check it differs,
-/// which keeps a turn-end partial verdict from answering a whole-suite question.
+/// With `related` (the changes since the judged commit's merge-base with its
+/// integration target, for a request that did not name the full suite), the
+/// plan is the one the branch's review lane makes from the same change set
+/// ([`plan_checks`]), when that plan narrows the check. Its command names the
+/// selected changed files, so its key, the executed command's like every
+/// review lane's (see [`key_review_tree_plans`]), names the change set it was
+/// selected from: it answers only a run with that change set at that tree,
+/// never a whole-suite question, and a review lane at the same head and base
+/// shares it.
+///
+/// Otherwise the run is the check's WHOLE suite, keyed by the command it
+/// executed, the rule main-health applies. That covers a revision its target
+/// already contains (a `--branch main` baseline diffs main against itself,
+/// which selects nothing), a request that named the full suite, and a plan the
+/// planner widened. For a placeholder-free check the executed command is the
+/// configured one, so its key equals [`check_input_hash`]; for a selector check
+/// it differs, which keeps a partial verdict from answering a whole-suite
+/// question.
+// Each argument is a distinct, already-resolved fact about this one run.
+#[allow(clippy::too_many_arguments)]
 fn manual_check_plan(
     checks: &HashMap<String, CheckCommand>,
     inputs: &ResolvedInputs,
@@ -259,14 +269,30 @@ fn manual_check_plan(
     check_name: &str,
     repo_root: &Path,
     basis: ChangeBasis<'_>,
+    related: Option<&[GraphFileChange]>,
 ) -> Result<(CheckPlan, String), String> {
     let check = checks
         .get(check_name)
         .ok_or_else(|| format!("configured check {check_name:?} was not found"))?;
     let one = HashMap::from([(check_name.to_string(), check.clone())]);
-    let plan = resolve_full_tree_plans(plan_checks(&one, inputs, &[], repo_root), &one)
-        .pop()
-        .ok_or_else(|| format!("configured check {check_name:?} could not be planned"))?;
+    let related = related
+        .filter(|changed| !changed.is_empty())
+        .and_then(|changed| plan_checks(&one, inputs, changed, repo_root).pop());
+    // A branch change the suite's inputs miss is not this suite's question: its
+    // review lane skips it, and a whole-suite run here would verify nothing
+    // about the change. Answered with no verdict, never a green (tenet 695).
+    if related.as_ref().is_some_and(|plan| !plan.applies) {
+        return Err(not_applicable_to_change(check_name));
+    }
+    let related = related.filter(|plan| {
+        plan.applies && plan.scope == CheckScope::Partial && plan.config_error.is_none()
+    });
+    let plan = match related {
+        Some(plan) => plan,
+        None => resolve_full_tree_plans(plan_checks(&one, inputs, &[], repo_root), &one)
+            .pop()
+            .ok_or_else(|| format!("configured check {check_name:?} could not be planned"))?,
+    };
     if let Some(error) = plan.config_error.as_deref() {
         return Err(format!(
             "configured check {check_name:?} is unrunnable: {error}"
@@ -286,6 +312,17 @@ fn manual_check_plan(
         },
     );
     Ok((plan, key))
+}
+
+/// Why a branch request whose change touches none of the suite's inputs ran
+/// nothing, and how to run the whole suite anyway.
+pub(crate) fn not_applicable_to_change(check_name: &str) -> String {
+    format!(
+        "no tests selected: this change touches none of {check_name}'s inputs, so the check \
+         does not apply to it (its review lane skips it too). Nothing ran and nothing was \
+         recorded. To run the whole suite anyway, file the request with selection:\"full\" \
+         (`cairn check run {check_name} --full`)."
+    )
 }
 
 /// The line a producer script wrote to say how its process failed
@@ -1363,7 +1400,9 @@ use crate::execution::check_parsers::{
     MAX_FAILURE_NAMES, RESULT_ARTIFACT_JSON_MARKER, RUST_LINT_PARSER,
 };
 use crate::execution::lane_claims::{ClaimedElsewhere, LaneKey, WaveClaims};
-use crate::execution::selection::{plan_checks, whole_suite_command, CheckPlan, CheckScope};
+use crate::execution::selection::{
+    plan_checks, whole_suite_command, CheckPlan, CheckScope, RequestedSelection,
+};
 use crate::jj::{
     logical_changed_files, logical_tree_hash, read_blobs, tree_entries, GraphFileChange, JjEnv,
 };
