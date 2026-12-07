@@ -173,14 +173,15 @@ fn asset_cell(leg: &PublicationLeg) -> String {
 }
 
 /// One publication: its identity, then a row per (target, leg) with every
-/// ledger column.
+/// ledger column. Its forced targets include any carried from publications it
+/// replaced, each of which names this one in its summary.
 pub(crate) fn render_publication(
     project: &str,
     row: &Publication,
     legs: &[PublicationLeg],
 ) -> String {
     let mut out = format!(
-        "# Publication {}\n\n{NOTICE}\n\n- kind: {}\n- mode: {}\n- live targets: {}\n- trigger: {}\n- requested by: {}\n- state: {}\n- commit: {}\n- protocol: {}\n- forced targets: {}\n- started: {}\n- ended: {}\n- summary: {}\n\n",
+        "# Publication {}\n\n{NOTICE}\n\n- kind: {}\n- mode: {}\n- live targets: {}\n- trigger: {}\n- requested by: {}\n- state: {}\n- commit: {}\n- protocol: {}\n- forced targets (its own and any carried from a publication it replaced): {}\n- started: {}\n- ended: {}\n- summary: {}\n\n",
         row.id,
         row.kind,
         row.mode,
@@ -395,7 +396,10 @@ mod tests {
             protocol: Some(171),
             trigger: "manual".into(),
             requested_by: Some("operator".into()),
-            force_targets: vec![],
+            force_targets: vec![
+                "x86_64-unknown-linux-gnu".into(),
+                "aarch64-unknown-linux-gnu".into(),
+            ],
             tool: None,
             plan: Some(json!({"protocolVersion": 171})),
             mode: "shadow".into(),
@@ -430,6 +434,10 @@ mod tests {
             request_id: None,
         };
         let rendered = render_publication("cairn", &row, &[leg]);
+        assert!(
+            rendered.contains(": x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu\n"),
+            "{rendered}"
+        );
         let table_row = rendered
             .lines()
             .find(|line| line.starts_with("| x86_64-unknown-linux-gnu"))

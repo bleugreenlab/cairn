@@ -131,10 +131,16 @@ pub(super) async fn dispatch(
     let uri = build_project_publication_uri(&project_key, &started.publication.id);
     let replaced = started.replaced.map_or_else(String::new, |old| {
         format!(
-            " It replaced {}, which had not begun.",
+            " It replaced {}, which had not begun, carrying its forced targets.",
             build_project_publication_uri(&project_key, &old)
         )
     });
+    let forced = &started.publication.force_targets;
+    let replaced = if forced.is_empty() {
+        replaced
+    } else {
+        format!("{replaced} It forces {}.", forced.join(", "))
+    };
     Ok(Some(format!(
         "Publication {uri} queued ({} {}, shadow): it runs once no other publication of {project_key} is running, and its legs appear on that resource as they settle.{replaced}",
         started.publication.kind,

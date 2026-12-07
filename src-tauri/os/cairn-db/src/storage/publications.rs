@@ -211,68 +211,126 @@ async fn load_publication(conn: &TrackedConnection, id: &str) -> DbResult<Option
     }
 }
 
-/// Record a start. One pending publication per project (tenet 653): a start
-/// replaces a still-queued one, settling it with the reason, and never touches
-/// a running one, behind which the new one queues.
+/// The force list that names every target.
+pub const FORCE_ALL: &str = "all";
+
+/// The union of force lists, first appearance first, with no repeats; `all`
+/// absorbs every list it meets.
+pub fn union_forced<'a>(lists: impl IntoIterator<Item = &'a [String]>) -> Vec<String> {
+    let mut union: Vec<String> = Vec::new();
+    for target in lists.into_iter().flatten() {
+        if target == FORCE_ALL {
+            return vec![FORCE_ALL.to_string()];
+        }
+        if !union.contains(target) {
+            union.push(target.clone());
+        }
+    }
+    union
+}
+
+/// Record a start. One pending publication per project and kind (tenet 653):
+/// a start replaces the still-queued ones of its own kind (and, for `toolPin`,
+/// its own tool), settling each with the reason, and never touches a running
+/// one, behind which the new one queues. A queued publication of another kind
+/// is different work, so it stays queued beside the new one.
+///
+/// Replacing never loses a forced rebuild: the new row forces the union of its
+/// own targets and every replaced row's, and each replaced row's summary names
+/// the id its forced targets carried into. So a forced target survives
+/// replacement until a publication carrying it runs. The union is computed
+/// before the insert because a row's force list never changes once written.
 pub async fn start(db: &LocalDb, new: NewPublication, why_replaced: &str) -> DbResult<Started> {
     let why_replaced = why_replaced.to_string();
     db.write(move |conn| {
         let new = new.clone();
         let why_replaced = why_replaced.clone();
-        Box::pin(async move {
-            let mut rows = conn
-                .query(
-                    "SELECT id FROM publications WHERE project_id=?1 AND state='queued'",
-                    (new.project_id.clone(),),
-                )
-                .await?;
-            let mut queued = Vec::new();
-            while let Some(row) = rows.next().await? {
-                queued.push(row.text(0)?);
-            }
-            drop(rows);
-            for id in &queued {
-                conn.execute(
-                    "UPDATE publications SET state='settled', ended_at=?2, summary=?3 WHERE id=?1",
-                    params![
-                        id.clone(),
-                        new.created_at,
-                        format!("replaced by {} before it ran: {why_replaced}", new.id)
-                    ],
-                )
-                .await?;
-            }
-            conn.execute(
-                "INSERT INTO publications (id,project_id,kind,\"commit\",trigger,requested_by,force_targets_json,tool,mode,state,created_at,live_targets_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'queued',?10,?11)",
-                params![
-                    new.id.clone(),
-                    new.project_id.clone(),
-                    new.kind.clone(),
-                    new.commit.clone(),
-                    new.trigger.clone(),
-                    new.requested_by.clone(),
-                    to_json(&new.force_targets)?,
-                    new.tool.clone(),
-                    new.mode.clone(),
-                    new.created_at,
-                    to_json(&new.live_targets)?
-                ],
-            )
-            .await?;
-            let publication = load_publication(conn, &new.id)
-                .await?
-                .expect("inserted publication");
-            Ok(Started {
-                publication,
-                replaced: queued.into_iter().next(),
-            })
-        })
+        Box::pin(async move { start_in(conn, &new, &why_replaced).await })
     })
     .await
 }
 
+async fn start_in(
+    conn: &TrackedConnection,
+    new: &NewPublication,
+    why_replaced: &str,
+) -> DbResult<Started> {
+    let mut rows = conn
+        .query(
+            "SELECT id, force_targets_json FROM publications
+             WHERE project_id=?1 AND state='queued' AND kind=?2 AND COALESCE(tool,'')=COALESCE(?3,'')
+             ORDER BY created_at, id",
+            params![new.project_id.clone(), new.kind.clone(), new.tool.clone()],
+        )
+        .await?;
+    let mut replaced: Vec<(String, Vec<String>)> = Vec::new();
+    while let Some(row) = rows.next().await? {
+        let forced = serde_json::from_str(&row.text(1)?).map_err(json_err)?;
+        replaced.push((row.text(0)?, forced));
+    }
+    drop(rows);
+    let force_targets = union_forced(
+        replaced
+            .iter()
+            .map(|(_, forced)| forced.as_slice())
+            .chain([new.force_targets.as_slice()]),
+    );
+    for (id, forced) in &replaced {
+        let carried = if forced.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; its forced targets ({}) carry into {}",
+                forced.join(", "),
+                new.id
+            )
+        };
+        conn.execute(
+            "UPDATE publications SET state='settled', ended_at=?2, summary=?3 WHERE id=?1",
+            params![
+                id.clone(),
+                new.created_at,
+                format!(
+                    "replaced by {} before it ran: {why_replaced}{carried}",
+                    new.id
+                )
+            ],
+        )
+        .await?;
+    }
+    conn.execute(
+        "INSERT INTO publications (id,project_id,kind,\"commit\",trigger,requested_by,force_targets_json,tool,mode,state,created_at,live_targets_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'queued',?10,?11)",
+        params![
+            new.id.clone(),
+            new.project_id.clone(),
+            new.kind.clone(),
+            new.commit.clone(),
+            new.trigger.clone(),
+            new.requested_by.clone(),
+            to_json(&force_targets)?,
+            new.tool.clone(),
+            new.mode.clone(),
+            new.created_at,
+            to_json(&new.live_targets)?
+        ],
+    )
+    .await?;
+    let publication = load_publication(conn, &new.id)
+        .await?
+        .expect("inserted publication");
+    Ok(Started {
+        publication,
+        replaced: replaced.into_iter().next().map(|(id, _)| id),
+    })
+}
+
 /// Claim the oldest queued publication of a project for running, unless one is
 /// already running there. Returns the claimed row.
+///
+/// A project runs one publication at a time whatever its kind, so queued rows
+/// of different kinds (an executor publication and a `toolPin` one) run one
+/// after another, oldest first: neither kind starves the other, and a newer
+/// start of one kind never jumps an older start of another.
 pub async fn claim_next(db: &LocalDb, project_id: &str) -> DbResult<Option<Publication>> {
     let project_id = project_id.to_string();
     db.write(move |conn| {
@@ -471,6 +529,7 @@ async fn abandon_in(
     id: &str,
     running_reason: &str,
     queued_reason: &str,
+    summary: &str,
     at: i64,
 ) -> DbResult<()> {
     conn.execute(
@@ -485,7 +544,7 @@ async fn abandon_in(
     .await?;
     conn.execute(
         "UPDATE publications SET state='settled', summary=?2, ended_at=?3 WHERE id=?1 AND state<>'settled'",
-        params![id.to_string(), running_reason.to_string(), at],
+        params![id.to_string(), summary.to_string(), at],
     )
     .await?;
     Ok(())
@@ -498,39 +557,89 @@ pub async fn abandon(db: &LocalDb, id: &str, reason: &str, at: i64) -> DbResult<
     db.write(move |conn| {
         let (id, reason) = (id.clone(), reason.clone());
         Box::pin(async move {
-            abandon_in(conn, &id, &reason, &format!("never ran: {reason}"), at).await
+            abandon_in(
+                conn,
+                &id,
+                &reason,
+                &format!("never ran: {reason}"),
+                &reason,
+                at,
+            )
+            .await
         })
     })
     .await
 }
 
-/// Settle what a restart interrupted. A leg found `running` has no live batch
-/// behind it any more, so it fails; a queued leg of a running publication never
-/// ran and fails with it; the publication settles. The next trigger re-plans
-/// from the live release, so nothing is resumed. Returns the publications
-/// settled.
-pub async fn recover_at_boot(db: &LocalDb, at: i64) -> DbResult<Vec<String>> {
+const NEVER_RAN_RESTARTED: &str = "never ran: the runner restarted before this leg's turn";
+
+/// The publications a runner stop or restart interrupted: every row still
+/// `running`, oldest first. At boot no actor is running any of them. A
+/// publication whose leg the stop cancelled is left `running` by its actor
+/// for exactly this read, so both doors arrive here.
+pub async fn interrupted(db: &LocalDb) -> DbResult<Vec<Publication>> {
+    db.query_all(
+        format!("SELECT {PUBLICATION_COLUMNS} FROM publications WHERE state='running' ORDER BY created_at, id"),
+        (),
+        decode_publication,
+    )
+    .await
+}
+
+/// Settle what a restart interrupted and re-queue what it asked for as `new`,
+/// in one transaction. A leg found `running` has no live batch behind it any
+/// more, so it fails; a queued leg never ran and fails with it; the
+/// publication settles naming the new id. The new row goes through the same
+/// start as any other (`start`), so it unions with whatever of its kind is
+/// already queued. Nothing is resumed: the new publication re-plans from the
+/// live release. `None`, with nothing written, when the row is no longer
+/// running.
+pub async fn requeue_interrupted(
+    db: &LocalDb,
+    interrupted: &str,
+    new: NewPublication,
+    at: i64,
+) -> DbResult<Option<Started>> {
+    let interrupted = interrupted.to_string();
     db.write(move |conn| {
+        let (interrupted, new) = (interrupted.clone(), new.clone());
         Box::pin(async move {
-            let mut rows = conn
-                .query("SELECT id FROM publications WHERE state='running'", ())
-                .await?;
-            let mut running = Vec::new();
-            while let Some(row) = rows.next().await? {
-                running.push(row.text(0)?);
+            match load_publication(conn, &interrupted).await? {
+                Some(row) if row.state == "running" => {}
+                _ => return Ok(None),
             }
-            drop(rows);
-            for id in &running {
-                abandon_in(
-                    conn,
-                    id,
-                    RESTARTED_MID_LEG,
-                    "never ran: the runner restarted before this leg's turn",
-                    at,
-                )
-                .await?;
-            }
-            Ok(running)
+            abandon_in(
+                conn,
+                &interrupted,
+                RESTARTED_MID_LEG,
+                NEVER_RAN_RESTARTED,
+                &format!("{RESTARTED_MID_LEG}; re-queued as {}", new.id),
+                at,
+            )
+            .await?;
+            let why = format!("the re-queue of {interrupted}, which a runner restart interrupted");
+            start_in(conn, &new, &why).await.map(Some)
+        })
+    })
+    .await
+}
+
+/// Settle what a restart interrupted without re-queueing it, for a row whose
+/// re-queue could not be formed (its project is gone or unresolvable).
+pub async fn settle_interrupted(db: &LocalDb, id: &str, at: i64) -> DbResult<()> {
+    let id = id.to_string();
+    db.write(move |conn| {
+        let id = id.clone();
+        Box::pin(async move {
+            abandon_in(
+                conn,
+                &id,
+                RESTARTED_MID_LEG,
+                NEVER_RAN_RESTARTED,
+                RESTARTED_MID_LEG,
+                at,
+            )
+            .await
         })
     })
     .await
@@ -732,6 +841,188 @@ mod tests {
         assert!(reason_missing.is_err(), "a failed leg names its reason");
     }
 
+    fn forced(id: &str, at: i64, targets: &[&str]) -> NewPublication {
+        NewPublication {
+            force_targets: targets.iter().map(|t| t.to_string()).collect(),
+            ..new(id, at, "shadow")
+        }
+    }
+
+    fn tool_pin(id: &str, at: i64, tool: &str) -> NewPublication {
+        NewPublication {
+            kind: "toolPin".into(),
+            tool: Some(tool.into()),
+            ..new(id, at, "shadow")
+        }
+    }
+
+    const X86: &str = "x86_64-unknown-linux-gnu";
+    const ARM: &str = "aarch64-unknown-linux-gnu";
+
+    /// A forced queued start replaced by unforced ones keeps its targets
+    /// through every replacement, accumulating with any forced later, and each
+    /// replaced row names where its targets went.
+    #[tokio::test]
+    async fn a_replaced_start_carries_its_forced_targets_forward() {
+        let db = migrated_test_db("publications-carry").await;
+        start(&db, forced("manual", 1, &[X86, ARM]), "")
+            .await
+            .unwrap();
+        let merge = NewPublication {
+            trigger: "merge".into(),
+            ..new("merge", 2, "shadow")
+        };
+        let merge = start(&db, merge, "a newer merge start").await.unwrap();
+        assert_eq!(merge.replaced.as_deref(), Some("manual"));
+        assert_eq!(merge.publication.force_targets, [X86, ARM]);
+        assert_eq!(merge.publication.trigger, "merge", "the new start's own");
+        let summary = get(&db, "manual").await.unwrap().unwrap().summary.unwrap();
+        assert!(summary.starts_with("replaced by merge before it ran: a newer merge start"));
+        assert!(
+            summary.contains(&format!(
+                "its forced targets ({X86}, {ARM}) carry into merge"
+            )),
+            "{summary}"
+        );
+        let more = start(&db, forced("more", 3, &[ARM, "aarch64-apple-darwin"]), "")
+            .await
+            .unwrap();
+        assert_eq!(
+            more.publication.force_targets,
+            [X86, ARM, "aarch64-apple-darwin"],
+            "accumulated, deduplicated, first appearance first"
+        );
+        let all = start(&db, forced("all", 4, &[FORCE_ALL]), "")
+            .await
+            .unwrap();
+        assert_eq!(all.publication.force_targets, [FORCE_ALL]);
+        let after_all = start(&db, forced("after", 5, &[X86]), "").await.unwrap();
+        assert_eq!(
+            after_all.publication.force_targets,
+            [FORCE_ALL],
+            "all absorbs"
+        );
+        let queued: Vec<String> = list(&db, "p", None, 0)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.state == "queued")
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(queued, ["after"]);
+    }
+
+    /// A start replaces only its own kind (and tool): a queued tool pin and a
+    /// queued executor publication stand side by side and run oldest first;
+    /// a running row is never touched and its force is not carried.
+    #[tokio::test]
+    async fn a_start_replaces_only_its_own_kind_and_tool() {
+        let db = migrated_test_db("publications-kind").await;
+        start(&db, forced("running", 1, &[X86]), "").await.unwrap();
+        claim_next(&db, "p").await.unwrap().unwrap();
+        start(&db, tool_pin("codex", 2, "codex"), "").await.unwrap();
+        let executor = start(&db, new("exec", 3, "shadow"), "").await.unwrap();
+        assert!(executor.replaced.is_none(), "a tool pin is other work");
+        assert!(
+            executor.publication.force_targets.is_empty(),
+            "a running row's force is its own"
+        );
+        let claude = start(&db, tool_pin("claude", 4, "claude"), "")
+            .await
+            .unwrap();
+        assert!(claude.replaced.is_none(), "another tool is other work");
+        let codex = start(&db, tool_pin("codex2", 5, "codex"), "")
+            .await
+            .unwrap();
+        assert_eq!(codex.replaced.as_deref(), Some("codex"));
+        let exec2 = start(&db, new("exec2", 6, "shadow"), "").await.unwrap();
+        assert_eq!(exec2.replaced.as_deref(), Some("exec"));
+        assert_eq!(get(&db, "running").await.unwrap().unwrap().state, "running");
+        settle(&db, "running", "done", 7).await.unwrap();
+        let mut order = Vec::new();
+        while let Some(row) = claim_next(&db, "p").await.unwrap() {
+            order.push(row.id.clone());
+            settle(&db, &row.id, "done", 8).await.unwrap();
+        }
+        assert_eq!(order, ["claude", "codex2", "exec2"], "oldest first");
+    }
+
+    /// A publication interrupted mid-run is settled naming its re-queue, which
+    /// keeps its kind, tool and forced targets and unions with what is queued;
+    /// one that settled normally is not interrupted and is not re-queued.
+    #[tokio::test]
+    async fn an_interrupted_publication_is_requeued_with_its_force_and_kind() {
+        let db = migrated_test_db("publications-requeue").await;
+        start(&db, forced("done", 1, &[X86]), "").await.unwrap();
+        claim_next(&db, "p").await.unwrap().unwrap();
+        settle(&db, "done", "live publication of 1 target(s)", 2)
+            .await
+            .unwrap();
+        start(&db, forced("cut", 3, &[X86, ARM]), "").await.unwrap();
+        claim_next(&db, "p").await.unwrap().unwrap();
+        add_leg(&db, "cut", X86, "build", 1, "shadow")
+            .await
+            .unwrap();
+        start(&db, forced("waiting", 4, &["aarch64-apple-darwin"]), "")
+            .await
+            .unwrap();
+        let found: Vec<String> = interrupted(&db)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(found, ["cut"], "a normally settled row is not interrupted");
+        let requeued = requeue_interrupted(
+            &db,
+            "cut",
+            NewPublication {
+                trigger: "merge".into(),
+                ..forced("again", 9, &[X86, ARM])
+            },
+            9,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(requeued.replaced.as_deref(), Some("waiting"));
+        assert_eq!(
+            (
+                requeued.publication.kind.as_str(),
+                requeued.publication.state.as_str()
+            ),
+            ("executor", "queued")
+        );
+        assert_eq!(
+            requeued.publication.force_targets,
+            ["aarch64-apple-darwin", X86, ARM]
+        );
+        let cut = get(&db, "cut").await.unwrap().unwrap();
+        assert_eq!(cut.state, "settled");
+        assert_eq!(
+            cut.summary.as_deref(),
+            Some("runner restarted mid-leg; re-queued as again")
+        );
+        assert_eq!(legs(&db, "cut").await.unwrap()[0].state, "failed");
+        assert!(interrupted(&db).await.unwrap().is_empty());
+        assert!(
+            requeue_interrupted(&db, "cut", forced("twice", 10, &[]), 10)
+                .await
+                .unwrap()
+                .is_none(),
+            "a settled row is never re-queued"
+        );
+        assert!(get(&db, "twice").await.unwrap().is_none());
+        start(&db, tool_pin("pin", 11, "codex"), "").await.unwrap();
+        assert_eq!(claim_next(&db, "p").await.unwrap().unwrap().id, "again");
+        let pin = requeue_interrupted(&db, "again", tool_pin("pin2", 12, "codex"), 12)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pin.replaced.as_deref(), Some("pin"));
+        assert_eq!(pin.publication.tool.as_deref(), Some("codex"));
+    }
+
     #[tokio::test]
     async fn boot_fails_a_running_leg_and_settles_its_publication() {
         let db = migrated_test_db("publications-boot").await;
@@ -752,10 +1043,8 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(
-            recover_at_boot(&db, 9).await.unwrap(),
-            vec!["r".to_string()]
-        );
+        assert_eq!(interrupted(&db).await.unwrap()[0].id, "r");
+        settle_interrupted(&db, "r", 9).await.unwrap();
         let legs = legs(&db, "r").await.unwrap();
         assert_eq!(legs[0].state, "failed");
         assert_eq!(legs[0].reason.as_deref(), Some(RESTARTED_MID_LEG));

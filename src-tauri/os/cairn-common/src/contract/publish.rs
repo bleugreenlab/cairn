@@ -17,7 +17,7 @@ const PUBLISH_COMMIT: KeySpec = KeySpec::new(
 const PUBLISH_FORCE: KeySpec = KeySpec::new(
     "force",
     KeyType::Array(&KeyType::Str),
-    "target triples to rebuild even if the live release would carry them",
+    "target triples to rebuild even if the live release would carry them; a forced target survives replacement by a newer start, and a runner restart, until a publication carrying it runs",
 );
 const PUBLISH_TOOL: KeySpec =
     KeySpec::new("tool", KeyType::Str, "the pinned tool, for kind toolPin");
@@ -38,7 +38,7 @@ pub(crate) const PROJECT_PUBLISH_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ProjectPublish,
     uri_template: "cairn://p/{project}/publish",
     name: "Publish",
-    description: "The project's publish action and publication ledger, newest first. Append {action:\"start\"} to publish: the plan runs, then each target's legs are placed on eligible builders, and a leg no builder can take is deferred with the reason, never queued. One pending publication per project: a start replaces one that has not begun and queues behind one that is running. Private to this install",
+    description: "The project's publish action and publication ledger, newest first. Append {action:\"start\"} to publish: the plan runs, then each target's legs are placed on eligible builders, and a leg no builder can take is deferred with the reason, never queued. One pending publication per project and kind: a start replaces one of its kind that has not begun, carrying that one's forced targets into its own, and queues behind one that is running. A runner restart re-queues what it interrupted. Private to this install",
     read_projections: &[
         ProjectionSpec { key: "offset", values: "publications skipped in newest-first order (default 0)" },
         ProjectionSpec { key: "limit", values: "publications per page, 1-199 (default 25)" },
