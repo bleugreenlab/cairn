@@ -78,6 +78,7 @@ use crate::machine::MachineName;
 use crate::profile::{
     is_folder_name, placeholders, secret_references, AcceleratorFamily, AcceleratorRuntime,
     Container, Engine, InferenceProfile, MountSource, Native, Packaging, Server, WeightFile,
+    OMLX_DISK_CACHE_BYTES,
 };
 
 /// What the head runs for one deployment.
@@ -1386,17 +1387,19 @@ fn native_start_script(
             native.context,
         );
         // Without --no-hf-cache oMLX also offers, and loads on request,
-        // every model in the machine's Hugging Face cache.
-        command.extend(
-            [
-                "'--model-dir'",
-                "\"$models\"",
-                "'--base-path'",
-                "\"$base\"",
-                "'--no-hf-cache'",
-            ]
-            .map(String::from),
-        );
+        // every model in the machine's Hugging Face cache. Without a
+        // --paged-ssd-cache-max-size its SSD prefix cache in `$base/cache`
+        // is `auto`, half the free disk.
+        let disk_cache = native.disk_cache_bytes.unwrap_or(OMLX_DISK_CACHE_BYTES);
+        command.extend([
+            "'--model-dir'".into(),
+            "\"$models\"".into(),
+            "'--base-path'".into(),
+            "\"$base\"".into(),
+            "'--paged-ssd-cache-max-size'".into(),
+            quote(&disk_cache.to_string()),
+            "'--no-hf-cache'".into(),
+        ]);
     }
     no_newline(profile, &deployment.health_path)?;
     let health = quote(&format!(
@@ -1476,6 +1479,12 @@ const ERROR_LINES: &str = r#"grep -E 'Error|error|ERROR|Exception' "$run/$name.l
 /// `/v1/models` `max_model_len`. The settings file is the pinned release's
 /// (`version` 3 is oMLX 0.8.4's), so a profile pinning another release is
 /// verified before it is trusted, like any change.
+///
+/// The server's own settings (`$base/settings.json`) are oMLX's to write:
+/// the start passes the SSD cache bound as `--paged-ssd-cache-max-size`,
+/// which outranks the file and the environment and which oMLX 0.8.4 and
+/// 0.8.5 persist into the file at startup, so the file states the bound
+/// too. The same release caution holds for the flag.
 fn omlx_setup(out: &mut String, served: &str, snapshot: &str, context: Option<u64>) {
     let context = context
         .map(|tokens| format!(r#","max_context_window":{tokens}"#))
@@ -2239,6 +2248,7 @@ mod tests {
             .to_vec(),
             env: BTreeMap::new(),
             context: None,
+            disk_cache_bytes: None,
         });
         profile
     }
@@ -2281,6 +2291,7 @@ mod tests {
                 .to_vec(),
             env: BTreeMap::new(),
             context: None,
+            disk_cache_bytes: None,
         });
         profile
     }
@@ -2419,6 +2430,7 @@ mod tests {
                 .to_vec(),
             env: BTreeMap::new(),
             context: None,
+            disk_cache_bytes: None,
         });
         profile
     }
@@ -2446,7 +2458,7 @@ mod tests {
             "the model is pinned, so oMLX loads it before /health answers: {start}"
         );
         assert!(
-            start.contains("\"$art/env/bin\"/'omlx' 'serve' '--host' '0.0.0.0' '--port' '8000' '--headless' '--model-dir' \"$models\" '--base-path' \"$base\" '--no-hf-cache' >\"$run/$name.log\""),
+            start.contains("\"$art/env/bin\"/'omlx' 'serve' '--host' '0.0.0.0' '--port' '8000' '--headless' '--model-dir' \"$models\" '--base-path' \"$base\" '--paged-ssd-cache-max-size' '8589934592' '--no-hf-cache' >\"$run/$name.log\""),
             "{start}"
         );
         assert!(
@@ -2497,6 +2509,79 @@ mod tests {
             "{start}"
         );
         assert!(!start.contains("131072'"), "no flag carries it: {start}");
+    }
+
+    /// oMLX's SSD prefix cache defaults to `auto`, half the free disk
+    /// (`omlx/settings.py` `CacheSettings.ssd_cache_max_size`), and holds
+    /// the GDN sidecars on the same budget (`omlx/cache/paged_ssd_cache.py`
+    /// `_tracked_ssd_size`). Every rendered start bounds it, by the
+    /// profile's `diskCacheBytes` or the default, and no profile can put
+    /// `auto` or another bound back.
+    #[test]
+    fn an_omlx_ssd_cache_is_always_a_finite_bound() {
+        let bound = |start: &str| -> u64 {
+            let flag = "'--paged-ssd-cache-max-size' '";
+            assert_eq!(
+                start.matches("--paged-ssd-cache-max-size").count(),
+                1,
+                "{start}"
+            );
+            let at = start.find(flag).unwrap() + flag.len();
+            let bytes = &start[at..at + start[at..].find('\'').unwrap()];
+            bytes.parse().unwrap()
+        };
+        let with = |set: &dyn Fn(&mut Native)| {
+            let mut profile = omlx_chat();
+            let Engine::Native(native) = &mut profile.engine else {
+                unreachable!()
+            };
+            set(native);
+            render(&profile, &omlx_deployment(), &studio()).map(|rendered| rendered.start)
+        };
+        assert_eq!(bound(&with(&|_| {}).unwrap()), OMLX_DISK_CACHE_BYTES);
+        assert_eq!(
+            bound(&with(&|native| native.disk_cache_bytes = Some(20 << 30)).unwrap()),
+            20 << 30
+        );
+        for refused in [
+            with(&|native| native.disk_cache_bytes = Some(0)),
+            with(&|native| {
+                native
+                    .args
+                    .extend(["--paged-ssd-cache-max-size".into(), "auto".into()])
+            }),
+            with(&|native| native.args.push("--paged-ssd-cache-max-size=auto".into())),
+            with(&|native| {
+                native
+                    .args
+                    .extend(["--paged-ssd-cache-dir".into(), "/tmp".into()])
+            }),
+            with(&|native| {
+                native
+                    .env
+                    .insert("OMLX_SSD_CACHE_MAX_SIZE".into(), "auto".into());
+            }),
+            with(&|native| {
+                native
+                    .env
+                    .insert("OMLX_SSD_CACHE_DIR".into(), "/tmp".into());
+            }),
+        ] {
+            let refusal = refused.unwrap_err();
+            assert!(refusal.0.contains("diskCacheBytes"), "{refusal:?}");
+        }
+        let mut mlx = mlx_chat();
+        let Engine::Native(native) = &mut mlx.engine else {
+            unreachable!()
+        };
+        native.disk_cache_bytes = Some(8 << 30);
+        let refusal = render(&mlx, &deployment("chat", &["studio"], 8000), &studio()).unwrap_err();
+        assert!(
+            refusal
+                .0
+                .contains("only an omlx server takes diskCacheBytes"),
+            "{refusal:?}"
+        );
     }
 
     #[test]

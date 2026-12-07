@@ -2806,6 +2806,7 @@ machines:
                 args: vec!["serve".into()],
                 env: BTreeMap::new(),
                 context,
+                disk_cache_bytes: None,
             }),
             ..crate::orchestrator::inference_control::tests::profile("inkling", 1)
         }

@@ -548,6 +548,7 @@ mod tests {
             args: vec!["serve".into()],
             env: BTreeMap::new(),
             context: None,
+            disk_cache_bytes: None,
         });
         assert_eq!(context_of(&native), None);
         assert_eq!(clamp_context(&native, 1_000), None);

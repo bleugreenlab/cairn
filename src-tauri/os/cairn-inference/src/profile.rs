@@ -391,6 +391,14 @@ pub struct Native {
     /// digests taken of it, are what they were before the field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<u64>,
+    /// The most bytes an oMLX server's SSD prefix cache may hold on disk
+    /// (its `ssd_cache_max_size`, GDN sidecars included), which the renderer
+    /// passes as `--paged-ssd-cache-max-size`; absent, it is
+    /// [`OMLX_DISK_CACHE_BYTES`]. Never oMLX's own `auto`, which grows to half
+    /// the free disk. Absent from a profile that does not set it, as
+    /// [`Self::context`] is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_cache_bytes: Option<u64>,
 }
 
 /// A downloadable build of a serving program, pinned by its content hash.
@@ -566,9 +574,30 @@ impl Native {
                     })
                 }) =>
             {
-                Some("an omlx server's --model-dir, --base-path and --hf-cache are Cairn's: it serves the pinned snapshot alone, by the served name, from a base path of the deployment's own")
+                Some("an omlx server's --model-dir, --base-path, --hf-cache and --paged-ssd-cache-* flags are Cairn's: it serves the pinned snapshot alone, by the served name, from a base path of the deployment's own, with an SSD cache bounded by diskCacheBytes")
             }
-            _ => self.context_problem(),
+            (_, Server::Omlx)
+                if OMLX_RENDERED_ENV
+                    .iter()
+                    .any(|key| self.env.contains_key(*key)) =>
+            {
+                Some("an omlx server's SSD cache place and size are Cairn's: set diskCacheBytes, not OMLX_SSD_CACHE_DIR or OMLX_SSD_CACHE_MAX_SIZE")
+            }
+            _ => self
+                .context_problem()
+                .or_else(|| self.disk_cache_problem()),
+        }
+    }
+
+    /// What is wrong with [`Self::disk_cache_bytes`]: a positive bound, and
+    /// only on the server that has the cache.
+    fn disk_cache_problem(&self) -> Option<&'static str> {
+        match self.disk_cache_bytes? {
+            0 => Some("diskCacheBytes is a positive number of bytes"),
+            _ if self.server != Server::Omlx => {
+                Some("only an omlx server takes diskCacheBytes, the bound on its SSD prefix cache")
+            }
+            _ => None,
         }
     }
 
@@ -602,8 +631,30 @@ pub const MLX_PROGRAM: &str = "mlx_lm.server";
 pub const OMLX_PROGRAM: &str = "omlx";
 
 /// The `omlx serve` flags the renderer passes itself ([`crate::render`]).
-const OMLX_RENDERED_FLAGS: [&str; 4] =
-    ["--model-dir", "--base-path", "--hf-cache", "--no-hf-cache"];
+const OMLX_RENDERED_FLAGS: [&str; 6] = [
+    "--model-dir",
+    "--base-path",
+    "--hf-cache",
+    "--no-hf-cache",
+    "--paged-ssd-cache-dir",
+    "--paged-ssd-cache-max-size",
+];
+
+/// The `OMLX_*` variables that would move or resize the SSD cache the
+/// renderer bounds (oMLX 0.8.5 `GlobalSettings._apply_env_overrides`).
+const OMLX_RENDERED_ENV: [&str; 2] = ["OMLX_SSD_CACHE_DIR", "OMLX_SSD_CACHE_MAX_SIZE"];
+
+/// The SSD prefix cache bound an oMLX deployment gets when its profile sets
+/// no [`Native::disk_cache_bytes`]: 8 GiB. oMLX keeps the cache in
+/// `$base/cache` and evicts least recently used blocks (main KV and GDN
+/// sidecars on one budget) past this bound. Unbounded (`auto`, half the free
+/// disk) a 4B model's cache reached 103 GiB in two hours of agent traffic,
+/// about 37 KiB a prompt token; 8 GiB still holds a couple of hundred
+/// thousand tokens of recent prefixes, the shared system prompts and live
+/// conversations a prefix hit comes from, while a machine with a few
+/// deployments keeps tens of GiB, not hundreds. A profile whose model needs
+/// more (a long context on a large KV) states its own.
+pub const OMLX_DISK_CACHE_BYTES: u64 = 8 << 30;
 
 /// Whether `name` can be an oMLX model id: oMLX names a model by its folder
 /// in `--model-dir`, and the served name is also a path segment of its load
@@ -1580,6 +1631,7 @@ mod tests {
             args: vec!["-m".into(), "{weights}".into(), "--port".into(), "{port}".into()],
             env: BTreeMap::new(),
             context: None,
+            disk_cache_bytes: None,
         }
     }
 
@@ -1599,6 +1651,7 @@ mod tests {
             args: vec!["--model".into(), "{snapshot}".into()],
             env: BTreeMap::new(),
             context: None,
+            disk_cache_bytes: None,
         }
     }
 
@@ -1620,6 +1673,7 @@ mod tests {
                 .to_vec(),
             env: BTreeMap::new(),
             context: None,
+            disk_cache_bytes: None,
         }
     }
 

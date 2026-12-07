@@ -625,6 +625,7 @@ pub fn starting_profile(
                 args: words.collect(),
                 env: BTreeMap::new(),
                 context: None,
+                disk_cache_bytes: None,
             })
         }
         None => container_engine(template, command, k, mount_to),

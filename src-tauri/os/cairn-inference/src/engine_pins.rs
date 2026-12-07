@@ -168,6 +168,7 @@ impl TryFrom<EnginePinFile> for EnginePins {
                         args: args.clone(),
                         env: BTreeMap::new(),
                         context: None,
+                        disk_cache_bytes: None,
                     };
                     if let Some(why) = native.program_problem() {
                         return problem(why);
