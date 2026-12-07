@@ -24,7 +24,8 @@ use std::time::Duration;
 
 use cairn_common::executor_protocol::{
     BlobGrant, DeploymentApiKey, DeploymentOperation, DeploymentPhaseReport, DeploymentScript,
-    EngineMemoryReading, ExecutorHealthSnapshot, PeerBlobSource, StartProgress, StartTiming,
+    DeploymentServes, EngineMemoryReading, ExecutorHealthSnapshot, PeerBlobSource, StartProgress,
+    StartTiming,
 };
 use cairn_common::wire_vocabulary::{Measurement, MeasurementReading};
 use cairn_db::turso::params;
@@ -89,6 +90,12 @@ pub struct MachineReading {
     /// The whole of the memory `free_bytes` is of, which an engine's memory
     /// share is a share of. `None` when unmeasured.
     pub total_bytes: Option<u64>,
+    /// What models may take of the machine's memory, all of them together
+    /// ([`cairn_inference::fit::MachineHw::usable_bytes`]): what placement
+    /// fits residents sharing it within. `None` when its hardware is not
+    /// known well enough to say, as on an Apple machine reporting no Metal
+    /// working set.
+    pub usable_bytes: Option<u64>,
 }
 
 impl MachineReading {
@@ -122,6 +129,12 @@ impl MachineReading {
             free_is_host_memory: discrete_free.is_none(),
             free_bytes: discrete_free.or(host_free),
             total_bytes: discrete_total.or(host_total),
+            usable_bytes: super::inference_generate::reported_hardware(
+                &cairn_inference::MachineName::from(snapshot.public_name.as_str()),
+                snapshot,
+            )
+            .ok()
+            .and_then(|hardware| hardware.usable_bytes().ok()),
         }
     }
 
@@ -828,6 +841,9 @@ struct Plan {
     head: Address,
     /// The key its engine requires, which every command carries.
     api_key: Option<DeploymentApiKey>,
+    /// What makes its health its own, where its server lists what it serves
+    /// ([`cairn_inference::Server::models_path`]).
+    serves: Option<DeploymentServes>,
 }
 
 impl Plan {
@@ -850,6 +866,14 @@ impl Plan {
                 unknown_address(&deployment.head)
             )
         })?;
+        let serves = profile
+            .engine
+            .server()
+            .and_then(|server| server.models_path())
+            .map(|path| DeploymentServes {
+                url: deployment.url(&head.address, path),
+                model: profile.served_name.clone(),
+            });
         Ok(Self {
             start: rendered.start,
             stop: rendered.stop,
@@ -857,6 +881,7 @@ impl Plan {
             health_url: deployment.health_url(&head.address),
             head,
             api_key,
+            serves,
         })
     }
 
@@ -871,6 +896,7 @@ impl Plan {
             }),
             api_key: self.api_key.clone(),
             peer_sources,
+            serves: self.serves.clone(),
         }
     }
 
@@ -881,6 +907,7 @@ impl Plan {
             timeout_secs: STOP_TIMEOUT_SECS,
             stopped_health_wait_secs: STOPPED_HEALTH_WAIT_SECS,
             api_key: self.api_key.clone(),
+            serves: self.serves.clone(),
         })
     }
 
@@ -888,6 +915,7 @@ impl Plan {
         DeploymentOperation::Probe {
             health_url: self.health_url.clone(),
             api_key: self.api_key.clone(),
+            serves: self.serves.clone(),
         }
     }
 }
@@ -1885,8 +1913,14 @@ pub mod testing {
                     free_bytes: Some(free_gib << 30),
                     free_is_host_memory: true,
                     total_bytes: Some(SPARK_TOTAL_GIB << 30),
+                    usable_bytes: None,
                 },
             );
+        }
+        /// Say models may take `gib` of an attached machine's memory.
+        pub fn usable(&self, name: &str, gib: u64) {
+            let mut readings = self.readings.lock().unwrap();
+            readings.get_mut(name).expect("attached first").usable_bytes = Some(gib << 30);
         }
         pub fn detach(&self, name: &str) {
             self.readings.lock().unwrap().remove(name);
@@ -2003,7 +2037,10 @@ pub mod testing {
         inventory.insert_profile(profile(DSV4F, 2));
         inventory.insert_deployment(deployment(DSV4F, &[SP1, SP2]));
         inventory.insert_profile(profile(QWEN, 1));
-        inventory.insert_deployment(deployment(QWEN, &[SP1]));
+        let mut qwen = deployment(QWEN, &[SP1]);
+        // Beside dsv4f-tp2 on sp1, so on a port of its own.
+        qwen.api_port = 8001;
+        inventory.insert_deployment(qwen);
         for (name, address) in [(SP1, "10.20.20.40"), (SP2, "10.20.20.41")] {
             inventory.insert_machine(MachineRecord {
                 name: name.into(),

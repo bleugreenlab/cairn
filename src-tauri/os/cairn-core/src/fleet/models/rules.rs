@@ -6,19 +6,28 @@
 //!
 //! A resident is a deployment placement holds on its gang's machines, which
 //! reserve the model's measured footprint while it loads and run batches beside
-//! it as room allows once it is healthy. A pass applies, in order:
+//! it as room allows once it is healthy. A machine holds as many residents as
+//! fit in what models may take of its memory ([`Memory`]): a deployment is
+//! acquired beside the residents already there when its need and theirs fit
+//! on every machine it shares with them, and otherwise displaces the idlest of
+//! those that may give way, one at a time, until it fits. It displaces nothing
+//! when even all of them going would leave it short, and a figure that is
+//! unknown never reads as fitting, so a model whose footprint nothing measured
+//! or stated has its machines to itself. A pass applies, in order:
 //!
 //! 1. A pin is a standing lease: a pinned deployment is acquired at once,
-//!    displacing the unpinned residents on its machines, and is never idle.
-//! 2. A request for a deployment that is not resident acquires it once every
-//!    resident it overlaps can give its machines up. Requests are served first
-//!    come, first served, and an earlier request's machines are reserved for it
-//!    so a later one cannot overtake it onto part of a gang.
-//! 3. A resident on a machine that refused work for room it holds is evicted
-//!    when it can give its machines up: no lease, no pin, past its minimum
-//!    residency and past its idle window since its last request.
+//!    displacing unpinned residents it does not fit beside, and is never idle.
+//! 2. A request for a deployment that is not resident acquires it once it fits
+//!    beside the residents on its machines, displacing those that can give
+//!    their machines up. Requests are served first come, first served, and an
+//!    earlier request's machines are reserved for it so a later one cannot
+//!    overtake it onto part of a gang.
+//! 3. On a machine that refused work for room the residents there hold, the
+//!    idlest that can give its machines up is evicted: no lease, no pin, past
+//!    its minimum residency and past its idle window since its last request.
+//!    Another goes on a later pass if work is refused again.
 //! 4. Otherwise a pool with no batch work and no waiting request for its idle
-//!    window places its warm model, replacing residents that can give way.
+//!    window places its warm model, displacing residents that can give way.
 //!
 //! A resident whose engine fails after it had come healthy (the machine
 //! rebooted, the engine crashed or stopped answering) is restarted when a pin
@@ -29,8 +38,9 @@
 //!
 //! A resident gives its machines up only when nothing waits on it, it is not
 //! pinned, not mid-load, its minimum residency has run and its idle window has
-//! passed since its last request: so between two models the loaded one keeps
-//! its machines until it goes idle, and the other queues. There is no
+//! passed since its last request: so between two models that do not fit
+//! together the loaded one keeps its machines until it goes idle, and the
+//! other queues. There is no
 //! arbitration by queue depth or age.
 //!
 //! Phases are the act side's ([`Phase`]), keyed by deployment. A deployment
@@ -504,6 +514,97 @@ fn adopted(acquirable: &Acquirable, phase: &Phase, now: Ms) -> Resident {
     resident
 }
 
+/// What placement weighs residents sharing a machine by: each deployment's
+/// need on each of its machines (its phase-correct footprint,
+/// [`super::need_of`]), and what models may take of each machine's memory
+/// ([`cairn_inference::fit::MachineHw::usable_bytes`]: Metal's wired limit on
+/// Apple silicon, a share of a card's VRAM or a unified machine's memory
+/// elsewhere). A deployment missing, or missing a machine, has an unknown need
+/// there; a machine missing, an unknown capacity.
+#[derive(Debug, Clone, Copy)]
+pub struct Memory<'a> {
+    pub needs: &'a BTreeMap<DeploymentId, BTreeMap<String, u64>>,
+    pub capacity: &'a BTreeMap<String, u64>,
+}
+
+fn gib(bytes: u64) -> String {
+    format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
+}
+
+impl Memory<'_> {
+    fn need(&self, id: &DeploymentId, machine: &str) -> Option<u64> {
+        self.needs.get(id)?.get(machine).copied()
+    }
+
+    /// `Ok` when `id`, on `machines`, fits beside `others` (each a deployment
+    /// and its machines) on every machine it shares with one of them: its need
+    /// and theirs within what models may take there. Otherwise why not,
+    /// machine by machine. A machine it shares with none is no constraint
+    /// here (the drain checks what is free there before it starts), and any
+    /// unknown figure on a shared machine reads as not fitting.
+    pub fn beside(
+        &self,
+        id: &DeploymentId,
+        machines: &BTreeSet<String>,
+        others: &[(&DeploymentId, &BTreeSet<String>)],
+    ) -> Result<(), String> {
+        let mut short = Vec::new();
+        for machine in machines {
+            let there: Vec<&DeploymentId> = others
+                .iter()
+                .filter(|(other, on)| *other != id && on.contains(machine))
+                .map(|(other, _)| *other)
+                .collect();
+            if there.is_empty() {
+                continue;
+            }
+            let names = there
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let Some(capacity) = self.capacity.get(machine.as_str()).copied() else {
+                short.push(format!(
+                    "{machine} has not reported how much of its memory models may take, so {id} is not placed beside {names} there"
+                ));
+                continue;
+            };
+            let Some(need) = self.need(id, machine) else {
+                short.push(format!(
+                    "{id}'s need on {machine} is unknown, so it is not placed beside {names} there"
+                ));
+                continue;
+            };
+            let mut held = 0u64;
+            let mut unknown = Vec::new();
+            for other in &there {
+                match self.need(other, machine) {
+                    Some(bytes) => held = held.saturating_add(bytes),
+                    None => unknown.push(other.to_string()),
+                }
+            }
+            if !unknown.is_empty() {
+                short.push(format!(
+                    "what {} holds on {machine} is unknown, so {id} is not placed beside it",
+                    unknown.join(", ")
+                ));
+            } else if need.saturating_add(held) > capacity {
+                short.push(format!(
+                    "on {machine} {id} needs {} beside {names} holding {}, more than the {} models may take there",
+                    gib(need),
+                    gib(held),
+                    gib(capacity)
+                ));
+            }
+        }
+        if short.is_empty() {
+            Ok(())
+        } else {
+            Err(short.join("; "))
+        }
+    }
+}
+
 /// Everything one pass reads besides the state it carries.
 #[derive(Debug, Clone, Copy)]
 pub struct Input<'a> {
@@ -519,6 +620,8 @@ pub struct Input<'a> {
     /// Each pool's windows; a pool missing here runs the built-in ones.
     pub settings: &'a BTreeMap<PoolKey, EffectiveSettings>,
     pub activity: &'a Activity,
+    /// What residents sharing a machine are weighed by.
+    pub memory: Memory<'a>,
 }
 
 impl Input<'_> {
@@ -659,6 +762,57 @@ fn overlapping(
         .filter(|resident| !resident.machines.is_disjoint(machines))
         .map(|resident| resident.deployment.clone())
         .collect()
+}
+
+/// The order residents give way in: the idlest first, the one that may be
+/// evicted soonest ([`Pass::evictable_at`]), then the one chosen first.
+fn idlest_first(pass: &Pass<'_>, resident: &Resident) -> (Ms, Ms, DeploymentId) {
+    (
+        pass.evictable_at(resident).unwrap_or(Ms::MAX),
+        resident.chosen_at,
+        resident.deployment.clone(),
+    )
+}
+
+/// The residents `acquirable` displaces to fit on its machines: none when it
+/// fits beside every resident there; otherwise, of those `may_go` lets give
+/// way, the idlest first until it fits. `None` when it does not fit even with
+/// all of them gone, which displaces nothing.
+fn displaced(
+    pass: &Pass<'_>,
+    residents: &BTreeMap<DeploymentId, Resident>,
+    acquirable: &Acquirable,
+    may_go: impl Fn(&Resident) -> bool,
+) -> Option<Vec<DeploymentId>> {
+    let id = &acquirable.deployment;
+    let mut staying: Vec<&Resident> = residents
+        .values()
+        .filter(|r| &r.deployment != id && !r.machines.is_disjoint(&acquirable.machines))
+        .collect();
+    let fits = |staying: &[&Resident]| {
+        let others: Vec<(&DeploymentId, &BTreeSet<String>)> = staying
+            .iter()
+            .map(|r| (&r.deployment, &r.machines))
+            .collect();
+        pass.input
+            .memory
+            .beside(id, &acquirable.machines, &others)
+            .is_ok()
+    };
+    if fits(&staying) {
+        return Some(Vec::new());
+    }
+    let mut candidates: Vec<&Resident> = staying.iter().copied().filter(|r| may_go(r)).collect();
+    candidates.sort_by_key(|r| idlest_first(pass, r));
+    let mut gone = Vec::new();
+    for candidate in candidates {
+        staying.retain(|r| r.deployment != candidate.deployment);
+        gone.push(candidate.deployment.clone());
+        if fits(&staying) {
+            return Some(gone);
+        }
+    }
+    None
 }
 
 /// Take `ids` out of `residents`, recording each departure as `why`.
@@ -872,8 +1026,9 @@ pub fn plan(state: &State, input: Input<'_>) -> Plan {
         }
     }
 
-    // Pins: a standing lease is acquired at once and displaces what is in its
-    // way unless that is pinned too, which the pin door already refused.
+    // Pins: a standing lease is acquired at once and displaces what it does
+    // not fit beside, unless that is pinned too, which the pin door already
+    // refused.
     let mut pinned: Vec<(&DeploymentId, &Pin)> = input.pins.iter().collect();
     pinned.sort_by_key(|(id, pin)| (pin.at, (*id).clone()));
     for (id, pin) in pinned {
@@ -887,13 +1042,11 @@ pub fn plan(state: &State, input: Input<'_>) -> Plan {
         else {
             continue;
         };
-        let in_the_way = overlapping(&residents, &acquirable.machines);
-        if in_the_way
-            .iter()
-            .any(|other| input.pins.contains_key(other))
-        {
+        let Some(in_the_way) = displaced(&pass, &residents, acquirable, |other| {
+            !input.pins.contains_key(&other.deployment)
+        }) else {
             continue;
-        }
+        };
         release(
             &mut residents,
             &in_the_way,
@@ -942,11 +1095,9 @@ pub fn plan(state: &State, input: Input<'_>) -> Plan {
             }
             continue;
         }
-        let in_the_way = overlapping(&residents, needs);
-        if pass
-            .holds(in_the_way.iter().map(|other| &residents[other]))
-            .is_empty()
-        {
+        if let Some(in_the_way) = displaced(&pass, &residents, acquirable, |other| {
+            pass.hold(other).is_none()
+        }) {
             release(
                 &mut residents,
                 &in_the_way,
@@ -974,18 +1125,34 @@ pub fn plan(state: &State, input: Input<'_>) -> Plan {
     }
 
     if !input.activity.refused.is_empty() {
-        // Work was refused for room on these machines and went nowhere: the
-        // residents there that can give way are evicted, and only those.
-        let evicted: Vec<(DeploymentId, Vec<String>)> = residents
-            .values()
-            .filter(|resident| pass.hold(resident).is_none())
-            .filter_map(|resident| {
-                let machines: Vec<String> = resident
+        // Work was refused for room on these machines and went nowhere: on
+        // each, the idlest resident that can give way is evicted, and only
+        // that one; if work is refused again, the next goes on a later pass.
+        let mut chosen: BTreeSet<DeploymentId> = BTreeSet::new();
+        for machine in &input.activity.refused {
+            if residents
+                .values()
+                .any(|r| chosen.contains(&r.deployment) && r.machines.contains(machine))
+            {
+                continue;
+            }
+            if let Some(idlest) = residents
+                .values()
+                .filter(|r| r.machines.contains(machine) && pass.hold(r).is_none())
+                .min_by_key(|r| idlest_first(&pass, r))
+            {
+                chosen.insert(idlest.deployment.clone());
+            }
+        }
+        let evicted: Vec<(DeploymentId, Vec<String>)> = chosen
+            .into_iter()
+            .map(|id| {
+                let machines = residents[&id]
                     .machines
                     .intersection(&input.activity.refused)
                     .cloned()
                     .collect();
-                (!machines.is_empty()).then(|| (resident.deployment.clone(), machines))
+                (id, machines)
             })
             .collect();
         for (id, machines) in evicted {
@@ -1034,13 +1201,11 @@ pub fn plan(state: &State, input: Input<'_>) -> Plan {
             else {
                 continue;
             };
-            let in_the_way = overlapping(&residents, &acquirable.machines);
-            if !pass
-                .holds(in_the_way.iter().map(|other| &residents[other]))
-                .is_empty()
-            {
+            let Some(in_the_way) = displaced(&pass, &residents, acquirable, |other| {
+                pass.hold(other).is_none()
+            }) else {
                 continue;
-            }
+            };
             release(
                 &mut residents,
                 &in_the_way,
@@ -1065,19 +1230,33 @@ pub fn plan(state: &State, input: Input<'_>) -> Plan {
     }
 
     // Deployments placement released that still reserve their machines, which
-    // a resident's start waits on.
+    // a resident's start waits on when it does not fit beside them and the
+    // residents there.
     let releasing: Vec<(&DeploymentId, &Acquirable)> = input
         .phases
         .iter()
         .filter(|(id, phase)| phase.reserves() && !residents.contains_key(*id))
         .filter_map(|(id, _)| Some((id, input.catalog.get(id)?)))
         .collect();
-    let in_the_way_of = |machines: &BTreeSet<String>| -> Vec<DeploymentId> {
-        releasing
+    let in_the_way_of = |id: &DeploymentId, machines: &BTreeSet<String>| -> Vec<DeploymentId> {
+        let near: Vec<(&DeploymentId, &BTreeSet<String>)> = releasing
             .iter()
             .filter(|(_, other)| other.overlaps(machines))
-            .map(|(id, _)| (*id).clone())
-            .collect()
+            .map(|(other, acquirable)| (*other, &acquirable.machines))
+            .collect();
+        if near.is_empty() {
+            return Vec::new();
+        }
+        let mut beside: Vec<(&DeploymentId, &BTreeSet<String>)> = residents
+            .values()
+            .filter(|r| &r.deployment != id && !r.machines.is_disjoint(machines))
+            .map(|r| (&r.deployment, &r.machines))
+            .collect();
+        beside.extend(near.iter().copied());
+        if input.memory.beside(id, machines, &beside).is_ok() {
+            return Vec::new();
+        }
+        near.into_iter().map(|(other, _)| other.clone()).collect()
     };
 
     // What each request still waiting waits on.
@@ -1111,7 +1290,7 @@ pub fn plan(state: &State, input: Input<'_>) -> Plan {
                 },
                 Some(Phase::Stopping { .. }) => Wait::Stopping,
                 None | Some(Phase::Stopped { .. } | Phase::Failed { .. }) => {
-                    let in_the_way = in_the_way_of(&needs);
+                    let in_the_way = in_the_way_of(id, &needs);
                     if in_the_way.is_empty() {
                         Wait::Starting
                     } else {
@@ -1175,7 +1354,7 @@ pub fn plan(state: &State, input: Input<'_>) -> Plan {
             }
             Some(_) => false,
         };
-        if start && in_the_way_of(&resident.machines).is_empty() {
+        if start && in_the_way_of(id, &resident.machines).is_empty() {
             starts.push(id.clone());
         }
     }

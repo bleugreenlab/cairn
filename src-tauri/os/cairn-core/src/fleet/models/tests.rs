@@ -1,6 +1,7 @@
 use super::requests::{choose_deployment, HoldCause, Request, RequestId, RequestState, Wait};
 use super::rules::{
-    plan, Acquirable, Activity, Input, Left, Pin, Plan, Preference, State, Why, RESTOP_AFTER_MS,
+    plan, Acquirable, Activity, Input, Left, Memory, Pin, Plan, Preference, State, Why,
+    RESTOP_AFTER_MS,
 };
 use super::settings::{EffectiveSettings, MeasuredLoad, Ms, Setting, SettingOrigin};
 pub use super::testing::*;
@@ -42,6 +43,10 @@ struct Harness {
     preferences: BTreeMap<PoolKey, Preference>,
     settings: BTreeMap<PoolKey, EffectiveSettings>,
     activity: Activity,
+    /// What placement weighs residents sharing a machine by; empty, every
+    /// figure is unknown and each model has its machines to itself.
+    needs: BTreeMap<DeploymentId, BTreeMap<String, u64>>,
+    capacity: BTreeMap<String, u64>,
     last: Option<Plan>,
 }
 impl Harness {
@@ -57,6 +62,8 @@ impl Harness {
             preferences: BTreeMap::new(),
             settings: BTreeMap::from([(SPARKS.into(), ten_minutes())]),
             activity: Activity::default(),
+            needs: BTreeMap::new(),
+            capacity: BTreeMap::new(),
             last: None,
         }
     }
@@ -82,6 +89,10 @@ impl Harness {
                 preferences: &self.preferences,
                 settings: &self.settings,
                 activity: &self.activity,
+                memory: Memory {
+                    needs: &self.needs,
+                    capacity: &self.capacity,
+                },
             },
         );
         self.state = plan.state.clone();
@@ -665,6 +676,169 @@ fn a_request_on_free_machines_joins_without_displacing_anything() {
     assert_eq!(h.residents(), ["other", "qwen36-fast"]);
     assert!(plan.departures.is_empty());
     assert_eq!(plan.starts, [d("other")]);
+}
+/// Each Spark with room for 100 GiB of models, and `sizes` (deployment,
+/// GiB) as what each needs on each of its machines; a deployment the
+/// catalog lacks is added on sp1.
+fn sized(h: &mut Harness, sizes: &[(&str, u64)]) {
+    for machine in ["sp1", "sp2"] {
+        h.capacity.insert(machine.into(), 100 << 30);
+    }
+    for (id, gib) in sizes {
+        h.catalog
+            .entry(d(id))
+            .or_insert_with(|| acquirable(id, id, &["sp1"], SPARKS));
+        let machines = h.catalog[&d(id)].machines.clone();
+        h.needs.insert(
+            d(id),
+            machines.into_iter().map(|m| (m, gib << 30)).collect(),
+        );
+    }
+}
+#[test]
+fn models_that_fit_together_share_a_machine() {
+    let mut h = Harness::with_loaded("qwen36-fast");
+    sized(
+        &mut h,
+        &[("qwen36-fast", 30), ("inkling", 20), ("third", 40)],
+    );
+    h.requests.push(request(1, "inkling", MIN));
+    let plan = h.tick(MIN);
+    assert_eq!(h.residents(), ["inkling", "qwen36-fast"]);
+    assert!(plan.departures.is_empty());
+    assert_eq!(plan.starts, [d("inkling")]);
+    assert_eq!(h.wait(1), &Wait::Starting);
+
+    h.requests.push(request(2, "third", 2 * MIN));
+    let plan = h.tick(2 * MIN);
+    assert_eq!(
+        h.residents(),
+        ["inkling", "qwen36-fast", "third"],
+        "90 GiB of 100"
+    );
+    assert!(plan.departures.is_empty());
+}
+#[test]
+fn a_model_that_does_not_fit_displaces_only_the_idlest_that_makes_room() {
+    let mut h = Harness::new();
+    sized(&mut h, &[("qwen36-fast", 30), ("inkling", 30), ("big", 60)]);
+    h.phases.insert(d("qwen36-fast"), healthy(0));
+    h.phases.insert(d("inkling"), healthy(0));
+    h.tick(0);
+    // inkling answered last: qwen36-fast is the idler.
+    h.requests.push(ready(request(1, "qwen36-fast", MIN), MIN));
+    h.requests
+        .push(ready(request(2, "inkling", 5 * MIN), 5 * MIN));
+    h.requests.push(request(3, "big", 30 * MIN));
+    let plan = h.tick(30 * MIN);
+    assert_eq!(h.residents(), ["big", "inkling"], "60 + 30 of 100");
+    assert_eq!(
+        h.left(),
+        [("qwen36-fast", &Left::Displaced { by: d("big") })]
+    );
+    assert_eq!(plan.stops, [d("qwen36-fast")]);
+    assert!(
+        plan.starts.is_empty(),
+        "not while qwen36-fast still holds its room"
+    );
+    assert_eq!(
+        h.wait(3),
+        &Wait::Unloading {
+            deployments: vec![d("qwen36-fast")]
+        }
+    );
+    h.phases
+        .insert(d("qwen36-fast"), Phase::Stopped { since_ms: 31 * MIN });
+    assert_eq!(h.tick(31 * MIN).starts, [d("big")]);
+}
+#[test]
+fn a_model_that_cannot_fit_displaces_nothing_and_waits_on_what_holds_its_room() {
+    let mut h = Harness::new();
+    sized(&mut h, &[("qwen36-fast", 30), ("inkling", 50), ("big", 60)]);
+    h.phases.insert(d("qwen36-fast"), healthy(0));
+    h.phases.insert(d("inkling"), healthy(0));
+    h.tick(0);
+    h.requests
+        .push(ready(request(1, "inkling", 25 * MIN), 25 * MIN));
+    h.requests.push(request(2, "big", 30 * MIN));
+    let plan = h.tick(30 * MIN);
+    assert_eq!(
+        h.residents(),
+        ["inkling", "qwen36-fast"],
+        "the idle qwen36-fast going would leave 60 + 50 of 100: it stays"
+    );
+    assert!(plan.departures.is_empty());
+    let Wait::Held { by } = h.wait(2) else {
+        panic!("{:?}", h.wait(2));
+    };
+    assert_eq!(
+        by.iter()
+            .map(|hold| hold.deployment.as_str())
+            .collect::<Vec<_>>(),
+        ["inkling"]
+    );
+}
+#[test]
+fn a_model_whose_footprint_is_unknown_has_its_machines_to_itself() {
+    let mut h = Harness::with_loaded("qwen36-fast");
+    sized(&mut h, &[("inkling", 20)]);
+    h.requests.push(request(1, "inkling", 30 * MIN));
+    h.tick(30 * MIN);
+    assert_eq!(h.residents(), ["inkling"], "qwen36-fast's need is unknown");
+    assert_eq!(
+        h.left(),
+        [("qwen36-fast", &Left::Displaced { by: d("inkling") })]
+    );
+}
+#[test]
+fn work_refused_room_evicts_only_the_idlest_resident_there() {
+    let mut h = Harness::new();
+    sized(&mut h, &[("qwen36-fast", 30), ("inkling", 30)]);
+    h.phases.insert(d("qwen36-fast"), healthy(0));
+    h.phases.insert(d("inkling"), healthy(0));
+    h.tick(0);
+    h.requests
+        .push(ready(request(1, "inkling", 5 * MIN), 5 * MIN));
+    h.refused(&["sp1"]);
+    h.tick(30 * MIN);
+    assert_eq!(h.residents(), ["inkling"]);
+    assert_eq!(
+        h.left(),
+        [(
+            "qwen36-fast",
+            &Left::Evicted {
+                machines: vec!["sp1".into()]
+            }
+        )]
+    );
+    h.refused(&["sp1"]);
+    h.tick(31 * MIN);
+    assert!(h.residents().is_empty(), "refused again: the next goes");
+}
+#[test]
+fn a_pin_displaces_only_what_it_does_not_fit_beside() {
+    let mut h = Harness::with_loaded("qwen36-fast");
+    sized(&mut h, &[("qwen36-fast", 30), ("inkling", 20), ("big", 75)]);
+    let pin = |at| Pin {
+        holder: "operator".into(),
+        at,
+    };
+    h.pins.insert(d("inkling"), pin(MIN));
+    h.tick(MIN);
+    assert_eq!(h.residents(), ["inkling", "qwen36-fast"]);
+    assert!(h.left().is_empty());
+
+    h.pins.insert(d("big"), pin(2 * MIN));
+    h.tick(2 * MIN);
+    assert_eq!(
+        h.residents(),
+        ["big", "inkling"],
+        "75 + 20 of 100 once the unpinned one goes, held or not"
+    );
+    assert_eq!(
+        h.left(),
+        [("qwen36-fast", &Left::Displaced { by: d("big") })]
+    );
 }
 #[test]
 fn an_earlier_request_keeps_its_machines_against_a_later_one() {

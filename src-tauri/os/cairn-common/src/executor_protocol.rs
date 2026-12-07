@@ -10903,6 +10903,16 @@ pub struct LearnedResourceEstimate {
 /// so the runner's prediction is only the stricter of the two. An older
 /// runner that offers it to a newer executor is declined on memory, as any
 /// offer whose room moved is.
+///
+/// cairn/8491 does not move the number. [`DeploymentOperation`]'s Start, Stop
+/// and Probe gain a defaulted `serves` ([`DeploymentServes`]): the model
+/// listing that must name the deployment's served name before its health
+/// counts, so a start is never reported healthy from another server on its
+/// port, nor from its own whose model failed to load. What a runner gets
+/// wrong talking to an older executor: nothing it did not already; that
+/// executor ignores the field and judges health by the health URL alone, as
+/// before. An older runner sends no `serves`, and a newer executor then does
+/// the same.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 192;
 
 /// The version `build.rs` derived from the paragraphs above
@@ -30155,6 +30165,21 @@ impl std::fmt::Debug for DeploymentApiKey {
     }
 }
 
+/// What tells that the server answering a deployment's health check is the
+/// deployment's own, with its model in, and not another server on its port (a
+/// stale process, or another deployment given the same port) nor its own
+/// server after its model failed to load: `url`, the server's model listing
+/// asked with the deployment's key, lists `model`, the deployment's served
+/// name, and does not report it unloaded. A listing is OpenAI's `data` or
+/// oMLX's status `models`, each entry named by its `id`; an entry's `loaded`,
+/// when present, must be true. Health answers only when both do.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeploymentServes {
+    pub url: String,
+    pub model: String,
+}
+
 /// What the runner asks a deployment's head to do. Only the head acts; a
 /// multi-machine profile's own scripts drive the other machines. Each
 /// operation carries the deployment's `api_key` when it has one: every
@@ -30185,6 +30210,10 @@ pub enum DeploymentOperation {
         /// with no peer holding anything it lacks.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         peer_sources: Vec<PeerBlobSource>,
+        /// What makes health this deployment's own; `None`, the health URL
+        /// answering 2xx is enough.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        serves: Option<DeploymentServes>,
     },
     /// Run `script`, bounded by `timeout_secs`, then wait up to
     /// `stopped_health_wait_secs` for `health_url` to stop answering. A start
@@ -30196,12 +30225,16 @@ pub enum DeploymentOperation {
         stopped_health_wait_secs: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         api_key: Option<DeploymentApiKey>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        serves: Option<DeploymentServes>,
     },
     /// One request to `health_url`, answered healthy or stopped.
     Probe {
         health_url: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         api_key: Option<DeploymentApiKey>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        serves: Option<DeploymentServes>,
     },
 }
 
@@ -32335,6 +32368,10 @@ mod tests {
                         spki_sha256: "q83vEjRWeJA=".into(),
                         token: BlobToken::new("secret".into()),
                     }],
+                    serves: Some(DeploymentServes {
+                        url: "http://10.20.20.40:8888/v1/models".into(),
+                        model: "deepseek-v4-flash".into(),
+                    }),
                 },
             },
             ExecutorMessage::DeploymentCommand {
@@ -32346,6 +32383,7 @@ mod tests {
                     timeout_secs: 600,
                     stopped_health_wait_secs: 120,
                     api_key: None,
+                    serves: None,
                 },
             },
             ExecutorMessage::DeploymentCommand {
@@ -32354,6 +32392,7 @@ mod tests {
                 operation: DeploymentOperation::Probe {
                     health_url: "http://10.20.20.40:8888/v1/models".into(),
                     api_key: None,
+                    serves: None,
                 },
             },
             ExecutorMessage::DeploymentReport {

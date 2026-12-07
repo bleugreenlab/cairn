@@ -245,6 +245,10 @@ pub struct Book {
     pools: Vec<Pool>,
     settings: BTreeMap<PoolKey, EffectiveSettings>,
     footprints: BTreeMap<DeploymentId, BTreeMap<String, u64>>,
+    /// What the last pass weighed residents sharing a machine by
+    /// ([`rules::Memory`]).
+    needs: BTreeMap<DeploymentId, BTreeMap<String, u64>>,
+    capacity: BTreeMap<String, u64>,
     /// Pinned deployments whose failure since the pin stands
     /// ([`rules::stalled`]): a request routed to one fails.
     stalled: BTreeSet<DeploymentId>,
@@ -586,6 +590,33 @@ fn need_of(
     })
 }
 
+/// What placement weighs residents sharing a machine by ([`rules::Memory`]):
+/// each of `ids`' need on each of its machines, as [`need_of`] predicts it in
+/// its phase now, and what models may take of each attached machine's memory.
+fn memory_of<'i>(
+    inventory: &Inventory,
+    ids: impl IntoIterator<Item = &'i DeploymentId>,
+    history: &BTreeMap<DeploymentId, Vec<LoadRow>>,
+    readings: &BTreeMap<String, MachineReading>,
+    phases: &BTreeMap<DeploymentId, Phase>,
+) -> (
+    BTreeMap<DeploymentId, BTreeMap<String, u64>>,
+    BTreeMap<String, u64>,
+) {
+    let needs = ids
+        .into_iter()
+        .filter_map(|id| {
+            let need = need_of(inventory, id, history, readings, phases.get(id)).ok()?;
+            Some((id.clone(), need.per_machine))
+        })
+        .collect();
+    let capacity = readings
+        .iter()
+        .filter_map(|(machine, reading)| Some((machine.clone(), reading.usable_bytes?)))
+        .collect();
+    (needs, capacity)
+}
+
 /// Whether `id`'s footprint is in the memory batches use.
 fn unified(inventory: &Inventory, id: &DeploymentId) -> bool {
     inventory
@@ -663,7 +694,33 @@ async fn drive(
     now: Ms,
 ) {
     let heads = host.heads();
+    // A machine's measured free memory still counts what a model loading
+    // there has yet to take, and what one launched earlier in this pass has
+    // not begun to: each holds its need back from the next start beside it.
+    let mut held_back: BTreeMap<String, u64> = BTreeMap::new();
+    let hold_back = |held_back: &mut BTreeMap<String, u64>, id: &DeploymentId| {
+        if let Some(Ok(need)) = needs.get(id) {
+            for (machine, bytes) in &need.per_machine {
+                let held = held_back.entry(machine.clone()).or_default();
+                *held = held.saturating_add(*bytes);
+            }
+        }
+    };
     for resident in state.residents.values() {
+        if matches!(
+            phases.get(&resident.deployment),
+            Some(Phase::Starting { .. })
+        ) {
+            hold_back(&mut held_back, &resident.deployment);
+        }
+    }
+    let mut reserving: Vec<&rules::Resident> = state
+        .residents
+        .values()
+        .filter(|r| matches!(phases.get(&r.deployment), Some(Phase::Reserving { .. })))
+        .collect();
+    reserving.sort_by_key(|r| (r.chosen_at, r.deployment.clone()));
+    for resident in reserving {
         let id = &resident.deployment;
         let Some(Phase::Reserving { since_ms, .. }) = phases.get(id) else {
             continue;
@@ -695,7 +752,11 @@ async fn drive(
                         machine.clone(),
                         GangMachine {
                             room: Room {
-                                free_bytes: reading.and_then(|r| r.free_bytes),
+                                free_bytes: reading.and_then(|r| r.free_bytes).map(|free| {
+                                    free.saturating_sub(
+                                        held_back.get(machine).copied().unwrap_or(0),
+                                    )
+                                }),
                                 need_bytes: need.per_machine.get(machine).copied(),
                             },
                             shared_with_batches: reading.is_some_and(|r| r.free_is_host_memory),
@@ -727,7 +788,10 @@ async fn drive(
             }
         };
         let acted = match on {
-            None => inference_control::launch(db, heads, id, now).await,
+            None => {
+                hold_back(&mut held_back, id);
+                inference_control::launch(db, heads, id, now).await
+            }
             Some(on) => inference_control::note_waiting(db, id, on, now).await,
         };
         if let Err(error) = acted {
@@ -833,6 +897,7 @@ async fn pass_locked(
         .iter()
         .map(|(id, stored)| (id.clone(), stored.pin.clone()))
         .collect();
+    let (weighed, capacity) = memory_of(&inventory, catalog.keys(), &history, &readings, &phases);
     let plan = rules::plan(
         &book.state,
         Input {
@@ -845,6 +910,10 @@ async fn pass_locked(
             preferences: &preferences,
             settings: &settings,
             activity: &activity,
+            memory: rules::Memory {
+                needs: &weighed,
+                capacity: &capacity,
+            },
         },
     );
     store::settle(db, &plan.settled).await?;
@@ -915,6 +984,8 @@ async fn pass_locked(
     book.pools = pools;
     book.settings = settings;
     book.footprints = footprints;
+    book.needs = weighed;
+    book.capacity = capacity;
     book.stalled = stalled;
     book.passed_at = now;
     Ok(())
@@ -947,6 +1018,14 @@ pub async fn pass(db: &LocalDb, host: &dyn Host, now: Ms) -> Result<(), String> 
 /// [`PASS_INTERVAL`] otherwise.
 pub fn spawn(orch: Orchestrator) {
     cairn_common::task::spawn(async move {
+        match crate::orchestrator::inference::store_separated_ports(&orch.db.local).await {
+            Ok(moved) => {
+                for line in moved {
+                    log::info!("models: {line}");
+                }
+            }
+            Err(error) => log::warn!("models: could not separate shared ports: {error}"),
+        }
         let mut ticks = tokio::time::interval(PASS_INTERVAL);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -1172,10 +1251,10 @@ fn held_by_verification(model: &str, verification: &str) -> String {
 }
 
 /// Pin a model for `holder`: a standing lease that acquires it if it is
-/// absent, displacing unpinned residents on its machines, and keeps it
-/// against eviction until released. A pin whose machines another holder's
-/// pin holds is refused, naming them; the same holder pinning again moves its
-/// pin.
+/// absent, displacing unpinned residents it does not fit beside, and keeps it
+/// against eviction until released. A pin that does not fit beside another
+/// holder's pinned model on its machines is refused, naming them; the same
+/// holder pinning one that does not fit beside its own moves its pin.
 pub async fn pin(orch: &Orchestrator, target: PinTarget, holder: &str) -> Result<String, String> {
     pin_with(
         &orch.db.local,
@@ -1188,8 +1267,8 @@ pub async fn pin(orch: &Orchestrator, target: PinTarget, holder: &str) -> Result
 }
 
 /// Pin a model for `holder`, the operator, who outranks every other holder:
-/// another holder's pin on its machines is revoked, naming them, rather than
-/// refusing.
+/// another holder's pin it does not fit beside is revoked, naming them,
+/// rather than refusing.
 pub async fn pin_outranking(
     orch: &Orchestrator,
     target: PinTarget,
@@ -1258,12 +1337,23 @@ pub async fn pin_inner(
     };
     let chosen = catalog[&deployment].clone();
     let pins = store::load_pins(db).await?;
+    // Two pins stand together when their models fit side by side; one in
+    // the way of the other is refused, or, for the operator, revoked.
+    let memory = rules::Memory {
+        needs: &book.needs,
+        capacity: &book.capacity,
+    };
+    let in_the_way = |other: &DeploymentId| {
+        other == &deployment
+            || catalog.get(other).is_some_and(|a| {
+                !a.machines.is_disjoint(&chosen.machines)
+                    && memory
+                        .beside(&deployment, &chosen.machines, &[(other, &a.machines)])
+                        .is_err()
+            })
+    };
     for (other, stored) in &pins {
-        let overlaps = other == &deployment
-            || catalog
-                .get(other)
-                .is_some_and(|a| !a.machines.is_disjoint(&chosen.machines));
-        if !overlaps {
+        if !in_the_way(other) {
             continue;
         }
         if stored.pin.holder != holder && !outrank {
@@ -1272,11 +1362,7 @@ pub async fn pin_inner(
     }
     let mut revoked = Vec::new();
     for (other, stored) in &pins {
-        let overlaps = other == &deployment
-            || catalog
-                .get(other)
-                .is_some_and(|a| !a.machines.is_disjoint(&chosen.machines));
-        if !overlaps {
+        if !in_the_way(other) {
             continue;
         }
         if stored.pin.holder != holder {
@@ -1541,7 +1627,8 @@ pub async fn unload_with(
 
 /// Start a deployment by hand: placement takes it as a resident, so its room
 /// is reserved and the rules carry on from it. A resident that failed is
-/// started again. Refused while another resident holds one of its machines.
+/// started again. Refused, naming what does not fit where, when it does not
+/// fit beside the residents on its machines ([`rules::Memory::beside`]).
 pub async fn start_by_hand(orch: &Orchestrator, id: &str, by: &str) -> Result<String, String> {
     by_hand(&orch.db.local, orch.fleet.as_ref(), id, by, true, now_ms()).await
 }
@@ -1595,16 +1682,39 @@ pub async fn by_hand(
                 ))
             }
         };
-        if let Some(other) = book
+        let beside: Vec<&rules::Resident> = book
             .state
             .residents
             .values()
-            .find(|r| !r.machines.is_disjoint(&acquirable.machines))
-        {
-            return Err(format!(
-                "Cairn cannot start {id}: {} (deployment {}) is resident on its machines; stop it first",
-                other.model, other.deployment
-            ));
+            .filter(|r| !r.machines.is_disjoint(&acquirable.machines))
+            .collect();
+        if !beside.is_empty() {
+            let history = load_history(db).await?;
+            let phases = deployment_phases(db).await?;
+            let ids = beside
+                .iter()
+                .map(|r| &r.deployment)
+                .chain(std::iter::once(&id));
+            let (needs, capacity) =
+                memory_of(&inventory, ids, &history, &host.heads().readings(), &phases);
+            let others: Vec<(&DeploymentId, &BTreeSet<String>)> = beside
+                .iter()
+                .map(|r| (&r.deployment, &r.machines))
+                .collect();
+            let memory = rules::Memory {
+                needs: &needs,
+                capacity: &capacity,
+            };
+            if let Err(why) = memory.beside(&id, &acquirable.machines, &others) {
+                let named = beside
+                    .iter()
+                    .map(|r| format!("{} (deployment {})", r.model, r.deployment))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(format!(
+                    "Cairn cannot start {id}: it does not fit beside {named}, resident on its machines: {why}. Stop one of them first"
+                ));
+            }
         }
         book.state.released.remove(&id);
         book.state.residents.insert(

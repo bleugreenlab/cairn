@@ -713,6 +713,23 @@ impl Server {
         matches!(self, Self::MlxLm | Self::Omlx)
     }
 
+    /// Where the server lists the models it serves, so a health check can
+    /// tell the answer is its deployment's own model
+    /// ([`cairn_common::executor_protocol::DeploymentServes`]): oMLX's
+    /// `/v1/models/status`, whose entries say whether each is `loaded`, and
+    /// vLLM's `/v1/models`, which names only what it serves (verification
+    /// asks it for the profile's served name, and vLLM refuses any other).
+    /// `None` for llama.cpp and `mlx_lm.server`, which answer a request under
+    /// whatever name it gives, so their listing says nothing about which
+    /// server answered.
+    pub fn models_path(self) -> Option<&'static str> {
+        match self {
+            Self::Omlx => Some("/v1/models/status"),
+            Self::Vllm => Some("/v1/models"),
+            Self::LlamaCpp | Self::MlxLm => None,
+        }
+    }
+
     /// The path whose answer means the deployment serves its model. oMLX
     /// answers `/v1/models` before any model is loaded, and its `/health`
     /// answers 503 until its pinned model is.

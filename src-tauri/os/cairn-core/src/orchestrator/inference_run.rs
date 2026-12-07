@@ -1160,7 +1160,12 @@ async fn materialize(
         .profiles
         .get(&InferenceProfileId::from(profile))
         .ok_or_else(|| format!("profile {profile} is gone"))?;
-    let deployment = deployment_on(record, ordinary_deployment_id(&record.id, &pool.key), pool)?;
+    let deployment = deployment_on(
+        &inventory,
+        record,
+        ordinary_deployment_id(&record.id, &pool.key),
+        pool,
+    )?;
     if let Some(conflict) = identity_conflict(&inventory, &deployment) {
         return Err(conflict);
     }

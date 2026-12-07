@@ -477,6 +477,101 @@ mod host {
         assert_eq!(phase(&db, DSV4F).await.label(), "starting");
     }
 
+    async fn settled_footprint(db: &LocalDb, deployment: &str, machines: &[&str], gib: u64) {
+        let footprint: BTreeMap<&str, u64> = machines.iter().map(|m| (*m, gib * GIB)).collect();
+        db.execute(
+            "INSERT INTO inference_deployment_loads
+               (deployment_id, profile_id, requested_at, finished_at, outcome, load_ms, footprint_json)
+             VALUES (?1, ?1, 0, 1, 'healthy', 240000, ?2)",
+            params![deployment, serde_json::to_string(&footprint).unwrap()],
+        )
+        .await
+        .unwrap();
+    }
+
+    /// dsv4f-tp2 (60 GiB a Spark) and qwen36-fast (40 GiB on sp1), each
+    /// started by hand, on Sparks whose models may take `usable` GiB and
+    /// which read 95 GiB free.
+    async fn side_by_side(name: &str, usable: u64) -> (LocalDb, FakeHost) {
+        let db = sparks_db(name).await;
+        settled_footprint(&db, DSV4F, &[SP1, SP2], 60).await;
+        settled_footprint(&db, QWEN, &[SP1], 40).await;
+        let host = sparks();
+        for machine in [SP1, SP2] {
+            host.heads.attach(machine, 95, 0);
+            host.heads.usable(machine, usable);
+        }
+        by_hand(&db, &host, DSV4F, "operator", true, 1_000)
+            .await
+            .unwrap();
+        assert_eq!(host.heads.starts(), [DSV4F]);
+        (db, host)
+    }
+
+    /// Two models that fit in sp1's memory together are both resident there.
+    /// The second's start waits for the room the first, still loading, has
+    /// yet to take from what sp1 reads free, and goes once the first is in.
+    #[tokio::test]
+    async fn two_models_that_fit_together_run_on_one_machine() {
+        let (db, host) = side_by_side("models-host-side-by-side", 110).await;
+        let said = by_hand(&db, &host, QWEN, "operator", true, 2_000)
+            .await
+            .unwrap();
+        assert!(said.contains("started by operator"), "{said}");
+        let residents: Vec<String> = host
+            .models
+            .book
+            .lock()
+            .await
+            .state
+            .residents
+            .keys()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(residents, [DSV4F, QWEN]);
+        assert_eq!(
+            host.heads.starts(),
+            [DSV4F],
+            "95 GiB free, 60 of it still to go to the loading dsv4f-tp2"
+        );
+        assert_eq!(phase(&db, QWEN).await.label(), "reserving");
+
+        let healthy = Phase::Healthy {
+            since_ms: 2_500,
+            load_ms: None,
+        };
+        db.execute(
+            "INSERT OR REPLACE INTO inference_deployment_state
+               (deployment_id, phase_json, command_id, updated_at)
+             VALUES (?1, ?2, NULL, 2500)",
+            params![DSV4F, serde_json::to_string(&healthy).unwrap()],
+        )
+        .await
+        .unwrap();
+        host.heads.attach(SP1, 45, 0);
+        host.heads.usable(SP1, 110);
+        pass(&db, &host, 3_000).await.unwrap();
+        assert_eq!(host.heads.starts(), [DSV4F, QWEN]);
+        assert_eq!(phase(&db, DSV4F).await, healthy, "left as it is");
+    }
+
+    #[tokio::test]
+    async fn a_start_by_hand_that_does_not_fit_beside_the_residents_is_refused_naming_why() {
+        let (db, host) = side_by_side("models-host-no-room", 90).await;
+        let refused = by_hand(&db, &host, QWEN, "operator", true, 2_000)
+            .await
+            .unwrap_err();
+        assert!(
+            refused.starts_with("Cairn cannot start qwen36-fast: it does not fit beside dsv4f-tp2 (deployment dsv4f-tp2), resident on its machines: on bginf-sp1 qwen36-fast needs 40.0 GiB beside dsv4f-tp2 holding 60.0 GiB, more than the 90.0 GiB models may take there"),
+            "{refused}"
+        );
+        assert_eq!(
+            host.models.book.lock().await.state.residents.len(),
+            1,
+            "nothing displaced"
+        );
+    }
+
     /// The operator's pin revokes another holder's pin in its way rather than
     /// being refused, and unloading takes a model down whoever pinned it and
     /// whatever waits for it.

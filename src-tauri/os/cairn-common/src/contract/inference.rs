@@ -130,7 +130,7 @@ const INFERENCE_IDLE_SECS: KeySpec = KeySpec::new(
 const INFERENCE_PIN: KeySpec = KeySpec::new(
     "pin",
     KeyType::Str,
-    "a model, by its real name, to keep resident on the pool: a standing lease, acquired at once and never evicted for room; refused while another holder's pin holds its machines, naming them",
+    "a model, by its real name, to keep resident on the pool: a standing lease, acquired at once and never evicted for room; refused while another holder's pinned model it does not fit beside holds its machines, naming them",
 );
 
 const INFERENCE_RELEASE: KeySpec = KeySpec::new(

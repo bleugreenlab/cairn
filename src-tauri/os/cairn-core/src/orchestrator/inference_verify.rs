@@ -161,8 +161,11 @@ pub(crate) fn ordinary_deployment_id(profile: &InferenceProfileId, pool: &PoolKe
     DeploymentId::new(format!("{profile}-{pool}"))
 }
 
-/// `profile` deployed as `id` on the first machines of `pool` it needs.
+/// `profile` deployed as `id` on the first machines of `pool` it needs, on a
+/// port no other deployment of `inventory` on those machines listens on: the
+/// one it already has when it is recorded, so a claim written again keeps it.
 pub(crate) fn deployment_on(
+    inventory: &Inventory,
     profile: &InferenceProfile,
     id: DeploymentId,
     pool: &Pool,
@@ -177,13 +180,16 @@ pub(crate) fn deployment_on(
         ));
     }
     let machines: Vec<MachineName> = pool.machines().take(k).map(MachineName::from).collect();
+    let api_port = inventory
+        .port_for(&id, default_port(profile), &machines)
+        .map_err(|problem| problem.to_string())?;
     Ok(Deployment {
         id,
         source: RecordSource::Cairn,
         profile: profile.id.clone(),
         head: machines[0].clone(),
         machines,
-        api_port: port_for(profile),
+        api_port,
         api_path: "/v1".into(),
         health_path: profile
             .engine
@@ -523,7 +529,8 @@ pub struct Planned {
     pub replayed: bool,
 }
 
-fn port_for(profile: &InferenceProfile) -> u16 {
+/// The port `profile`'s engine prefers.
+fn default_port(profile: &InferenceProfile) -> u16 {
     profile
         .engine
         .server()
@@ -818,7 +825,7 @@ pub async fn begin(
         Some(_) => ordinary_deployment_id(&profile.id, pool_id),
         None => deployment_id(&profile.id, pool_id),
     };
-    let deployment = deployment_on(&profile, id_here, pool)?;
+    let deployment = deployment_on(&inventory, &profile, id_here, pool)?;
     if run.is_some() {
         if let Some(conflict) = identity_conflict(&inventory, &deployment) {
             return Err(format!(
@@ -3724,7 +3731,9 @@ machines:
         let inventory = load_inventory(&db).await.unwrap();
         let profile = inventory.profiles[&InferenceProfileId::from("embed")].clone();
         let mut records = Inventory::default();
-        records.insert_deployment(deployment_on(&profile, "embed-box".into(), &solo()).unwrap());
+        records.insert_deployment(
+            deployment_on(&inventory, &profile, "embed-box".into(), &solo()).unwrap(),
+        );
         write_inventory(
             &db,
             &Authoring::Patch {
@@ -3751,8 +3760,9 @@ machines:
         let db = seeded("inference-verify-run-conflict").await;
         let inventory = load_inventory(&db).await.unwrap();
         let profile = inventory.profiles[&InferenceProfileId::from("embed")].clone();
-        let mut other = deployment_on(&profile, "embed-box".into(), &solo()).unwrap();
-        other.api_port = 9999;
+        let mut other = deployment_on(&inventory, &profile, "embed-box".into(), &solo()).unwrap();
+        // Its port alone would not differ: a claim written again keeps it.
+        other.api_path = "/v2".into();
         let mut records = Inventory::default();
         records.insert_deployment(other.clone());
         write_inventory(

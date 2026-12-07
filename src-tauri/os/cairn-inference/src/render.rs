@@ -1310,15 +1310,29 @@ fn native_start_script(
     let answered = match native.server {
         // oMLX's health answers once its startup load has finished, whether
         // or not the model loaded (a 507 when it does not fit is logged, not
-        // fatal), so the answer must count the model in.
-        Server::Omlx => format!(
-            "if health=\"$(curl -fsS --max-time 5 {KEY_HEADER} {health})\"; then\n    if printf '%s' \"$health\" | grep -Eq '\"loaded_count\": *[1-9]'; then exit 0; fi\n    echo \"server $name answers its health check with no model loaded, so its load failed; its last errors:\"\n    {ERROR_LINES}\n    stop_server || true\n    exit 1\n  fi"
-        ),
-        _ => format!("if curl -fsS -o /dev/null --max-time 5 {KEY_HEADER} {health}; then exit 0; fi"),
+        // fatal), so the answer must count the model in. And it must be this
+        // server's: its status, asked with this deployment's key, lists the
+        // served name, which another deployment's server on the port does not.
+        Server::Omlx => {
+            let status = quote(&format!(
+                "http://127.0.0.1:{}/v1/models/status",
+                deployment.api_port
+            ));
+            let listed = quote(&format!(
+                "\"id\": *\"{}\"",
+                regex_literal(&profile.served_name)
+            ));
+            format!(
+                "if health=\"$(curl -fsS --max-time 5 {KEY_HEADER} {health})\" && curl -fsS --max-time 5 {KEY_HEADER} {status} | grep -Eq {listed}; then\n    if printf '%s' \"$health\" | grep -Eq '\"loaded_count\": *[1-9]'; then exit 0; fi\n    echo \"server $name answers its health check with no model loaded, so its load failed; its last errors:\"\n    {ERROR_LINES}\n    stop_server || true\n    exit 1\n  fi"
+            )
+        }
+        _ => {
+            format!("if curl -fsS -o /dev/null --max-time 5 {KEY_HEADER} {health}; then exit 0; fi")
+        }
     };
     let _ = writeln!(
         out,
-        "while true; do\n  {answered}\n  if ! kill -0 \"$pid\" 2>/dev/null; then\n    echo \"server $name exited before it was healthy; its last errors:\"\n    {ERROR_LINES}\n    rm -f \"$run/$name.pid\"\n    exit 1\n  fi\n  sleep {HEALTH_POLL_SECS}\ndone"
+        "while true; do\n  if ! kill -0 \"$pid\" 2>/dev/null; then\n    echo \"server $name exited before it was healthy; its last errors:\"\n    {ERROR_LINES}\n    rm -f \"$run/$name.pid\"\n    exit 1\n  fi\n  {answered}\n  sleep {HEALTH_POLL_SECS}\ndone"
     );
     Ok(out)
 }
@@ -1332,6 +1346,18 @@ const RECORD_PID: &str =
     r#"printf '%s\n%s\n%s\n' "$pid" "$(launched_at "$pid")" "$art" >"$run/$name.pid""#;
 
 /// The server's last error lines from its log, else its last lines.
+/// `text` as an extended regular expression matching it literally.
+fn regex_literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if "\\.^$|?*+()[]{}".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 const ERROR_LINES: &str = r#"grep -E 'Error|error|ERROR|Exception' "$run/$name.log" | tail -n 6 || tail -n 10 "$run/$name.log""#;
 
 /// What an oMLX start makes before the server starts: `$models`, the folder
@@ -2322,9 +2348,16 @@ mod tests {
             start.contains("\"$art/env/bin\"/'omlx' 'serve' '--host' '0.0.0.0' '--port' '8000' '--headless' '--model-dir' \"$models\" '--base-path' \"$base\" '--no-hf-cache' >\"$run/$name.log\""),
             "{start}"
         );
-        assert!(start.contains(
-            "if health=\"$(curl -fsS --max-time 5 -H @<(printf 'Authorization: Bearer %s\\n' \"$CAIRN_INFERENCE_API_KEY\") 'http://127.0.0.1:8000/health')\"; then"
-        ));
+        assert!(
+            start.contains(
+                "if health=\"$(curl -fsS --max-time 5 -H @<(printf 'Authorization: Bearer %s\\n' \"$CAIRN_INFERENCE_API_KEY\") 'http://127.0.0.1:8000/health')\" && curl -fsS --max-time 5 -H @<(printf 'Authorization: Bearer %s\\n' \"$CAIRN_INFERENCE_API_KEY\") 'http://127.0.0.1:8000/v1/models/status' | grep -Eq '\"id\": *\"DeepSeek-V4\\.1-Flash-1017\"'; then"
+            ),
+            "the answer is this deployment's own server, asked with its key: {start}"
+        );
+        assert!(
+            start.find("if ! kill -0 \"$pid\"").unwrap() < start.find("if health=").unwrap(),
+            "a server that lost its port exits; it is caught before another's answer is read: {start}"
+        );
         assert!(
             start.contains("grep -Eq '\"loaded_count\": *[1-9]'"),
             "a health answer with nothing loaded is a failed load"

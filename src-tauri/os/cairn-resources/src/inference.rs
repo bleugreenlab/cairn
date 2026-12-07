@@ -666,25 +666,37 @@ fn machine_line(
     } else {
         ""
     };
-    let resident = view
+    // A machine holds as many residents as fit in its memory: this one's
+    // own room first, then each other model resident beside it.
+    let (own, others): (Vec<_>, Vec<_>) = view
         .models
         .pools
         .iter()
         .flat_map(|pool| &pool.residents)
         .chain(&view.models.stranded)
-        .find(|resident| resident.machines.contains(machine.as_str()));
-    let hold = match resident {
-        Some(resident) if resident.deployment == deployment.id => {
-            match resident.footprint.get(machine.as_str()) {
-                Some(bytes) => format!("resident here, reserving {}", gib(*bytes)),
-                None => "resident here, footprint unmeasured".to_string(),
-            }
-        }
-        Some(resident) => format!(
-            "{} (deployment {}) is resident here",
+        .filter(|resident| resident.machines.contains(machine.as_str()))
+        .partition(|resident| resident.deployment == deployment.id);
+    let mut held: Vec<String> = own
+        .iter()
+        .map(|resident| match resident.footprint.get(machine.as_str()) {
+            Some(bytes) => format!("resident here, reserving {}", gib(*bytes)),
+            None => "resident here, footprint unmeasured".to_string(),
+        })
+        .collect();
+    held.extend(others.iter().map(|resident| {
+        let room = resident
+            .footprint
+            .get(machine.as_str())
+            .map(|bytes| format!(", reserving {}", gib(*bytes)))
+            .unwrap_or_default();
+        format!(
+            "{} (deployment {}) is resident beside it{room}",
             resident.model, resident.deployment
-        ),
-        None => "no model resident".to_string(),
+        )
+    }));
+    let hold = match held.is_empty() {
+        true => "no model resident".to_string(),
+        false => held.join("; "),
     };
     let memory = match view.deployment_control.readings.get(machine.as_str()) {
         None => "no memory reading (not attached)".to_string(),
@@ -788,7 +800,7 @@ pub(crate) fn render_deployment(view: &InferenceView, id: &str, params: &[QueryP
     }
     let _ = write!(
         out,
-        "\n## Acting on it\n\n- start: `write({{changes:[{{target:\"{uri}\",mode:\"patch\",payload:{{action:\"start\"}}}}]}})` makes it a resident: placement reserves its footprint on every machine above at once, then runs the profile's start command on the head once each has room. On a resident whose phase is failed it starts it again. Refused while another model is resident on one of its machines.\n- stop: the same with `action:\"stop\"` lets it go: the profile's stop command runs on the head until the health check stops answering. Refused while it is pinned. A request for it acquires it again.\n- To load it on demand instead, append its model to cairn://inference/requests; to keep it loaded, pin it on cairn://inference/pools.\n- While its model occupies its machines, a write to cairn://inference may not remove it or move it to other machines; stop it first. A changed start or stop command takes effect at the next start or stop.\n"
+        "\n## Acting on it\n\n- start: `write({{changes:[{{target:\"{uri}\",mode:\"patch\",payload:{{action:\"start\"}}}}]}})` makes it a resident: placement reserves its footprint on every machine above at once, then runs the profile's start command on the head once each has room. On a resident whose phase is failed it starts it again. A machine holds as many models as fit in what models may take of its memory: refused, naming the machine and the figures, when its footprint does not fit beside the models resident on one of its machines (or when either footprint is unknown); stop one of them first.\n- stop: the same with `action:\"stop\"` lets it go: the profile's stop command runs on the head until the health check stops answering. Refused while it is pinned. A request for it acquires it again.\n- To load it on demand instead, append its model to cairn://inference/requests; to keep it loaded, pin it on cairn://inference/pools.\n- While its model occupies its machines, a write to cairn://inference may not remove it or move it to other machines; stop it first. A changed start or stop command takes effect at the next start or stop.\n"
     );
     out
 }
@@ -915,7 +927,7 @@ pub(crate) fn render_pools(view: &InferenceView, params: &[QueryParam]) -> Strin
     }
     let models: &ModelsView = &view.models;
     let mut out = String::from(
-        "# Inference pools\n\nPlacement detects a pool as machines joined by a fast link, from the links the executors report; a GPU machine with no such link is a pool of its own. A model runs as a resident on one pool: while it loads, its machines keep its footprint off-limits to batches; once healthy, batches run beside it as measured room allows. An idle resident (no request for its idle window, past its minimum residency, unpinned) is evicted when work is refused its room, and a pool with no batch work for its idle window places its warm model.\n\n",
+        "# Inference pools\n\nPlacement detects a pool as machines joined by a fast link, from the links the executors report; a GPU machine with no such link is a pool of its own. A model runs as a resident on one pool, beside as many others on its machines as fit in what models may take of their memory: while it loads, its machines keep its footprint off-limits to batches; once healthy, batches run beside it as measured room allows. A model that does not fit beside the residents displaces the idlest that may give way, only as many as make it fit. An idle resident (no request for its idle window, past its minimum residency, unpinned) is evicted, the idlest first, when work is refused its room, and a pool with no batch work for its idle window places its warm model.\n\n",
     );
     if models.pools.is_empty() {
         out.push_str("No pools detected: no attached machine reports a GPU.\n\n");
@@ -955,7 +967,7 @@ pub(crate) fn render_pools(view: &InferenceView, params: &[QueryParam]) -> Strin
     }
     let _ = write!(
         out,
-        "## Setting them\n\nPatch this resource with `{{pool, warm?, idleSecs?, pin?, release?, revoke?}}`, naming the pool by its key:\n- `warm`: the model, by its real name, placed when the pool is idle; `null` clears it.\n- `idleSecs`: the pool's idle window in seconds; `null` derives it from the pool's measured load again.\n- `pin`: a model to keep resident: a standing lease, never evicted for room, acquired at once if absent. Another holder's pin on its machines refuses it.\n- `release`: `true` releases your pins on the pool, or name the model; `revoke` does the same for anyone's pin.\n\ne.g. `write({{changes:[{{target:\"{URI}\",mode:\"patch\",payload:{{pool:\"bginf-sp1+bginf-sp2\",warm:\"deepseek-ai/DeepSeek-V4-Flash\"}}}}]}})`\n"
+        "## Setting them\n\nPatch this resource with `{{pool, warm?, idleSecs?, pin?, release?, revoke?}}`, naming the pool by its key:\n- `warm`: the model, by its real name, placed when the pool is idle; `null` clears it.\n- `idleSecs`: the pool's idle window in seconds; `null` derives it from the pool's measured load again.\n- `pin`: a model to keep resident: a standing lease, never evicted for room, acquired at once if absent. Another holder's pinned model it does not fit beside refuses it.\n- `release`: `true` releases your pins on the pool, or name the model; `revoke` does the same for anyone's pin.\n\ne.g. `write({{changes:[{{target:\"{URI}\",mode:\"patch\",payload:{{pool:\"bginf-sp1+bginf-sp2\",warm:\"deepseek-ai/DeepSeek-V4-Flash\"}}}}]}})`\n"
     );
     out
 }
