@@ -1472,8 +1472,10 @@ fn executor_base_content_paths(
     changed: &[GraphFileChange],
 ) -> BTreeSet<String> {
     let mut paths = BTreeSet::from([policy.protocol_source.clone()]);
-    for path in changed.iter().filter_map(|change| {
-        let path = change.path.as_str();
+    // Over every path the changed-file transport names, a rename's source
+    // included: the script judges what a rename removed from a wire path too,
+    // and a source with no entry here reads to it as missing evidence.
+    for path in transport_paths(changed).into_iter().filter_map(|path| {
         (path.ends_with(".rs")
             && !policy
                 .non_wire_runtime_paths

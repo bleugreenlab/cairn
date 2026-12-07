@@ -227,7 +227,7 @@ fn stored_retirement(answer: &Answer) -> bool {
 }
 
 fn main() {
-    cairn_build_id::install();
+    cairn_checkenv::install_checkout_identity(env!("CARGO_MANIFEST_DIR"));
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (Some(dir), Some(git_dir)) = (args.first().map(Path::new), args.get(1).map(Path::new))
     else {

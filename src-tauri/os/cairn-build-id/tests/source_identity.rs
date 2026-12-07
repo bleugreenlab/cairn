@@ -30,6 +30,10 @@ impl Workspace {
             "pub const ID: &str = env!(\"CAIRN_CHECK_IMPLEMENTATION_ID\");\n",
         );
         write(&root.join("os/probe/build.rs"), include_str!("../build.rs"));
+        write(
+            &root.join("os/cairn-checkenv/src/source_identity.rs"),
+            include_str!("../../cairn-checkenv/src/source_identity.rs"),
+        );
         write(&root.join("os/subject/src/lib.rs"), "// implementation\n");
         Self { _temp: temp, root }
     }

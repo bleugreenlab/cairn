@@ -61,8 +61,9 @@ cairn-sandbox = { path = "../cairn-sandbox" }
 # The examples read transcript windows straight from the session layer.
 cairn-session = { path = "../cairn-session" }
 cairn-core = { path = "../cairn-core", features = ["internal-api", "test-utils"] }
-# Examples install the real identity; test binaries install the fixed test one.
-cairn-build-id = { path = "../cairn-build-id" }
+# Test binaries install the fixed test identity. Examples compute the real one
+# from their checkout (`install_checkout_identity`): never cairn-build-id here,
+# since every test target takes a dev-dependency and it reruns on every edit.
 cairn-checkenv = { path = "../cairn-checkenv", features = ["test-utils"] }
 cairn-procmem = { path = "../cairn-procmem", features = ["test-utils"] }
 cairn-common = { path = "../cairn-common", features = ["test-utils"] }

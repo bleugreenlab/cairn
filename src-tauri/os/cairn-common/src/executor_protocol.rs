@@ -7348,6 +7348,14 @@ pub struct LearnedResourceEstimate {
 /// `None` as it always has. The number moves as a rollout trigger, as 137 and
 /// 151 did: without it no attached machine would run the corrected forecast.
 ///
+/// cairn/8467 does not move the number. The executor binary's source
+/// (`main.rs` and the refresh, self-update and credential-file modules it
+/// declares) moved, unchanged, from the `cairn-exec` package to its own
+/// `cairn-exec-bin` package, so that the build identity it links no longer
+/// recompiles the `cairn_exec` library. The binary is still `cairn-exec`, built
+/// from the same code against the same library; no frame, field or variant
+/// changes, and an older peer sees the same executor.
+///
 /// cairn/8489 does not move the number. The blob server's LAN address
 /// enumeration moved into `cairn_common::net` unchanged so the served API
 /// can name the same address; no frame, field or variant changes, and an

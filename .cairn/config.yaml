@@ -423,6 +423,7 @@ checks:
     - macos
     impact:
     - src-tauri/cairn-exec/**
+    - src-tauri/cairn-exec-bin/**
     - src-tauri/cairn-orch/src/remote_executor*.rs
     - src-tauri/cairn-orch/src/executor_distribution.rs
     - src-tauri/os/cairn-core/src/execution/**
@@ -919,7 +920,7 @@ checks:
   # is attribution: a red names a range of coalesced merges, not one PR.
   # `cairn check run executor-windows-check --branch <ref>` answers a branch.
   executor-windows-check:
-    command: cargo check --manifest-path src-tauri/Cargo.toml --locked --target x86_64-pc-windows-msvc --all-targets -p cairn-exec -p cairn-common
+    command: cargo check --manifest-path src-tauri/Cargo.toml --locked --target x86_64-pc-windows-msvc --all-targets -p cairn-exec -p cairn-exec-bin -p cairn-common
     executor:
       requiredToolchains:
       - rust
@@ -928,6 +929,7 @@ checks:
     when: main
     scope:
     - rust:cairn-exec
+    - rust:cairn-exec-bin
     - rust:cairn-common
     mainCadence:
       platforms:
@@ -935,7 +937,8 @@ checks:
       notify: testing
   # Linux's rust-tests full run covers these crates' libraries and tests, and
   # rust-lint covers every target. This covers
-  # every target of cairn-exec, cairn-common and cairn-core on macOS,
+  # every target of cairn-exec (library and binary packages), cairn-common and
+  # cairn-core on macOS,
   # cairn-core's under `test-utils` as the runner's `-p` supply spells it (a
   # cairn-core test build without it is a compile_error! by design,
   # cairn/6831). Since rust-tests' whole suite runs on Linux alone
@@ -948,7 +951,7 @@ checks:
   # three crates' closures, dev-dependencies included (cairn/5268).
   # `cairn check run macos-compile --branch <ref>` answers a branch.
   macos-compile:
-    command: cargo check --manifest-path src-tauri/Cargo.toml --locked --all-targets -p cairn-exec -p cairn-common -p cairn-core --features cairn-core/test-utils
+    command: cargo check --manifest-path src-tauri/Cargo.toml --locked --all-targets -p cairn-exec -p cairn-exec-bin -p cairn-common -p cairn-core --features cairn-core/test-utils
     executor:
       requiredToolchains:
       - rust
@@ -958,6 +961,7 @@ checks:
     policy: advisory
     scope:
     - rust:cairn-exec
+    - rust:cairn-exec-bin
     - rust:cairn-common
     - rust:cairn-core
     mainCadence:
@@ -1432,6 +1436,9 @@ extraInputs:
   # and its tests run that staging script to hold the two file sets equal.
   - packages/runtime-files.json
   - scripts/stage-workflow-runtime.ts
+  rust:cairn-build-id:
+  # build.rs compiles the identity's walk and hash from cairn-checkenv by #[path].
+  - src-tauri/os/cairn-checkenv/src/source_identity.rs
   rust:cairn-common:
   - packages/ui/src/generated/query-keys.json
   - fixtures/approvals/phone-contract-v1.json

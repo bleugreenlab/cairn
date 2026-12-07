@@ -799,7 +799,7 @@ async fn answer_batch(
 
 /// The lineage callback socket the in-process test executors serve, as the
 /// executor binary serves its own (`serve_callback_socket` in
-/// `cairn-exec/src/main.rs`): a caller is attested to the batch item or
+/// `cairn-exec-bin/src/main.rs`): a caller is attested to the batch item or
 /// resident process it descends from, and answered by the relay that owns that
 /// root, with no credential in its environment.
 ///

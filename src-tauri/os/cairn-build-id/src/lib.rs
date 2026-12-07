@@ -1,14 +1,18 @@
 //! The source-sensitive check implementation identity of this build.
 //!
 //! `build.rs` hashes the workspace-relative path and bytes of every Rust source,
-//! `Cargo.toml` and `Cargo.lock` under `src-tauri`, so equal source trees give
-//! equal identities on every machine and checkout path. Verdict reuse keys and
-//! the runner build id carry it (`cairn_checkenv::implementation_identity`).
+//! `Cargo.toml` and `Cargo.lock` under `src-tauri`
+//! (`cairn_checkenv::source_identity`), so equal source trees give equal
+//! identities on every machine and checkout path. Verdict reuse keys and the
+//! runner build id carry it (`cairn_checkenv::implementation_identity`).
 //!
-//! The hash reruns on any edit, so it lives in this leaf crate that only binary
-//! packages depend on. Each binary hands the value to `cairn-checkenv` with
-//! [`install`] first in `main`; the libraries that read it never compile against
-//! it, and an edit outside them leaves them fresh.
+//! The hash reruns on any edit, so it lives in this leaf crate that only
+//! bin-only packages depend on, never as a dev-dependency: Cargo dependencies
+//! belong to a package, so a package with a library, or a dev-dependency (which
+//! every test target takes), would recompile those targets on every edit. Each
+//! binary hands the value to `cairn-checkenv` with [`install`] first in `main`;
+//! the libraries that read it never compile against it, and an edit outside
+//! them leaves them fresh.
 
 /// This build's implementation identity, `source-v1:` and a 64-bit FNV-1a hash.
 pub const IMPLEMENTATION_ID: &str = env!("CAIRN_CHECK_IMPLEMENTATION_ID");
