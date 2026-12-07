@@ -983,6 +983,13 @@ impl Fleet {
     /// reads are applied in the order they were made: two joins racing each
     /// other, or a join racing the entry's own enqueue, cannot install an
     /// older combination over a newer one.
+    /// Signals `arrived` once, when the next reseat has found its entry and
+    /// is about to take `connections` and then `placing`.
+    #[cfg(test)]
+    pub(super) fn on_reseat_waiting_for_test(&self, arrived: std::sync::mpsc::Sender<()>) {
+        *self.reseat_waiting_probe.lock().unwrap() = Some(arrived);
+    }
+
     pub(super) fn reseat_leader(&self, leader: &RequestIdentity) {
         let Some(entry_id) = self
             .queue
@@ -990,6 +997,10 @@ impl Fleet {
         else {
             return;
         };
+        #[cfg(test)]
+        if let Some(arrived) = self.reseat_waiting_probe.lock().unwrap().take() {
+            let _ = arrived.send(());
+        }
         let connections = self.lock_connections();
         let mut placing = self.lock_placing();
         if !placing.core.contains(&entry_id) {
@@ -2908,6 +2919,15 @@ impl Fleet {
     /// Act on the dispatcher directly, carrying out nothing it decides.
     pub(super) fn with_dispatcher_for_test<T>(&self, act: impl FnOnce(&mut Dispatcher) -> T) -> T {
         act(&mut self.lock_placing().core)
+    }
+
+    /// Run `act` holding `connections` then `placing`, the order every
+    /// placement path takes them, so nothing can hold one while waiting on
+    /// the other and everything that needs either waits behind `act`.
+    pub(super) fn with_placement_held_for_test<T>(&self, act: impl FnOnce() -> T) -> T {
+        let _connections = self.lock_connections();
+        let _placing = self.lock_placing();
+        act()
     }
 
     /// Make the deadline task panic the next time a deadline fires.

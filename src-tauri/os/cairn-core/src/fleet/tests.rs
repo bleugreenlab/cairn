@@ -16957,12 +16957,13 @@ async fn a_reseat_waiting_on_placement_reads_the_joins_that_arrived_meanwhile() 
     let Some(ExecutorMessage::Offer { entry_id, .. }) = next_work_frame(&mut executor).await else {
         panic!("the cadence run is offered");
     };
-    let join = |fleet: &Fleet, name: &str, seat: Seat| {
+    let joined_leader = leader.clone();
+    let join = move |fleet: &Fleet, name: &str, seat: Seat| {
         let mut registry = fleet.in_flight.lock().unwrap();
         let key = registry
             .by_key
             .keys()
-            .find(|key| key.leader == leader)
+            .find(|key| key.leader == joined_leader)
             .cloned()
             .expect("the cadence run leads an execution");
         let (waiter, _) = oneshot::channel();
@@ -16977,28 +16978,38 @@ async fn a_reseat_waiting_on_placement_reads_the_joins_that_arrived_meanwhile() 
         );
     };
 
-    // Placement is busy; a deferred request joins and its reseat waits.
-    let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let holder_fleet = orch.fleet.clone();
-    let holder = tokio::task::spawn_blocking(move || {
-        holder_fleet.with_dispatcher_for_test(|_| {
-            held_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
-        })
-    });
-    held_rx.recv().unwrap();
-    join(&orch.fleet, "manual", Seat::Deferred);
-    let reseat_fleet = orch.fleet.clone();
+    // Placement is busy; a deferred request joins and its reseat waits. The
+    // whole sequence runs on plain OS threads: while placement is held the
+    // fleet's own placement tasks can block every runtime worker on it, so
+    // nothing that must release it may wait for a worker. The reseat's hook
+    // fires before it takes either lock, so it never waits behind a task
+    // that queued on `connections` first.
+    let fleet = orch.fleet.clone();
     let reseat_leader = leader.clone();
-    let deferred_reseat =
-        tokio::task::spawn_blocking(move || reseat_fleet.reseat_leader(&reseat_leader));
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    // A review joins while that reseat still waits for the lock.
-    join(&orch.fleet, "review", Seat::Ordinary);
-    release_tx.send(()).unwrap();
-    holder.await.unwrap();
-    deferred_reseat.await.unwrap();
+    tokio::task::spawn_blocking(move || {
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            let holder_fleet = &fleet;
+            scope.spawn(move || {
+                holder_fleet.with_placement_held_for_test(|| {
+                    held_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                })
+            });
+            held_rx.recv().unwrap();
+            join(&fleet, "manual", Seat::Deferred);
+            fleet.on_reseat_waiting_for_test(arrived_tx);
+            scope.spawn(|| fleet.reseat_leader(&reseat_leader));
+            arrived_rx.recv().unwrap();
+            // A review joins while that reseat still waits for the lock.
+            join(&fleet, "review", Seat::Ordinary);
+            release_tx.send(()).unwrap();
+        });
+    })
+    .await
+    .unwrap();
 
     let shared = Seat::Cadence {
         standing_from_unix_ms: ceiling,

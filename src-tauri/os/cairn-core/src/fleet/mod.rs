@@ -1570,6 +1570,10 @@ pub struct Fleet {
 
     #[cfg(test)]
     result_ack_probe: Arc<Mutex<Option<ResultAckProbe>>>,
+    /// Fired once when a reseat is about to take `connections` and
+    /// `placing`. Kept outside both, which the waiting test holds.
+    #[cfg(test)]
+    reseat_waiting_probe: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>>,
     /// Reauthorization answers awaited, by attempt.
     reauthorizations: Arc<Mutex<HashMap<RequestIdentity, ReauthorizationWaiter>>>,
     /// Requests an unsettled durable row of an earlier runner process still
