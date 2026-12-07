@@ -38,6 +38,12 @@ pub struct FilingSnapshot {
     pub reason: Option<String>,
     pub forecast: Option<ForecastOutcome>,
     pub project_key: String,
+    #[serde(default)]
+    pub overlaps: Vec<super::overlap::OverlapNote>,
+    #[serde(default)]
+    pub overlap_pending: bool,
+    #[serde(default)]
+    pub overlap_pending_reason: Option<String>,
 }
 impl FilingSnapshot {
     pub fn line(&self) -> String {
@@ -70,6 +76,13 @@ impl FilingSnapshot {
                     line.push_str(&format!(" Forecast not applicable: {}.", n.detail))
                 }
             }
+        }
+        for note in &self.overlaps {
+            line.push('\n');
+            line.push_str(&note.line());
+        }
+        if self.overlap_pending {
+            line.push_str("\nOverlap check pending.");
         }
         line
     }
@@ -179,31 +192,114 @@ pub async fn filed(
     execution_id: &str,
     project_id: &str,
 ) -> Option<FilingSnapshot> {
+    filed_with_capture(orch, execution_id, project_id, async {
+        capture_placement(orch, execution_id, project_id, None)
+            .await
+            .map(|(snapshot, _)| snapshot)
+    })
+    .await
+}
+
+pub(crate) async fn filed_unreported(orch: &Orchestrator, execution_id: &str, project_id: &str) {
+    let _ = filed_with_capture_mode(
+        orch,
+        execution_id,
+        project_id,
+        async {
+            capture_placement(orch, execution_id, project_id, None)
+                .await
+                .map(|(snapshot, _)| snapshot)
+        },
+        false,
+    )
+    .await;
+}
+
+pub(super) async fn filed_with_capture(
+    orch: &Orchestrator,
+    execution_id: &str,
+    project_id: &str,
+    initial: impl Future<Output = Result<FilingSnapshot, String>>,
+) -> Option<FilingSnapshot> {
+    filed_with_capture_mode(orch, execution_id, project_id, initial, true).await
+}
+
+async fn filed_with_capture_mode(
+    orch: &Orchestrator,
+    execution_id: &str,
+    project_id: &str,
+    initial: impl Future<Output = Result<FilingSnapshot, String>>,
+    has_reply: bool,
+) -> Option<FilingSnapshot> {
     let deadline = deadline();
-    let provisional = deadline
-        .timeout(capture(orch, execution_id, project_id, None))
+    let (enqueued_tx, enqueued_rx) = tokio::sync::oneshot::channel();
+    let (reply_tx, reply_rx) =
+        tokio::sync::oneshot::channel::<Result<FilingSnapshot, &'static str>>();
+    let (owned, id) = (orch.clone(), execution_id.to_owned());
+    cairn_common::task::spawn(async move {
+        let enqueued = super::overlap::enqueue_filing(&owned, &id).await;
+        if let Err(error) = &enqueued {
+            log::error!("filing overlap enqueue unavailable for {id}: {error}");
+        }
+        let _ = enqueued_tx.send(enqueued.is_ok());
+        // Dropping the reply sender covers every early return and cancellation.
+        // Wait for the insert first: it may outlive the foreground deadline.
+        let snapshot = reply_rx.await.unwrap_or(Err("filing_snapshot_unavailable"));
+        mark_overlap_foreground_finished(&owned, &id, snapshot, has_reply);
+    });
+    // Capture the ranking fact before waiting on any advisory work.
+    let mut provisional = deadline.timeout(initial).await.ok()?.ok()?;
+    let enqueue_result = deadline
+        .timeout(enqueued_rx)
         .await
-        .ok()?
-        .ok()?;
-    if provisional.state == "held" {
-        return Some(provisional);
+        .ok()
+        .and_then(Result::ok);
+    let overlap_enqueued = enqueue_result == Some(true);
+    let enqueue_reason = if enqueue_result == Some(false) {
+        "enqueue_failed"
+    } else {
+        "enqueue_pending"
+    };
+    if overlap_enqueued {
+        if deadline
+            .timeout(attach_overlap(orch, execution_id, &mut provisional))
+            .await
+            .is_err()
+        {
+            provisional.overlap_pending = true;
+            provisional.overlap_pending_reason = Some("deadline".into());
+        }
+    } else {
+        clear_overlap(&mut provisional);
     }
+    let held = provisional.state == "held";
     if BATCH.try_with(|_| ()).is_ok() {
         let (orch, id, project, before) = (
             orch.clone(),
             execution_id.to_owned(),
             project_id.to_owned(),
-            provisional.line(),
+            provisional.clone(),
         );
         let task = cairn_common::task::spawn(async move {
             let after = deadline
-                .timeout(enrich(&orch, &id, &project, deadline.clone()))
+                .timeout(enrich_admitted(
+                    &orch,
+                    &id,
+                    &project,
+                    deadline.clone(),
+                    overlap_enqueued,
+                    held,
+                ))
                 .await
                 .ok()
                 .and_then(Result::ok)
-                .map(|s| s.line())
                 .unwrap_or_else(|| before.clone());
-            (before, after)
+            let _ = reply_tx.send(if overlap_enqueued {
+                Ok(after.clone())
+            } else {
+                Err(enqueue_reason)
+            });
+            (before.line(), after.line())
         });
         let _ = BATCH.try_with(|batch| {
             batch
@@ -214,21 +310,156 @@ pub async fn filed(
         });
         Some(provisional)
     } else {
-        deadline
-            .timeout(enrich(orch, execution_id, project_id, deadline.clone()))
+        let snapshot = deadline
+            .timeout(enrich_admitted(
+                orch,
+                execution_id,
+                project_id,
+                deadline.clone(),
+                overlap_enqueued,
+                held,
+            ))
             .await
             .ok()
             .and_then(Result::ok)
-            .or(Some(provisional))
+            .unwrap_or(provisional);
+        let _ = reply_tx.send(if overlap_enqueued {
+            Ok(snapshot.clone())
+        } else {
+            Err(enqueue_reason)
+        });
+        Some(snapshot)
     }
 }
+
+fn clear_overlap(snapshot: &mut FilingSnapshot) {
+    snapshot.overlaps.clear();
+    snapshot.overlap_pending = false;
+    snapshot.overlap_pending_reason = None;
+}
+
+fn mark_overlap_foreground_finished(
+    orch: &Orchestrator,
+    execution_id: &str,
+    snapshot: Result<FilingSnapshot, &'static str>,
+    has_reply: bool,
+) {
+    let (orch, id, recorded_at) = (
+        orch.clone(),
+        execution_id.to_owned(),
+        orch.services.clock.now(),
+    );
+    cairn_common::task::spawn(async move {
+        // A permanently failing marker write stalls only this process's notes
+        // until restart. Interrupted replies report no findings, so recovery can
+        // repeat a line but cannot discard a finding on an ordinary timeout.
+        loop {
+            let result = match snapshot.as_ref() {
+                Ok(snapshot) if has_reply => {
+                    record_overlap_foreground_finished(&orch, &id, snapshot, recorded_at).await
+                }
+                Ok(snapshot) => {
+                    record_overlap_reply(
+                        &orch,
+                        &id,
+                        &[],
+                        snapshot.overlap_pending,
+                        snapshot.overlap_pending_reason.as_deref(),
+                        recorded_at,
+                        false,
+                    )
+                    .await
+                }
+                Err(reason) => {
+                    record_overlap_reply(
+                        &orch,
+                        &id,
+                        &[],
+                        true,
+                        Some(*reason),
+                        recorded_at,
+                        has_reply,
+                    )
+                    .await
+                }
+            };
+            match result {
+                Ok(_) => break,
+                Err(error) => {
+                    log::warn!("filing overlap reply marker deferred: {error}");
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                }
+            }
+        }
+        if let Err(error) = super::overlap::reconcile_filing_notes(&orch, &id).await {
+            log::warn!("filing overlap reply reconciliation deferred: {error}");
+        }
+    });
+}
+
+pub(super) async fn record_overlap_foreground_finished(
+    orch: &Orchestrator,
+    execution_id: &str,
+    snapshot: &FilingSnapshot,
+    recorded_at: i64,
+) -> Result<(), String> {
+    record_overlap_reply(
+        orch,
+        execution_id,
+        &snapshot.overlaps,
+        snapshot.overlap_pending,
+        snapshot.overlap_pending_reason.as_deref(),
+        recorded_at,
+        true,
+    )
+    .await
+}
+
+async fn record_overlap_reply(
+    orch: &Orchestrator,
+    execution_id: &str,
+    overlaps: &[super::overlap::OverlapNote],
+    pending: bool,
+    reason: Option<&str>,
+    recorded_at: i64,
+    has_reply: bool,
+) -> Result<(), String> {
+    let outcome = serde_json::json!({
+        "outcome": if !has_reply { "no_reply" } else if pending { "pending" } else { "answered" },
+        "pending": pending,
+        "reason": if pending { Some(reason.unwrap_or("deadline")) } else { None },
+        "recorded_at": recorded_at,
+    });
+    orch.db.local.execute(
+        "UPDATE queue_placement_jobs SET payload=json_set(payload,'$.foreground_finished',json('true'),'$.reported_overlaps',json(?2),'$.filing_outcome',json(COALESCE(json_extract(payload,'$.filing_outcome'),?3))) WHERE id=?1",
+        params![format!("overlap:{execution_id}"),serde_json::json!(overlaps).to_string(),outcome.to_string()],
+    ).await.map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+#[cfg(test)]
 pub async fn enrich(
     orch: &Orchestrator,
     execution_id: &str,
     project_id: &str,
     deadline: impl Into<Deadline>,
 ) -> Result<FilingSnapshot, String> {
-    let deadline = deadline.into();
+    let held = capture_placement(orch, execution_id, project_id, None)
+        .await?
+        .0
+        .state
+        == "held";
+    enrich_admitted(orch, execution_id, project_id, deadline.into(), true, held).await
+}
+
+async fn enrich_admitted(
+    orch: &Orchestrator,
+    execution_id: &str,
+    project_id: &str,
+    deadline: Deadline,
+    overlap_enqueued: bool,
+    held: bool,
+) -> Result<FilingSnapshot, String> {
     let work_deadline = deadline.earlier(
         deadline
             .at
@@ -237,31 +468,90 @@ pub async fn enrich(
     );
     let permit = work_deadline.timeout(FOREGROUND.acquire()).await;
     let forecast = if let Ok(Ok(_permit)) = permit {
-        let (ranked, forecast) = tokio::join!(
+        let (ranked, forecast, overlap) = tokio::join!(
             super::jobs::enrich(orch, execution_id, work_deadline.clone()),
-            forecast(orch, execution_id, project_id, work_deadline)
+            async {
+                if held {
+                    None
+                } else {
+                    Some(forecast(orch, execution_id, project_id, work_deadline.clone()).await)
+                }
+            },
+            async {
+                if overlap_enqueued {
+                    super::overlap::enrich(orch, execution_id, work_deadline.clone()).await
+                } else {
+                    Ok(())
+                }
+            }
         );
+        if let Err(error) = overlap {
+            log::warn!("filing overlap deferred for {execution_id}: {error}");
+        }
         if let Err(error) = ranked {
             log::warn!("filing ranking deferred for {execution_id}: {error}");
         }
         forecast
+    } else if held {
+        None
     } else {
-        ForecastOutcome::unavailable(
+        Some(ForecastOutcome::unavailable(
             UnavailableReason::DeadlineExceeded,
             "shared filing deadline exceeded",
-        )
+        ))
     };
-    // Evidence persistence may finish after the foreground deadline, but it
-    // cannot independently apply an order or hold the reply open.
-    let (persist_orch, persist_id, persist_outcome) =
-        (orch.clone(), execution_id.to_owned(), forecast.clone());
-    cairn_common::task::spawn(async move {
-        if let Err(error) = persist_forecast(&persist_orch, &persist_id, &persist_outcome).await {
-            log::error!("filing forecast persistence: {error}");
-        }
-    });
-    capture(orch, execution_id, project_id, Some(forecast)).await
+    if let Some(outcome) = &forecast {
+        let (persist_orch, persist_id, persist_outcome) =
+            (orch.clone(), execution_id.to_owned(), outcome.clone());
+        cairn_common::task::spawn(async move {
+            if let Err(error) = persist_forecast(&persist_orch, &persist_id, &persist_outcome).await
+            {
+                log::error!("filing forecast persistence: {error}");
+            }
+        });
+    }
+    let mut snapshot = capture(orch, execution_id, project_id, forecast).await?;
+    if !overlap_enqueued {
+        clear_overlap(&mut snapshot);
+    }
+    Ok(snapshot)
 }
+/// Keep measurement facts on this check, never invent issue edit history.
+pub(super) async fn record_overlap_measurement_baseline(
+    orch: &Orchestrator,
+    execution_id: &str,
+) -> Result<(), String> {
+    let db = crate::execution::routing::owning_db_for_execution(&orch.db, execution_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let row = db.query_opt(
+        "SELECT i.id,COALESCE(i.description,''),i.parent_issue_id,i.parent_job_id,i.parent_thread_id,e.started_at
+         FROM executions e JOIN issues i ON i.id=e.issue_id WHERE e.id=?1",
+        params![execution_id],
+        |row| Ok((row.text(0)?,row.text(1)?,row.opt_text(2)?,row.opt_text(3)?,row.opt_text(4)?,row.i64(5)?)),
+    ).await.map_err(|error| error.to_string())?;
+    let Some((issue_id, description, parent_issue, parent_job, parent_thread, filed_at)) = row
+    else {
+        return Err("overlap measurement issue unavailable".into());
+    };
+    let baseline = serde_json::json!({
+        "issue_id": issue_id,
+        "description_hash": super::context::hash(&description),
+        "parent_issue_id": parent_issue,
+        "parent_job_id": parent_job,
+        "parent_thread_id": parent_thread,
+        "filed_at": filed_at,
+        "recorded_at": orch.services.clock.now(),
+    })
+    .to_string();
+    orch.db.local.execute(
+        "UPDATE queue_placement_jobs SET payload=json_set(payload,'$.measurement_baseline',json(?2))
+         WHERE id=?1 AND json_type(payload,'$.measurement_baseline') IS NULL",
+        params![format!("overlap:{execution_id}"),baseline],
+    ).await.map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 async fn owning_db(orch: &Orchestrator, project_id: &str) -> Result<Arc<LocalDb>, String> {
     crate::execution::routing::owning_db_for_project(&orch.db, project_id)
         .await
@@ -377,12 +667,62 @@ pub async fn capture(
     project_id: &str,
     forecast: Option<ForecastOutcome>,
 ) -> Result<FilingSnapshot, String> {
+    let (mut snapshot, placement) =
+        capture_placement(orch, execution_id, project_id, forecast).await?;
+    attach_overlap(orch, execution_id, &mut snapshot).await;
+    if let Some(placement) = placement {
+        if let Err(error) = persist_snapshot(orch, &snapshot, &placement).await {
+            log::warn!("filing snapshot persistence deferred for {execution_id}: {error}");
+        }
+    }
+    let (owned, id, json) = (
+        orch.clone(),
+        execution_id.to_owned(),
+        serde_json::to_string(&snapshot).unwrap(),
+    );
+    cairn_common::task::spawn(async move {
+        if let Err(error) = owned.db.local.execute(
+            "UPDATE queue_placement_jobs SET payload=json_set(payload,'$.filing_snapshot',json(?2)) WHERE id=?1",
+            params![format!("overlap:{id}"),json],
+        ).await {
+            log::warn!("overlap filing snapshot persistence deferred for {id}: {error}");
+        }
+    });
+    Ok(snapshot)
+}
+
+async fn attach_overlap(orch: &Orchestrator, execution_id: &str, snapshot: &mut FilingSnapshot) {
+    match super::overlap::snapshot(orch, execution_id).await {
+        Ok((overlaps, pending, reason)) => {
+            snapshot.overlaps = overlaps;
+            snapshot.overlap_pending = pending;
+            snapshot.overlap_pending_reason = reason;
+        }
+        failure => {
+            log::warn!("filing overlap snapshot unavailable for {execution_id}: {failure:?}");
+            snapshot.overlaps.clear();
+            snapshot.overlap_pending = true;
+            snapshot.overlap_pending_reason = Some("snapshot_unavailable".into());
+        }
+    }
+}
+
+async fn capture_placement(
+    orch: &Orchestrator,
+    execution_id: &str,
+    project_id: &str,
+    forecast: Option<ForecastOutcome>,
+) -> Result<(FilingSnapshot, Option<String>), String> {
     let db = owning_db(orch, project_id).await?;
     let facts = db
         .query_opt(
-            "SELECT p.key,i.parent_thread_id,COALESCE(t.name,p.key),e.status,i.number,e.seq
+            concat!(
+                "SELECT p.key,i.parent_thread_id,COALESCE(t.name,p.key),CASE WHEN ",
+                cairn_db::gated_unreleased_sql!(),
+                " THEN 'held' ELSE e.status END,i.number,e.seq
          FROM executions e JOIN issues i ON i.id=e.issue_id JOIN projects p ON p.id=i.project_id
-         LEFT JOIN threads t ON t.id=i.parent_thread_id WHERE e.id=?1",
+         LEFT JOIN threads t ON t.id=i.parent_thread_id WHERE e.id=?1"
+            ),
             params![execution_id],
             |r| {
                 Ok((
@@ -454,10 +794,7 @@ pub async fn capture(
     snapshot.ranking_pending = pending && snapshot.queued.is_some();
     snapshot.reason = reason;
     snapshot.forecast = forecast;
-    if let Some(placement) = placement {
-        persist_snapshot(orch, &snapshot, &placement.id).await?;
-    }
-    Ok(snapshot)
+    Ok((snapshot, placement.map(|placement| placement.id)))
 }
 fn from_queue(
     state: &QueueState,
@@ -503,6 +840,9 @@ fn from_queue(
         reason: None,
         forecast: None,
         project_key,
+        overlaps: Vec::new(),
+        overlap_pending: false,
+        overlap_pending_reason: None,
     }
 }
 async fn persist_snapshot(
@@ -775,6 +1115,91 @@ mod tests {
         );
         assert!(!line.contains(id), "{line}");
     }
+    #[tokio::test]
+    async fn held_filing_enriches_and_keeps_a_durable_pending_check() {
+        let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
+        orch.db.local.execute_script(
+            "INSERT OR IGNORE INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
+             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('held-p','w','Held','held','/tmp/held',1,1);
+             INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at) VALUES('held-i','held-p',1,'Held work','active',1,1);
+             INSERT INTO executions(id,recipe_id,issue_id,status,started_at,seq) VALUES('held-e','missing-recipe','held-i','held',1,1);
+             INSERT INTO execution_gates(id,execution_id,seq,predicate_json,created_at) VALUES('held-g','held-e',1,'{}',1);"
+        ).await.unwrap();
+        let (injected, _trigger) = Deadline::injected(Instant::now() + BUDGET, BUDGET);
+        scope(async {
+            BATCH.with(|batch| batch.lock().unwrap().deadline = Some(injected));
+            let provisional = filed(&orch, "held-e", "held-p").await.unwrap();
+            assert_eq!(provisional.state, "held");
+            finish().await;
+            let reply = resolve(&provisional.line());
+            assert!(reply.contains("\nOverlap check pending."), "{reply}");
+        })
+        .await;
+        let (state, reason, membership) = orch.db.local.query_one(
+            "SELECT state,json_extract(payload,'$.incomplete_reason'),membership_id FROM queue_placement_jobs WHERE id='overlap:held-e'",
+            (), |row| Ok((row.text(0)?,row.text(1)?,row.text(2)?)),
+        ).await.unwrap();
+        assert_eq!(state, "pending");
+        assert_eq!(reason, "subject_vector_pending");
+        assert_eq!(membership, "");
+        assert_eq!(
+            orch.db
+                .local
+                .query_one(
+                    "SELECT COUNT(*) FROM run_queue WHERE execution_id='held-e'",
+                    (),
+                    |row| row.i64(0),
+                )
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn overlap_lines_follow_unchanged_placement_for_none_one_several_and_pending() {
+        let mut snapshot = from_queue(
+            &QueueState::default(),
+            "e",
+            &HashMap::new(),
+            "owner".into(),
+            "cairn".into(),
+            "cairn://p/cairn/8510/executions/1".into(),
+            42,
+        );
+        snapshot.state = "held".into();
+        let placement = "It is waiting on its authored after: prerequisites and is not queued until they release (as of 42).";
+        assert_eq!(snapshot.line(), placement);
+        snapshot.overlaps.push(super::super::overlap::OverlapNote {
+            uri: "cairn://p/cairn/8214".into(),
+            state: "queued 3".into(),
+            result: "same".into(),
+            similarity: 0.9,
+        });
+        assert_eq!(
+            snapshot.line(),
+            format!("{placement}\nPossibly the same work as cairn://p/cairn/8214 (queued 3).")
+        );
+        snapshot.overlaps.push(super::super::overlap::OverlapNote {
+            uri: "cairn://p/cairn/6268".into(),
+            state: "running 2/25".into(),
+            result: "overlapping".into(),
+            similarity: 0.8,
+        });
+        let several = format!("{placement}\nPossibly the same work as cairn://p/cairn/8214 (queued 3).\nPossibly overlaps cairn://p/cairn/6268 (running 2/25).");
+        assert_eq!(snapshot.line(), several);
+        snapshot.overlap_pending = true;
+        assert_eq!(
+            snapshot.line(),
+            format!("{several}\nOverlap check pending.")
+        );
+        snapshot.overlaps.clear();
+        assert_eq!(
+            snapshot.line(),
+            format!("{placement}\nOverlap check pending.")
+        );
+    }
+
     #[test]
     fn forecast_contract_roundtrips_without_discarding_soft_basis() {
         let outcomes: Vec<ForecastOutcome> =

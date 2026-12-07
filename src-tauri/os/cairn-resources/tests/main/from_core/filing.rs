@@ -62,8 +62,15 @@ async fn public_batch_filing_lines_match_applied_snapshots() {
             .unwrap()
             .expect("the reply snapshot is persisted");
         let snapshot: FilingSnapshot = serde_json::from_str(&persisted).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&report).unwrap();
         assert!(
-            report.contains(&snapshot.line()),
+            parsed["applied"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["summary"]
+                    .as_str()
+                    .is_some_and(|summary| summary.contains(&snapshot.line()))),
             "reply: {report}\nrecord: {}",
             snapshot.line()
         );

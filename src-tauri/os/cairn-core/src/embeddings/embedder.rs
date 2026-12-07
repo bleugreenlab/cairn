@@ -695,6 +695,7 @@ pub(crate) mod stub {
         /// Answers for the next calls, in order; `None` succeeds.
         script: Mutex<VecDeque<Option<EmbedFailure>>>,
         calls: Mutex<Vec<Call>>,
+        vectors: std::collections::HashMap<String, Vec<f32>>,
         paused: Mutex<bool>,
         configured: AtomicBool,
     }
@@ -709,9 +710,22 @@ pub(crate) mod stub {
                 })),
                 script: Mutex::new(VecDeque::new()),
                 calls: Mutex::new(Vec::new()),
+                vectors: std::collections::HashMap::new(),
                 paused: Mutex::new(false),
                 configured: AtomicBool::new(true),
             }
+        }
+
+        /// Script exact vectors by text, falling back to the length vector.
+        pub(crate) fn with_vectors(
+            mut self,
+            vectors: std::collections::HashMap<String, Vec<f32>>,
+        ) -> Self {
+            assert!(vectors
+                .values()
+                .all(|vector| vector.len() == self.dims() as usize));
+            self.vectors = vectors;
+            self
         }
 
         /// Switch the selected offer, as a settings change would.
@@ -765,6 +779,9 @@ pub(crate) mod stub {
 
         /// The vector a text embeds to: its byte length, then ones.
         pub(crate) fn vector(&self, text: &str) -> Vec<f32> {
+            if let Some(vector) = self.vectors.get(text) {
+                return vector.clone();
+            }
             let mut vector = vec![1.0; self.dims() as usize];
             if let Some(first) = vector.first_mut() {
                 *first = text.len() as f32;

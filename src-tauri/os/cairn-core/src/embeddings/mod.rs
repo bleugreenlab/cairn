@@ -22,7 +22,7 @@ pub mod vector;
 pub mod vibe_axes;
 pub mod vibe_recompute;
 pub mod vibes;
-mod worker;
+pub(crate) mod worker;
 
 #[cfg(feature = "internal-api")]
 pub use embedder::gateway_embedder;

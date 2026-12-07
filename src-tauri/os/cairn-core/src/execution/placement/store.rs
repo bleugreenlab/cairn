@@ -4,6 +4,8 @@ use super::projection::Owner;
 use crate::storage::{DbResult, LocalDb, RowExt, TrackedConnection};
 use cairn_db::turso::params;
 
+pub(super) const CLAIM_SQL: &str = "UPDATE queue_placement_jobs SET state='leased', lease_owner=?2,\n                 lease_generation=lease_generation+1,lease_expires_at=?3,\n                 started_at=COALESCE(started_at,?4),\n                 last_rescore_started_at=CASE WHEN kind='rescore' AND started_at IS NULL THEN ?4 ELSE last_rescore_started_at END,\n                 updated_at=?4\n                 WHERE id=?1 AND ((state='pending' AND next_attempt_at<=?4) OR\n                    (state='leased' AND lease_expires_at<=?4))";
+
 pub async fn join_conn(
     conn: &TrackedConnection,
     execution_id: &str,
@@ -132,6 +134,54 @@ pub async fn join_conn(
     Ok(())
 }
 
+/// Reopen the existing membership obligation without changing queue order.
+/// Call in the queue transaction after checking the current movable projection.
+pub async fn request_reinsertion(
+    conn: &TrackedConnection,
+    execution_id: &str,
+    membership_id: &str,
+    cause: &str,
+) -> DbResult<()> {
+    let now = chrono::Utc::now().timestamp();
+    let mut rows = conn
+        .query(
+            "UPDATE queue_placement_jobs SET generation=generation+1,state='pending',
+         project_id=(SELECT q.project_id FROM run_queue q WHERE q.execution_id=?1 AND q.membership_id=?2),
+         owner_key=(SELECT q.owner_key FROM run_queue q WHERE q.execution_id=?1 AND q.membership_id=?2),
+         lease_owner=NULL,lease_expires_at=NULL,progress='{}',started_at=NULL,completed_at=NULL,
+         operational_payload_pruned_at=NULL,next_attempt_at=?3,updated_at=?3,
+         payload=json_set(payload,'$.cause',?4)
+         WHERE kind='insertion' AND execution_id=?1 AND membership_id=?2
+         AND EXISTS(SELECT 1 FROM run_queue q WHERE q.execution_id=?1 AND q.membership_id=?2)
+         RETURNING id,project_id,owner_key,generation",
+            params![execution_id, membership_id, now, cause],
+        )
+        .await?;
+    let Some(row) = rows.next().await? else {
+        return Ok(());
+    };
+    let (job, project, owner, generation) = (row.text(0)?, row.text(1)?, row.text(2)?, row.i64(3)?);
+    drop(rows);
+    conn.execute(
+        "INSERT INTO queue_placements
+         (id,project_id,owner_key,execution_id,membership_id,job_id,generation,created_at,payload)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![
+            format!("provisional:{job}:{generation}"),
+            project,
+            owner,
+            execution_id,
+            membership_id,
+            job,
+            generation,
+            now,
+            serde_json::json!({"cause":cause,"ranking_pending":true}).to_string()
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct Lease {
     pub id: String,
@@ -174,13 +224,7 @@ pub async fn claim(
         let (id,holder) = (id.clone(),holder.clone());
         Box::pin(async move {
             let changed = conn.execute(
-                "UPDATE queue_placement_jobs SET state='leased', lease_owner=?2,
-                 lease_generation=lease_generation+1,lease_expires_at=?3,
-                 started_at=COALESCE(started_at,?4),
-                 last_rescore_started_at=CASE WHEN kind='rescore' AND started_at IS NULL THEN ?4 ELSE last_rescore_started_at END,
-                 updated_at=?4
-                 WHERE id=?1 AND ((state='pending' AND next_attempt_at<=?4) OR
-                    (state='leased' AND lease_expires_at<=?4))",
+                CLAIM_SQL,
                 params![id.as_str(),holder.as_str(),now+lease_seconds,now],
             ).await?;
             if changed == 0 { return Ok(None); }
@@ -256,4 +300,53 @@ pub async fn cancel_rescore(db: &LocalDb, owner: &Owner, context: &str, now: i64
     )
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reinsertion_reopens_completed_job_and_fences_stale_memberships() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = LocalDb::open_migrated_for_test(&temp.path().join("reinsertion.db"))
+            .await
+            .unwrap();
+        db.execute("INSERT INTO run_queue(execution_id,issue_id,rank,added_at,membership_id,project_id,owner_key) VALUES('e','i',7,1,'m','new-project','new-owner')",()).await.unwrap();
+        db.execute("INSERT INTO queue_placement_jobs(id,kind,execution_id,membership_id,state,progress) VALUES('j','insertion','e','m','completed','{\"old\":true}')",()).await.unwrap();
+        db.write(|conn| {
+            Box::pin(async move {
+                request_reinsertion(conn, "e", "stale", "merge").await?;
+                request_reinsertion(conn, "e", "m", "merge").await?;
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(db.query_opt_text("SELECT progress FROM queue_placement_jobs WHERE id='j' AND generation=1 AND state='pending' AND project_id='new-project' AND owner_key='new-owner'",()).await.unwrap().as_deref(),Some("{}"));
+        assert_eq!(db.query_opt_text("SELECT json_extract(payload,'$.cause') FROM queue_placements WHERE job_id='j' AND generation=1 AND status='provisional'",()).await.unwrap().as_deref(),Some("merge"));
+        let lease = claim(&db, "j", chrono::Utc::now().timestamp(), 30)
+            .await
+            .unwrap()
+            .unwrap();
+        db.write(|conn| {
+            Box::pin(async move { request_reinsertion(conn, "e", "m", "new premise").await })
+        })
+        .await
+        .unwrap();
+        release(&db, &lease, 100, 0, "{\"stale\":true}")
+            .await
+            .unwrap();
+        assert_eq!(db.query_opt_text("SELECT progress FROM queue_placement_jobs WHERE id='j' AND generation=2 AND lease_owner IS NULL",()).await.unwrap().as_deref(),Some("{}"));
+        assert_eq!(
+            db.query_opt_text(
+                "SELECT CAST(rank AS TEXT) FROM run_queue WHERE execution_id='e'",
+                ()
+            )
+            .await
+            .unwrap()
+            .as_deref(),
+            Some("7")
+        );
+    }
 }

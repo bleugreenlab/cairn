@@ -1646,9 +1646,12 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_held_execution_mints_nothing_until_its_gate_and_then_advances_in_place() {
         let mut env = env("gate-sweep-release.db").await;
-        file(&env, 2, merged_after(1)).await.unwrap();
+        let reply = file(&env, 2, merged_after(1)).await.unwrap();
 
         let (held_id, status, released_at, jobs) = execution(&env, 2).await;
+        assert!(reply.contains("\nOverlap check pending."), "{reply}");
+        assert!(!reply.contains("Forecast"), "{reply}");
+        overlap_reply_agrees(&env, &reply, &held_id).await;
         assert_eq!((status.as_str(), released_at, jobs), ("held", None, 0));
         assert_eq!(
             count(&env, "SELECT COUNT(*) FROM runtime_admission_requests").await,
@@ -2099,6 +2102,36 @@ pub(crate) mod tests {
         assert_eq!(advanced(&mut env), vec![id.clone()]);
         // Released at creation, the reply still says where it went.
         filed_agrees(&env, &reply, &id).await;
+        overlap_reply_agrees(&env, &reply, &id).await;
+    }
+
+    async fn overlap_reply_agrees(env: &Env, reply: &str, execution_id: &str) {
+        let payload = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let payload = env.db.query_opt_text(
+                    "SELECT payload FROM queue_placement_jobs WHERE id = ?1 AND json_extract(payload, '$.foreground_finished') = 1",
+                    (format!("overlap:{execution_id}"),),
+                ).await.unwrap();
+                if let Some(payload) = payload {
+                    break serde_json::from_str::<Value>(&payload).unwrap();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        }).await.expect("the actual filing reply must finish its marker without a restart");
+        assert_eq!(
+            payload["filing_outcome"]["pending"],
+            json!(reply.contains("\nOverlap check pending."))
+        );
+        if payload["filing_outcome"]["pending"] == true {
+            assert!(payload["filing_outcome"]["reason"].is_string());
+        } else {
+            assert!(payload["filing_outcome"]["reason"].is_null());
+        }
+        let reported: Vec<crate::execution::placement::overlap::OverlapNote> =
+            serde_json::from_value(payload["reported_overlaps"].clone()).unwrap();
+        for note in reported {
+            assert!(reply.contains(&note.line()), "{reply}");
+        }
     }
 
     async fn membership(env: &Env, execution_id: &str) -> String {

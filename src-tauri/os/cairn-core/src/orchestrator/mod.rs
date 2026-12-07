@@ -1755,7 +1755,7 @@ pub struct Orchestrator {
     /// Vibe state for embedding-based color assignment (None if centroids unavailable)
     vibe_state: Option<Arc<VibeState>>,
     /// Sender into the async event-embed worker. None until the worker is started.
-    embed_tx: Arc<std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<EmbedJob>>>>,
+    embed_tx: Arc<std::sync::Mutex<Option<crate::embeddings::worker::EmbedSender>>>,
     /// Bounded ingress for fallback-era summary upgrades. None only before startup wiring.
     era_summary_tx: crate::threads::era_worker::EraSummarySender,
     /// Wakes the tenet evidence worker after a conclusion commits. Pending
@@ -2869,7 +2869,7 @@ impl Orchestrator {
     }
 
     pub fn start_embed_worker(&self) {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = crate::embeddings::worker::EmbedSender::channel();
         spawn_embed_worker(
             rx,
             self.embedder(),

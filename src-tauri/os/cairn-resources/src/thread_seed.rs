@@ -5121,6 +5121,181 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn carrier_notes_reach_seed_and_next_boundary_without_waking() {
+        use cairn_attention::push::{self, Boundary, PushReceipt, Wake};
+        use cairn_core::internal::db::DbState;
+        use cairn_core::internal::execution::placement::{passive, projection::Owner};
+        use cairn_core::internal::orchestrator::{attention_delivery, OrchestratorBuilder};
+        use cairn_core::internal::services::testing::TestServicesBuilder;
+        use cairn_core::internal::storage::SearchIndex;
+        use std::sync::Arc;
+
+        let fixture = thread_fixture("thread-seed-carrier-notes.db").await;
+        let owner = Owner {
+            project_id: "p".into(),
+            thread_id: Some(fixture.thread_id),
+        };
+        let db = Arc::new(fixture.db);
+        let dir = tempfile::tempdir().unwrap();
+        let search = Arc::new(SearchIndex::open_or_create(dir.path().join("search")).unwrap());
+        let (effect_tx, mut effects) = tokio::sync::mpsc::unbounded_channel();
+        let orch = OrchestratorBuilder::new(
+            Arc::new(DbState::new(db.clone(), search)),
+            Arc::new(TestServicesBuilder::new().build()),
+            dir.path().join("config"),
+            Arc::new(crate::ResourcesHost),
+        )
+        .effect_tx(Some(effect_tx))
+        .build();
+        let unchanged_counts = || async {
+            let mut counts = Vec::new();
+            for table in [
+                "messages",
+                "turns",
+                "runs",
+                "delivery_receipts",
+                "wake_subscriptions",
+            ] {
+                counts.push(
+                    db.query_one(format!("SELECT COUNT(*) FROM {table}"), (), |row| {
+                        row.i64(0)
+                    })
+                    .await
+                    .unwrap(),
+                );
+            }
+            counts
+        };
+        let before = unchanged_counts().await;
+        let note = "prj/21: premise may have changed: see PR #42.";
+        let owner_for_write = owner.clone();
+        db.write(move |conn| {
+            let owner = owner_for_write.clone();
+            Box::pin(async move { passive::queue_note(conn, &owner, note, NOW).await })
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            db.query_one("SELECT COUNT(*) FROM attention_pushes", (), |row| row
+                .i64(0))
+                .await
+                .unwrap(),
+            0,
+            "the worker records a carrier obligation, not an attention push"
+        );
+        assert_eq!(unchanged_counts().await, before);
+        assert!(effects.try_recv().is_err());
+
+        assert_eq!(
+            passive::publish_summary_for_owner(&orch, &owner)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            passive::publish_summary_for_owner(&orch, &owner)
+                .await
+                .unwrap(),
+            0
+        );
+        let pushes = push::list_pending_live(&db, THREAD_JOB).await.unwrap();
+        assert_eq!(pushes.len(), 1);
+        assert_eq!(
+            db.query_one("SELECT COUNT(*) FROM attention_pushes", (), |row| row
+                .i64(0))
+                .await
+                .unwrap(),
+            1,
+            "no other push kind may accompany the existing summary"
+        );
+        assert_eq!(pushes[0].wake, Wake::Passive);
+        assert_eq!(pushes[0].boundary, Boundary::Event);
+        assert!(pushes[0].key.starts_with(push::QUEUE_PLACEMENT_PREFIX));
+        assert!(!push::has_pending_waking_live(&db, THREAD_JOB)
+            .await
+            .unwrap());
+        let summary: push::QueuePlacementSummary =
+            serde_json::from_str(&pushes[0].content_ref).unwrap();
+        assert_eq!(summary.text, note);
+        for _ in 0..2 {
+            let seed = compose_thread_seed(&db, THREAD_JOB, NOW).await.unwrap();
+            assert!(seed.content.contains(note), "{}", seed.content);
+            assert_eq!(
+                push::pending_queue_placement_text(&db, THREAD_JOB)
+                    .await
+                    .unwrap(),
+                note
+            );
+        }
+        let next_context = attention_delivery::render_pushes_resolved(&orch, &pushes)
+            .await
+            .unwrap();
+        assert!(next_context.contains(note), "{next_context}");
+        assert_eq!(unchanged_counts().await, before);
+        assert!(effects.try_recv().is_err());
+
+        // Rendering the next boundary does not spend the obligation. Only its
+        // durable carrying event and generation-matched receipt do.
+        let receipt = PushReceipt::from(&pushes[0]);
+        db.write(move |conn| {
+            let receipt = receipt.clone();
+            let content = next_context.clone();
+            Box::pin(async move {
+                conn.execute(
+                    "INSERT INTO events(id,run_id,sequence,timestamp,event_type,data,created_at,turn_id)
+                     VALUES('note-carry','run-1',1000,?1,'attention:briefing',?2,?1,'turn-14')",
+                    params![NOW,serde_json::json!({"content":content}).to_string()],
+                ).await?;
+                assert_eq!(push::stamp_delivered_conn(conn, &[receipt], "note-carry").await?, 1);
+                Ok(())
+            })
+        }).await.unwrap();
+        assert!(push::pending_queue_placement_text(&db, THREAD_JOB)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(db
+            .query_one("SELECT data FROM events WHERE id='note-carry'", (), |row| {
+                row.text(0)
+            })
+            .await
+            .unwrap()
+            .contains(note));
+        assert_eq!(
+            db.query_one(
+                "SELECT delivered_event_id FROM attention_pushes",
+                (),
+                |row| row.text(0)
+            )
+            .await
+            .unwrap(),
+            "note-carry"
+        );
+        assert_eq!(
+            passive::publish_summary_for_owner(&orch, &owner)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(db.query_one("SELECT summary_delivered_generation=summary_generation FROM queue_placement_jobs WHERE kind='rescore'", (), |row| row.i64(0)).await.unwrap(), 1);
+        push::revert_delivery(&db, "note-carry").await.unwrap();
+        assert_eq!(
+            passive::publish_summary_for_owner(&orch, &owner)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            push::pending_queue_placement_text(&db, THREAD_JOB)
+                .await
+                .unwrap(),
+            note
+        );
+        assert_eq!(unchanged_counts().await, before);
+        assert!(effects.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn a_seed_whose_rotation_failed_recomposes_identically_while_still_warm() {
         // The end-to-end shape of the retry guarantee: persistence happens
         // before rotation, so if the rotation fails the job is still on the same

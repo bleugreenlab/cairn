@@ -33,7 +33,8 @@
 //! and this loop owes each incoming event its color and position fold promptly.
 //! See [`super::turns`].
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -65,6 +66,8 @@ pub enum EmbedJob {
     },
     /// Embed a corpus resource and persist its vector under `uri`.
     Resource { uri: String, text: String },
+    /// Canonical issue work owns its deduplication claim through persistence.
+    Issue { request: Arc<IssueRequest> },
     /// Remove the persisted vector for `uri`.
     ResourceDelete { uri: String },
     /// The stores moved to another vector space: forget every position held.
@@ -85,6 +88,78 @@ impl EmbedJob {
                 text,
             }
         }
+    }
+}
+
+#[derive(Debug, Default)]
+struct IssueRequests {
+    pending: HashSet<(String, String)>,
+}
+
+/// Lifetime of one canonical issue request, independent of its readers' deadlines.
+#[derive(Debug)]
+pub struct IssueRequest {
+    uri: String,
+    text: String,
+    hash: String,
+    requests: Arc<Mutex<IssueRequests>>,
+}
+
+impl PartialEq for IssueRequest {
+    fn eq(&self, other: &Self) -> bool {
+        self.uri == other.uri && self.hash == other.hash
+    }
+}
+
+impl Drop for IssueRequest {
+    fn drop(&mut self) {
+        let mut requests = self.requests.lock().unwrap();
+        requests
+            .pending
+            .remove(&(self.uri.clone(), self.hash.clone()));
+    }
+}
+
+/// The single ingress for issue producers, sweep repairs and placement readers.
+#[derive(Clone)]
+pub struct EmbedSender {
+    tx: tokio::sync::mpsc::UnboundedSender<EmbedJob>,
+    requests: Arc<Mutex<IssueRequests>>,
+}
+
+impl EmbedSender {
+    pub fn channel() -> (Self, UnboundedReceiver<EmbedJob>) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        (
+            Self {
+                tx,
+                requests: Default::default(),
+            },
+            rx,
+        )
+    }
+
+    pub fn send(&self, job: EmbedJob) -> Result<(), tokio::sync::mpsc::error::SendError<EmbedJob>> {
+        let job = match job {
+            EmbedJob::Resource { uri, text } if super::resources::is_issue_uri(&uri) => {
+                let hash = queries::resource_text_hash(&text);
+                let mut requests = self.requests.lock().unwrap();
+                if !requests.pending.insert((uri.clone(), hash.clone())) {
+                    return Ok(());
+                }
+                drop(requests);
+                EmbedJob::Issue {
+                    request: Arc::new(IssueRequest {
+                        uri,
+                        text,
+                        hash,
+                        requests: self.requests.clone(),
+                    }),
+                }
+            }
+            job => job,
+        };
+        self.tx.send(job)
     }
 }
 
@@ -173,6 +248,44 @@ enum EmbedTarget {
     Resource {
         uri: String,
     },
+    Issue {
+        request: Arc<IssueRequest>,
+    },
+}
+
+async fn issue_source_matches(dbs: &DbState, request: &IssueRequest) -> bool {
+    use crate::storage::RowExt;
+    let Some(rest) = request.uri.strip_prefix("cairn://p/") else {
+        return false;
+    };
+    let Some((key, number)) = rest.split_once('/') else {
+        return false;
+    };
+    let Ok(number) = number.parse::<i64>() else {
+        return false;
+    };
+    for db in dbs.all_dbs().await {
+        let row = db.query_opt(
+            "SELECT i.title,i.description FROM issues i JOIN projects p ON p.id=i.project_id WHERE p.key=?1 AND i.number=?2",
+            (key.to_string(), number),
+            |row| Ok((row.text(0)?, row.opt_text(1)?)),
+        ).await;
+        match row {
+            Ok(Some((title, description))) => {
+                return super::resources::issue_embed_text(&title, description.as_deref())
+                    == request.text
+            }
+            Ok(None) => {}
+            Err(error) => {
+                log::warn!(
+                    "Failed to validate issue embedding source {}: {error}",
+                    request.uri
+                );
+                return false;
+            }
+        }
+    }
+    false
 }
 
 async fn process_batch(
@@ -206,6 +319,24 @@ async fn process_batch(
                 targets.push(EmbedTarget::Event { event_id, position });
                 texts.push(text);
             }
+            EmbedJob::Issue { request } => {
+                if !issue_source_matches(dbs, &request).await {
+                    continue;
+                }
+                let active = embedder.active(Corpus::Resources);
+                let stored = queries::get_resource_embedding_async(db, &request.uri).await;
+                if let (Some(active), Ok(Some(row))) = (active, stored) {
+                    if row.model == active.model
+                        && row.dims > 0
+                        && active.dims.is_none_or(|dims| dims as i32 == row.dims)
+                        && row.text_hash.as_deref() == Some(request.hash.as_str())
+                    {
+                        continue;
+                    }
+                }
+                texts.push(request.text.clone());
+                targets.push(EmbedTarget::Issue { request });
+            }
             EmbedJob::Resource { uri, text } => {
                 targets.push(EmbedTarget::Resource { uri });
                 texts.push(text);
@@ -217,6 +348,7 @@ async fn process_batch(
         return;
     }
 
+    let source_texts = texts.clone();
     match embedder
         .embed(Corpus::Resources, Purpose::Document, texts)
         .await
@@ -231,7 +363,9 @@ async fn process_batch(
                 model: model.clone(),
                 dims: Some(dims),
             };
-            for (target, vector) in targets.iter().zip(vectors.iter()) {
+            for ((target, vector), text) in
+                targets.iter().zip(vectors.iter()).zip(source_texts.iter())
+            {
                 match target {
                     EmbedTarget::Event { event_id, position } => {
                         if should_color(position) {
@@ -300,14 +434,40 @@ async fn process_batch(
                         }
                         // Vector intentionally discarded after color + fold.
                     }
+                    EmbedTarget::Issue { request } => {
+                        if !issue_source_matches(dbs, request).await
+                            || embedder.active(Corpus::Resources).is_none_or(|active| {
+                                active.model != model
+                                    || active.dims.is_some_and(|width| width != dims)
+                            })
+                        {
+                            continue;
+                        }
+                        if let Err(error) = queries::upsert_resource_embedding_for_text_async(
+                            db,
+                            &request.uri,
+                            &vector::to_bytes(vector),
+                            &model,
+                            dims as i32,
+                            text,
+                        )
+                        .await
+                        {
+                            log::warn!(
+                                "Failed to persist issue embedding for {}: {error}",
+                                request.uri
+                            );
+                        }
+                    }
                     EmbedTarget::Resource { uri } => {
                         let bytes = vector::to_bytes(vector);
-                        if let Err(e) = queries::upsert_resource_embedding_async(
+                        if let Err(e) = queries::upsert_resource_embedding_for_text_async(
                             db,
                             uri,
                             &bytes,
                             &model,
                             dims as i32,
+                            text,
                         )
                         .await
                         {
@@ -507,6 +667,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn issue_requests_coalesce_until_completion_and_release_failed_work() {
+        let (sender, mut rx) = EmbedSender::channel();
+        let job = || EmbedJob::resource("cairn://p/proj/1", "title\\nbody".into());
+        sender.send(job()).unwrap();
+        sender.send(job()).unwrap();
+        let first = rx.try_recv().unwrap();
+        assert!(rx.try_recv().is_err());
+        sender.send(job()).unwrap();
+        assert!(rx.try_recv().is_err());
+        drop(first);
+        sender.send(job()).unwrap();
+        assert!(rx.try_recv().is_ok());
+        assert!(sender.requests.lock().unwrap().pending.is_empty());
+    }
+
+    #[test]
     fn resource_job_for_nonempty_text() {
         let job = EmbedJob::resource("cairn://p/proj/1", "hello".to_string());
         assert_eq!(
@@ -584,5 +760,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stored, ("cohere-embed-v4".to_string(), 3));
+        let row =
+            queries::get_resource_embedding_async(&local, "cairn://p/proj/1/1/builder/artifact")
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            row.text_hash,
+            Some(queries::resource_text_hash(&"é".repeat(130_000)))
+        );
     }
 }

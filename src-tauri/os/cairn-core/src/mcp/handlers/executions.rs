@@ -373,6 +373,7 @@ pub async fn start_execution_from_collection(
         intent,
         &after,
         filing.principal.clone(),
+        crate::execution::recipe::FilingCapture::Caller,
     )
     .await?;
     let execution = launched.execution;
@@ -462,6 +463,10 @@ pub async fn start_execution_from_collection(
         }
     }
     let superseded = superseded.map(|(_, seq)| seq);
+    // Capture only the snapshot used by this reply, after creation-time release.
+    // Held filings need the same overlap check as filings that join the queue.
+    let snapshot =
+        crate::execution::placement::filing::filed(orch, &execution.id, &project_id).await;
 
     if let Some(evaluation) = evaluation
         .as_ref()
@@ -476,7 +481,10 @@ pub async fn start_execution_from_collection(
             matches!(intent, crate::execution::recipe::LaunchIntent::NewAttempt)
                 .then_some(superseded),
         );
-        return Ok(format!("{held}\n{resolved}"));
+        let overlap = snapshot
+            .map(|snapshot| format!("\n{}", snapshot.line()))
+            .unwrap_or_default();
+        return Ok(format!("{held}{overlap}\n{resolved}"));
     }
     // Say what starting this did to the issue's lineage. Starting an ordinary
     // execution IS the supersede decision, so the result has to report it — the
@@ -497,14 +505,6 @@ pub async fn start_execution_from_collection(
                 .to_string()
         }
         None => String::new(),
-    };
-    let snapshot = if evaluation
-        .as_ref()
-        .is_some_and(|evaluation| evaluation.released)
-    {
-        crate::execution::placement::filing::filed(orch, &execution.id, &project_id).await
-    } else {
-        launched.filing
     };
     let queued = match snapshot {
         Some(snapshot) => format!(" {}", snapshot.line()),

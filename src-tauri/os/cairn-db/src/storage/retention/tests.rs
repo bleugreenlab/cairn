@@ -1687,10 +1687,12 @@ async fn run_queue_rows_go_an_hour_after_their_execution_settles() {
     // These are the production lifecycle statements, not SELECT-id stand-ins.
     let terminal_plan = query_plan(&db, super::super::queue_evidence::TERMINAL_JOBS_SQL, 2).await;
     println!("QUEUE TERMINAL JOBS EXPLAIN: {terminal_plan:?}");
+    // notes_pending lives in payload, so the prune index bounds and orders the
+    // candidates but each candidate needs a table read before it can be pruned.
     assert!(
         terminal_plan
             .iter()
-            .any(|p| p.contains("COVERING INDEX idx_queue_jobs_prune")),
+            .any(|p| p.contains("SEARCH queue_placement_jobs USING INDEX idx_queue_jobs_prune")),
         "{terminal_plan:?}"
     );
     assert!(
@@ -1839,20 +1841,78 @@ async fn run_queue_rows_go_an_hour_after_their_execution_settles() {
     db.execute("INSERT INTO queue_overrides(id,execution_id,membership_id,actor_json,operation,comparison_ids_json,created_at) VALUES ('authored','in-another-database','','{}','move','[\"team-replay\"]',1)", ()).await.unwrap();
     db.execute("INSERT INTO queue_placement_jobs(id,kind,state,completed_at,last_rescore_started_at,decide_calls,payload,progress) VALUES ('throttle','rescore','completed',?1,?1,7,'{\"work\":true}','{\"cursor\":3}')", (NOW,)).await.unwrap();
     db.execute("INSERT INTO queue_placement_jobs(id,state,completed_at,summary_generation,payload) VALUES ('undelivered','completed',?1,1,'{\"summary\":true}')", (NOW,)).await.unwrap();
-    db.execute(r#"INSERT INTO queue_placement_jobs(id,owner_key,kind,state,completed_at,summary_generation,summary_delivered_generation,payload) VALUES ('carrier','carrier-owner','rescore','completed',?1,1,1,'{"queue_summary":{"text":"placed"},"work":true}')"#, (NOW,)).await.unwrap();
+    db.execute(r#"INSERT INTO queue_placement_jobs(id,owner_key,kind,state,completed_at,summary_generation,summary_delivered_generation,payload) VALUES ('carrier','carrier-owner','rescore','completed',?1,1,1,'{"queue_summary":{"text":"placed"},"queue_notes":["premise may have changed"],"work":true}')"#, (NOW,)).await.unwrap();
+    for kind in ["overlap", "premise"] {
+        for membership in ["", "member"] {
+            let id = format!("{kind}:{membership}");
+            db.execute("INSERT INTO queue_placement_jobs(id,kind,execution_id,membership_id,state,completed_at,decide_calls,payload,progress) VALUES (?1,?2,?1,?3,'completed',?4,5,'{\"eligible\":5}','{\"cursor\":2}')", (id.clone(), kind, membership, NOW)).await.unwrap();
+            db.execute("INSERT INTO queue_comparisons(id,job_id,execution_id,membership_id,scorer,payload,terminal_at) VALUES (?1,?1,?1,?2,'overlap','{\"result\":\"same\"}',?3)", (id.clone(), membership, NOW)).await.unwrap();
+            db.execute("INSERT INTO queue_placement_jobs(id,kind,execution_id,membership_id,state,completed_at,summary_generation,payload) VALUES (?1,?2,?1,?3,'completed',?4,1,'{\"eligible\":5}')", (format!("undelivered:{id}"), kind, membership, NOW)).await.unwrap();
+            db.execute("INSERT INTO queue_placement_jobs(id,kind,execution_id,membership_id,state,payload) VALUES (?1,?2,?1,?3,'pending','{\"eligible\":5}')", (format!("pending:{id}"), kind, membership)).await.unwrap();
+        }
+    }
+    let baseline = r#"{"description_hash":"abc123","parent_issue_id":null,"parent_job_id":"owner","parent_thread_id":"thread","recorded_at":1800000000}"#;
+    for (id, pending) in [("measured", 0), ("notes-pending", 1)] {
+        db.execute("INSERT INTO queue_placement_jobs(id,kind,execution_id,state,completed_at,payload,progress) VALUES (?1,'overlap',?1,'completed',?2,json_object('measurement_baseline',json(?3),'floor',0.556,'effective_floor',0.556,'calibration','calibrated','linked',2,'eligible',5,'vectored',4,'unvectored',1,'filing_outcome',json_object('outcome','no_reply','pending',json('true'),'reason','deadline','recorded_at',1800000000),'notes_pending',?4,'active_candidates',json('[1]'),'notified',json('[2]')),'{\"cursor\":3}')", (id, NOW, baseline, pending)).await.unwrap();
+    }
+    db.execute("INSERT INTO queue_placement_jobs(id,kind,state,completed_at,payload) VALUES ('premise:no-issue','premise','completed',?1,json_object('skipped_no_issue',json('true'),'skip_reason','merge_without_issue'))", (NOW,)).await.unwrap();
+    db.execute("INSERT INTO queue_placement_jobs(id,kind,state,completed_at,payload) VALUES ('reported','overlap','completed',?1,json_object('filing_outcome',json_object('outcome','answered','pending',json('false')),'reported_overlaps',json('[1]')))", (NOW,)).await.unwrap();
+    db.execute("INSERT INTO queue_placement_jobs(id,kind,state,completed_at,payload) VALUES ('premise:missing-ref','premise','completed',?1,json_object('skipped',json('true'),'skip_reason','missing_pr_reference'))", (NOW,)).await.unwrap();
     let future = NOW + 40 * 86400;
     let changed = super::super::queue_evidence::maintain_page(&db, future, future - 30 * 86400)
         .await
         .unwrap();
-    assert!(changed >= 5);
+    assert!(changed >= 14);
+    assert_eq!(db.query_opt_i64("SELECT json_extract(payload,'$.reported_at_filing') FROM queue_placement_jobs WHERE id='reported' AND json_extract(payload,'$.passive_notice_recorded')=0 AND json_extract(payload,'$.notice_recorded')=1 AND json_type(payload,'$.reported_overlaps') IS NULL", ()).await.unwrap(), Some(1));
+    assert_eq!(db.query_opt_text("SELECT json_extract(payload,'$.skip_reason') FROM queue_placement_jobs WHERE id='premise:missing-ref' AND json_extract(payload,'$.skipped')=1 AND operational_payload_pruned_at IS NOT NULL", ()).await.unwrap().as_deref(), Some("missing_pr_reference"));
+    assert_eq!(db.query_opt_text("SELECT json_extract(payload,'$.skip_reason') FROM queue_placement_jobs WHERE id='premise:no-issue' AND json_extract(payload,'$.skipped_no_issue')=1 AND operational_payload_pruned_at IS NOT NULL", ()).await.unwrap().as_deref(), Some("merge_without_issue"));
+    assert_eq!(db.query_opt_text("SELECT json_extract(payload,'$.measurement_baseline') FROM queue_placement_jobs WHERE id='measured' AND operational_payload_pruned_at IS NOT NULL AND progress='{}' AND json_type(payload,'$.active_candidates') IS NULL AND json_type(payload,'$.notified') IS NULL", ()).await.unwrap().as_deref(), Some(baseline));
+    assert_eq!(db.query_opt_i64("SELECT json_extract(payload,'$.linked') FROM queue_placement_jobs WHERE id='measured' AND json_extract(payload,'$.filing_outcome.outcome')='no_reply' AND json_extract(payload,'$.reported_at_filing')=0 AND json_extract(payload,'$.passive_notice_recorded')=1 AND json_extract(payload,'$.floor')=0.556 AND json_extract(payload,'$.effective_floor')=0.556 AND json_extract(payload,'$.calibration')='calibrated' AND json_extract(payload,'$.notice_recorded')=1 AND json_extract(payload,'$.eligible')=5 AND json_extract(payload,'$.vectored')=4 AND json_extract(payload,'$.unvectored')=1", ()).await.unwrap(), Some(2));
+    assert_eq!(db.query_opt_text("SELECT json_extract(payload,'$.filing_outcome.reason') FROM queue_placement_jobs WHERE id='measured' AND json_extract(payload,'$.filing_outcome.pending')=1", ()).await.unwrap().as_deref(), Some("deadline"));
+    assert_eq!(db.query_opt_i64("SELECT json_extract(payload,'$.active_candidates[0]') FROM queue_placement_jobs WHERE id='notes-pending' AND operational_payload_pruned_at IS NULL AND json_extract(progress,'$.cursor')=3", ()).await.unwrap(), Some(1));
+    assert_eq!(db.query_opt_text("SELECT json_extract(payload,'$.queue_notes[0]') FROM queue_placement_jobs WHERE id='carrier'", ()).await.unwrap().as_deref(), Some("premise may have changed"));
+    for kind in ["overlap", "premise"] {
+        for membership in ["", "member"] {
+            let id = format!("{kind}:{membership}");
+            assert_eq!(db.query_opt_i64("SELECT decide_calls FROM queue_placement_jobs WHERE id=?1 AND payload='{}' AND progress='{}' AND operational_payload_pruned_at IS NOT NULL", (id.clone(),)).await.unwrap(), Some(5));
+            for prefix in ["pending", "undelivered"] {
+                assert_eq!(db.query_opt_i64("SELECT json_extract(payload,'$.eligible') FROM queue_placement_jobs WHERE id=?1 AND operational_payload_pruned_at IS NULL", (format!("{prefix}:{id}"),)).await.unwrap(), Some(5));
+            }
+            let (payload, hash) = db
+                .query_opt(
+                    "SELECT payload,archive_hash FROM queue_comparisons WHERE id=?1",
+                    (id,),
+                    |row| Ok((row.text(0)?, row.text(1)?)),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(payload, "{}");
+            assert_eq!(
+                super::super::queue_evidence::replay_payload(&db, &payload, Some(&hash))
+                    .await
+                    .unwrap(),
+                r#"{"result":"same"}"#
+            );
+        }
+    }
     assert_eq!(db.query_opt_text("SELECT json_extract(payload,'$.queue_summary.text') FROM queue_placement_jobs WHERE id='carrier' AND json_extract(payload,'$.work') IS NULL", ()).await.unwrap().as_deref(), Some("placed"));
     assert_eq!(
         super::super::queue_evidence::maintain_page(&db, future, future - 30 * 86400)
             .await
             .unwrap(),
         0,
-        "retained carrier must not be repeatedly selected"
+        "retained carrier and pending notes must not be repeatedly selected"
     );
+    db.execute("UPDATE queue_placement_jobs SET payload=json_set(payload,'$.notes_pending',0) WHERE id='notes-pending'", ()).await.unwrap();
+    assert_eq!(
+        super::super::queue_evidence::maintain_page(&db, future, future - 30 * 86400)
+            .await
+            .unwrap(),
+        1,
+        "reconciled notes release operational evidence for pruning"
+    );
+    assert_eq!(db.query_opt_text("SELECT json_extract(payload,'$.measurement_baseline') FROM queue_placement_jobs WHERE id='notes-pending' AND operational_payload_pruned_at IS NOT NULL AND progress='{}' AND json_type(payload,'$.active_candidates') IS NULL", ()).await.unwrap().as_deref(), Some(baseline));
     let (payload, hash) = db
         .query_opt(
             "SELECT payload,archive_hash FROM queue_comparisons WHERE id='team-replay'",
@@ -1880,6 +1940,134 @@ async fn run_queue_rows_go_an_hour_after_their_execution_settles() {
         .unwrap(),
         Some(1)
     );
+
+    // Real gated executions never acquire a run_queue row. More than a page
+    // of live evidence comes first, so an unchanged page cannot end the walk.
+    db.execute("INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at) VALUES('gated-resolved-issue','p',40,'Gated','active',1,1)", ()).await.unwrap();
+    for (n, id) in [
+        "gated-live",
+        "gated-resolved",
+        "gated-superseded",
+        "gated-withdrawn",
+        "gated-complete",
+        "gated-failed",
+        "gated-cancelled",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // Each held execution needs its own canonical issue owner.
+        let issue = if id == "gated-resolved" {
+            "gated-resolved-issue".to_string()
+        } else {
+            let issue = format!("{id}-issue");
+            db.execute("INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at) VALUES(?1,\'p\',?2,\'Gated\',\'active\',1,1)", (issue.clone(), 41 + n as i64)).await.unwrap();
+            issue
+        };
+        db.execute("INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at) VALUES(?1,'r',?2,'p','held',1)", (id, issue)).await.unwrap();
+        db.execute("INSERT INTO execution_gates(id,execution_id,seq,predicate_json,created_at) VALUES(?1,?1,0,'{}',1)", (id,)).await.unwrap();
+    }
+    for table in ["queue_placements", "queue_comparisons"] {
+        for n in 0..40 {
+            db.execute(format!("INSERT INTO {table}(id,execution_id,membership_id,payload) VALUES(?1,'gated-live','','{{}}')"), (format!("gated-live-{n}"),)).await.unwrap();
+        }
+        for id in [
+            "gated-resolved",
+            "gated-superseded",
+            "gated-withdrawn",
+            "gated-complete",
+            "gated-failed",
+            "gated-cancelled",
+            "gated-unknown",
+        ] {
+            db.execute(format!("INSERT INTO {table}(id,execution_id,membership_id,payload) VALUES(?1,?1,'','{{}}')"), (id,)).await.unwrap();
+        }
+    }
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM run_queue WHERE execution_id LIKE 'gated-%'"
+        )
+        .await,
+        0
+    );
+    let mut state = EvictorState::default();
+    let before = run_rules(
+        &db,
+        future,
+        UNBOUNDED,
+        &mut state,
+        &[Eviction::QueueEvidence],
+    )
+    .await;
+    assert!(before.rules[0].finished, "{before:?}");
+    for table in ["queue_placements", "queue_comparisons"] {
+        assert_eq!(db.query_opt_i64(format!("SELECT count(*) FROM {table} WHERE id LIKE 'gated-%' AND terminal_at IS NOT NULL"), ()).await.unwrap(), Some(0));
+    }
+    db.execute(
+        "UPDATE issues SET status='closed',closed_at=?1 WHERE id='gated-resolved-issue'",
+        (NOW,),
+    )
+    .await
+    .unwrap();
+    for lifecycle in ["superseded", "withdrawn"] {
+        db.execute(
+            "UPDATE executions SET lifecycle=?2,completed_at=?3 WHERE id=?1",
+            (format!("gated-{lifecycle}"), lifecycle, NOW),
+        )
+        .await
+        .unwrap();
+    }
+    for status in ["complete", "failed", "cancelled"] {
+        db.execute(
+            "UPDATE executions SET status=?2,completed_at=?3 WHERE id=?1",
+            (format!("gated-{status}"), status, NOW),
+        )
+        .await
+        .unwrap();
+    }
+    let after = run_rules(
+        &db,
+        future,
+        UNBOUNDED,
+        &mut state,
+        &[Eviction::QueueEvidence],
+    )
+    .await;
+    assert!(after.rules[0].finished, "{after:?}");
+    // Budget stops must carry the keyset, including its archive phase, into
+    // the next run_rules call rather than restarting at the live prefix.
+    for n in 0..65 {
+        db.execute("INSERT INTO queue_placements(id,execution_id,membership_id,payload) VALUES(?1,'gated-complete','','{}')", (format!("resume-{n}"),)).await.unwrap();
+    }
+    let tiny = EvictorBudget {
+        pass_rows: 1,
+        ..UNBOUNDED
+    };
+    let first = run_rules(&db, future, tiny, &mut state, &[Eviction::QueueEvidence]).await;
+    assert_eq!(first.end, PassEnd::RowBudget, "{first:?}");
+    let retired = count(&db, "SELECT count(*) FROM queue_placements WHERE id LIKE 'resume-%' AND terminal_at IS NOT NULL").await;
+    assert!(retired > 0 && retired < 65);
+    let second = run_rules(&db, future, tiny, &mut state, &[Eviction::QueueEvidence]).await;
+    assert_eq!(second.end, PassEnd::RowBudget, "{second:?}");
+    assert!(count(&db, "SELECT count(*) FROM queue_placements WHERE id LIKE 'resume-%' AND terminal_at IS NOT NULL").await > retired);
+    let mut finished = false;
+    for _ in 0..12 {
+        let resumed = run_rules(&db, future, tiny, &mut state, &[Eviction::QueueEvidence]).await;
+        if resumed.rules[0].finished {
+            finished = true;
+            break;
+        }
+    }
+    assert!(
+        finished,
+        "small passes must eventually finish retirement and archival"
+    );
+    assert_eq!(count(&db, "SELECT count(*) FROM queue_placements WHERE id LIKE 'resume-%' AND archive_hash IS NOT NULL").await, 65);
+    for table in ["queue_placements", "queue_comparisons"] {
+        assert_eq!(db.query_opt_i64(format!("SELECT count(*) FROM {table} WHERE id LIKE 'gated-%' AND terminal_at=?1 AND archive_hash IS NOT NULL"), (NOW,)).await.unwrap(), Some(6));
+        assert_eq!(db.query_opt_i64(format!("SELECT count(*) FROM {table} WHERE id LIKE 'gated-%' AND terminal_at IS NULL AND archive_hash IS NULL"), ()).await.unwrap(), Some(41));
+    }
 }
 
 #[tokio::test]

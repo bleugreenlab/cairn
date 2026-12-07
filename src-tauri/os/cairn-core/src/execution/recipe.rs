@@ -133,7 +133,6 @@ pub async fn create_jobs_for_execution(
 pub(crate) struct Launched {
     pub execution: Execution,
     pub superseded_execution_ids: Vec<String>,
-    pub filing: Option<crate::execution::placement::filing::FilingSnapshot>,
 }
 
 /// Start a recipe execution, create its jobs, and kick off DAG advancement.
@@ -181,8 +180,17 @@ pub(crate) async fn start_recipe_execution_and_advance(
         intent,
         after,
         None,
+        FilingCapture::NoReply,
     )
     .await
+}
+
+/// Who captures the filing reply. Callers that evaluate gates before replying
+/// must defer capture until that evaluation is complete.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FilingCapture {
+    NoReply,
+    Caller,
 }
 
 /// Filing principal is recorded in the insertion transaction, before a hold can release.
@@ -200,6 +208,7 @@ pub(crate) async fn start_recipe_execution_and_advance_attributed(
     intent: LaunchIntent,
     after: &[crate::routes::TriggerClause],
     principal: Option<crate::execution::gates::cancellation::Actor>,
+    filing_capture: FilingCapture,
 ) -> Result<Launched, String> {
     start_and_advance(
         orch,
@@ -215,6 +224,7 @@ pub(crate) async fn start_recipe_execution_and_advance_attributed(
         intent,
         after,
         principal,
+        filing_capture,
     )
     .await
 }
@@ -249,6 +259,7 @@ pub(crate) async fn start_recipe_execution_and_advance_as(
         intent,
         &[],
         None,
+        FilingCapture::NoReply,
     )
     .await
 }
@@ -268,9 +279,10 @@ async fn start_and_advance(
     intent: LaunchIntent,
     after: &[crate::routes::TriggerClause],
     principal: Option<crate::execution::gates::cancellation::Actor>,
+    filing_capture: FilingCapture,
 ) -> Result<Launched, String> {
     let gates = crate::execution::gates::authoring::canonical_predicates(after, "after")?;
-    let mut launched = launch_recipe_execution(
+    let launched = launch_recipe_execution(
         orch,
         minted_id,
         issue_id,
@@ -296,6 +308,10 @@ async fn start_and_advance(
         if !gates.is_empty() {
             crate::execution::gates::sweep::notify_gate_evidence_changed();
         }
+        if filing_capture == FilingCapture::NoReply {
+            crate::execution::placement::filing::filed_unreported(orch, &execution.id, project_id)
+                .await;
+        }
         return Ok(launched);
     }
     let jobs = create_jobs_for_execution(orch, &execution.id).await?;
@@ -312,8 +328,10 @@ async fn start_and_advance(
             outbox_entry_id: None,
         });
     }
-    launched.filing =
-        crate::execution::placement::filing::filed(orch, &execution.id, project_id).await;
+    if filing_capture == FilingCapture::NoReply {
+        crate::execution::placement::filing::filed_unreported(orch, &execution.id, project_id)
+            .await;
+    }
     Ok(launched)
 }
 
@@ -527,7 +545,6 @@ async fn launch_recipe_execution(
     };
     Ok(Launched {
         execution,
-        filing: None,
         superseded_execution_ids: launch
             .supersessions
             .into_iter()

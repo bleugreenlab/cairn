@@ -21,6 +21,7 @@ pub struct ResourceEmbeddingRecord {
     pub dims: i32,
     pub created_at: i64,
     pub updated_at: i64,
+    pub text_hash: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -48,12 +49,58 @@ pub async fn upsert_resource_embedding_async(
     model: &str,
     dims: i32,
 ) -> DbResult<()> {
+    upsert_resource_embedding(db, uri, embedding_bytes, model, dims, None).await
+}
+
+/// Persist a document vector and the hash of its full source text together.
+/// Readers keep the previous row until this replacement succeeds.
+pub async fn upsert_resource_embedding_for_text_async(
+    db: &LocalDb,
+    uri: &str,
+    embedding_bytes: &[u8],
+    model: &str,
+    dims: i32,
+    text: &str,
+) -> DbResult<()> {
+    upsert_resource_embedding(
+        db,
+        uri,
+        embedding_bytes,
+        model,
+        dims,
+        Some(resource_text_hash(text)),
+    )
+    .await
+}
+
+pub fn resource_text_hash(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
+async fn upsert_resource_embedding(
+    db: &LocalDb,
+    uri: &str,
+    embedding_bytes: &[u8],
+    model: &str,
+    dims: i32,
+    text_hash: Option<String>,
+) -> DbResult<()> {
     db.write(|conn| {
         let uri = uri.to_string();
         let embedding_bytes = embedding_bytes.to_vec();
         let model = model.to_string();
+        let text_hash = text_hash.clone();
         Box::pin(async move {
-            upsert_resource_embedding_conn(conn, &uri, &embedding_bytes, &model, dims).await
+            upsert_resource_embedding_conn(
+                conn,
+                &uri,
+                &embedding_bytes,
+                &model,
+                dims,
+                text_hash.as_deref(),
+            )
+            .await
         })
     })
     .await
@@ -90,17 +137,19 @@ async fn upsert_resource_embedding_conn(
     embedding_bytes: &[u8],
     model: &str,
     dims: i32,
+    text_hash: Option<&str>,
 ) -> DbResult<()> {
     let now = chrono::Utc::now().timestamp();
     conn.execute(
-        "INSERT INTO resource_embeddings(uri, embedding, model, dims, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+        "INSERT INTO resource_embeddings(uri, embedding, model, dims, created_at, updated_at, text_hash)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)
          ON CONFLICT(uri) DO UPDATE SET
              embedding = excluded.embedding,
              model = excluded.model,
              dims = excluded.dims,
-             updated_at = excluded.updated_at",
-        params![uri, embedding_bytes.to_vec(), model, dims, now],
+             updated_at = excluded.updated_at,
+             text_hash = excluded.text_hash",
+        params![uri, embedding_bytes.to_vec(), model, dims, now, text_hash],
     )
     .await?;
     Ok(())
@@ -112,7 +161,7 @@ pub async fn get_resource_embedding_async(
 ) -> DbResult<Option<ResourceEmbeddingRecord>> {
     let uri = uri.to_string();
     db.query_opt(
-        "SELECT uri, embedding, model, dims, created_at, updated_at
+        "SELECT uri, embedding, model, dims, created_at, updated_at, text_hash
          FROM resource_embeddings
          WHERE uri = ?1",
         params![uri.as_str()],
@@ -530,6 +579,7 @@ fn resource_from_row(row: &Row) -> DbResult<ResourceEmbeddingRecord> {
         dims: row.i64(3)? as i32,
         created_at: row.i64(4)?,
         updated_at: row.i64(5)?,
+        text_hash: row.opt_text(6)?,
     })
 }
 

@@ -56,7 +56,7 @@ async fn insert_issue_with_context(
     authorship: crate::issues::crud::IssueAuthorship,
 ) -> Result<Issue, String> {
     let services = &orch.services;
-    let embed_text = crate::embeddings::resources::issue_embed_text(description.as_deref());
+    let embed_text = crate::embeddings::resources::issue_embed_text(&title, description.as_deref());
     // The issue row is written to the database that owns the project (the team
     // replica for a team project, the private DB for a local one), resolved by
     // the caller via `for_project` so the row lands in the same DB it is read
@@ -876,6 +876,7 @@ pub async fn update_issue_by_project_number(
         (db, ctx)
     };
 
+    let title_set = patch.title.is_some();
     let description_set = patch.description.is_some();
     let labels_changed = patch.labels.is_some();
     let status = patch.status.clone();
@@ -919,17 +920,20 @@ pub async fn update_issue_by_project_number(
             IssueRowUpdate::Refused(refusal) => return Err(refusal),
         };
 
-    // Re-embed only when the description was part of this update; a title-only
-    // or dependency-only patch leaves the stored description untouched.
+    // Both prose fields contribute to the shared issue vector.
     let issue_uri = cairn_uri::build_issue_uri(&ctx.project_key, issue.number);
     let description_changed = description_set
         || text_edited
             .as_ref()
             .is_some_and(|edited| edited.edited(IssueTextField::Description));
-    if description_changed {
+    let title_changed = title_set
+        || text_edited
+            .as_ref()
+            .is_some_and(|edited| edited.edited(IssueTextField::Title));
+    if description_changed || title_changed {
         orch.enqueue_resource_embed(
             &issue_uri,
-            crate::embeddings::resources::issue_embed_text(Some(&issue.description)),
+            crate::embeddings::resources::issue_embed_text(&issue.title, Some(&issue.description)),
         );
     }
 

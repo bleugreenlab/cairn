@@ -39,11 +39,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cairn_db::turso::params;
-use tokio::sync::mpsc::UnboundedSender;
 
 use super::embedder::{Embed, EmbedSpace, VectorKey};
 use super::turns::TurnProgress;
 use super::vibe_recompute::VibeAxesProgress;
+use super::worker::EmbedSender;
 use super::EmbedJob;
 use crate::storage::{DbResult, LocalDb, RowExt};
 
@@ -255,7 +255,7 @@ pub struct SpaceKeeper {
     db: Arc<LocalDb>,
     embedder: Arc<dyn Embed>,
     /// The embed worker's sender, told to drop its positions on a switch.
-    worker: Arc<Mutex<Option<UnboundedSender<EmbedJob>>>>,
+    worker: Arc<Mutex<Option<EmbedSender>>>,
     state: Arc<SpaceState>,
 }
 
@@ -264,7 +264,7 @@ impl SpaceKeeper {
     pub fn new(
         db: Arc<LocalDb>,
         embedder: Arc<dyn Embed>,
-        worker: Arc<Mutex<Option<UnboundedSender<EmbedJob>>>>,
+        worker: Arc<Mutex<Option<EmbedSender>>>,
     ) -> Self {
         Self::with_state(db, embedder, worker, Arc::default())
     }
@@ -272,7 +272,7 @@ impl SpaceKeeper {
     pub fn with_state(
         db: Arc<LocalDb>,
         embedder: Arc<dyn Embed>,
-        worker: Arc<Mutex<Option<UnboundedSender<EmbedJob>>>>,
+        worker: Arc<Mutex<Option<EmbedSender>>>,
         state: Arc<SpaceState>,
     ) -> Self {
         Self {
@@ -526,7 +526,7 @@ pub(crate) mod tests {
         db: Arc<LocalDb>,
         embedder: Arc<StubEmbed>,
     ) -> (SpaceKeeper, tokio::sync::mpsc::UnboundedReceiver<EmbedJob>) {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = EmbedSender::channel();
         (
             SpaceKeeper::new(db, embedder, Arc::new(Mutex::new(Some(tx)))),
             rx,

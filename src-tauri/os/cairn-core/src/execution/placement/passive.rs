@@ -1,7 +1,7 @@
 //! Queue application owns the obligation; attention owns proof of delivery.
 use super::projection::Owner;
 use crate::orchestrator::Orchestrator;
-use crate::storage::{LocalDb, RowExt};
+use crate::storage::{DbResult, LocalDb, RowExt, TrackedConnection};
 use cairn_attention::push::{self, QueuePlacementSummary};
 use cairn_db::turso::params;
 use std::sync::Arc;
@@ -41,6 +41,93 @@ pub async fn recipient_for_owner(
         }
     }
     Ok(None)
+}
+
+/// Render ranking facts without changing their existing space-separated form.
+pub fn summary_text(summary: &serde_json::Value, notes: &[serde_json::Value]) -> String {
+    let ranking = if let Some(items) = summary.get("items").and_then(|v| v.as_object()) {
+        items
+            .values()
+            .filter_map(|v| v.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        summary
+            .get("ranking_text")
+            .or_else(|| summary.get("text"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned()
+    };
+    std::iter::once(ranking.as_str())
+        .chain(notes.iter().filter_map(|v| v.as_str()))
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Persist facts on the existing owner carrier; never create a session or wake.
+/// The caller's transaction can commit the fact and its source evidence together.
+pub async fn queue_note(
+    conn: &TrackedConnection,
+    owner: &Owner,
+    note: &str,
+    now: i64,
+) -> DbResult<()> {
+    if note.is_empty() {
+        return Ok(());
+    }
+    let key = owner.key();
+    let id = format!("rescore:{key}");
+    let mut rows = conn
+        .query(
+            "SELECT payload FROM queue_placement_jobs WHERE id=?1",
+            params![id.as_str()],
+        )
+        .await?;
+    let mut payload: serde_json::Value = rows
+        .next()
+        .await?
+        .map(|row| row.text(0))
+        .transpose()?
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    drop(rows);
+    let mut notes = payload
+        .get("queue_notes")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if notes.iter().any(|value| value.as_str() == Some(note)) {
+        return Ok(());
+    }
+    notes.push(serde_json::Value::String(note.to_owned()));
+    if notes.len() > 8 {
+        notes.drain(..notes.len() - 8);
+    }
+    let mut summary = payload
+        .get("queue_summary")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    if summary.get("items").is_none() && summary.get("ranking_text").is_none() {
+        summary["ranking_text"] = summary
+            .get("text")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!(""));
+    }
+    summary["text"] = serde_json::Value::String(summary_text(&summary, &notes));
+    payload["queue_notes"] = serde_json::Value::Array(notes);
+    payload["queue_summary"] = summary;
+    conn.execute(
+        "INSERT INTO queue_placement_jobs
+         (id,project_id,owner_key,kind,state,summary_generation,created_at,updated_at,payload)
+         VALUES(?1,?2,?3,'rescore','completed',1,?4,?4,?5)
+         ON CONFLICT(id) DO UPDATE SET summary_generation=summary_generation+1,
+         operational_payload_pruned_at=NULL,updated_at=?4,payload=?5",
+        params![id, owner.project_id.as_str(), key, now, payload.to_string()],
+    )
+    .await?;
+    Ok(())
 }
 
 const SUMMARY_PAGE_SIZE: i64 = 16;
@@ -154,19 +241,22 @@ async fn publish_summaries(
         };
         let payload: serde_json::Value =
             serde_json::from_str(&payload).map_err(|e| e.to_string())?;
-        let Some(text) = payload
-            .pointer("/queue_summary/text")
-            .and_then(|v| v.as_str())
-        else {
+        let Some(summary) = payload.get("queue_summary") else {
             continue;
         };
+        let notes = payload
+            .get("queue_notes")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let text = summary_text(summary, &notes);
         let Some((db, recipient)) = recipient_for_owner(orch, &owner_key).await? else {
             continue;
         };
         let summary = QueuePlacementSummary {
             job_id: job_id.clone(),
             generation,
-            text: text.into(),
+            text,
         };
         let (created, delivered) = crate::orchestrator::attention_delivery::publish_queue_summary(
             &db, &recipient, &owner_key, &summary,
@@ -211,6 +301,47 @@ pub async fn pending_summary_for_owner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn notes_are_bounded_preserve_ranking_and_do_not_schedule_work() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = LocalDb::open_migrated_for_test(&temp.path().join("notes.db"))
+            .await
+            .unwrap();
+        let owner = Owner {
+            project_id: "p".into(),
+            thread_id: Some("t".into()),
+        };
+        let key = owner.key();
+        let id = format!("rescore:{key}");
+        db.execute("INSERT INTO queue_placement_jobs(id,owner_key,kind,state,payload) VALUES(?1,?2,'rescore','completed',?3)",
+            params![id.as_str(),key,serde_json::json!({"queue_summary":{"items":{"a":"A: queued 2."},"text":"A: queued 2."},"other":true}).to_string()]).await.unwrap();
+        db.write(move |conn| {
+            let owner = owner.clone();
+            Box::pin(async move {
+                for n in 0..10 {
+                    queue_note(conn, &owner, &format!("note {n}"), n).await?;
+                }
+                queue_note(conn, &owner, "note 9", 11).await?;
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+        let payload = db.query_opt_text("SELECT payload FROM queue_placement_jobs WHERE id=?1 AND state='completed' AND summary_generation=10 AND generation=0",params![id]).await.unwrap().unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(payload["queue_notes"].as_array().unwrap().len(), 8);
+        assert_eq!(payload["queue_notes"][0], "note 2");
+        assert_eq!(payload["other"], true);
+        assert_eq!(
+            payload["queue_summary"]["text"],
+            "A: queued 2.\nnote 2\nnote 3\nnote 4\nnote 5\nnote 6\nnote 7\nnote 8\nnote 9"
+        );
+        assert!(super::super::store::due(&db, 100, 10)
+            .await
+            .unwrap()
+            .is_empty());
+    }
 
     #[tokio::test]
     async fn pages_are_bounded_fair_and_resume_after_reopen() {

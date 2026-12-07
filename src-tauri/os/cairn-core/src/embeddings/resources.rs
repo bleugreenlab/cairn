@@ -7,7 +7,7 @@
 //!
 //! | Family | Producer | Rebuilt by |
 //! |---|---|---|
-//! | issue `cairn://p/K/N` | issue create and update (description) | this sweep |
+//! | issue `cairn://p/K/N` | issue create and update (title or description) | this sweep |
 //! | node or task artifact (latest version of each) | artifact write | this sweep |
 //! | tenet `cairn://p/K/tenets/N` (approved) | the tenet evidence worker, lazily | this sweep |
 //! | skill `cairn://skills/ID` | skill create and update (description) | this sweep, with consent |
@@ -21,8 +21,8 @@
 //!
 //! After a switch every vector is gone, and an idle install would otherwise
 //! never get its corpus back: producers only fire on change. The sweep walks
-//! the corpus kind by kind, newest first, and embeds whatever has no vector
-//! in the active space. It is resumable: a walk holds its position in memory,
+//! the corpus kind by kind, prioritizing live then open issues, and embeds
+//! whatever has no vector in the active space, plus stale issue text hashes for\n//! live-execution issues only. It is resumable: a walk holds its position in memory,
 //! each embedding call is persisted before the next is sent, and a failed
 //! call leaves the walk where it was, so a failure costs one call. Once a
 //! walk finishes it counts the corpus for status, and the next one starts
@@ -36,7 +36,7 @@
 //! A resource whose text is empty gets a `dims = 0` marker, model-independent
 //! like a turn tombstone, so it is not reconsidered while it stays empty.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -74,9 +74,13 @@ pub struct ResourceTarget {
 
 // ===== the one text and URI builder per kind =====
 
-/// An issue embeds its description.
-pub fn issue_embed_text(description: Option<&str>) -> String {
-    description.unwrap_or_default().to_string()
+/// One shared issue vector for overlap retrieval and seed tenet relevance.
+/// Keep the full description: only the embedding door applies an offer's cap.
+pub fn issue_embed_text(title: &str, description: Option<&str>) -> String {
+    crate::execution::placement::context::sanitize(&format!(
+        "{title}\n{}",
+        description.unwrap_or_default()
+    ))
 }
 
 /// An artifact's vector lives at its producing job's home plus the name it is
@@ -125,6 +129,8 @@ pub trait ResourceSource: Send + Sync {
     async fn corpus_dbs(&self) -> Vec<Arc<LocalDb>>;
     /// Every workspace skill, as it is embedded.
     fn skills(&self) -> Vec<ResourceTarget>;
+    /// Canonical issue ingress; the sweep never owns an issue provider call.
+    fn issue_sender(&self) -> Option<super::worker::EmbedSender>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,6 +177,8 @@ struct Walk {
     /// Job homes already resolved this walk; many artifacts share a job.
     homes: HashMap<String, Option<String>>,
     tally: ResourceProgress,
+    /// Live issue URIs read from the owning database for the current page.
+    live_issues: HashSet<String>,
 }
 
 fn in_list(values: &[String]) -> (String, Vec<Value>) {
@@ -181,6 +189,16 @@ fn in_list(values: &[String]) -> (String, Vec<Value>) {
     let values = values.iter().map(|id| Value::Text(id.clone())).collect();
     (placeholders, values)
 }
+
+const LIVE_ISSUE_SQL: &str = concat!(
+    "EXISTS (SELECT 1 FROM executions e WHERE e.issue_id = i.id AND ((",
+    cairn_db::runnable_execution_status_sql!(),
+    " AND ",
+    cairn_db::live_execution_sql!(),
+    ") OR (e.status = 'held' AND ",
+    cairn_db::awaiting_release_sql!(),
+    ")))"
+);
 
 impl Walk {
     fn new(generation: u64, since: Option<i64>, dbs: Vec<Arc<LocalDb>>) -> Self {
@@ -193,6 +211,7 @@ impl Walk {
             queue: None,
             homes: HashMap::new(),
             tally: ResourceProgress::default(),
+            live_issues: HashSet::new(),
         }
     }
 
@@ -202,6 +221,7 @@ impl Walk {
         &mut self,
         source: &dyn ResourceSource,
     ) -> DbResult<Option<(Vec<ResourceTarget>, usize)>> {
+        self.live_issues.clear();
         loop {
             if self.db >= self.dbs.len() {
                 return Ok(None);
@@ -256,9 +276,10 @@ impl Walk {
         Ok(match kind {
             Kind::Issues => Queue::Ids(
                 db.query_all(
-                    "SELECT id FROM issues
-                      WHERE description IS NOT NULL AND created_at >= ?1
-                      ORDER BY created_at DESC, id DESC",
+                    format!(
+                        "SELECT i.id FROM issues i WHERE i.created_at >= ?1 ORDER BY CASE WHEN {LIVE_ISSUE_SQL} THEN 0 WHEN i.status NOT IN ({}) THEN 1 ELSE 2 END, i.created_at DESC, i.id DESC",
+                        cairn_db::resolved_issue_statuses_sql!(),
+                    ),
                     params![since],
                     ids,
                 )
@@ -294,20 +315,34 @@ impl Walk {
                 let rows = db
                     .query_all(
                         format!(
-                            "SELECT i.id, p.key, i.number, i.description
+                            "SELECT i.id, p.key, i.number, i.title, i.description,
+                                    CASE WHEN {LIVE_ISSUE_SQL} THEN 1 ELSE 0 END
                                FROM issues i JOIN projects p ON p.id = i.project_id
                               WHERE i.id IN ({placeholders})"
                         ),
                         values,
-                        |row| Ok((row.text(0)?, row.text(1)?, row.i64(2)?, row.opt_text(3)?)),
+                        |row| {
+                            Ok((
+                                row.text(0)?,
+                                row.text(1)?,
+                                row.i64(2)?,
+                                row.text(3)?,
+                                row.opt_text(4)?,
+                                row.i64(5)? != 0,
+                            ))
+                        },
                     )
                     .await?;
-                for (id, key, number, description) in rows {
+                for (id, key, number, title, description, live) in rows {
+                    let uri = cairn_uri::build_issue_uri(&key, number as i32);
+                    if live {
+                        self.live_issues.insert(uri.clone());
+                    }
                     by_id.insert(
                         id,
                         ResourceTarget {
-                            uri: cairn_uri::build_issue_uri(&key, number as i32),
-                            text: issue_embed_text(description.as_deref()),
+                            uri,
+                            text: issue_embed_text(&title, description.as_deref()),
                         },
                     );
                 }
@@ -466,6 +501,8 @@ struct Settled {
     embedded: u64,
     /// Embedded by this page.
     sent: u64,
+    /// Keep the bounded page until its canonical worker writes are visible.
+    pending: bool,
 }
 
 /// Why a page stopped short.
@@ -481,6 +518,17 @@ enum PageFailure {
     Storage(String),
 }
 
+pub(crate) fn is_issue_uri(uri: &str) -> bool {
+    uri.strip_prefix("cairn://p/").is_some_and(|tail| {
+        let mut parts = tail.split('/');
+        parts.next().is_some()
+            && parts
+                .next()
+                .is_some_and(|number| number.parse::<i32>().is_ok())
+            && parts.next().is_none()
+    })
+}
+
 /// Bring one page into `key`'s space: mark the empty, embed the rest that
 /// have no vector there, persisting each call as it returns.
 async fn settle_page(
@@ -488,20 +536,22 @@ async fn settle_page(
     generation: u64,
     key: &VectorKey,
     targets: Vec<ResourceTarget>,
+    live_issues: &HashSet<String>,
+    issue_sender: Option<&super::worker::EmbedSender>,
 ) -> Result<Settled, PageFailure> {
     let db = keeper.db();
     let storage = |error: crate::storage::DbError| PageFailure::Storage(error.to_string());
     let uris: Vec<String> = targets.iter().map(|target| target.uri.clone()).collect();
-    let existing: HashMap<String, (String, i64)> = if uris.is_empty() {
+    let existing: HashMap<String, (String, i64, Option<String>)> = if uris.is_empty() {
         HashMap::new()
     } else {
         let (placeholders, values) = in_list(&uris);
         db.query_all(
             format!(
-                "SELECT uri, model, dims FROM resource_embeddings WHERE uri IN ({placeholders})"
+                "SELECT uri, model, dims, text_hash FROM resource_embeddings WHERE uri IN ({placeholders})"
             ),
             values,
-            |row| Ok((row.text(0)?, (row.text(1)?, row.i64(2)?))),
+            |row| Ok((row.text(0)?, (row.text(1)?, row.i64(2)?, row.opt_text(3)?))),
         )
         .await
         .map_err(storage)?
@@ -514,7 +564,7 @@ async fn settle_page(
     for target in targets {
         let row = existing.get(&target.uri);
         if target.text.trim().is_empty() {
-            if row.is_none_or(|(_, dims)| *dims != 0) {
+            if row.is_none_or(|(_, dims, _)| *dims != 0) {
                 queries::upsert_resource_embedding_async(db, &target.uri, &[], &key.model, 0)
                     .await
                     .map_err(storage)?;
@@ -522,14 +572,33 @@ async fn settle_page(
             continue;
         }
         settled.eligible += 1;
-        let in_space = row.is_some_and(|(model, dims)| {
+        // Inactive issue vectors remain usable; only live work spends provider
+        // capacity refreshing an existing vector's source hash. Missing vectors
+        // in this space are still populated for the entire corpus.
+        let in_space = row.is_some_and(|(model, dims, text_hash)| {
             *model == key.model
                 && *dims > 0
                 && key.dims.is_none_or(|width| i64::from(width) == *dims)
+                && (!is_issue_uri(&target.uri)
+                    || !live_issues.contains(&target.uri)
+                    || text_hash.as_deref()
+                        == Some(queries::resource_text_hash(&target.text).as_str()))
         });
         if in_space {
             settled.embedded += 1;
+        } else if let Some(sender) = issue_sender.filter(|_| is_issue_uri(&target.uri)) {
+            sender
+                .send(super::worker::EmbedJob::resource(&target.uri, target.text))
+                .map_err(|error| PageFailure::Storage(error.to_string()))?;
+            settled.pending = true;
         } else {
+            // Direct issue embedding is only available to isolated text/sweep tests.
+            #[cfg(not(test))]
+            if is_issue_uri(&target.uri) {
+                return Err(PageFailure::Storage(
+                    "issue embedding worker unavailable".into(),
+                ));
+            }
             missing.push(target);
         }
     }
@@ -543,12 +612,13 @@ async fn settle_page(
         {
             Ok(embedded) => {
                 for (target, embedding) in chunk.iter().zip(embedded.vectors.iter()) {
-                    queries::upsert_resource_embedding_async(
+                    queries::upsert_resource_embedding_for_text_async(
                         db,
                         &target.uri,
                         &vector::to_bytes(embedding),
                         &embedded.model,
                         embedded.dims as i32,
+                        &target.text,
                     )
                     .await
                     .map_err(storage)?;
@@ -680,7 +750,18 @@ impl ResourceSweep {
             }
         };
 
-        match settle_page(&self.keeper, generation, &key, targets).await {
+        let issue_sender = self.source.issue_sender();
+        match settle_page(
+            &self.keeper,
+            generation,
+            &key,
+            targets,
+            &walk.live_issues,
+            issue_sender.as_ref(),
+        )
+        .await
+        {
+            Ok(settled) if settled.pending => Step::Wait(BACKLOG_PAUSE_SECS),
             Ok(settled) => {
                 walk.advance(taken);
                 walk.tally.eligible += settled.eligible;
@@ -749,6 +830,7 @@ pub fn spawn_resource_sweep(
 mod tests {
     use super::*;
     use crate::embeddings::embedder::stub::StubEmbed;
+    use crate::embeddings::embedder::Embed;
     use crate::embeddings::space::tests::{count, keeper};
 
     struct Fixed {
@@ -758,6 +840,9 @@ mod tests {
 
     #[async_trait]
     impl ResourceSource for Fixed {
+        fn issue_sender(&self) -> Option<super::super::worker::EmbedSender> {
+            None
+        }
         async fn corpus_dbs(&self) -> Vec<Arc<LocalDb>> {
             self.dbs.clone()
         }
@@ -776,7 +861,7 @@ mod tests {
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
                VALUES ('project-1', 'default', 'Project', 'prj', '/tmp/prj', 1, 1);
              INSERT INTO issues (id, project_id, number, title, status, created_at, updated_at)
-               VALUES ('issue-main', 'project-1', 42, 'Main', 'active', 1, 1);
+               VALUES ('issue-main', 'project-1', 42, '', 'active', 1, 1);
              INSERT INTO issues (id, project_id, number, title, status, description, created_at, updated_at)
                VALUES ('i1', 'project-1', 1, 'One', 'active', 'one', 100, 100),
                       ('i2', 'project-1', 2, 'Two', 'active', 'two', 200, 200),
@@ -840,8 +925,12 @@ mod tests {
         let sent: Vec<Vec<String>> = stub.calls().into_iter().map(|call| call.texts).collect();
         assert_eq!(
             sent,
-            [vec!["three", "two", "one"], vec!["new"], vec!["skill desc"],]
-                .map(|texts| texts.into_iter().map(str::to_string).collect::<Vec<_>>()),
+            [
+                vec!["Three\nthree", "Two\ntwo", "One\none"],
+                vec!["new"],
+                vec!["skill desc"],
+            ]
+            .map(|texts| texts.into_iter().map(str::to_string).collect::<Vec<_>>()),
             "newest first within a kind; only the plan's latest version"
         );
         assert!(stub
@@ -866,6 +955,7 @@ mod tests {
             ("cairn://p/prj/1".to_string(), "m".to_string(), 4),
             ("cairn://p/prj/2".to_string(), "m".to_string(), 4),
             ("cairn://p/prj/3".to_string(), "m".to_string(), 4),
+            ("cairn://p/prj/42".to_string(), "m".to_string(), 0),
             (format!("{HOME}/plan"), "m".to_string(), 4),
             (format!("{HOME}/return"), "m".to_string(), 0),
             ("cairn://skills/s1".to_string(), "m".to_string(), 4),
@@ -990,7 +1080,7 @@ mod tests {
             .collect();
         assert_eq!(
             sent,
-            ["three", "two", "new"],
+            ["Three\nthree", "Two\ntwo", "new"],
             "no pre-boundary issue, no skill"
         );
         assert_eq!(
@@ -1005,7 +1095,7 @@ mod tests {
             .iter()
             .flat_map(|call| call.texts.clone())
             .collect();
-        assert_eq!(widened, ["one", "skill desc"]);
+        assert_eq!(widened, ["One\none", "skill desc"]);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1148,6 +1238,517 @@ mod tests {
             )),
             "no table seek and no sort: {program:#?}"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn issue_documents_scrub_secrets_without_shortening_the_description() {
+        let db = corpus("resources-issue-text.db").await;
+        let stub = Arc::new(StubEmbed::new("m", 4));
+        let (_sweep, keeper) = sweep_over(db, stub.clone());
+        keeper.reconcile(Trigger::Startup).await.unwrap();
+        let description = format!(
+            "{}\nAuthorization: Bearer abcdefghijklmnop\nend",
+            "x".repeat(5000)
+        );
+        let text = issue_embed_text("The title", Some(&description));
+        let key = VectorKey {
+            model: "m".into(),
+            dims: Some(4),
+        };
+        settle_page(
+            &keeper,
+            keeper.generation(),
+            &key,
+            vec![ResourceTarget {
+                uri: "cairn://p/prj/1".into(),
+                text: text.clone(),
+            }],
+            &HashSet::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        let calls = stub.calls();
+        assert_eq!(calls[0].texts, [text]);
+        let sent = &calls[0].texts[0];
+        assert!(sent.starts_with(&format!("The title\n{}", "x".repeat(5000))));
+        assert!(sent.ends_with("\nend"));
+        assert!(!sent.contains("abcdefghijklmnop"));
+        assert_eq!(issue_embed_text("Title only", None), "Title only\n");
+    }
+
+    /// Hold the provider open while a second reader looks at the stored row.
+    struct HeldEmbed {
+        stub: StubEmbed,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl Embed for HeldEmbed {
+        async fn embed(
+            &self,
+            corpus: Corpus,
+            purpose: Purpose,
+            texts: Vec<String>,
+        ) -> Result<super::super::embedder::Embedded, EmbedFailure> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            self.stub.embed(corpus, purpose, texts).await
+        }
+        fn active(&self, corpus: Corpus) -> Option<VectorKey> {
+            self.stub.active(corpus)
+        }
+        fn space(&self) -> Option<super::super::embedder::EmbedSpace> {
+            self.stub.space()
+        }
+        fn ready(&self) -> bool {
+            self.stub.ready()
+        }
+        fn health(&self) -> super::super::embedder::EmbedHealth {
+            self.stub.health()
+        }
+        fn reset_health(&self) {
+            self.stub.reset_health();
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stale_issue_vectors_remain_readable_in_flight_and_after_failure() {
+        let db = corpus("resources-safe-backfill.db").await;
+        let stub = StubEmbed::new("m", 2)
+            .with_vectors(HashMap::from([("Title\nnew".into(), vec![0.0, 1.0])]));
+        stub.script(vec![Some(EmbedFailure::Failed("offline".into())), None]);
+        let held = Arc::new(HeldEmbed {
+            stub,
+            entered: Default::default(),
+            release: Default::default(),
+        });
+        let keeper = SpaceKeeper::new(
+            db.clone(),
+            held.clone(),
+            Arc::new(std::sync::Mutex::new(None)),
+        );
+        keeper.reconcile(Trigger::Startup).await.unwrap();
+        let uri = "cairn://p/prj/1";
+        let old = vector::to_bytes(&[1.0, 0.0]);
+        queries::upsert_resource_embedding_async(&db, uri, &old, "m", 2)
+            .await
+            .unwrap();
+        let key = VectorKey {
+            model: "m".into(),
+            dims: Some(2),
+        };
+        let target = ResourceTarget {
+            uri: uri.into(),
+            text: "Title\nnew".into(),
+        };
+        db.execute(
+            "UPDATE executions SET issue_id='i1' WHERE id='exec-main'",
+            (),
+        )
+        .await
+        .unwrap();
+        let mut walk = Walk::new(keeper.generation(), None, vec![db.clone()]);
+        walk.targets(&db, Kind::Issues, &["i1".into()])
+            .await
+            .unwrap();
+        let live_issues = walk.live_issues;
+        assert!(live_issues.contains(uri));
+        for fail in [true, false] {
+            let work = settle_page(
+                &keeper,
+                keeper.generation(),
+                &key,
+                vec![target.clone()],
+                &live_issues,
+                None,
+            );
+            let reader = async {
+                held.entered.notified().await;
+                let row = queries::get_resource_embedding_async(&db, uri)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(row.embedding, old);
+                assert_eq!(row.text_hash, None);
+                held.release.notify_one();
+            };
+            let (result, ()) = tokio::join!(work, reader);
+            let row = queries::get_resource_embedding_async(&db, uri)
+                .await
+                .unwrap()
+                .unwrap();
+            if fail {
+                assert_eq!(result, Err(PageFailure::Gate));
+                assert_eq!(row.embedding, old);
+                assert_eq!(row.text_hash, None);
+            } else {
+                assert_eq!(result.unwrap().sent, 1);
+                assert_eq!(row.embedding, vector::to_bytes(&[0.0, 1.0]));
+                assert_eq!(
+                    row.text_hash,
+                    Some(queries::resource_text_hash(&target.text))
+                );
+            }
+        }
+        // Fresh source hashes skip provider calls. A changed title invalidates it.
+        assert_eq!(
+            settle_page(
+                &keeper,
+                keeper.generation(),
+                &key,
+                vec![target.clone()],
+                &live_issues,
+                None
+            )
+            .await
+            .unwrap()
+            .sent,
+            0
+        );
+        let changed = ResourceTarget {
+            text: "Renamed\nnew".into(),
+            ..target
+        };
+        let (result, ()) = tokio::join!(
+            settle_page(
+                &keeper,
+                keeper.generation(),
+                &key,
+                vec![changed],
+                &live_issues,
+                None
+            ),
+            async {
+                held.entered.notified().await;
+                held.release.notify_one();
+            }
+        );
+        assert_eq!(result.unwrap().sent, 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn inactive_stale_vectors_stay_but_missing_or_wrong_space_vectors_are_filled() {
+        let db = corpus("resources-inactive-backfill.db").await;
+        let stub = Arc::new(StubEmbed::new("m", 2));
+        let (_, keeper) = sweep_over(db.clone(), stub.clone());
+        keeper.reconcile(Trigger::Startup).await.unwrap();
+        // Running is not enough: superseded, withdrawn and resolved work is not live.
+        db.execute_script(
+            "INSERT INTO executions(id,recipe_id,issue_id,status,lifecycle,started_at,seq)
+             VALUES ('superseded','recipe','i1','running','superseded',1,1),
+                    ('withdrawn','recipe','i2','paused','withdrawn',1,1),
+                    ('resolved','recipe','i3','running','canonical',1,1);
+             UPDATE issues SET done_at=1 WHERE id='i3';",
+        )
+        .await
+        .unwrap();
+        let mut walk = Walk::new(keeper.generation(), None, vec![db.clone()]);
+        let targets = walk
+            .targets(&db, Kind::Issues, &["i1".into(), "i2".into(), "i3".into()])
+            .await
+            .unwrap();
+        assert!(walk.live_issues.is_empty());
+        let old = vector::to_bytes(&[1.0, 0.0]);
+        let key = VectorKey {
+            model: "m".into(),
+            dims: Some(2),
+        };
+        // Null and mismatched hashes both remain unchanged on inactive issues.
+        for (index, target) in targets.iter().enumerate() {
+            if index == 0 {
+                queries::upsert_resource_embedding_async(&db, &target.uri, &old, "m", 2)
+                    .await
+                    .unwrap();
+            } else {
+                queries::upsert_resource_embedding_for_text_async(
+                    &db,
+                    &target.uri,
+                    &old,
+                    "m",
+                    2,
+                    "old text",
+                )
+                .await
+                .unwrap();
+            }
+        }
+        let settled = settle_page(
+            &keeper,
+            keeper.generation(),
+            &key,
+            targets.clone(),
+            &walk.live_issues,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(settled.sent, 0);
+        assert_eq!(settled.embedded, 3);
+        assert!(stub.calls().is_empty());
+        for (index, target) in targets.iter().enumerate() {
+            let row = queries::get_resource_embedding_async(&db, &target.uri)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.embedding, old);
+            assert_eq!(
+                row.text_hash,
+                if index == 0 {
+                    None
+                } else {
+                    Some(queries::resource_text_hash("old text"))
+                }
+            );
+        }
+        // All these cases still require a vector, regardless of issue liveness.
+        for (number, existing) in [
+            (101, None),
+            (102, Some(("old-model", 2))),
+            (103, Some(("m", 3))),
+            (104, Some(("m", 0))),
+        ] {
+            let uri = format!("cairn://p/prj/{number}");
+            if let Some((model, dims)) = existing {
+                queries::upsert_resource_embedding_async(
+                    &db,
+                    &uri,
+                    &vector::to_bytes(&vec![0.0; dims as usize]),
+                    model,
+                    dims,
+                )
+                .await
+                .unwrap();
+            }
+            let text = format!("Title {number}\nfull description");
+            let settled = settle_page(
+                &keeper,
+                keeper.generation(),
+                &key,
+                vec![ResourceTarget {
+                    uri: uri.clone(),
+                    text: text.clone(),
+                }],
+                &HashSet::new(),
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(settled.sent, 1);
+            let row = queries::get_resource_embedding_async(&db, &uri)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.model, "m");
+            assert_eq!(row.dims, 2);
+            assert_eq!(row.text_hash, Some(queries::resource_text_hash(&text)));
+        }
+        assert_eq!(stub.calls().len(), 4);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn canonical_worker_coalesces_sweep_and_explicit_requests_beyond_reader_deadlines() {
+        use crate::embeddings::worker::{spawn_embed_worker, EmbedJob, EmbedSender};
+        let db = corpus("resources-canonical-worker.db").await;
+        let held = Arc::new(HeldEmbed {
+            stub: StubEmbed::new("m", 2),
+            entered: Default::default(),
+            release: Default::default(),
+        });
+        let keeper = SpaceKeeper::new(
+            db.clone(),
+            held.clone(),
+            Arc::new(std::sync::Mutex::new(None)),
+        );
+        keeper.reconcile(Trigger::Startup).await.unwrap();
+        let index = Arc::new(
+            crate::storage::SearchIndex::open_or_create(tempfile::tempdir().unwrap().keep())
+                .unwrap(),
+        );
+        let dbs = Arc::new(crate::db::DbState::new(db.clone(), index));
+        let emitter: Arc<dyn crate::services::EventEmitter> =
+            Arc::new(crate::services::testing::CapturingEmitter::new());
+        let (sender, rx) = EmbedSender::channel();
+        spawn_embed_worker(rx, held.clone(), dbs, None, emitter);
+        let target = ResourceTarget {
+            uri: "cairn://p/prj/1".into(),
+            text: issue_embed_text("One", Some("one")),
+        };
+        let key = VectorKey {
+            model: "m".into(),
+            dims: Some(2),
+        };
+        let live = HashSet::from([target.uri.clone()]);
+        sender
+            .send(EmbedJob::resource(&target.uri, target.text.clone()))
+            .unwrap();
+        held.entered.notified().await;
+        // A timed-out reader does not cancel the worker's request.
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        for _ in 0..4 {
+            let settled = settle_page(
+                &keeper,
+                keeper.generation(),
+                &key,
+                vec![target.clone()],
+                &live,
+                Some(&sender),
+            )
+            .await
+            .unwrap();
+            assert!(settled.pending);
+            sender
+                .send(EmbedJob::resource(&target.uri, target.text.clone()))
+                .unwrap();
+            tokio::time::advance(Duration::from_secs(5)).await;
+        }
+        assert!(started.elapsed() >= Duration::from_secs(20));
+        tokio::time::resume();
+        held.release.notify_one();
+        for _ in 0..1000 {
+            if queries::get_resource_embedding_async(&db, &target.uri)
+                .await
+                .unwrap()
+                .is_some_and(|row| row.text_hash == Some(queries::resource_text_hash(&target.text)))
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(held.stub.calls().len(), 1);
+        assert!(
+            !settle_page(
+                &keeper,
+                keeper.generation(),
+                &key,
+                vec![target.clone()],
+                &live,
+                Some(&sender)
+            )
+            .await
+            .unwrap()
+            .pending
+        );
+
+        // An edit queued while the old call is held prevents its stale write.
+        db.execute(
+            "UPDATE issues SET title='Old',description='edit' WHERE id='i1'",
+            (),
+        )
+        .await
+        .unwrap();
+        let old = ResourceTarget {
+            text: issue_embed_text("Old", Some("edit")),
+            ..target.clone()
+        };
+        sender
+            .send(EmbedJob::resource(&old.uri, old.text.clone()))
+            .unwrap();
+        held.entered.notified().await;
+        db.execute(
+            "UPDATE issues SET title='New',description='edit' WHERE id='i1'",
+            (),
+        )
+        .await
+        .unwrap();
+        sender
+            .send(EmbedJob::resource(
+                &target.uri,
+                issue_embed_text("New", Some("edit")),
+            ))
+            .unwrap();
+        // A stale sweep snapshot arriving after B must not suppress B.
+        sender
+            .send(EmbedJob::resource(&old.uri, old.text.clone()))
+            .unwrap();
+        held.release.notify_one();
+        held.entered.notified().await;
+        let row = queries::get_resource_embedding_async(&db, &target.uri)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.text_hash,
+            Some(queries::resource_text_hash(&target.text))
+        );
+        held.release.notify_one();
+        for _ in 0..1000 {
+            if queries::get_resource_embedding_async(&db, &target.uri)
+                .await
+                .unwrap()
+                .is_some_and(|row| {
+                    row.text_hash
+                        == Some(queries::resource_text_hash(&issue_embed_text(
+                            "New",
+                            Some("edit"),
+                        )))
+                })
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let row = queries::get_resource_embedding_async(&db, &target.uri)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.text_hash,
+            Some(queries::resource_text_hash(&issue_embed_text(
+                "New",
+                Some("edit")
+            )))
+        );
+        assert_eq!(held.stub.calls().len(), 3);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn issue_backfill_pages_live_then_open_then_resolved_including_title_only() {
+        let db = corpus("resources-backfill-priority.db").await;
+        db.execute("UPDATE issues SET status='done' WHERE id='i3'", ())
+            .await
+            .unwrap();
+        db.execute("UPDATE issues SET description=NULL WHERE id='i2'", ())
+            .await
+            .unwrap();
+        // More than a page of open issues: the old live issue must still lead.
+        for n in 0..PAGE {
+            db.execute("INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at) VALUES (?1,'project-1',?2,'Open','active',1000,1000)", params![format!("extra-{n}"), n as i64 + 100]).await.unwrap();
+        }
+        db.execute_script(
+            "INSERT INTO executions(id,recipe_id,issue_id,status,started_at,seq)
+             VALUES ('held-two','recipe','i2','held',1,1);
+             INSERT INTO execution_gates(id,execution_id,seq,predicate_json,created_at)
+             VALUES ('two-gate','held-two',0,'{}',1);",
+        )
+        .await
+        .unwrap();
+        let source = Fixed {
+            dbs: vec![db.clone()],
+            skills: vec![],
+        };
+        let mut walk = Walk::new(0, None, vec![db]);
+        let (first, taken) = walk.page(&source).await.unwrap().unwrap();
+        assert_eq!(taken, PAGE);
+        assert_eq!(first.len(), PAGE);
+        assert_eq!(first[0].uri, "cairn://p/prj/2");
+        assert_eq!(first[1].uri, "cairn://p/prj/42");
+        assert_eq!(
+            walk.live_issues,
+            HashSet::from([
+                "cairn://p/prj/2".to_string(),
+                "cairn://p/prj/42".to_string()
+            ])
+        );
+        walk.advance(taken);
+        let (second, _) = walk.page(&source).await.unwrap().unwrap();
+        assert_eq!(second.last().unwrap().uri, "cairn://p/prj/3");
+        assert!(walk.live_issues.is_empty());
+        assert!(first
+            .iter()
+            .any(|t| t.uri == "cairn://p/prj/2" && t.text == "Two\n"));
     }
 
     #[test]

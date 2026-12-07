@@ -222,6 +222,10 @@ impl crate::embeddings::resources::ResourceSource for Orchestrator {
         self.db.all_dbs().await
     }
 
+    fn issue_sender(&self) -> Option<crate::embeddings::worker::EmbedSender> {
+        self.embed_tx.lock().ok()?.clone()
+    }
+
     fn skills(&self) -> Vec<crate::embeddings::resources::ResourceTarget> {
         crate::config::skills::list_skills(&LibraryRoots::workspace(&self.config_dir))
             .unwrap_or_default()
@@ -311,7 +315,20 @@ impl Orchestrator {
             || self.account_manager.get_jwt().ok().flatten().is_some()
     }
 
-    /// Embed `issue`'s description for recall, as the agent `write` path does
+    #[cfg(test)]
+    pub(crate) fn start_test_embed_worker(&self, embedder: Arc<dyn Embed>) {
+        let (tx, rx) = crate::embeddings::worker::EmbedSender::channel();
+        *self.embed_tx.lock().unwrap() = Some(tx);
+        crate::embeddings::spawn_embed_worker(
+            rx,
+            embedder,
+            self.db.clone(),
+            None,
+            self.services.emitter.clone(),
+        );
+    }
+
+    /// Embed `issue`'s sanitized title and full description for recall, as the agent `write` path does
     /// when it creates or patches one. `db` is the database that owns it.
     pub async fn enqueue_issue_embed(
         &self,
@@ -328,7 +345,10 @@ impl Orchestrator {
         match key {
             Ok(Some(key)) => self.enqueue_resource_embed(
                 &cairn_uri::build_issue_uri(&key, issue.number),
-                crate::embeddings::resources::issue_embed_text(Some(&issue.description)),
+                crate::embeddings::resources::issue_embed_text(
+                    &issue.title,
+                    Some(&issue.description),
+                ),
             ),
             Ok(None) => {}
             Err(error) => log::warn!(

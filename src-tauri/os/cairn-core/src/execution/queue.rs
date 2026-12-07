@@ -899,6 +899,21 @@ pub async fn read(orch: &Orchestrator) -> Result<QueueState, String> {
     Ok(under_lock(orch, "read", |_| Ok(())).await?.state)
 }
 
+/// A premise effect revalidates the seated set under the same authority as
+/// placement. Keep this guard only through recording local obligations, never
+/// through model work or an announcement.
+pub(in crate::execution) async fn placement_boundary(
+    orch: &Orchestrator,
+) -> Result<(tokio::sync::MutexGuard<'static, ()>, QueueState), String> {
+    let guard = QUEUE_LOCK.lock().await;
+    let stored = stored_rows(&orch.db.local)
+        .await
+        .map_err(|error| error.to_string())?;
+    let (facts, _, _) = execution_facts(orch, &stored).await?;
+    let state = decide(&stored, &facts, cap(orch));
+    Ok((guard, state))
+}
+
 /// Apply an authenticated explicit queue act and its protection under queue authority.
 pub async fn apply_override(
     orch: &Orchestrator,
@@ -1504,7 +1519,13 @@ async fn apply_placement_at_boundary(
                         "{}: {}.", super::placement::context::sanitize(&text.title), item.state(None))));
                 }
                 let changes = items.values().filter_map(|value| value.as_str()).collect::<Vec<_>>().join(" ");
-                let summary=serde_json::json!({"text":changes,"items":items}).to_string();
+                let mut notes_rows = conn.query("SELECT json_extract(payload,'$.queue_notes') FROM queue_placement_jobs WHERE id=?1", params![carrier.as_str()]).await?;
+                let notes: Vec<serde_json::Value> = notes_rows.next().await?.map(|row| row.opt_text(0)).transpose()?.flatten()
+                    .and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+                drop(notes_rows);
+                let mut summary=serde_json::json!({"text":changes,"items":items});
+                summary["text"] = serde_json::Value::String(super::placement::passive::summary_text(&summary, &notes));
+                let summary = summary.to_string();
                 conn.execute(
                     "INSERT INTO queue_placement_jobs
                      (id,project_id,owner_key,kind,state,context_version,summary_generation,created_at,updated_at,payload)

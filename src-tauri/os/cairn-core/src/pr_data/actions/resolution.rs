@@ -1646,6 +1646,17 @@ async fn resolve_pr_node_in_context(
         }
 
         if claimed && matches!(resolution, PrNodeResolution::Merge) {
+            if let Err(error) = crate::execution::placement::overlap::enqueue_premise(
+                orch,
+                &mr_id,
+                &merge_context.project_id,
+            )
+            .await
+            {
+                // The claim precedes this independent runner-local obligation;
+                // startup catch-up repairs the gap between these writes.
+                log::warn!("merge premise enqueue: {error}");
+            }
             // The base-advance follow-up (importing origin's default, base checks,
             // service and code-map notices, re-pointing children of the merged
             // branch) touches no sibling branch and has no bearing on whether THIS
@@ -3327,6 +3338,106 @@ mod tests {
     /// Cairn merge does: the row, its merge commit, the issue, and the `pr`
     /// node's blocked action run. The observation is journaled once, and seeing
     /// it again changes nothing.
+    #[tokio::test(flavor = "current_thread")]
+    async fn premise_jobs_follow_claimed_merge_paths_only() {
+        for path in ["local", "observed", "recovery", "close"] {
+            let db = migrated_db().await;
+            seed_pr_node_merge_request_for_artifact_job(&db).await;
+            let orch = test_orchestrator(db, MockGitClient::new());
+            match path {
+                "local" => {
+                    resolve_pr_node(&orch, "builder-job", PrNodeResolution::Merge, None, None)
+                        .await
+                        .unwrap();
+                }
+                "observed" => {
+                    assert!(resolve_observed_pr_node(
+                        &orch,
+                        "builder-job",
+                        PrNodeResolution::Merge,
+                        Landed::default(),
+                        None
+                    )
+                    .await
+                    .unwrap());
+                }
+                "recovery" => {
+                    resolve_recovered_landing(
+                        &orch,
+                        "builder-job",
+                        "mr-pr-node",
+                        Some(0),
+                        PrResolutionAttribution::operator_ui(),
+                        Landed::default(),
+                    )
+                    .await
+                    .unwrap();
+                }
+                "close" => {
+                    resolve_pr_node(&orch, "builder-job", PrNodeResolution::Close, None, None)
+                        .await
+                        .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let expected = i64::from(path != "close");
+            assert_eq!(orch.db.local.query_opt_i64("SELECT count(*) FROM queue_placement_jobs WHERE kind='premise' AND id='premise:mr-pr-node'", ()).await.unwrap(), Some(expected), "{path}");
+            for _ in 0..2 {
+                resolve_recorded_pr_node(
+                    &orch,
+                    "builder-job",
+                    if path == "close" {
+                        PrNodeResolution::Close
+                    } else {
+                        PrNodeResolution::Merge
+                    },
+                )
+                .await
+                .unwrap();
+            }
+            assert_eq!(
+                orch.db
+                    .local
+                    .query_opt_i64(
+                        "SELECT count(*) FROM queue_placement_jobs WHERE kind='premise'",
+                        ()
+                    )
+                    .await
+                    .unwrap(),
+                Some(expected),
+                "{path}: Recorded retries cannot duplicate"
+            );
+            orch.db
+                .local
+                .execute("DELETE FROM queue_placement_jobs WHERE kind='premise'", ())
+                .await
+                .unwrap();
+            resolve_recorded_pr_node(
+                &orch,
+                "builder-job",
+                if path == "close" {
+                    PrNodeResolution::Close
+                } else {
+                    PrNodeResolution::Merge
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                orch.db
+                    .local
+                    .query_opt_i64(
+                        "SELECT count(*) FROM queue_placement_jobs WHERE kind='premise'",
+                        ()
+                    )
+                    .await
+                    .unwrap(),
+                Some(0),
+                "{path}: Recorded cannot create a missing obligation"
+            );
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn an_observed_merge_resolves_the_row_and_the_pr_node_once() {
         let db = migrated_db().await;

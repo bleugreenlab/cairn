@@ -1324,6 +1324,19 @@ impl Eviction {
     async fn page(self, db: &LocalDb, now: i64, cursor: &mut Cursor) -> DbResult<Page> {
         if self == Eviction::QueueEvidence {
             let started = Instant::now();
+            if !cursor.gated_evidence.finished() {
+                let rows =
+                    super::queue_evidence::retire_gated_page(db, now, &mut cursor.gated_evidence)
+                        .await?;
+                return Ok(Page {
+                    rows,
+                    bytes: 0,
+                    select: Duration::ZERO,
+                    write: started.elapsed(),
+                    // A page that retained every row still advanced its keyset.
+                    done: false,
+                });
+            }
             let rows = super::queue_evidence::maintain_page(
                 db,
                 now,
@@ -1690,6 +1703,7 @@ async fn evict_observation(conn: &TrackedConnection, rowid: i64, id: &str) -> Db
 /// Where a rule's walk stands within one pass.
 #[derive(Debug, Default)]
 struct Cursor {
+    gated_evidence: super::queue_evidence::GatedEvidenceWalk,
     check_retention: CheckRetentionWalk,
     rowid: i64,
     /// Arc chains: the job being trimmed, its newest version, and the last
@@ -3005,6 +3019,8 @@ struct FoldCost {
 /// zero. `MAX_WINDOW_GROWTH` and `MAX_PAGES_PER_FOLD` are what bound that.
 #[derive(Debug, Default)]
 pub struct EvictorState {
+    /// Retirement keyset survives budget stops; reset after archival catches up.
+    gated_evidence: super::queue_evidence::GatedEvidenceWalk,
     /// Fold work per deleted page above the floor, per rule.
     costs: HashMap<Eviction, FoldCost>,
     /// The work of the last [`FLOOR_SAMPLES`] measured folds, in milliseconds.
@@ -3415,6 +3431,11 @@ pub async fn run_rules(
             notes: Vec::new(),
         };
         let mut cursor = Cursor {
+            gated_evidence: if eviction == Eviction::QueueEvidence {
+                state.gated_evidence.clone()
+            } else {
+                super::queue_evidence::GatedEvidenceWalk::default()
+            },
             history_window_secs: state.history_window_secs(),
             ..Cursor::default()
         };
@@ -3446,6 +3467,13 @@ pub async fn run_rules(
             }
             match eviction.page(db, now, &mut cursor).await {
                 Ok(page) => {
+                    if eviction == Eviction::QueueEvidence {
+                        state.gated_evidence = if page.done {
+                            super::queue_evidence::GatedEvidenceWalk::default()
+                        } else {
+                            cursor.gated_evidence.clone()
+                        };
+                    }
                     rule.select_ms.push(page.select.as_millis() as u64);
                     if page.rows > 0 {
                         state.deleted_page(eviction);

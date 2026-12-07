@@ -19,8 +19,8 @@ use std::{
 };
 
 const SLICE: Duration = Duration::from_secs(5);
-const MAX_COMPARISONS: usize = 32;
-fn permits() -> &'static Arc<tokio::sync::Semaphore> {
+pub(super) const MAX_COMPARISONS: usize = 32;
+pub(super) fn permits() -> &'static Arc<tokio::sync::Semaphore> {
     static PERMITS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
     PERMITS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
 }
@@ -130,7 +130,11 @@ pub async fn enrich(
     )
     .await
 }
-async fn run_job(orch: &Orchestrator, id: &str, deadline: Deadline) -> Result<(), String> {
+pub(super) async fn run_job(
+    orch: &Orchestrator,
+    id: &str,
+    deadline: Deadline,
+) -> Result<(), String> {
     if deadline.expired() {
         return Ok(());
     }
@@ -142,17 +146,31 @@ async fn run_job(orch: &Orchestrator, id: &str, deadline: Deadline) -> Result<()
         return Ok(());
     };
     let slice_deadline = deadline.earlier(Instant::now() + SLICE);
-    let result = match slice_deadline
-        .timeout(work(orch, &lease, slice_deadline.clone()))
-        .await
-    {
+    let work = async {
+        match lease.kind.as_str() {
+            "insertion" | "rescore" => work(orch, &lease, slice_deadline.clone()).await,
+            "overlap" | "premise" => {
+                super::overlap::work(orch, &lease, slice_deadline.clone()).await
+            }
+            other => Err(format!("Unknown queue placement job kind: {other}")),
+        }
+    };
+    let result = match slice_deadline.timeout(work).await {
         Ok(result) => result,
         Err(_) => {
             let progress=orch.db.local.query_opt(
                 "SELECT progress FROM queue_placement_jobs WHERE id=?1 AND lease_owner=?2 AND lease_generation=?3",
                 params![lease.id.as_str(),lease.holder.as_str(),lease.lease_generation],|r|r.text(0)
             ).await.map_err(|e|e.to_string())?.unwrap_or_else(||lease.progress.clone());
-            Ok((false, progress, false))
+            let overlap = matches!(lease.kind.as_str(), "overlap" | "premise");
+            if overlap {
+                orch.db.local.execute(
+                    "UPDATE queue_placement_jobs SET payload=json_set(payload,'$.incomplete_reason','deadline')
+                     WHERE id=?1 AND lease_owner=?2 AND lease_generation=?3 AND generation=?4",
+                    params![lease.id.as_str(),lease.holder.as_str(),lease.lease_generation,lease.generation],
+                ).await.map_err(|e|e.to_string())?;
+            }
+            Ok((false, progress, overlap))
         }
     };
     match result {
@@ -385,7 +403,7 @@ async fn persist_evidence(
     }).await.map_err(|e|e.to_string())
 }
 
-async fn persist_accounting(
+pub(super) async fn persist_accounting(
     db: &LocalDb,
     lease: &Lease,
     id: &str,
@@ -558,6 +576,12 @@ pub(super) async fn reconcile_contexts(orch: &Orchestrator) -> Result<(), String
 
 /// The gate loop invokes this after settle, at startup and every cadence.
 pub async fn sweep(orch: &Orchestrator) -> Result<(), String> {
+    if let Err(error) = super::overlap::catch_up_premises(orch).await {
+        log::warn!("merge premise catch-up deferred: {error}");
+    }
+    if let Err(error) = super::overlap::reconcile_notes(orch).await {
+        log::warn!("overlap note reconciliation deferred: {error}");
+    }
     super::passive::publish_pending_summaries(orch).await?;
     reconcile_contexts(orch).await?;
     for id in store::due(&orch.db.local, orch.services.clock.now(), 8)
