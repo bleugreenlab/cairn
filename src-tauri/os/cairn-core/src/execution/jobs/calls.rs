@@ -2489,7 +2489,7 @@ mod restart_call_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_parked_call_claim_folds_every_trigger_and_its_rerun_claims_what_they_enqueued() {
         use crate::execution::jobs::parked_writes::{
-            hold_the_only_write_slot, until, waiting_from,
+            hold_the_only_write_slot, spawn_write, spawned_writes_waiting, until, waiting_from,
         };
         let (orch, db) = orch_with_db().await;
         seed_call_project(&db).await;
@@ -2510,19 +2510,12 @@ mod restart_call_tests {
             waiting_from(&db, "runtime_admission.rs") == 1
         })
         .await;
-        let enqueue = {
-            let db = db.clone();
-            cairn_common::task::spawn(async move {
-                db.execute(
-                    "UPDATE runtime_admission_requests SET resource_lane='claude-cli' WHERE request_id='call-admission:late'",
-                    (),
-                )
-                .await
-                .unwrap();
-            })
-        };
+        let enqueue = spawn_write(
+            &db,
+            "UPDATE runtime_admission_requests SET resource_lane='claude-cli' WHERE request_id='call-admission:late'",
+        );
         until("the enqueue waits behind the claim", || {
-            db.pooled_writes_waiting() == 2
+            spawned_writes_waiting(&db) == 1 && waiting_from(&db, "runtime_admission.rs") == 1
         })
         .await;
         let triggers: Vec<_> = (0..10)
@@ -2549,7 +2542,7 @@ mod restart_call_tests {
             "cancelled",
             "the rerun claimed the call enqueued mid-pass"
         );
-        assert_eq!(db.pooled_writes_waiting(), 0);
+        assert_eq!(waiting_from(&db, "runtime_admission.rs"), 0);
     }
 
     /// Records, as each call's backend start begins, whether its lease is

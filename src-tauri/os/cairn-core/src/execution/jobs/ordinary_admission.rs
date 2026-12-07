@@ -4638,7 +4638,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_parked_claim_folds_every_trigger_and_its_rerun_leases_what_they_enqueued() {
         use crate::execution::jobs::parked_writes::{
-            hold_the_only_write_slot, until, waiting_from,
+            hold_the_only_write_slot, spawn_write, spawned_writes_waiting, until, waiting_from,
         };
         let (orch, _, snapshot) = lifecycle_fixture("lane-parked-claim.db").await;
         orch.db
@@ -4672,19 +4672,12 @@ mod tests {
             waiting_from(&db, "runtime_admission.rs") == 1
         })
         .await;
-        let enqueue = {
-            let db = db.clone();
-            cairn_common::task::spawn(async move {
-                db.execute(
-                    "UPDATE runtime_admission_requests SET resource_lane='lane' WHERE request_id='req2'",
-                    (),
-                )
-                .await
-                .unwrap();
-            })
-        };
+        let enqueue = spawn_write(
+            &db,
+            "UPDATE runtime_admission_requests SET resource_lane='lane' WHERE request_id='req2'",
+        );
         until("the enqueue waits behind the claim", || {
-            db.pooled_writes_waiting() == 2
+            spawned_writes_waiting(&db) == 1 && waiting_from(&db, "runtime_admission.rs") == 1
         })
         .await;
         let triggers: Vec<_> = (0..10)
@@ -4703,7 +4696,7 @@ mod tests {
             1,
             "ten triggers against a parked claim add no claim beside it"
         );
-        assert_eq!(db.pooled_writes_waiting(), 2);
+        assert_eq!(spawned_writes_waiting(&db), 1, "the enqueue still waits");
 
         release.add_permits(1);
         holder.await.unwrap();
@@ -4712,7 +4705,7 @@ mod tests {
         settle(&orch).await;
         assert_eq!(started(&starts), 1, "the rerun started the enqueued launch");
         assert_eq!(request_state(&orch, "req2").await.0, "active");
-        assert_eq!(db.pooled_writes_waiting(), 0);
+        assert_eq!(waiting_from(&db, "runtime_admission.rs"), 0);
     }
 
     /// A live session's lease that expired while its renewal was parked still
