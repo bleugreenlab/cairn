@@ -654,6 +654,20 @@ pub(crate) fn holds_file_named(root: &Path, name: &str) -> bool {
     })
 }
 
+/// Wait for `done`, which watches a real batch get far enough to leave a mark:
+/// admitted, its cell prepared, its command spawned. How long that takes is
+/// the host's load, not the code's behaviour, so there is no wall-clock bound
+/// here. Race it against the batch's own call, whose answer is how a batch that
+/// fails or settles without starting shows up; one that neither starts nor
+/// answers is nextest's slow-timeout to record.
+pub(crate) async fn until_started(what: &str, mut done: impl FnMut() -> bool) {
+    let since = std::time::Instant::now();
+    while !done() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    eprintln!("{what} after {:?}", since.elapsed());
+}
+
 /// Wait for `done`, which watches effects a background teardown produces.
 pub(crate) async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
     for _ in 0..200 {

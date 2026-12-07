@@ -140,6 +140,9 @@ async fn cancel_batch(node: &Node, request_id: &str) -> String {
 /// A committing batch on [`MACHINE_A`] whose call is dropped once `reached`
 /// says the batch got where the test wants it, so it runs on detached, as
 /// the batch in cairn/7097's specimen did. Returns its detached row.
+///
+/// `reached` carries no deadline of its own: a batch that answers before
+/// reaching the point fails here with its reply, which is the evidence.
 async fn detach_once<F: std::future::Future<Output = ()>>(
     node: &Arc<Node>,
     command: String,
@@ -215,7 +218,7 @@ async fn a_cancel_stops_a_running_batch_but_not_one_already_uploading_its_result
     let item_started = marks.join("prepared-item-started");
     let machines = node.machines.temp.path().to_path_buf();
     let preparing = detach_once(&node, format!("touch {}", item_started.display()), async {
-        eventually("the setup command to start", || {
+        until_started("the setup command started", || {
             holds_file_named(&machines, &setup_started)
         })
         .await;
@@ -264,15 +267,7 @@ async fn a_cancel_stops_a_running_batch_but_not_one_already_uploading_its_result
             "printf partial > partial.txt && touch {} && sleep 600",
             started.display()
         ),
-        async {
-            for _ in 0..2_400 {
-                if started.is_file() {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            panic!("the command never started");
-        },
+        until_started("the command started", || started.is_file()),
     )
     .await;
     cancel_batch(&node, &running.request_id).await;
