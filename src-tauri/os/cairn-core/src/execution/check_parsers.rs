@@ -855,18 +855,15 @@ fn reconcile_nextest_summary(mut parsed: ParsedCheckResult, output: &str) -> Par
     if parsed.parser != "nextest" || parsed.selection != "full" {
         return parsed;
     }
-    let witness = format!("{output}\n{}", parsed.report.as_deref().unwrap_or(""));
-    let Some(summary) = nextest_summary_counts(&witness) else {
-        if strip_ansi(&witness)
+    let report = parsed.report.as_deref().unwrap_or("");
+    let Some(summary) = witnessed_pass_summary(report, output) else {
+        if format!("{output}\n{report}")
             .lines()
-            .any(|line| line.trim_start().starts_with("Summary ["))
+            .any(|line| strip_ansi(line).trim_start().starts_with("Summary ["))
         {
             parsed.complete = false;
             parsed.report = Some(head_chars(
-                &format!(
-                    "nextest Summary witness is ambiguous or unsupported\n{}",
-                    parsed.report.as_deref().unwrap_or("")
-                ),
+                &format!("nextest Summary witness is ambiguous or unsupported\n{report}"),
                 REPORT_CHARS,
             ));
         }
@@ -1804,6 +1801,36 @@ static NEXTEST_SUMMARY_ROW: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^Summary\s+\[[^\]]*\]\s+(\d+)\s+tests?\s+run:\s*(.*)$").unwrap());
 static NEXTEST_SUMMARY_QUALIFIER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\([^)]*\)").unwrap());
+
+/// The runner's own tally for the pass an artifact describes.
+///
+/// The producer leads its report with its pass's Summary line, so that line is
+/// the claim; the lane's output must witness it verbatim as the last Summary it
+/// printed. A lane that widens runs its related pass first, so an earlier,
+/// different Summary is a superseded pass and not a rival witness, while a
+/// report naming an earlier pass, a line the runner never printed, or two lines
+/// at once is not witnessed. A report that names no Summary (an older producer)
+/// needs the output's one unambiguous Summary.
+fn witnessed_pass_summary(report: &str, output: &str) -> Option<NextestSummaryCounts> {
+    let summary_rows = |text: &str| -> Vec<String> {
+        strip_ansi(text)
+            .lines()
+            .map(str::trim)
+            .filter(|line| NEXTEST_SUMMARY_ROW.is_match(line))
+            .map(str::to_string)
+            .collect()
+    };
+    let mut claimed = summary_rows(report);
+    claimed.sort_unstable();
+    claimed.dedup();
+    match claimed.as_slice() {
+        [] => nextest_summary_counts(output),
+        [line] => (summary_rows(output).last() == Some(line))
+            .then(|| nextest_summary_counts(line))
+            .flatten(),
+        _ => None,
+    }
+}
 
 /// One unambiguous Summary witness. The retained report may repeat the same
 /// line in the tail; different summaries belong to different passes and cannot
@@ -2827,6 +2854,105 @@ test result: FAILED. 2 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; 
         });
         assert!(
             parse_check_output("bun run test:rust", &output(&filtered))
+                .unwrap()
+                .complete
+        );
+    }
+
+    /// A full-pass nextest artifact as the rust-tests producer publishes it: its
+    /// report leads with `summary`, the pass's own Summary line.
+    fn nextest_full_artifact(summary: &str, passed: usize, skipped: usize) -> serde_json::Value {
+        let tests: Vec<_> = (0..passed)
+            .map(|i| serde_json::json!({"id": format!("c::c$pass_{i}"), "status": "passed"}))
+            .chain((0..skipped).map(
+                |i| serde_json::json!({"id": format!("c::c$ignored_{i}"), "status": "skipped"}),
+            ))
+            .collect();
+        serde_json::json!({
+            "schemaVersion": 1, "parser": "nextest", "complete": true, "selection": "full",
+            "report": format!(
+                "{summary}\nnextest enumeration: {passed} passed, 0 failed, {skipped} skipped, 0 deferred; 0 filtered skips"
+            ),
+            "tests": tests,
+            "accounting": {
+                "version": 1,
+                "inventory": {"state": "unavailable", "reason": "x"},
+                "passes": [{"pass": "full", "filteredSkips": 0}],
+            },
+        })
+    }
+
+    const AMBIGUOUS_SUMMARY: &str = "nextest Summary witness is ambiguous or unsupported";
+
+    #[test]
+    fn a_lane_that_widens_from_related_to_full_reconciles_against_the_full_pass() {
+        // The shape of a real widened lane: the related pass's Summary, the
+        // runner's widening notice, then the full pass and its own Summary.
+        let full = "Summary [ 351.199s] 17023 tests run: 17023 passed, 23 skipped";
+        let artifact = nextest_full_artifact(full, 17023, 23);
+        let output = format!(
+            "ℹ️  related run (compiles the workspace's test targets once, runs the selection): cargo nextest run\n\
+             ℹ️  \"src/x.rs\" declares tests, but none of its resolved module `x` ran.\n\
+             ℹ️  the selection did not reach the change's own tests — running the full suite.\n\n\
+             stderr:\n\
+             \x1b[1;32m     Summary\x1b[0m [   2.971s] 176 tests run: 176 passed, 505 skipped\n\
+             …\n\
+             \x20       PASS [   0.562s] (17023/17023) cairn-workflow::dependencies workflow_runtime\n\
+             ────────────\n\
+             \x20    Summary [ 351.199s] 17023 tests run: 17023 passed, 23 skipped\n\
+             {RESULT_ARTIFACT_JSON_MARKER}{artifact}\n"
+        );
+        let parsed = parse_check_output("bun run test:rust", &output).unwrap();
+        assert!(parsed.complete, "{:?}", parsed.report);
+        assert_eq!(
+            (parsed.passed, parsed.failed, parsed.skipped),
+            (17023, 0, 23)
+        );
+        assert!(!parsed.report.unwrap().contains(AMBIGUOUS_SUMMARY));
+    }
+
+    #[test]
+    fn a_report_summary_the_lane_never_printed_last_is_not_witnessed() {
+        let related = "Summary [ 1s] 1 test run: 1 passed, 4 skipped";
+        let printed = "Summary [ 2s] 3 tests run: 2 passed, 1 failed, 0 skipped";
+        let fabricated = "Summary [ 2s] 3 tests run: 3 passed, 0 skipped";
+        let cases = [
+            // A Summary the runner never printed, beside the ones it did.
+            (fabricated, 3, 0, format!("{related}\n{printed}")),
+            // A single pass whose Summary is missing from the output.
+            (fabricated, 3, 0, "human output".to_string()),
+            // The superseded related pass passed off as the full one.
+            (related, 1, 4, format!("{related}\n{printed}")),
+        ];
+        for (claimed, passed, skipped, lane) in cases {
+            let artifact = nextest_full_artifact(claimed, passed, skipped);
+            let output = format!("{lane}\n{RESULT_ARTIFACT_JSON_MARKER}{artifact}\n");
+            let parsed = parse_check_output("bun run test:rust", &output).unwrap();
+            assert!(!parsed.complete, "{claimed} over {lane:?}");
+            assert!(parsed.report.unwrap().starts_with(AMBIGUOUS_SUMMARY));
+        }
+    }
+
+    #[test]
+    fn contradictory_summaries_for_one_pass_are_not_witnessed() {
+        let first = "Summary [ 2s] 3 tests run: 3 passed, 0 skipped";
+        let second = "Summary [ 2s] 3 tests run: 2 passed, 1 failed, 0 skipped";
+        // The report names two Summaries for its pass.
+        let mut both = nextest_full_artifact(first, 3, 0);
+        both["report"] = format!("{first}\n{second}").into();
+        // The report names one, and the runner printed a different one after it.
+        let later = nextest_full_artifact(first, 3, 0);
+        for artifact in [both, later] {
+            let output = format!("{first}\n{second}\n{RESULT_ARTIFACT_JSON_MARKER}{artifact}\n");
+            let parsed = parse_check_output("bun run test:rust", &output).unwrap();
+            assert!(!parsed.complete);
+            assert!(parsed.report.unwrap().starts_with(AMBIGUOUS_SUMMARY));
+        }
+        // The same line repeated (the stored tail echoes it) is one witness.
+        let repeated = nextest_full_artifact(first, 3, 0);
+        let output = format!("{first}\n{first}\n{RESULT_ARTIFACT_JSON_MARKER}{repeated}\n");
+        assert!(
+            parse_check_output("bun run test:rust", &output)
                 .unwrap()
                 .complete
         );
