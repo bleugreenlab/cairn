@@ -10882,6 +10882,17 @@ pub struct LearnedResourceEstimate {
 /// quarantines holding a linked `node_modules` stop failing their reclaim.
 /// No frame, field or variant changes; such a quarantine simply stops
 /// appearing in the reclamation alarms an executor already reports.
+///
+/// cairn/8490 does not move the number. [`ReservationRationale`] gains a
+/// defaulted `class_prior`, runner placement vocabulary no executor reads,
+/// and the runner charges work nothing has measured the class prior's single
+/// process into fields that already exist. [`fits`] holds unclassified work
+/// beside compile company on memory and by an alone hold; [`Need`] never
+/// crosses the wire. What a runner gets wrong talking to an older executor:
+/// nothing; that executor admits such work beside a compile as it always did,
+/// so the runner's prediction is only the stricter of the two. An older
+/// runner that offers it to a newer executor is declined on memory, as any
+/// offer whose room moved is.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 192;
 
 /// The version `build.rs` derived from the paragraphs above
@@ -14511,11 +14522,17 @@ pub struct Need {
     /// work in a cell it already has, which grows nothing predictable.
     pub disk_bytes: u64,
     pub compile: bool,
+    /// No command class names the work ([`CellCommandClass::Other`]), so it
+    /// is not known to compile nothing: a script may run cargo. Beside
+    /// compile company it is held as a compile is on memory and by an alone
+    /// hold ([`fits`]).
+    pub unclassified: bool,
     /// Someone is blocked on it (tenet 1323): it passes protected headroom
     /// holds and closures scoped to non-interactive work, and is checked
-    /// against the bare disk watermark. Unless it compiles, it is never held
-    /// by memory or capacity; an interactive compile needs the room any
-    /// compile does ([`fits`]).
+    /// against the bare disk watermark. Unless it compiles, or is unclassified
+    /// on a machine with compile company, it is never held by memory; unless
+    /// it compiles it is never held by capacity. An interactive compile needs
+    /// the room any compile does ([`fits`]).
     pub interactive: bool,
     /// What the work asks of the fresh-pipe floor.
     pub work: crate::pipe_health::PipeFloorWork,
@@ -14565,6 +14582,7 @@ impl Need {
                 reservation.disk_growth_bytes
             },
             compile,
+            unclassified: class == CellCommandClass::Other,
             interactive,
             work,
             needs_build_volume,
@@ -14891,7 +14909,17 @@ pub fn fits(room: &AnnouncedRoom, need: &Need) -> Result<(), RoomShort> {
     // interactive work keeps is precedence over protected headroom holds
     // (`passes_protected_hold`), the bare disk watermark, and freedom from
     // closures scoped to non-interactive work.
-    if need.interactive && !need.compile {
+    //
+    // Unclassified work is not known to compile nothing: a benchmark script
+    // that runs cargo reads as `other`. On a machine with no compile company
+    // it keeps the exemption, so a shell still runs however busy the machine
+    // is with other work. Beside a compile lane it is held as a compile is,
+    // on memory and by an alone hold, never by capacity: admitted on a
+    // 512 MiB guess beside a starting workspace lane, a script that compiled
+    // 17 GiB took the lane down with it (cairn/8490).
+    let compile_company = room.compiling > 0 || room.alone.is_some();
+    let memory_exempt = need.interactive && !need.compile;
+    if memory_exempt && !(need.unclassified && compile_company) {
         return Ok(());
     }
     let memory_short = |floor_bytes: u64, alone_beside: Option<AloneHold>| {
@@ -14904,7 +14932,7 @@ pub fn fits(room: &AnnouncedRoom, need: &Need) -> Result<(), RoomShort> {
             alone_beside,
         })
     };
-    if need.compile {
+    if need.compile || need.unclassified {
         if let Some(alone) = &room.alone {
             return Err(memory_short(
                 need.memory_bytes.saturating_add(alone.charge_bytes),
@@ -14917,6 +14945,9 @@ pub fn fits(room: &AnnouncedRoom, need: &Need) -> Result<(), RoomShort> {
         .is_some_and(|memory| memory.free_bytes() < need.memory_bytes)
     {
         return Err(memory_short(need.memory_bytes, None));
+    }
+    if memory_exempt {
+        return Ok(());
     }
     if room.capacity_short(need).any() {
         return Err(RoomShort::Capacity);
@@ -15796,6 +15827,65 @@ mod room_tests {
         assert!(fits(&room, &need(30 * GIB, CellCommandClass::CargoTest, false)).is_err());
     }
 
+    /// bbs, 12-06 (cairn/8490): an agent's unclassified benchmark script was
+    /// admitted beside a starting workspace lane because interactive work
+    /// that compiles nothing is never held by memory, and the script compiled
+    /// 17 GiB. Unclassified work is not known to compile nothing: beside
+    /// compile company it is held on memory and by an alone hold, and never
+    /// by capacity; with no compile on the machine it runs however busy the
+    /// machine is. Classified work that compiles nothing keeps its exemption.
+    #[test]
+    fn unclassified_interactive_work_is_fitted_beside_a_compile() {
+        let script = need(2 * GIB, CellCommandClass::Other, true);
+        assert!(script.unclassified && !script.compile);
+        let full = |compiling: u32| {
+            let mut room = idle();
+            room.compiling = compiling;
+            room.cores.committed = 32;
+            room.memory = Some(MemoryRoom {
+                available_bytes: 40 * GIB,
+                owed_bytes: 39 * GIB,
+                total_bytes: 46 * GIB,
+            });
+            room
+        };
+        assert_eq!(fits(&full(0), &script), Ok(()), "no compile company");
+        assert!(matches!(
+            fits(&full(1), &script),
+            Err(RoomShort::Memory(HostPressureCondition::MemoryAvailable {
+                alone_beside: None,
+                ..
+            }))
+        ));
+        assert_eq!(
+            fits(&full(1), &need(2 * GIB, CellCommandClass::Vitest, true)),
+            Ok(()),
+            "classified work that compiles nothing keeps its exemption"
+        );
+
+        let mut roomy = full(1);
+        roomy.memory = Some(MemoryRoom {
+            available_bytes: 40 * GIB,
+            owed_bytes: 30 * GIB,
+            total_bytes: 46 * GIB,
+        });
+        assert_eq!(fits(&roomy, &script), Ok(()), "never held by capacity");
+        roomy.alone = Some(AloneRoom {
+            hold: AloneHold {
+                request_id: "lane".into(),
+                reason: AloneReason::CommandSetsJobs,
+            },
+            charge_bytes: 20 * GIB,
+        });
+        assert!(matches!(
+            fits(&roomy, &script),
+            Err(RoomShort::Memory(HostPressureCondition::MemoryAvailable {
+                alone_beside: Some(_),
+                ..
+            }))
+        ));
+    }
+
     /// An interactive compile passes a protected headroom hold (tenet 1323)
     /// and is judged in the room the hold gives back, which must still hold
     /// its memory.
@@ -15830,8 +15920,11 @@ mod room_tests {
         ));
     }
 
+    /// Classified work that compiles nothing runs beside an alone lane;
+    /// unclassified work is not known to compile nothing and waits for it
+    /// (cairn/8490).
     #[test]
-    fn a_lane_running_alone_holds_compiles_and_nothing_else() {
+    fn a_lane_running_alone_holds_compiles_and_unclassified_work_only() {
         let mut room = idle();
         room.alone = Some(AloneRoom {
             hold: AloneHold {
@@ -15848,9 +15941,18 @@ mod room_tests {
                 ..
             })) if floor_bytes == 30 * GIB
         ));
+        let mut vitest = need(10 * GIB, CellCommandClass::Vitest, false);
+        vitest.cores = 1;
+        assert_eq!(fits(&room, &vitest), Ok(()));
         let mut other = need(10 * GIB, CellCommandClass::Other, false);
         other.cores = 1;
-        assert_eq!(fits(&room, &other), Ok(()));
+        assert!(matches!(
+            fits(&room, &other),
+            Err(RoomShort::Memory(HostPressureCondition::MemoryAvailable {
+                alone_beside: Some(_),
+                ..
+            }))
+        ));
     }
 
     /// Behind a lane that runs alone, the shortfall's inequality is printed
@@ -25817,6 +25919,63 @@ pub struct ReservationRationale {
     /// memory number ([`SlotPrice`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot_price: Option<SlotPrice>,
+    /// Present when the memory number is the single process this work's
+    /// class is known to hold, charged because nothing of the work itself
+    /// was measured anywhere ([`ClassPriorCharge`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class_prior: Option<ClassPriorCharge>,
+}
+
+/// Work nothing has measured, charged the single process its class prior
+/// holds ([`ProcessDemandBasis::ClassPrior`]) rather than its cold-start
+/// floor (cairn/8490).
+///
+/// Placement judges such work's fit on that process; charging it the 2 GiB
+/// floor instead admitted an agent's first `cargo test` beside a full
+/// workspace lane on a machine with room for one of them. A class prior is
+/// still a prior, not a measurement: it is charged up to this machine's
+/// single-request share and no further, so it defers a small machine and
+/// never refuses one, and the first run measures the work itself, after which
+/// its own number replaces this.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClassPriorCharge {
+    /// The prior's single process with measured headroom.
+    pub process_bytes: u64,
+    /// What was charged: `process_bytes`, or this machine's single-request
+    /// share where that is less.
+    pub charged_bytes: u64,
+    /// The suite whose peak stood in (`class:cargoTest`, or the project suite
+    /// whose rustc was largest).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suite: Option<String>,
+    /// The machine context that measured it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_on: Option<String>,
+}
+
+impl ClassPriorCharge {
+    /// `memory charged 29.5 GiB of a 39.2 GiB class prior (suite
+    /// class:cargoTest's rustc, measured on fedora), held to this machine's
+    /// single-request share`.
+    pub fn describe(&self) -> String {
+        let source = match (&self.suite, &self.measured_on) {
+            (Some(suite), Some(on)) => format!(" (suite {suite}'s peak, measured on {on})"),
+            (Some(suite), None) => format!(" (suite {suite}'s peak)"),
+            (None, Some(on)) => format!(" (measured on {on})"),
+            (None, None) => String::new(),
+        };
+        let held = if self.charged_bytes < self.process_bytes {
+            ", held to this machine's single-request share"
+        } else {
+            ""
+        };
+        format!(
+            "memory charged {} of a {} class prior{source}{held}; nothing of this work was measured",
+            describe_gib(self.charged_bytes),
+            describe_gib(self.process_bytes),
+        )
+    }
 }
 
 /// A failed runner-side evidence query. This is diagnostic provenance, not
@@ -33248,6 +33407,7 @@ mod tests {
                     fallback: None,
                     memory_kill: None,
                     slot_price: None,
+                    class_prior: None,
                     unreadable_memory: Vec::new(),
                 },
                 sync_cost: PlacementSyncCost::Known { bytes: 12_345 },

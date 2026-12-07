@@ -3495,13 +3495,18 @@ async fn a_parallel_batch_is_charged_for_every_item_it_runs_at_once() {
 /// learned under `class:cargoTest` here must not make `cargo test -p
 /// cairn-codec` too large for a 20 GiB executor bound (the test placement's
 /// `executor_bound_rejection` applies); the same figures learned under a
-/// configured suite still do.
+/// configured suite still do. The class's rustc is still what the unmeasured
+/// command is charged (cairn/8490), held to the bound's single-request share.
 #[tokio::test]
 async fn a_class_suites_build_jobs_never_price_an_ad_hoc_compile() {
     const GIB: u64 = 1 << 30;
     let db = Arc::new(crate::storage::migrated_test_db("class-suite-build-jobs.db").await);
     let mut capabilities = capabilities_with_cores(16);
     capabilities.memory_budget_bytes = Some(120 * GIB);
+    capabilities.service_bounds = Some(cairn_common::wire_vocabulary::ServiceBounds {
+        memory_max_bytes: Some(20 * GIB),
+        ..Default::default()
+    });
     let context = ReservationPlan::context_for("device", "executor", &capabilities);
     let request = provenance_request();
     let census = CellExecutionMeta {
@@ -3583,6 +3588,16 @@ async fn a_class_suites_build_jobs_never_price_an_ad_hoc_compile() {
         "another command's 30 GiB job never refuses this one at the bound: {:?}",
         small.reservation
     );
+    assert_eq!(
+        small
+            .rationale
+            .class_prior
+            .as_ref()
+            .map(|charge| charge.charged_bytes),
+        Some(bound / 4 * 3),
+        "charged the class's rustc up to the bound's share: {:?}",
+        small.rationale
+    );
     // Measured once on another machine, the command is charged its own
     // largest process here, never the 2 GiB prior again.
     let identity = resource_profiles::ad_hoc_identity(
@@ -3620,11 +3635,172 @@ async fn a_class_suites_build_jobs_never_price_an_ad_hoc_compile() {
         "a command measured on another machine is charged its own process: {:?}",
         measured.reservation
     );
+    assert!(
+        measured.rationale.class_prior.is_none()
+            && measured.reservation.memory_charge_bytes() < 10 * GIB,
+        "its own measurement, not the class's 30 GiB rustc (cairn/7870): {:?}",
+        measured.reservation
+    );
     let suite = resolve(configured).await;
     assert!(
         suite.reservation.memory_charge_bytes() > bound,
         "a configured suite's measured 30 GiB process is still refused at a 20 GiB bound: {:?}",
         suite.reservation
+    );
+}
+
+/// bbs, 12-06 (cairn/8490): an agent's first `cargo test` was placed on its
+/// class's rustc, estimated at 39 GiB, and charged the 2 GiB cold-start floor,
+/// so the full rust-tests lane was admitted beside it and the cgroup killed
+/// both. The estimate is the charge: work with no profile of its own is
+/// charged its class prior's single process, and the decision record names
+/// that basis. A compile lane admitted moments earlier owes its whole charge
+/// while the live reading still shows the room free, and the charge waits
+/// behind it.
+#[tokio::test]
+async fn work_with_no_measurement_of_its_own_is_charged_its_class_prior() {
+    use cairn_common::executor_protocol::{
+        fits, AnnouncedRoom, ClassPriorCharge, CompileSlots, MemoryRoom, Need, RoomShort,
+    };
+    use cairn_common::pipe_health::PipeFloorWork;
+    const GIB: u64 = 1 << 30;
+    let db = Arc::new(crate::storage::migrated_test_db("class-prior-charge.db").await);
+    let mut capabilities = capabilities_with_cores(32);
+    capabilities.memory_budget_bytes = Some(60 * GIB);
+    let context = ReservationPlan::context_for("bbs-device", "bbs", &capabilities);
+    let request = provenance_request();
+    resource_profiles::observe_suite(
+        db.clone(),
+        Some(&format!("{}/class:cargoTest", request.project_id)),
+        CellCommandClass::CargoTest,
+        &resource_profiles::ProfileContext {
+            executor_class: "fedora-device:fedora".into(),
+            ..context.clone()
+        },
+        &CellExecutionMeta {
+            stop: None,
+            peak_process: Some(cairn_common::executor_protocol::PeakProcess {
+                bytes: 24 * GIB,
+                name: Some("rustc".into()),
+            }),
+            ..resource_profiles::oom_killed_for_test(GIB, None, 0, 1)
+        },
+        resource_profiles::CompletionKind::Succeeded,
+        resource_profiles::MachineAdmission::default(),
+        resource_profiles::CompletedSource::default(),
+    )
+    .await;
+    let resolve = |capabilities: ExecutorCapabilities| {
+        let (db, request) = (db.clone(), request.clone());
+        async move {
+            let batch = ProcessBatch {
+                files: Vec::new(),
+                runtime_packages: Vec::new(),
+                sequential: true,
+                stop_on_error: false,
+                sandbox_mode: ProcessSandboxMode::Unconfined,
+                timeout_bases: Vec::new(),
+                items: vec![ProcessBatchItem {
+                    args: vec!["cargo test -p cairn-common --lib".into()],
+                    ..cache_batch_item(Vec::new())
+                }],
+                runner_context_id: None,
+                execution_residency: None,
+                containment: None,
+                node_scratch: None,
+            };
+            ReservationPlan::new(db, &request, Some(&batch))
+                .resolve_for(
+                    &request,
+                    "bbs-device",
+                    "bbs",
+                    &capabilities,
+                    0,
+                    resource_profiles::DurationContext {
+                        class: CellCommandClass::CargoTest,
+                        warmth: ExecutionWarmth::Cold,
+                        now_unix_ms: NOW,
+                    },
+                )
+                .await
+        }
+    };
+    let estimate = 24 * GIB / 4 * 5;
+    let resolved = resolve(capabilities.clone()).await;
+    assert_eq!(
+        resolved
+            .process_evidence
+            .demand
+            .as_ref()
+            .map(|demand| demand.demand_bytes()),
+        Some(estimate),
+        "placement judges it on the class's rustc"
+    );
+    assert!(resolved.reservation.memory_charge_bytes() >= estimate);
+    assert_eq!(
+        resolved.rationale.class_prior,
+        Some(ClassPriorCharge {
+            process_bytes: estimate,
+            charged_bytes: estimate,
+            suite: Some("class:cargoTest".into()),
+            measured_on: Some("fedora".into()),
+        })
+    );
+
+    let need = Need::of(
+        &resolved.reservation,
+        CellCommandClass::CargoTest,
+        true,
+        PipeFloorWork::ShortCommand,
+        false,
+        None,
+        CompileSlots::of(32),
+    );
+    // bbs as the live reading saw it, 46 GiB under its bound and nothing
+    // resident yet.
+    let room = |owed_bytes: u64, compiling: u32| AnnouncedRoom {
+        standing: Default::default(),
+        slots: CompileSlots::of(32),
+        compiling,
+        test_cores: 0,
+        cores: cairn_common::executor_protocol::Allowance {
+            limit: 32,
+            committed: u64::from(compiling) * 8,
+        },
+        memory: Some(MemoryRoom {
+            available_bytes: 46 * GIB,
+            owed_bytes,
+            total_bytes: 46 * GIB,
+        }),
+        memory_budget: None,
+        disk: None,
+        disk_budget: None,
+        reclaimable_memory_bytes: 0,
+        alone: None,
+        provisioning: Vec::new(),
+        holds: Vec::new(),
+        closures: Vec::new(),
+    };
+    assert_eq!(fits(&room(0, 0), &need), Ok(()), "an idle machine takes it");
+    // The rust-tests lane admitted moments earlier owes its 30.5 GiB charge;
+    // the live reading has not seen any of it.
+    assert!(matches!(
+        fits(&room(30 * GIB + GIB / 2, 1), &need),
+        Err(RoomShort::Memory(_))
+    ));
+
+    // On a smaller machine the prior defers rather than refuses: it is
+    // charged that machine's single-request share.
+    let mut small = capabilities.clone();
+    small.memory_budget_bytes = Some(16 * GIB);
+    let held = resolve(small).await;
+    assert_eq!(held.reservation.memory_charge_bytes(), 12 * GIB);
+    assert_eq!(
+        held.rationale
+            .class_prior
+            .as_ref()
+            .map(|charge| (charge.process_bytes, charge.charged_bytes)),
+        Some((estimate, 12 * GIB))
     );
 }
 

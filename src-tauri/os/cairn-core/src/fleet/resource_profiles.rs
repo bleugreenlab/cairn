@@ -459,6 +459,59 @@ impl ResolvedResourceProfile {
         self.reservation.measured_peak_bytes = self.reservation.measured_peak_bytes.max(measured);
     }
 
+    /// Charge work that nothing of itself has measured the single process its
+    /// class prior holds, when that is more than it is charged already, up to
+    /// `share_ceiling_bytes`: the machine's single-request share, which is
+    /// where every prior stops (cairn/8490).
+    ///
+    /// Placement judged such work on that process ([`ProcessEvidence::demand`]
+    /// with [`ProcessDemandBasis::ClassPrior`]) and then charged it the
+    /// cold-start floor, so an agent's first `cargo test` placed on an
+    /// estimated 39 GiB rustc was charged 2 GiB and a workspace lane was
+    /// admitted beside it on a machine with room for one. The estimate and the
+    /// charge are one number now.
+    ///
+    /// Only where the work has no evidence of its own: a class prior arises
+    /// only for an identity no platform measured a process of, and a profile
+    /// here, the fleet's borrowed tree peak of this identity, or a caller's
+    /// statement each speaks for the work instead, however small (cairn/7870).
+    /// The share keeps a prior from refusing a machine: it defers to larger
+    /// ones and the first run here measures the work.
+    pub(super) fn charge_class_prior(&mut self, share_ceiling_bytes: Option<u64>) {
+        let Some(demand) = self
+            .process_evidence
+            .demand
+            .as_ref()
+            .filter(|demand| demand.basis.is_class_prior() && demand.peak_bytes > 0)
+        else {
+            return;
+        };
+        let own_evidence = self.reservation.source != ResourceReservationSource::Unmeasured
+            || self.rationale.sample_count > 0
+            || self.rationale.fallback == Some(ReservationFallback::FleetPrior);
+        if own_evidence {
+            return;
+        }
+        let process_bytes = demand.demand_bytes();
+        let charged_bytes =
+            share_ceiling_bytes.map_or(process_bytes, |share| process_bytes.min(share));
+        if charged_bytes <= self.reservation.memory_charge_bytes() {
+            return;
+        }
+        self.reservation.memory_bytes = charged_bytes;
+        self.rationale.class_prior = Some(cairn_common::executor_protocol::ClassPriorCharge {
+            process_bytes,
+            charged_bytes,
+            suite: demand.suite.clone(),
+            measured_on: demand.measured_on.as_deref().map(|context| {
+                context
+                    .rsplit_once(':')
+                    .map_or(context, |(_, executor)| executor)
+                    .to_string()
+            }),
+        });
+    }
+
     /// The slot tree this machine measured at `slot_width`, if any, and the
     /// most the work was measured to hold here: that tree, or else the
     /// reservation's own peak, against the largest single process measured
@@ -2597,6 +2650,7 @@ pub(super) fn declared_rationale(
         fallback: Some(ReservationFallback::CallerDeclared),
         memory_kill: None,
         slot_price: None,
+        class_prior: None,
         unreadable_memory: Vec::new(),
     }
 }
@@ -2656,6 +2710,7 @@ fn profile_rationale(
         fallback,
         memory_kill: profile.and_then(|profile| profile.memory_kill),
         slot_price: None,
+        class_prior: None,
         unreadable_memory: Vec::new(),
     }
 }

@@ -5495,13 +5495,18 @@ fn describe_rationale(rationale: &ReservationRationale) -> String {
             )
         })
         .unwrap_or_default();
+    let class_prior = rationale
+        .class_prior
+        .as_ref()
+        .map(|charge| format!("; {}", charge.describe()))
+        .unwrap_or_default();
     let unreadable = rationale
         .unreadable_memory
         .iter()
         .map(|failure| format!("; {}", failure.describe()))
         .collect::<String>();
     let learned = format!(
-        "memory/disk learned from {evidence}{confidence} of `{key}` on {} with {}% headroom over a {} prior{fallback}{killed}{priced}{unreadable}",
+        "memory/disk learned from {evidence}{confidence} of `{key}` on {} with {}% headroom over a {} prior{fallback}{killed}{priced}{class_prior}{unreadable}",
         rationale.profile_context,
         rationale.headroom_percent,
         bytes(rationale.prior.memory_bytes)
@@ -5532,6 +5537,7 @@ mod rationale_tests {
                 .then_some(ReservationFallback::BelowConfidenceFloor),
             memory_kill: None,
             slot_price: None,
+            class_prior: None,
             unreadable_memory: Vec::new(),
         }
     }
@@ -12948,6 +12954,7 @@ pub(crate) mod tests {
                     fallback: None,
                     memory_kill: None,
                     slot_price: None,
+                    class_prior: None,
                     unreadable_memory: Vec::new(),
                 },
                 sync_cost: PlacementSyncCost::Known { bytes: 12_345 },

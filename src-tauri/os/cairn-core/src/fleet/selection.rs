@@ -2862,7 +2862,27 @@ pub(super) fn unresolved_rationale(stated: &ResourceReservation) -> ReservationR
         fallback: Some(ReservationFallback::CallerDeclared),
         memory_kill: None,
         slot_price: None,
+        class_prior: None,
         unreadable_memory: Vec::new(),
+    }
+}
+
+/// The most a prior may charge on a machine with `capabilities`: the
+/// single-request share of its memory budget, and of the bound its
+/// executor's service unit enforces where it reports one, whichever is less.
+/// A prior charged to the bound itself could never be admitted, since the
+/// executor's own working set sits under the same bound.
+pub(super) fn prior_share_ceiling(capabilities: &ExecutorCapabilities) -> Option<u64> {
+    let budget = capabilities
+        .memory_budget_bytes
+        .map(resource_profiles::memory_reservation_cap);
+    let bound = capabilities
+        .service_bounds
+        .and_then(|bounds| bounds.memory_max_bytes)
+        .map(resource_profiles::memory_reservation_cap);
+    match (budget, bound) {
+        (Some(budget), Some(bound)) => Some(budget.min(bound)),
+        (budget, bound) => budget.or(bound),
     }
 }
 
@@ -3338,6 +3358,7 @@ impl ReservationPlan {
         if self.batch_suites.is_empty() || self.parallel_width > 1 {
             resolved.process_evidence = self.process_evidence(&context).await;
             resolved.charge_measured_peak(capabilities.memory_budget_bytes, slot_width);
+            resolved.charge_class_prior(prior_share_ceiling(capabilities));
         }
         resolved
     }
@@ -3477,6 +3498,7 @@ impl ReservationPlan {
                 )
                 .await;
                 item.charge_measured_peak(memory_budget_bytes, slot_width);
+                item.charge_class_prior(prior_share_ceiling(capabilities));
                 process_evidence = Some(match process_evidence {
                     Some(held) => {
                         resource_profiles::ProcessEvidence::max(held, item.process_evidence.clone())

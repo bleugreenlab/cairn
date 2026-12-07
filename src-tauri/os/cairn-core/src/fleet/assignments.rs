@@ -2977,6 +2977,7 @@ mod room_short_tests {
             charged_cores: 8,
             disk_bytes: 0,
             compile: true,
+            unclassified: false,
             interactive: false,
             work: PipeFloorWork::Process,
             needs_build_volume: false,
