@@ -43,9 +43,9 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use cairn_db::turso::{params, Value};
 
-use super::embedder::{Corpus, EmbedFailure, Purpose, VectorKey};
+use super::embedder::{Corpus, EmbedFailure, Embedded, Purpose, VectorKey};
 use super::space::{Reconciled, ResourceProgress, SpaceKeeper, Trigger};
-use super::turns::{gate_wait, install_boundary, REJECTED_PAUSE_SECS};
+use super::turns::{gate_wait, install_boundary};
 use super::{queries, vector};
 use crate::storage::{DbResult, LocalDb, RowExt};
 
@@ -510,11 +510,6 @@ struct Settled {
 enum PageFailure {
     /// Not configured, paused, or the provider failed: the gate decides.
     Gate,
-    /// The provider refused the call holding `uri` as written.
-    Refused {
-        uri: String,
-        reason: String,
-    },
     Storage(String),
 }
 
@@ -603,41 +598,77 @@ async fn settle_page(
         }
     }
 
-    for chunk in chunks(&missing) {
-        let texts: Vec<String> = chunk.iter().map(|target| target.text.clone()).collect();
-        match keeper
+    let embed = |texts: Vec<String>| {
+        keeper
             .embedder()
             .embed(Corpus::Resources, Purpose::Document, texts)
-            .await
-        {
-            Ok(embedded) => {
-                for (target, embedding) in chunk.iter().zip(embedded.vectors.iter()) {
-                    queries::upsert_resource_embedding_for_text_async(
-                        db,
-                        &target.uri,
-                        &vector::to_bytes(embedding),
-                        &embedded.model,
-                        embedded.dims as i32,
-                        &target.text,
-                    )
-                    .await
-                    .map_err(storage)?;
-                }
-                let count = chunk.len() as u64;
-                settled.embedded += count;
-                settled.sent += count;
-                keeper.note_resources_embedded(generation, count);
-            }
+    };
+    for chunk in chunks(&missing) {
+        let texts: Vec<String> = chunk.iter().map(|target| target.text.clone()).collect();
+        match embed(texts).await {
+            Ok(embedded) => store(keeper, generation, chunk, &embedded, &mut settled).await?,
+            // A text the provider will not take, however the facet cuts it,
+            // must hold up neither the resources batched with it nor the walk.
+            // The call is asked again resource by resource, and one refused on
+            // its own stays without a vector until the next walk asks again.
             Err(EmbedFailure::Rejected(reason)) => {
-                return Err(PageFailure::Refused {
-                    uri: chunk[0].uri.clone(),
-                    reason,
-                })
+                for target in chunk {
+                    let alone = if chunk.len() == 1 {
+                        Err(EmbedFailure::Rejected(reason.clone()))
+                    } else {
+                        embed(vec![target.text.clone()]).await
+                    };
+                    match alone {
+                        Ok(embedded) => {
+                            store(
+                                keeper,
+                                generation,
+                                std::slice::from_ref(target),
+                                &embedded,
+                                &mut settled,
+                            )
+                            .await?
+                        }
+                        Err(EmbedFailure::Rejected(reason)) => log::warn!(
+                            "resource embeddings: {} was refused and waits for the next walk: {reason}",
+                            target.uri
+                        ),
+                        Err(_) => return Err(PageFailure::Gate),
+                    }
+                }
             }
             Err(_) => return Err(PageFailure::Gate),
         }
     }
     Ok(settled)
+}
+
+/// Write each target's vector from `embedded`, with the hash of the text it
+/// was embedded from, in order, and count them.
+async fn store(
+    keeper: &SpaceKeeper,
+    generation: u64,
+    targets: &[ResourceTarget],
+    embedded: &Embedded,
+    settled: &mut Settled,
+) -> Result<(), PageFailure> {
+    for (target, embedding) in targets.iter().zip(embedded.vectors.iter()) {
+        queries::upsert_resource_embedding_for_text_async(
+            keeper.db(),
+            &target.uri,
+            &vector::to_bytes(embedding),
+            &embedded.model,
+            embedded.dims as i32,
+            &target.text,
+        )
+        .await
+        .map_err(|error| PageFailure::Storage(error.to_string()))?;
+    }
+    let count = targets.len() as u64;
+    settled.embedded += count;
+    settled.sent += count;
+    keeper.note_resources_embedded(generation, count);
+    Ok(())
 }
 
 /// Split targets into calls bounded by count and by characters. A single
@@ -681,8 +712,6 @@ pub(crate) struct ResourceSweep {
     walk: Option<Walk>,
     /// When the last walk finished, and in which space and scope.
     finished: Option<(u64, Option<i64>, Instant)>,
-    /// The resource the last refusal was logged for.
-    refused: Option<String>,
 }
 
 impl ResourceSweep {
@@ -692,7 +721,6 @@ impl ResourceSweep {
             source,
             walk: None,
             finished: None,
-            refused: None,
         }
     }
 
@@ -721,7 +749,6 @@ impl ResourceSweep {
             .is_some_and(|walk| walk.generation != generation || walk.since != since)
         {
             self.walk = None;
-            self.refused = None;
         }
         if self.walk.is_none() {
             let rested = self.finished.is_some_and(|(at_generation, at_since, at)| {
@@ -769,15 +796,6 @@ impl ResourceSweep {
                 Step::Worked { sent: settled.sent }
             }
             Err(PageFailure::Gate) => Step::Wait(gate_wait(embedder.as_ref())),
-            Err(PageFailure::Refused { uri, reason }) => {
-                if self.refused.as_deref() != Some(uri.as_str()) {
-                    log::warn!(
-                        "resource embeddings: the call holding {uri} was refused: {reason}; retrying in {REJECTED_PAUSE_SECS}s"
-                    );
-                    self.refused = Some(uri);
-                }
-                Step::Wait(REJECTED_PAUSE_SECS)
-            }
             Err(PageFailure::Storage(error)) => {
                 log::warn!("resource embeddings: writing a page failed: {error}");
                 Step::Wait(BACKLOG_PAUSE_SECS)

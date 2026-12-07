@@ -52,8 +52,9 @@ pub struct BatchLimits {
     /// Characters summed over one request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_chars: Option<u32>,
-    /// Tokens per text. Shown, not enforced: the facet does not tokenize, so
-    /// the provider's own refusal is what a too-long text meets.
+    /// Tokens per text. The facet does not tokenize, so it fits each text by
+    /// bytes: an estimate before sending, then a length that cannot exceed
+    /// the limit once a server refuses one as too long (`cairn_models::embed`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_input_tokens: Option<u32>,
 }

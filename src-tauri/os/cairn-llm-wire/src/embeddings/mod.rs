@@ -91,17 +91,68 @@ fn post(
     })?;
     if !status.is_success() {
         let code = status.as_u16();
+        let detail = upstream_error_detail(&text);
+        if input_too_long(&detail) {
+            return Err(CompletionError::ContextExceeded(format!(
+                "{provider_name} {what} returned HTTP {code}: {detail}"
+            )));
+        }
         let hint = hint(code)
             .map(|hint| format!(" ({hint})"))
             .unwrap_or_default();
         return Err(CompletionError::Http {
             status: code,
-            message: format!(
-                "{provider_name} {what} returned HTTP {code}: {}{hint}",
-                upstream_error_detail(&text)
-            ),
+            message: format!("{provider_name} {what} returned HTTP {code}: {detail}{hint}"),
             retry_after: wait,
         });
     }
     Ok(text)
+}
+
+/// Sentences servers refuse an input longer than they accept with, lowercased.
+/// The status is no guide: llama.cpp answers 500, Ollama 500, vLLM and
+/// OpenAI 400, TEI 413.
+const TOO_LONG: &[&str] = &[
+    // llama.cpp: `input (11014 tokens) is too large to process. increase the
+    // physical batch size (current batch size: 8192)`.
+    "too large to process",
+    // OpenAI and vLLM: `This model's maximum context length is 512 tokens.`;
+    // newer vLLM: `... exceeds model's maximum context length (512)`.
+    "maximum context length",
+    "context_length_exceeded",
+    // Ollama: `the input length exceeds the context length`.
+    "input length exceeds",
+    // TEI: `` `inputs` must have less than 512 tokens. Given: 600 ``.
+    "must have less than",
+];
+
+/// Whether a refusal's sentence says an input was longer than the server
+/// accepts. Such a refusal is about the input, never the server's health:
+/// sent again unchanged it fails again, so it is
+/// [`CompletionError::ContextExceeded`] rather than a transient status.
+pub fn input_too_long(detail: &str) -> bool {
+    let detail = detail.to_ascii_lowercase();
+    TOO_LONG.iter().any(|sentence| detail.contains(sentence))
+}
+
+/// Where each server's refusal states its per-input limit: the number that
+/// follows.
+const STATED_LIMIT: &[&str] = &[
+    "current batch size: ",
+    "maximum context length is ",
+    "maximum context length (",
+    "must have less than ",
+];
+
+/// The per-input token limit a too-long refusal states, when it states one.
+pub fn stated_input_limit(detail: &str) -> Option<u32> {
+    let lower = detail.to_ascii_lowercase();
+    STATED_LIMIT.iter().find_map(|anchor| {
+        let at = lower.find(anchor)? + anchor.len();
+        let digits: String = lower[at..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        digits.parse().ok().filter(|limit| *limit > 0)
+    })
 }

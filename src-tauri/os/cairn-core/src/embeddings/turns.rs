@@ -61,7 +61,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use super::embedder::{Corpus, Embed, EmbedFailure, Purpose, VectorKey};
+use super::embedder::{Corpus, Embed, EmbedFailure, Embedded, Purpose, VectorKey};
 use super::space::{Reconciled, SpaceKeeper, Trigger};
 use super::vector;
 use super::{extract_embeddable_text, truncate_chars, EMBED_TEXT_BUDGET};
@@ -99,18 +99,18 @@ const SWEEP_BACKLOG_PAUSE_SECS: u64 = 2;
 /// a database problem, which the next loop retries.
 const BOUNDARY_RETRY_SECS: u64 = 300;
 
-/// How long to wait after the provider refused a batch as written.
+/// How long a consumer that cannot set a refused input aside waits after the
+/// provider refused a request as written.
 ///
 /// A refusal is about the input, so the gate stays open and would let the
-/// sweep come straight back. But the walk is newest-first: the refused turn
-/// heads the next page too, so retrying on the backlog cadence would re-form
-/// the same page every couple of seconds forever. The door already cuts each
-/// text to the offer's own bound, so a refusal here is unexpected; this keeps
-/// one from costing more than a request every few minutes.
+/// consumer come straight back to the same refusal. The walks never wait it
+/// out: they ask a refused call again item by item and defer the item
+/// refused on its own, so one text cannot hold up the rest.
 pub(crate) const REJECTED_PAUSE_SECS: u64 = 300;
 
 /// `dims` marking a turn whose prose could not be established — an archived
-/// event that did not reconstruct.
+/// event that did not reconstruct — or whose prose the provider refused to
+/// embed on its own, however the facet cut it.
 ///
 /// It has to be a ROW, not just a counter in the pass summary. The walks move
 /// past every turn they read, so an unreadable turn left unmarked would be
@@ -238,8 +238,6 @@ pub enum SweepError {
     /// Embedding failed or is paused. The gate has already logged the outage;
     /// the turns not reached stay pending.
     Embedding(EmbedFailure),
-    /// The provider refused the call holding `turn_id` as written.
-    Refused { turn_id: String, reason: String },
     /// Reading the pass's turns failed.
     Storage(String),
 }
@@ -248,9 +246,6 @@ impl std::fmt::Display for SweepError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Embedding(failure) => failure.fmt(f),
-            Self::Refused { turn_id, reason } => {
-                write!(f, "the call holding turn {turn_id} was refused: {reason}")
-            }
             Self::Storage(error) => f.write_str(error),
         }
     }
@@ -354,15 +349,12 @@ pub fn spawn_turn_embedding_sweep(
         let mut last_retry: Option<std::time::Instant> = None;
         // Where the deferred retry resumes; held here, never written.
         let mut deferred_after: Option<String> = None;
-        // The turn the last refusal was logged for.
-        let mut refused: Option<String> = None;
         loop {
             match keeper.reconcile(Trigger::Sweep).await {
                 // The walks were reset by the switch itself.
                 Ok(Reconciled::Switched) => {
                     last_retry = None;
                     deferred_after = None;
-                    refused = None;
                 }
                 // No offer to embed with: nothing to do until there is one.
                 Ok(Reconciled::Unresolved) => {
@@ -396,7 +388,7 @@ pub fn spawn_turn_embedding_sweep(
             // Forward first, so a turn that just ended becomes searchable
             // ahead of anything the backward walk is still reaching.
             for scope in [Scope::Live { floor }, Scope::History { floor }] {
-                match run_pass(&db, embedder, scope, &mut refused).await {
+                match run_pass(&db, embedder, scope).await {
                     Ok(summary) => backlog |= summary.remaining,
                     Err(failure) => {
                         failed = Some(failed.unwrap_or(0).max(failure_wait(embedder, failure)))
@@ -422,7 +414,7 @@ pub fn spawn_turn_embedding_sweep(
                     since: floor,
                     after: deferred_after.clone(),
                 };
-                match run_pass(&db, embedder, deferred, &mut refused).await {
+                match run_pass(&db, embedder, deferred).await {
                     // A short page is the end of the walk: start over.
                     Ok(summary) => {
                         deferred_after = summary.remaining.then_some(summary.last_turn).flatten();
@@ -540,13 +532,11 @@ pub(crate) async fn recorded_boundary(db: &LocalDb) -> Option<i64> {
 }
 
 /// Run one pass, logging what it did; the summary says whether work remains
-/// in that scope. A refusal is logged once per turn it holds up, in
-/// `refused`, rather than once per retry.
+/// in that scope.
 async fn run_pass(
     db: &LocalDb,
     embedder: &dyn Embed,
     scope: Scope,
-    refused: &mut Option<String>,
 ) -> Result<SweepSummary, PassFailure> {
     match embed_pending(db, embedder, scope.clone(), SWEEP_LIMIT).await {
         Ok(Some(summary)) => {
@@ -572,20 +562,6 @@ async fn run_pass(
         }
         Err(SweepError::Embedding(failure)) => {
             log::warn!("turn embeddings ({scope:?}) failed: {failure}");
-            Err(PassFailure::Refused)
-        }
-        Err(error @ SweepError::Refused { .. }) => {
-            let SweepError::Refused { turn_id, .. } = &error else {
-                unreachable!()
-            };
-            if refused.as_deref() != Some(turn_id.as_str()) {
-                log::warn!(
-                    "turn embeddings ({scope:?}): {error}; retrying in {REJECTED_PAUSE_SECS}s"
-                );
-                *refused = Some(turn_id.clone());
-            } else {
-                log::debug!("turn embeddings ({scope:?}): {error}");
-            }
             Err(PassFailure::Refused)
         }
         Err(error @ SweepError::Storage(_)) => {
@@ -750,25 +726,8 @@ async fn settle(
         }
     }
 
-    // Marking a deferral is what hands the turn to the slow retry. A turn
-    // reached through its marker already carries one, and rewriting it would
-    // record a write for a pass that embedded nothing.
     for turn in &deferred {
-        if retrying {
-            summary.deferred += 1;
-            continue;
-        }
-        // Rows that carry no vector are labelled with the model they were
-        // swept for, like every other row.
-        if let Err(error) = upsert_turn_vector(db, turn, &[], model, DEFERRED_DIMS).await {
-            log::warn!(
-                "turn embeddings: deferral for {} failed: {error}",
-                turn.turn_id
-            );
-        } else {
-            summary.deferred += 1;
-            settled.insert(turn.turn_id.clone());
-        }
+        defer(db, turn, model, retrying, summary, settled).await;
     }
 
     // A turn of pure tool results has nothing to embed. Record that fact so the
@@ -791,47 +750,101 @@ async fn settle(
             .map(|turn| texts.remove(&turn.turn_id).unwrap_or_default())
             .collect();
         match embedder
-            .embed(Corpus::Turns, Purpose::Document, batch)
+            .embed(Corpus::Turns, Purpose::Document, batch.clone())
             .await
         {
-            Ok(embedded) => {
-                for (turn, embedding) in chunk.iter().zip(embedded.vectors.iter()) {
-                    let bytes = vector::to_bytes(embedding);
-                    match upsert_turn_vector(
-                        db,
-                        turn,
-                        &bytes,
-                        &embedded.model,
-                        embedding.len() as i32,
-                    )
-                    .await
-                    {
-                        Ok(()) => {
-                            summary.embedded += 1;
-                            settled.insert(turn.turn_id.clone());
-                        }
-                        Err(error) => log::warn!(
-                            "turn embeddings: upsert for {} failed: {error}",
-                            turn.turn_id
-                        ),
-                    }
-                }
-            }
+            Ok(embedded) => store(db, chunk, &embedded, summary, settled).await,
             // Embedding was switched off mid-pass: leave every remaining turn
             // pending and say so, rather than tombstoning turns we simply
             // could not reach.
             Err(EmbedFailure::Unconfigured) => return Ok(false),
+            // A text the provider will not take, however the facet cuts it,
+            // must hold up neither the turns batched with it nor the walk
+            // behind them. The call is asked again turn by turn, and a turn
+            // refused on its own is deferred to the slow retry.
             Err(EmbedFailure::Rejected(reason)) => {
-                return Err(SweepError::Refused {
-                    turn_id: chunk[0].turn_id.clone(),
-                    reason,
-                })
+                for (turn, text) in chunk.iter().zip(batch) {
+                    let alone = if chunk.len() == 1 {
+                        Err(EmbedFailure::Rejected(reason.clone()))
+                    } else {
+                        embedder
+                            .embed(Corpus::Turns, Purpose::Document, vec![text])
+                            .await
+                    };
+                    match alone {
+                        Ok(embedded) => {
+                            store(db, std::slice::from_ref(turn), &embedded, summary, settled).await
+                        }
+                        Err(EmbedFailure::Rejected(reason)) => {
+                            if !retrying {
+                                log::warn!(
+                                    "turn embeddings: turn {} was refused and is deferred: {reason}",
+                                    turn.turn_id
+                                );
+                            }
+                            defer(db, turn, model, retrying, summary, settled).await;
+                        }
+                        Err(EmbedFailure::Unconfigured) => return Ok(false),
+                        Err(failure) => return Err(SweepError::Embedding(failure)),
+                    }
+                }
             }
             Err(failure) => return Err(SweepError::Embedding(failure)),
         }
     }
 
     Ok(true)
+}
+
+/// Write each turn's vector from `embedded`, in order.
+async fn store(
+    db: &LocalDb,
+    turns: &[PendingTurn],
+    embedded: &Embedded,
+    summary: &mut SweepSummary,
+    settled: &mut HashSet<String>,
+) {
+    for (turn, embedding) in turns.iter().zip(embedded.vectors.iter()) {
+        let bytes = vector::to_bytes(embedding);
+        match upsert_turn_vector(db, turn, &bytes, &embedded.model, embedding.len() as i32).await {
+            Ok(()) => {
+                summary.embedded += 1;
+                settled.insert(turn.turn_id.clone());
+            }
+            Err(error) => log::warn!(
+                "turn embeddings: upsert for {} failed: {error}",
+                turn.turn_id
+            ),
+        }
+    }
+}
+
+/// Hand `turn` to the slow retry with a [`DEFERRED_DIMS`] marker. A turn
+/// reached through its marker (`retrying`) already carries one, and
+/// rewriting it would record a write for a pass that embedded nothing.
+async fn defer(
+    db: &LocalDb,
+    turn: &PendingTurn,
+    model: &str,
+    retrying: bool,
+    summary: &mut SweepSummary,
+    settled: &mut HashSet<String>,
+) {
+    if retrying {
+        summary.deferred += 1;
+        return;
+    }
+    // Rows that carry no vector are labelled with the model they were swept
+    // for, like every other row.
+    if let Err(error) = upsert_turn_vector(db, turn, &[], model, DEFERRED_DIMS).await {
+        log::warn!(
+            "turn embeddings: deferral for {} failed: {error}",
+            turn.turn_id
+        );
+    } else {
+        summary.deferred += 1;
+        settled.insert(turn.turn_id.clone());
+    }
 }
 
 /// Split turns into gateway calls bounded by BOTH count and total characters.
@@ -2902,32 +2915,57 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn a_refused_call_names_its_turn_and_waits_out_the_slow_pause() {
+    async fn a_refused_turn_is_deferred_and_the_turns_batched_with_it_are_embedded() {
         let db = migrated_db().await;
         seed_project(&db).await;
-        seed_turn(&db, "turn-poison", "complete", 300, &[("assistant", "x")]).await;
+        seed_turn(&db, "turn-a", "complete", 100, &[("assistant", "a")]).await;
+        seed_turn(&db, "turn-poison", "complete", 200, &[("assistant", "x")]).await;
+        seed_turn(&db, "turn-c", "complete", 300, &[("assistant", "c")]).await;
         let embedder = tokened_client();
-        embedder.script(vec![Some(EmbedFailure::Rejected("too long".into()))]);
-        assert_eq!(
-            embed_pending(&db, &embedder, ALL, 10).await,
-            Err(SweepError::Refused {
-                turn_id: "turn-poison".into(),
-                reason: "too long".into()
-            })
-        );
-        assert_eq!(pending_count(&db, &cohere_any()).await.unwrap(), 1);
-
-        // The walk moved on and holds the refused turn open, so the forward
-        // walk is what tries it again.
-        let mut refused = None;
-        embedder.script(vec![Some(EmbedFailure::Rejected("too long".into()))]);
-        let failure = run_pass(&db, &embedder, Scope::Live { floor: None }, &mut refused)
+        let refused = || Some(EmbedFailure::Rejected("too long".into()));
+        // The batch is refused; asked again turn by turn, newest first, only
+        // the poisoned turn is.
+        embedder.script(vec![refused(), None, refused(), None]);
+        let summary = embed_pending(&db, &embedder, ALL, 10)
             .await
-            .unwrap_err();
-        assert_eq!(failure, PassFailure::Refused);
-        assert_eq!(failure_wait(&embedder, failure), REJECTED_PAUSE_SECS);
-        assert_eq!(refused.as_deref(), Some("turn-poison"));
+            .unwrap()
+            .unwrap();
+        assert_eq!((summary.embedded, summary.deferred), (2, 1));
+        let calls = embedder.calls();
+        assert_eq!(
+            calls
+                .iter()
+                .map(|call| call.texts.len())
+                .collect::<Vec<_>>(),
+            [3, 1, 1, 1]
+        );
+        assert_eq!(
+            count_rows(
+                &db,
+                "SELECT COUNT(*) FROM turn_embeddings WHERE turn_id = 'turn-poison' AND dims = -1"
+            )
+            .await,
+            1
+        );
+        assert_eq!(pending_count(&db, &cohere_any()).await.unwrap(), 0);
         assert!(embedder.ready(), "a refusal pauses nobody else");
+
+        // The slow retry asks again, alone, and a refusal there leaves the
+        // marker as it was rather than failing the pass.
+        embedder.script(vec![refused()]);
+        let retry = embed_pending(
+            &db,
+            &embedder,
+            Scope::Deferred {
+                since: None,
+                after: None,
+            },
+            10,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!((retry.deferred, retry.embedded), (1, 0));
     }
 
     #[tokio::test(flavor = "current_thread")]

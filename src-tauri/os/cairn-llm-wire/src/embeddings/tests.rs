@@ -243,6 +243,41 @@ fn every_measured_error_body_keeps_its_status_and_the_providers_sentence() {
 }
 
 #[test]
+fn a_too_long_input_is_context_exceeded_whatever_the_status() {
+    // llama.cpp answers a text over its physical batch with a 500, which as a
+    // status would read as a passing server failure.
+    let llama = openai_error(
+        "500 Internal Server Error",
+        r#"{"error":{"code":500,"message":"input (11014 tokens) is too large to process. increase the physical batch size (current batch size: 8192)","type":"server_error"}}"#,
+    );
+    assert_eq!(
+        llama,
+        CompletionError::ContextExceeded("Hub embeddings returned HTTP 500: input (11014 tokens) is too large to process. increase the physical batch size (current batch size: 8192)".into())
+    );
+    assert!(!llama.is_transient());
+    let vllm = openai_error(
+        "400 Bad Request",
+        r#"{"object":"error","message":"This model's maximum context length is 512 tokens. However, you requested 600 tokens in the input for embedding generation. Please reduce the length of the input.","type":"BadRequestError","code":400}"#,
+    );
+    assert!(
+        matches!(vllm, CompletionError::ContextExceeded(_)),
+        "{vllm:?}"
+    );
+
+    for (sentence, limit) in [
+        ("input (11014 tokens) is too large to process. increase the physical batch size (current batch size: 8192)", Some(8192)),
+        ("This model's maximum context length is 512 tokens. However, you requested 600 tokens", Some(512)),
+        ("Input length (600) exceeds model's maximum context length (512).", Some(512)),
+        ("Input validation error: `inputs` must have less than 512 tokens. Given: 600", Some(512)),
+        ("the input length exceeds the context length", None),
+    ] {
+        assert!(super::input_too_long(sentence), "{sentence}");
+        assert_eq!(super::stated_input_limit(sentence), limit, "{sentence}");
+    }
+    assert!(!super::input_too_long("Internal Server Error"));
+}
+
+#[test]
 fn the_gateways_error_bodies_keep_their_sentence() {
     assert_eq!(
         gateway_error("500 Internal Server Error", "Internal Server Error"),

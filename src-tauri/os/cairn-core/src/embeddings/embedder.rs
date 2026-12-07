@@ -669,6 +669,7 @@ pub(crate) mod stub {
                 model: "cohere-embed-v4".into(),
                 dims: 3,
                 usage: MeteredUsage::default(),
+                truncated: Vec::new(),
             })
         }
     }

@@ -680,6 +680,102 @@ fn the_limit_counts_the_prefixed_text_that_is_actually_sent() {
     assert!(matches!(error, EmbedError::InvalidRequest(_)), "{error:?}");
 }
 
+fn token_limited(max_input_tokens: Option<u32>) -> EmbeddingCapabilities {
+    EmbeddingCapabilities {
+        limits: BatchLimits {
+            max_input_tokens,
+            ..BatchLimits::default()
+        },
+        ..plain(Some(2), EmbeddingWidths::NativeOnly)
+    }
+}
+
+/// llama.cpp's refusal of a text over its physical batch, as the wire
+/// classifies it.
+fn too_large(batch: u32) -> CompletionError {
+    CompletionError::ContextExceeded(format!(
+        "Hub embeddings returned HTTP 500: input (900 tokens) is too large to process. increase the physical batch size (current batch size: {batch})"
+    ))
+}
+
+#[test]
+fn a_text_over_the_declared_token_limit_is_cut_before_dispatch_and_reported() {
+    let complete = Scripted::answering(vec![Ok(in_order(2, 2))]);
+    let long = "x".repeat(1000);
+    let result = run(
+        &complete,
+        &hub(),
+        "m",
+        &token_limited(Some(100)),
+        &request(&["short", &long], Purpose::Document, None),
+    )
+    .unwrap();
+    let sent = sent_texts(&complete.requests()[0].1, "input");
+    assert_eq!(sent[0], "short");
+    // 100 tokens less the 16 held back for special tokens, at the estimate
+    // of three bytes each; the head is kept.
+    assert_eq!(sent[1], "x".repeat(252));
+    assert_eq!(result.truncated, [1]);
+    assert_eq!(result.vectors.len(), 2);
+}
+
+#[test]
+fn a_too_long_refusal_refits_the_batch_to_the_stated_limit_and_sends_it_once_more() {
+    // No limit declared: the refusal's own is used, and every text over the
+    // length that must fit it is cut.
+    let complete = Scripted::answering(vec![Err(too_large(64)), Ok(in_order(2, 2))]);
+    let long = "y".repeat(500);
+    let result = run(
+        &complete,
+        &hub(),
+        "m",
+        &token_limited(None),
+        &request(&[&long, "short"], Purpose::Document, None),
+    )
+    .unwrap();
+    let requests = complete.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(sent_texts(&requests[0].1, "input")[0].len(), 500);
+    assert_eq!(
+        sent_texts(&requests[1].1, "input"),
+        ["y".repeat(48), "short".to_string()]
+    );
+    assert_eq!(result.truncated, [0]);
+
+    // Refused again even so: a refusal of the input, never an outage, so
+    // nothing is retried and the gate in front of the facet stays open.
+    let complete = Scripted::answering(vec![Err(too_large(64)), Err(too_large(64))]);
+    let error = run(
+        &complete,
+        &hub(),
+        "m",
+        &token_limited(Some(4096)),
+        &request(&[&long], Purpose::Document, None),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&error, EmbedError::InvalidRequest(text) if text.contains("too large to process")),
+        "{error:?}"
+    );
+    assert!(!error.is_transient());
+    assert_eq!(complete.requests().len(), 2);
+
+    // A refusal naming no limit, with none declared, has nothing to cut to.
+    let complete = Scripted::answering(vec![Err(CompletionError::ContextExceeded(
+        "Hub embeddings returned HTTP 500: the input length exceeds the context length".into(),
+    ))]);
+    let error = run(
+        &complete,
+        &hub(),
+        "m",
+        &token_limited(None),
+        &request(&[&long], Purpose::Document, None),
+    )
+    .unwrap_err();
+    assert!(matches!(error, EmbedError::InvalidRequest(_)), "{error:?}");
+    assert_eq!(complete.requests().len(), 1);
+}
+
 #[test]
 fn a_failing_sub_batch_fails_the_whole_call() {
     let capabilities = EmbeddingCapabilities {

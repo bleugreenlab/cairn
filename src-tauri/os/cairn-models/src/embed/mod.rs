@@ -5,6 +5,7 @@
 
 pub(crate) mod admit;
 pub mod families;
+mod fit;
 pub mod gateway;
 pub mod openai;
 mod split;
@@ -109,7 +110,14 @@ fn embed_with(
         )));
     }
     let dimensions = admit::admit(capabilities, request.width)?;
-    let texts = with_purpose(&request.texts, request.purpose, &capabilities.purpose);
+    let mut texts = with_purpose(&request.texts, request.purpose, &capabilities.purpose);
+    let declared_limit = capabilities.limits.max_input_tokens;
+    let mut truncated = vec![false; texts.len()];
+    if let Some(limit) = declared_limit {
+        for (text, cut) in texts.iter_mut().zip(truncated.iter_mut()) {
+            *cut = fit::cut(text, fit::estimated_bytes(limit));
+        }
+    }
     let batches = split::batches(&texts, &capabilities.limits)?;
 
     // The width every vector must have: the one asked for, else the native
@@ -123,28 +131,61 @@ fn embed_with(
             return Err(EmbedError::Cancelled);
         }
         let first_text = range.start;
-        let batch = &texts[range];
-        let wire = route.completion_wire();
-        let reply = match route {
-            EmbedRoute::OpenAi(endpoint) => {
-                let input_type = matches!(capabilities.purpose, PurposeHandling::Native)
-                    .then(|| request.purpose.input_type());
-                let mut body = openai_wire::build_body(model, batch, dimensions, input_type);
-                crate::wire::merge_extras(&mut body, &endpoint.extras);
-                let reply = with_retry(sleep, cancel, || {
-                    complete.complete(CompletionCall::whole(wire, body.clone(), timeout))
-                })?
-                .into_embeddings()?;
-                openai::vectors(reply, batch.len(), route.provider_name())?
+        let send = |batch: &[String]| {
+            send_batch(
+                complete,
+                route,
+                model,
+                capabilities,
+                request.purpose,
+                dimensions,
+                batch,
+                timeout,
+                cancel,
+                sleep,
+            )
+        };
+        // A text the server refuses as too long is cut to the length that
+        // must fit, under the smaller of the declared limit and the one the
+        // refusal states, and its batch is sent once more. One that still
+        // does not fit is the caller's to set aside: a refusal of the input,
+        // which leaves the provider's health alone.
+        let reply = match send(&texts[range.clone()]) {
+            Err(EmbedError::Completion(CompletionError::ContextExceeded(refusal))) => {
+                let limit = [
+                    declared_limit,
+                    crate::wire::embeddings::stated_input_limit(&refusal),
+                ]
+                .into_iter()
+                .flatten()
+                .min();
+                let too_long = |refusal: String| {
+                    EmbedError::InvalidRequest(format!(
+                        "texts {first_text}..{} are longer than {model} accepts: {refusal}",
+                        range.end
+                    ))
+                };
+                let Some(limit) = limit else {
+                    return Err(too_long(refusal));
+                };
+                let mut recut = false;
+                for index in range.clone() {
+                    if fit::cut(&mut texts[index], fit::guaranteed_bytes(limit)) {
+                        truncated[index] = true;
+                        recut = true;
+                    }
+                }
+                if !recut {
+                    return Err(too_long(refusal));
+                }
+                match send(&texts[range.clone()]) {
+                    Err(EmbedError::Completion(CompletionError::ContextExceeded(refusal))) => {
+                        return Err(too_long(refusal))
+                    }
+                    reply => reply?,
+                }
             }
-            EmbedRoute::Gateway(_) => {
-                let body = gateway_wire::build_body(batch, request.purpose.input_type());
-                let reply = with_retry(sleep, cancel, || {
-                    complete.complete(CompletionCall::whole(wire, body.clone(), timeout))
-                })?
-                .into_gateway_embed()?;
-                gateway::vectors(reply, batch.len())?
-            }
+            reply => reply?,
         };
         // An empty vector is no embedding at any width, known or measured.
         if let Some(position) = reply.vectors.iter().position(Vec::is_empty) {
@@ -191,6 +232,49 @@ fn embed_with(
         model: model.to_string(),
         dims: width.unwrap_or_default(),
         usage,
+        truncated: truncated
+            .iter()
+            .enumerate()
+            .filter_map(|(index, cut)| cut.then_some(index))
+            .collect(),
+    })
+}
+
+/// One sub-batch sent on `route`, its vectors in input order.
+#[allow(clippy::too_many_arguments)]
+fn send_batch(
+    complete: &dyn Complete,
+    route: &EmbedRoute,
+    model: &str,
+    capabilities: &cairn_models_types::embedding::EmbeddingCapabilities,
+    purpose: Purpose,
+    dimensions: Option<u32>,
+    batch: &[String],
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    sleep: &dyn Fn(Duration),
+) -> Result<Reply, EmbedError> {
+    let wire = route.completion_wire();
+    Ok(match route {
+        EmbedRoute::OpenAi(endpoint) => {
+            let input_type = matches!(capabilities.purpose, PurposeHandling::Native)
+                .then(|| purpose.input_type());
+            let mut body = openai_wire::build_body(model, batch, dimensions, input_type);
+            crate::wire::merge_extras(&mut body, &endpoint.extras);
+            let reply = with_retry(sleep, cancel, || {
+                complete.complete(CompletionCall::whole(wire, body.clone(), timeout))
+            })?
+            .into_embeddings()?;
+            openai::vectors(reply, batch.len(), route.provider_name())?
+        }
+        EmbedRoute::Gateway(_) => {
+            let body = gateway_wire::build_body(batch, purpose.input_type());
+            let reply = with_retry(sleep, cancel, || {
+                complete.complete(CompletionCall::whole(wire, body.clone(), timeout))
+            })?
+            .into_gateway_embed()?;
+            gateway::vectors(reply, batch.len())?
+        }
     })
 }
 
