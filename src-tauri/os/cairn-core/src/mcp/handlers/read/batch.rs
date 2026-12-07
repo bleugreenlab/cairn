@@ -938,6 +938,7 @@ async fn produce_resource_segment(
     if rendered.failed {
         let mut segment = error_segment(target, rendered.content);
         segment.meta.adjustments = adjustment_lines;
+        segment.affordance = rendered.affordance;
         return segment;
     }
     let affordance = rendered.affordance;

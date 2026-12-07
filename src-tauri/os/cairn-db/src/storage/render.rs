@@ -589,6 +589,36 @@ fn line_unit(meta: &SegmentMeta) -> bool {
     matches!(meta.natural_unit, NaturalUnit::Line | NaturalUnit::File)
 }
 
+/// The offset a line window asked for, when it starts past the end of a
+/// non-empty body and so shows nothing. The window clamps its start to the
+/// body's end, so the offset the reader typed is read back from the target.
+fn offset_past_end(meta: &SegmentMeta, shown: usize) -> Option<usize> {
+    let total = meta.total_units.filter(|total| *total > 0)?;
+    (line_unit(meta) && shown == 0 && meta.offset >= total)
+        .then(|| target_query_usize(&meta.uri, "offset").unwrap_or(meta.offset))
+}
+
+/// The sentence an empty line window carries in place of a body, when its
+/// offset is past the end: how long the body is, and how to read it.
+fn past_end_sentence(meta: &SegmentMeta, shown: usize) -> Option<String> {
+    if !matches!(
+        meta.kind,
+        SegmentKind::File | SegmentKind::Web | SegmentKind::Resource
+    ) {
+        return None;
+    }
+    let offset = offset_past_end(meta, shown)?;
+    let total = meta.total_units?;
+    let noun = if meta.kind == SegmentKind::File {
+        "file"
+    } else {
+        "body"
+    };
+    Some(format!(
+        "The {noun} has {total} lines, so offset={offset} is past its end; offset=0 reads from the start and offset=-N the last N lines."
+    ))
+}
+
 /// The terse suffix projection for a segment, or `None` when no useful count
 /// fits (directory, image, non-content state, or an empty body).
 fn segment_suffix(meta: &SegmentMeta, shown: usize) -> Option<String> {
@@ -608,6 +638,9 @@ fn segment_suffix(meta: &SegmentMeta, shown: usize) -> Option<String> {
             let total = meta.total_units?;
             if total == 0 {
                 return None;
+            }
+            if let Some(offset) = offset_past_end(meta, shown) {
+                return Some(format!("{total} lines; offset {offset} is past the end"));
             }
             Some(format!(
                 "lines {}\u{2013}{} of {}",
@@ -936,7 +969,10 @@ fn render_with<'t>(
 
         let head = header(&meta, cut.shown_lines, truncated);
         let mut candidate = if cut.body.is_empty() {
-            head.clone()
+            match past_end_sentence(&meta, cut.shown_lines) {
+                Some(sentence) => format!("{head}\n{sentence}"),
+                None => head.clone(),
+            }
         } else {
             format!("{head}\n{}", cut.body)
         };
@@ -2076,6 +2112,27 @@ mod tests {
         meta.total_units = Some(total);
         meta.offset = offset;
         ReadSegment::text(numbered_body, meta)
+    }
+
+    /// An offset past the end of a short body is said in words, never as an
+    /// inverted range like `[lines 2–1 of 1]`.
+    #[test]
+    fn an_offset_past_the_end_says_how_long_the_body_is() {
+        let window = window_text_lines("only line", Some(1470), Some(14));
+        let mut meta = SegmentMeta::new(
+            "cairn://p/X/vcs/ancestry?offset=1470&limit=14",
+            SegmentKind::Resource,
+            NaturalUnit::Line,
+        );
+        meta.total_units = Some(window.total);
+        meta.offset = window.offset;
+        meta.limit = Some(14);
+        let out = render_segment(ReadSegment::text(window.body, meta), 10_000);
+        assert_eq!(
+            out.text,
+            "=== cairn://p/X/vcs/ancestry?offset=1470&limit=14 [1 lines; offset 1470 is past the end] ===\nThe body has 1 lines, so offset=1470 is past its end; offset=0 reads from the start and offset=-N the last N lines."
+        );
+        assert!(out.meta.continuation.is_none());
     }
 
     /// The shown-line count a composed batch's `[lines 1–N of M — ...]`

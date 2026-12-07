@@ -303,6 +303,57 @@ async fn annotate_refuses_what_it_should_not_attribute() {
     ));
 }
 
+/// The path a compiler prints is relative to its own workspace, so it is a
+/// tracked path with its leading directories missing. One tracked file ending
+/// in it is that file; several are named rather than guessed between.
+#[tokio::test]
+async fn annotate_reads_a_missing_path_as_the_one_tracked_file_ending_in_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    git(path, &["init", "-q", "-b", "main"]);
+    git(path, &["config", "user.email", "test@cairn.local"]);
+    git(path, &["config", "user.name", "Cairn Test"]);
+    let checks = path.join("src-tauri/os/cairn-core/src/execution");
+    std::fs::create_dir_all(&checks).unwrap();
+    std::fs::write(checks.join("checks.rs"), lines(1..4, "check")).unwrap();
+    for twin in ["one", "two"] {
+        std::fs::create_dir_all(path.join(twin)).unwrap();
+        std::fs::write(path.join(twin).join("mod.rs"), "twin\n").unwrap();
+    }
+    let head = commit_all(path, "seed");
+    init_store(path).await;
+
+    let blame = annotate(
+        path,
+        &head,
+        "os/cairn-core/src/execution/checks.rs",
+        1 << 20,
+        LIMIT,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        blame.path,
+        "src-tauri/os/cairn-core/src/execution/checks.rs"
+    );
+    assert_eq!(blame.lines.len(), 3);
+    assert_eq!(blame.lines[0].text, "check 1");
+
+    match annotate(path, &head, "mod.rs", 1 << 20, LIMIT).await {
+        Err(HistoryError::PathAmbiguous {
+            candidates, total, ..
+        }) => {
+            assert_eq!(candidates, ["one/mod.rs", "two/mod.rs"]);
+            assert_eq!(total, 2);
+        }
+        other => panic!("an ambiguous suffix names its candidates: {other:?}"),
+    }
+    assert!(matches!(
+        annotate(path, &head, "execution/nope.rs", 1 << 20, LIMIT).await,
+        Err(HistoryError::PathAbsent { .. })
+    ));
+}
+
 #[tokio::test]
 async fn a_walk_past_its_deadline_times_out_instead_of_answering_partially() {
     let f = fixture().await;

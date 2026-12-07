@@ -90,7 +90,7 @@ impl VcsOp {
             ],
             Self::Ancestry => &["from", "to", "format"],
             Self::Log => &["from", "to", "path", "limit", "offset", "format"],
-            Self::Blame => &["rev", "path", "lines", "format"],
+            Self::Blame => &["rev", "path", "lines", "limit", "offset", "format"],
         }
     }
 
@@ -194,7 +194,8 @@ struct VcsQuery {
     path: Option<String>,
     rev: Option<String>,
     lines: Option<(usize, usize)>,
-    /// The log page size; `None` is every commit in the range.
+    /// The page size: commits on log, source lines on blame; `None` is every
+    /// one.
     limit: Option<usize>,
     offset: usize,
     json: bool,
@@ -289,6 +290,12 @@ fn parse_query(op: VcsOp, params: &[QueryParam], limits: ReadLimits) -> Result<V
                     .parse()
                     .map_err(|_| format!("Invalid limit '{value}'"))?;
                 match limits {
+                    // A blame page is source lines, and the whole file is its
+                    // default, so it has no page maximum to clamp to.
+                    _ if op == VcsOp::Blame && limit == 0 => {
+                        return Err("limit must be at least 1".to_string());
+                    }
+                    _ if op == VcsOp::Blame => requested_limit = Some(limit),
                     ReadLimits::Paged if limit == 0 || limit > LOG_MAX_LIMIT => {
                         return Err(format!("limit must be between 1 and {LOG_MAX_LIMIT}"));
                     }
@@ -310,7 +317,11 @@ fn parse_query(op: VcsOp, params: &[QueryParam], limits: ReadLimits) -> Result<V
             _ => unreachable!("allowed_keys covers every arm"),
         }
     }
-    query.limit = limits.limit(requested_limit, LOG_DEFAULT_LIMIT, Some(LOG_MAX_LIMIT));
+    query.limit = if op == VcsOp::Blame {
+        requested_limit
+    } else {
+        limits.limit(requested_limit, LOG_DEFAULT_LIMIT, Some(LOG_MAX_LIMIT))
+    };
     if op == VcsOp::Diff {
         if query.commit.is_some() && (query.from.is_some() || query.to.is_some()) {
             return Err("vcs/diff takes commit=REF or from/to, not both".to_string());
@@ -513,26 +524,23 @@ pub(super) async fn read_vcs(
     op: VcsOp,
     params: &[QueryParam],
     limits: ReadLimits,
-) -> String {
-    let query = match parse_query(op, params, limits) {
-        Ok(query) => query,
-        Err(error) => return error,
-    };
+) -> Result<String, String> {
+    let query = parse_query(op, params, limits)?;
     let db = orch.db.for_project(project).await;
-    let project_id = match project_id_by_key(&db, project).await {
-        Ok(project_id) => project_id,
-        Err(error) => return error,
+    let project_id = project_id_by_key(&db, project).await?;
+    let body = match op {
+        VcsOp::Diff => read_diff(orch, request, project, &project_id, &query).await?,
+        VcsOp::Ancestry => read_ancestry(orch, request, project, &project_id, &query).await?,
+        VcsOp::Log => read_log(orch, request, project, &project_id, &query).await?,
+        // A blame page reports its own adjustments, the path it resolved
+        // among them.
+        VcsOp::Blame => {
+            return blame_record_page(orch, request, project, &project_id, &query)
+                .await
+                .map(|page| page.body)
+        }
     };
-    let result = match op {
-        VcsOp::Diff => read_diff(orch, request, project, &project_id, &query).await,
-        VcsOp::Ancestry => read_ancestry(orch, request, project, &project_id, &query).await,
-        VcsOp::Log => read_log(orch, request, project, &project_id, &query).await,
-        VcsOp::Blame => read_blame(orch, request, project, &project_id, &query).await,
-    };
-    match result {
-        Ok(body) => with_adjustments(body, &query),
-        Err(error) => error,
-    }
+    Ok(with_adjustments(body, &query))
 }
 
 /// A computation in progress for one answer key, shared by every read that
@@ -1425,31 +1433,50 @@ struct BlameLine {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct BlameAnswer {
+    /// The file blamed: the requested path, or the one tracked file whose path
+    /// ends in it.
+    path: String,
     lines: Vec<BlameLine>,
     commits: std::collections::BTreeMap<String, LogEntry>,
 }
 
 impl StoreAnswer for BlameAnswer {}
 
-async fn read_blame(
+const PATH_ENDS_ONE_FILE: &str =
+    "the path names no file at this revision, and exactly one tracked file's path ends in it";
+
+/// `vcs/blame` as a page the read view continues in source lines: `offset`
+/// and `limit` count the file's lines, so `offset=N&limit=M` is lines
+/// N+1..N+M and a continuation resumes at the next unread line.
+pub(super) async fn read_blame_page(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     project: &str,
+    params: &[QueryParam],
+    limits: ReadLimits,
+) -> Result<RecordPage, String> {
+    let query = parse_query(VcsOp::Blame, params, limits)?;
+    let db = orch.db.for_project(project).await;
+    let project_id = project_id_by_key(&db, project).await?;
+    blame_record_page(orch, request, project, &project_id, &query).await
+}
+
+async fn blame_answer(
     project_id: &str,
-    query: &VcsQuery,
-) -> Result<String, String> {
-    let path = query.path.clone().unwrap_or_default();
-    let rev = resolve_or_default(orch, request, project_id, "rev", query.rev.as_deref()).await?;
+    rev: &Endpoint,
+    path: &str,
+    max_bytes: usize,
+) -> Result<BlameAnswer, String> {
     let store = rev.resolution.repository_path.clone();
     let commit = rev.commit().to_string();
-    let max_bytes = bound(query.limits, BLAME_MAX_BYTES);
     let key = format!("blame|{project_id}|{commit}|{path}|{max_bytes}");
-    let blame_path = path.clone();
-    let answer = cached("blame", &key, async move {
+    let blame_path = path.to_string();
+    cached("blame", &key, async move {
         let annotation = history::annotate(&store, &commit, &blame_path, max_bytes, QUERY_LIMIT)
             .await
             .map_err(|error| history_error("blame", error))?;
         Ok(BlameAnswer {
+            path: annotation.path,
             lines: annotation
                 .lines
                 .into_iter()
@@ -1466,16 +1493,78 @@ async fn read_blame(
                 .collect(),
         })
     })
-    .await?;
-    let (start, end) = query.lines.unwrap_or((1, answer.lines.len().max(1)));
-    let window = answer
+    .await
+}
+
+async fn blame_record_page(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    project: &str,
+    project_id: &str,
+    query: &VcsQuery,
+) -> Result<RecordPage, String> {
+    let requested = query.path.clone().unwrap_or_default();
+    let rev = resolve_or_default(orch, request, project_id, "rev", query.rev.as_deref()).await?;
+    let max_bytes = bound(query.limits, BLAME_MAX_BYTES);
+    let answer = blame_answer(project_id, &rev, &requested, max_bytes).await?;
+    let mut query = query.clone();
+    if answer.path != requested {
+        query.adjustments.push(Adjustment::new(
+            "?path",
+            format!("`path={requested}`"),
+            format!("`path={}`", answer.path),
+            PATH_ENDS_ONE_FILE,
+        ));
+    }
+    let mut page = render_blame(project, &query, &rev, answer);
+    let before = page.body.lines().count();
+    page.body = with_adjustments(page.body, &query);
+    let added = page.body.lines().count().saturating_sub(before);
+    page.prelude_lines = page.prelude_lines.map(|lines| lines + added);
+    Ok(page)
+}
+
+/// One page of a blame: the lines `lines=A-B` bounds and `offset`/`limit`
+/// page within. Both name source lines, so they compose: a continuation's
+/// `offset` beside the range it continues reads the rest of that range.
+fn render_blame(
+    project: &str,
+    query: &VcsQuery,
+    rev: &Endpoint,
+    answer: BlameAnswer,
+) -> RecordPage {
+    let path = &answer.path;
+    let total = answer.lines.len();
+    let (first, last) = query
+        .lines
+        .map_or((0, total), |(start, end)| (start - 1, end.min(total)));
+    let start = first.max(query.offset);
+    let end = query
+        .limit
+        .map_or(last, |limit| start.saturating_add(limit).min(last));
+    let window: Vec<(usize, &BlameLine)> = answer
         .lines
         .iter()
         .enumerate()
-        .skip(start - 1)
-        .take(end + 1 - start);
+        .skip(start)
+        .take(end.saturating_sub(start))
+        .collect();
+    let record_page = |body: String, prelude_lines: Option<usize>| RecordPage {
+        body,
+        noun: "lines",
+        offset: start,
+        limit: query.limit,
+        shown: window.len(),
+        // A `lines=A-B` read is the range it names, complete as asked; only
+        // an open read counts toward the end of the file.
+        total: query.lines.is_none().then_some(total),
+        more: false,
+        prelude_lines,
+        unit_ends: None,
+    };
     if query.json {
         let lines: Vec<_> = window
+            .iter()
             .map(|(index, line)| {
                 serde_json::json!({
                     "line": index + 1,
@@ -1500,25 +1589,40 @@ async fn read_blame(
                 )
             })
             .collect();
-        return Ok(serde_json::to_string_pretty(&serde_json::json!({
+        let body = serde_json::to_string_pretty(&serde_json::json!({
             "rev": rev.json(),
             "path": path,
+            "totalLines": total,
             "lines": lines,
             "commits": commits,
         }))
-        .unwrap_or_default());
+        .unwrap_or_default();
+        return record_page(body, None);
     }
     let mut out = format!(
-        "# Store blame - {project} / {path}\n\n- At: `{}`\n\n",
+        "# Store blame - {project} / {path}\n\n- At: `{}`\n",
         rev.label
     );
-    if answer.lines.is_empty() {
-        out.push_str("(empty file)\n");
-        return Ok(out);
+    if let Some((start, end)) = query.lines {
+        out.push_str(&format!("- Lines: {start}\u{2013}{end} of {total}\n"));
     }
-    let width = answer.lines.len().to_string().len();
+    out.push('\n');
+    if total == 0 {
+        out.push_str("(empty file)\n");
+        return record_page(out, None);
+    }
+    if window.is_empty() {
+        out.push_str(&format!(
+            "`{path}` has {total} lines, so there are none from line {} on.\n",
+            start + 1
+        ));
+        return record_page(out, None);
+    }
+    let width = total.to_string().len();
     out.push_str("```\n");
-    for (index, line) in window {
+    // Every row is one source line, after the lines written so far.
+    let prelude_lines = out.lines().count();
+    for (index, line) in &window {
         let entry = answer.commits.get(&line.commit);
         let author = entry.map(|entry| entry.author.as_str()).unwrap_or("?");
         let author: String = author.chars().take(16).collect();
@@ -1535,7 +1639,7 @@ async fn read_blame(
         ));
     }
     out.push_str("```\n");
-    Ok(out)
+    record_page(out, Some(prelude_lines))
 }
 
 mod summaries;

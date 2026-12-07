@@ -81,11 +81,13 @@ impl RenderedResource {
         }
     }
 
-    /// A read that failed, carrying its error.
-    pub fn failed(error: String) -> Self {
+    /// A read that failed, carrying its error and, when the resource resolved,
+    /// its affordance block: a refusal is where the reader most needs the
+    /// filters the resource takes.
+    pub fn failed(error: String, affordance: Option<Affordance>) -> Self {
         Self {
             failed: true,
-            ..Self::line(error, None, None, None)
+            ..Self::line(error, affordance, None, None)
         }
     }
 

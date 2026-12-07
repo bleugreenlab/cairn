@@ -39,6 +39,7 @@ pub mod maintenance;
 pub mod memory;
 pub mod net;
 pub mod operator_stop;
+pub mod path_suffix;
 pub mod paths;
 pub mod pipe_health;
 pub mod process_identity;

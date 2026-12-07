@@ -131,7 +131,7 @@ pub(crate) const PROJECT_VCS_BLAME_CONTRACT: ResourceContract = ResourceContract
     read_projections: &[
         ProjectionSpec {
             key: "path",
-            values: "required repository-relative file path",
+            values: "required repository-relative file path; a path no file has is read as the one tracked file whose path ends in it",
         },
         ProjectionSpec {
             key: "rev",
@@ -140,6 +140,14 @@ pub(crate) const PROJECT_VCS_BLAME_CONTRACT: ResourceContract = ResourceContract
         ProjectionSpec {
             key: "lines",
             values: "A-B to render only that 1-based inclusive line range",
+        },
+        ProjectionSpec {
+            key: "limit",
+            values: "source lines per page (default: the whole file)",
+        },
+        ProjectionSpec {
+            key: "offset",
+            values: "source lines to skip (default 0), so offset=N&limit=M is lines N+1 to N+M",
         },
         FORMAT_JSON,
     ],

@@ -145,6 +145,7 @@ pub fn paging(kind: ResourceKind) -> Paging {
         | K::ProjectIssues
         | K::ProjectCheckResults
         | K::ProjectVcsLog
+        | K::ProjectVcsBlame
         | K::ProjectEvents
         | K::WorkspaceEvents
         | K::NodeEras

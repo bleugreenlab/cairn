@@ -77,6 +77,37 @@ async fn read_batch_references_a_read_image_in_the_text_it_records() {
     assert_eq!(stored.bytes, bytes);
 }
 
+/// A failed read is its error, whole: `offset`/`limit` page a body, and an
+/// error is not one. Before, blame's one-line refusal was windowed past its
+/// end and the reply was an empty body under `[lines 2–1 of 1]`.
+#[tokio::test]
+async fn a_failed_blame_returns_its_error_whole_under_an_offset() {
+    let orch = seeded_orch().await;
+    seed_project(&orch).await;
+
+    let target = "cairn://p/rb/vcs/blame?path=os/missing.rs&rev=main&offset=1470&limit=14";
+    let envelope = read_batch_envelope(&orch, serde_json::json!([target])).await;
+
+    assert_eq!(
+        envelope.segments[0].kind,
+        SegmentKind::Error,
+        "{}",
+        envelope.text
+    );
+    assert!(
+        envelope.text.contains("Unable to resolve rev='main'"),
+        "{}",
+        envelope.text
+    );
+    // The refusal keeps the resource's filters, after the error itself.
+    let error = envelope.text.find("Unable to resolve rev='main'").unwrap();
+    let filters = envelope
+        .text
+        .find("`lines=A-B")
+        .unwrap_or_else(|| panic!("no blame affordance block: {}", envelope.text));
+    assert!(error < filters, "{}", envelope.text);
+}
+
 #[tokio::test]
 async fn read_batch_bare_home_resolves_to_node_summary() {
     let orch = seeded_orch().await;

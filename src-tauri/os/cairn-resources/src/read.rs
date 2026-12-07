@@ -1457,6 +1457,7 @@ pub async fn produce_cairn_resource(
                 cairn_core::internal::mcp::handlers::resources::unparsed_uri_refusal(
                     &identity, &refusal,
                 ),
+                None,
             )
         }
     };
@@ -1674,7 +1675,7 @@ pub async fn produce_cairn_resource(
     };
     let materialized_body = match materialized_body {
         Some(Ok(body)) => Some(body),
-        Some(Err(error)) => return RenderedResource::failed(error),
+        Some(Err(error)) => return RenderedResource::failed(error, affordance),
         None => None,
     };
 
@@ -1833,7 +1834,12 @@ pub async fn produce_cairn_resource(
             } else if let Some(results) = &materialized_body {
                 results.clone()
             } else {
-                off_frame(|| render_resource_body(orch, request, &resource, body_params)).await
+                match off_frame(|| render_resource_body(orch, request, &resource, body_params))
+                    .await
+                {
+                    Ok(body) => body,
+                    Err(error) => return RenderedResource::failed(error, affordance),
+                }
             };
             let mut window =
                 match cairn_core::internal::mcp::handlers::search::grep_materialized_body(
@@ -1982,9 +1988,14 @@ pub async fn produce_cairn_resource(
         CairnResource::NodeChat { .. } | CairnResource::TaskChat { .. }
     );
     if is_chat_digest {
-        let content =
-            off_frame(|| render_resource_body(orch, request, &resource, split.params.clone()))
-                .await;
+        let content = match off_frame(|| {
+            render_resource_body(orch, request, &resource, split.params.clone())
+        })
+        .await
+        {
+            Ok(content) => content,
+            Err(error) => return RenderedResource::failed(error, affordance),
+        };
         let shown_turns = rendered_chat_turn_count(&content);
         let total_turns = rendered_chat_total_turns(&content).unwrap_or(shown_turns);
         let resolved_offset = match view_offset.unwrap_or(0) {
@@ -2049,7 +2060,7 @@ pub async fn produce_cairn_resource(
                     }
                     RenderedResource::record(page, affordance)
                 }
-                Err(error) => RenderedResource::line(error, affordance, None, None),
+                Err(error) => RenderedResource::failed(error, affordance),
             };
         }
     }
@@ -2063,7 +2074,12 @@ pub async fn produce_cairn_resource(
     };
     let mut content = match materialized_body {
         Some(results) => results,
-        None => off_frame(|| render_resource_body(orch, request, &resource, body_params)).await,
+        None => {
+            match off_frame(|| render_resource_body(orch, request, &resource, body_params)).await {
+                Ok(body) => body,
+                Err(error) => return RenderedResource::failed(error, affordance),
+            }
+        }
     };
     if let Some(canonical) = migrated_annotation {
         content = with_migrated_annotation(&canonical, &content);
@@ -2321,6 +2337,16 @@ async fn produce_record_page(
             )
             .await
         }
+        CairnResource::ProjectVcsBlame { project } => {
+            super::vcs::read_blame_page(
+                orch,
+                request,
+                project,
+                params,
+                ReadLimits::for_request(request),
+            )
+            .await
+        }
         CairnResource::ProjectEvents { project } => {
             super::events::list_page(orch, Some(project), params, limits).await
         }
@@ -2569,7 +2595,11 @@ async fn grep_chat_transcript(
     Some(found)
 }
 
-/// Render one resource's body: the dispatcher every line-unit read ends in.
+/// Render one resource's body, or the failure that stopped it: the dispatcher
+/// every line-unit read ends in. A failure is returned apart from content so
+/// the read reports it as an error, whole: never line-windowed by
+/// `offset`/`limit`, never searched by `grep`. An arm whose renderer reports
+/// its failure as a value returns that `Result`; the rest are bodies.
 ///
 /// Every arm that awaits builds its future through `off_frame`. In a debug
 /// build this function's poll frame is otherwise about twice the sum of every
@@ -2581,7 +2611,7 @@ async fn render_resource_body(
     request: &McpCallbackRequest,
     resource: &CairnResource,
     params: Vec<QueryParam>,
-) -> String {
+) -> Result<String, String> {
     // Resolve the routing target once so every per-resource reader below reads
     // from the database that owns this resource's project: the private DB for
     // global resources and every local project, or the team replica for a
@@ -2591,7 +2621,63 @@ async fn render_resource_body(
         None => orch.db.local.clone(),
     };
     let db = &*routed_db;
-    match resource.clone() {
+    let body = match resource.clone() {
+        CairnResource::ProjectVcsDiff { project } => {
+            return off_frame(|| async move {
+                super::vcs::read_vcs(
+                    orch,
+                    request,
+                    &project,
+                    super::vcs::VcsOp::Diff,
+                    &params,
+                    ReadLimits::for_request(request),
+                )
+                .await
+            })
+            .await
+        }
+        CairnResource::ProjectVcsAncestry { project } => {
+            return off_frame(|| async move {
+                super::vcs::read_vcs(
+                    orch,
+                    request,
+                    &project,
+                    super::vcs::VcsOp::Ancestry,
+                    &params,
+                    ReadLimits::for_request(request),
+                )
+                .await
+            })
+            .await
+        }
+        CairnResource::ProjectVcsLog { project } => {
+            return off_frame(|| async move {
+                super::vcs::read_vcs(
+                    orch,
+                    request,
+                    &project,
+                    super::vcs::VcsOp::Log,
+                    &params,
+                    ReadLimits::for_request(request),
+                )
+                .await
+            })
+            .await
+        }
+        CairnResource::ProjectVcsBlame { project } => {
+            return off_frame(|| async move {
+                super::vcs::read_vcs(
+                    orch,
+                    request,
+                    &project,
+                    super::vcs::VcsOp::Blame,
+                    &params,
+                    ReadLimits::for_request(request),
+                )
+                .await
+            })
+            .await
+        }
         CairnResource::Db => off_frame(|| async move {
             produce_db_sql_resource(orch, request, &params, None)
                 .await
@@ -3115,50 +3201,6 @@ async fn render_resource_body(
                 request,
                 &project,
                 &revision,
-                &params,
-                ReadLimits::for_request(request),
-            )
-            .await
-        }).await,
-        CairnResource::ProjectVcsDiff { project } => off_frame(|| async move {
-            super::vcs::read_vcs(
-                orch,
-                request,
-                &project,
-                super::vcs::VcsOp::Diff,
-                &params,
-                ReadLimits::for_request(request),
-            )
-            .await
-        }).await,
-        CairnResource::ProjectVcsAncestry { project } => off_frame(|| async move {
-            super::vcs::read_vcs(
-                orch,
-                request,
-                &project,
-                super::vcs::VcsOp::Ancestry,
-                &params,
-                ReadLimits::for_request(request),
-            )
-            .await
-        }).await,
-        CairnResource::ProjectVcsLog { project } => off_frame(|| async move {
-            super::vcs::read_vcs(
-                orch,
-                request,
-                &project,
-                super::vcs::VcsOp::Log,
-                &params,
-                ReadLimits::for_request(request),
-            )
-            .await
-        }).await,
-        CairnResource::ProjectVcsBlame { project } => off_frame(|| async move {
-            super::vcs::read_vcs(
-                orch,
-                request,
-                &project,
-                super::vcs::VcsOp::Blame,
                 &params,
                 ReadLimits::for_request(request),
             )
@@ -4597,7 +4639,8 @@ async fn render_resource_body(
             )
             .await
         }).await,
-    }
+    };
+    Ok(body)
 }
 
 /// `cairn://websearch?q=`: the query rides in `?q=` as literal text (no
