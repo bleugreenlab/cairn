@@ -1076,6 +1076,23 @@ impl Fleet {
         outcome
     }
 
+    pub(super) fn unanswered_offer_rejection(&self, executor_id: &str) -> PlacementRejection {
+        PlacementRejection {
+            unreadable_memory: Vec::new(),
+            drain_blockers: Vec::new(),
+            prediction: None,
+            executor_id: executor_id.into(),
+            executor_name: self
+                .executor_public_name(executor_id)
+                .unwrap_or_else(|| executor_id.into()),
+            reason: PlacementRejectionReason::WaitingForRoom {
+                account:
+                    "offered to this machine, but the offer remained unanswered at the wait horizon"
+                        .into(),
+            },
+        }
+    }
+
     /// Every machine's latest refusal of this entry, as placement rejections.
     ///
     /// Superseded declines are included: a machine that posted state and has

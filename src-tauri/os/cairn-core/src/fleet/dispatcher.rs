@@ -3893,7 +3893,7 @@ mod tests {
         let effects = dispatcher.deadline_reached(10 * HOUR, &mut yes());
         assert_eq!(effects.expired, vec!["e0".to_string()]);
         assert_eq!(effects.released.len(), 1);
-        assert!(!dispatcher.contains("e0"));
+        assert!(!dispatcher.entries.contains_key("e0"));
     }
 
     const CLAMPED: HardKey = HardKey {

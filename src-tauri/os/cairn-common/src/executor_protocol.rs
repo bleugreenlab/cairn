@@ -7356,6 +7356,11 @@ pub struct LearnedResourceEstimate {
 /// already sends; an older executor judges each offer and passes each hold
 /// by the same rule as before.
 ///
+/// cairn/8495 does not move the number. The runner preserves its existing
+/// placement rejection account when a horizon expires and names an unanswered
+/// offer on its selected machine. Admission and all executor frames stay the
+/// same; an older executor sends and reads exactly the same offers and answers.
+///
 /// cairn/8424 does not move the number. A compile held behind a lane that
 /// runs alone is now described by its hold alone, both in a runner's
 /// placement diagnostic and in `describe_memory_short`, whenever the memory

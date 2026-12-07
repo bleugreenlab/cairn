@@ -3722,7 +3722,7 @@ impl Fleet {
                         &request,
                         &placement_policy,
                         Some(&entry_id),
-                        Vec::new(),
+                        vec![self.unanswered_offer_rejection(&selected.executor_id)],
                     );
                     self.queue
                         .take(&key, queue::TerminalState::Expired, unix_time_ms());

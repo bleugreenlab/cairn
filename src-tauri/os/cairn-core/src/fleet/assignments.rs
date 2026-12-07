@@ -1205,19 +1205,65 @@ impl Fleet {
                     if std::mem::take(&mut self.lock_placing().panic_at_deadline) {
                         panic!("injected into the placement deadline task");
                     }
-                    // What each expiring entry stood at, read before the
-                    // dispatcher lets it go: once per expiry.
-                    let expiring = self.lock_placing().core.expiring(unix_time_ms());
-                    for entry_id in expiring {
-                        let rejected = self.waiting_rejections(&entry_id);
-                        self.lock_placing().expiring.insert(entry_id, rejected);
-                    }
-                    self.dispatch(|core, mut admit, now| core.deadline_reached(now, &mut admit));
-                    // An entry that did not expire after all is read afresh
-                    // when it does.
-                    self.lock_placing().expiring.clear();
+                    self.expire_placing(unix_time_ms());
                 }
             }
+        }
+    }
+
+    /// Snapshot and expire the same set of horizons under the placement lock.
+    pub(super) fn expire_placing(&self, now: u64) {
+        let unattached = self.unattached_enrolled_remotes();
+        loop {
+            // Read queue inputs before taking connections and placing. An entry
+            // may join meanwhile; retry rather than expire it without an account.
+            let entry_ids = self.lock_placing().core.expiring(now);
+            let inputs: HashMap<_, _> = entry_ids
+                .into_iter()
+                .map(|entry_id| {
+                    let input = self
+                        .queue
+                        .with_entry(&entry_id, |entry| {
+                            (
+                                entry.declined.clone(),
+                                entry.state.executor_id().map(str::to_string),
+                            )
+                        })
+                        .unwrap_or_default();
+                    (entry_id, input)
+                })
+                .collect();
+            let connections = self.lock_connections();
+            let mut placing = self.lock_placing();
+            let expiring = placing.core.expiring(now);
+            if expiring
+                .iter()
+                .any(|entry_id| !inputs.contains_key(entry_id))
+            {
+                continue;
+            }
+            for entry_id in expiring {
+                let (declines, offered_to) = &inputs[&entry_id];
+                let rejected = account_rows(
+                    &connections,
+                    &unattached,
+                    &placing,
+                    &entry_id,
+                    declines,
+                    offered_to.as_deref(),
+                    now,
+                )
+                .unwrap_or_default()
+                .into_iter()
+                .map(|row| row.recorded(now))
+                .collect();
+                placing.expiring.insert(entry_id, rejected);
+            }
+            self.dispatch_locked(&connections, &mut placing, |core, mut admit, _| {
+                core.deadline_reached(now, &mut admit)
+            });
+            placing.expiring.clear();
+            return;
         }
     }
 
@@ -1846,7 +1892,9 @@ impl Fleet {
         deliveries: &mut Option<mpsc::UnboundedReceiver<Delivery>>,
     ) -> Result<Placement, CellOutcome> {
         loop {
-            let joined = deliveries.is_some() && self.lock_placing().core.contains(entry_id);
+            // A withdrawn entry may still have its expiry queued here.
+            // Drain that channel before deciding whether it needs to rejoin.
+            let joined = deliveries.is_some();
             if !joined {
                 *deliveries = Some(
                     self.join_dispatcher(entry_id, request, plan.cloned(), policy)
@@ -1859,7 +1907,7 @@ impl Fleet {
                 match tokio::time::timeout(Duration::from_millis(remaining), receiver.recv()).await
                 {
                     Ok(delivery) => delivery,
-                    Err(_) => Some(Delivery::Expired(self.waiting_rejections(entry_id))),
+                    Err(_) => Some(self.assignment_timeout_delivery(entry_id, receiver)),
                 };
             match delivery {
                 Some(Delivery::Assigned(assignment)) => {
@@ -1876,7 +1924,8 @@ impl Fleet {
                         }
                     }
                 }
-                Some(Delivery::Expired(rejected)) => {
+                Some(Delivery::Expired(mut rejected)) => {
+                    self.stamp_update_bounds(&mut rejected);
                     self.leave_dispatcher(entry_id);
                     return Err(self.refuse_at_horizon(request, policy, Some(entry_id), rejected));
                 }
@@ -1894,6 +1943,19 @@ impl Fleet {
                 }
             }
         }
+    }
+
+    /// Prefer the dispatcher's delivery even when the timeout won the poll.
+    pub(super) fn assignment_timeout_delivery(
+        &self,
+        entry_id: &str,
+        receiver: &mut mpsc::UnboundedReceiver<Delivery>,
+    ) -> Delivery {
+        // Snapshot first, then drain: if expiry withdrew the entry before the
+        // snapshot, its authoritative account is already queued. If it happens
+        // after this drain, the snapshot still describes the waiting entry.
+        let rejected = self.waiting_rejections(entry_id);
+        receiver.try_recv().unwrap_or(Delivery::Expired(rejected))
     }
 
     /// The placement an assignment stands for: the machine's current link,

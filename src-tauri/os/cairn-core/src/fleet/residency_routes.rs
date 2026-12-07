@@ -1330,7 +1330,7 @@ impl Fleet {
                             &placement,
                             &prepared.placement_policy,
                             Some(&entry_id),
-                            Vec::new(),
+                            vec![self.unanswered_offer_rejection(&selected.executor_id)],
                         )),
                     )
                 }

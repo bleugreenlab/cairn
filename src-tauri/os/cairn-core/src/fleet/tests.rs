@@ -17973,6 +17973,197 @@ async fn unmeasured_work_waits_out_a_loading_model_and_places_once_it_is_healthy
     assert_eq!(placement.selected.executor_id, "remote");
 }
 
+#[tokio::test]
+async fn an_unanswered_offer_horizon_names_the_machine_in_outcome_and_rejection() {
+    for admission_kind in [CellAdmissionKind::Command, CellAdmissionKind::Residency] {
+        let pool = Fleet::default();
+        let (generation, _receiver) = residency_queue_attach(&pool, "remote");
+        let mut request = spillable_request();
+        request.repository = RepositoryLocator::ScratchOnly {
+            owner_id: request.project_id.clone(),
+        };
+        request.executor = Some(ExecutorSelector {
+            name: Some("remote".into()),
+            ..Default::default()
+        });
+        if admission_kind == CellAdmissionKind::Residency {
+            request.attempt_id = RESIDENCY_ACQUIRE_ATTEMPT_ID.into();
+        }
+        let now = unix_time_ms();
+        request.wait_horizon_unix_ms = now;
+        let (entry_id, _waiter) = pool
+            .queue
+            .enqueue(
+                queue::NewEntry {
+                    request: request.clone(),
+                    admission_kind,
+                    interactive: false,
+                    execution_residency: None,
+                    seat: crate::fleet::seat::Seat::Ordinary,
+                },
+                now,
+            )
+            .unwrap();
+        let name = pool.executor_public_name("remote").unwrap();
+        assert!(pool
+            .queue
+            .offer(&entry_id, "remote", &name, generation, now));
+        assert!(matches!(
+            pool.await_offer_answer(&entry_id, now).await,
+            OfferAnswer::Expired
+        ));
+        let outcome = pool.refuse_at_horizon(
+            &request,
+            &ActivePlacementPolicy::default_profile(),
+            Some(&entry_id),
+            vec![pool.unanswered_offer_rejection("remote")],
+        );
+        let CellOutcome::Unavailable { diagnostic, .. } = outcome else {
+            panic!("an unanswered offer must expire: {outcome:?}");
+        };
+        assert!(diagnostic.contains(&name), "{diagnostic}");
+        assert!(
+            diagnostic.contains("offer remained unanswered"),
+            "{diagnostic}"
+        );
+        assert!(
+            !diagnostic.contains("never in line for its room"),
+            "{diagnostic}"
+        );
+        let decisions = pool.recent_placements.lock().unwrap();
+        let decision = decisions.back().unwrap();
+        assert!(matches!(
+            &decision.outcome,
+            PlacementOutcome::Refused { diagnostic: recorded } if recorded == &diagnostic
+        ));
+        let rejection = decision
+            .rejected
+            .iter()
+            .find(|row| row.executor_id == "remote")
+            .unwrap();
+        assert_eq!(rejection.executor_name, name);
+        assert!(matches!(
+            &rejection.reason,
+            PlacementRejectionReason::WaitingForRoom { account }
+                if account.contains("offer remained unanswered")
+                    && !account.contains("never in line for its room")
+        ));
+    }
+}
+
+/// Expiry keeps the admission account both before withdrawal and when the
+/// timeout loses the race to the dispatcher's queued delivery.
+#[tokio::test]
+async fn a_starting_models_unmeasured_wait_keeps_its_account_at_expiry() {
+    for path in [
+        "queued delivery",
+        "timeout after withdrawal",
+        "timeout before withdrawal",
+    ] {
+        let pool = Fleet::default();
+        let (sender, _colocated) = mpsc::unbounded_channel();
+        pool.attach_executor(sender);
+        let (generation, _remote) = residency_queue_attach(&pool, "remote");
+        pool.announce_room_for_test("remote", generation);
+        let remote_name = pool.executor_public_name("remote").unwrap();
+        let mut request = spillable_request();
+        request.repository = RepositoryLocator::ScratchOnly {
+            owner_id: request.project_id.clone(),
+        };
+        request.resource_reservation = demand(0, ResourceReservationSource::Unmeasured);
+        // Drive the boundary explicitly without waiting on either real clock.
+        request.wait_horizon_unix_ms = unix_time_ms() + 60_000;
+        let horizon = request.wait_horizon_unix_ms;
+        let mut policy = ActivePlacementPolicy::default_profile();
+        policy
+            .profile
+            .routes
+            .insert(request.placement_work_class, PlacementStance::RemoteOnly);
+        measured_at(
+            pool.lock_connections().get_mut("remote").unwrap(),
+            0.1,
+            110 << 30,
+            500 << 30,
+            unix_time_ms(),
+        );
+        pool.set_model_residents(HashMap::from([(
+            remote_name.clone(),
+            vec![model_resident("starting", 100)],
+        )]));
+        let (entry, _waiter) = pool
+            .queue
+            .enqueue(
+                queue::NewEntry {
+                    request: request.clone(),
+                    admission_kind: CellAdmissionKind::Command,
+                    interactive: false,
+                    execution_residency: None,
+                    seat: crate::fleet::seat::Seat::Ordinary,
+                },
+                unix_time_ms(),
+            )
+            .unwrap();
+        let mut receiver = pool
+            .join_dispatcher(&entry, &request, None, &policy)
+            .await
+            .expect("unmeasured work waits for the starting model");
+        pool.expire_placing(horizon - 1);
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        let outcome = if path == "timeout before withdrawal" {
+            let assignments::Delivery::Expired(rejected) =
+                pool.assignment_timeout_delivery(&entry, &mut receiver)
+            else {
+                panic!("the model still holds the room");
+            };
+            pool.leave_dispatcher(&entry);
+            pool.refuse_at_horizon(&request, &policy, Some(&entry), rejected)
+        } else {
+            pool.expire_placing(horizon);
+            if path == "timeout after withdrawal" {
+                let assignments::Delivery::Expired(rejected) =
+                    pool.assignment_timeout_delivery(&entry, &mut receiver)
+                else {
+                    panic!("the deadline delivered expiry");
+                };
+                pool.refuse_at_horizon(&request, &policy, Some(&entry), rejected)
+            } else {
+                pool.await_assignment(&entry, &request, None, &policy, &mut Some(receiver))
+                    .await
+                    .expect_err("the queued expiry must not be discarded or rejoined")
+            }
+        };
+        let CellOutcome::Unavailable { diagnostic, .. } = outcome else {
+            panic!("{path}: {outcome:?}");
+        };
+        let text = serde_json::to_string(&diagnostic).unwrap();
+        assert!(
+            text.contains("deepseek-ai/DeepSeek-V4-Flash"),
+            "{path}: {text}"
+        );
+        assert!(
+            !text.contains("never in line for its room"),
+            "{path}: {text}"
+        );
+        let decisions = pool.recent_placements.lock().unwrap();
+        let decision = decisions.back().expect("the expiry records its refusal");
+        assert!(
+            decision
+                .rejected
+                .iter()
+                .any(|rejection| rejection.executor_id == "remote"
+                    && rejection.executor_name == remote_name
+                    && matches!(&rejection.reason,
+                    PlacementRejectionReason::ModelResident {
+                        model, phase, demand_unmeasured: true, ..
+                    } if model == "deepseek-ai/DeepSeek-V4-Flash" && phase == "starting")),
+            "{path}: {decision:?}"
+        );
+    }
+}
+
 /// A machine declines, announces a new room, and is offered the request
 /// again, but the requester's horizon arrives while that re-offer is out. The
 /// refusal still names the decline, and the newest placement decision for
