@@ -253,7 +253,7 @@ mod tests {
     #[test]
     fn lan_access_writes_the_wildcard_bind_and_keeps_the_rest_of_the_section() {
         let dir = tempfile::tempdir().unwrap();
-        let mut changes = settings_changes();
+        let changes = settings_changes();
         write_settings(
             dir.path(),
             &ServedApiSettings {
