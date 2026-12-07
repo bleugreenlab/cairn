@@ -674,8 +674,8 @@ fn sole_key(item: &ChangeItem) -> Option<(&str, &Value)> {
         .map(|(key, value)| (key.as_str(), value))
 }
 
-/// Whether a change submits a generation's draft, which spends one of its
-/// bounded attempts.
+/// Whether a change submits a generation's draft, which is a new revision of
+/// it.
 pub(crate) fn submits_draft(item: &ChangeItem) -> bool {
     let target = item.target.split(['?', '#']).next().unwrap_or(&item.target);
     item.mode == ChangeMode::Append
@@ -690,10 +690,11 @@ pub(crate) fn submits_draft(item: &ChangeItem) -> bool {
 }
 
 /// Why a draft is refused when the write replay ledger cannot hold its call.
-pub(crate) const UNGUARDED_DRAFT: &str = "A generated draft spends one of its generation's bounded \
-     attempts, so it is applied only when this write can be tied to its own `write` call and recorded \
-     against a second delivery. This delivery could not be, so nothing was applied and no attempt was \
-     spent. Send the `generated` item alone, in a write of its own, and send it again if this persists.";
+pub(crate) const UNGUARDED_DRAFT: &str = "A generated draft is a new revision of its generation, \
+     so it is applied only when this write can be tied to its own `write` call and recorded against a \
+     second delivery, which would otherwise land as a second revision. This delivery could not be, so \
+     nothing was applied. Send the `generated` item alone, in a write of its own, and send it again if \
+     this persists.";
 
 #[cfg(test)]
 mod tests {

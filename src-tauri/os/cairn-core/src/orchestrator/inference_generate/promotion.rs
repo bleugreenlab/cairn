@@ -615,20 +615,28 @@ impl Gate {
                 generation.id, generation.pool
             ));
         }
+        // A revision gets one verification. One that failed for the
+        // infrastructure said nothing about it, so it is verified again
+        // unchanged; the claim's own compare-and-set holds the same rule.
         if let Some(claimed) = generation.verification_id.as_deref() {
-            return match self.verification(claimed) {
+            match self.verification(claimed) {
                 Some(row) if row.outcome == "running" => {
-                    Ok(Admission::Replay(Box::new(row.clone())))
+                    return Ok(Admission::Replay(Box::new(row.clone())))
                 }
-                Some(row) => refuse(format!(
-                    "revision {} already had its one verification, {claimed}, which {}",
-                    owned.revision, row.outcome
-                )),
-                None => refuse(format!(
-                    "revision {} already had its one verification, {claimed}",
-                    owned.revision
-                )),
-            };
+                Some(row) if row.infrastructure_failure() => {}
+                Some(row) => {
+                    return refuse(format!(
+                        "revision {} already had its one verification, {claimed}, which {} because of the profile; write a revised draft",
+                        owned.revision, row.outcome
+                    ))
+                }
+                None => {
+                    return refuse(format!(
+                        "revision {} already had its one verification, {claimed}",
+                        owned.revision
+                    ))
+                }
+            }
         }
         Ok(Admission::Draft(Binding {
             generation: generation.id.clone(),
@@ -1056,6 +1064,7 @@ requirements: {{machines: 1}}
             generation_id: None,
             run_id: None,
             created_deployment: false,
+            cause: None,
         }
     }
 

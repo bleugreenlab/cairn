@@ -643,6 +643,7 @@ mod tests {
             generation_id: Some("g1".into()),
             run_id: None,
             created_deployment: true,
+            cause: None,
         }
     }
 

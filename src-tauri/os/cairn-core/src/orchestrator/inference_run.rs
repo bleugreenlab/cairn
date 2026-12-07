@@ -378,8 +378,6 @@ pub enum RunStage {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Retrying {
-    pub attempt: i64,
-    pub of: i64,
     /// The engine its newer draft runs, once it wrote one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
@@ -680,16 +678,21 @@ pub(crate) fn project(run: &RunRow, facts: &Facts) -> (RunStage, Option<String>)
         let newer_draft = generation
             .draft_written_at
             .is_some_and(|at| at > verification.started_at);
-        let retrying = (generation.attempts < generate::LAST_ATTEMPT).then(|| Retrying {
-            attempt: generation.attempts + 1,
-            of: generate::LAST_ATTEMPT,
-            engine: facts.draft_engine.clone().filter(|_| newer_draft),
-        });
+        let reason = if verification.infrastructure_failure() {
+            format!(
+                "{} for a reason outside the profile, so the same draft is verified again",
+                attempt_failed(&verification.stage)
+            )
+        } else {
+            attempt_failed(&verification.stage)
+        };
         return (
             RunStage::Failed {
-                reason: attempt_failed(&verification.stage),
+                reason,
                 engine_error: last_line(verification.reason.as_deref()),
-                retrying,
+                retrying: Some(Retrying {
+                    engine: facts.draft_engine.clone().filter(|_| newer_draft),
+                }),
             },
             None,
         );
@@ -1455,6 +1458,7 @@ mod tests {
             generation_id: Some("g".into()),
             run_id: Some(1),
             created_deployment: true,
+            cause: None,
         }
     }
     fn pending(id: &str) -> Pending {
@@ -1664,17 +1668,17 @@ mod tests {
             RunStage::Cancelled,
             "a cancelled request is not a failure"
         );
-        let mut exhausted = generation("exhausted");
-        exhausted.outcome = Some(serde_json::json!({"why": "its third candidate failed"}));
+        let mut gave_up = generation("gaveUp");
+        gave_up.outcome = Some(serde_json::json!({"why": "no build fits its memory"}));
         assert_eq!(
             stage(
                 &run(),
                 Facts {
-                    generation: Some(exhausted),
+                    generation: Some(gave_up),
                     ..Facts::default()
                 }
             ),
-            RunStage::failed("generation g ended exhausted: its third candidate failed")
+            RunStage::failed("generation g ended gaveUp: no build fits its memory")
         );
         assert_eq!(
             stage(
@@ -1720,11 +1724,7 @@ mod tests {
             RunStage::Failed {
                 reason: "It failed while loading".into(),
                 engine_error: Some("ValueError: Unsupported model type: inkling2".into()),
-                retrying: Some(Retrying {
-                    attempt: 2,
-                    of: 3,
-                    engine: None,
-                }),
+                retrying: Some(Retrying { engine: None }),
             },
             "the failed draft is no engine Cairn is trying instead"
         );
@@ -1746,13 +1746,28 @@ mod tests {
             RunStage::Question,
             "a question the operator can act on wins over the failure"
         );
-        open.attempts = 3;
+        open.attempts = 5;
         assert!(
             matches!(
                 stage(&run(), facts(&open)),
-                RunStage::Failed { retrying: None, .. }
+                RunStage::Failed {
+                    retrying: Some(_),
+                    ..
+                }
             ),
-            "no candidates left: nothing is being retried"
+            "no number of submissions stops an open generation trying again"
+        );
+        let mut infra = facts(&open);
+        if let Some(verification) = infra.verification.as_mut() {
+            verification.cause = Some(cairn_inference::control::FailureCause::Infrastructure);
+        }
+        assert!(
+            matches!(
+                stage(&run(), infra),
+                RunStage::Failed { reason, .. }
+                    if reason == "It failed while loading for a reason outside the profile, so the same draft is verified again"
+            ),
+            "a failure the infrastructure caused says so"
         );
     }
     #[test]
@@ -1885,14 +1900,12 @@ mod tests {
                 reason: "x".into(),
                 engine_error: Some("y".into()),
                 retrying: Some(Retrying {
-                    attempt: 2,
-                    of: 3,
                     engine: Some("llama.cpp".into()),
                 }),
             })
             .unwrap(),
             serde_json::json!({"kind": "failed", "reason": "x", "engineError": "y",
-                "retrying": {"attempt": 2, "of": 3, "engine": "llama.cpp"}})
+                "retrying": {"engine": "llama.cpp"}})
         );
         assert_eq!(
             serde_json::to_value(RunStage::Cancelled).unwrap(),

@@ -539,13 +539,19 @@ fn phase_summary(view: &InferenceView, id: &DeploymentId) -> String {
             at_ms,
             reason,
             was_healthy,
+            cause,
         } => format!(
-            "failed {}{}: {reason}",
+            "failed {}{}{}: {reason}",
             at(view, *at_ms),
             if *was_healthy {
                 " after it had been healthy"
             } else {
                 ""
+            },
+            if cause.is_profile() {
+                ""
+            } else {
+                ", for a reason outside its profile"
             }
         ),
     }
@@ -1108,6 +1114,14 @@ fn verification_line(view: &InferenceView, row: &VerificationRow) -> String {
     }
     if let Some(reason) = &row.reason {
         parts.push(format!("reason: {reason}"));
+    }
+    if row.infrastructure_failure() {
+        parts.push(
+            "cause: infrastructure (outside the profile; the same profile can be verified again)"
+                .into(),
+        );
+    } else if row.outcome == "failed" {
+        parts.push("cause: profile".into());
     }
     if row.stale(&view.inventory) {
         parts.push("stale: the profile has changed since".into());

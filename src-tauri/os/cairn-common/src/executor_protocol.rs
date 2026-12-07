@@ -7375,6 +7375,15 @@ pub struct LearnedResourceEstimate {
 /// offer on its selected machine. Admission and all executor frames stay the
 /// same; an older executor sends and reads exactly the same offers and answers.
 ///
+/// cairn/8492 does not move the number. `DeploymentPhaseReport::Failed` gains
+/// an additive, defaulted `infrastructure` flag, set by an executor whose
+/// start failed for a reason outside the profile (a pinned file's download
+/// broke in transfer). It is skipped when false, so an older runner reads the
+/// same frame it always has and treats the failure as the profile's, and an
+/// older executor never sends it, so a newer runner reads its failures as the
+/// profile's, exactly as before. Nothing is gated on it: it only decides
+/// whether a generated draft may be verified again unchanged.
+///
 /// cairn/8424 does not move the number. A compile held behind a lane that
 /// runs alone is now described by its hold alone, both in a runner's
 /// placement diagnostic and in `describe_memory_short`, whenever the memory
@@ -30361,6 +30370,12 @@ pub enum DeploymentPhaseReport {
     Stopped,
     Failed {
         reason: String,
+        /// It failed for a reason outside the profile (a pinned file's
+        /// download broke in transfer), so the same profile may run again.
+        /// False, and absent from the frame, for a failure the profile
+        /// caused or an executor that predates the flag.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        infrastructure: bool,
     },
 }
 
@@ -32588,6 +32603,15 @@ mod tests {
                 deployment: "dsv4f-tp2".into(),
                 phase: DeploymentPhaseReport::Failed {
                     reason: "the start script exited 1".into(),
+                    infrastructure: false,
+                },
+            },
+            ExecutorMessage::DeploymentReport {
+                command_id: "start-2".into(),
+                deployment: "dsv4f-tp2".into(),
+                phase: DeploymentPhaseReport::Failed {
+                    reason: "pinned file o/m@r/a on rank 0 could not be downloaded".into(),
+                    infrastructure: true,
                 },
             },
             ExecutorMessage::DeploymentReport {

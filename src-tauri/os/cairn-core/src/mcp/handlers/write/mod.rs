@@ -1706,10 +1706,11 @@ async fn handle_write_attempt(
             .filter(|_| request.tool_use_id.is_none())
             .map(|call| call.register_found(orch));
 
-        // A generated draft spends one of its generation's bounded attempts, so it
-        // applies only under this ledger's resource claim: a delivery that cannot
-        // name its own call, or that rides a file batch's ledger, could be a second
-        // delivery spending a second attempt.
+        // A generated draft is a new revision of its generation (it clears the
+        // revision's verification and the profile shown), so it applies only
+        // under this ledger's resource claim: a delivery that cannot name its own
+        // call, or that rides a file batch's ledger, could be a second delivery
+        // landing as a second revision.
         let draft_item = payload
             .changes
             .iter()

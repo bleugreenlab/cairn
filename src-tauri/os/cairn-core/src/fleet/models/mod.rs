@@ -133,6 +133,7 @@ pub mod testing {
             at_ms,
             reason: reason.into(),
             was_healthy: false,
+            cause: cairn_inference::control::FailureCause::Profile,
         }
     }
 
@@ -142,6 +143,7 @@ pub mod testing {
             at_ms,
             reason: reason.into(),
             was_healthy: true,
+            cause: cairn_inference::control::FailureCause::Profile,
         }
     }
 

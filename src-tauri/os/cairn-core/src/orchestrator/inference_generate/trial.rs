@@ -846,6 +846,7 @@ requirements: {{machines: 1}}
             generation_id: None,
             run_id: None,
             created_deployment: false,
+            cause: None,
         }
     }
 
@@ -977,7 +978,7 @@ requirements: {{machines: 1}}
 
         // Any ending but a confirmation: rejected, cancelled, given up,
         // exhausted.
-        for state in ["cancelled", "gaveUp", "cannotRun", "exhausted", "failed"] {
+        for state in ["cancelled", "gaveUp", "cannotRun", "failed"] {
             let mut ended = awaiting.clone();
             ended.state = state.into();
             let mut row = row.clone();

@@ -511,7 +511,7 @@ fn generation_section(out: &mut String, view: &GenerationView) {
     let row = &view.row;
     let _ = writeln!(
         out,
-        "## {}\n\n- model: {}\n- pool: {}\n- state: {}\n- run: {}\n- candidate submissions: {}/3\n- draft revision: {}",
+        "## {}\n\n- model: {}\n- pool: {}\n- state: {}\n- run: {}\n- candidate submissions: {}\n- draft revision: {}",
         row.id,
         row.model,
         row.pool,

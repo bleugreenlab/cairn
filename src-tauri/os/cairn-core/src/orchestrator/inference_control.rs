@@ -30,8 +30,8 @@ use cairn_common::executor_protocol::{
 use cairn_common::wire_vocabulary::{Measurement, MeasurementReading};
 use cairn_db::turso::params;
 use cairn_inference::control::{
-    self, Allocation, AllocationWatch, LoadOutcome, Observation, Phase, Report, Request,
-    START_TIMEOUT_SECS, STOPPED_HEALTH_WAIT_SECS, STOP_TIMEOUT_SECS,
+    self, Allocation, AllocationWatch, FailureCause, LoadOutcome, Observation, Phase, Report,
+    Request, START_TIMEOUT_SECS, STOPPED_HEALTH_WAIT_SECS, STOP_TIMEOUT_SECS,
 };
 use cairn_inference::fit::predict_need;
 use cairn_inference::render::render;
@@ -1181,7 +1181,17 @@ fn report_of(phase: DeploymentPhaseReport) -> Report {
         DeploymentPhaseReport::Healthy { ran_start, .. } => Report::Healthy { ran_start },
         DeploymentPhaseReport::Stopping => Report::Stopping,
         DeploymentPhaseReport::Stopped => Report::Stopped,
-        DeploymentPhaseReport::Failed { reason } => Report::Failed { reason },
+        DeploymentPhaseReport::Failed {
+            reason,
+            infrastructure,
+        } => Report::Failed {
+            reason,
+            cause: if infrastructure {
+                FailureCause::Infrastructure
+            } else {
+                FailureCause::Profile
+            },
+        },
     }
 }
 
@@ -2326,6 +2336,7 @@ pub(crate) mod tests {
                 &start_id,
                 DeploymentPhaseReport::Failed {
                     reason: "the start command exited 127: not found".into(),
+                    infrastructure: false,
                 },
             ),
             5_000,
@@ -2339,6 +2350,7 @@ pub(crate) mod tests {
                 at_ms: 5_000,
                 reason: "the start command exited 127: not found".into(),
                 was_healthy: false,
+                cause: FailureCause::Profile,
             }
         );
         assert!(!failed.reserves(), "a failed start frees its machines");
@@ -2734,6 +2746,7 @@ pub(crate) mod tests {
                 &start_id,
                 DeploymentPhaseReport::Failed {
                     reason: late.into(),
+                    infrastructure: false,
                 },
             ),
             450_000,
@@ -2958,6 +2971,7 @@ pub(crate) mod tests {
                 at_ms: 441_000,
                 reason: "it stopped answering its health check".into(),
                 was_healthy: true,
+                cause: FailureCause::Profile,
             }
         );
         assert!(!failed.reserves(), "both Sparks are released");

@@ -2,13 +2,14 @@
 //! verification outcome becomes observable.
 //!
 //! [`lifecycle::settle_verification`] is the database's half: it promotes a
-//! pass whose profile the operator already confirmed, ends a generation whose
-//! last candidate failed and retries pending draft removals, and it is
-//! idempotent. A pass of an open generation's draft ends nothing: its notice
-//! tells the agent to write the profile the operator confirms. [`settle`] runs it and then does what
-//! only the orchestrator can: withdraws an ended generation's questions, tells
-//! Settings and refreshes what the model catalog offers, delivers the result
-//! to the generation's bound agent, and moves runs on. Normal completion,
+//! pass whose profile the operator already confirmed and retries pending
+//! draft removals, and it is idempotent. Settling ends no generation, pass or
+//! fail: a pass's notice tells the agent to write the profile the operator
+//! confirms, a failure the profile caused tells it to write a revised draft,
+//! and a failure the infrastructure caused tells it to verify the same draft
+//! again. [`settle`] runs it and then does what only the orchestrator can:
+//! tells Settings and refreshes what the model catalog offers, delivers the
+//! result to the generation's bound agent, and moves runs on. Normal completion,
 //! an early failure, boot recovery and startup replay all come through here,
 //! so none of them can promote a profile the catalog never hears about, or
 //! end a verification its agent is never told of.
@@ -19,8 +20,7 @@
 //! often settlement repeats, then a nudge. A crash between the two leaves the
 //! row undelivered, and [`replay`] nudges it again at startup; a crash before
 //! the row leaves it missing, and [`replay`] writes it. Every settled
-//! verification of a generation's draft is reported, pass or fail, the last
-//! candidate's and every earlier one's.
+//! verification of a generation's draft is reported, pass or fail.
 
 use cairn_db::turso::params;
 
@@ -38,6 +38,9 @@ use crate::storage::LocalDb;
 /// What a pass of an open generation's draft tells its agent to do next.
 pub(crate) const WRITE_PROFILE: &str = "Passed. Write `cairn:~/profile {}` as the only item of its write; Cairn renders it from this verification for the operator to confirm. Then end your turn.";
 
+/// What a failure the profile caused tells its agent to do next.
+pub(crate) const REDRAFT: &str = "The profile caused this failure. Change what caused it and submit a revised draft; this revision cannot be verified again. If further drafts would only be guesses, end the generation `gaveUp`.";
+
 /// The notice row verification `id`'s result is queued under.
 pub(crate) fn notice_id(verification: &str) -> String {
     format!("inference-verification:{verification}")
@@ -54,13 +57,7 @@ pub(crate) async fn settle(orch: &Orchestrator, verification: &str) {
 async fn settle_one(orch: &Orchestrator, verification: &str) {
     match lifecycle::settle_verification(&orch.db.local, verification).await {
         Ok(settled) => {
-            if let Some(ended) = &settled.ended {
-                if !ended.job_id.is_empty() {
-                    lifecycle::withdraw_questions(orch, &ended.job_id).await;
-                }
-                super::trial::settle(orch).await;
-            }
-            if settled.promoted.is_some() || settled.ended.is_some() {
+            if settled.promoted.is_some() {
                 lifecycle::announce(orch);
             }
         }
@@ -284,19 +281,8 @@ pub(crate) fn notice(
     if !measured.is_empty() {
         out.push_str(&format!("\n- recorded: {}", measured.join("; ")));
     }
-    let left = (3 - generation.attempts).max(0);
     let state = if generation.is_open() {
-        format!(
-            "open, {} of 3 candidate submissions used, {left} left{}",
-            generation.attempts,
-            if row.outcome == "passed" {
-                String::new()
-            } else if left > 0 {
-                "; write a revised draft to try again".to_string()
-            } else {
-                String::new()
-            }
-        )
+        "open".to_string()
     } else {
         let why = generation
             .outcome
@@ -314,16 +300,32 @@ pub(crate) fn notice(
     if let Some(run) = run {
         out.push_str(&format!("\n- run: cairn://inference/runs/{run}"));
     }
-    if row.outcome == "passed" && generation.is_open() {
+    if generation.is_open() {
         out.push('\n');
-        out.push_str(WRITE_PROFILE);
+        if row.outcome == "passed" {
+            out.push_str(WRITE_PROFILE);
+        } else if row.infrastructure_failure() {
+            out.push_str(&reverify(&row.profile, &row.pool));
+        } else {
+            out.push_str(REDRAFT);
+        }
     }
     out
+}
+
+/// What a failure the infrastructure caused tells its agent to do next: the
+/// draft was not judged, so the same draft is verified again as it stands.
+pub(crate) fn reverify(profile: &str, pool: &str) -> String {
+    format!(
+        "Cairn's side caused this failure, not your profile: the draft was not judged. Do not edit it. Verify the same draft again: patch cairn://inference/profiles/{profile} {{verify:{{pool:\"{pool}\"}}}}, then end your turn."
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+
+    use cairn_inference::control::FailureCause;
 
     use super::*;
 
@@ -388,6 +390,7 @@ mod tests {
             generation_id: Some("g".into()),
             run_id: Some(3),
             created_deployment: true,
+            cause: None,
         }
     }
 
@@ -417,9 +420,10 @@ mod tests {
             "{said}"
         );
         assert!(
-            said.contains("cairn://inference/generations/g is open, 1 of 3"),
+            said.contains("cairn://inference/generations/g is open\n"),
             "a pass ends nothing: {said}"
         );
+        assert!(!said.contains(" of 3"), "no submission budget: {said}");
         assert!(said.contains("- run: cairn://inference/runs/3"), "{said}");
         assert!(said.ends_with(WRITE_PROFILE), "{said}");
         assert!(
@@ -465,20 +469,34 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_with_candidates_left_says_so_and_names_its_reason() {
-        let said = notice(
-            &verification("failed", Some("out of memory")),
-            &generation("running", 1),
-            None,
-        );
+    fn a_profile_failure_asks_for_a_revised_draft_whatever_the_count() {
+        let mut row = verification("failed", Some("out of memory"));
+        row.cause = Some(FailureCause::Profile);
+        let said = notice(&row, &generation("running", 5), None);
         assert!(
             said.contains("on pool box failed: out of memory."),
             "{said}"
         );
-        assert!(
-            said.contains("is open, 1 of 3 candidate submissions used, 2 left; write a revised draft to try again"),
-            "{said}"
-        );
+        assert!(said.contains("is open\n"), "{said}");
+        assert!(said.ends_with(REDRAFT), "{said}");
         assert!(!said.contains("- run:"), "{said}");
+        let mut unclassified = verification("failed", Some("engine exited"));
+        unclassified.cause = None;
+        assert!(
+            notice(&unclassified, &generation("running", 1), None).ends_with(REDRAFT),
+            "a failure recorded before causes were reads as the profile's"
+        );
+    }
+
+    #[test]
+    fn an_infrastructure_failure_asks_to_verify_the_same_draft_again() {
+        for outcome in ["failed", "cancelled"] {
+            let mut row = verification(outcome, Some("orch restarted"));
+            row.cause = Some(FailureCause::Infrastructure);
+            let said = notice(&row, &generation("running", 1), None);
+            assert!(said.ends_with(&reverify("d", "box")), "{said}");
+            assert!(said.contains("Do not edit it"), "{said}");
+            assert!(!said.contains(REDRAFT), "{said}");
+        }
     }
 }

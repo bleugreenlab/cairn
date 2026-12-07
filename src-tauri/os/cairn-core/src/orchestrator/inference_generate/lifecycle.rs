@@ -5,9 +5,10 @@
 //! ([`record_outcome`]), its job actually ending ([`job_ended`]), the
 //! operator stopping its agent or cancelling it ([`operator_stopped`],
 //! [`cancel`]), its issue being resolved ([`issue_resolved`]), the operator
-//! confirming its profile (`super::profile::before_confirm`), its draft's
-//! verification settling ([`verification_settled`]), an exhausted candidate
-//! budget, and startup ([`reconcile_on_startup`]).
+//! confirming its profile (`super::profile::before_confirm`), and startup
+//! ([`reconcile_on_startup`]). A verification settling never ends one, pass or
+//! fail, and neither does any number of submissions: the agent decides when
+//! further drafts are guesses and ends it `gaveUp`.
 //!
 //! A verification pass is a trial: it ends nothing and saves nothing. Its
 //! agent writes the profile artifact, Cairn renders it from the pass, and the
@@ -26,7 +27,7 @@
 //! that ended normally and a session that resumes cold leave the generation
 //! open; nothing here runs on a timer. An ended generation's agent stays a
 //! conversation the operator can message, and resuming it neither restores
-//! the draft nor refunds attempts. Its issue stays open.
+//! the draft. Its issue stays open.
 
 use cairn_db::turso::params;
 use cairn_inference::{DeploymentId, InferenceProfileId};
@@ -49,16 +50,10 @@ pub const VERIFIED: &str = "verified";
 pub const FAILED: &str = "failed";
 /// Ended by the operator: a stop, a cancel, or its issue resolved.
 pub const CANCELLED: &str = "cancelled";
-/// Ended because no candidate it may still write could pass.
-pub const EXHAUSTED: &str = "exhausted";
 
 /// The outcomes a generation's agent reports for itself. It never reports
 /// `verified`: the operator's confirmation of its profile is what saves it.
 const OUTCOMES: &[&str] = &["cannotRun", "gaveUp"];
-
-/// The attempt that is a generation's last candidate (the generated door
-/// reserves at most three).
-pub(crate) const LAST_ATTEMPT: i64 = 3;
 
 /// Every state a generation ends in.
 const TERMINAL: &[&str] = &[
@@ -67,7 +62,6 @@ const TERMINAL: &[&str] = &[
     "gaveUp",
     FAILED,
     CANCELLED,
-    EXHAUSTED,
     LAUNCH_FAILED,
 ];
 
@@ -417,13 +411,12 @@ pub(crate) async fn retry_cleanup(db: &LocalDb) -> Result<usize, String> {
     Ok(pending)
 }
 
-/// What follows once verification `verification`'s outcome is stored, for the
-/// generation that claimed it: a pass leaves it open for its agent to write
-/// the profile the operator confirms (and promotes only a profile already
-/// confirmed, as after a crash); a failure of its third candidate leaves it
-/// nothing it may still verify, so it ends `exhausted`. Then every pending
-/// draft removal is retried, since the verification no longer holds what it
-/// loaded.
+/// What follows once verification `verification`'s outcome is stored: a pass
+/// leaves its generation open for its agent to write the profile the operator
+/// confirms (and promotes only a profile already confirmed, as after a crash),
+/// and a failure leaves it open for its agent to verify again or redraft. Then
+/// every pending draft removal is retried, since the verification no longer
+/// holds what it loaded.
 /// Logs rather than raises: the verification's outcome stands either way, and
 /// startup settles again.
 pub async fn verification_settled(db: &LocalDb, verification: &str) {
@@ -432,12 +425,10 @@ pub async fn verification_settled(db: &LocalDb, verification: &str) {
     }
 }
 
-/// What settling one verification changed: the profile its pass promoted, and
-/// the generation it ended.
+/// What settling one verification changed: the profile its pass promoted.
 #[derive(Debug, Default)]
 pub(crate) struct Settlement {
     pub promoted: Option<String>,
-    pub ended: Option<GenerationRow>,
 }
 
 /// The database's half of settling `verification`; the orchestrator's half
@@ -446,45 +437,9 @@ pub(crate) async fn settle_verification(
     db: &LocalDb,
     verification: &str,
 ) -> Result<Settlement, String> {
-    let mut settled = Settlement {
+    let settled = Settlement {
         promoted: promotion::settle(db, verification).await?,
-        ended: None,
     };
-    let claimant = select_generations(
-        db,
-        "WHERE verification_id = ?1",
-        Some(verification.to_string()),
-    )
-    .await?
-    .pop()
-    .filter(GenerationRow::is_open);
-    if let Some(generation) = claimant {
-        let row = load_verifications(db)
-            .await?
-            .into_iter()
-            .find(|row| row.id == verification);
-        match row {
-            Some(row)
-                if row.outcome != "running"
-                    && row.outcome != "passed"
-                    && generation.attempts >= LAST_ATTEMPT =>
-            {
-                let outcome = json!({
-                    "outcome": EXHAUSTED,
-                    "why": format!(
-                        "its third and last candidate's verification {verification} {}{}",
-                        row.outcome,
-                        row.reason.map(|reason| format!(": {reason}")).unwrap_or_default()
-                    ),
-                });
-                let (row, ended) = finalize(db, &generation.id, EXHAUSTED, Some(&outcome)).await?;
-                if ended {
-                    settled.ended = Some(row);
-                }
-            }
-            _ => {}
-        }
-    }
     retry_cleanup(db).await?;
     Ok(settled)
 }
@@ -1599,8 +1554,7 @@ requirements:
     }
 
     #[tokio::test]
-    async fn settlement_leaves_a_pass_open_for_its_profile_and_ends_a_failed_last_candidate_exhausted(
-    ) {
+    async fn settlement_leaves_a_pass_open_for_its_profile_and_a_failure_open_whatever_its_count() {
         let db = migrated_test_db("generation-finalize-settled").await;
         registered(&db).await;
         for (id, job) in [("g1", "j1"), ("g2", "j2"), ("g3", "j3")] {
@@ -1611,7 +1565,7 @@ requirements:
         write_generated(&db, HOME, "j1", &draft("a", ARGS))
             .await
             .unwrap();
-        for args in [ARGS, ARGS_2, ARGS] {
+        for args in [ARGS, ARGS_2, ARGS, ARGS_2] {
             write_generated(&db, HOME, "j2", &draft("b", args))
                 .await
                 .unwrap();
@@ -1640,15 +1594,15 @@ requirements:
             (true, None),
             "nothing is saved yet"
         );
-        let exhausted = row(&db, "g2").await;
-        assert_eq!(exhausted.state, EXHAUSTED);
-        assert_eq!(exhausted.draft_profile, None);
-        assert!(!in_inventory(&db, "b").await);
-        let open = row(&db, "g3").await;
+        let fourth = row(&db, "g2").await;
         assert!(
-            open.is_open(),
-            "a failed candidate with attempts left is not an ending"
+            fourth.is_open(),
+            "a failed fourth candidate is not an ending either"
         );
+        assert_eq!(fourth.draft_profile.as_deref(), Some("b"));
+        assert!(in_inventory(&db, "b").await);
+        let open = row(&db, "g3").await;
+        assert!(open.is_open(), "a failed candidate is not an ending");
         assert!(in_inventory(&db, "c").await);
     }
 

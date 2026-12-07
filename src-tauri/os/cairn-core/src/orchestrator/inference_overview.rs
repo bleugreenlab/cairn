@@ -2602,6 +2602,7 @@ deployments:
             generation_id: None,
             run_id: None,
             created_deployment: false,
+            cause: None,
         }
     }
 

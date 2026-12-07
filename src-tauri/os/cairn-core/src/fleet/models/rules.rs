@@ -307,6 +307,7 @@ impl Resident {
                 at_ms,
                 reason,
                 was_healthy,
+                ..
             }) if !self.failure_behind(*at_ms, pin) => Some((*at_ms, reason, *was_healthy)),
             _ => None,
         }
@@ -489,6 +490,7 @@ pub fn stalled(
                 at_ms,
                 reason,
                 was_healthy: false,
+                ..
             }) => {
                 let behind = residents
                     .get(id)

@@ -641,6 +641,7 @@ mod host {
             at_ms: 2_000,
             reason: "the start command exited 1".into(),
             was_healthy: false,
+            cause: cairn_inference::control::FailureCause::Profile,
         };
         db.execute(
             "INSERT OR REPLACE INTO inference_deployment_state

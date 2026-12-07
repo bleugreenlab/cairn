@@ -53,6 +53,15 @@
 //! still fetching weights), so the pool is free for the next verification as
 //! soon as the call returns. The background task notices at its next poll and
 //! stops without writing anything further.
+//!
+//! Every failed or cancelled verification records whose failure it was
+//! ([`FailureCause`]), classified where it is produced: a failure of the
+//! profile's own (its engine exited, errored, ran out of memory, answered
+//! wrongly) or of the infrastructure's (placement refused or never started it,
+//! a weight transfer broke, the server answering was not its deployment's,
+//! the orch restarted, or someone cancelled it). A generation's draft
+//! revision whose verification failed for the infrastructure may be claimed
+//! again unchanged; one the profile failed needs a new revision.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -61,7 +70,9 @@ use std::time::Duration;
 
 use cairn_common::executor_protocol::{DeploymentApiKey, StartTiming};
 use cairn_db::turso::params;
-use cairn_inference::control::{Phase, START_REPORT_BOUND_SECS, STOP_REPORT_BOUND_SECS};
+use cairn_inference::control::{
+    FailureCause, Phase, START_REPORT_BOUND_SECS, STOP_REPORT_BOUND_SECS,
+};
 use cairn_inference::verify::{
     self, Benchmark, ChatSample, DecideSample, EmbedSample, Speeds, Stage,
 };
@@ -114,20 +125,20 @@ pub trait Act: Send + Sync {
         api_base: String,
         model: String,
         key: Option<DeploymentApiKey>,
-    ) -> Pending<'_, Result<ChatSample, String>>;
+    ) -> Pending<'_, Result<ChatSample, Failure>>;
     fn embed(
         &self,
         api_base: String,
         model: String,
         key: Option<DeploymentApiKey>,
-    ) -> Pending<'_, Result<EmbedSample, String>>;
+    ) -> Pending<'_, Result<EmbedSample, Failure>>;
     /// One fixed System One decision, posted to `{api_base}/systemone`.
     fn decide(
         &self,
         api_base: String,
         model: String,
         key: Option<DeploymentApiKey>,
-    ) -> Pending<'_, Result<DecideSample, String>>;
+    ) -> Pending<'_, Result<DecideSample, Failure>>;
     fn sleep(&self, ms: u64) -> Pending<'_, ()>;
     fn now_ms(&self) -> i64;
     /// How the attached machines are reached now.
@@ -146,6 +157,47 @@ pub trait Act: Send + Sync {
 
 const KEPT: i64 = 20;
 const POLL_MS: u64 = 5_000;
+
+/// Why a verification failed, and whose failure it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub reason: String,
+    pub cause: FailureCause,
+}
+
+impl Failure {
+    pub fn profile(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            cause: FailureCause::Profile,
+        }
+    }
+
+    pub fn infrastructure(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            cause: FailureCause::Infrastructure,
+        }
+    }
+}
+
+/// A benchmark request that failed: the infrastructure's when the server on
+/// the deployment's port refused the key Cairn minted for it, since that
+/// server is not the one this deployment started; the profile's otherwise.
+fn request_failed(what: &str, error: reqwest::Error) -> Failure {
+    let reason = format!("the {what} benchmark request failed: {error}");
+    match error.status() {
+        Some(status)
+            if status == reqwest::StatusCode::UNAUTHORIZED
+                || status == reqwest::StatusCode::FORBIDDEN =>
+        {
+            Failure::infrastructure(format!(
+                "{reason}; the server on its port refused the key Cairn gave this deployment, so it is not the server this deployment started"
+            ))
+        }
+        _ => Failure::profile(reason),
+    }
+}
 
 fn holder(id: &str) -> String {
     format!("verify:{id}")
@@ -276,9 +328,22 @@ pub struct VerificationRow {
     /// Whether this claim wrote its deployment record, rather than finding an
     /// identical one already there.
     pub created_deployment: bool,
+    /// Whose failure it was, for one that failed or was cancelled; `None`
+    /// while it runs, for a pass, and for one recorded before causes were,
+    /// which reads as the profile's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cause: Option<FailureCause>,
 }
 
 impl VerificationRow {
+    /// Whether it ended without a pass for a reason outside its profile, so
+    /// the draft revision it verified may be verified again unchanged.
+    pub fn infrastructure_failure(&self) -> bool {
+        self.outcome != "running"
+            && self.outcome != "passed"
+            && self.cause == Some(FailureCause::Infrastructure)
+    }
+
     /// The load this verification measured, while it remains in load history.
     pub fn measured_load<'a>(
         &self,
@@ -319,7 +384,7 @@ const COLUMNS: &str =
     "id, profile_id, profile_digest, pool_id, deployment_id, machines_json, requested_by,
     started_at, finished_at, outcome, stage, reason, load_ms, footprint_json, context_tokens,
     kv_tokens, ttft_ms, decode_tps, prefill_tps, embed_tps, engine_version, generation_id, run_id,
-    created_deployment, footprint_source, endpoint_max_tokens, timing_json, decide_ms";
+    created_deployment, footprint_source, endpoint_max_tokens, timing_json, decide_ms, cause";
 
 fn row_of(row: &cairn_db::turso::Row) -> Result<VerificationRow, cairn_db::storage::DbError> {
     Ok(VerificationRow {
@@ -355,6 +420,7 @@ fn row_of(row: &cairn_db::turso::Row) -> Result<VerificationRow, cairn_db::stora
         timing: row
             .opt_text(26)?
             .and_then(|json| serde_json::from_str(&json).ok()),
+        cause: row.opt_text(28)?.map(|cause| FailureCause::parse(&cause)),
     })
 }
 
@@ -391,15 +457,23 @@ async fn set_stage(db: &LocalDb, id: &str, stage: Stage) -> Result<(), String> {
 }
 
 /// Store verification `id`'s outcome unless it already ended (a cancel got
-/// there first); whether this stored it.
-async fn finish(
-    db: &LocalDb,
-    id: &str,
-    passed: bool,
-    reason: Option<String>,
-    at: i64,
-) -> Result<bool, String> {
-    end_as(db, id, if passed { "passed" } else { "failed" }, reason, at).await
+/// there first); whether this stored it. A pass is `None`; a failure is
+/// `Some` of why and whose it was.
+async fn finish(db: &LocalDb, id: &str, failure: Option<Failure>, at: i64) -> Result<bool, String> {
+    match failure {
+        None => end_as(db, id, "passed", None, None, at).await,
+        Some(failure) => {
+            end_as(
+                db,
+                id,
+                "failed",
+                Some(failure.reason),
+                Some(failure.cause),
+                at,
+            )
+            .await
+        }
+    }
 }
 
 async fn end_as(
@@ -407,13 +481,14 @@ async fn end_as(
     id: &str,
     outcome: &str,
     reason: Option<String>,
+    cause: Option<FailureCause>,
     at: i64,
 ) -> Result<bool, String> {
     db.execute(
         "UPDATE inference_verifications SET outcome = ?2, reason = ?3, finished_at = ?4,
-                stage = CASE WHEN ?2 = 'passed' THEN 'done' ELSE stage END
+                stage = CASE WHEN ?2 = 'passed' THEN 'done' ELSE stage END, cause = ?5
           WHERE id = ?1 AND outcome = 'running'",
-        params![id, outcome, reason, at],
+        params![id, outcome, reason, at, cause.map(FailureCause::as_str)],
     )
     .await
     .map(|changed| changed > 0)
@@ -595,12 +670,18 @@ async fn claim_pool(db: &LocalDb, claim: Claim) -> Result<Claimed, String> {
             }
             drop(running);
             if let Some(binding) = &claim.binding {
+                // A revision has one verification, unless the one it had
+                // failed for the infrastructure: that one said nothing about
+                // the revision, so it is claimed again unchanged.
                 let bound = conn
                     .execute(
                         "UPDATE inference_generations SET verification_id = ?1
                           WHERE id = ?2 AND state = 'running' AND draft_profile = ?3
                             AND draft_revision = ?4 AND draft_digest = ?5
-                            AND verification_id IS NULL",
+                            AND (verification_id IS NULL OR verification_id IN (
+                                 SELECT id FROM inference_verifications
+                                  WHERE outcome IN ('failed', 'cancelled')
+                                    AND cause = 'infrastructure'))",
                         params![
                             claim.id.clone(),
                             binding.generation.clone(),
@@ -879,7 +960,7 @@ pub async fn begin(
                 .find(|row| row.id == claimed && row.outcome == "running")
                 .ok_or_else(|| {
                     format!(
-                        "profile {profile_id} cannot be verified: this revision already had its one verification, {claimed}"
+                        "profile {profile_id} cannot be verified: this revision already had its one verification, {claimed}, and the profile caused its failure; write a revised draft"
                     )
                 })?;
             return replayed(&load_inventory(db).await?, &claim, network);
@@ -895,7 +976,7 @@ pub async fn begin(
         Ok(head) => head,
         Err(problem) => {
             let reason = format!("it cannot be rendered into scripts for its head: {problem}");
-            finish(db, &id, false, Some(reason.clone()), now).await?;
+            finish(db, &id, Some(Failure::profile(reason.clone())), now).await?;
             if run.is_some() && created_deployment {
                 remove_deployment(db, &deployment.id).await;
             }
@@ -1162,7 +1243,9 @@ pub async fn run(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Result<Outcome,
     let trial = claimed.generation_id.is_some();
     set_stage(db, &plan.id, Stage::Start).await?;
     if let Err(why) = act.pin(plan.deployment.to_string(), holder(&plan.id)).await {
-        if !finish(db, &plan.id, false, Some(why.clone()), act.now_ms()).await? {
+        // Placement refused to hold the pool for it: nothing ran.
+        let failure = Failure::infrastructure(why.clone());
+        if !finish(db, &plan.id, Some(failure), act.now_ms()).await? {
             return Ok(cancelled(db, act, plan).await);
         }
         if plan.run.is_some() && plan.created_deployment {
@@ -1183,10 +1266,10 @@ pub async fn run(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Result<Outcome,
         if let Ok(m) = &measured {
             if let Some(kv) = m.kv.filter(|kv| m.context.is_some_and(|c| c > *kv)) {
                 record(db, &plan.id, m).await?;
-                measured = Err(format!(
+                measured = Err(Failure::profile(format!(
                     "it served, but its context of {} tokens is larger than the {kv}-token KV cache it measured; a generated draft is not revised by its verification, so it needs a revision whose context fits",
                     m.context.unwrap_or_default()
-                ));
+                )));
             }
         }
     }
@@ -1198,7 +1281,7 @@ pub async fn run(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Result<Outcome,
         Some(_) => Vec::new(),
         None => release(db, act, plan).await,
     };
-    let (outcome, reason) = match measured {
+    let (outcome, failure) = match measured {
         Ok(m) => {
             record(db, &plan.id, &m).await?;
             let clamp = m.kv.filter(|kv| m.context.is_some_and(|c| c > *kv));
@@ -1211,31 +1294,43 @@ pub async fn run(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Result<Outcome,
             }
             (Outcome::Passed, None)
         }
-        Err(why) => match verify::kv_limit_from_failure(&why) {
+        Err(failure) => match verify::kv_limit_from_failure(&failure.reason) {
             Some(kv) if !generated && clamp_profile(db, &plan.profile, kv).await?.is_some() => (
                 Outcome::Clamped {
-                    reason: why.clone(),
+                    reason: failure.reason.clone(),
                     context: kv / 1024 * 1024,
                 },
-                Some(why),
+                Some(Failure::profile(failure.reason)),
             ),
-            _ => (Outcome::Failed(why.clone()), Some(why)),
+            _ => (Outcome::Failed(failure.reason.clone()), Some(failure)),
         },
     };
-    let reason = match (reason, problems.is_empty()) {
-        (reason, true) => reason,
-        (Some(reason), false) => Some(format!("{reason}; afterwards: {}", problems.join("; "))),
+    let reason = match (&failure, problems.is_empty()) {
+        (failure, true) => failure.as_ref().map(|failure| failure.reason.clone()),
+        (Some(failure), false) => Some(format!(
+            "{}; afterwards: {}",
+            failure.reason,
+            problems.join("; ")
+        )),
         (None, false) => Some(format!("passed; afterwards: {}", problems.join("; "))),
     };
-    if !finish(
-        db,
-        &plan.id,
-        outcome == Outcome::Passed,
-        reason.clone(),
-        act.now_ms(),
-    )
-    .await?
-    {
+    let stored = match failure {
+        Some(failure) => {
+            let failure = Failure {
+                reason: reason.clone().unwrap_or_default(),
+                cause: failure.cause,
+            };
+            finish(db, &plan.id, Some(failure), act.now_ms()).await?
+        }
+        None => {
+            let stored = finish(db, &plan.id, None, act.now_ms()).await?;
+            if stored && reason.is_some() {
+                add_afterwards(db, &plan.id, None, &problems).await?;
+            }
+            stored
+        }
+    };
+    if !stored {
         return Ok(cancelled(db, act, plan).await);
     }
     act.settled(plan.id.clone()).await;
@@ -1306,7 +1401,18 @@ pub async fn cancel(db: &LocalDb, act: &dyn Act, id: &str, reason: &str) -> Resu
     let row = load_verification(db, id).await?.ok_or_else(|| {
         format!("there is no verification {id}; cairn://inference/verifications lists them")
     })?;
-    if !end_as(db, id, CANCELLED, Some(reason.to_string()), act.now_ms()).await? {
+    // Whoever cancelled it, the profile did not fail: its revision may be
+    // verified again.
+    if !end_as(
+        db,
+        id,
+        CANCELLED,
+        Some(reason.to_string()),
+        Some(FailureCause::Infrastructure),
+        act.now_ms(),
+    )
+    .await?
+    {
         let ended = load_verification(db, id)
             .await?
             .map_or(row.outcome, |row| row.outcome);
@@ -1421,7 +1527,13 @@ async fn clamp_profile(
     Ok(Some(revised_digest))
 }
 
-async fn measure(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Result<Measured, String> {
+/// Measure `plan`'s deployment. Each failure is classified where it arises:
+/// a failed start carries the cause its phase recorded; a start never acted on
+/// within the bound, a profile or deployment that went away, a head with no
+/// address and Cairn's own storage errors are the infrastructure's; an
+/// unenforced context and a wrong benchmark answer are the profile's.
+async fn measure(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Result<Measured, Failure> {
+    let cairn = Failure::infrastructure;
     // Only a phase this run produced counts: the deployment id is reused
     // across runs, and placement starts it on its own pass once its machines
     // have room, so until then the stored phase is the previous run's.
@@ -1438,32 +1550,43 @@ async fn measure(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Result<Measured
             _ => false,
         },
     )
-    .await?;
+    .await
+    .map_err(cairn)?;
     let since = match reached {
         Some(Phase::Healthy { since_ms, .. }) if since_ms >= started => since_ms,
-        Some(Phase::Failed { at_ms, reason, .. }) if at_ms >= started => return Err(reason),
+        Some(Phase::Failed {
+            at_ms,
+            reason,
+            cause,
+            ..
+        }) if at_ms >= started => return Err(Failure { reason, cause }),
+        // The head reports a start's own failure well inside this bound, so
+        // a start still unreported here is one placement or the head never
+        // got to.
         other => {
-            return Err(format!(
+            return Err(cairn(format!(
                 "it was not healthy within {START_REPORT_BOUND_SECS}s; it was {}",
                 other.as_ref().map_or("never acted on", Phase::label)
-            ))
+            )))
         }
     };
-    set_stage(db, &plan.id, Stage::Health).await?;
-    let inventory = load_inventory(db).await?;
+    set_stage(db, &plan.id, Stage::Health)
+        .await
+        .map_err(cairn)?;
+    let inventory = load_inventory(db).await.map_err(cairn)?;
     let profile = inventory
         .profiles
         .get(&plan.profile)
-        .ok_or("the profile is gone")?
+        .ok_or_else(|| cairn("the profile is gone".into()))?
         .clone();
     let deployment = inventory
         .deployments
         .get(&plan.deployment)
-        .ok_or("the deployment is gone")?
+        .ok_or_else(|| cairn("the deployment is gone".into()))?
         .clone();
     let address = Addresses::new(&inventory, &act.network())
         .from_orch(&deployment.head)
-        .ok_or_else(|| format!("the head {}", unknown_address(&deployment.head)))?
+        .ok_or_else(|| cairn(format!("the head {}", unknown_address(&deployment.head))))?
         .address;
     let key = inference_keys::key(&plan.deployment);
     let mut measured = Measured {
@@ -1475,7 +1598,8 @@ async fn measure(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Result<Measured
     let footprint_by = since + SETTLE_MS + 60_000;
     loop {
         let load = load_history(db)
-            .await?
+            .await
+            .map_err(cairn)?
             .get(&plan.deployment)
             .and_then(|loads| {
                 loads
@@ -1494,7 +1618,7 @@ async fn measure(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Result<Measured
         }
         if measured.footprint.is_some()
             || act.now_ms() >= footprint_by
-            || !still_running(db, &plan.id).await?
+            || !still_running(db, &plan.id).await.map_err(cairn)?
         {
             break;
         }
@@ -1520,14 +1644,31 @@ async fn measure(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Result<Measured
             .as_str()
             .map(str::to_string)
     });
-    record(db, &plan.id, &measured).await?;
+    record(db, &plan.id, &measured).await.map_err(cairn)?;
     if let Some(why) = unenforced {
-        return Err(why);
+        return Err(Failure::profile(why));
     }
 
-    set_stage(db, &plan.id, Stage::Benchmark).await?;
-    let model = &profile.served_name;
-    measured.speeds = match verify::benchmark(&profile) {
+    set_stage(db, &plan.id, Stage::Benchmark)
+        .await
+        .map_err(cairn)?;
+    let speeds = benchmark(act, &profile, &api_base, key).await;
+    measured.speeds = match speeds {
+        Ok(speeds) => speeds,
+        Err(failure) => return Err(benchmark_failure(db, plan, failure).await),
+    };
+    Ok(measured)
+}
+
+/// The profile's benchmark against its healthy endpoint.
+async fn benchmark(
+    act: &dyn Act,
+    profile: &InferenceProfile,
+    api_base: &str,
+    key: Option<DeploymentApiKey>,
+) -> Result<Speeds, Failure> {
+    let (api_base, model) = (api_base.to_string(), profile.served_name.clone());
+    Ok(match verify::benchmark(profile) {
         Benchmark::Embed => {
             let mut samples = Vec::new();
             for _ in 0..3 {
@@ -1536,7 +1677,7 @@ async fn measure(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Result<Measured
                         .await?,
                 );
             }
-            verify::embed_speeds(&samples)?
+            verify::embed_speeds(&samples).map_err(Failure::profile)?
         }
         Benchmark::Chat => {
             act.chat(api_base.clone(), model.clone(), key.clone())
@@ -1548,7 +1689,7 @@ async fn measure(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Result<Measured
                         .await?,
                 );
             }
-            verify::chat_speeds(&samples)?
+            verify::chat_speeds(&samples).map_err(Failure::profile)?
         }
         Benchmark::SystemOne => {
             act.decide(api_base.clone(), model.clone(), key.clone())
@@ -1560,10 +1701,44 @@ async fn measure(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Result<Measured
                         .await?,
                 );
             }
-            verify::decide_speeds(&samples)?
+            verify::decide_speeds(&samples).map_err(Failure::profile)?
         }
-    };
-    Ok(measured)
+    })
+}
+
+/// A benchmark failure, with what its deployment's own phase says about it.
+/// A deployment that failed meanwhile names its failure and that failure's
+/// cause (the engine exited and stopped answering: the profile's); one that
+/// was stopped meanwhile was stopped by placement or the operator, so the
+/// benchmark lost its engine to the infrastructure. Otherwise the failure
+/// stands as the request classified it.
+async fn benchmark_failure(db: &LocalDb, plan: &Planned, failure: Failure) -> Failure {
+    if failure.cause == FailureCause::Infrastructure {
+        return failure;
+    }
+    match phase(db, &plan.deployment).await {
+        Ok(Some(Phase::Failed {
+            at_ms,
+            reason,
+            cause,
+            ..
+        })) if at_ms >= plan.started_at => Failure {
+            reason: format!(
+                "{}; its deployment failed meanwhile: {reason}",
+                failure.reason
+            ),
+            cause,
+        },
+        Ok(Some(Phase::Stopping { since_ms } | Phase::Stopped { since_ms }))
+            if since_ms >= plan.started_at =>
+        {
+            Failure::infrastructure(format!(
+                "{}; its deployment was stopped meanwhile, so its engine did not fail on its own",
+                failure.reason
+            ))
+        }
+        _ => failure,
+    }
 }
 
 /// Fail every verification a stopped orch left running, and undo what it
@@ -1579,8 +1754,7 @@ pub async fn recover(db: &LocalDb, act: &dyn Act) -> Result<Vec<String>, String>
         if !finish(
             db,
             &row.id,
-            false,
-            Some("orch restarted".into()),
+            Some(Failure::infrastructure("orch restarted")),
             act.now_ms(),
         )
         .await?
@@ -1903,7 +2077,7 @@ impl Act for Live {
         api_base: String,
         model: String,
         key: Option<DeploymentApiKey>,
-    ) -> Pending<'_, Result<ChatSample, String>> {
+    ) -> Pending<'_, Result<ChatSample, Failure>> {
         Box::pin(async move {
             use futures_util::StreamExt;
             let body = serde_json::json!({
@@ -1923,14 +2097,15 @@ impl Act for Live {
                 .send()
                 .await
                 .and_then(reqwest::Response::error_for_status)
-                .map_err(|error| format!("the chat benchmark request failed: {error}"))?;
+                .map_err(|error| request_failed("chat", error))?;
             let mut stream = response.bytes_stream();
             let mut buffer = String::new();
             let mut first: Option<f64> = None;
             let mut usage: Option<(u64, u64)> = None;
             let mut chunks = 0u64;
             while let Some(bytes) = stream.next().await {
-                let bytes = bytes.map_err(|error| format!("the chat stream broke: {error}"))?;
+                let bytes = bytes
+                    .map_err(|error| Failure::profile(format!("the chat stream broke: {error}")))?;
                 buffer.push_str(&String::from_utf8_lossy(&bytes));
                 while let Some(end) = buffer.find('\n') {
                     let line: String = buffer.drain(..=end).collect();
@@ -1972,7 +2147,7 @@ impl Act for Live {
         api_base: String,
         model: String,
         key: Option<DeploymentApiKey>,
-    ) -> Pending<'_, Result<EmbedSample, String>> {
+    ) -> Pending<'_, Result<EmbedSample, Failure>> {
         Box::pin(async move {
             let started = std::time::Instant::now();
             let answer: serde_json::Value = self
@@ -1983,10 +2158,12 @@ impl Act for Live {
                 .send()
                 .await
                 .and_then(reqwest::Response::error_for_status)
-                .map_err(|error| format!("the embeddings benchmark request failed: {error}"))?
+                .map_err(|error| request_failed("embeddings", error))?
                 .json()
                 .await
-                .map_err(|error| format!("the embeddings answer is not JSON: {error}"))?;
+                .map_err(|error| {
+                    Failure::profile(format!("the embeddings answer is not JSON: {error}"))
+                })?;
             let total_ms = started.elapsed().as_secs_f64() * 1000.0;
             let vectors = answer["data"].as_array().cloned().unwrap_or_default();
             let dims: BTreeSet<usize> = vectors
@@ -1995,11 +2172,11 @@ impl Act for Live {
                 .collect();
             if vectors.len() != verify::embed_batch().len() || dims.len() != 1 || dims.contains(&0)
             {
-                return Err(format!(
+                return Err(Failure::profile(format!(
                     "the embeddings answer held {} vectors of dimensions {dims:?} for {} inputs",
                     vectors.len(),
                     verify::embed_batch().len()
-                ));
+                )));
             }
             Ok(EmbedSample {
                 total_ms,
@@ -2013,7 +2190,7 @@ impl Act for Live {
         api_base: String,
         model: String,
         key: Option<DeploymentApiKey>,
-    ) -> Pending<'_, Result<DecideSample, String>> {
+    ) -> Pending<'_, Result<DecideSample, Failure>> {
         Box::pin(async move {
             use cairn_models::wire::systemone::http;
             let questions = decide_questions();
@@ -2027,12 +2204,14 @@ impl Act for Live {
                 .send()
                 .await
                 .and_then(reqwest::Response::error_for_status)
-                .map_err(|error| format!("the decision benchmark request failed: {error}"))?
+                .map_err(|error| request_failed("decision", error))?
                 .text()
                 .await
-                .map_err(|error| format!("the decision answer broke off: {error}"))?;
+                .map_err(|error| {
+                    Failure::profile(format!("the decision answer broke off: {error}"))
+                })?;
             let total_ms = started.elapsed().as_secs_f64() * 1000.0;
-            let reply = http::read(&text).map_err(|error| error.to_string())?;
+            let reply = http::read(&text).map_err(|error| Failure::profile(error.to_string()))?;
             Ok(DecideSample {
                 total_ms,
                 asked: questions.len(),
@@ -2265,8 +2444,11 @@ machines:
         starting: Mutex<Option<String>>,
         /// What that cancel answered.
         cancel_said: Mutex<Option<Result<String, String>>>,
-        /// The reasons the next loads fail with, in order.
-        failures: Mutex<Vec<String>>,
+        /// The reasons the next loads fail with, in order, and whose each is.
+        failures: Mutex<Vec<(String, FailureCause)>>,
+        /// The next chat request is answered by another deployment's server,
+        /// which refuses this one's key, as `Live` classifies it.
+        foreign_server: Mutex<Option<Failure>>,
         now: Mutex<i64>,
         /// Placement refuses a pin with this.
         refuse_pin: Mutex<Option<String>>,
@@ -2297,6 +2479,7 @@ machines:
                 starting: Mutex::default(),
                 cancel_said: Mutex::default(),
                 failures: Mutex::default(),
+                foreign_server: Mutex::default(),
                 now: Mutex::new(1_000_000),
                 refuse_pin: Mutex::default(),
                 pending: Mutex::default(),
@@ -2359,13 +2542,14 @@ machines:
                 (!failures.is_empty()).then(|| failures.remove(0))
             };
             match failure {
-                Some(reason) => {
+                Some((reason, cause)) => {
                     self.set(
                         &deployment,
                         Phase::Failed {
                             at_ms: now,
                             reason,
                             was_healthy: false,
+                            cause,
                         },
                     )
                     .await
@@ -2502,11 +2686,15 @@ machines:
             _api_base: String,
             _model: String,
             _key: Option<DeploymentApiKey>,
-        ) -> Pending<'_, Result<ChatSample, String>> {
+        ) -> Pending<'_, Result<ChatSample, Failure>> {
             let refused = *self.decide_only.lock().unwrap();
+            let foreign = self.foreign_server.lock().unwrap().take();
             Box::pin(async move {
+                if let Some(failure) = foreign {
+                    return Err(failure);
+                }
                 if refused {
-                    return Err("the chat benchmark request failed: HTTP status client error (400 Bad Request)".into());
+                    return Err(Failure::profile("the chat benchmark request failed: HTTP status client error (400 Bad Request)"));
                 }
                 Ok(ChatSample {
                     ttft_ms: 200.0,
@@ -2522,11 +2710,11 @@ machines:
             _api_base: String,
             _model: String,
             _key: Option<DeploymentApiKey>,
-        ) -> Pending<'_, Result<EmbedSample, String>> {
+        ) -> Pending<'_, Result<EmbedSample, Failure>> {
             let refused = *self.decide_only.lock().unwrap();
             Box::pin(async move {
                 if refused {
-                    return Err("the embeddings benchmark request failed: HTTP status client error (400 Bad Request)".into());
+                    return Err(Failure::profile("the embeddings benchmark request failed: HTTP status client error (400 Bad Request)"));
                 }
                 Ok(EmbedSample {
                     total_ms: 500.0,
@@ -2540,13 +2728,13 @@ machines:
             _api_base: String,
             _model: String,
             _key: Option<DeploymentApiKey>,
-        ) -> Pending<'_, Result<DecideSample, String>> {
+        ) -> Pending<'_, Result<DecideSample, Failure>> {
             *self.decisions.lock().unwrap() += 1;
             let serves = *self.decide_only.lock().unwrap();
             let answered = *self.decide_answers.lock().unwrap();
             Box::pin(async move {
                 if !serves {
-                    return Err("the decision benchmark request failed: HTTP status client error (404 Not Found)".into());
+                    return Err(Failure::profile("the decision benchmark request failed: HTTP status client error (404 Not Found)"));
                 }
                 Ok(DecideSample {
                     total_ms: 40.0,
@@ -2801,29 +2989,131 @@ machines:
     }
 
     #[tokio::test]
-    async fn a_failed_verification_spends_its_revision() {
-        let db = seeded("inference-verify-draft-spent").await;
-        own(&db, "embed").await;
-        let plan = begin(&db, "embed", &solo(), &Network::default(), "agent", 1)
+    async fn a_failure_of_the_profile_spends_its_revision() {
+        for (name, profile) in [("oom", "embed"), ("engine-error", "chat")] {
+            let db = seeded(&format!("inference-verify-draft-spent-{name}")).await;
+            own(&db, profile).await;
+            let fake = Fake::new(&db);
+            match name {
+                "oom" => fake
+                    .failures
+                    .lock()
+                    .unwrap()
+                    .push(("out of memory".into(), FailureCause::Profile)),
+                // The engine answers its chat benchmark with an error.
+                _ => *fake.decide_only.lock().unwrap() = true,
+            }
+            let plan = begin(
+                &db,
+                profile,
+                &solo(),
+                &Network::default(),
+                "agent",
+                fake.now_ms(),
+            )
             .await
             .unwrap();
-        let fake = Fake::new(&db);
-        *fake.refuse_pin.lock().unwrap() = Some("no room".into());
-        assert!(matches!(
-            run(&db, &fake, &plan).await.unwrap(),
-            Outcome::Failed(_)
-        ));
-        assert_eq!(
-            promotion::load_owned(&db).await.unwrap()["embed"].promoted,
-            None
-        );
-        let why = begin(&db, "embed", &solo(), &Network::default(), "agent", 2)
+            assert!(
+                matches!(run(&db, &fake, &plan).await.unwrap(), Outcome::Failed(_)),
+                "{name}"
+            );
+            let stored = load_verification(&db, &plan.id).await.unwrap().unwrap();
+            assert_eq!(stored.cause, Some(FailureCause::Profile), "{name}");
+            assert_eq!(
+                promotion::load_owned(&db).await.unwrap()[profile].promoted,
+                None
+            );
+            let why = begin(
+                &db,
+                profile,
+                &solo(),
+                &Network::default(),
+                "agent",
+                fake.now_ms(),
+            )
             .await
             .unwrap_err();
-        assert!(
-            why.contains(&format!("already had its one verification, {}", plan.id)),
-            "{why}"
-        );
+            assert!(
+                why.contains(&format!("already had its one verification, {}", plan.id))
+                    && why.contains("write a revised draft"),
+                "{name}: {why}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failure_outside_the_profile_leaves_its_revision_verifiable_again() {
+        for (name, profile) in [
+            ("pin-refused", "embed"),
+            ("transfer", "embed"),
+            ("foreign-server", "chat"),
+            ("cancelled", "embed"),
+        ] {
+            let db = seeded(&format!("inference-verify-draft-infra-{name}")).await;
+            let generation = own(&db, profile).await;
+            let fake = roomy(&db);
+            match name {
+                "pin-refused" => {
+                    *fake.refuse_pin.lock().unwrap() =
+                        Some("pool box is pinned by the operator".into())
+                }
+                "transfer" => fake.failures.lock().unwrap().push((
+                    "pinned file o/m@r/a on rank 0 could not be downloaded".into(),
+                    FailureCause::Infrastructure,
+                )),
+                "foreign-server" => {
+                    *fake.foreign_server.lock().unwrap() = Some(Failure::infrastructure(
+                        "the chat benchmark request failed: HTTP status client error (401 Unauthorized)",
+                    ))
+                }
+                _ => *fake.cancel_while_starting.lock().unwrap() = true,
+            }
+            let first = begin(
+                &db,
+                profile,
+                &solo(),
+                &Network::default(),
+                "agent",
+                fake.now_ms(),
+            )
+            .await
+            .unwrap();
+            assert_ne!(
+                run(&db, &fake, &first).await.unwrap(),
+                Outcome::Passed,
+                "{name}"
+            );
+            let stored = load_verification(&db, &first.id).await.unwrap().unwrap();
+            assert!(stored.infrastructure_failure(), "{name}: {stored:?}");
+
+            *fake.refuse_pin.lock().unwrap() = None;
+            *fake.cancel_while_starting.lock().unwrap() = false;
+            let again = begin(
+                &db,
+                profile,
+                &solo(),
+                &Network::default(),
+                "agent",
+                fake.now_ms(),
+            )
+            .await
+            .unwrap_or_else(|why| panic!("{name}: the same revision is verified again: {why}"));
+            assert_ne!(again.id, first.id, "{name}: a fresh claim, not a replay");
+            let row = crate::orchestrator::inference_generate::get_generation(&db, &generation.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (row.draft_revision, row.verification_id.as_deref()),
+                (generation.draft_revision, Some(again.id.as_str())),
+                "{name}: no new revision, and the claim moved to the new verification"
+            );
+            assert_eq!(
+                run(&db, &fake, &again).await.unwrap(),
+                Outcome::Passed,
+                "{name}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -3056,10 +3346,10 @@ machines:
     async fn a_load_s_failure_unloads_as_any_verification_does() {
         let db = seeded("inference-verify-keep-fail").await;
         let fake = Fake::new(&db);
-        fake.failures
-            .lock()
-            .unwrap()
-            .push("CUDA driver version is insufficient for CUDA runtime version".into());
+        fake.failures.lock().unwrap().push((
+            "CUDA driver version is insufficient for CUDA runtime version".into(),
+            FailureCause::Profile,
+        ));
         let plan = load_plan(&db, "chat").await;
         assert!(matches!(
             run(&db, &fake, &plan).await.unwrap(),
@@ -3125,6 +3415,7 @@ machines:
                 at_ms: 5,
                 reason: "an earlier run's failure".into(),
                 was_healthy: false,
+                cause: FailureCause::Profile,
             },
         )
         .await;
@@ -3145,9 +3436,10 @@ machines:
     async fn a_kv_failure_clamps_the_profile_and_the_revision_passes() {
         let db = seeded("inference-verify-clamp").await;
         let fake = Fake::new(&db);
-        fake.failures.lock().unwrap().push(
+        fake.failures.lock().unwrap().push((
             "ValueError: The model's max seq len (262144) is larger than the maximum number of tokens that can be stored in KV cache (120000).".into(),
-        );
+            FailureCause::Profile,
+        ));
         let results = verify_in_order(
             &db,
             &fake,
@@ -3195,10 +3487,10 @@ machines:
     async fn a_failure_is_recorded_and_the_deployment_unloaded() {
         let db = seeded("inference-verify-fail").await;
         let fake = Fake::new(&db);
-        fake.failures
-            .lock()
-            .unwrap()
-            .push("CUDA driver version is insufficient for CUDA runtime version".into());
+        fake.failures.lock().unwrap().push((
+            "CUDA driver version is insufficient for CUDA runtime version".into(),
+            FailureCause::Profile,
+        ));
         let plan = begin(&db, "chat", &solo(), &Network::default(), "operator", 1)
             .await
             .unwrap();
@@ -3713,7 +4005,10 @@ machines:
         own(&db, "embed").await;
         wanted(&db).await;
         let fake = roomy(&db);
-        fake.failures.lock().unwrap().push("out of memory".into());
+        fake.failures
+            .lock()
+            .unwrap()
+            .push(("out of memory".into(), FailureCause::Profile));
         let plan = begin(&db, "embed", &solo(), &Network::default(), "agent", 1)
             .await
             .unwrap();
@@ -3746,7 +4041,10 @@ machines:
         own(&db, "embed").await;
         wanted(&db).await;
         let fake = roomy(&db);
-        fake.failures.lock().unwrap().push("out of memory".into());
+        fake.failures
+            .lock()
+            .unwrap()
+            .push(("out of memory".into(), FailureCause::Profile));
         let plan = begin(&db, "embed", &solo(), &Network::default(), "agent", 1)
             .await
             .unwrap();
