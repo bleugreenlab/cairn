@@ -2475,6 +2475,28 @@ pub async fn load_active_session(
     load_session(db, bookmark, true).await
 }
 
+/// The conflicting files of the branch's open resolution session; empty when
+/// none is open.
+///
+/// While a session is open, the branch's resolution commits sit on its
+/// pre-replay tip, so anything regenerated from that tree can only reproduce
+/// the recorded side of these files, which is exactly what a resolution moves
+/// away from.
+pub(crate) async fn pending_conflict_paths(
+    db: &LocalDb,
+    bookmark: &str,
+) -> Result<BTreeSet<String>, String> {
+    Ok(load_active_session(db, bookmark)
+        .await?
+        .map(|session| {
+            session
+                .conflicting()
+                .map(|file| file.path.clone())
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
 /// The most recent session for a branch whatever its state.
 ///
 /// A resolved session is the only thing that can say how a conflict ENDED. Left

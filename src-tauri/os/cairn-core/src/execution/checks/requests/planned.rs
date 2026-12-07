@@ -247,6 +247,8 @@ struct Fold {
     patch: String,
     paths: Vec<String>,
     landed_on_tested_base: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    withheld: Vec<String>,
 }
 
 /// A write request's `context_json` as its settling write leaves it.
@@ -510,6 +512,7 @@ pub(crate) async fn load_planned_fold(
                 patch: f.patch,
                 paths: f.paths,
                 landed_on_tested_base: f.landed_on_tested_base,
+                withheld: f.withheld,
             })
         }))
 }
@@ -537,6 +540,7 @@ pub(crate) async fn record_planned_fold(
         patch: f.patch,
         paths: f.paths,
         landed_on_tested_base: f.landed_on_tested_base,
+        withheld: f.withheld,
     });
     checkpoint(&db, &id, "fold", &fold).await
 }

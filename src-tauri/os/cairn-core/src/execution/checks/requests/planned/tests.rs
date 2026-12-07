@@ -265,6 +265,7 @@ async fn returned_fixer_checkpoint_replays_delta_and_cannot_fold_a_convergence_p
         patch: "patch".into(),
         paths: vec!["file.rs".into()],
         landed_on_tested_base: true,
+        withheld: Vec::new(),
     });
     record_planned_fold(&orch, "p", "wave:fixer", &fold)
         .await

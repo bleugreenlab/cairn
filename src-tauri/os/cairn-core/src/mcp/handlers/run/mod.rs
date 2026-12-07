@@ -662,6 +662,10 @@ pub(crate) struct PublishedSlotDelta {
     /// the branch advanced first and the delta was merged onto (or was already
     /// carried by) a newer head: `commit` then holds code the batch never ran.
     pub landed_on_tested_base: bool,
+    /// Paths the delta changed that were left out of `commit` because the
+    /// publisher was told to withhold them. When the delta changed nothing
+    /// else, nothing landed and `commit` is the commit the batch ran on.
+    pub withheld: Vec<String>,
 }
 
 /// Why a check's delta did not land, split by what offering the same delta
@@ -688,6 +692,10 @@ impl std::fmt::Display for CheckDeltaRefusal {
 /// Publish a durable check's delta, recovering a landing made before its
 /// result checkpoint. The lower bound is the request's persisted acceptance
 /// time, never a fresh timestamp chosen by a restarted driver.
+///
+/// The delta's changes to `withheld` are left out (see
+/// [`crate::jj::withhold_delta_paths`]) and named in the result; the rest
+/// lands as one narrowed commit.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn publish_and_seal_slot_delta_replayable(
     orch: &Orchestrator,
@@ -698,6 +706,7 @@ pub(crate) async fn publish_and_seal_slot_delta_replayable(
     message: &str,
     author: Option<&PublicationIdentity>,
     since_unix_ms: i64,
+    withheld: &std::collections::BTreeSet<String>,
 ) -> Result<Option<PublishedSlotDelta>, CheckDeltaRefusal> {
     publish_and_seal_slot_delta_inner(
         orch,
@@ -709,6 +718,7 @@ pub(crate) async fn publish_and_seal_slot_delta_replayable(
         author,
         None,
         Some(since_unix_ms),
+        Some(withheld),
     )
     .await
 }
@@ -753,7 +763,7 @@ pub(crate) async fn publish_and_seal_slot_delta_within(
     admits: Option<&(dyn Fn(&str) -> bool + Send + Sync)>,
 ) -> Result<Option<PublishedSlotDelta>, String> {
     publish_and_seal_slot_delta_inner(
-        orch, store_dir, request, delta, branch, message, author, admits, None,
+        orch, store_dir, request, delta, branch, message, author, admits, None, None,
     )
     .await
     .map_err(|refusal| refusal.to_string())
@@ -770,6 +780,7 @@ async fn publish_and_seal_slot_delta_inner(
     author: Option<&PublicationIdentity>,
     admits: Option<&(dyn Fn(&str) -> bool + Send + Sync)>,
     prior_since_ms: Option<i64>,
+    withheld: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<Option<PublishedSlotDelta>, CheckDeltaRefusal> {
     let repository = request.repository.colocated_path().ok_or_else(|| {
         CheckDeltaRefusal::Spent("delta publication requires a colocated repository".to_string())
@@ -806,8 +817,81 @@ async fn publish_and_seal_slot_delta_inner(
     // Taken before the barrier consumes the slot: the upload is installed by
     // now, so it is finalized whether the fix lands, is superseded, or fails.
     let consume_receipt = prepared.available.consume_receipt;
+    let finalize_receipt = || {
+        if consume_receipt {
+            if let Err(error) = finalize_delta_receipt(orch, delta) {
+                log::warn!(
+                    "unpublished delta upload {:?} staging cleanup failed: {error}",
+                    delta
+                        .upload_receipt
+                        .as_ref()
+                        .map(|receipt| &receipt.receipt_id)
+                );
+            }
+        }
+    };
+    // Withheld paths are left out before anything lands. The rest of the delta
+    // publishes as its own narrowed commit, prepared (and so pinned) before the
+    // original's slot is released; a delta that changed nothing else
+    // publishes nothing.
+    let narrowed;
+    let mut publishing = delta;
+    let mut withheld_paths = Vec::new();
+    if let Some(withheld) = withheld.filter(|withheld| !withheld.is_empty()) {
+        match crate::jj::withhold_delta_paths(
+            &target.repository,
+            &delta.base_commit,
+            &delta.delta_commit,
+            withheld,
+        ) {
+            Ok(crate::jj::WithheldDelta::Untouched) => {}
+            Ok(crate::jj::WithheldDelta::Everything { paths }) => {
+                drop(prepared);
+                finalize_receipt();
+                return Ok(Some(PublishedSlotDelta {
+                    commit: delta.base_commit.clone(),
+                    patch: String::new(),
+                    paths: Vec::new(),
+                    landed_on_tested_base: true,
+                    withheld: paths,
+                }));
+            }
+            Ok(crate::jj::WithheldDelta::Narrowed { commit, paths }) => {
+                narrowed = crate::fleet::MutationDelta {
+                    base_commit: delta.base_commit.clone(),
+                    delta_commit: commit,
+                    upload_receipt: None,
+                };
+                match prepare_slot_publication(orch, &target, request, &narrowed, message, author)
+                    .await
+                {
+                    Ok(mut again) => {
+                        again.prior_since_ms = prior_since_ms;
+                        prepared = again;
+                    }
+                    Err(error) => {
+                        drop(prepared);
+                        finalize_receipt();
+                        return Err(CheckDeltaRefusal::Spent(format!(
+                            "the fix without its withheld paths could not be prepared: {error}"
+                        )));
+                    }
+                }
+                publishing = &narrowed;
+                withheld_paths = paths;
+            }
+            Err(error) => {
+                drop(prepared);
+                finalize_receipt();
+                return Err(CheckDeltaRefusal::Spent(format!(
+                    "the fix's withheld paths could not be left out ({error}); nothing was \
+                     published"
+                )));
+            }
+        }
+    }
     if let Some(admits) = admits {
-        let refused = match delta_paths_outside(&target.repository, delta, admits) {
+        let refused = match delta_paths_outside(&target.repository, publishing, admits) {
             Ok(outside) if outside.is_empty() => None,
             Ok(outside) => Some(format!(
                 "the command changed paths outside its declared globs: {}; nothing was \
@@ -821,17 +905,7 @@ async fn publish_and_seal_slot_delta_inner(
         if let Some(refused) = refused {
             // Dropping the slot releases its pin: the delta is discarded.
             drop(prepared);
-            if consume_receipt {
-                if let Err(error) = finalize_delta_receipt(orch, delta) {
-                    log::warn!(
-                        "refused delta upload {:?} staging cleanup failed: {error}",
-                        delta
-                            .upload_receipt
-                            .as_ref()
-                            .map(|receipt| &receipt.receipt_id)
-                    );
-                }
-            }
+            finalize_receipt();
             return Err(CheckDeltaRefusal::Spent(refused));
         }
     }
@@ -843,7 +917,7 @@ async fn publish_and_seal_slot_delta_inner(
         OwnDelta {
             target: &target,
             request,
-            delta,
+            delta: publishing,
             message,
             author,
             slot: prepared,
@@ -851,17 +925,7 @@ async fn publish_and_seal_slot_delta_inner(
         },
     )
     .await;
-    if consume_receipt {
-        if let Err(error) = finalize_delta_receipt(orch, delta) {
-            log::warn!(
-                "check delta upload {:?} staging cleanup failed: {error}",
-                delta
-                    .upload_receipt
-                    .as_ref()
-                    .map(|receipt| &receipt.receipt_id)
-            );
-        }
-    }
+    finalize_receipt();
     let mut outcome = match landed {
         Ok(publication) => publication.outcome,
         Err(SlotPublicationError::Superseded) => return Ok(None),
@@ -926,6 +990,7 @@ async fn publish_and_seal_slot_delta_inner(
         patch,
         paths,
         landed_on_tested_base,
+        withheld: withheld_paths,
     }))
 }
 
@@ -4629,6 +4694,7 @@ pub(crate) mod slot_publication_tests {
             "fix",
             None,
             since,
+            &Default::default(),
         )
         .await
         .unwrap()
@@ -4666,6 +4732,7 @@ pub(crate) mod slot_publication_tests {
             "fix",
             None,
             since,
+            &Default::default(),
         )
         .await
         .unwrap()
@@ -4710,6 +4777,7 @@ pub(crate) mod slot_publication_tests {
             "fix",
             None,
             since,
+            &Default::default(),
         )
         .await
         .unwrap()
@@ -4721,6 +4789,66 @@ pub(crate) mod slot_publication_tests {
             moved,
             "neither keyed recovery nor a stale unrelated fold moves the branch"
         );
+    }
+    /// A fold told to withhold a path lands the rest of the fix without it,
+    /// and a fix of nothing but withheld paths lands nothing at all.
+    #[tokio::test]
+    #[serial_test::serial(jj)]
+    async fn a_check_fold_withholds_the_paths_it_is_told_to() {
+        let withheld: std::collections::BTreeSet<String> = ["mine.rs".to_string()].into();
+        let since = chrono::Utc::now().timestamp_millis();
+
+        let fx = straddle(
+            None,
+            &[("mine.rs", "regenerated\n"), ("advanced.rs", "formatted\n")],
+        )
+        .await
+        .expect("jj is required for durable check publication");
+        let orch = orchestrator(&fx).await;
+        let published = publish_and_seal_slot_delta_replayable(
+            &orch,
+            fx.store(),
+            &fx.request,
+            &fx.delta,
+            "feature",
+            "fix",
+            None,
+            since,
+            &withheld,
+        )
+        .await
+        .unwrap()
+        .expect("the rest of the fix lands");
+        assert_eq!(published.withheld, vec!["mine.rs".to_string()]);
+        assert_eq!(published.paths, vec!["advanced.rs".to_string()]);
+        assert_eq!(fx.bookmark(), published.commit);
+        assert_eq!(fx.blob(&published.commit, "mine.rs"), "base");
+        assert_eq!(fx.blob(&published.commit, "advanced.rs"), "formatted");
+        assert!(published.landed_on_tested_base);
+
+        let fx = straddle(None, &[("mine.rs", "regenerated\n")])
+            .await
+            .expect("jj is required for durable check publication");
+        let orch = orchestrator(&fx).await;
+        let before = fx.bookmark();
+        let published = publish_and_seal_slot_delta_replayable(
+            &orch,
+            fx.store(),
+            &fx.request,
+            &fx.delta,
+            "feature",
+            "fix",
+            None,
+            since,
+            &withheld,
+        )
+        .await
+        .unwrap()
+        .expect("a fully withheld fix is an answer, not a supersession");
+        assert_eq!(published.withheld, vec!["mine.rs".to_string()]);
+        assert!(published.paths.is_empty());
+        assert_eq!(published.commit, fx.delta.base_commit);
+        assert_eq!(fx.bookmark(), before, "nothing landed");
     }
     #[tokio::test]
     #[serial_test::serial(jj)]

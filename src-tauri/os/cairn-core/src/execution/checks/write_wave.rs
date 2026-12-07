@@ -85,6 +85,30 @@ pub(super) fn format_fixed_batch_summary(
     )
 }
 
+/// One line per fixer whose fix to a pending rebase conflict's files was left
+/// out of its fold, naming the files and why.
+pub(super) fn format_withheld_fixes(withheld: &[(String, Vec<String>)]) -> Option<String> {
+    if withheld.is_empty() {
+        return None;
+    }
+    let lines = withheld
+        .iter()
+        .map(|(fixer, paths)| {
+            let paths = paths
+                .iter()
+                .map(|path| format!("`{path}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "{fixer}: fix skipped for {paths}: in a pending rebase conflict (cairn:~/rebase), \
+                 where a fix computed from the pre-replay tree would undo the resolution. The \
+                 check runs again once the replay lands."
+            )
+        })
+        .collect::<Vec<_>>();
+    Some(lines.join("\n"))
+}
+
 pub(super) fn delta_patch_excerpt(repo: &Path, delta: &crate::fleet::MutationDelta) -> String {
     std::process::Command::new("git")
         .args(["diff", "--binary", &delta.base_commit, &delta.delta_commit])
@@ -1732,6 +1756,8 @@ pub(super) async fn drive_write_wave(
     let mut tree_hash = tree_hash;
     let mut commit = sealed_commit.clone();
     let mut folds: Vec<crate::mcp::handlers::run::PublishedSlotDelta> = Vec::new();
+    // Each fixer whose fix to a pending conflict's files was left out.
+    let mut withheld: Vec<(String, Vec<String>)> = Vec::new();
     // Lanes whose answer in hand describes a tree a later fold replaced.
     let mut stale: BTreeSet<usize> = BTreeSet::new();
     let mut answered_elsewhere: Vec<ClaimedElsewhere> = Vec::new();
@@ -1844,6 +1870,13 @@ pub(super) async fn drive_write_wave(
                 Ok(published) => published,
                 Err(summary) => return Some(summary),
             };
+            if !published.withheld.is_empty() {
+                withheld.push((fixer.clone(), published.withheld.clone()));
+                if published.paths.is_empty() {
+                    // Nothing landed: the wave goes on at the commit it ran on.
+                    continue;
+                }
+            }
             #[cfg(test)]
             if CRASH_AFTER_FOLD.lock().unwrap().remove(&wave_id) {
                 panic!("simulated runner loss after a durable fold, before successor planning");
@@ -2267,6 +2300,10 @@ pub(super) async fn drive_write_wave(
         Some(line) => format!("{summary}\n{line}"),
         None => summary,
     };
+    let summary = match format_withheld_fixes(&withheld) {
+        Some(lines) => format!("{summary}\n{lines}"),
+        None => summary,
+    };
     // The fixes are attributed once, at wave level: each fold is its own
     // commit, named there, and the per-check verdicts stay verdicts.
     if folds.is_empty() {
@@ -2552,6 +2589,17 @@ async fn fold_fixer_delta(
             return Err(FixerFoldFailure::Retryable(reason))
         }
     }
+    // A fixer computes from the tree it ran on, which during a pending replay
+    // conflict is the pre-replay tip; its rewrite of a conflicting file can
+    // only restore the recorded side and undo the resolution, so that part
+    // of the fix waits for the replay. The rest still folds.
+    let withheld = crate::orchestrator::conflict_session::pending_conflict_paths(&db, &branch)
+        .await
+        .map_err(|error| {
+            FixerFoldFailure::Retryable(format!(
+                "read the branch's pending conflict before folding: {error}"
+            ))
+        })?;
     use crate::mcp::handlers::run::CheckDeltaRefusal;
     let published = crate::mcp::handlers::run::publish_and_seal_slot_delta_replayable(
         orch,
@@ -2562,6 +2610,7 @@ async fn fold_fixer_delta(
         &format!("fix: apply {} write-check changes", fold.fixer),
         Some(&author),
         since,
+        &withheld,
     )
     .await;
     let published = match published {
@@ -2938,4 +2987,27 @@ pub(super) async fn rekey_wave_onto_fix(
         invalidated,
         process_env: write_check_transport_env(fold.cell_env, transport),
     })
+}
+
+#[cfg(test)]
+mod withheld_fix_tests {
+    use super::format_withheld_fixes;
+
+    #[test]
+    fn a_withheld_fix_names_its_fixer_files_and_the_pending_conflict() {
+        assert_eq!(format_withheld_fixes(&[]), None);
+        let line = format_withheld_fixes(&[(
+            "third-party-notices".into(),
+            vec!["web/src/pages/docs/third-party-inventory.json".into()],
+        )])
+        .unwrap();
+        assert!(
+            line.starts_with(
+                "third-party-notices: fix skipped for \
+                 `web/src/pages/docs/third-party-inventory.json`: in a pending rebase conflict"
+            ),
+            "{line}"
+        );
+        assert!(line.contains("runs again once the replay lands"), "{line}");
+    }
 }

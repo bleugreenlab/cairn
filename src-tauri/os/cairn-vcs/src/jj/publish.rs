@@ -371,6 +371,163 @@ pub fn reparent_delta_onto_head(
     )
 }
 
+/// What withholding some paths from a delta left of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WithheldDelta {
+    /// The delta changes none of the withheld paths; it publishes as it is.
+    Untouched,
+    /// Every path the delta changes is withheld: nothing is left to publish.
+    Everything { paths: Vec<String> },
+    /// `commit` is the delta with `paths` put back as its base had them, on
+    /// the same parent and with the delta's own author, committer, dates and
+    /// message, so withholding the same paths again names the same commit.
+    Narrowed { commit: String, paths: Vec<String> },
+}
+
+/// The delta `base..delta_commit` without its changes to `withheld`: each
+/// withheld path it changes is restored to `base`'s content, or removed when
+/// `base` did not have it.
+///
+/// A check's fix is computed from the tree it ran on. Some paths of that tree
+/// are not the fixer's to rewrite at the moment, so its change to them is left
+/// out while the rest of the fix still lands.
+pub fn withhold_delta_paths(
+    repository: &Path,
+    base: &str,
+    delta_commit: &str,
+    withheld: &std::collections::BTreeSet<String>,
+) -> Result<WithheldDelta, String> {
+    let listing = git_capture(
+        repository,
+        &[
+            "diff",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            base,
+            delta_commit,
+        ],
+        "list the delta's changed paths",
+    )?;
+    let changed: Vec<&str> = listing
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .collect();
+    let paths: Vec<String> = changed
+        .iter()
+        .filter(|path| withheld.contains(**path))
+        .map(|path| path.to_string())
+        .collect();
+    if paths.is_empty() {
+        return Ok(WithheldDelta::Untouched);
+    }
+    if paths.len() == changed.len() {
+        return Ok(WithheldDelta::Everything { paths });
+    }
+    let index = tempfile::NamedTempFile::new()
+        .map_err(|error| format!("create a scratch index to withhold delta paths: {error}"))?;
+    let with_index = |args: &[&str], context: &str| {
+        capture(
+            cairn_platform::env::git()
+                .args(args)
+                .current_dir(repository)
+                .env("GIT_INDEX_FILE", index.path()),
+            context,
+        )
+    };
+    with_index(&["read-tree", delta_commit], "read the delta tree")?;
+    let mut entries = String::new();
+    for path in &paths {
+        let listed = git_capture(
+            repository,
+            &["ls-tree", "-z", base, "--", path],
+            "read the withheld path at the delta's base",
+        )?;
+        // `<mode> <type> <object>\t<path>`; nothing when the base lacks it, and
+        // mode 0 with the null object removes the entry.
+        match listed
+            .split('\0')
+            .next()
+            .and_then(|entry| entry.split_once('\t'))
+        {
+            Some((meta, _)) => {
+                let mut fields = meta.split_whitespace();
+                let (Some(mode), Some(_), Some(object)) =
+                    (fields.next(), fields.next(), fields.next())
+                else {
+                    return Err(format!(
+                        "unreadable tree entry for `{path}` at {base}: {meta}"
+                    ));
+                };
+                entries.push_str(&format!("{mode} {object}\t{path}\n"));
+            }
+            None => entries.push_str(&format!("0 {}\t{path}\n", "0".repeat(40))),
+        }
+    }
+    let mut child = cairn_platform::env::git()
+        .args(["update-index", "--index-info"])
+        .current_dir(repository)
+        .env("GIT_INDEX_FILE", index.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("restore the withheld paths: {error}"))?;
+    child
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(entries.as_bytes())
+        .map_err(|error| format!("restore the withheld paths: {error}"))?;
+    let restored = child
+        .wait_with_output()
+        .map_err(|error| format!("restore the withheld paths: {error}"))?;
+    if !restored.status.success() {
+        return Err(format!(
+            "restore the withheld paths: {}",
+            String::from_utf8_lossy(&restored.stderr).trim()
+        ));
+    }
+    let tree = with_index(&["write-tree"], "write the narrowed delta tree")?;
+    let meta = git_capture(
+        repository,
+        &[
+            "log",
+            "-1",
+            "--date=raw",
+            "--format=%an%x00%ae%x00%ad%x00%cn%x00%ce%x00%cd",
+            delta_commit,
+        ],
+        "read the delta commit's identity",
+    )?;
+    let fields: Vec<&str> = meta.split('\0').collect();
+    let [author, author_email, author_date, committer, committer_email, committer_date] =
+        fields[..]
+    else {
+        return Err(format!(
+            "unreadable identity on delta {delta_commit}: {meta}"
+        ));
+    };
+    let message = git_capture(
+        repository,
+        &["log", "-1", "--format=%B", delta_commit],
+        "read the delta commit's message",
+    )?;
+    let commit = capture(
+        cairn_platform::env::git()
+            .args(["commit-tree", &tree, "-p", base, "-m", &message])
+            .current_dir(repository)
+            .env("GIT_AUTHOR_NAME", author)
+            .env("GIT_AUTHOR_EMAIL", author_email)
+            .env("GIT_AUTHOR_DATE", author_date)
+            .env("GIT_COMMITTER_NAME", committer)
+            .env("GIT_COMMITTER_EMAIL", committer_email)
+            .env("GIT_COMMITTER_DATE", committer_date),
+        "write the narrowed delta commit",
+    )?;
+    Ok(WithheldDelta::Narrowed { commit, paths })
+}
+
 /// The commits that merges in `from..to` brought in through a second or later
 /// parent and that `from` does not already contain, reduced to the newest of
 /// each line of history.
@@ -689,6 +846,93 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "a base that already holds the merged commit records nothing"
+        );
+    }
+
+    /// A fix that rewrites a withheld path loses exactly that change: an edited
+    /// path returns to the base, a created one disappears, and every other
+    /// change keeps its content, on the same parent, reproducibly.
+    #[test]
+    fn withholding_restores_only_the_named_paths_to_the_base() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path();
+        let git = |args: &[&str]| -> String {
+            let output = cairn_platform::env::git()
+                .args([
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.com",
+                ])
+                .args(args)
+                .current_dir(repo)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}: {output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_string()
+        };
+        let write = |path: &str, content: &str| {
+            let path = repo.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        };
+        git(&["init", "-q", "-b", "main"]);
+        write("docs/inventory.json", "resolved\n");
+        write("src/lib.rs", "fn a(){}\n");
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "resolution"]);
+        let base = git(&["rev-parse", "HEAD"]);
+        write("docs/inventory.json", "recorded tip\n");
+        write("docs/new.md", "generated\n");
+        write("src/lib.rs", "fn a() {}\n");
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "fix: apply checks"]);
+        let delta = git(&["rev-parse", "HEAD"]);
+        let set = |paths: &[&str]| -> std::collections::BTreeSet<String> {
+            paths.iter().map(|path| path.to_string()).collect()
+        };
+
+        assert_eq!(
+            withhold_delta_paths(repo, &base, &delta, &set(&["other.txt"])).unwrap(),
+            WithheldDelta::Untouched
+        );
+        let withheld = set(&["docs/inventory.json", "docs/new.md"]);
+        let WithheldDelta::Narrowed { commit, paths } =
+            withhold_delta_paths(repo, &base, &delta, &withheld).unwrap()
+        else {
+            panic!("the fix to src/lib.rs remains");
+        };
+        assert_eq!(paths, vec!["docs/inventory.json", "docs/new.md"]);
+        assert_eq!(git(&["rev-parse", &format!("{commit}^")]), base);
+        assert_eq!(
+            git(&["diff", "--name-only", &base, &commit]),
+            "src/lib.rs",
+            "only the unwithheld fix remains"
+        );
+        assert_eq!(git(&["show", &format!("{commit}:src/lib.rs")]), "fn a() {}");
+        assert_eq!(
+            withhold_delta_paths(repo, &base, &delta, &withheld).unwrap(),
+            WithheldDelta::Narrowed {
+                commit: commit.clone(),
+                paths: paths.clone()
+            },
+            "withholding again names the same commit"
+        );
+        assert_eq!(
+            withhold_delta_paths(
+                repo,
+                &base,
+                &delta,
+                &set(&["docs/inventory.json", "docs/new.md", "src/lib.rs"])
+            )
+            .unwrap(),
+            WithheldDelta::Everything {
+                paths: vec![
+                    "docs/inventory.json".into(),
+                    "docs/new.md".into(),
+                    "src/lib.rs".into()
+                ]
+            }
         );
     }
 

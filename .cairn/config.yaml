@@ -258,6 +258,8 @@ checks:
   # same commit; it also fails when the Acknowledgments page credits a package
   # the inventory no longer has. Offline: with unchanged inputs it only compares
   # digests, and a regeneration reads cargo metadata --offline and node_modules.
+  # The two outputs are also declared under landing.regenerate, so a replay that
+  # conflicts only in them regenerates them at the new head instead of stopping.
   third-party-notices:
     command: bun run third-party-notices
     when: write
@@ -1531,6 +1533,21 @@ landing:
     # The lane that proves the pair fresh at a head; its pass clears a failed
     # regeneration. A check whose impact merely includes the pair does not.
     lane: uri-wasm
+  # The third-party notices and the docs inventory scripts/third-party-notices.ts
+  # derives from both lockfiles and the Cargo manifests. The inventory's
+  # fingerprint line conflicts whenever a branch and main both move a lockfile.
+  # Every cell runs setupCommands (bun install) first, so node_modules is in
+  # place; cargo fetch brings any crate main's lockfile added onto the machine
+  # before the script's cargo metadata --offline reads it.
+  - paths:
+    - src-tauri/THIRD-PARTY-NOTICES.md
+    - web/src/pages/docs/third-party-inventory.json
+    regenerate: cargo fetch --locked --manifest-path src-tauri/Cargo.toml && bun run third-party-notices
+    check: bun run third-party-notices --check
+    executor:
+      requiredToolchains: [bun, rust]
+    timeout: 900
+    lane: third-party-notices
 pinBumps:
   codex:
     pin: src-tauri/os/cairn-models/codex-pin.json
