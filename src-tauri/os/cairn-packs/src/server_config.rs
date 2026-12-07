@@ -665,6 +665,11 @@ pub enum NotReady {
     NeedsAuth,
     /// A credential store could not be read; absence has not been established.
     CredentialUnavailable { error: String },
+    /// A `${slot:...}` the server references is held, but no grant lets this
+    /// server use it. `slot` names it for the operator; `error` is the one
+    /// refusal sentence a connect gets, for an agent, which says what to do and
+    /// not which check failed.
+    SlotRefused { slot: String, error: String },
     /// Something the operator configures is missing: a required provider
     /// option, or the MCP server a provider binds. Names each by its label.
     NeedsSetup { missing: Vec<String> },
@@ -685,6 +690,7 @@ impl NotReady {
             NotReady::MissingVars { vars } => format!("missing_vars({})", vars.join(", ")),
             NotReady::NeedsAuth => "needs_auth".to_string(),
             NotReady::CredentialUnavailable { error } => format!("credential_unavailable({error})"),
+            NotReady::SlotRefused { error, .. } => format!("slot_refused({error})"),
             NotReady::NeedsSetup { missing } => format!("needs_setup({})", missing.join(", ")),
             NotReady::MachineService { machines, .. } if machines.is_empty() => {
                 "machine_service(not installed on any machine)".to_string()

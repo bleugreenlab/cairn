@@ -251,14 +251,40 @@ pub async fn slot_use(
     request: &AuthorityRequest,
     run_id: Option<&str>,
 ) -> Result<AuthorityDecision, String> {
+    let decision = slot_grant(db, request).await?;
+    let actor = AuthorityActor {
+        principal: AuthorityPrincipal {
+            run_id: run_id.map(str::to_string),
+            ..Default::default()
+        },
+        audience: AuthorityAudience::workspace(WORKSPACE_ID),
+        context: slot_context(),
+        db: db.clone(),
+    };
+    journal(&actor, request, &decision).await;
+    Ok(decision)
+}
+
+fn slot_context() -> AuthorityContext {
+    AuthorityContext {
+        audience: Some(AuthorityAudience::workspace(WORKSPACE_ID)),
+        ..Default::default()
+    }
+}
+
+/// [`slot_use`]'s decision, unjournaled: what is asked by a readiness probe or
+/// a card's presence fact, which use nothing. The one reader of slot grants.
+/// It must never precede an unseal: an unseal is admitted only through
+/// [`slot_use`], which journals the decision.
+pub(crate) async fn slot_grant(
+    db: &LocalDb,
+    request: &AuthorityRequest,
+) -> Result<AuthorityDecision, String> {
     let reason = AuthorityReason::SecretSlotUse;
     if !request.requires_slot_binding() {
         return Err("slot_use answers only for a secret slot".into());
     }
-    let context = AuthorityContext {
-        audience: Some(AuthorityAudience::workspace(WORKSPACE_ID)),
-        ..Default::default()
-    };
+    let context = slot_context();
     let at = now();
     let candidates = store::candidate_grants(db, WORKSPACE_ID, &request.scope.shorthand())
         .await
@@ -277,16 +303,6 @@ pub async fn slot_use(
         // A refusal, never a prompt: nothing about a slot use is answered by
         // approving the use. Only a new supply on a card binds a consumer.
         .unwrap_or(AuthorityDecision::Forbidden(reason));
-    let actor = AuthorityActor {
-        principal: AuthorityPrincipal {
-            run_id: run_id.map(str::to_string),
-            ..Default::default()
-        },
-        audience: AuthorityAudience::workspace(WORKSPACE_ID),
-        context,
-        db: db.clone(),
-    };
-    journal(&actor, request, &decision).await;
     Ok(decision)
 }
 

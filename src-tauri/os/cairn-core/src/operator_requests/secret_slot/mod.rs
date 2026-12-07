@@ -253,63 +253,28 @@ pub(crate) fn target_identity(spec: &SecretSlotSpec) -> String {
     format!("{}/{}", spec.scope.key(), spec.name)
 }
 
-/// A filled slot: the store holds it under the reference its row records, and
-/// a live grant binds the generation the store holds now. A store write that
-/// outran its transaction, or a revoked or expired grant, is not filled, so
-/// the next filing offers the card again.
-pub(crate) struct Filled {
-    row: SecretSlotRow,
-    meta: cairn_secret_store::SlotMeta,
-    consumer: SlotConsumer,
-    audience: Option<HttpOrigin>,
-}
+/// A filled slot: the binding its last supply recorded is one the broker's
+/// admission rule admits now ([`crate::security::broker::slot::admit`]). A
+/// store write that outran its transaction, or a revoked or expired grant, is
+/// not filled, so the next filing offers the card again.
+pub(crate) type Filled = crate::security::broker::slot::Admitted;
 
 /// Whether the slot `name` in `scope` is filled. A store that cannot answer is
-/// an error, never "not filled".
+/// an error, never "not filled"; a slot never supplied is not filled whatever
+/// the store's state.
 pub(crate) async fn filled(
     orch: &Orchestrator,
     scope: &SlotScope,
     name: &str,
 ) -> Result<Option<Filled>, String> {
-    let Some(row) = secret_slots::get_slot(&orch.db.local, WORKSPACE_ID, scope, name)
+    if secret_slots::get_slot(&orch.db.local, WORKSPACE_ID, scope, name)
         .await
         .map_err(|error| error.to_string())?
-    else {
+        .is_none()
+    {
         return Ok(None);
-    };
-    let Some(meta) = crate::security::broker::slot::stored(scope, name)?
-        .filter(|meta| meta.slot_ref.as_str() == row.slot_ref)
-    else {
-        return Ok(None);
-    };
-    let Some(grant) = crate::authorization::get_grant(&orch.db.local, &row.grant_id)
-        .await?
-        .filter(|grant| !grant.is_spent(chrono::Utc::now().timestamp()))
-    else {
-        return Ok(None);
-    };
-    let binding =
-        grant
-            .constraints
-            .constraints
-            .into_iter()
-            .find_map(|constraint| match constraint {
-                AuthorityConstraint::SlotBinding {
-                    consumer,
-                    audience,
-                    generation,
-                } => Some((consumer, audience, generation)),
-                _ => None,
-            });
-    Ok(match binding {
-        Some((consumer, audience, generation)) if generation == meta.generation => Some(Filled {
-            row,
-            meta,
-            consumer,
-            audience,
-        }),
-        _ => None,
-    })
+    }
+    crate::security::broker::slot::filled(&orch.db.local, scope, name).await
 }
 
 /// What the card and the resume text show of a slot: its row's spec, the

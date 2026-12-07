@@ -3780,6 +3780,308 @@ mod secret_slot_supply {
         assert_eq!(store.unseals.load(Ordering::SeqCst), 1);
     }
 
+    const LINEAR_TOKEN: &str = "lin_api_wJalrXUtnFEMIK7MDENGbPxRfiCY";
+
+    /// The secret store is one per test process, so each test names its own
+    /// slot.
+    fn slot_server(slot: &str, script: &str) -> crate::config::mcp_servers::McpServerConfig {
+        serde_json::from_value(json!({
+            "command": "sh",
+            "args": ["-c", script],
+            "env": {"LINEAR_TOKEN": format!("${{slot:{slot}/token}}")}
+        }))
+        .unwrap()
+    }
+
+    fn remote_server(slot: &str, url: &str) -> crate::config::mcp_servers::McpServerConfig {
+        serde_json::from_value(json!({
+            "type": "http",
+            "url": url,
+            "headers": {"Authorization": format!("Bearer ${{slot:{slot}/token}}")}
+        }))
+        .unwrap()
+    }
+
+    /// Configure `server` as `config`, file a card binding `slot` to it and
+    /// supply the token.
+    async fn bind_slot(
+        orch: &Orchestrator,
+        slot: &str,
+        server: &str,
+        config: &crate::config::mcp_servers::McpServerConfig,
+    ) {
+        crate::config::mcp_servers::upsert_workspace_mcp_server(&orch.config_dir, server, config)
+            .unwrap();
+        let audience = crate::security::broker::slot::mcp_audience(config).unwrap();
+        let mut spec = json!({"name": slot, "label": "Linear",
+            "fields": [{"name": "token", "label": "API token"}],
+            "consumer": {"kind": "mcp_server", "server": server}});
+        if let Some(origin) = &audience {
+            spec["audience"] = json!(origin.to_string());
+        }
+        let filing = json!({"kind": "secret_slot", "rationale": "Linear needs its API token",
+            "wait": false, "slot": spec, "rotate": true});
+        let filed = file(
+            orch,
+            &callback("run"),
+            wait::split_filing(&filing).unwrap().input,
+        )
+        .await
+        .unwrap();
+        let request = get(orch, &filed.request.id).await.unwrap().unwrap();
+        let (principal, appearance) = device_owner(chrono::Utc::now().timestamp_millis());
+        secret_slot::supply(
+            orch,
+            secret_slot::Supply {
+                id: request.id.clone(),
+                revision: request.revision,
+                facts_version: request.facts.as_ref().unwrap().version,
+                binding: SecretSlotBinding {
+                    scope: SlotScope::Workspace,
+                    consumer: SlotConsumerSpec::McpServer {
+                        server: server.into(),
+                    },
+                    audience: audience.map(|origin| origin.to_string()),
+                },
+                source: SlotSource::Typed,
+                source_path: None,
+                values: BTreeMap::from([(
+                    "token".to_string(),
+                    Zeroizing::new(LINEAR_TOKEN.into()),
+                )]),
+            },
+            &principal,
+            &appearance,
+        )
+        .await
+        .unwrap();
+    }
+
+    /// Readiness of `server` as `config`, against the process store unless
+    /// one is given.
+    fn readiness(
+        orch: &Orchestrator,
+        server: &str,
+        config: &crate::config::mcp_servers::McpServerConfig,
+        store: Option<Arc<dyn cairn_secret_store::SecretBackend>>,
+    ) -> Result<Vec<String>, crate::config::mcp_servers::NotReady> {
+        let store = store.unwrap_or_else(|| crate::security::secret_store::backend().unwrap());
+        crate::security::broker::slot::readiness_in(
+            Ok(store),
+            Some(orch.db.local.clone()),
+            server,
+            config,
+        )
+    }
+
+    /// What the connect asks of `slot` for `server` as `config`.
+    async fn connect_in(
+        store: &dyn cairn_secret_store::SecretBackend,
+        orch: &Orchestrator,
+        slot: &str,
+        server: &str,
+        config: &crate::config::mcp_servers::McpServerConfig,
+    ) -> Result<String, String> {
+        crate::security::broker::slot::resolve_in(
+            store,
+            &orch.db.local,
+            &SlotScope::Workspace,
+            slot,
+            &["token".to_string()],
+            crate::security::broker::slot::mcp_consumer(server, config),
+            crate::security::broker::slot::mcp_audience(config).unwrap(),
+            None,
+            "test",
+        )
+        .await
+        .map(|values| values.field("token").unwrap().expose().to_string())
+    }
+
+    async fn connect(
+        orch: &Orchestrator,
+        slot: &str,
+        server: &str,
+        config: &crate::config::mcp_servers::McpServerConfig,
+    ) -> Result<String, String> {
+        let store = crate::security::secret_store::backend().unwrap();
+        connect_in(&*store, orch, slot, server, config).await
+    }
+
+    fn slot_refused(slot: &str) -> crate::config::mcp_servers::NotReady {
+        crate::config::mcp_servers::NotReady::SlotRefused {
+            slot: slot.to_string(),
+            error: crate::security::broker::slot::refusal(slot),
+        }
+    }
+
+    /// Readiness asks the connect's own question: a slot the store lacks is
+    /// missing; one it holds is ready only for the server and origin its
+    /// grant binds at the current generation, and every other reading is the
+    /// connect's own refusal sentence.
+    #[tokio::test]
+    async fn mcp_readiness_says_ready_only_when_the_connect_would_be_admitted() {
+        let orch = installed().await;
+        let slot = "linear.ready";
+        let local = slot_server(slot, "exec ./server.sh --stdio");
+
+        // Not held: missing, as any unset variable.
+        assert_eq!(
+            readiness(&orch, "linear", &local, None),
+            Ok(vec![format!("slot:{slot}/token")])
+        );
+
+        // Held and granted to this server: ready, and the connect agrees.
+        bind_slot(&orch, slot, "linear", &local).await;
+        assert_eq!(readiness(&orch, "linear", &local, None), Ok(Vec::new()));
+        assert_eq!(
+            connect(&orch, slot, "linear", &local).await.unwrap(),
+            LINEAR_TOKEN
+        );
+
+        // Held, granted to another server, or to this one as configured
+        // otherwise: not ready, with the sentence the connect refuses with.
+        let edited = slot_server(slot, "exec ./other.sh");
+        for (server, config) in [("linear-two", &local), ("linear", &edited)] {
+            assert_eq!(
+                readiness(&orch, server, config, None),
+                Err(slot_refused(slot))
+            );
+            assert_eq!(
+                connect(&orch, slot, server, config).await.unwrap_err(),
+                crate::security::broker::slot::refusal(slot)
+            );
+        }
+
+        // Granted to this server at one origin: not ready at another.
+        let remote = remote_server(slot, "https://mcp.linear.app/mcp");
+        bind_slot(&orch, slot, "linear-remote", &remote).await;
+        assert_eq!(
+            readiness(&orch, "linear-remote", &remote, None),
+            Ok(Vec::new())
+        );
+        let elsewhere = remote_server(slot, "https://mcp.other.example/mcp");
+        assert_eq!(
+            readiness(&orch, "linear-remote", &elsewhere, None),
+            Err(slot_refused(slot))
+        );
+        assert!(connect(&orch, slot, "linear-remote", &elsewhere)
+            .await
+            .is_err());
+    }
+
+    /// Nothing is cached: a ready reading is followed by not-ready as soon as
+    /// the grant is revoked, or the slot is replaced without a grant landing.
+    #[tokio::test]
+    async fn mcp_readiness_follows_a_revocation_and_a_replacement_at_once() {
+        let orch = installed().await;
+        let slot = "linear.revoked";
+        let local = slot_server(slot, "exec ./server.sh --stdio");
+
+        // Revoked after a ready reading.
+        bind_slot(&orch, slot, "linear", &local).await;
+        assert_eq!(readiness(&orch, "linear", &local, None), Ok(Vec::new()));
+        let grant = cairn_db::storage::secret_slots::get_slot(
+            &orch.db.local,
+            crate::authorization::WORKSPACE_ID,
+            &SlotScope::Workspace,
+            slot,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .grant_id;
+        assert!(
+            crate::authorization::revoke_grant(&orch.db.local, &grant, Some("operator"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            readiness(&orch, "linear", &local, None),
+            Err(slot_refused(slot))
+        );
+        assert!(connect(&orch, slot, "linear", &local).await.is_err());
+
+        // Supplied again, then replaced in the store with no grant for the new
+        // generation (a crash between the store write and the transaction).
+        bind_slot(&orch, slot, "linear", &local).await;
+        assert_eq!(readiness(&orch, "linear", &local, None), Ok(Vec::new()));
+        let machine = cairn_common::identity::PrincipalRef::Machine {
+            device_id: "test".into(),
+        };
+        crate::security::broker::slot::store_fields(
+            &SlotScope::Workspace,
+            slot,
+            "Linear",
+            None,
+            cairn_secret_store::Provenance {
+                requester: None,
+                supplier: Some(machine.clone()),
+                supplier_appearance: None,
+                writer: machine,
+                supplied_at: 1,
+                via: cairn_secret_store::Via::Request,
+            },
+            &[(
+                "token".into(),
+                Zeroizing::new("lin_api_crashedEXAMPLE".into()),
+            )],
+        )
+        .unwrap();
+        assert_eq!(
+            readiness(&orch, "linear", &local, None),
+            Err(slot_refused(slot))
+        );
+        assert_eq!(
+            connect(&orch, slot, "linear", &local).await.unwrap_err(),
+            crate::security::broker::slot::refusal(slot)
+        );
+        // The card agrees: the slot is not filled.
+        assert!(secret_slot::filled(&orch, &SlotScope::Workspace, slot)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    /// A locked store answers readiness with the use path's own reason, the
+    /// same whether or not a grant would admit the server, and readiness
+    /// never unseals.
+    #[tokio::test]
+    async fn mcp_readiness_gives_a_locked_stores_reason_alike_and_never_unseals() {
+        use std::sync::atomic::Ordering;
+        let orch = installed().await;
+        let slot = "linear.locked";
+        let local = slot_server(slot, "exec ./server.sh --stdio");
+        bind_slot(&orch, slot, "linear", &local).await;
+        let store = Arc::new(Watched {
+            inner: crate::security::secret_store::backend().unwrap(),
+            unseals: Default::default(),
+            locked: Default::default(),
+        });
+        let dyn_store = || Some(store.clone() as Arc<dyn cairn_secret_store::SecretBackend>);
+        assert_eq!(
+            readiness(&orch, "linear", &local, dyn_store()),
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            readiness(&orch, "linear-two", &local, dyn_store()),
+            Err(slot_refused(slot))
+        );
+        assert_eq!(store.unseals.load(Ordering::SeqCst), 0);
+
+        store.locked.store(true, Ordering::SeqCst);
+        let granted = readiness(&orch, "linear", &local, dyn_store()).unwrap_err();
+        let ungranted = readiness(&orch, "linear-two", &local, dyn_store()).unwrap_err();
+        assert_eq!(granted, ungranted);
+        let use_path = connect_in(&*store, &orch, slot, "linear", &local)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            granted,
+            crate::config::mcp_servers::NotReady::CredentialUnavailable { error: use_path }
+        );
+        assert_eq!(store.unseals.load(Ordering::SeqCst), 0);
+    }
+
     async fn assert_no_value_stored(orch: &Orchestrator, values: &[&str]) {
         use base64::Engine;
         let mut forms = Vec::new();

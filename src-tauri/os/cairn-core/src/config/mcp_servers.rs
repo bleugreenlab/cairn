@@ -81,9 +81,19 @@ impl McpServerConfigExt for McpServerConfig {
     /// This gates PACK-origin servers only (see [`resolve_mcp_servers`]).
     /// Content the user did not author must be inert until it can actually
     /// work; configuration the user DID author still fails loudly.
+    ///
+    /// A `${slot:...}` reference is ready only when the connect would admit it:
+    /// the store holds the slot and a live grant binds its current generation
+    /// to this server and audience ([`crate::security::broker::slot::admit`]).
     fn readiness(&self, credential_key: &str) -> Option<NotReady> {
-        let mut missing = Vec::new();
+        let mut missing = match crate::security::broker::slot::mcp_readiness(credential_key, self) {
+            Ok(missing) => missing,
+            Err(not_ready) => return Some(not_ready),
+        };
         for var in self.referenced_vars() {
+            if crate::security::broker::slot::parse_reference(&var).is_some() {
+                continue;
+            }
             match crate::security::broker::mcp_var_is_set(credential_key, self, &var) {
                 Ok(true) => {}
                 Ok(false) => missing.push(var),

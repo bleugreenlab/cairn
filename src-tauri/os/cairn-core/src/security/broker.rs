@@ -630,14 +630,17 @@ pub fn mcp_secret_is_set(credential_key: &str, var: &str) -> Result<bool, String
 /// The readiness probe. It resolves through the same chain as connecting, so a
 /// server reported ready is a server whose credentials actually resolve — and a
 /// value materialized here is registered on the same terms as one materialized
-/// at connect.
+/// at connect. A `${slot:...}` reference is not a variable: its readiness is
+/// [`slot::mcp_readiness`].
 pub fn mcp_var_is_set(
     credential_key: &str,
     authored: &McpServerConfig,
     var: &str,
 ) -> Result<bool, String> {
     if slot::parse_reference(var).is_some() {
-        return slot::reference_is_set(var);
+        return Err(format!(
+            "`${{{var}}}` is a slot reference, answered by slot readiness"
+        ));
     }
     Ok(resolve_mcp_var(
         credential_key,
@@ -1360,13 +1363,13 @@ pub mod slot {
     use cairn_common::secret_slot::{HttpOrigin, SlotScope};
     use cairn_db::storage::secret_slots;
     use cairn_secret_store::{
-        Family, Locator, Presence, Provenance, SecretBackend, SecretRef, SlotKind, SlotMeta,
-        SlotValue, SlotWrite, Unavailable,
+        Family, Locator, Provenance, SecretBackend, SecretRef, SlotKind, SlotMeta, SlotValue,
+        SlotWrite, Unavailable,
     };
     use zeroize::Zeroizing;
 
     use super::{store, BrokeredSecret, CredentialSource, Declared};
-    use crate::config::mcp_servers::McpServerConfig;
+    use crate::config::mcp_servers::{McpServerConfig, NotReady};
     use crate::storage::LocalDb;
 
     static AUTHORITY: OnceLock<Arc<LocalDb>> = OnceLock::new();
@@ -1401,6 +1404,10 @@ pub mod slot {
     /// before any grant is read, so every caller gets the same one.
     fn unavailable(name: &str, error: &Unavailable) -> String {
         log::warn!("secret slot {name} refused: the secret store is unavailable: {error}");
+        unavailable_reason(name, error)
+    }
+
+    fn unavailable_reason(name: &str, error: &Unavailable) -> String {
         format!("The secret store cannot answer for secret slot {name}: {error}")
     }
 
@@ -1575,10 +1582,194 @@ pub mod slot {
         .await
     }
 
-    /// [`resolve`] against a given store. In order: the store's metadata (a
-    /// store that cannot answer answers alike for every caller), the grant
-    /// against the generation that metadata names, and only then the unseal,
-    /// refused if the slot has moved past the generation authorized.
+    /// Which consumer and audience [`admit`] asks about.
+    pub(crate) enum Bound {
+        /// This consumer, sending to this audience: a use, or a probe of one.
+        To {
+            consumer: SlotConsumer,
+            audience: Option<HttpOrigin>,
+        },
+        /// Whatever the slot's last supply bound: whether the slot is filled.
+        Recorded,
+    }
+
+    /// Whether [`admit`] is answering an actual use, which is journaled, or a
+    /// probe that uses nothing.
+    #[derive(Clone, Copy)]
+    pub(crate) enum Asking<'a> {
+        Probe,
+        Use { run_id: Option<&'a str> },
+    }
+
+    /// Why [`admit`] did not admit.
+    #[derive(Debug, PartialEq, Eq)]
+    pub(crate) enum Refused {
+        /// The store could not answer: its own reason, the same for every
+        /// caller, given before any grant is read.
+        Unavailable(String),
+        /// The store holds no slot at its locator.
+        Absent,
+        /// The store holds it and this consumer may not use it: the one
+        /// [`refusal`] sentence, never which check failed.
+        Denied(String),
+    }
+
+    /// A slot admitted for a consumer: the store's metadata for the generation
+    /// the grant binds, the slot's row, and the binding admitted.
+    pub(crate) struct Admitted {
+        pub meta: SlotMeta,
+        pub row: secret_slots::SecretSlotRow,
+        pub consumer: SlotConsumer,
+        pub audience: Option<HttpOrigin>,
+    }
+
+    /// The one definition of "this consumer may use this slot", shared by the
+    /// use path, readiness and the card's "filled" fact. In order: the
+    /// store's metadata (a store that cannot answer answers alike for every
+    /// caller), the slot's row and the reference it records, the fields, and
+    /// a live standing grant binding exactly this consumer, audience and the
+    /// generation the store holds now. It reads metadata only and never
+    /// unseals.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn admit(
+        backend: &dyn SecretBackend,
+        db: &Arc<LocalDb>,
+        scope: &SlotScope,
+        name: &str,
+        fields: &[String],
+        bound: Bound,
+        asking: Asking<'_>,
+        purpose: &str,
+    ) -> Result<Admitted, Refused> {
+        let deny = |cause: String| {
+            match asking {
+                Asking::Use { .. } => {
+                    log::warn!("secret slot {name} refused for {purpose}: {cause}")
+                }
+                Asking::Probe => {
+                    log::debug!("secret slot {name} not admitted for {purpose}: {cause}")
+                }
+            }
+            Refused::Denied(refusal(name))
+        };
+        let locator = locator(scope, name).map_err(deny)?;
+        let meta = backend
+            .lookup(&locator)
+            .map_err(|error| {
+                Refused::Unavailable(match asking {
+                    Asking::Use { .. } => unavailable(name, &error),
+                    Asking::Probe => unavailable_reason(name, &error),
+                })
+            })?
+            .ok_or(Refused::Absent)?;
+        let row = secret_slots::get_slot(db, crate::authorization::WORKSPACE_ID, scope, name)
+            .await
+            .map_err(|e| deny(format!("slot row unreadable: {e}")))?
+            .ok_or_else(|| deny("never supplied".into()))?;
+        // A supply that wrote the store but died before its transaction leaves
+        // the store ahead of every grant, so the slot is refused until it is
+        // supplied again.
+        if meta.slot_ref.as_str() != row.slot_ref {
+            return Err(deny(
+                "the store holds no slot under the supplied reference".into(),
+            ));
+        }
+        for field in fields {
+            if !row.fields.iter().any(|known| known.name == *field) {
+                return Err(deny(format!("no field {field}")));
+            }
+        }
+        let (consumer, audience) = match bound {
+            Bound::To { consumer, audience } => (consumer, audience),
+            Bound::Recorded => recorded_binding(db, &row.grant_id).await.map_err(deny)?,
+        };
+        let request = AuthorityRequest::new(
+            AuthorityScope::new(
+                cairn_common::authorization::AuthorityPlace::SecretSlot {
+                    workspace_id: crate::authorization::WORKSPACE_ID.to_string(),
+                    slot_ref: row.slot_ref.clone(),
+                    scope: scope.key(),
+                    name: name.to_string(),
+                },
+                AuthorityAction::Run,
+            ),
+            AuthorityMutation::Update,
+            format!("use secret slot {name} ({purpose})"),
+        )
+        .with_slot_use(SlotUse {
+            consumer: consumer.clone(),
+            audience: audience.clone(),
+            generation: meta.generation,
+        });
+        let decision = match asking {
+            Asking::Use { run_id } => crate::authorization::slot_use(db, &request, run_id).await,
+            Asking::Probe => crate::authorization::slot_grant(db, &request).await,
+        }
+        .map_err(deny)?;
+        if !decision.is_allowed() {
+            return Err(deny(
+                "no grant binds this consumer, audience and generation".into(),
+            ));
+        }
+        Ok(Admitted {
+            meta,
+            row,
+            consumer,
+            audience,
+        })
+    }
+
+    /// The consumer and audience the grant a slot's last supply minted binds.
+    async fn recorded_binding(
+        db: &LocalDb,
+        grant_id: &str,
+    ) -> Result<(SlotConsumer, Option<HttpOrigin>), String> {
+        crate::authorization::get_grant(db, grant_id)
+            .await?
+            .ok_or("the slot's grant is gone")?
+            .constraints
+            .constraints
+            .into_iter()
+            .find_map(|constraint| match constraint {
+                cairn_common::authorization::AuthorityConstraint::SlotBinding {
+                    consumer,
+                    audience,
+                    ..
+                } => Some((consumer, audience)),
+                _ => None,
+            })
+            .ok_or_else(|| "the slot's grant binds no consumer".to_string())
+    }
+
+    /// The slot `name` in `scope` as its last supply bound it, when that
+    /// binding is admitted now. `Err` only when the store cannot answer.
+    pub(crate) async fn filled(
+        db: &Arc<LocalDb>,
+        scope: &SlotScope,
+        name: &str,
+    ) -> Result<Option<Admitted>, String> {
+        let backend = store::backend().map_err(|error| unavailable_reason(name, &error))?;
+        match admit(
+            &*backend,
+            db,
+            scope,
+            name,
+            &[],
+            Bound::Recorded,
+            Asking::Probe,
+            "slot presence",
+        )
+        .await
+        {
+            Ok(admitted) => Ok(Some(admitted)),
+            Err(Refused::Unavailable(reason)) => Err(reason),
+            Err(Refused::Absent | Refused::Denied(_)) => Ok(None),
+        }
+    }
+
+    /// [`resolve`] against a given store: [`admit`], journaled, and only then
+    /// the unseal, refused if the slot has moved past the generation
+    /// authorized.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn resolve_in(
         backend: &dyn SecretBackend,
@@ -1595,51 +1786,21 @@ pub mod slot {
             log::warn!("secret slot {name} refused for {purpose}: {cause}");
             refusal(name)
         };
-        let locator = locator(scope, name).map_err(refuse)?;
-        let meta = backend
-            .lookup(&locator)
-            .map_err(|error| unavailable(name, &error))?;
-        let row = secret_slots::get_slot(db, crate::authorization::WORKSPACE_ID, scope, name)
-            .await
-            .map_err(|e| refuse(format!("slot row unreadable: {e}")))?
-            .ok_or_else(|| refuse("never supplied".into()))?;
-        // A supply that wrote the store but died before its transaction leaves
-        // the store ahead of every grant, so the slot is refused until it is
-        // supplied again.
-        let meta = meta
-            .filter(|meta| meta.slot_ref.as_str() == row.slot_ref)
-            .ok_or_else(|| refuse("the store holds no slot under the supplied reference".into()))?;
-        for field in fields {
-            if !row.fields.iter().any(|known| known.name == *field) {
-                return Err(refuse(format!("no field {field}")));
-            }
-        }
-        let request = AuthorityRequest::new(
-            AuthorityScope::new(
-                cairn_common::authorization::AuthorityPlace::SecretSlot {
-                    workspace_id: crate::authorization::WORKSPACE_ID.to_string(),
-                    slot_ref: row.slot_ref.clone(),
-                    scope: scope.key(),
-                    name: name.to_string(),
-                },
-                AuthorityAction::Run,
-            ),
-            AuthorityMutation::Update,
-            format!("use secret slot {name} ({purpose})"),
+        let Admitted { meta, .. } = admit(
+            backend,
+            db,
+            scope,
+            name,
+            fields,
+            Bound::To { consumer, audience },
+            Asking::Use { run_id },
+            purpose,
         )
-        .with_slot_use(SlotUse {
-            consumer,
-            audience,
-            generation: meta.generation,
-        });
-        let decision = crate::authorization::slot_use(db, &request, run_id)
-            .await
-            .map_err(refuse)?;
-        if !decision.is_allowed() {
-            return Err(refuse(
-                "no grant binds this consumer, audience and generation".into(),
-            ));
-        }
+        .await
+        .map_err(|refused| match refused {
+            Refused::Unavailable(reason) | Refused::Denied(reason) => reason,
+            Refused::Absent => refuse("the store holds no slot".into()),
+        })?;
         let wanted: Vec<&str> = fields.iter().map(String::as_str).collect();
         // Only an admitted caller reaches the unseal, so a store failure here
         // (a value that needs entering again) may carry the store's reason.
@@ -1689,85 +1850,196 @@ pub mod slot {
         .ok_or_else(|| "the project of this MCP server is not known".to_string())
     }
 
-    /// Resolve every `${slot:...}` an MCP configuration references, by its
-    /// variable name. Empty when it references none, so a configuration
-    /// without slots never reaches the grant store.
-    pub(super) async fn resolve_mcp(
+    /// One slot an MCP configuration references, placed: its scope and name,
+    /// the audience the server sends to, and each `(variable, field)` naming
+    /// one of its fields.
+    struct McpSlot {
+        scope: SlotScope,
+        name: String,
+        audience: Option<HttpOrigin>,
+        vars: Vec<(String, String)>,
+    }
+
+    impl McpSlot {
+        fn fields(&self) -> Vec<String> {
+            self.vars.iter().map(|(_, field)| field.clone()).collect()
+        }
+    }
+
+    /// Every slot an MCP configuration references, placed for its use, with
+    /// the grant store they are checked against. `None` when it references
+    /// none, so a configuration without slots never reaches the grant store.
+    /// `Err` is the slot (or the malformed reference) and the refusal a use of
+    /// them gets before any slot is read.
+    async fn mcp_slots(
+        db: Option<&Arc<LocalDb>>,
         credential_key: &str,
         authored: &McpServerConfig,
-        purpose: &str,
-    ) -> Result<std::collections::HashMap<String, Zeroizing<String>>, String> {
+    ) -> Result<Option<(Arc<LocalDb>, Vec<McpSlot>)>, (String, String)> {
         let mut wanted: BTreeMap<(bool, String), Vec<(String, String)>> = BTreeMap::new();
         for var in authored.referenced_vars() {
             if let Some(reference) = parse_reference(&var) {
-                let reference = reference?;
+                let reference = reference.map_err(|error| (var.clone(), error))?;
                 wanted
                     .entry((reference.project, reference.name.clone()))
                     .or_default()
                     .push((var.clone(), reference.field));
             }
         }
-        let mut out = std::collections::HashMap::new();
         if wanted.is_empty() {
-            return Ok(out);
+            return Ok(None);
         }
-        let Some(db) = authority() else {
+        let Some(db) = db else {
             let (_, name) = wanted.keys().next().expect("nonempty");
             log::warn!("secret slot {name} refused: the broker has no grant store");
-            return Err(refusal(name));
+            return Err((name.clone(), refusal(name)));
         };
-        let consumer = mcp_consumer(credential_key, authored);
+        let mut slots = Vec::with_capacity(wanted.len());
         for ((project, name), vars) in wanted {
-            let audience = mcp_audience(authored).map_err(|cause| {
+            let refuse = |cause: String| {
                 log::warn!("secret slot {name} refused: {cause}");
-                refusal(&name)
-            })?;
+                (name.clone(), refusal(&name))
+            };
+            let audience = mcp_audience(authored).map_err(refuse)?;
             let scope = if project {
                 SlotScope::Project {
-                    project_id: project_of(&db, credential_key).await.map_err(|cause| {
-                        log::warn!("secret slot {name} refused: {cause}");
-                        refusal(&name)
-                    })?,
+                    project_id: project_of(db, credential_key).await.map_err(refuse)?,
                 }
             } else {
                 SlotScope::Workspace
             };
-            let fields: Vec<String> = vars.iter().map(|(_, field)| field.clone()).collect();
+            slots.push(McpSlot {
+                scope,
+                name,
+                audience,
+                vars,
+            });
+        }
+        Ok(Some((db.clone(), slots)))
+    }
+
+    /// Resolve every `${slot:...}` an MCP configuration references, by its
+    /// variable name. Empty when it references none.
+    pub(super) async fn resolve_mcp(
+        credential_key: &str,
+        authored: &McpServerConfig,
+        purpose: &str,
+    ) -> Result<std::collections::HashMap<String, Zeroizing<String>>, String> {
+        let mut out = std::collections::HashMap::new();
+        let Some((db, slots)) = mcp_slots(authority().as_ref(), credential_key, authored)
+            .await
+            .map_err(|(_, refusal)| refusal)?
+        else {
+            return Ok(out);
+        };
+        let consumer = mcp_consumer(credential_key, authored);
+        for slot in slots {
             let values = resolve(
                 &db,
-                &scope,
-                &name,
-                &fields,
+                &slot.scope,
+                &slot.name,
+                &slot.fields(),
                 consumer.clone(),
-                audience,
+                slot.audience,
                 None,
                 purpose,
             )
             .await?;
-            for (var, field) in vars {
-                let secret = values.field(&field).ok_or_else(|| refusal(&name))?;
+            for (var, field) in slot.vars {
+                let secret = values.field(&field).ok_or_else(|| refusal(&slot.name))?;
                 out.insert(var, Zeroizing::new(secret.expose().to_string()));
             }
         }
         Ok(out)
     }
 
-    /// Whether a slot reference can be filled, for the readiness probe. The
-    /// probe is synchronous and cannot read grants, so it answers only what
-    /// the store knows: a workspace slot the store does not hold is missing,
-    /// and one it holds is left to the connect, which checks its grant. A
-    /// project slot's project is known only at connect.
-    pub(super) fn reference_is_set(var: &str) -> Result<bool, String> {
-        match parse_reference(var) {
-            Some(Ok(reference)) if !reference.project => {
-                let locator = locator(&SlotScope::Workspace, &reference.name)?;
-                let presence = store::presence(&locator).map_err(|error| error.to_string())?;
-                Ok(presence == Presence::Present)
-            }
-            Some(Ok(_)) => Ok(true),
-            Some(Err(error)) => Err(error),
-            None => Ok(false),
+    /// What an MCP server's slot references mean for its readiness: the
+    /// variables of slots the store does not hold (missing, like any unset
+    /// variable), or why it cannot connect: the store's own reason when the
+    /// store cannot answer, else the one refusal sentence for a slot it holds
+    /// that [`admit`] refuses this server. It asks exactly what the connect
+    /// will, through the same rule, and never unseals.
+    ///
+    /// Synchronous because readiness is: it crosses the one sync-to-async
+    /// database bridge and reads the slot's row and grants fresh on every
+    /// call. Nothing is cached, so a revoked grant or a replaced slot is seen
+    /// by the next reading.
+    pub fn mcp_readiness(
+        credential_key: &str,
+        authored: &McpServerConfig,
+    ) -> Result<Vec<String>, NotReady> {
+        readiness_in(store::backend(), authority(), credential_key, authored)
+    }
+
+    /// [`mcp_readiness`] against a given store and grant store.
+    pub(crate) fn readiness_in(
+        backend: Result<Arc<dyn SecretBackend>, Unavailable>,
+        db: Option<Arc<LocalDb>>,
+        credential_key: &str,
+        authored: &McpServerConfig,
+    ) -> Result<Vec<String>, NotReady> {
+        if !authored
+            .referenced_vars()
+            .iter()
+            .any(|var| parse_reference(var).is_some())
+        {
+            return Ok(Vec::new());
         }
+        crate::storage::run_db_blocking(move || async move {
+            Ok(mcp_readiness_async(backend, db.as_ref(), credential_key, authored).await)
+        })
+        .unwrap_or_else(|error| Err(NotReady::CredentialUnavailable { error }))
+    }
+
+    async fn mcp_readiness_async(
+        backend: Result<Arc<dyn SecretBackend>, Unavailable>,
+        db: Option<&Arc<LocalDb>>,
+        credential_key: &str,
+        authored: &McpServerConfig,
+    ) -> Result<Vec<String>, NotReady> {
+        let Some((db, slots)) = mcp_slots(db, credential_key, authored)
+            .await
+            .map_err(|(slot, error)| NotReady::SlotRefused { slot, error })?
+        else {
+            return Ok(Vec::new());
+        };
+        let consumer = mcp_consumer(credential_key, authored);
+        let mut missing = Vec::new();
+        for slot in slots {
+            let backend = backend
+                .as_ref()
+                .map_err(|error| NotReady::CredentialUnavailable {
+                    error: unavailable_reason(&slot.name, error),
+                })?;
+            match admit(
+                &**backend,
+                &db,
+                &slot.scope,
+                &slot.name,
+                &slot.fields(),
+                Bound::To {
+                    consumer: consumer.clone(),
+                    audience: slot.audience.clone(),
+                },
+                Asking::Probe,
+                "mcp readiness probe",
+            )
+            .await
+            {
+                Ok(_) => {}
+                Err(Refused::Absent) => missing.extend(slot.vars.into_iter().map(|(var, _)| var)),
+                Err(Refused::Unavailable(error)) => {
+                    return Err(NotReady::CredentialUnavailable { error })
+                }
+                Err(Refused::Denied(error)) => {
+                    return Err(NotReady::SlotRefused {
+                        slot: slot.name,
+                        error,
+                    })
+                }
+            }
+        }
+        Ok(missing)
     }
 
     /// Register every stored slot's values, so output that echoes one is
