@@ -18,7 +18,10 @@ use futures_util::future::BoxFuture;
 use futures_util::FutureExt;
 use tokio::sync::{watch, Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{error::Elapsed, sleep, timeout};
-use turso::{params::IntoParams, Builder, Connection, Row};
+use turso::{
+    params::{IntoParams, Params},
+    Builder, Connection, Row,
+};
 
 use super::commit_watch::{watch_commit, CommitWatchBounds};
 use super::migration::{is_provisional_version, Migration};
@@ -1564,26 +1567,39 @@ impl LocalDb {
         f: impl for<'a> FnOnce(&'a TrackedConnection) -> BoxFuture<'a, DbResult<T>> + Send + 's,
     ) -> DbCall<'s, T> {
         DbCall::new(holder.clone(), move || async move {
-            #[cfg(any(test, feature = "test-utils"))]
-            self.read_transaction_count.fetch_add(1, Ordering::Relaxed);
-            let started = Instant::now();
-            let outcome = timeout(self.parked_read_limit(&holder), async {
-                let conn = self
-                    .checkout(caller, HolderKind::PooledRead, &holder)
-                    .await?;
-                let attempt = run_read_tx(&conn, self.concurrent_begin(), f).await;
-                // An interrupted connection is retired even when its ROLLBACK
-                // succeeded: what it was doing when the engine stopped it is
-                // not something the next caller should inherit.
-                let interrupted = attempt.result.as_ref().is_err_and(DbError::is_interrupt);
-                if attempt.reusable && !interrupted {
-                    self.release(conn);
-                }
-                attempt.result
-            })
-            .await;
-            self.bounded_read_result(caller, &holder, started, outcome)
+            let mut body = TxOnce::new(f);
+            self.read_transaction(caller, &holder, &mut body).await?;
+            produced(body.value)
         })
+    }
+
+    /// The engine behind [`Self::read`] and [`Self::read_ad_hoc`]: compiled
+    /// once, here, against a [`TxBody`].
+    async fn read_transaction(
+        &self,
+        caller: Caller,
+        holder: &Holder,
+        body: &mut dyn TxBody,
+    ) -> DbResult<()> {
+        #[cfg(any(test, feature = "test-utils"))]
+        self.read_transaction_count.fetch_add(1, Ordering::Relaxed);
+        let started = Instant::now();
+        let outcome = timeout(self.parked_read_limit(holder), async {
+            let conn = self
+                .checkout(caller, HolderKind::PooledRead, holder)
+                .await?;
+            let attempt = run_read_tx(&conn, self.concurrent_begin(), body).await;
+            // An interrupted connection is retired even when its ROLLBACK
+            // succeeded: what it was doing when the engine stopped it is
+            // not something the next caller should inherit.
+            let interrupted = attempt.result.as_ref().is_err_and(DbError::is_interrupt);
+            if attempt.reusable && !interrupted {
+                self.release(conn);
+            }
+            attempt.result
+        })
+        .await;
+        self.bounded_read_result(caller, holder, started, outcome)
     }
 
     #[track_caller]
@@ -1591,14 +1607,7 @@ impl LocalDb {
         &'s self,
         f: impl for<'a> FnMut(&'a TrackedConnection) -> BoxFuture<'a, DbResult<T>> + Send + 's,
     ) -> DbCall<'s, T> {
-        let caller = Location::caller();
-        let holder = Holder::new(caller, None);
-        DbCall::new(holder.clone(), move || async move {
-            #[cfg(any(test, feature = "test-utils"))]
-            self.write_transaction_count.fetch_add(1, Ordering::Relaxed);
-            self.transaction_with_begin(caller, &holder, self.concurrent_begin(), f)
-                .await
-        })
+        self.pooled_write(Location::caller(), WriteMode::Concurrent, f)
     }
 
     /// Run `f` in one transaction that holds the database's single exclusive
@@ -1619,12 +1628,43 @@ impl LocalDb {
         &'s self,
         f: impl for<'a> FnMut(&'a TrackedConnection) -> BoxFuture<'a, DbResult<T>> + Send + 's,
     ) -> DbCall<'s, T> {
-        let caller = Location::caller();
+        self.pooled_write(Location::caller(), WriteMode::Exclusive, f)
+    }
+
+    fn pooled_write<'s, T: Send + 's>(
+        &'s self,
+        caller: Caller,
+        mode: WriteMode,
+        f: impl for<'a> FnMut(&'a TrackedConnection) -> BoxFuture<'a, DbResult<T>> + Send + 's,
+    ) -> DbCall<'s, T> {
         let holder = Holder::new(caller, None);
         DbCall::new(holder.clone(), move || async move {
-            self.transaction_with_begin(caller, &holder, "BEGIN IMMEDIATE", f)
-                .await
+            let mut body = TxValue::new(f);
+            self.write_transaction(caller, &holder, mode, &mut body)
+                .await?;
+            produced(body.value)
         })
+    }
+
+    /// The engine behind every retrying write: [`Self::write`],
+    /// [`Self::exclusive`], [`Self::execute`] and [`Self::execute_script`].
+    async fn write_transaction(
+        &self,
+        caller: Caller,
+        holder: &Holder,
+        mode: WriteMode,
+        body: &mut dyn TxBody,
+    ) -> DbResult<()> {
+        let begin_sql = match mode {
+            WriteMode::Concurrent => {
+                #[cfg(any(test, feature = "test-utils"))]
+                self.write_transaction_count.fetch_add(1, Ordering::Relaxed);
+                self.concurrent_begin()
+            }
+            WriteMode::Exclusive => "BEGIN IMMEDIATE",
+        };
+        self.transaction_with_begin(caller, holder, begin_sql, body)
+            .await
     }
 
     /// Runs one SELECT and collects every mapped row.
@@ -1651,40 +1691,22 @@ impl LocalDb {
     {
         let caller = Location::caller();
         let sql = sql.into();
+        let params = params.into_params();
         let holder = Holder::new(caller, Some(&sql));
         DbCall::new(holder.clone(), move || async move {
-            let started = Instant::now();
-            let outcome = timeout(self.parked_read_limit(&holder), async {
-                let conn = self
-                    .checkout(caller, HolderKind::PooledRead, &holder)
+            let mut out = Vec::new();
+            {
+                let out = &mut out;
+                // `move`, so the callback owns `map` rather than holding a
+                // borrow of it across an await, which would demand `F: Sync`.
+                let mut on_row = move |row: &Row| -> DbResult<()> {
+                    out.push(map(row)?);
+                    Ok(())
+                };
+                self.select(caller, &holder, &sql, params, RowsWanted::All, &mut on_row)
                     .await?;
-                // `move`, so the body owns `map` rather than holding a borrow
-                // of it across an await, which would demand `F: Sync`.
-                let (conn_ref, sql) = (&conn, &sql);
-                let result: DbResult<Vec<T>> = async move {
-                    if let Some(audit) = conn_ref.plan_audit(caller, sql) {
-                        audit.await;
-                    }
-                    #[cfg(any(test, feature = "test-utils"))]
-                    self.gate.count_read_statement();
-                    let mut rows = conn_ref.conn.query(sql, params).await?;
-                    let mut out = Vec::new();
-                    while let Some(row) = rows.next().await? {
-                        out.push(map(&row)?);
-                    }
-                    Ok(out)
-                }
-                .await;
-                // Returned only on success: a query abandoned part-way through
-                // its rows leaves a statement whose state this layer has no way
-                // to assert on.
-                if result.is_ok() {
-                    self.release(conn);
-                }
-                result
-            })
-            .await;
-            self.bounded_read_result(caller, &holder, started, outcome)
+            }
+            Ok(out)
         })
     }
 
@@ -1705,7 +1727,13 @@ impl LocalDb {
         F: Fn(&Row) -> DbResult<T> + Send + 'static,
         T: Send + 'static,
     {
-        self.select_first(Location::caller(), sql.into(), params, map, Ok)
+        self.select_first(
+            Location::caller(),
+            sql.into(),
+            params.into_params(),
+            map,
+            Ok,
+        )
     }
 
     /// The one SELECT behind [`Self::query_opt`] and the helpers built on it:
@@ -1717,7 +1745,7 @@ impl LocalDb {
         &self,
         caller: Caller,
         sql: String,
-        params: impl IntoParams + Send + 'static,
+        params: turso::Result<Params>,
         map: F,
         finish: fn(Option<T>) -> DbResult<U>,
     ) -> DbCall<'_, U>
@@ -1728,32 +1756,71 @@ impl LocalDb {
     {
         let holder = Holder::new(caller, Some(&sql));
         DbCall::new(holder.clone(), move || async move {
-            let started = Instant::now();
-            let outcome = timeout(self.parked_read_limit(&holder), async {
-                let conn = self
-                    .checkout(caller, HolderKind::PooledRead, &holder)
-                    .await?;
+            let mut first = None;
+            {
+                let first = &mut first;
                 // `move` for the same reason as in `query_all`.
-                let (conn_ref, sql) = (&conn, &sql);
-                let result: DbResult<Option<T>> = async move {
-                    if let Some(audit) = conn_ref.plan_audit(caller, sql) {
-                        audit.await;
-                    }
-                    #[cfg(any(test, feature = "test-utils"))]
-                    self.gate.count_read_statement();
-                    let mut rows = conn_ref.conn.query(sql, params).await?;
-                    rows.next().await?.map(|row| map(&row)).transpose()
-                }
-                .await;
-                if result.is_ok() {
-                    self.release(conn);
-                }
-                result
-            })
-            .await;
-            self.bounded_read_result(caller, &holder, started, outcome)
-                .and_then(finish)
+                let mut on_row = move |row: &Row| -> DbResult<()> {
+                    *first = Some(map(row)?);
+                    Ok(())
+                };
+                self.select(
+                    caller,
+                    &holder,
+                    &sql,
+                    params,
+                    RowsWanted::First,
+                    &mut on_row,
+                )
+                .await?;
+            }
+            finish(first)
         })
+    }
+
+    /// The engine behind every single-SELECT helper, compiled once here: run
+    /// `sql` on a pooled connection under the read bound and hand each row
+    /// wanted to `on_row`.
+    async fn select(
+        &self,
+        caller: Caller,
+        holder: &Holder,
+        sql: &str,
+        params: turso::Result<Params>,
+        wanted: RowsWanted,
+        on_row: &mut (dyn FnMut(&Row) -> DbResult<()> + Send),
+    ) -> DbResult<()> {
+        let started = Instant::now();
+        let outcome = timeout(self.parked_read_limit(holder), async {
+            let conn = self
+                .checkout(caller, HolderKind::PooledRead, holder)
+                .await?;
+            let result: DbResult<()> = async {
+                if let Some(audit) = conn.plan_audit(caller, sql) {
+                    audit.await;
+                }
+                #[cfg(any(test, feature = "test-utils"))]
+                self.gate.count_read_statement();
+                let mut rows = query_with(&conn.conn, sql, params).await?;
+                while let Some(row) = rows.next().await? {
+                    on_row(&row)?;
+                    if wanted == RowsWanted::First {
+                        break;
+                    }
+                }
+                Ok(())
+            }
+            .await;
+            // Returned only on success: a query abandoned part-way through
+            // its rows leaves a statement whose state this layer has no way
+            // to assert on.
+            if result.is_ok() {
+                self.release(conn);
+            }
+            result
+        })
+        .await;
+        self.bounded_read_result(caller, holder, started, outcome)
     }
 
     /// Runs one SELECT and returns the first column of the
@@ -1769,9 +1836,19 @@ impl LocalDb {
         sql: impl Into<String>,
         params: impl IntoParams + Send + 'static,
     ) -> DbCall<'_, Option<String>> {
+        self.query_opt_text_at(Location::caller(), sql.into(), params.into_params())
+    }
+
+    #[inline(never)]
+    fn query_opt_text_at(
+        &self,
+        caller: Caller,
+        sql: String,
+        params: turso::Result<Params>,
+    ) -> DbCall<'_, Option<String>> {
         self.select_first(
-            Location::caller(),
-            sql.into(),
+            caller,
+            sql,
             params,
             |row| row.opt_text(0),
             |value| Ok(value.flatten()),
@@ -1791,9 +1868,19 @@ impl LocalDb {
         sql: impl Into<String>,
         params: impl IntoParams + Send + 'static,
     ) -> DbCall<'_, Option<i64>> {
+        self.query_opt_i64_at(Location::caller(), sql.into(), params.into_params())
+    }
+
+    #[inline(never)]
+    fn query_opt_i64_at(
+        &self,
+        caller: Caller,
+        sql: String,
+        params: turso::Result<Params>,
+    ) -> DbCall<'_, Option<i64>> {
         self.select_first(
-            Location::caller(),
-            sql.into(),
+            caller,
+            sql,
             params,
             |row| row.opt_i64(0),
             |value| Ok(value.flatten()),
@@ -1813,13 +1900,17 @@ impl LocalDb {
         sql: impl Into<String>,
         params: impl IntoParams + Send + 'static,
     ) -> DbCall<'_, Option<String>> {
-        self.select_first(
-            Location::caller(),
-            sql.into(),
-            params,
-            |row| row.text(0),
-            Ok,
-        )
+        self.query_text_at(Location::caller(), sql.into(), params.into_params())
+    }
+
+    #[inline(never)]
+    fn query_text_at(
+        &self,
+        caller: Caller,
+        sql: String,
+        params: turso::Result<Params>,
+    ) -> DbCall<'_, Option<String>> {
+        self.select_first(caller, sql, params, |row| row.text(0), Ok)
     }
 
     /// Runs one SELECT and requires one row.
@@ -1840,9 +1931,13 @@ impl LocalDb {
         F: Fn(&Row) -> DbResult<T> + Send + 'static,
         T: Send + 'static,
     {
-        self.select_first(Location::caller(), sql.into(), params, map, |row| {
-            row.ok_or_else(|| DbError::Row("query_one returned no rows".to_string()))
-        })
+        self.select_first(
+            Location::caller(),
+            sql.into(),
+            params.into_params(),
+            map,
+            |row| row.ok_or_else(|| DbError::Row("query_one returned no rows".to_string())),
+        )
     }
 
     /// Runs one statement through the retrying write transaction path.
@@ -1853,15 +1948,20 @@ impl LocalDb {
     /// statement, committing the transaction, or exhausting retry attempts.
     #[track_caller]
     pub fn execute(&self, sql: impl Into<String>, params: impl IntoParams) -> DbCall<'_, u64> {
-        let caller = Location::caller();
-        let sql = sql.into();
+        self.execute_at(Location::caller(), sql.into(), params.into_params())
+    }
+
+    #[inline(never)]
+    fn execute_at(
+        &self,
+        caller: Caller,
+        sql: String,
+        params: turso::Result<Params>,
+    ) -> DbCall<'_, u64> {
         let holder = Holder::new(caller, Some(&sql));
-        let params = params.into_params();
         DbCall::new(holder.clone(), move || async move {
             let params = params?;
-            #[cfg(any(test, feature = "test-utils"))]
-            self.write_transaction_count.fetch_add(1, Ordering::Relaxed);
-            self.transaction_with_begin(caller, &holder, self.concurrent_begin(), move |conn| {
+            let mut body = TxValue::new(move |conn: &TrackedConnection| {
                 let sql = sql.clone();
                 let params = params.clone();
                 Box::pin(async move {
@@ -1875,8 +1975,10 @@ impl LocalDb {
                         .fetch_add(1, Ordering::Relaxed);
                     Ok(conn.conn.execute(&sql, params).await?)
                 })
-            })
-            .await
+            });
+            self.write_transaction(caller, &holder, WriteMode::Concurrent, &mut body)
+                .await?;
+            produced(body.value)
         })
     }
 
@@ -1889,14 +1991,15 @@ impl LocalDb {
     /// script, committing the transaction, or exhausting retry attempts.
     #[track_caller]
     pub fn execute_script(&self, sql: impl Into<String>) -> DbCall<'_, ()> {
-        let caller = Location::caller();
-        let sql = sql.into();
+        self.execute_script_at(Location::caller(), sql.into())
+    }
+
+    #[inline(never)]
+    fn execute_script_at(&self, caller: Caller, sql: String) -> DbCall<'_, ()> {
         let holder = Holder::new(caller, Some(&sql));
         DbCall::new(holder.clone(), move || async move {
-            #[cfg(any(test, feature = "test-utils"))]
-            self.write_transaction_count.fetch_add(1, Ordering::Relaxed);
             let schema_change = plan_audit::is_schema_change(&sql);
-            self.transaction_with_begin(caller, &holder, self.concurrent_begin(), move |conn| {
+            let mut body = TxValue::new(move |conn: &TrackedConnection| {
                 let sql = sql.clone();
                 Box::pin(async move {
                     #[cfg(any(test, feature = "test-utils"))]
@@ -1907,8 +2010,9 @@ impl LocalDb {
                     conn.conn.execute_batch(&sql).await?;
                     Ok(())
                 })
-            })
-            .await?;
+            });
+            self.write_transaction(caller, &holder, WriteMode::Concurrent, &mut body)
+                .await?;
             if schema_change {
                 self.gate.plan_audit.schema_changed();
             }
@@ -1916,13 +2020,13 @@ impl LocalDb {
         })
     }
 
-    async fn transaction_with_begin<T>(
+    async fn transaction_with_begin(
         &self,
         caller: Caller,
         holder: &Holder,
         begin_sql: &str,
-        mut f: impl for<'a> FnMut(&'a TrackedConnection) -> BoxFuture<'a, DbResult<T>>,
-    ) -> DbResult<T> {
+        body: &mut dyn TxBody,
+    ) -> DbResult<()> {
         let started_at = Instant::now();
         let mut backoff = self.retry.initial_backoff;
         let mut last_retryable = None;
@@ -1933,7 +2037,7 @@ impl LocalDb {
                 .checkout(caller, HolderKind::PooledWrite, holder)
                 .await?;
             let outcome = INSIDE_POOLED_WRITE
-                .scope((), run_tx(&conn, begin_sql, &mut f))
+                .scope((), run_tx(&conn, begin_sql, &mut *body))
                 .await;
             // Released between attempts as well as after the last one, so a
             // contended write that retries several times still reuses one warm
@@ -1942,7 +2046,7 @@ impl LocalDb {
                 self.release(conn);
             }
             match outcome.result {
-                Ok(value) => {
+                Ok(()) => {
                     emit_transaction_contention(
                         attempt,
                         backoff_slept,
@@ -1950,7 +2054,7 @@ impl LocalDb {
                         begin_sql,
                     );
                     self.record_mutation();
-                    return Ok(value);
+                    return Ok(());
                 }
                 Err(error) if error.is_retryable() && attempt < self.retry.max_attempts => {
                     last_retryable = Some(error);
@@ -2992,18 +3096,29 @@ impl TrackedConnection {
         sql: impl AsRef<str>,
         params: impl IntoParams,
     ) -> impl Future<Output = turso::Result<TrackedRows>> + Captures<&'_ ()> {
+        self.query_at(Location::caller(), sql.as_ref(), params.into_params())
+    }
+
+    /// [`Self::query`] past its argument types, so it is compiled once here
+    /// rather than once per `(sql, params)` type pair at each call site; the
+    /// same split serves the other statement methods below.
+    fn query_at(
+        &self,
+        at: Caller,
+        sql: &str,
+        params: turso::Result<Params>,
+    ) -> impl Future<Output = turso::Result<TrackedRows>> + Captures<&'_ ()> {
         #[cfg(any(test, feature = "test-utils"))]
         self.slot.gate.count_read_statement();
-        let at = Location::caller();
-        self.slot.holder.set_statement(at, sql.as_ref());
-        let audit = self.plan_audit(at, sql.as_ref());
+        self.slot.holder.set_statement(at, sql);
+        let audit = self.plan_audit(at, sql);
         let in_flight = self.slot.holder.start_statement();
-        let running = self.conn.query(sql, params);
+        let sql = sql.to_owned();
         async move {
             if let Some(audit) = audit {
                 audit.await;
             }
-            let rows = running.await?;
+            let rows = query_with(&self.conn, &sql, params).await?;
             Ok(TrackedRows {
                 rows,
                 _in_flight: in_flight,
@@ -3019,21 +3134,30 @@ impl TrackedConnection {
         sql: impl AsRef<str>,
         params: impl IntoParams,
     ) -> impl Future<Output = turso::Result<u64>> + Captures<&'_ ()> {
+        self.execute_at(Location::caller(), sql.as_ref(), params.into_params())
+    }
+
+    fn execute_at(
+        &self,
+        at: Caller,
+        sql: &str,
+        params: turso::Result<Params>,
+    ) -> impl Future<Output = turso::Result<u64>> + Captures<&'_ ()> {
         #[cfg(any(test, feature = "test-utils"))]
         self.slot
             .gate
             .statement_count
             .fetch_add(1, Ordering::Relaxed);
-        let at = Location::caller();
-        self.slot.holder.set_statement(at, sql.as_ref());
-        let audit = self.plan_audit(at, sql.as_ref());
+        self.slot.holder.set_statement(at, sql);
+        let audit = self.plan_audit(at, sql);
         let in_flight = self.slot.holder.start_statement();
-        let commit = is_commit(sql.as_ref());
-        let running = self.conn.execute(sql, params);
+        let commit = is_commit(sql);
+        let sql = sql.to_owned();
         async move {
             if let Some(audit) = audit {
                 audit.await;
             }
+            let running = execute_with(&self.conn, &sql, params);
             let changed = if commit {
                 watched_commit(running, &self.slot).await
             } else {
@@ -3052,17 +3176,24 @@ impl TrackedConnection {
         &self,
         sql: impl AsRef<str>,
     ) -> impl Future<Output = turso::Result<turso::Statement>> + Captures<&'_ ()> {
+        self.prepare_at(Location::caller(), sql.as_ref())
+    }
+
+    fn prepare_at(
+        &self,
+        at: Caller,
+        sql: &str,
+    ) -> impl Future<Output = turso::Result<turso::Statement>> + Captures<&'_ ()> {
         #[cfg(any(test, feature = "test-utils"))]
         self.slot.gate.count_read_statement();
-        let at = Location::caller();
-        self.slot.holder.set_statement(at, sql.as_ref());
-        let audit = self.plan_audit(at, sql.as_ref());
-        let preparing = self.conn.prepare(sql);
+        self.slot.holder.set_statement(at, sql);
+        let audit = self.plan_audit(at, sql);
+        let sql = sql.to_owned();
         async move {
             if let Some(audit) = audit {
                 audit.await;
             }
-            preparing.await
+            self.conn.prepare(&sql).await
         }
     }
 
@@ -3075,19 +3206,25 @@ impl TrackedConnection {
         &self,
         sql: impl AsRef<str>,
     ) -> impl Future<Output = turso::Result<()>> + Captures<&'_ ()> {
+        self.execute_batch_at(Location::caller(), sql.as_ref())
+    }
+
+    fn execute_batch_at(
+        &self,
+        at: Caller,
+        sql: &str,
+    ) -> impl Future<Output = turso::Result<()>> + Captures<&'_ ()> {
         #[cfg(any(test, feature = "test-utils"))]
         self.slot
             .gate
             .statement_count
             .fetch_add(1, Ordering::Relaxed);
-        self.slot
-            .holder
-            .set_statement(Location::caller(), sql.as_ref());
-        let schema_change = plan_audit::is_schema_change(sql.as_ref());
+        self.slot.holder.set_statement(at, sql);
+        let schema_change = plan_audit::is_schema_change(sql);
         let in_flight = self.slot.holder.start_statement();
-        let running = self.conn.execute_batch(sql);
+        let sql = sql.to_owned();
         async move {
-            let ran = running.await;
+            let ran = self.conn.execute_batch(&sql).await;
             drop(in_flight);
             if schema_change && ran.is_ok() {
                 self.slot.gate.plan_audit.schema_changed();
@@ -3761,9 +3898,168 @@ pub fn move_db_set(from_base: &Path, to_base: &Path) -> std::io::Result<()> {
 /// returning it would make some later, unrelated caller fail its BEGIN on a
 /// connection it never touched. Retiring it costs one connection; reusing it
 /// costs a bug that reads as random.
-struct TxAttempt<T> {
-    result: DbResult<T>,
+struct TxAttempt {
+    result: DbResult<()>,
     reusable: bool,
+}
+
+/// One transaction attempt's work, as the transaction engines see it.
+///
+/// The engines ([`LocalDb::transaction_with_begin`],
+/// [`LocalDb::read_transaction`], [`run_tx`], [`run_read_tx`]) carry the
+/// retry, backoff, gate, read-bound and task-local machinery. They take this
+/// trait object rather than the caller's closure so that machinery is compiled
+/// once, in this crate: generic over the closure, it was instantiated again at
+/// every call site in every downstream crate, a measured share of cairn-core's
+/// compile time and peak memory (`docs/measurements/check-compile-memory-2026-12.md`).
+/// What stays per call site is [`TxValue`] or [`TxOnce`]: a call of the
+/// closure and a slot for its value.
+///
+/// `run` borrows `self` for as long as its future lives, which is what lets
+/// that future write the value into the slot; a closure could not lend its
+/// own captured state out that way.
+trait TxBody: Send {
+    fn run<'a>(&'a mut self, conn: &'a TrackedConnection) -> BoxFuture<'a, DbResult<()>>;
+
+    /// Drop the value of an attempt whose COMMIT then failed, so it lives no
+    /// longer than the attempt that produced it.
+    fn discard(&mut self);
+}
+
+/// A write's closure and the value of its latest attempt. The closure runs
+/// again on each retry, and each run overwrites the slot.
+struct TxValue<F, T> {
+    f: F,
+    value: Option<T>,
+}
+
+impl<F, T> TxValue<F, T>
+where
+    F: for<'a> FnMut(&'a TrackedConnection) -> BoxFuture<'a, DbResult<T>> + Send,
+    T: Send,
+{
+    fn new(f: F) -> Self {
+        Self { f, value: None }
+    }
+}
+
+impl<F, T> TxBody for TxValue<F, T>
+where
+    F: for<'a> FnMut(&'a TrackedConnection) -> BoxFuture<'a, DbResult<T>> + Send,
+    T: Send,
+{
+    fn run<'a>(&'a mut self, conn: &'a TrackedConnection) -> BoxFuture<'a, DbResult<()>> {
+        let running = (self.f)(conn);
+        let value = &mut self.value;
+        Box::pin(async move {
+            *value = Some(running.await?);
+            Ok(())
+        })
+    }
+
+    fn discard(&mut self) {
+        self.value = None;
+    }
+}
+
+/// A read's closure, which runs once, and its value.
+struct TxOnce<F, T> {
+    f: Option<F>,
+    value: Option<T>,
+}
+
+impl<F, T> TxOnce<F, T>
+where
+    F: for<'a> FnOnce(&'a TrackedConnection) -> BoxFuture<'a, DbResult<T>> + Send,
+    T: Send,
+{
+    fn new(f: F) -> Self {
+        Self {
+            f: Some(f),
+            value: None,
+        }
+    }
+}
+
+impl<F, T> TxBody for TxOnce<F, T>
+where
+    F: for<'a> FnOnce(&'a TrackedConnection) -> BoxFuture<'a, DbResult<T>> + Send,
+    T: Send,
+{
+    fn run<'a>(&'a mut self, conn: &'a TrackedConnection) -> BoxFuture<'a, DbResult<()>> {
+        let Some(f) = self.f.take() else {
+            return Box::pin(std::future::ready(Err(DbError::internal(
+                "a single-attempt transaction body ran twice",
+            ))));
+        };
+        let running = f(conn);
+        let value = &mut self.value;
+        Box::pin(async move {
+            *value = Some(running.await?);
+            Ok(())
+        })
+    }
+
+    fn discard(&mut self) {
+        self.value = None;
+    }
+}
+
+/// The value a transaction the engine reported as succeeded produced. Always
+/// there: the engine reports success only after a run of the body stored one.
+fn produced<T>(value: Option<T>) -> DbResult<T> {
+    value.ok_or_else(|| DbError::internal("transaction succeeded without producing a value"))
+}
+
+/// How a pooled write opens its transaction.
+#[derive(Clone, Copy)]
+enum WriteMode {
+    /// [`LocalDb::concurrent_begin`], counted in the write-transaction tally.
+    Concurrent,
+    /// `BEGIN IMMEDIATE`; see [`LocalDb::exclusive`].
+    Exclusive,
+}
+
+/// Which rows of a single SELECT reach its row callback.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowsWanted {
+    All,
+    First,
+}
+
+/// [`Connection::query`] for parameters converted at the call site, which is
+/// what lets every statement path in this file be compiled once instead of
+/// once per parameter type. A conversion error surfaces where the engine
+/// raises it, after the statement prepares, so a call with bad SQL and bad
+/// parameters still reports the SQL.
+async fn query_with(
+    conn: &Connection,
+    sql: &str,
+    params: turso::Result<Params>,
+) -> turso::Result<turso::Rows> {
+    match params {
+        Ok(params) => conn.query(sql, params).await,
+        Err(error) => {
+            conn.prepare(sql).await?;
+            Err(error)
+        }
+    }
+}
+
+/// [`Connection::execute`] for parameters converted at the call site; see
+/// [`query_with`].
+async fn execute_with(
+    conn: &Connection,
+    sql: &str,
+    params: turso::Result<Params>,
+) -> turso::Result<u64> {
+    match params {
+        Ok(params) => conn.execute(sql, params).await,
+        Err(error) => {
+            conn.prepare(sql).await?;
+            Err(error)
+        }
+    }
 }
 
 /// Run the statement that ends a transaction, containing a panic raised inside
@@ -3869,11 +4165,7 @@ async fn watched_commit(
     result
 }
 
-async fn run_tx<T>(
-    conn: &TrackedConnection,
-    begin_sql: &str,
-    f: &mut impl for<'a> FnMut(&'a TrackedConnection) -> BoxFuture<'a, DbResult<T>>,
-) -> TxAttempt<T> {
+async fn run_tx(conn: &TrackedConnection, begin_sql: &str, body: &mut dyn TxBody) -> TxAttempt {
     // A pooled connection can be retried after a rolled-back attempt.
     conn.take_commit_callbacks();
     if let Err(error) = conn.conn.execute(begin_sql, ()).await {
@@ -3886,18 +4178,19 @@ async fn run_tx<T>(
         };
     }
 
-    match f(conn).await {
-        Ok(value) => match end_tx(conn, "COMMIT").await {
+    match body.run(conn).await {
+        Ok(()) => match end_tx(conn, "COMMIT").await {
             Ok(()) => {
                 conn.take_commit_callbacks().fire(&conn.route);
                 TxAttempt {
-                    result: Ok(value),
+                    result: Ok(()),
                     reusable: true,
                 }
             }
             Err(error) => {
                 conn.take_commit_callbacks();
                 let reusable = end_tx(conn, "ROLLBACK").await.is_ok();
+                body.discard();
                 TxAttempt {
                     result: Err(error),
                     reusable,
@@ -3915,11 +4208,11 @@ async fn run_tx<T>(
     }
 }
 
-async fn run_read_tx<T>(
+async fn run_read_tx(
     conn: &TrackedConnection,
     begin_sql: &str,
-    f: impl for<'a> FnOnce(&'a TrackedConnection) -> BoxFuture<'a, DbResult<T>>,
-) -> TxAttempt<T> {
+    body: &mut dyn TxBody,
+) -> TxAttempt {
     if let Err(error) = conn.conn.execute(begin_sql, ()).await {
         return TxAttempt {
             result: Err(error.into()),
@@ -3927,8 +4220,8 @@ async fn run_read_tx<T>(
         };
     }
 
-    match f(conn).await {
-        Ok(value) => {
+    match body.run(conn).await {
+        Ok(()) => {
             // A read transaction's teardown cannot invalidate what it already
             // read: the rows came from one consistent snapshot, and rolling a
             // read transaction back discards nothing. So a `ROLLBACK` that
@@ -3944,7 +4237,7 @@ async fn run_read_tx<T>(
                 );
             }
             TxAttempt {
-                result: Ok(value),
+                result: Ok(()),
                 reusable: outcome.is_ok(),
             }
         }
@@ -5478,6 +5771,102 @@ mod tests {
 
         drop(reader);
         assert!(db.overdue_holders(threshold, Duration::ZERO).is_empty());
+    }
+
+    /// Every entry point names the line that called it, though the work
+    /// behind it runs in engines shared by every call site: on the call's
+    /// holder before it is first polled, in the gate's record while it holds
+    /// a connection, and for each statement issued on a tracked connection.
+    #[tokio::test]
+    async fn shared_engines_still_name_their_callers_line() {
+        fn at(line: u32) -> String {
+            format!("{}:{line}", file!())
+        }
+        fn named(label: &str, line: u32) -> bool {
+            label == at(line) || label.starts_with(&format!("{} ", at(line)))
+        }
+
+        let db = Arc::new(test_db().await.unwrap());
+        db.execute_script("CREATE TABLE sites (x INTEGER)")
+            .await
+            .unwrap();
+
+        macro_rules! names_its_line {
+            ($call:expr) => {{
+                let line = line!();
+                let call = $call;
+                let label = call.holder.statement();
+                assert!(named(&label, line), "{label} does not name {}", at(line));
+                call.await.unwrap()
+            }};
+        }
+        names_its_line!(db.execute("INSERT INTO sites VALUES (?1)", [1]));
+        names_its_line!(db.execute_script("INSERT INTO sites VALUES (2)"));
+        names_its_line!(db.query_all("SELECT x FROM sites", (), |row| row.i64(0)));
+        names_its_line!(db.query_opt("SELECT x FROM sites", (), |row| row.i64(0)));
+        names_its_line!(db.query_one("SELECT x FROM sites", (), |row| row.i64(0)));
+        names_its_line!(db.query_text("SELECT 'a'", ()));
+        names_its_line!(db.query_opt_text("SELECT 'a'", ()));
+        names_its_line!(db.query_opt_i64("SELECT 1", ()));
+        names_its_line!(db.exclusive(|_| Box::pin(async { Ok(()) })));
+        names_its_line!(db.read_ad_hoc(ad_hoc(TEST_READ_BOUND), |_| Box::pin(async { Ok(()) })));
+
+        // A write and a read, as the gate records them while they hold a
+        // connection, and the statements their bodies issue.
+        let gate_sees = |db: &LocalDb| {
+            db.overdue_holders(Duration::ZERO, Duration::ZERO)
+                .into_iter()
+                .map(|holder| (holder.caller.file(), holder.caller.line()))
+                .collect::<Vec<_>>()
+        };
+        let inner = db.clone();
+        // A method call's caller is the line naming the method.
+        let write_line = line!() + 2;
+        let seen = db
+            .write(move |conn| {
+                let db = inner.clone();
+                Box::pin(async move {
+                    let holders = gate_sees(&db);
+                    let line = line!() + 1;
+                    let running = conn.execute("INSERT INTO sites VALUES (?1)", [3]);
+                    let label = conn.slot.holder.statement();
+                    assert!(named(&label, line), "{label}");
+                    running.await?;
+                    let line = line!() + 1;
+                    let running = conn.execute_batch("INSERT INTO sites VALUES (4)");
+                    let label = conn.slot.holder.statement();
+                    assert!(named(&label, line), "{label}");
+                    running.await?;
+                    Ok(holders)
+                })
+            })
+            .await
+            .unwrap();
+        assert!(seen.contains(&(file!(), write_line)), "{seen:?}");
+
+        let inner = db.clone();
+        let read_line = line!() + 2;
+        let seen = db
+            .read(move |conn| {
+                let db = inner.clone();
+                Box::pin(async move {
+                    let holders = gate_sees(&db);
+                    let line = line!() + 1;
+                    let running = conn.query("SELECT x FROM sites", ());
+                    let label = conn.slot.holder.statement();
+                    assert!(named(&label, line), "{label}");
+                    drop(running.await?);
+                    let line = line!() + 1;
+                    let running = conn.prepare("SELECT x FROM sites");
+                    let label = conn.slot.holder.statement();
+                    assert!(named(&label, line), "{label}");
+                    running.await?;
+                    Ok(holders)
+                })
+            })
+            .await
+            .unwrap();
+        assert!(seen.contains(&(file!(), read_line)), "{seen:?}");
     }
 
     #[tokio::test]
