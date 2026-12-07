@@ -224,6 +224,63 @@ fn sbpl_profile_with_metal_leaf(
                 subpath_rules(&readable)
             ));
         }
+        crate::ReadScope::Withholding {
+            withheld,
+            carved,
+            listable,
+        } => {
+            out.push_str(&format!(
+                "(deny file-read* {} {report})\n",
+                subpath_rules(withheld)
+            ));
+            // Metadata stays visible everywhere, as the page-call profile
+            // keeps it: a tool walking up for a config file must hear "not
+            // found", not "not permitted" (bun install aborts on the second),
+            // and rustup's proxies stat their way down to the toolchain. What
+            // a file holds stays withheld.
+            out.push_str("(allow file-read-metadata)\n");
+            let mut readable: Vec<PathBuf> = carved.clone();
+            readable.extend(policy.writable_paths());
+            // The directories inside a listable root that lead down to an
+            // opened path can be listed (names only): bun reads its working
+            // directory's ancestors.
+            let ancestors = withheld_ancestors(&readable, listable);
+            if !ancestors.is_empty() {
+                out.push_str(&format!("(allow file-read* {ancestors})\n"));
+            }
+            readable.push(PathBuf::from("/dev"));
+            out.push_str(&format!(
+                "(allow file-read* {})\n",
+                subpath_rules(&readable)
+            ));
+        }
+    }
+
+    if let crate::NetworkScope::Loopback { ports } = &policy.reach.network {
+        // Loopback on the preview's own ports: it binds and accepts there,
+        // and dials only itself or a sibling preview process. Nothing else,
+        // so no host, no other loopback server (the operator's runner
+        // included), no unix socket and no Mach service: the keychain is a
+        // Mach service.
+        out.push_str(&format!("(deny network* {report})\n"));
+        for port in ports {
+            out.push_str(&format!(
+                "(allow network-bind network-inbound (local ip \"localhost:{port}\"))\n"
+            ));
+            out.push_str(&format!(
+                "(allow network-outbound (remote ip \"localhost:{port}\"))\n"
+            ));
+        }
+        out.push_str(&format!("(deny mach-lookup {report})\n"));
+        // One Mach service back: the network configuration daemon, which
+        // serves interfaces, DNS and proxy settings and holds no credential.
+        // Every reqwest client asks it for the system proxy at build, and
+        // the SystemConfiguration binding panics when the store is refused,
+        // so without it the preview runner cannot start. The keychain
+        // (securityd) and every other service stay refused.
+        out.push_str(
+            "(allow mach-lookup (global-name \"com.apple.SystemConfiguration.configd\"))\n",
+        );
     }
 
     if let crate::NetworkScope::RelayOnly { port } = policy.reach.network {
@@ -349,6 +406,29 @@ fn subpath_rules_with_metal_leaf(paths: &[PathBuf], metal_leaf: Option<&Path>) -
         let clause = format!("(subpath \"{}\")", literal);
         if !seen.contains(&clause) {
             seen.push(clause);
+        }
+    }
+    seen.join(" ")
+}
+
+/// `(literal ...)` clauses for every directory strictly between a withheld root
+/// (inclusive) and a path opened beneath it, each once.
+fn withheld_ancestors(opened: &[PathBuf], withheld: &[PathBuf]) -> String {
+    let roots: Vec<PathBuf> = withheld
+        .iter()
+        .map(|root| canonicalize_best_effort(root))
+        .collect();
+    let mut seen: Vec<String> = Vec::new();
+    for path in opened {
+        let path = canonicalize_best_effort(path);
+        for ancestor in path.ancestors().skip(1) {
+            if !roots.iter().any(|root| ancestor.starts_with(root)) {
+                break;
+            }
+            let clause = format!("(literal \"{}\")", escape_sbpl(&ancestor.to_string_lossy()));
+            if !seen.contains(&clause) {
+                seen.push(clause);
+            }
         }
     }
     seen.join(" ")
@@ -1822,6 +1902,67 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
             "(allow file-write* (subpath \"/b/scratch/pc-1\") (subpath \"/dev\"))"
         );
         assert!(profile.contains("(allow network-outbound (remote ip \"localhost:4321\"))"));
+    }
+
+    /// The preview profile withholds whole roots and reopens only what it
+    /// carves and writes, with the directories down to them visible by
+    /// metadata alone; it serves and dials only its own loopback ports; and
+    /// the credential floor still closes it.
+    #[test]
+    fn a_preview_profile_withholds_its_roots_and_reaches_only_its_own_ports() {
+        let policy = SandboxPolicy::for_preview_on(
+            &crate::PreviewScope {
+                own: vec![PathBuf::from("/b/previews/p1")],
+                readable: Vec::new(),
+                withheld: vec![PathBuf::from("/b")],
+                toolchain: vec![PathBuf::from("/Users/tester/.cargo/registry")],
+                ports: vec![5390],
+            },
+            &test_floor(),
+        )
+        .unwrap();
+        let profile = sbpl_profile(&policy, &test_floor());
+        let report = format!("(with message \"{}\")", policy.violation_tag.as_str());
+        assert!(
+            profile.contains(&format!(
+                "(deny file-read* (subpath \"/Users/tester\") (subpath \"/b\") {report})"
+            )),
+            "{profile}"
+        );
+        assert!(
+            profile.contains(
+                "(allow file-read-metadata)\n(allow file-read* (literal \"/b/previews\") (literal \"/b\"))"
+            ),
+            "{profile}"
+        );
+        assert!(
+            profile.contains(
+                "(allow file-read* (subpath \"/Users/tester/.cargo/registry\") (subpath \"/b/previews/p1\") (subpath \"/dev\"))"
+            ),
+            "{profile}"
+        );
+        assert!(
+            profile.contains("(allow file-write* (subpath \"/b/previews/p1\") (subpath \"/dev\"))")
+        );
+        assert!(profile.contains(&format!("(deny network* {report})")));
+        assert!(
+            profile.contains("(allow network-bind network-inbound (local ip \"localhost:5390\"))")
+        );
+        assert!(profile.contains("(allow network-outbound (remote ip \"localhost:5390\"))"));
+        assert!(profile.contains(&format!("(deny mach-lookup {report})")));
+        let mach_allows: Vec<&str> = profile
+            .lines()
+            .filter(|line| line.starts_with("(allow mach-lookup"))
+            .collect();
+        assert_eq!(
+            mach_allows,
+            ["(allow mach-lookup (global-name \"com.apple.SystemConfiguration.configd\"))"],
+            "the only Mach service a preview reaches is the network configuration daemon"
+        );
+        let floor_at = profile
+            .find(";; operator credential boundary")
+            .expect("the floor closes the profile");
+        assert!(profile.rfind("(allow file-read*").unwrap() < floor_at);
     }
 
     #[test]

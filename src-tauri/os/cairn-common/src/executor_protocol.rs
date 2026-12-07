@@ -1075,6 +1075,11 @@ pub enum PolicyMode {
     /// the executor's relay. Its own mode because it makes claims no other
     /// policy makes, about reads and about the network.
     PageCall,
+    /// A branch preview's process ([`ProcessSandboxMode::Preview`]). No
+    /// containment edge measures it: preview work is placed on the colocated
+    /// executor only and carries no envelope, and its boundary is proved by
+    /// the live preview-confinement tests.
+    Preview,
 }
 
 impl PolicyMode {
@@ -1093,6 +1098,7 @@ impl PolicyMode {
             | ProcessSandboxMode::BranchCode
             | ProcessSandboxMode::OperatorUnsandboxed => Self::Unconfined,
             ProcessSandboxMode::PageCall => Self::PageCall,
+            ProcessSandboxMode::Preview => Self::Preview,
         }
     }
 }
@@ -10544,7 +10550,10 @@ pub struct LearnedResourceEstimate {
 /// runner reads differently. An older runner talking to a newer executor
 /// offers by the old budget figure, so it offers work the executor refuses.
 /// The two disagree about capacity, so the number moves.
-/// Older executors: gated by [`PeerFeature::WholeMemoryCharge`].
+/// Older executors: raises the minimum to this version, because every attached
+/// executor runs v192 (execution, cairn://p/cairn/messages/297384) and
+/// cairn/8457's version would otherwise widen the supported range past
+/// [`MAX_SUPPORTED_EXECUTOR_PROTOCOL_SPAN`].
 ///
 /// Version 186 (cairn/8099) gives a [`ProcessBatchItem`] a defaulted
 /// `sandbox_mode` of its own, which overrides the batch's. The runner sets it
@@ -10932,7 +10941,19 @@ pub struct LearnedResourceEstimate {
 /// executor ignores the field and judges health by the health URL alone, as
 /// before. An older runner sends no `serves`, and a newer executor then does
 /// the same.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 192;
+///
+/// Version 193 (cairn/8457) adds [`ProcessSandboxMode::Preview`] and a
+/// defaulted `preview` ([`PreviewSandbox`]) on [`ProcessBatch`] and
+/// [`ResidentProcessSpec`]: the directories and loopback ports a branch
+/// preview's process may touch, from which the executor builds the preview
+/// policy at spawn, beneath its own build root. [`PolicyMode`] gains
+/// `Preview`, which no containment edge measures. Preview work is also placed
+/// on the colocated executor alone. What a runner gets wrong talking to an
+/// older executor: that executor cannot decode the mode, so a preview batch
+/// would fail to start with a decode error rather than a stated refusal. An
+/// older runner never sends the mode.
+/// Older executors: gated by [`PeerFeature::PreviewSandbox`].
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 193;
 
 /// The version `build.rs` derived from the paragraphs above
 /// [`EXECUTOR_PROTOCOL_VERSION`].
@@ -11038,11 +11059,6 @@ impl std::fmt::Display for PeerProtocol {
 /// version, the variant and its gate line are deleted together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PeerFeature {
-    /// Version 185: both ends charge a reservation's measured memory demand
-    /// whole ([`ResourceReservation::memory_charge_bytes`]). An older peer
-    /// budgets `memoryBytes` alone, so it is offered only work both ledgers
-    /// charge the same.
-    WholeMemoryCharge,
     /// Version 186: a [`ProcessBatchItem`] may carry its own `sandbox_mode`.
     /// An older peer drops it and runs a declared check under the batch's
     /// fence, so a batch that carries one is not placed there.
@@ -11067,11 +11083,13 @@ pub enum PeerFeature {
     /// `profile_refusal` that decides Cairn's one unsandboxed rerun. An older
     /// peer cannot run the mode, so no operator act is placed there.
     OperatorUnsandboxed,
+    /// [`ProcessSandboxMode::Preview`] and the [`PreviewSandbox`] it reads. An
+    /// older peer cannot decode the mode, so no preview batch is placed there.
+    PreviewSandbox,
 }
 
 impl PeerFeature {
     pub const ALL: [Self; 8] = [
-        Self::WholeMemoryCharge,
         Self::ItemSandboxMode,
         Self::LiveStorageGuard,
         Self::BoundedBatchPreparation,
@@ -11079,6 +11097,7 @@ impl PeerFeature {
         Self::OperatorLoginShell,
         Self::BlobPeerTransfer,
         Self::OperatorUnsandboxed,
+        Self::PreviewSandbox,
     ];
 
     /// The ledger's version, including the number assigned to NEXT at landing.
@@ -11089,7 +11108,6 @@ impl PeerFeature {
     /// The variant's name, as a ledger gate line spells it.
     pub const fn name(self) -> &'static str {
         match self {
-            Self::WholeMemoryCharge => "WholeMemoryCharge",
             Self::ItemSandboxMode => "ItemSandboxMode",
             Self::LiveStorageGuard => "LiveStorageGuard",
             Self::BoundedBatchPreparation => "BoundedBatchPreparation",
@@ -11097,13 +11115,13 @@ impl PeerFeature {
             Self::OperatorLoginShell => "OperatorLoginShell",
             Self::BlobPeerTransfer => "BlobPeerTransfer",
             Self::OperatorUnsandboxed => "OperatorUnsandboxed",
+            Self::PreviewSandbox => "PreviewSandbox",
         }
     }
 
     /// What it is, in the words a placement wait reason uses.
     pub const fn describe(self) -> &'static str {
         match self {
-            Self::WholeMemoryCharge => "memory charged at its measured peak",
             Self::ItemSandboxMode => "a per-item sandbox mode for a declared check",
             Self::LiveStorageGuard => "live writable-volume storage protection",
             Self::BoundedBatchPreparation => {
@@ -11113,6 +11131,7 @@ impl PeerFeature {
             Self::OperatorLoginShell => "an operator act in the operator's login-shell environment",
             Self::BlobPeerTransfer => "weight files pulled from a LAN peer",
             Self::OperatorUnsandboxed => "an accepted operator act run with no sandbox",
+            Self::PreviewSandbox => "a branch preview's confinement",
         }
     }
 }
@@ -11235,32 +11254,32 @@ mod peer_protocol_tests {
             document["frame"].to_string()
         }
         let hello = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v184/hello.json"
+            "../../../../fixtures/executor-protocol-peers/v185/hello.json"
         ));
         let claim = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v184/claim_report.json"
+            "../../../../fixtures/executor-protocol-peers/v185/claim_report.json"
         ));
         let result = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v184/process_batch_result.json"
+            "../../../../fixtures/executor-protocol-peers/v185/process_batch_result.json"
         ));
         let ExecutorMessage::Hello {
             protocol_version, ..
         } = decode_executor_message(&hello).unwrap()
         else {
-            panic!("a v184 Hello decodes as a Hello");
+            panic!("a v185 Hello decodes as a Hello");
         };
         assert_eq!(protocol_version, MIN_SUPPORTED_EXECUTOR_PROTOCOL);
         assert!(PeerProtocol::accept(protocol_version).is_some());
         assert!(matches!(
             decode_executor_message(&claim).unwrap(),
-            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v184"
+            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v185"
         ));
         let ExecutorMessage::Result {
             outcome: CellOutcome::Completed { output, .. },
             ..
         } = decode_executor_message(&result).unwrap()
         else {
-            panic!("a v184 batch Result decodes as a completed outcome");
+            panic!("a v185 batch Result decodes as a completed outcome");
         };
         let items: Vec<ProcessBatchItemOutcome> = serde_json::from_str(&output).unwrap();
         assert_eq!(items.len(), 1);
@@ -18236,6 +18255,10 @@ pub struct ResidentProcessSpec {
     pub sandbox_mode: ProcessSandboxMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_policy: Option<ResidentSandboxPolicy>,
+    /// What a [`ProcessSandboxMode::Preview`] resident may touch. Required by
+    /// that mode and refused with any other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<PreviewSandbox>,
     /// Files supplied by the runner that are not part of the repository checkout.
     /// The executor validates and materializes these beneath its lease-owned scratch
     /// directory and exposes that root through `CAIRN_RUNTIME_ASSETS`.
@@ -18292,6 +18315,7 @@ impl ResidentProcessSpec {
             env,
             sandbox_mode,
             sandbox_policy,
+            preview,
             runtime_assets: _,
             runtime_packages: _,
             io,
@@ -18308,6 +18332,7 @@ impl ResidentProcessSpec {
             env: env.clone(),
             sandbox_mode: *sandbox_mode,
             sandbox_policy: sandbox_policy.clone(),
+            preview: preview.clone(),
             runtime_assets: Vec::new(),
             runtime_packages: Vec::new(),
             io: io.clone(),
@@ -28894,8 +28919,10 @@ pub enum MaterializationReadFailureKind {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "operation", rename_all = "camelCase")]
 pub enum ResidencyOperation {
+    /// Boxed, like `StartProcess`'s spec, only to keep the operation small;
+    /// it serializes as the request.
     Acquire {
-        request: ResidencyAcquireRequest,
+        request: Box<ResidencyAcquireRequest>,
     },
     Reclaim {
         fence: ResidencyFence,
@@ -28910,7 +28937,8 @@ pub enum ResidencyOperation {
         fence: ResidencyFence,
         process_key: String,
         kind: ResidentProcessKind,
-        process: ResidentProcessSpec,
+        /// Boxed only to keep the operation small; it serializes as the spec.
+        process: Box<ResidentProcessSpec>,
         /// What this process costs while live, when the starting surface can
         /// declare it honestly. Terminals and REPLs pass none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -29194,6 +29222,28 @@ pub struct ProcessBatch {
     /// check lane, which must never see a node's untracked data.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_scratch: Option<NodeScratchGrant>,
+    /// What a [`ProcessSandboxMode::Preview`] batch may touch. Required by
+    /// that mode and refused with any other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<PreviewSandbox>,
+}
+
+/// The directories and loopback ports one branch-preview process may touch
+/// (see `docs/previews.md`). The executor checks every directory lies beneath
+/// its own build root before it builds the policy from them, so a runner can
+/// name a preview's directories but never open anything else.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewSandbox {
+    /// The preview's own directories, the only places it writes. The first is
+    /// the process's working root.
+    pub writable: Vec<String>,
+    /// Directories under the build root it reads and never writes: the shared
+    /// main-built runner binary, a seed it clones from.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub readable: Vec<String>,
+    /// The loopback ports it serves on and dials.
+    pub ports: Vec<u16>,
 }
 
 impl ProcessBatch {
@@ -29221,6 +29271,9 @@ impl ProcessBatch {
                 .any(|item| item.sandbox_mode == Some(ProcessSandboxMode::OperatorUnsandboxed))
         {
             features.push(PeerFeature::OperatorUnsandboxed);
+        }
+        if self.sandbox_mode == ProcessSandboxMode::Preview {
+            features.push(PeerFeature::PreviewSandbox);
         }
         features
     }
@@ -29735,6 +29788,14 @@ impl ProcessBatchItem {
             {
                 Err(format!(
                     "item {} names sandbox mode {own:?} inside a {batch:?} batch, and page-call work takes no mode but the batch's",
+                    self.header
+                ))
+            }
+            Some(own)
+                if own == ProcessSandboxMode::Preview || batch == ProcessSandboxMode::Preview =>
+            {
+                Err(format!(
+                    "item {} names sandbox mode {own:?} inside a {batch:?} batch, and preview work takes no mode but the batch's",
                     self.header
                 ))
             }
@@ -32580,7 +32641,7 @@ mod tests {
                     population_source_root: None,
                 }),
                 operation: ResidencyOperation::Acquire {
-                    request: sample_acquire_request(),
+                    request: Box::new(sample_acquire_request()),
                 },
             },
             ExecutorMessage::ResidencyResponse {
@@ -34129,6 +34190,7 @@ mod tests {
             generation: 4,
             kind,
             spec: Some(ResidentProcessSpec {
+                preview: None,
                 stdout_framing: ResidentStreamFraming::Bytes,
                 runtime_packages: Vec::new(),
                 program: "bun".into(),
@@ -35611,7 +35673,7 @@ mod tests {
             },
             process_key: "dev".into(),
             kind,
-            process,
+            process: Box::new(process),
             reservation: None,
         };
         WireVocabularyFrames {
@@ -37964,6 +38026,7 @@ mod tests {
     #[test]
     fn lifetime_pipe_runtime_shape_round_trips_with_stream_tags() {
         let process = ResidentProcessSpec {
+            preview: None,
             stdout_framing: ResidentStreamFraming::Bytes,
             runtime_packages: Vec::new(),
             program: "bun".into(),

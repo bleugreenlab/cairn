@@ -289,6 +289,12 @@ fn probe_batch_spawn_filesystem_at(
         PolicyMode::PageCall => {
             return Err("the page-call policy is measured by its own probe".to_string())
         }
+        PolicyMode::Preview => {
+            return Err(
+                "the preview policy is proved by the live preview-confinement tests, not a placement probe"
+                    .to_string(),
+            )
+        }
     };
     let script = format!(
         "printf probe > {} 2>/dev/null; printf probe > {} 2>/dev/null; mkdir {} 2>/dev/null; exit 0",
@@ -353,7 +359,9 @@ pub const fn batch_filesystem_edge(mode: PolicyMode) -> EdgeId {
         PolicyMode::Confined => EdgeId::BatchSpawnFilesystemConfined,
         PolicyMode::ReadOnlyCheckout => EdgeId::BatchSpawnFilesystemReadOnlyCheckout,
         PolicyMode::PageCall => EdgeId::PageCallFilesystemRead,
-        PolicyMode::Unconfined | PolicyMode::NotApplicable => {
+        // No edge measures a preview (it is colocated-only and carries no
+        // envelope), so it claims no more than the unconfined seam does.
+        PolicyMode::Unconfined | PolicyMode::NotApplicable | PolicyMode::Preview => {
             EdgeId::BatchSpawnFilesystemUnconfined
         }
     }
@@ -490,6 +498,12 @@ pub fn probe_host_socket(
         }
         PolicyMode::PageCall => {
             return Err("the page-call policy is measured by its own probe".to_string())
+        }
+        PolicyMode::Preview => {
+            return Err(
+                "the preview policy runs on macOS only and is proved by the live preview-confinement tests"
+                    .to_string(),
+            )
         }
     }
     .map(|mut policy| {

@@ -154,6 +154,11 @@ impl OperatorCredentialFloor {
         floor
     }
 
+    /// The OS user's home, resolved, when one is known.
+    pub(crate) fn os_home(&self) -> Option<&Path> {
+        self.os_home.as_deref()
+    }
+
     /// Every home this process can name, family member or not. An unlistable
     /// family contributes nothing here; a caller that must not miss a member
     /// also matches the family by name.

@@ -178,13 +178,15 @@ pub(crate) fn enforcement_description(policy: &SandboxPolicy) -> String {
                 AccessFs::from_read(abi_from_kernel(version.unwrap_or(0)))
             )
         }
+        ReadScope::Withholding { .. } => "withholding refused-on-linux".to_string(),
     };
-    let network = match policy.reach.network {
+    let network = match &policy.reach.network {
         NetworkScope::Ambient => "ambient".to_string(),
         NetworkScope::RelayOnly { port } => format!(
             "tcp-connect-only={port} enforced={}",
             version.is_some_and(|v| v >= NET_TCP_ABI)
         ),
+        NetworkScope::Loopback { .. } => "loopback refused-on-linux".to_string(),
     };
     format!(
         "landlock kernel-abi={} floor={FLOOR_ABI:?} handled={rights:?} scopes=[{}] available={} write-allow=[{}] resolve-unix-allow=[{}] reads={reads} network={network} user-runtime={}",
@@ -233,13 +235,32 @@ pub fn install_pre_exec(cmd: &mut std::process::Command, policy: &SandboxPolicy)
         _ => None,
     };
     let (writable, resolvable) = rule_paths(policy);
+    // Landlock allow-lists, so it cannot withhold a subtree inside a readable
+    // tree, and a preview's reads are its boundary. Refuse the spawn rather
+    // than run branch code with the operator's home readable.
+    if matches!(policy.reach.reads, ReadScope::Withholding { .. })
+        || matches!(policy.reach.network, NetworkScope::Loopback { .. })
+    {
+        // SAFETY: the closure only constructs an error, before exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "a branch-preview policy withholds the operator's home, which Landlock cannot enforce; previews run on macOS",
+                ))
+            });
+        }
+        return;
+    }
     let readable = match &policy.reach.reads {
         ReadScope::Broad => None,
         ReadScope::Allowlist { roots } => Some(roots.clone()),
+        ReadScope::Withholding { .. } => unreachable!("refused above"),
     };
-    let relay = match policy.reach.network {
+    let relay = match &policy.reach.network {
         NetworkScope::Ambient => None,
-        NetworkScope::RelayOnly { port } => Some(port),
+        NetworkScope::RelayOnly { port } => Some(*port),
+        NetworkScope::Loopback { .. } => unreachable!("refused above"),
     };
 
     // SAFETY: the closure runs in the forked child before exec. The mask makes

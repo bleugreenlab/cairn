@@ -46,6 +46,7 @@ pub mod pages;
 pub mod posts;
 pub mod pr_data;
 pub mod pressure;
+pub mod previews;
 pub mod projects;
 pub mod publications;
 // The detached rebuild consumer and its kernel trust checks are macOS-only;

@@ -1,8 +1,8 @@
 {
-  "description": "the Hello a v184 executor opens every link with. Serialized by cairn-common at 1e8cbe6ce0d6e3af7547e7e613be5d52e7383216 (the commit that bound executor protocol v184, the oldest version the runner accepts) through a recording test run against that commit, and never edited by hand. The current decoder must read it (cairn/8149). Re-record it from the binding commit of the new minimum whenever the minimum rises.",
+  "description": "the Hello a v185 executor opens every link with. Derived from the v184 recording (serialized by cairn-common at 1e8cbe6ce0d6e3af7547e7e613be5d52e7383216) when the minimum rose to v185 (cairn/8397): v185 (cairn/8084) changed no wire shape, so only the version number and the v184-named identifiers moved to v185. The current decoder must read it (cairn/8149). Re-record it from the binding commit of the new minimum whenever the minimum rises.",
   "frame": {
     "type": "hello",
-    "protocol_version": 184,
+    "protocol_version": 185,
     "advertisement": {
       "identity": {
         "deviceId": "d",
@@ -34,7 +34,7 @@
       "mode": "colocated",
       "supervision_nonce": "nonce"
     },
-    "executor_build_id": "v184-build",
+    "executor_build_id": "v185-build",
     "last_update": {
       "state": "succeeded",
       "fromBuild": "old-build",

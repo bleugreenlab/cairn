@@ -780,6 +780,7 @@ pub async fn process_spec(
     .await
     .map(|(grant, _, _)| grant);
     Ok(ResidentProcessSpec {
+        preview: None,
         stdout_framing: ResidentStreamFraming::Lines,
         runtime_packages,
         program,
@@ -1015,7 +1016,7 @@ pub async fn spawn_session(
                 // grinding through a dataframe are the same live process, and
                 // only measurement can tell them apart.
                 reservation: None,
-                process,
+                process: Box::new(process),
             },
         )
         .await;

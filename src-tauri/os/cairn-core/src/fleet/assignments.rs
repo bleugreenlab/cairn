@@ -776,15 +776,7 @@ fn admit_pair(
         });
     // The machine is offered the reservation resolved for it, not the
     // request's own, so an older executor's memory gate reads that one.
-    if peer_protocol_rejection(
-        machine,
-        PlacementScope {
-            reservation: Some(demand),
-            ..scope
-        },
-    )
-    .is_some()
-    {
+    if peer_protocol_rejection(machine, PlacementScope { ..scope }).is_some() {
         refused_on.push(executor_id.to_string());
         return false;
     }
@@ -1390,7 +1382,6 @@ impl Fleet {
                     peer_protocol_rejection(
                         machine,
                         PlacementScope {
-                            reservation: Some(reservation),
                             ..PlacementScope::of(request)
                         },
                     )

@@ -2065,7 +2065,12 @@ async fn materialize_terminal_lease(
     let job_terminal = target.branch.is_some();
     let result = orch
         .fleet
-        .operate_residency(orch, ResidencyOperation::Acquire { request })
+        .operate_residency(
+            orch,
+            ResidencyOperation::Acquire {
+                request: Box::new(request),
+            },
+        )
         .await;
     let ResidencyResult::State { cell } = result else {
         log::warn!("terminal lease acquisition refused: {result:?}");
@@ -4597,7 +4602,8 @@ async fn spawn_terminal_session(
                 // `cargo test` compiling are the same live PTY, so a declared
                 // charge would tax the idle prompt at a compile's rate.
                 reservation: None,
-                process: ResidentProcessSpec {
+                process: Box::new(ResidentProcessSpec {
+                    preview: None,
                     stdout_framing: ResidentStreamFraming::Bytes,
                     runtime_packages: Vec::new(),
                     program,
@@ -4612,7 +4618,7 @@ async fn spawn_terminal_session(
                     io: ResidentProcessIoMode::Pty { size },
                     node_scratch,
                     relay,
-                },
+                }),
             },
         )
         .await;
@@ -6538,7 +6544,7 @@ mod terminal_finalize_tests {
                     .to_string(),
                 );
                 if let ResidencyOperation::StartProcess { process, .. } = &operation {
-                    *start_process_log.lock().unwrap() = Some(process.clone());
+                    *start_process_log.lock().unwrap() = Some(*process.clone());
                 }
                 let result = match operation {
                     ResidencyOperation::RefreshCheckout { .. }
@@ -6860,7 +6866,7 @@ mod terminal_finalize_tests {
                         assert_eq!(process_key, run_id);
                         assert_eq!(kind, old_process.kind);
                         logged.lock().unwrap().push("StartProcess");
-                        *started.lock().unwrap() = Some(process);
+                        *started.lock().unwrap() = Some(*process);
                         old_process.generation = 2;
                         cell.occupancy
                             .processes

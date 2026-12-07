@@ -970,7 +970,7 @@ impl Fleet {
         // stack, which deep callers such as terminal start overflowed.
         match operation {
             ResidencyOperation::Acquire { request } => {
-                self.acquire_priced_home(orch, request, HomePrices::default())
+                self.acquire_priced_home(orch, *request, HomePrices::default())
                     .await
             }
             operation => Box::pin(self.operate_residency_rpc(orch, operation)).await,
@@ -1048,7 +1048,7 @@ impl Fleet {
             .operate_residency_rpc(
                 orch,
                 ResidencyOperation::Acquire {
-                    request: acquisition,
+                    request: Box::new(acquisition),
                 },
             )
             .await;
@@ -1451,7 +1451,7 @@ impl Fleet {
                         correlation_id,
                         config: ResidencyRuntimeConfig::Install(prepared.executor_config.clone()),
                         operation: ResidencyOperation::Acquire {
-                            request: granted_request.clone(),
+                            request: Box::new(granted_request.clone()),
                         },
                         granted_entry_id: Some(entry_id.clone()),
                     },
@@ -1677,7 +1677,7 @@ impl Fleet {
             correlation_id,
             config: ResidencyRuntimeConfig::Install(config.clone()),
             operation: ResidencyOperation::Acquire {
-                request: acquisition.clone(),
+                request: Box::new(acquisition.clone()),
             },
             granted_entry_id: None,
         });
@@ -2117,12 +2117,10 @@ impl Fleet {
         let relayed_start = match &operation {
             ResidencyOperation::StartProcess {
                 process_key,
-                process:
-                    cairn_common::executor_protocol::ResidentProcessSpec {
-                        relay: Some(grant), ..
-                    },
+                process,
                 ..
-            } => {
+            } if process.relay.is_some() => {
+                let grant = process.relay.as_ref().expect("guarded above");
                 if let Err(diagnostic) = self.resident_relays().bind(
                     &grant.relay_id,
                     &selected.executor_id,

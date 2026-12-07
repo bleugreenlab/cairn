@@ -506,6 +506,11 @@ mod tests {
             // (never-matching) validator so both reach the same authorization.
             "src-tauri/cairn-orch/src/main.rs",
             "src-tauri/cairn-server/src/main.rs",
+            // A branch preview's runner hands the shared runtime a store it
+            // never materializes, so nobody is the operator in a preview. It
+            // runs as its own process under the preview confinement, never in
+            // an agent's tree.
+            "src-tauri/cairn-orch/src/preview.rs",
             // Transport: validates a presented header into a request extension.
             "src-tauri/cairn-transport/src/auth.rs",
             "src-tauri/cairn-transport/src/runtime.rs",

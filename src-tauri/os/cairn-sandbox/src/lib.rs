@@ -36,6 +36,7 @@ pub mod macos;
 mod nested;
 pub mod operator_credential;
 pub mod page_call;
+mod preview;
 mod profile_refusal;
 pub mod scratch_refusal;
 mod write_refusal;
@@ -53,6 +54,7 @@ pub use operator_credential::{
     credential_denial, detect_credential_floor_denial, Confinement, MacosProfile,
     OperatorCredentialFloor, OPERATOR_CREDENTIAL_REFUSAL,
 };
+pub use preview::{preview_toolchain_reads, PreviewScope};
 pub use profile_refusal::{explained_profile_refusal, profile_refusal, profile_refusal_note};
 pub use write_refusal::out_of_bounds_write_note;
 
@@ -179,10 +181,22 @@ pub enum ReadScope {
     /// stat), and the root directory node itself is readable (bun opens `/` at
     /// startup); nothing beneath an unlisted directory is.
     Allowlist { roots: Vec<PathBuf> },
+    /// Everything but the contents of the `withheld` subtrees. Beneath them
+    /// only `carved` (for reads) and the writable set are readable, and the
+    /// directories leading down to those inside a `listable` root can be
+    /// listed. Metadata stays visible everywhere, so a path can always be
+    /// resolved and a missing file reads as missing. The branch-preview scope
+    /// ([`SandboxPolicy::for_preview`]); macOS only, since Landlock cannot
+    /// withhold a subtree of a readable tree.
+    Withholding {
+        withheld: Vec<PathBuf>,
+        carved: Vec<PathBuf>,
+        listable: Vec<PathBuf>,
+    },
 }
 
 /// Which sockets a fenced spawn may reach.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum NetworkScope {
     /// Whatever the host allows.
     #[default]
@@ -193,6 +207,11 @@ pub enum NetworkScope {
     /// on Linux, TCP connect and bind are confined from Landlock ABI 4 and the
     /// rest of the network is not.
     RelayOnly { port: u16 },
+    /// Loopback on these ports and nothing else: bind, accept and connect.
+    /// Every other socket, unix ones included, and every Mach service lookup
+    /// is refused, which keeps the keychain and every host daemon out of
+    /// reach. The branch-preview scope; macOS only.
+    Loopback { ports: Vec<u16> },
 }
 
 /// A marker the macOS profile attaches to each fence deny rule with SBPL's

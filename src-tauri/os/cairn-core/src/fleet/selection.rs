@@ -1453,10 +1453,6 @@ pub(crate) struct PlacementScope<'a> {
     /// ([`CellRequest::required_peer_features`]); an older executor that
     /// lacks one is waited out rather than offered the work.
     pub(crate) required_peer_features: &'a [PeerFeature],
-    /// The work's memory reservation, which an executor older than
-    /// [`PeerFeature::WholeMemoryCharge`] can take only where both versions
-    /// charge it the same. `None` for a scope asked before a request exists.
-    pub(crate) reservation: Option<&'a ResourceReservation>,
 }
 
 /// Why an executor older than this runner cannot take this work, or `None`:
@@ -1464,12 +1460,6 @@ pub(crate) struct PlacementScope<'a> {
 /// predates. The runner does not budget or run an older executor by that
 /// version's old meaning; it places only work whose meaning both versions
 /// share there, and waits for the update for the rest.
-///
-/// [`PeerFeature::WholeMemoryCharge`] is a property of the reservation on
-/// this machine: an older executor budgets `memoryBytes` alone and refuses
-/// one above the cap of its own budget, so it is offered only a reservation
-/// whose measured peak does not exceed its request and whose request is
-/// under that cap, for which the two ledgers hold the same figure.
 pub(super) fn peer_protocol_rejection(
     entry: &ExecutorConnectionState,
     scope: PlacementScope<'_>,
@@ -1478,27 +1468,10 @@ pub(super) fn peer_protocol_rejection(
     if peer.is_current() {
         return None;
     }
-    let charged_alike = |reservation: &ResourceReservation| {
-        reservation.memory_charge_bytes() == reservation.memory_bytes
-            && (reservation.memory_bytes == 0
-                || entry
-                    .advertisement
-                    .capabilities
-                    .memory_budget_bytes
-                    .is_some_and(|budget| {
-                        reservation.memory_bytes
-                            <= cairn_common::executor_protocol::memory_reservation_cap(budget)
-                    }))
-    };
-    let memory = scope
-        .reservation
-        .filter(|reservation| !charged_alike(reservation))
-        .map(|_| PeerFeature::WholeMemoryCharge);
     scope
         .required_peer_features
         .iter()
         .copied()
-        .chain(memory)
         .find(|feature| !peer.supports(*feature))
         .map(|feature| PlacementRejectionReason::PeerProtocol {
             speaks: peer.version(),
@@ -1561,7 +1534,6 @@ impl<'a> PlacementScope<'a> {
             pipe_floor: pipe_floor_work(request),
             publication: request.publication,
             required_peer_features: &request.required_peer_features,
-            reservation: Some(&request.resource_reservation),
         }
     }
 

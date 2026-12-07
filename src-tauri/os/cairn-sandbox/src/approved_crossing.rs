@@ -99,7 +99,7 @@ impl SandboxPolicy {
             ));
         }
         if !matches!(
-            (&self.reach.reads, self.reach.network),
+            (&self.reach.reads, &self.reach.network),
             (ReadScope::Broad, NetworkScope::Ambient)
         ) {
             return Err(

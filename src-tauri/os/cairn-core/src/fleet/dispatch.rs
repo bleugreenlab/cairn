@@ -2241,6 +2241,7 @@ impl Fleet {
             }
         }
         ProcessBatch {
+            preview: None,
             files,
             runtime_packages: Vec::new(),
             sequential: true,
@@ -5126,6 +5127,7 @@ pub(super) fn serialize_process_batch(
         Vec::new()
     };
     Ok(ProcessBatch {
+        preview: None,
         files: Vec::new(),
         runtime_packages,
         sequential: batch.originally_sequential,

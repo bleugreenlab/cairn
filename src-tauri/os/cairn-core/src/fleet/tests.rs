@@ -2441,103 +2441,6 @@ fn an_operator_act_waits_rather_than_run_on_an_executor_without_the_login_shell(
     assert!(place(&connections, &request).unwrap().selected.is_some());
 }
 
-/// An executor older than whole memory charging budgets `memoryBytes`
-/// alone and refuses a request above the cap of its own budget, so it is
-/// offered only a reservation both ledgers charge the same. The runner
-/// never budgets it by the old figure.
-#[test]
-fn an_older_executor_takes_only_work_both_memory_ledgers_charge_alike() {
-    use cairn_common::executor_protocol::{PeerFeature, PeerProtocol};
-    const GIB: u64 = 1 << 30;
-    let gate = PeerFeature::WholeMemoryCharge;
-    let (_, mut entry) = fleet_entry("bbs", "linux", 0, &[]);
-    entry.peer_protocol = PeerProtocol::accept(gate.since() - 1).unwrap();
-    Arc::make_mut(&mut entry.advertisement)
-        .capabilities
-        .memory_budget_bytes = Some(16 * GIB);
-    let gated = |request: &CellRequest, entry: &ExecutorConnectionState| {
-        matches!(
-            candidate_rejection(entry, PlacementScope::of(request), NOW),
-            Some(PlacementRejectionReason::PeerProtocol { needs, .. }) if needs == gate.since()
-        )
-    };
-    let mut request = targeted_request("linux");
-    request.resource_reservation.memory_bytes = 4 * GIB;
-    assert!(!gated(&request, &entry), "charged alike on both versions");
-
-    request.resource_reservation.measured_peak_bytes = Some(10 * GIB);
-    assert!(gated(&request, &entry), "a measured peak above the request");
-
-    request.resource_reservation.measured_peak_bytes = None;
-    request.resource_reservation.memory_bytes = 13 * GIB;
-    assert!(gated(&request, &entry), "a request above the old cap");
-
-    entry.peer_protocol = PeerProtocol::CURRENT;
-    assert!(!gated(&request, &entry));
-}
-
-/// The memory gate reads the reservation a machine would be offered, which
-/// the learned profile resolves after the request's own figures pass. A
-/// request with no memory of its own resolves to a measured 10 GiB rustc on
-/// the one machine large enough; an older executor there is not offered it,
-/// and the work waits for that machine's update rather than being refused.
-#[tokio::test]
-async fn an_older_executor_is_gated_on_the_reservation_resolved_for_it() {
-    use cairn_common::executor_protocol::{PeerFeature, PeerProtocol};
-    let (pool, db, request) =
-        process_fit_fleet("peer-protocol-resolved.db", 125 * GIB, false).await;
-    let older = PeerProtocol::accept(PeerFeature::WholeMemoryCharge.since() - 1).unwrap();
-    pool.lock_connections()
-        .get_mut("other")
-        .unwrap()
-        .peer_protocol = older;
-    {
-        let connections = pool.lock_connections();
-        assert!(
-            candidate_rejection(&connections["other"], PlacementScope::of(&request), NOW).is_none(),
-            "the request's own figures pass the gate"
-        );
-    }
-    announce_posted_rooms(&pool);
-    let plan = Arc::new(ReservationPlan::new(db, &request, None));
-    let placing = cairn_common::task::spawn({
-        let pool = pool.clone();
-        async move { place_through_dispatcher(&pool, &request, Some(plan)).await }
-    });
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    if placing.is_finished() {
-        panic!(
-            "offered to, or refused for, an executor that waits on its update: {:?}",
-            placing.await.map(|placed| placed
-                .map(|placement| placement.selected.executor_id)
-                .map_err(|error| format!("{error:?}")))
-        );
-    }
-
-    pool.lock_connections()
-        .get_mut("other")
-        .unwrap()
-        .peer_protocol = PeerProtocol::CURRENT;
-    pool.machine_facts_posted("other");
-    let placement = tokio::time::timeout(Duration::from_secs(5), placing)
-        .await
-        .expect("placed once the machine speaks the runner's version")
-        .expect("the placing task ends")
-        .expect("the updated machine takes it");
-    assert_eq!(placement.selected.executor_id, "other");
-    let offered = &placement
-        .reservation
-        .as_ref()
-        .expect("resolved against the learned profile")
-        .reservation;
-    assert!(
-        offered.memory_charge_bytes() != offered.memory_bytes
-            || offered.memory_bytes
-                > cairn_common::executor_protocol::memory_reservation_cap(125 * GIB / 100 * 85),
-        "the resolved reservation is one the older ledger charges differently: {offered:?}"
-    );
-}
-
 /// The SDK travels with a batch that can run JavaScript and with no other,
 /// so shell, Python, and MATLAB work is not taxed with bytes it never reads
 /// -- and so neither way of reaching bun is left out.
@@ -2644,6 +2547,7 @@ fn every_item_of_a_cell_batch_is_pointed_at_the_compile_cache() {
     let injected = vec![("SCCACHE_SERVER_PORT".to_string(), "4227".to_string())];
     let batch = with_cell_client_env(
         ProcessBatch {
+            preview: None,
             files: Vec::new(),
             runtime_packages: Vec::new(),
             sequential: false,
@@ -3075,8 +2979,12 @@ async fn acquiring_one_environment_never_gates_another() {
     });
     let answered = tokio::time::timeout(
         Duration::from_secs(5),
-        orch.fleet
-            .operate_residency(&orch, ResidencyOperation::Acquire { request: unrelated }),
+        orch.fleet.operate_residency(
+            &orch,
+            ResidencyOperation::Acquire {
+                request: Box::new(unrelated),
+            },
+        ),
     )
     .await
     .expect("an unrelated environment's acquisition must not wait behind a wedged one");
@@ -3389,6 +3297,7 @@ async fn a_parallel_batch_is_charged_for_every_item_it_runs_at_once() {
     let mut request = provenance_request();
     request.command_class = CellCommandClass::Other;
     let batch = |sequential: bool, items: usize| ProcessBatch {
+        preview: None,
         files: Vec::new(),
         runtime_packages: Vec::new(),
         sequential,
@@ -3540,6 +3449,7 @@ async fn a_class_suites_build_jobs_never_price_an_ad_hoc_compile() {
         let (db, request, capabilities) = (db.clone(), request.clone(), capabilities.clone());
         async move {
             let batch = ProcessBatch {
+                preview: None,
                 files: Vec::new(),
                 runtime_packages: Vec::new(),
                 sequential: true,
@@ -3695,6 +3605,7 @@ async fn work_with_no_measurement_of_its_own_is_charged_its_class_prior() {
         let (db, request) = (db.clone(), request.clone());
         async move {
             let batch = ProcessBatch {
+                preview: None,
                 files: Vec::new(),
                 runtime_packages: Vec::new(),
                 sequential: true,
@@ -3842,6 +3753,7 @@ async fn a_declared_reservation_is_refused_at_an_ungrouped_bound_by_its_measured
     )
     .await;
     let batch = ProcessBatch {
+        preview: None,
         files: Vec::new(),
         runtime_packages: Vec::new(),
         sequential: true,
@@ -7883,7 +7795,7 @@ async fn a_terminal_running_across_a_runner_restart_teaches_its_kills_and_refuse
         process_key: key.into(),
         kind: cairn_common::executor_protocol::ResidentProcessKind::Terminal { slug: key.into() },
         reservation: None,
-        process: spec(launch),
+        process: Box::new(spec(launch)),
     };
     let fleet = orch.fleet.clone();
     let answered = cell.clone();
@@ -8173,6 +8085,7 @@ async fn a_terminal_command_a_batch_measured_is_judged_on_that_measurement() {
     // The same gate as an agent's batch item: the plan mints its identity,
     // and the run's 2.7 GiB is learned under it.
     let batch = ProcessBatch {
+        preview: None,
         files: Vec::new(),
         runtime_packages: Vec::new(),
         sequential: true,
@@ -11741,7 +11654,6 @@ fn forecast_scope<'a>(
         pipe_floor: PipeFloorWork::Process,
         publication: None,
         required_peer_features: &[],
-        reservation: None,
     }
 }
 
@@ -12630,7 +12542,12 @@ async fn executor_restart_reconfigures_a_reacquired_live_residency() {
     request.wait_horizon_unix_ms = unix_time_ms().saturating_add(5_000);
     let result = orch
         .fleet
-        .operate_residency(&orch, ResidencyOperation::Acquire { request })
+        .operate_residency(
+            &orch,
+            ResidencyOperation::Acquire {
+                request: Box::new(request),
+            },
+        )
         .await;
     answer.await.unwrap();
     assert!(matches!(result, ResidencyResult::State { .. }));
@@ -12721,7 +12638,12 @@ async fn a_job_whose_machine_is_gone_acquires_again_on_a_live_one() {
     request.wait_horizon_unix_ms = unix_time_ms().saturating_add(5_000);
     let result = orch
         .fleet
-        .operate_residency(&orch, ResidencyOperation::Acquire { request })
+        .operate_residency(
+            &orch,
+            ResidencyOperation::Acquire {
+                request: Box::new(request),
+            },
+        )
         .await;
     answer.await.unwrap();
 
@@ -13048,6 +12970,7 @@ async fn scratch_submission_with_stop(
         ));
     }
     let batch = ProcessBatch {
+        preview: None,
         files: Vec::new(),
         runtime_packages: Vec::new(),
         sequential: true,
@@ -16676,7 +16599,7 @@ async fn residency_queue_grant(
             operation: ResidencyOperation::Acquire { request },
         } => {
             assert_eq!(granted_entry_id.as_deref(), entry);
-            (correlation_id, request)
+            (correlation_id, *request)
         }
         other => panic!("expected acquisition with exact grant/config, got {other:?}"),
     }
@@ -16695,7 +16618,7 @@ async fn residency_grant_on_remote(
         orch.fleet.operate_residency(
             orch,
             ResidencyOperation::Acquire {
-                request: request.clone()
+                request: Box::new(request.clone())
             }
         ),
         async {
@@ -17529,6 +17452,7 @@ async fn an_identity_free_batch_teaches_each_items_suite_and_counts_its_kills() 
     request.command_resource_identity = None;
     let project_id = request.project_id.clone();
     let batch = ProcessBatch {
+        preview: None,
         files: Vec::new(),
         runtime_packages: Vec::new(),
         sequential: true,
@@ -18498,7 +18422,7 @@ async fn a_platform_selector_never_acquires_a_home_on_another_platform() {
             orch.fleet.operate_residency(
                 &orch,
                 ResidencyOperation::Acquire {
-                    request: request.clone()
+                    request: Box::new(request.clone())
                 }
             ),
             residency_queue_accepts(&orch.fleet, "z-macos", mac_generation, &mut mac)
@@ -18530,7 +18454,7 @@ async fn a_selector_no_machine_satisfies_is_refused_by_name_and_acquires_nothing
             .operate_residency(
                 &orch,
                 ResidencyOperation::Acquire {
-                    request: request.clone(),
+                    request: Box::new(request.clone()),
                 },
             )
             .await;
@@ -18578,7 +18502,7 @@ async fn a_refused_first_grant_continues_to_the_next_machine_in_the_same_call() 
             orch.fleet.operate_residency(
                 &orch,
                 ResidencyOperation::Acquire {
-                    request: request.clone()
+                    request: Box::new(request.clone())
                 }
             ),
             async {
@@ -18630,7 +18554,7 @@ async fn every_machine_refusing_names_every_refusal_promptly() {
             orch.fleet.operate_residency(
                 &orch,
                 ResidencyOperation::Acquire {
-                    request: request.clone()
+                    request: Box::new(request.clone())
                 }
             ),
             async {
@@ -18691,7 +18615,7 @@ async fn a_refusal_that_does_not_withdraw_ends_the_acquisition() {
             orch.fleet.operate_residency(
                 &orch,
                 ResidencyOperation::Acquire {
-                    request: request.clone()
+                    request: Box::new(request.clone())
                 }
             ),
             residency_queue_refuses(
@@ -18736,7 +18660,7 @@ async fn a_named_selector_is_refused_without_withdrawing_the_machine() {
             orch.fleet.operate_residency(
                 &orch,
                 ResidencyOperation::Acquire {
-                    request: request.clone()
+                    request: Box::new(request.clone())
                 }
             ),
             residency_queue_refuses(
@@ -18785,7 +18709,7 @@ async fn a_selector_with_one_matching_machine_asks_it_again_after_a_refusal() {
             orch.fleet.operate_residency(
                 &orch,
                 ResidencyOperation::Acquire {
-                    request: request.clone()
+                    request: Box::new(request.clone())
                 }
             ),
             residency_queue_refuses(
@@ -18814,7 +18738,7 @@ async fn a_selector_with_one_matching_machine_asks_it_again_after_a_refusal() {
             orch.fleet.operate_residency(
                 &orch,
                 ResidencyOperation::Acquire {
-                    request: request.clone()
+                    request: Box::new(request.clone())
                 }
             ),
             residency_queue_accepts(&orch.fleet, "z-mac", generation, &mut mac)
@@ -18845,7 +18769,7 @@ async fn a_selector_that_runs_out_of_machines_names_both_and_keeps_the_last_aska
             orch.fleet.operate_residency(
                 &orch,
                 ResidencyOperation::Acquire {
-                    request: request.clone()
+                    request: Box::new(request.clone())
                 }
             ),
             async {
@@ -18890,7 +18814,7 @@ async fn a_selector_that_runs_out_of_machines_names_both_and_keeps_the_last_aska
             orch.fleet.operate_residency(
                 &orch,
                 ResidencyOperation::Acquire {
-                    request: request.clone()
+                    request: Box::new(request.clone())
                 }
             ),
             residency_queue_accepts(&orch.fleet, "b-mac", second_generation, &mut second)
@@ -19052,7 +18976,7 @@ async fn a_guess_does_not_send_a_job_back_to_the_machine_that_refused_its_home()
             orch.fleet.operate_residency(
                 &orch,
                 ResidencyOperation::Acquire {
-                    request: request.clone()
+                    request: Box::new(request.clone())
                 }
             ),
             residency_queue_refuses(
@@ -19135,7 +19059,7 @@ async fn residency_reattachment_to_a_released_environment_is_placed_through_the_
             orch.fleet.operate_residency(
                 &orch,
                 ResidencyOperation::Acquire {
-                    request: request.clone()
+                    request: Box::new(request.clone())
                 }
             ),
             async {
@@ -19162,7 +19086,7 @@ async fn residency_reattachment_to_a_released_environment_is_placed_through_the_
             orch.fleet.operate_residency(
                 &orch,
                 ResidencyOperation::Acquire {
-                    request: again.clone()
+                    request: Box::new(again.clone())
                 }
             ),
             async {
@@ -19236,7 +19160,7 @@ async fn residency_queue_claim_then_route_persistence_failure_has_no_object_auth
             orch.object_plane.revoke_request(&coordinate.request_id, &coordinate.attempt_id, "remote", generation);
             let (_machine_home, machine) = claiming_machine();
             let (result, (entry, summary)) = tokio::join!(
-                orch.fleet.operate_residency(&orch, ResidencyOperation::Acquire { request }),
+                orch.fleet.operate_residency(&orch, ResidencyOperation::Acquire { request: Box::new(request) }),
                 async {
                     let (entry, summary) = match residency_queue_frame(&mut remote).await {
                         ExecutorMessage::Offer { entry_id, summary } => (entry_id, summary),
@@ -20893,7 +20817,12 @@ async fn an_acquisition_judges_its_home_by_the_current_canonical_setup() {
     request.wait_horizon_unix_ms = unix_time_ms().saturating_add(5_000);
     let result = orch
         .fleet
-        .operate_residency(&orch, ResidencyOperation::Acquire { request })
+        .operate_residency(
+            &orch,
+            ResidencyOperation::Acquire {
+                request: Box::new(request),
+            },
+        )
         .await;
     answer.await.unwrap();
     assert!(
@@ -20914,12 +20843,12 @@ async fn residency_queue_duplicate_horizon_names_live_entry_and_state() {
             let (generation, mut remote) = residency_queue_attach(&orch.fleet, "remote");
             let request = residency_queue_request("horizon");
             let (winner, ()) = tokio::join!(
-                orch.fleet.operate_residency(&orch, ResidencyOperation::Acquire { request: request.clone() }),
+                orch.fleet.operate_residency(&orch, ResidencyOperation::Acquire { request: Box::new(request.clone()) }),
                 async {
                     let entry = residency_queue_offer(&mut remote).await;
                     let mut duplicate = request.clone();
                     duplicate.wait_horizon_unix_ms = unix_time_ms() + 30;
-                    let result = orch.fleet.operate_residency(&orch, ResidencyOperation::Acquire { request: duplicate }).await;
+                    let result = orch.fleet.operate_residency(&orch, ResidencyOperation::Acquire { request: Box::new(duplicate) }).await;
                     assert!(matches!(result, ResidencyResult::Failed { ref diagnostic, .. } if diagnostic.contains(&entry) && diagnostic.contains("Offered") && diagnostic.contains("wait horizon")), "{result:?}");
                     assert_eq!(orch.fleet.queue.len(), 1, "duplicate expiry must not remove winner");
                     orch.fleet.handle_executor_message("remote", generation, ExecutorMessage::Claim { entry_id: entry.clone() });
@@ -21016,6 +20945,7 @@ async fn a_claim_the_runner_never_grants_leaves_no_object_authority_behind() {
     // the smallest pre-grant failure there is: binding that context is the
     // last fallible step between the claim and the grant.
     let batch = ProcessBatch {
+        preview: None,
         files: Vec::new(),
         runtime_packages: Vec::new(),
         sequential: true,
@@ -21118,7 +21048,7 @@ async fn a_standing_withdrawal_never_bars_a_machine_the_caller_names() {
             orch.fleet.operate_residency(
                 &orch,
                 ResidencyOperation::Acquire {
-                    request: untargeted.clone()
+                    request: Box::new(untargeted.clone())
                 }
             ),
             residency_queue_refuses(
@@ -21149,7 +21079,7 @@ async fn a_standing_withdrawal_never_bars_a_machine_the_caller_names() {
             orch.fleet.operate_residency(
                 &orch,
                 ResidencyOperation::Acquire {
-                    request: named.clone()
+                    request: Box::new(named.clone())
                 }
             ),
             residency_queue_accepts(&orch.fleet, "only", generation, &mut only)
@@ -21376,7 +21306,7 @@ async fn oversized_launch_callers_refuse_without_disturbing_existing_state() {
                         slug: "oversized".into(),
                     },
                     reservation: None,
-                    process,
+                    process: Box::new(process),
                 },
             ),
         )
@@ -21454,6 +21384,7 @@ async fn oversized_launch_callers_refuse_without_disturbing_existing_state() {
             connection_generation: generation,
         };
         let batch = ProcessBatch {
+            preview: None,
             files: Vec::new(),
             runtime_packages: Vec::new(),
             sequential: true,

@@ -64,6 +64,14 @@ pub enum ProcessSandboxMode {
     /// for Cairn's own processes: its authority is the operator's per-act
     /// acceptance, so it is constructed only on the operator-act path.
     OperatorUnsandboxed,
+    /// A branch preview's process: its Vite, its `bun install`, its
+    /// `cargo build`, or its runner. The executor builds the policy itself
+    /// (`cairn_sandbox::SandboxPolicy::for_preview`) from the directories and
+    /// ports the batch or resident names in its `preview` field, every one of
+    /// which must lie beneath the executor's own build root: writes only
+    /// there, reads withheld from the operator's home, every Cairn home and
+    /// the build root, and loopback on its own ports only. macOS only.
+    Preview,
 }
 
 /// Which way a Seatbelt profile refused a command, recognised from what the

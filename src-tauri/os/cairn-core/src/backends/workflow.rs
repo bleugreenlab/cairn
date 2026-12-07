@@ -288,7 +288,8 @@ pub(crate) async fn spawn_workflow_process(
                     measured_peak_bytes: None,
                     test_phase: None,
                 }),
-                process: ResidentProcessSpec {
+                process: Box::new(ResidentProcessSpec {
+                    preview: None,
                     stdout_framing: ResidentStreamFraming::Bytes,
                     runtime_packages: Vec::new(),
                     program: "bun".into(),
@@ -312,7 +313,7 @@ pub(crate) async fn spawn_workflow_process(
                     io: ResidentProcessIoMode::Pipe,
                     node_scratch: None,
                     relay: Some(routed.relay),
-                },
+                }),
             },
         )
         .await;

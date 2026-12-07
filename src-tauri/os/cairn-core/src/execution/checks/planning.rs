@@ -687,7 +687,6 @@ pub(crate) async fn plan_infra_scopes(
                 pipe_floor: cairn_common::pipe_health::PipeFloorWork::Process,
                 publication: None,
                 required_peer_features: &[],
-                reservation: None,
             };
             let environments: Vec<(String, String)> = orch
                 .fleet
@@ -761,7 +760,6 @@ pub(crate) fn review_placement_occupancy(
         pipe_floor: cairn_common::pipe_health::PipeFloorWork::Process,
         publication: None,
         required_peer_features: &[],
-        reservation: None,
     })
 }
 
@@ -976,7 +974,6 @@ impl CheckPatience {
             pipe_floor: cairn_common::pipe_health::PipeFloorWork::Process,
             publication: None,
             required_peer_features: &[],
-            reservation: None,
         }))
     }
 }

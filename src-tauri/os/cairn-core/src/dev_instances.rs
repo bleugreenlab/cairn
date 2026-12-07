@@ -1196,7 +1196,7 @@ async fn run_launch_session_from(
         .operate_residency(
             &orch,
             ResidencyOperation::Acquire {
-                request: ResidencyAcquireRequest {
+                request: Box::new(ResidencyAcquireRequest {
                     holder: holder.clone(),
                     owner_ref: resolution.owner_ref.clone(),
                     selector: Some(resolution.selector.clone()),
@@ -1224,7 +1224,7 @@ async fn run_launch_session_from(
                         &crate::config::settings::load_fleet(&orch.config_dir),
                     ),
                     waiting_since_unix_ms: unix_time_ms(),
-                },
+                }),
             },
         )
         .await;
@@ -1326,7 +1326,8 @@ async fn run_launch_session_from(
                     measured_peak_bytes: None,
                     test_phase: None,
                 }),
-                process: ResidentProcessSpec {
+                process: Box::new(ResidentProcessSpec {
+                    preview: None,
                     stdout_framing: ResidentStreamFraming::Bytes,
                     runtime_packages: Vec::new(),
                     program: "bun".into(),
@@ -1341,7 +1342,7 @@ async fn run_launch_session_from(
                     io: ResidentProcessIoMode::Pipe,
                     node_scratch: None,
                     relay: None,
-                },
+                }),
             },
         )
         .await;

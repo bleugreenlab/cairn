@@ -1423,6 +1423,8 @@ extraInputs:
   - src-tauri/os/cairn-core/src/mcp/handlers/run/mod.rs
   rust:cairn-orch:
   - scripts/install-orch.sh
+  # The preview-confinement tests run the Vite bun.lock pins (cairn/8457).
+  - bun.lock
   rust:cairn-sandbox:
   - scripts/lib/fence-violation-stream.sudoers-command
   rust:cairn-voice:

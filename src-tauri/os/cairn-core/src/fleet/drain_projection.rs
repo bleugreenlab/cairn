@@ -649,6 +649,7 @@ mod tests {
             config,
             request: super::super::tests::targeted_request("macos"),
             batch: Some(ProcessBatch {
+                preview: None,
                 files: Vec::new(),
                 sequential: true,
                 stop_on_error: true,
@@ -685,7 +686,7 @@ mod tests {
                     name: "test".into(),
                     role: "main".into(),
                 },
-                process,
+                process: Box::new(process),
                 reservation: None,
             },
             granted_entry_id: None,

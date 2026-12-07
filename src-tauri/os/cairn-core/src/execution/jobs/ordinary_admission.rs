@@ -333,6 +333,9 @@ pub(super) fn enqueue_or_start(
     prepared: &mut PreparedJob,
     identity_override: Option<crate::identity::UserIdentity>,
 ) -> Result<bool, String> {
+    if crate::previews::runner::is_preview_runner() {
+        return Err(crate::previews::runner::AGENTS_REFUSED.to_string());
+    }
     let backend = backend_for(prepared);
     let capability = backend.runtime_launch_capability(&crate::backends::RuntimeLaunch {
         is_ephemeral_call: false,
