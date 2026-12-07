@@ -702,7 +702,10 @@ fn meets_policy(
 /// This is defense in depth, not a credential verifier. Only the invoke
 /// boundary can establish operator proof; a snapshot is immutable attribution,
 /// never a bearer granting authority.
-fn validate_operator(
+/// The principal and appearance an operator act is attributed to agree and
+/// were proven over an operator transport. Shared by every operator act that
+/// records its attribution.
+pub(crate) fn validate_operator(
     principal: &PrincipalRef,
     appearance: &AppearanceSnapshot,
 ) -> Result<(), String> {

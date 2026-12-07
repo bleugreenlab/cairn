@@ -175,6 +175,12 @@ pub enum SecretCategory {
     /// the engine requires of every request reaching it over the network.
     /// Rotating means starting the deployment afresh.
     InferenceDeploymentKey,
+    /// The secret store's recovery code while it is on the operator's screen.
+    /// It unwraps the data key of every copy of the store sealed under it, so
+    /// it is every stored secret at once. Cairn keeps it nowhere; a detection
+    /// means the code reached output while it was shown, and the remedy is
+    /// issuing a new code (which does not revoke backups taken before).
+    RecoveryCode,
 }
 
 impl SecretCategory {
@@ -192,6 +198,7 @@ impl SecretCategory {
             Self::AccountToken => "account-token",
             Self::IngressEndpointSecret => "ingress-endpoint-secret",
             Self::InferenceDeploymentKey => "inference-deployment-key",
+            Self::RecoveryCode => "recovery-code",
         }
     }
 }

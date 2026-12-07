@@ -672,6 +672,10 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     // the slots an operator fills by hand, and kept so a slot reference stays
     // stable.
     keep("secret_slots", IDENTITY),
+    // A handful of rows per year: one per escrow or restore act the operator
+    // performs by hand on the desktop. The record of who could reach every
+    // stored secret, so kept.
+    keep("secret_store_escrow_events", IDENTITY),
     keep("served_api_clients", IDENTITY),
     keep("subscription_periods", IDENTITY),
     keep("github_app", IDENTITY),

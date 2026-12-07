@@ -107,6 +107,7 @@ pub mod prose_scrub;
 pub mod remediation;
 pub mod sanitize;
 pub mod secret_store;
+pub mod secret_store_escrow;
 
 // The registry, the secret material, and the streaming scrubber live in
 // `cairn-common`: the remote executor scrubs its own output against the same

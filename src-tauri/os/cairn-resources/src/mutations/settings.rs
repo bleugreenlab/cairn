@@ -156,6 +156,12 @@ fn validate_settings_keys<'a>(keys: impl Iterator<Item = &'a str>) -> Result<(),
                         .to_string(),
                 )
             }
+            "secretStore" => {
+                return Err(
+                    "secret store escrow and restore are desktop-only; cairn://settings shows only whether they are set up"
+                        .to_string(),
+                )
+            }
             "systemPrompt" | "autoStartJobs" => {
                 return Err(format!("'{key}' is deprecated and not writable"))
             }

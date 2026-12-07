@@ -25,6 +25,14 @@
 //! splicing. A whole-file rollback by a same-user writer is not detected. The
 //! file is safe to copy anywhere the key is not.
 //!
+//! # Backup and recovery
+//!
+//! The file carries its own escrow ([`escrow`]): the data key wrapped under a
+//! recovery code the operator wrote down ([`recovery`]), never stored. Any copy
+//! of the file plus that code is a working store on another machine
+//! ([`restore`]). Whoever holds a code and a copy from its era holds every
+//! secret of that era; issuing a new code does not revoke old copies.
+//!
 //! # Plaintext
 //!
 //! Nothing in this crate's public surface returns a value except
@@ -35,14 +43,18 @@
 
 pub mod custody;
 pub mod lease;
+pub mod recovery;
+pub mod restore;
 
 mod backend;
+mod escrow;
 mod format;
 mod model;
 mod seal;
 mod store;
 
 pub use backend::{BrokerKey, SecretBackend, Unsealed};
+pub use escrow::{EscrowKind, EscrowStatus, IssuedBy, RecoveryCodeStatus};
 pub use model::{
     Family, Locator, MigrationState, Presence, Provenance, Scope, SecretRef, SlotKind, SlotMeta,
     SlotState, SlotValue, SlotWrite, StoreError, Unavailable, Via,
@@ -55,5 +67,7 @@ pub use store::{
 /// The store file's name in a Cairn home.
 pub use cairn_common::auth::SECRET_STORE_FILE;
 
+#[cfg(test)]
+mod restore_tests;
 #[cfg(test)]
 mod tests;

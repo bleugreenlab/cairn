@@ -9,7 +9,9 @@ use rand::RngCore;
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
-const DEK_LEN: usize = 32;
+use crate::escrow::{EscrowKind, IssuedBy};
+
+pub(crate) const DEK_LEN: usize = 32;
 const NONCE_LEN: usize = 24;
 
 /// The data-encryption key: 32 random bytes, the only secret the platform
@@ -34,19 +36,30 @@ impl Dek {
 
     pub(crate) fn from_text(text: &str) -> Option<Self> {
         let decoded = Zeroizing::new(STANDARD.decode(text.trim()).ok()?);
-        if decoded.len() != DEK_LEN {
+        Self::from_bytes(&decoded)
+    }
+
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != DEK_LEN {
             return None;
         }
-        let mut bytes = Zeroizing::new([0u8; DEK_LEN]);
-        bytes.copy_from_slice(&decoded);
-        Some(Self(bytes))
+        let mut key = Zeroizing::new([0u8; DEK_LEN]);
+        key.copy_from_slice(bytes);
+        Some(Self(key))
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8; DEK_LEN] {
+        &self.0
     }
 }
 
-/// The keys derived from one data key, and the non-secret id that names it.
+/// The keys derived from one data key, the key itself (escrow wraps it), and
+/// the non-secret id that names it.
 pub(crate) struct Keys {
+    dek: Dek,
     value: Zeroizing<[u8; 32]>,
     manifest: Zeroizing<[u8; 32]>,
+    escrow_meta: Zeroizing<[u8; 32]>,
     pub key_id: String,
 }
 
@@ -57,18 +70,23 @@ impl Keys {
         hkdf.expand(b"cairn-secret-store/v1/key-id", &mut id)
             .expect("16 bytes is a valid HKDF length");
         let key_id = format!("k_{}", hex::encode(id));
-        let expand = |purpose: &str| {
+        let expand = |info: String| {
             let mut key = Zeroizing::new([0u8; 32]);
-            let info = format!("cairn-secret-store/v1/{purpose}/{key_id}");
             hkdf.expand(info.as_bytes(), key.as_mut())
                 .expect("32 bytes is a valid HKDF length");
             key
         };
         Self {
-            value: expand("value"),
-            manifest: expand("manifest"),
+            dek: dek.clone(),
+            value: expand(format!("cairn-secret-store/v1/value/{key_id}")),
+            manifest: expand(format!("cairn-secret-store/v1/manifest/{key_id}")),
+            escrow_meta: expand(format!("cairn-secret-store/v2/escrow-meta/{key_id}")),
             key_id,
         }
+    }
+
+    pub fn dek(&self) -> &Dek {
+        &self.dek
     }
 
     pub fn seal_value(&self, aad: &[u8], plaintext: &[u8]) -> String {
@@ -87,13 +105,29 @@ impl Keys {
     pub fn manifest_matches(&self, aad: &[u8], tag: &str) -> bool {
         open(&self.manifest, aad, tag).is_some_and(|plaintext| plaintext.is_empty())
     }
+
+    /// Who set up an escrow record, sealed so a copied file names nobody.
+    pub fn seal_issuer(&self, kind: EscrowKind, issued_by: &IssuedBy) -> String {
+        let plaintext = serde_json::to_vec(issued_by).expect("an issuer always serializes");
+        seal(&self.escrow_meta, &self.issuer_aad(kind), &plaintext)
+    }
+
+    pub fn open_issuer(&self, kind: EscrowKind, sealed: &str) -> Option<IssuedBy> {
+        let plaintext = open(&self.escrow_meta, &self.issuer_aad(kind), sealed)?;
+        serde_json::from_slice(&plaintext).ok()
+    }
+
+    fn issuer_aad(&self, kind: EscrowKind) -> Vec<u8> {
+        [self.key_id.as_bytes(), kind.as_str().as_bytes()].concat()
+    }
 }
 
 fn cipher(key: &[u8; 32]) -> XChaCha20Poly1305 {
     XChaCha20Poly1305::new_from_slice(key).expect("a 32-byte key is valid")
 }
 
-fn seal(key: &[u8; 32], aad: &[u8], plaintext: &[u8]) -> String {
+/// Base64 of nonce, ciphertext and tag.
+pub(crate) fn seal(key: &[u8; 32], aad: &[u8], plaintext: &[u8]) -> String {
     let mut nonce = [0u8; NONCE_LEN];
     rand::rngs::OsRng.fill_bytes(&mut nonce);
     let ciphertext = cipher(key)
@@ -111,7 +145,7 @@ fn seal(key: &[u8; 32], aad: &[u8], plaintext: &[u8]) -> String {
     STANDARD.encode(out)
 }
 
-fn open(key: &[u8; 32], aad: &[u8], sealed: &str) -> Option<Zeroizing<Vec<u8>>> {
+pub(crate) fn open(key: &[u8; 32], aad: &[u8], sealed: &str) -> Option<Zeroizing<Vec<u8>>> {
     let bytes = STANDARD.decode(sealed).ok()?;
     if bytes.len() < NONCE_LEN {
         return None;

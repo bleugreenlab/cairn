@@ -206,10 +206,10 @@ fn an_unknown_format_or_version_refuses() {
 
     edit_store_file(
         &path,
-        &text.replace("version: 1", "version: 2\nnewField: true"),
+        &text.replace("version: 2", "version: 3\nnewField: true"),
     );
     let newer = store.lookup(&locator("a", "b")).unwrap_err();
-    assert!(newer.reason().contains("version 2"), "{newer}");
+    assert!(newer.reason().contains("version 3"), "{newer}");
 
     edit_store_file(
         &path,
@@ -430,10 +430,6 @@ fn a_missing_key_beside_an_existing_store_is_lost_and_nothing_is_minted() {
         "no key is minted over an existing store"
     );
     assert_eq!(std::fs::read(store.path()).unwrap(), before);
-    assert!(store
-        .restore_from_escrow()
-        .unwrap_err()
-        .contains("No escrow target"));
 
     let orphan = store.reset_after_key_loss().unwrap();
     assert_eq!(

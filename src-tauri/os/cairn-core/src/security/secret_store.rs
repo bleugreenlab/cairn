@@ -3,14 +3,23 @@
 //! [`start`] opens `<cairn_home>/secrets.sealed` on a thread of its own, so a
 //! keychain that waits on the operator never holds up startup, and registers a
 //! hold source that reports the store's degraded health: a locked or missing
-//! data key, or an unreadable file. Plaintext is reached only through
+//! data key, or an unreadable file. It also reports a store with no recovery
+//! code, which is not degraded but would not survive losing this machine; that
+//! notice opens on first creation and again after any restore or reset that
+//! dropped the code. Plaintext is reached only through
 //! [`super::broker::store`]; this module hands out the backend, never a value.
+//!
+//! Neither hold is released from here. Resetting after a lost key and issuing
+//! a recovery code are desktop acts behind Touch ID
+//! ([`super::secret_store_escrow`]); the notification center's button for
+//! either opens the desktop's own path, and an override that reaches the
+//! runner is refused.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use cairn_secret_store::custody::{KeyCustody, KeyRead};
 use cairn_secret_store::{
-    Dek, HealthKind, HealthRecord, SealedFileStore, SecretBackend, DEFAULT_DEADLINE,
+    Dek, HealthKind, HealthRecord, SealedFileStore, SecretBackend, StoreState, DEFAULT_DEADLINE,
 };
 
 use crate::notifications::{ExpectedRelease, Hold, HoldSource, HOLDS_TABLE, RECENT_WINDOW_SECS};
@@ -19,8 +28,15 @@ use crate::services::EventEmitter;
 const SOURCE: &str = "secret_store_key";
 const HOLD_PREFIX: &str = "secret-store:";
 const RESET_LABEL: &str = "Reset secret store";
+/// The recovery-code notice's hold id. Never a health record's id, which is
+/// a UUID.
+const RECOVERY_HOLD: &str = "secret-store:recovery-code";
+const RECOVERY_LABEL: &str = "Set up a recovery code";
+const DESKTOP_ONLY: &str = "This is done in the Cairn desktop app, which asks for Touch ID: open Settings, then Secret store.";
 
 static STORE: OnceLock<Arc<SealedFileStore>> = OnceLock::new();
+static ANNOUNCER: OnceLock<Arc<dyn EventEmitter>> = OnceLock::new();
+static RECOVERY_NOTICE: Mutex<Option<Notice>> = Mutex::new(None);
 
 /// The opened store, once [`start`] has opened it.
 pub fn backend() -> Option<Arc<dyn SecretBackend>> {
@@ -29,11 +45,27 @@ pub fn backend() -> Option<Arc<dyn SecretBackend>> {
         .map(|store| store.clone() as Arc<dyn SecretBackend>)
 }
 
+/// The opened store itself, for the operator's escrow and restore acts.
+pub(crate) fn sealed() -> Result<Arc<SealedFileStore>, String> {
+    STORE
+        .get()
+        .cloned()
+        .ok_or_else(|| "The secret store has not been opened in this process yet.".to_string())
+}
+
+/// Tell the notification center the store's holds may have changed.
+pub(crate) fn announce_change() {
+    if let Some(emitter) = ANNOUNCER.get() {
+        announce(&**emitter);
+    }
+}
+
 /// Open the store in the background and return its hold source.
 ///
 /// Also installs the broker as the provider-account resolver for the crates
 /// below `cairn-core`.
 pub fn start(emitter: Arc<dyn EventEmitter>) -> Arc<dyn HoldSource> {
+    let _ = ANNOUNCER.set(emitter.clone());
     let announcer = emitter.clone();
     let opened = std::thread::Builder::new()
         .name("secret-store-open".into())
@@ -113,22 +145,78 @@ impl HoldSource for Health {
     }
 
     fn holds(&self, _project_id: &str) -> Vec<Hold> {
-        STORE
-            .get()
-            .and_then(|store| store.health())
-            .and_then(|record| hold_for(&record, chrono::Utc::now().timestamp()))
-            .into_iter()
-            .collect()
+        let Some(store) = STORE.get() else {
+            return Vec::new();
+        };
+        let now = chrono::Utc::now().timestamp();
+        let health = store.health().and_then(|record| hold_for(&record, now));
+        // Only a readable store can say it has no code; a store that cannot
+        // answer shows its health hold instead.
+        let missing_code = match store.state() {
+            StoreState::Ready => store
+                .escrow_status()
+                .ok()
+                .map(|status| status.recovery_code.is_none()),
+            _ => None,
+        };
+        let notice = missing_code.and_then(|missing| {
+            let mut state = RECOVERY_NOTICE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            recovery_notice(&mut state, missing, now)
+        });
+        health.into_iter().chain(notice).collect()
     }
 
-    /// Reset after a lost key. Reached only through `override_operator_hold`,
-    /// which requires the desktop operator's credential.
-    fn override_hold(&self, hold_id: &str) -> Result<(), String> {
-        let store = STORE
-            .get()
-            .ok_or("The secret store has not been opened in this process.")?;
-        reset_for(store, hold_id)
+    /// Both of this source's buttons are desktop acts behind Touch ID; the
+    /// desktop takes them its own way, never through a hold override.
+    fn override_hold(&self, _hold_id: &str) -> Result<(), String> {
+        Err(DESKTOP_ONLY.into())
     }
+}
+
+/// The recovery-code notice's lifecycle: opened when a readable store is
+/// first seen without a code, released when one appears, reported for a
+/// while after release, and opened afresh if the code is dropped again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Notice {
+    opened_at: i64,
+    released_at: Option<i64>,
+}
+
+fn recovery_notice(state: &mut Option<Notice>, missing: bool, now: i64) -> Option<Hold> {
+    let open = state.is_some_and(|notice| notice.released_at.is_none());
+    match (missing, open) {
+        (true, false) => {
+            *state = Some(Notice {
+                opened_at: now,
+                released_at: None,
+            })
+        }
+        (false, true) => {
+            if let Some(notice) = state.as_mut() {
+                notice.released_at = Some(now);
+            }
+        }
+        _ => {}
+    }
+    let notice = state.filter(|notice| {
+        notice
+            .released_at
+            .is_none_or(|at| at >= now - RECENT_WINDOW_SECS)
+    })?;
+    Some(Hold {
+        id: RECOVERY_HOLD.into(),
+        project_id: None,
+        reason: "Your secret store has no recovery code. Set one up so its secrets can be restored if this machine is lost.".into(),
+        expected_release: Some(ExpectedRelease::Text(
+            "After a recovery code is set up in Settings, Secret store".into(),
+        )),
+        override_label: notice.released_at.is_none().then(|| RECOVERY_LABEL.to_string()),
+        source_uri: None,
+        opened_at: notice.opened_at,
+        released_at: notice.released_at,
+    })
 }
 
 fn hold_for(record: &HealthRecord, now: i64) -> Option<Hold> {
@@ -156,21 +244,21 @@ fn hold_for(record: &HealthRecord, now: i64) -> Option<Hold> {
     })
 }
 
-fn reset_for(store: &SealedFileStore, hold_id: &str) -> Result<(), String> {
-    let current = store.health().filter(|record| {
-        record.kind == HealthKind::KeyLost
-            && record.released_at.is_none()
-            && hold_id == format!("{HOLD_PREFIX}{}", record.id)
-    });
-    if current.is_none() {
-        return Err("This hold is not an open lost-key hold of the secret store.".into());
+/// Reset after a lost key, if the store's open health record is one. Answers
+/// where the old store was kept.
+pub(crate) fn reset_after_key_loss(store: &SealedFileStore) -> Result<std::path::PathBuf, String> {
+    let lost = store
+        .health()
+        .is_some_and(|record| record.kind == HealthKind::KeyLost && record.released_at.is_none());
+    if !lost {
+        return Err("The secret store's key is not lost; there is nothing to reset.".into());
     }
     let orphan = store.reset_after_key_loss()?;
     log::warn!(
         "secret store reset after its key was lost; the old store is kept at {}",
         orphan.display()
     );
-    Ok(())
+    Ok(orphan)
 }
 
 #[cfg(test)]
@@ -194,7 +282,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lost_key_is_a_workspace_hold_whose_override_resets_the_store() {
+    fn a_lost_key_is_a_workspace_hold_reset_only_from_the_desktop() {
         let home = tempfile::tempdir().unwrap();
         let store = lost_key_store(home.path());
         let record = store.health().unwrap();
@@ -207,13 +295,49 @@ mod tests {
             hold.reason
         );
 
-        assert!(reset_for(&store, "secret-store:another-hold").is_err());
-        reset_for(&store, &hold.id).unwrap();
+        // A hold override is a runner invoke a signed-in admin can make; reset
+        // is not one.
+        struct Silent;
+        impl EventEmitter for Silent {
+            fn emit(&self, _event: &str, _payload: serde_json::Value) -> Result<(), String> {
+                Ok(())
+            }
+            fn emit_empty(&self, _event: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let health = Health {
+            _emitter: Arc::new(Silent),
+        };
+        assert_eq!(health.override_hold(&hold.id).unwrap_err(), DESKTOP_ONLY);
+        assert_eq!(store.state(), StoreState::KeyLost);
+
+        reset_after_key_loss(&store).unwrap();
         assert_eq!(store.state(), StoreState::Ready);
         let released = hold_for(&store.health().unwrap(), record.opened_at).unwrap();
         assert!(released.released_at.is_some());
         assert_eq!(released.override_label, None, "no reset once resolved");
-        assert!(reset_for(&store, &hold.id).is_err());
+        assert!(reset_after_key_loss(&store).is_err());
+    }
+
+    #[test]
+    fn the_recovery_notice_opens_releases_and_reopens() {
+        let mut state = None;
+        let opened = recovery_notice(&mut state, true, 100).unwrap();
+        assert_eq!(opened.id, RECOVERY_HOLD);
+        assert_eq!(opened.override_label.as_deref(), Some(RECOVERY_LABEL));
+        assert_eq!(
+            recovery_notice(&mut state, true, 150).unwrap().opened_at,
+            100,
+            "stays one notice while open"
+        );
+        let released = recovery_notice(&mut state, false, 200).unwrap();
+        assert_eq!(released.released_at, Some(200));
+        assert_eq!(released.override_label, None);
+        assert!(recovery_notice(&mut state, false, 201 + RECENT_WINDOW_SECS).is_none());
+        let reopened = recovery_notice(&mut state, true, 300 + RECENT_WINDOW_SECS).unwrap();
+        assert_eq!(reopened.opened_at, 300 + RECENT_WINDOW_SECS);
+        assert!(recovery_notice(&mut None, false, 1).is_none());
     }
 
     #[test]

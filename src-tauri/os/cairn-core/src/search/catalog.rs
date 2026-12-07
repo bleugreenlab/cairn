@@ -309,6 +309,7 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             "ingress_endpoints",
             "relay_channel",
             "secret_slots",
+            "secret_store_escrow_events",
             "served_api_clients",
         ],
     ),

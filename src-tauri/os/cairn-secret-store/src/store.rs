@@ -15,7 +15,8 @@
 //! without its key is [`StoreState::KeyLost`]: a new key is never minted over
 //! an existing store, because that would make every sealed value unreadable
 //! while looking healthy. The operator chooses, on the desktop, between
-//! restoring the key from escrow and resetting the store.
+//! restoring from a backup with its recovery code ([`crate::restore`]) and
+//! resetting the store.
 //!
 //! # Freshness across processes
 //!
@@ -31,11 +32,18 @@ use std::time::{Duration, SystemTime};
 
 use crate::backend::{BrokerKey, SecretBackend, Unsealed};
 use crate::custody::{KeyCustody, KeyRead};
+use crate::escrow::{
+    EscrowKind, EscrowRecord, EscrowStatus, IssuedBy, RecoveryCodeRecord, RecoveryCodeStatus,
+};
 use crate::format::{self, GroupRecord, SlotRecord, StoreFile};
 use crate::lease::{acquire_credential_lease, DEFAULT_LEASE_WAIT};
 use crate::model::{
     Family, Locator, MigrationState, Presence, Scope, SecretRef, SlotMeta, SlotState, SlotValue,
     SlotWrite, StoreError, Unavailable,
+};
+use crate::recovery::{RecoveryCode, RecoveryKey};
+use crate::restore::{
+    self, RestoreKind, RestoreOptions, RestoreOutcome, RestoreRefusal, VerifiedBackup,
 };
 use crate::seal::{Dek, Keys};
 use cairn_common::auth::SECRET_STORE_FILE;
@@ -198,10 +206,68 @@ impl SealedFileStore {
         self.shared.write(apply)
     }
 
-    /// Restore the data key from an escrow holder. No holder can be
-    /// configured yet, so this always refuses.
-    pub fn restore_from_escrow(&self) -> Result<(), String> {
-        Err("No escrow target is configured, so the secret store key cannot be restored. Reset the secret store to start empty instead.".into())
+    /// Issue a new recovery code: a fresh random key wraps the data key into
+    /// the file, replacing any earlier code's record, in one write. The code
+    /// is returned once and kept nowhere. An operator act, never an agent's.
+    ///
+    /// `replacing` is the code id the operator saw as current (`None` when they
+    /// saw none), and the write is refused unless that is still the current
+    /// record. Issuance is ordered by it: a request that arrives after a newer
+    /// code was issued (a timed-out invoke the runner still ran) is refused
+    /// rather than replacing a code that is on someone's screen.
+    pub fn issue_recovery_code(
+        &self,
+        issued_by: &IssuedBy,
+        replacing: Option<&str>,
+    ) -> Result<RecoveryCode, StoreError> {
+        self.shared.write(|tx| {
+            let current = tx.recovery_code_id();
+            if current.as_deref() != replacing {
+                return Err(StoreError::Invalid(format!(
+                    "the recovery code changed since this was asked for (it is now {}); refresh and issue again",
+                    current.as_deref().unwrap_or("none")
+                )));
+            }
+            Ok(tx.replace_recovery_code(issued_by))
+        })
+    }
+
+    /// The store file's bytes, for a backup: read under the store lease and
+    /// verified whole with the current key first, so a damaged file is never
+    /// copied anywhere as if it were good.
+    pub fn snapshot_bytes(&self) -> Result<Vec<u8>, Unavailable> {
+        self.shared.snapshot_bytes()
+    }
+
+    /// Where the store's escrow stands. Non-secret.
+    pub fn escrow_status(&self) -> Result<EscrowStatus, Unavailable> {
+        let file = self.shared.snapshot()?;
+        Ok(EscrowStatus {
+            key_id: file.key_id.clone(),
+            epoch: file.epoch,
+            written_at: file.written_at,
+            slots: file.slots.len(),
+            recovery_code: file.escrow.iter().find_map(|record| match record {
+                EscrowRecord::RecoveryCode(record) => Some(RecoveryCodeStatus {
+                    code_id: record.code_id.clone(),
+                    issued_at: record.issued_at,
+                }),
+                _ => None,
+            }),
+        })
+    }
+
+    /// Apply a backup [`restore::open_backup`] verified. See [`crate::restore`]
+    /// for what each case does. Refuses, changing nothing, when this machine
+    /// holds a newer copy under the same key (unless `allow_older`) or a store
+    /// with secrets in it (unless `replace_existing`). An operator act, never
+    /// an agent's.
+    pub fn restore(
+        &self,
+        backup: VerifiedBackup,
+        options: RestoreOptions,
+    ) -> Result<RestoreOutcome, RestoreRefusal> {
+        self.shared.restore(backup, options)
     }
 
     /// After a lost key: move the orphaned store aside (it is kept, as
@@ -236,7 +302,7 @@ impl Shared {
 
     fn key_lost(&self) -> Unavailable {
         Unavailable::new(format!(
-            "the store exists but its data key, {}, is missing, so no stored secret can be read. Restore the key from escrow, or reset the secret store on the desktop to start empty; the old file is kept beside it.",
+            "the store exists but its data key, {}, is missing, so no stored secret can be read. Restore it with your recovery code in the desktop's Secret store settings, or reset the secret store there to start empty; the old file is kept beside it.",
             self.custody.describe()
         ))
     }
@@ -370,6 +436,7 @@ impl Shared {
         };
         let keys = Arc::new(Keys::derive(&dek));
         let mut empty = StoreFile::empty(&keys.key_id);
+        empty.written_at = Some(now());
         empty.manifest = keys.manifest_tag(&format::manifest_aad(&empty));
         if let Err(error) = self.publish(&empty) {
             return Outcome::Locked(format!("the empty store could not be written: {error}"));
@@ -530,13 +597,14 @@ impl Shared {
         handle
             .read_to_string(&mut text)
             .map_err(|error| self.corrupt(&format!("it cannot be read ({error})")))?;
-        let file = format::parse(&text).map_err(|detail| self.corrupt(&detail))?;
+        let mut file = format::parse(&text).map_err(|detail| self.corrupt(&detail))?;
         if file.key_id != keys.key_id {
             return Err(self.corrupt("it was sealed under a different data key"));
         }
         if !keys.manifest_matches(&format::manifest_aad(&file), &file.manifest) {
             return Err(self.corrupt("its integrity manifest does not match its contents"));
         }
+        format::upgrade(&mut file);
         let file = Arc::new(file);
         *lock(&self.cache) = Some(Cached {
             stamp,
@@ -563,10 +631,211 @@ impl Shared {
         if tx.changed {
             let mut file = tx.file;
             file.epoch += 1;
+            file.written_at = Some(now());
             file.manifest = keys.manifest_tag(&format::manifest_aad(&file));
             self.publish(&file).map_err(StoreError::Write)?;
         }
         Ok(out)
+    }
+
+    fn snapshot_bytes(self: &Arc<Self>) -> Result<Vec<u8>, Unavailable> {
+        let keys = self.keys()?;
+        let _lease = acquire_credential_lease(&self.home, LEASE_SCOPE, DEFAULT_LEASE_WAIT)
+            .map_err(|error| Unavailable::new(error.to_string()))?;
+        // The link and regular-file checks, and the health record, are
+        // `read_file`'s; the bytes copied are then checked on their own.
+        self.read_file(&keys)?;
+        let bytes = match std::fs::read(self.path()) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Unavailable::new(
+                    "the secret store has not been written yet, so there is nothing to back up",
+                ))
+            }
+            Err(error) => return Err(self.corrupt(&format!("it cannot be read ({error})"))),
+        };
+        let text = std::str::from_utf8(&bytes).map_err(|_| self.corrupt("it is not text"))?;
+        let file = format::parse(text).map_err(|detail| self.corrupt(&detail))?;
+        restore::verify(&keys, &file).map_err(|detail| self.corrupt(&detail))?;
+        Ok(bytes)
+    }
+
+    fn restore(
+        self: &Arc<Self>,
+        backup: VerifiedBackup,
+        options: RestoreOptions,
+    ) -> Result<RestoreOutcome, RestoreRefusal> {
+        let local_keys = match self.keys() {
+            Ok(keys) => Some(keys),
+            Err(error) => match lock(&self.inner).phase {
+                Phase::KeyLost => None,
+                _ => return Err(RestoreRefusal::Unavailable(error.reason().to_string())),
+            },
+        };
+        // The key's lock, then the home's, as minting takes them: nothing
+        // mints, writes or resets underneath a restore.
+        let _mint = self.mint_lease().map_err(RestoreRefusal::Unavailable)?;
+        let _lease = acquire_credential_lease(&self.home, LEASE_SCOPE, DEFAULT_LEASE_WAIT)
+            .map_err(|error| RestoreRefusal::Unavailable(error.to_string()))?;
+        if local_keys.is_none() && !matches!(self.custody.load(), KeyRead::Absent) {
+            return Err(RestoreRefusal::Unavailable(
+                "the data key's holder is no longer empty; restart Cairn and try again".into(),
+            ));
+        }
+        let local = self.local_file(local_keys.as_deref())?;
+        let same_key_local = local
+            .metadata
+            .as_ref()
+            .filter(|meta| meta.key_id == backup.file.key_id);
+        if let Some(meta) = same_key_local {
+            if meta.epoch > backup.file.epoch && !options.allow_older {
+                return Err(RestoreRefusal::Stale {
+                    this_epoch: backup.file.epoch,
+                    newer_epoch: meta.epoch,
+                    newer: "the secret store on this machine".into(),
+                });
+            }
+            // The lost key, for the very file on disk: install it and keep
+            // the file as it is. No value moves, so no generation does.
+            if local_keys.is_none()
+                && meta.epoch == backup.file.epoch
+                && restore::verify(&backup.keys, meta).is_ok()
+            {
+                let slots = meta.slots.len();
+                let recovery_code_kept = meta
+                    .escrow
+                    .iter()
+                    .any(|record| record.kind() == EscrowKind::RecoveryCode);
+                let keys = self.install_key(&backup)?;
+                *lock(&self.cache) = None;
+                self.become_ready(keys);
+                return Ok(RestoreOutcome {
+                    kind: RestoreKind::KeyInstalled,
+                    slots,
+                    recovery_code_kept,
+                    replaced: None,
+                    backup_epoch: backup.file.epoch,
+                    epoch: meta.epoch,
+                    recorded_in_backup: backup.recorded_in_backup().clone(),
+                });
+            }
+        }
+        let local_slots = local.metadata.as_ref().map(|meta| meta.slots.len());
+        let holds_secrets = local.exists && local_slots != Some(0);
+        if holds_secrets && !options.replace_existing {
+            return Err(RestoreRefusal::WouldReplace { count: local_slots });
+        }
+        let under_backup_key = local_keys.is_none();
+        let target = match &local_keys {
+            Some(keys) => keys.clone(),
+            None => Arc::new(Keys::derive(backup.keys.dek())),
+        };
+        let file = restore::rebuild(
+            &backup,
+            &target,
+            local.metadata.as_ref(),
+            local.verified,
+            &options.grant_generations,
+            now(),
+        )?;
+        // A file this key cannot read is always kept, even an empty one.
+        let replaced = if holds_secrets || (local.exists && under_backup_key) {
+            let aside = self
+                .home
+                .join(format!("{SECRET_STORE_FILE}.replaced-{}", now()));
+            std::fs::rename(self.path(), &aside).map_err(|error| {
+                RestoreRefusal::Write(format!("cannot move the current store aside: {error}"))
+            })?;
+            Some(aside)
+        } else {
+            None
+        };
+        self.publish(&file).map_err(RestoreRefusal::Write)?;
+        // Written before the key is installed: a crash between the two
+        // leaves a lost key beside a file the same code still opens.
+        let keys = if under_backup_key {
+            self.install_key(&backup)?
+        } else {
+            target
+        };
+        self.become_ready(keys);
+        Ok(RestoreOutcome {
+            kind: RestoreKind::Resealed { under_backup_key },
+            slots: file.slots.len(),
+            recovery_code_kept: file
+                .escrow
+                .iter()
+                .any(|record| record.kind() == EscrowKind::RecoveryCode),
+            replaced,
+            backup_epoch: backup.file.epoch,
+            epoch: file.epoch,
+            recorded_in_backup: backup.recorded_in_backup().clone(),
+        })
+    }
+
+    /// What is at the store path, read without trusting it: its cleartext
+    /// metadata (unauthenticated unless `verified`), for counting, staleness
+    /// and high-water marks.
+    fn local_file(&self, keys: Option<&Keys>) -> Result<LocalFile, RestoreRefusal> {
+        match std::fs::symlink_metadata(self.path()) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(LocalFile {
+                    exists: false,
+                    metadata: None,
+                    verified: false,
+                })
+            }
+            Err(error) => {
+                return Err(RestoreRefusal::Unavailable(format!(
+                    "the store file cannot be inspected: {error}"
+                )))
+            }
+            Ok(meta) if !meta.file_type().is_file() => {
+                return Err(RestoreRefusal::Unavailable(format!(
+                    "{} is not a regular file; move it aside and try again",
+                    self.path().display()
+                )))
+            }
+            Ok(_) => {}
+        }
+        let metadata = std::fs::read_to_string(self.path())
+            .ok()
+            .and_then(|text| format::parse(&text).ok());
+        let verified = match (&metadata, keys) {
+            (Some(file), Some(keys)) => restore::verify(keys, file).is_ok(),
+            _ => false,
+        };
+        Ok(LocalFile {
+            exists: true,
+            metadata,
+            verified,
+        })
+    }
+
+    /// Put the backup's key into the empty holder (the caller holds the mint
+    /// lease and saw it empty) and read it back.
+    fn install_key(&self, backup: &VerifiedBackup) -> Result<Arc<Keys>, RestoreRefusal> {
+        self.custody.create(backup.keys.dek()).map_err(|error| {
+            RestoreRefusal::Unavailable(format!(
+                "the backup's data key could not be stored: {error}. Restore again with the same code to finish."
+            ))
+        })?;
+        match self.custody.load() {
+            KeyRead::Present(dek) if Keys::derive(&dek).key_id == backup.file.key_id => {
+                Ok(Arc::new(Keys::derive(&dek)))
+            }
+            _ => Err(RestoreRefusal::Unavailable(
+                "the backup's data key did not persist in its holder".into(),
+            )),
+        }
+    }
+
+    fn become_ready(&self, keys: Arc<Keys>) {
+        let mut inner = lock(&self.inner);
+        inner.phase = Phase::Ready(keys);
+        let changed = self.set_health(&mut inner, None);
+        drop(inner);
+        self.notify(changed);
     }
 
     /// Replace the store file whole: a private temp file beside it, synced,
@@ -612,6 +881,12 @@ fn restrict(file: &std::fs::File) -> Result<(), String> {
 #[cfg(not(unix))]
 fn restrict(_file: &std::fs::File) -> Result<(), String> {
     Ok(())
+}
+
+struct LocalFile {
+    exists: bool,
+    metadata: Option<StoreFile>,
+    verified: bool,
 }
 
 fn stamp_of(meta: &std::fs::Metadata) -> Stamp {
@@ -736,6 +1011,7 @@ impl Transaction<'_> {
 
     fn place(&mut self, record: SlotRecord) -> SlotMeta {
         let meta = record.meta();
+        self.file.raise_high_water(&record);
         match self.position(&meta.locator) {
             Some(index) => self.file.slots[index] = record,
             None => self.file.slots.push(record),
@@ -775,6 +1051,33 @@ impl Transaction<'_> {
                 1
             }
         }
+    }
+
+    /// Wrap the data key under a fresh recovery code, replacing the earlier
+    /// code's record. Crate-private: only [`SealedFileStore::issue_recovery_code`]
+    /// reaches it.
+    /// The current recovery code's id, if the store has one.
+    pub fn recovery_code_id(&self) -> Option<String> {
+        self.file.escrow.iter().find_map(|record| match record {
+            EscrowRecord::RecoveryCode(record) => Some(record.code_id.clone()),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn replace_recovery_code(&mut self, issued_by: &IssuedBy) -> RecoveryCode {
+        let key = RecoveryKey::generate();
+        let record = RecoveryCodeRecord {
+            code_id: key.code_id(),
+            wrapped: key.wrap(self.keys.dek(), &self.keys.key_id),
+            issued_at: now(),
+            issued_by_sealed: self.keys.seal_issuer(EscrowKind::RecoveryCode, issued_by),
+        };
+        self.file
+            .escrow
+            .retain(|existing| existing.kind() != EscrowKind::RecoveryCode);
+        self.file.escrow.push(EscrowRecord::RecoveryCode(record));
+        self.changed = true;
+        RecoveryCode::of(&key)
     }
 
     pub fn set_migration(&mut self, family: &str, state: MigrationState) {

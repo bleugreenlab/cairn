@@ -186,6 +186,16 @@ pub const AUDITED_TRIGGERS: &[AuditedTrigger] = &[
     ),
     trigger("authorization_events_no_update", "authorization_events", IMMUTABLE),
     trigger("authorization_events_no_delete", "authorization_events", IMMUTABLE),
+    trigger(
+        "secret_store_escrow_events_no_update",
+        "secret_store_escrow_events",
+        IMMUTABLE,
+    ),
+    trigger(
+        "secret_store_escrow_events_no_delete",
+        "secret_store_escrow_events",
+        IMMUTABLE,
+    ),
     trigger("request_attempt_members_no_update", "request_attempt_members", IMMUTABLE),
     trigger("request_attempt_members_no_delete", "request_attempt_members", IMMUTABLE),
     trigger("request_attempt_inputs_immutable", "request_attempts", ROW_CHECK),

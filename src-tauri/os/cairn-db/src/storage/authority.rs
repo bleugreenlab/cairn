@@ -312,6 +312,38 @@ pub async fn get_grant(db: &LocalDb, id: &str) -> DbResult<Option<AuthorityGrant
     .await
 }
 
+/// The highest generation any grant binds for each secret slot, by slot ref:
+/// every grant, live or spent, since a restore must land above all of them.
+pub async fn slot_grant_generations(
+    db: &LocalDb,
+    workspace_id: &str,
+) -> DbResult<std::collections::BTreeMap<String, u64>> {
+    use cairn_common::authorization::{AuthorityConstraint, AuthorityPlace};
+    let grants = db
+        .query_all(
+            format!(
+                "SELECT {GRANT_COLUMNS} FROM authority_grants \
+                 WHERE workspace_id=?1 AND place_kind='secret_slot'"
+            ),
+            (workspace_id.to_string(),),
+            grant_from_row,
+        )
+        .await?;
+    let mut highest = std::collections::BTreeMap::new();
+    for grant in grants {
+        let AuthorityPlace::SecretSlot { slot_ref, .. } = &grant.scope.place else {
+            continue;
+        };
+        for constraint in &grant.constraints.constraints {
+            if let AuthorityConstraint::SlotBinding { generation, .. } = constraint {
+                let seen = highest.entry(slot_ref.clone()).or_insert(0);
+                *seen = (*seen).max(*generation);
+            }
+        }
+    }
+    Ok(highest)
+}
+
 /// Every grant in a workspace, newest first.
 pub async fn list_grants(
     db: &LocalDb,

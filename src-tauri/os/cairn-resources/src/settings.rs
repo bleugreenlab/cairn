@@ -365,12 +365,93 @@ pub(super) async fn read_settings(orch: &Orchestrator) -> String {
     }
     out.push('\n');
 
+    out.push_str(&secret_store_section(
+        &cairn_core::security::secret_store_escrow::summary(),
+    ));
+
+    out
+}
+
+fn when(at: Option<i64>) -> String {
+    at.and_then(|at| chrono::DateTime::from_timestamp(at, 0))
+        .map_or("never".into(), |at| {
+            at.format("%Y-%m-%d %H:%M UTC").to_string()
+        })
+}
+
+/// What agents may know of the secret store's escrow: whether each kind is
+/// set up and when. No code id, address or path; escrow and restore are
+/// desktop acts.
+fn secret_store_section(
+    summary: &cairn_core::security::secret_store_escrow::EscrowSummary,
+) -> String {
+    let mut out = String::from("## Secret store (read-only)\n\n");
+    out.push_str(&format!("- state: {}\n", summary.state));
+    out.push_str(&format!(
+        "- recovery code: {}\n",
+        if summary.recovery_code.issued {
+            format!("issued {}", when(summary.recovery_code.issued_at))
+        } else {
+            "not set up".into()
+        }
+    ));
+    out.push_str(&format!(
+        "- OpenBao escrow: {}\n",
+        if summary.openbao.configured {
+            format!(
+                "configured, last verified {}",
+                when(summary.openbao.last_verified_at)
+            )
+        } else {
+            "not configured".into()
+        }
+    ));
+    out.push_str(&format!(
+        "- backup: {}\n",
+        if summary.backup.configured {
+            format!(
+                "configured, last success {}, last failure {}",
+                when(summary.backup.last_success_at),
+                when(summary.backup.last_failure_at)
+            )
+        } else {
+            "not configured".into()
+        }
+    ));
+    out.push_str("- escrow and restore are desktop-only, behind Touch ID\n\n");
     out
 }
 
 #[cfg(test)]
 mod tests {
     use cairn_core::models::UpdateSettings;
+
+    #[test]
+    fn the_secret_store_section_says_only_whether_and_when() {
+        use cairn_core::security::secret_store_escrow::*;
+        let text = super::secret_store_section(&EscrowSummary {
+            state: "ready",
+            recovery_code: RecoveryCodeSummary {
+                issued: true,
+                issued_at: Some(1_764_979_200),
+            },
+            openbao: OpenbaoSummary {
+                configured: false,
+                last_verified_at: None,
+            },
+            backup: BackupSummary {
+                configured: false,
+                last_success_at: None,
+                last_failure_at: None,
+            },
+        });
+        assert!(
+            text.contains("- recovery code: issued 2025-12-06 00:00 UTC"),
+            "{text}"
+        );
+        assert!(text.contains("- OpenBao escrow: not configured"), "{text}");
+        assert!(!text.contains("R-"), "no code id: {text}");
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn every_model_default_renders_set_or_as_what_unset_means() {

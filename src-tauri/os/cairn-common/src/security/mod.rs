@@ -20,6 +20,7 @@
 
 pub mod registry;
 pub mod secret;
+pub mod shown;
 pub mod stream;
 
 pub use registry::{

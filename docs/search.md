@@ -221,6 +221,12 @@ scope; selecting Inference opens the installation's settings even when a real
 project is focused. Destinations without a lossless workspace conversion do not
 advertise placement.
 
+The palette also takes **commands** (`NavigationCommand`): things it does rather
+than places it goes, such as **Add project**. The app passes them in; each is
+ranked as a local destination by its label and aliases, has no route or
+placement, and running one closes the palette without restoring focus, since
+whatever the command opens takes it.
+
 Local place and project-name filtering runs immediately. Bounded metadata reads
 and debounced content searches query this runner across its authorized projects.
 Destination matches always precede content matches, regardless of backend score.

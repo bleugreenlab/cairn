@@ -630,6 +630,13 @@ mod tests {
             // payload, a log line or a spawn environment. It runs in the
             // desktop process, outside every agent process tree.
             "src-tauri/src/commands/secret_slot.rs",
+            // The secret store's escrow and restore acts (Settings -> Secret
+            // store): the same shape as `secret_slot.rs`. Each forwards through
+            // `invoke_as_operator` after Touch ID, so the credential is only in
+            // the operator header, never in the webview's arguments, the
+            // returned payload (a recovery code, a status, a restore report),
+            // a log line or a spawn environment. Desktop process only.
+            "src-tauri/src/commands/secret_store.rs",
             // Served-API client revocation (Settings -> Served API): the same
             // shape as `grants.rs`. Routed through `operator_target` with no
             // peer, it names only `invoke_as_operator`, forwards the client id

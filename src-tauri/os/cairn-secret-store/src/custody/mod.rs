@@ -60,17 +60,12 @@ impl std::fmt::Debug for KeyRead {
     }
 }
 
-/// A second holder a copy of the data key can be escrowed to.
-///
-/// None exists yet, so this has no values and the escrow methods below cannot
-/// be reached; the seam is here so a target (an OpenBao key, a printed
-/// recovery code) can be added without changing the store's layout.
-pub enum EscrowTarget {}
-
 /// Holds the data key.
 ///
-/// Escrow export and restore are operator acts, reachable only from the
-/// desktop, never from an agent's tool call.
+/// Escrow never goes through the holder: a recovery code or an OpenBao key
+/// wraps the data key into the store file itself (`crate::escrow`), and a
+/// restore installs a recovered key with [`Self::create`] into an empty
+/// holder, the same call that stores a newly minted one.
 pub trait KeyCustody: Send + Sync {
     /// Names the holder for the operator ("the login keychain item ...").
     fn describe(&self) -> String;
@@ -91,14 +86,6 @@ pub trait KeyCustody: Send + Sync {
     /// the first's store. The lock lives with the key's identity instead,
     /// outside every home.
     fn mint_lock(&self) -> Result<(std::path::PathBuf, String), String>;
-
-    fn export_escrow(&self, target: &EscrowTarget) -> Result<(), String> {
-        match *target {}
-    }
-
-    fn restore_escrow(&self, target: &EscrowTarget) -> Result<Dek, String> {
-        match *target {}
-    }
 }
 
 /// This platform's custody for one mode (`dev`, `prod`).

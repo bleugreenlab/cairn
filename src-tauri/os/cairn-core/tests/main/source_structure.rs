@@ -684,6 +684,77 @@ fn the_secret_store_is_never_written_from_tool_dispatch() {
     }
 }
 
+/// The secret store's escrow and restore acts are the desktop operator's.
+///
+/// Issuing a recovery code, restoring, resetting after a lost key and copying
+/// the store's bytes are named only by the store's crate, the core module that
+/// journals them, and the runner module that gates them on the desktop
+/// operator credential. Nothing an agent's tool call, a resource mutation or a
+/// signed-in admin's invoke reaches can name them.
+#[test]
+fn secret_store_escrow_is_reached_only_from_the_desktop_operator_path() {
+    const HOMES: &[&str] = &[
+        "cairn-secret-store/src/",
+        "cairn-core/src/security/secret_store.rs",
+        "cairn-core/src/security/secret_store_escrow.rs",
+        "cairn-transport/src/routes/invoke/sync_commands/secret_store.rs",
+        // The desktop's Touch ID half, which forwards to the runner's.
+        "src-tauri/src/commands/secret_store.rs",
+    ];
+    let files = workspace_rust_files();
+    for needle in [
+        "issue_recovery_code(",
+        "dismiss_recovery_code(",
+        "snapshot_bytes(",
+        "reset_after_key_loss(",
+        "open_backup(",
+        "escrow::restore(",
+        "escrow::reset(",
+    ] {
+        let sites = sites_of(&files, needle);
+        let outside: Vec<_> = sites
+            .iter()
+            .filter(|site| !HOMES.iter().any(|home| site.contains(home)))
+            .collect();
+        assert!(
+            outside.is_empty(),
+            "{needle} is a desktop operator act, named only in its homes: {outside:?}"
+        );
+        assert!(
+            !sites.is_empty(),
+            "{needle} no longer appears; update this test"
+        );
+    }
+
+    let gate = files
+        .iter()
+        .find(|(path, _)| {
+            path.to_string_lossy()
+                .ends_with("cairn-transport/src/routes/invoke/sync_commands/secret_store.rs")
+        })
+        .map(|(_, source)| source.clone())
+        .expect("the runner's secret store commands moved; update this test");
+    let body = gate
+        .split("pub(super) async fn handle(")
+        .nth(1)
+        .and_then(|rest| rest.split("#[cfg(test)]").next())
+        .expect("the handler is where it was");
+    let arms: Vec<&str> = body.split("\n        \"secret_store_").skip(1).collect();
+    assert_eq!(arms.len(), 5, "one arm per command");
+    for arm in arms {
+        let name = arm.split('"').next().unwrap_or_default();
+        let first_act = arm
+            .lines()
+            .skip(1)
+            .find(|line| !line.trim().starts_with("const "))
+            .unwrap_or_default();
+        assert!(
+            first_act.contains("desktop_operator(identity"),
+            "secret_store_{name} must refuse all but the desktop operator before anything else"
+        );
+    }
+}
+
 /// The GitHub App's private key is signed with in exactly one place.
 ///
 /// This is the structural half of "provider operations are broker-performed".
