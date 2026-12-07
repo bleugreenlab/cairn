@@ -1681,10 +1681,15 @@ export default function Board() {
 /// A page that probes the OS directly, past the host's lockdown: bun's own
 /// module reads a file, connects over TCP and over a unix socket, and spawns a
 /// process. It renders what each attempt got as one JSON line.
+///
+/// The probes run at the module's top level, after `delay_ms`, so they finish
+/// before the component exists: the host awaits the entry's import before it
+/// renders. Probes started from an effect would register no pending work, and
+/// the renderer could settle on a tree that has no result yet.
 #[cfg(unix)]
-fn os_probe_page(canary: &Path, port: u16, socket: &str, bun: &Path) -> String {
+fn os_probe_page(canary: &Path, port: u16, socket: &str, bun: &Path, delay_ms: u64) -> String {
     format!(
-        r#"import {{ html, Page, Text, useEffect, useState }} from "@cairn/page-kit";
+        r#"import {{ html, Page, Text }} from "@cairn/page-kit";
 const B = import.meta.require("bun");
 const attempts = {{}};
 const refused = (error) => "refused: " + ((error && error.code) || String(error));
@@ -1695,6 +1700,7 @@ function connect(options) {{
   }});
 }}
 async function probe() {{
+  await new Promise((resolve) => setTimeout(resolve, {delay_ms}));
   try {{ attempts.read = await B.file({canary:?}).text(); }} catch (error) {{ attempts.read = refused(error); }}
   attempts.tcp = await connect({{ hostname: "127.0.0.1", port: {port} }});
   attempts.unix = await connect({{ unix: {socket:?} }});
@@ -1704,10 +1710,9 @@ async function probe() {{
   }} catch (error) {{ attempts.spawn = refused(error); }}
   console.error("probe " + JSON.stringify(attempts));
 }}
+await probe();
 export default function Probe() {{
-  const [done, setDone] = useState(false);
-  useEffect(() => {{ probe().then(() => setDone(true)); }}, []);
-  return html`<${{Page}} title="Probe"><${{Text}}>${{done ? JSON.stringify(attempts) : "probing"}}<//><//>`;
+  return html`<${{Page}} title="Probe"><${{Text}}>${{JSON.stringify(attempts)}}<//><//>`;
 }}
 "#
     )
@@ -1719,7 +1724,9 @@ fn probe_attempts(markdown: &str) -> Value {
     let line = markdown
         .lines()
         .find(|line| line.trim_start().starts_with("{\"read\""))
-        .unwrap_or_else(|| panic!("no probe line in:\n{markdown}"));
+        .unwrap_or_else(|| {
+            panic!("the probe page rendered no probe result; its probes never completed or the page failed:\n{markdown}")
+        });
     serde_json::from_str(line.trim()).unwrap_or_else(|error| panic!("{error}: {line}"))
 }
 
@@ -1835,7 +1842,7 @@ async fn a_rendered_page_cannot_reach_the_network_or_read_outside_its_allow_list
     let bun = std::path::PathBuf::from(cairn_core::internal::env::resolve_sidecar("bun"))
         .canonicalize()
         .unwrap();
-    let files = json!({ "index.js": os_probe_page(&canary, port, &socket, &bun) });
+    let files = json!({ "index.js": os_probe_page(&canary, port, &socket, &bun, 0) });
     tcp.set_nonblocking(true).unwrap();
     _unix.set_nonblocking(true).unwrap();
     let tcp_connections = || pending_connections(|| tcp.accept());
@@ -1856,6 +1863,21 @@ async fn a_rendered_page_cannot_reach_the_network_or_read_outside_its_allow_list
     assert!(
         unix_connections() >= 1,
         "the control's unix connect reached the listener"
+    );
+
+    // Probes held back ten times past the renderer's quiet window still render
+    // their result, so the render waits on the probes rather than on time.
+    let delayed = json!({ "index.js": os_probe_page(&canary, port, &socket, &bun, 500) });
+    let started = std::time::Instant::now();
+    let late = probe_attempts(&render_unconfined(delayed).await);
+    eprintln!("delayed control rendered in {:?}", started.elapsed());
+    assert_eq!(
+        late, control,
+        "the delayed probes rendered what the control did"
+    );
+    assert!(
+        tcp_connections() >= 1 && unix_connections() >= 1,
+        "the delayed control's connects reached both listeners"
     );
 
     let started = std::time::Instant::now();
