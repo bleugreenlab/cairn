@@ -7347,6 +7347,15 @@ pub struct LearnedResourceEstimate {
 /// can name the same address; no frame, field or variant changes, and an
 /// older peer binds and reads the same addresses.
 ///
+/// cairn/8481 does not move the number. The runner now ranks waiting work by
+/// a runner-local seat ahead of `queue_rank`: a main-cadence lane yields to
+/// branch review until its freshness ceiling, and a manual check request
+/// waits behind both and gives up a headroom hold where higher-ranked work
+/// waits (tenet 1502). The seat never crosses the wire, `CellPriority` is
+/// untouched, and the runner sends `ReleaseHeadroom` and reserve offers it
+/// already sends; an older executor judges each offer and passes each hold
+/// by the same rule as before.
+///
 /// cairn/8424 does not move the number. A compile held behind a lane that
 /// runs alone is now described by its hold alone, both in a runner's
 /// placement diagnostic and in `describe_memory_short`, whenever the memory

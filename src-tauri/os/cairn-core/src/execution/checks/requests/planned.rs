@@ -62,7 +62,7 @@ impl Snapshot {
     }
     fn capture(request: &PlannedCheckRequest, phase: WriteLanePhase) -> Result<Self, String> {
         if request.on_complete.is_some()
-            || request.purpose.is_some()
+            || request.seat != crate::fleet::seat::CheckSeat::Ordinary
             || request.publication.is_some()
         {
             return Err(
@@ -138,7 +138,7 @@ impl Snapshot {
             run_context: self.run_context.clone(),
             status_board: None,
             on_complete: None,
-            purpose: None,
+            seat: crate::fleet::seat::CheckSeat::Ordinary,
             publication: None,
         }
     }

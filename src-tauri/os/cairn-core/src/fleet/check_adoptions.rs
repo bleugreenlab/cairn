@@ -2252,7 +2252,7 @@ mod tests {
                         admission_kind: CellAdmissionKind::Command,
                         interactive: false,
                         execution_residency: None,
-                        standing: false,
+                        seat: crate::fleet::seat::Seat::Ordinary,
                     },
                     unix_time_ms(),
                 )
@@ -2453,6 +2453,7 @@ mod tests {
                             waiter: a_tx,
                             priority: CellPriority::ReviewCheck,
                             requesting_job_id: None,
+                            seat: crate::fleet::seat::Seat::Ordinary,
                         },
                     ),
                     (
@@ -2461,6 +2462,7 @@ mod tests {
                             waiter: b_tx,
                             priority: CellPriority::ReviewCheck,
                             requesting_job_id: None,
+                            seat: crate::fleet::seat::Seat::Ordinary,
                         },
                     ),
                 ]),
@@ -3126,7 +3128,14 @@ mod tests {
         let caller = cairn_common::task::spawn(async move {
             let delivery = submitting
                 .fleet
-                .submit_pure_verdict_check(&submitting, request, item, None, None, None)
+                .submit_pure_verdict_check(
+                    &submitting,
+                    request,
+                    item,
+                    None,
+                    None,
+                    crate::fleet::seat::CheckSeat::Ordinary,
+                )
                 .await;
             let outcomes = format!("{:?}", delivery.as_ref().map(|delivery| &delivery.outcome));
             let _ = delivered.send(outcomes.clone());
@@ -3247,7 +3256,14 @@ mod tests {
             let task = cairn_common::task::spawn(async move {
                 joining
                     .fleet
-                    .submit_pure_verdict_check(&joining, request, follower_item, None, None, None)
+                    .submit_pure_verdict_check(
+                        &joining,
+                        request,
+                        follower_item,
+                        None,
+                        None,
+                        crate::fleet::seat::CheckSeat::Ordinary,
+                    )
                     .await
             });
             tokio::time::timeout(Duration::from_secs(10), async {

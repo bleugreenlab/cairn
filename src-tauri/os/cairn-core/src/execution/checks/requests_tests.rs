@@ -869,7 +869,7 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer)
                 run_context: None,
                 status_board: None,
                 on_complete: None,
-                purpose: None,
+                seat: crate::fleet::seat::CheckSeat::Ordinary,
                 publication: None,
             };
             file_check_request(

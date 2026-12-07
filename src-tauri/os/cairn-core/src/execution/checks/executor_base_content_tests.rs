@@ -104,7 +104,7 @@ fn manual_check_wire(
         mutation_policy: MutationPolicy::PureVerdict,
         status_board: None,
         on_group_complete: None,
-        purpose: None,
+        seat: crate::fleet::seat::CheckSeat::Ordinary,
         publication: None,
     };
     crate::execution::wire::build_check_batch_wire(

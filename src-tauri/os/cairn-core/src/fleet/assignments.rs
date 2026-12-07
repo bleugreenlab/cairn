@@ -25,6 +25,7 @@
 //! takes the queue's lock while holding `placing`.
 
 use super::dispatcher::{Assignment, Candidate, Dispatcher, Effects, HardKey, Waiting};
+use super::seat::Seat;
 use super::selection::{
     candidate_warmth, entry_process_capacity, executor_bound_rejection, hard_process_refusal,
     model_room_rejection, peer_protocol_rejection, placement_readings, policy_evidence,
@@ -92,6 +93,10 @@ pub(super) struct Placing {
     /// The rows of entries the deadline task is about to expire, worked out
     /// while they were still waiting, handed over with the expiry.
     expiring: HashMap<String, Vec<PlacementRejection>>,
+    /// Stamps each seat read under this lock, in the order they were read,
+    /// so the queue's copy, published after the lock is dropped, never takes
+    /// an older read over a newer one ([`queue::ExecutionQueue::set_seat`]).
+    seat_reads: u64,
     #[cfg(any(test, feature = "test-utils"))]
     candidate_capture: Option<Arc<Mutex<Vec<String>>>>,
     /// Test-only: run once inside `figure`, after it has read the connection
@@ -967,6 +972,62 @@ impl Drop for JoinedDispatcher {
 }
 
 impl Fleet {
+    /// The seat the request queued as `identity` waits in (tenet 1502): that
+    /// of every check request the execution it leads answers, together
+    /// ([`Seat::of_all`]). Work that leads no coalesced execution is ordinary.
+    pub(super) fn seat_of(&self, identity: &RequestIdentity) -> Seat {
+        self.in_flight
+            .lock()
+            .unwrap()
+            .leader_seat(identity)
+            .unwrap_or(Seat::Ordinary)
+    }
+
+    /// Another request joined the execution `leader` leads: it waits in the
+    /// seat of all its requests from now. An entry not yet in the dispatcher
+    /// reads its seat as it joins ([`Self::join_dispatcher`]).
+    ///
+    /// The seat is read under the placement lock, as the join reads it, so
+    /// reads are applied in the order they were made: two joins racing each
+    /// other, or a join racing the entry's own enqueue, cannot install an
+    /// older combination over a newer one.
+    pub(super) fn reseat_leader(&self, leader: &RequestIdentity) {
+        let Some(entry_id) = self
+            .queue
+            .with_entry_by_identity(leader, |entry| entry.id.clone())
+        else {
+            return;
+        };
+        let connections = self.lock_connections();
+        let mut placing = self.lock_placing();
+        if !placing.core.contains(&entry_id) {
+            return;
+        }
+        let seat = self.seat_of(leader);
+        placing.seat_reads += 1;
+        let read = placing.seat_reads;
+        if let (
+            Seat::Cadence {
+                standing_from_unix_ms,
+                ..
+            },
+            Some(pending),
+        ) = (seat, placing.pending.get_mut(&entry_id))
+        {
+            if !pending.interactive {
+                pending.reserve_from_unix_ms = pending
+                    .reserve_from_unix_ms
+                    .min(standing_from_unix_ms.max(unix_time_ms()));
+            }
+        }
+        self.dispatch_locked(&connections, &mut placing, |core, mut admit, now| {
+            core.set_seat(&entry_id, seat, now, &mut admit)
+        });
+        drop(placing);
+        drop(connections);
+        self.queue.set_seat(leader, seat, read);
+    }
+
     fn lock_placing(&self) -> std::sync::MutexGuard<'_, Placing> {
         self.placing
             .lock()
@@ -1604,30 +1665,26 @@ impl Fleet {
             request_id: request.request_id.clone(),
             attempt_id: request.attempt_id.clone(),
         };
-        let (interactive, execution_residency, standing, queued_at, sequence) = self
+        let (interactive, execution_residency, queued_at, sequence) = self
             .queue
             .with_entry(entry_id, |entry| {
                 (
                     entry.interactive,
                     entry.execution_residency.clone(),
-                    entry.standing(),
                     entry.queued_at_unix_ms(),
                     entry.sequence(),
                 )
             })
             .ok_or_else(cancelled)?;
         let horizon = request.wait_horizon_unix_ms;
-        // Standing work is entitled to hold room at once (tenet 1444), and a
-        // machine honours an authorization only from its stated instant.
-        let reserve_from = if interactive {
+        let planned_reserve_from = if interactive {
             horizon
-        } else if standing {
-            now
         } else {
             self.queue
                 .headroom_plan(entry_id, now)
                 .map_or(horizon, |plan| plan.reserve_from_unix_ms)
         };
+        let identity = (request.request_id.clone(), request.attempt_id.clone());
         loop {
             let figured = self
                 .figure(
@@ -1699,6 +1756,31 @@ impl Fleet {
                 )));
                 }
             }
+            // Read under the placement lock, as `reseat_leader` changes it,
+            // so a request joining this execution while it was figured is
+            // never lost.
+            let seat = self.seat_of(&identity);
+            placing.seat_reads += 1;
+            let seat_read = placing.seat_reads;
+            // A main-cadence lane is entitled to hold room from the instant
+            // its freshness ceiling passes, the same instant it stops
+            // yielding, so it never holds room while it yields (tenet 1502);
+            // one that also answers ordinary work is entitled as that is too.
+            // A machine honours an authorization only from its stated instant.
+            let reserve_from = match seat {
+                Seat::Cadence {
+                    standing_from_unix_ms,
+                    answers_ordinary,
+                } if !interactive => {
+                    let stands = standing_from_unix_ms.max(now);
+                    if answers_ordinary {
+                        stands.min(planned_reserve_from)
+                    } else {
+                        stands
+                    }
+                }
+                _ => planned_reserve_from,
+            };
             let (deliveries, receiver) = mpsc::unbounded_channel();
             placing.pending.insert(
                 entry_id.to_string(),
@@ -1718,7 +1800,7 @@ impl Fleet {
             );
             let waiting = Waiting {
                 entry_id: entry_id.to_string(),
-                standing,
+                seat,
                 priority: request.priority,
                 queued_at_unix_ms: queued_at,
                 sequence,
@@ -1741,6 +1823,7 @@ impl Fleet {
             let holds = entry_holds(&placing.core, entry_id);
             drop(placing);
             drop(connections);
+            self.queue.set_seat(&identity, seat, seat_read);
             self.queue.journal_room_closures(&holds, unix_time_ms());
             self.placing_deadline.notify_one();
             return Ok(receiver);
@@ -2127,7 +2210,7 @@ impl Fleet {
             &connections,
             &mut placing,
             |core, mut admit, now| match &claimed_by {
-                Some(executor_id) => core.claimed(entry_id, executor_id),
+                Some(executor_id) => core.claimed(entry_id, executor_id, now, &mut admit),
                 None => core.withdraw(entry_id, now, &mut admit),
             },
         );
@@ -2338,8 +2421,8 @@ impl Fleet {
         let connections = self.lock_connections();
         let mut placing = self.lock_placing();
         placing.pending.remove(entry_id);
-        self.dispatch_locked(&connections, &mut placing, |core, _, _| {
-            core.claimed(entry_id, executor_id)
+        self.dispatch_locked(&connections, &mut placing, |core, mut admit, now| {
+            core.claimed(entry_id, executor_id, now, &mut admit)
         });
     }
 

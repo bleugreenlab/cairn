@@ -39,6 +39,7 @@ pub mod repair;
 pub mod residency;
 pub mod resident_relay;
 mod resource_profiles;
+pub mod seat;
 pub use cairn_common::executor_protocol::memory_reservation_cap;
 pub mod rollout;
 pub use rollout::ArtifactUnavailable;
@@ -305,6 +306,9 @@ struct CoalescedSubscriber {
     waiter: oneshot::Sender<CoalescedDelivery>,
     priority: CellPriority,
     requesting_job_id: Option<String>,
+    /// This request's own seat ([`seat::CheckSeat::seat`]). The execution
+    /// waits in the seat of all its subscribers together ([`seat::Seat::of_all`]).
+    seat: seat::Seat,
 }
 
 /// One shared execution. Its leader is the request its key names.
@@ -362,6 +366,18 @@ impl InFlightRegistry {
             .insert(identity.clone(), subscriber);
         self.subscriber_keys.insert(identity, key.clone());
         (key, false)
+    }
+
+    /// The seat of the execution `leader` leads: that of every request it
+    /// answers together ([`seat::Seat::of_all`]). `None` when it leads none.
+    fn leader_seat(&self, leader: &RequestIdentity) -> Option<seat::Seat> {
+        let (_, execution) = self.by_key.iter().find(|(key, _)| &key.leader == leader)?;
+        seat::Seat::of_all(
+            execution
+                .subscribers
+                .values()
+                .map(|subscriber| subscriber.seat),
+        )
     }
 
     /// Open the execution `key` names, indexing each of `subscribers` to it.

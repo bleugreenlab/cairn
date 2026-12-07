@@ -2379,7 +2379,7 @@ impl WriteWaveRequests {
             run_context: Some(context.clone()),
             status_board: Some(self.board.for_lane(index)),
             on_complete: None,
-            purpose: None,
+            seat: crate::fleet::seat::CheckSeat::Ordinary,
             publication: None,
         }
     }

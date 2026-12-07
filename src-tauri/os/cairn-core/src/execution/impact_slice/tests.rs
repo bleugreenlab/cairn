@@ -220,7 +220,7 @@ fn lane_with_env(
         mutation_policy: crate::fleet::MutationPolicy::AllowDelta,
         status_board: None,
         on_group_complete: None,
-        purpose: None,
+        seat: crate::fleet::seat::CheckSeat::Ordinary,
         publication: None,
     };
     (batch, item)

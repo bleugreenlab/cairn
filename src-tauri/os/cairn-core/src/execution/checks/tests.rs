@@ -1130,7 +1130,7 @@ async fn a_runner_lane_marks_its_wave_admitted_as_it_starts() {
         mutation_policy: MutationPolicy::PureVerdict,
         status_board: Some(board),
         on_group_complete: None,
-        purpose: None,
+        seat: crate::fleet::seat::CheckSeat::Ordinary,
         publication: None,
     };
 

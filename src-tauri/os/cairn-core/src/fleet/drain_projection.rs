@@ -980,7 +980,7 @@ mod tests {
                         admission_kind: CellAdmissionKind::Command,
                         interactive: false,
                         execution_residency: None,
-                        standing: false,
+                        seat: crate::fleet::seat::Seat::Ordinary,
                     },
                     unix_time_ms(),
                 )
@@ -1055,7 +1055,7 @@ mod tests {
                     admission_kind: CellAdmissionKind::Command,
                     interactive: false,
                     execution_residency: None,
-                    standing: false,
+                    seat: crate::fleet::seat::Seat::Ordinary,
                 },
                 unix_time_ms(),
             )

@@ -1315,7 +1315,7 @@ async fn place_leg(
             run_context: None,
             status_board: Some(board),
             on_complete: None,
-            purpose: None,
+            seat: crate::fleet::seat::CheckSeat::Ordinary,
             publication: spec.custody,
         })
         .await;

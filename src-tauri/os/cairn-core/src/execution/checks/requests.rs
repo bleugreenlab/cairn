@@ -1107,6 +1107,7 @@ async fn drive_fresh(
                 // compares its own lane key's failures, so it always runs.
                 answer_from_record: !row.retry && row.cadence.as_deref() == Some("requested"),
             }),
+            deferred: row.cadence.as_deref() == Some(delivery::REQUESTED_CADENCE),
         },
         progress,
     )

@@ -1112,8 +1112,8 @@ impl Fleet {
 
     /// The public names of the machines whose freed room the request queued
     /// as `identity` takes first, because it is main's cadence lane for a tip
-    /// with no complete row and it waits for those machines' room. Empty for
-    /// every other request.
+    /// with no complete row, past its freshness ceiling (tenet 1502), and it
+    /// waits for those machines' room. Empty for every other request.
     pub(crate) fn room_taken_first_on(
         &self,
         identity: &RequestIdentity,
@@ -1148,7 +1148,8 @@ impl Fleet {
     }
 
     /// `executor_id`'s room line on its current link: the main-cadence lanes
-    /// that take its next freed room, and how many requests wait behind them.
+    /// past their freshness ceiling that take its next freed room, and how
+    /// many requests wait behind them.
     pub fn room_line(&self, executor_id: &str, now_unix_ms: u64) -> queue::RoomLine {
         let Some(generation) = self
             .lock_connections()

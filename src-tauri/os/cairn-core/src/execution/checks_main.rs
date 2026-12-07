@@ -118,6 +118,16 @@ const STANDING_LINE_KEY: &str = "main-cadence-line:";
 /// The name cadence messages are sent under.
 const SENDER: &str = crate::messages::reporters::MAIN_CADENCE.name;
 const REPORTER_URI: &str = crate::messages::reporters::MAIN_CADENCE.uri;
+/// How long a lane yields freed room to other waiting work after the oldest
+/// landing its tip is the first complete row for (tenet 1502). The landing's
+/// instant is its commit's committer time, which the commit itself carries,
+/// so a superseding run on a newer tip inherits the same clock and a runner
+/// restart does not reset it.
+const MAIN_CADENCE_YIELD_MS: u64 = 5 * 60_000;
+/// The longest a lane yields after its newest complete row finished. With a
+/// whole-suite Linux run of about 27 minutes, it keeps at least one complete
+/// row an hour however busy branch review is.
+const MAIN_CADENCE_ROW_FLOOR_MS: u64 = 30 * 60_000;
 /// How far back a bracket walk reads before it calls itself truncated.
 const BRACKET_SCAN: usize = 400;
 const MAX_GROUPS: usize = 15;
@@ -2419,6 +2429,124 @@ async fn resolve_lane_contract(
     .await
 }
 
+/// When a main-cadence lane stops yielding freed room to other waiting work
+/// and takes it first (tenet 1502): [`MAIN_CADENCE_YIELD_MS`] after the oldest
+/// landing no complete row covers, and never later than
+/// [`MAIN_CADENCE_ROW_FLOOR_MS`] after the newest complete row finished. A
+/// lane with no complete row stands at once. Taking the oldest uncovered
+/// landing is what keeps a burst of merges from resetting the clock.
+fn standing_from(
+    uncovered_since_unix_ms: Option<u64>,
+    newest_complete_at_unix_ms: Option<u64>,
+    now_unix_ms: u64,
+) -> u64 {
+    let Some(newest) = newest_complete_at_unix_ms else {
+        return now_unix_ms;
+    };
+    let uncovered = uncovered_since_unix_ms.unwrap_or(now_unix_ms);
+    uncovered
+        .saturating_add(MAIN_CADENCE_YIELD_MS)
+        .min(newest.saturating_add(MAIN_CADENCE_ROW_FLOOR_MS))
+}
+
+/// [`standing_from`] for `lane` at `context.commit`, read from stored rows and
+/// the commits main landed since the newest of them. A read that fails stands
+/// the lane sooner, never later: no row stands it at once, and an unreadable
+/// landing time counts from now.
+#[allow(clippy::too_many_arguments)]
+async fn lane_standing_from(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    context: &PassContext<'_>,
+    lane: &CadenceLane,
+    chain: &MainChain,
+    adopted: &[String],
+    names: ExecutorNames<'_>,
+    now_unix_ms: u64,
+) -> u64 {
+    let newest = match latest_complete_row(
+        db,
+        context.project_id,
+        context.project_key,
+        lane,
+        RowFilter {
+            main_chain: Some(chain),
+            adopted_observations: Some(adopted),
+            ..RowFilter::default()
+        },
+        names,
+    )
+    .await
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => return now_unix_ms,
+        Err(error) => {
+            log::warn!(
+                "main cadence {} on {}: newest complete row unreadable, standing at once: {error}",
+                lane.check,
+                lane.platform
+            );
+            return now_unix_ms;
+        }
+    };
+    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let uncovered_since =
+        oldest_landing_since(&jj, context.repository, &newest.commit, context.commit)
+            .unwrap_or_else(|error| {
+                log::warn!(
+            "main cadence {} on {}: landing times since {} unreadable, counting from now: {error}",
+            lane.check,
+            lane.platform,
+            short_commit(&newest.commit)
+        );
+                None
+            });
+    standing_from(
+        uncovered_since,
+        u64::try_from(newest.ran_at_ms).ok(),
+        now_unix_ms,
+    )
+}
+
+/// The committer time, in unix milliseconds, of the oldest landing on main
+/// after `covered`: the first tip advance a row at `covered` does not
+/// observe. `None` when there is none.
+///
+/// Only main's first-parent chain counts, the trees main actually held (as
+/// [`first_parent_ancestry`] reads them). A merge's second-parent commits
+/// were written on a branch, often long before they landed, so counting
+/// them would stand a lane the moment such a merge lands.
+fn oldest_landing_since(
+    jj: &crate::jj::JjEnv,
+    repository: &Path,
+    covered: &str,
+    tip: &str,
+) -> Result<Option<u64>, String> {
+    let jj = jj.pin_immutable_read(repository, &[covered, tip])?;
+    let output = jj.run(
+        repository,
+        &[
+            "log",
+            "--ignore-working-copy",
+            "--no-graph",
+            "-r",
+            &format!("first_ancestors({tip}, {BRACKET_SCAN}) ~ ::{covered}"),
+            "-T",
+            r#"committer.timestamp().utc().format("%s") ++ "\n""#,
+        ],
+        "jj log (main cadence landing times)",
+    )?;
+    Ok(landing_times(&output).min())
+}
+
+/// Committer times in unix seconds, one per line, as unix milliseconds.
+fn landing_times(output: &str) -> impl Iterator<Item = u64> + '_ {
+    output
+        .lines()
+        .filter_map(|line| line.trim().parse::<u64>().ok())
+        .map(|seconds| seconds.saturating_mul(1_000))
+}
+
 async fn accepted_cadence_observations(
     orch: &Orchestrator,
     project: &str,
@@ -2479,7 +2607,7 @@ async fn attempt_lane(
         );
         MainChain::from_log(context.commit)
     });
-    {
+    let coverage_read = {
         match latest_complete_row(
             &db,
             context.project_id,
@@ -2496,19 +2624,39 @@ async fn attempt_lane(
         .await
         {
             Ok(Some(row)) => return LaneAttempt::Covered(row),
-            Ok(None) => {}
-            Err(error) => log::warn!(
-                "main cadence {} on {}: coverage lookup failed, running anyway: {error}",
-                lane.check,
-                lane.platform
-            ),
+            Ok(None) => true,
+            Err(error) => {
+                log::warn!(
+                    "main cadence {} on {}: coverage lookup failed, running anyway: {error}",
+                    lane.check,
+                    lane.platform
+                );
+                false
+            }
         }
-    }
+    };
     if contract.cadence_deferred(&orch.fleet) {
         return LaneAttempt::Deferred;
     }
     // A deliberate deferral is silent; an actual run announces before it waits.
     restart_streaks::announce_rise(orch, &db, context.project_id, lane).await;
+    // A failed coverage read stands the lane at once: failure falls toward
+    // observation, never toward yielding.
+    let standing_from_unix_ms = if coverage_read {
+        lane_standing_from(
+            orch,
+            &db,
+            context,
+            lane,
+            &chain,
+            &adopted,
+            &names,
+            crate::fleet::unix_time_ms(),
+        )
+        .await
+    } else {
+        crate::fleet::unix_time_ms()
+    };
     let short = short_commit(context.commit);
     let placement = contract.cadence_placement();
     let result = match execute_check_contract(
@@ -2532,11 +2680,14 @@ async fn attempt_lane(
             node_kind: format!("main-cadence {} @ {short}", lane.platform),
             owner_job_id: None,
             adopt: None,
-            purpose: Some(crate::fleet::purpose::PurposeKey::main_cadence(
-                context.project_id,
-                &lane.check,
-                &lane.platform,
-            )),
+            seat: crate::fleet::seat::CheckSeat::Cadence {
+                purpose: crate::fleet::purpose::PurposeKey::main_cadence(
+                    context.project_id,
+                    &lane.check,
+                    &lane.platform,
+                ),
+                standing_from_unix_ms,
+            },
         },
         // A detector never answers with a verdict another run produced.
         true,
@@ -7045,6 +7196,45 @@ mod tests {
         COMPILE_ERROR_TAIL, DISK_FULL_TAIL, KILLED_RMCP_TAIL, MIRROR_WRITE_DENIED_TAIL,
     };
 
+    /// A lane yields five minutes from the oldest landing no row covers, or
+    /// thirty from its newest complete row, whichever comes first; with no
+    /// row it stands at once. A burst of later landings moves neither clock.
+    #[test]
+    fn a_cadence_lane_stands_at_the_earlier_of_its_two_budgets() {
+        const MINUTE: u64 = 60_000;
+        let now = 100 * MINUTE;
+        assert_eq!(standing_from(Some(now), None, now), now, "no row");
+        assert_eq!(
+            standing_from(Some(now - 2 * MINUTE), Some(now - 10 * MINUTE), now),
+            now + 3 * MINUTE,
+            "the landing's budget"
+        );
+        assert_eq!(
+            standing_from(Some(now), Some(now - 28 * MINUTE), now),
+            now + 2 * MINUTE,
+            "the row's floor"
+        );
+        assert_eq!(
+            standing_from(None, Some(now - 10 * MINUTE), now),
+            now + 5 * MINUTE,
+            "an unreadable landing counts from now"
+        );
+        let oldest = now - 4 * MINUTE;
+        let burst: Vec<u64> = landing_times(&format!(
+            "{}\n{}\n{}\n",
+            (now - MINUTE) / 1_000,
+            oldest / 1_000,
+            (now - 2 * MINUTE) / 1_000
+        ))
+        .collect();
+        assert_eq!(burst.iter().min(), Some(&oldest));
+        assert_eq!(
+            standing_from(burst.into_iter().min(), Some(now - 10 * MINUTE), now),
+            oldest + 5 * MINUTE,
+            "later landings do not reset the clock"
+        );
+    }
+
     fn row(id: &str, commit: &str, ran_at_ms: i64, tests: &[(&str, TestOutcome)]) -> CadenceRow {
         CadenceRow {
             id: id.to_string(),
@@ -11480,6 +11670,69 @@ mod tests {
 #[cfg(test)]
 mod pinned_check_read_tests {
     use super::*;
+
+    /// The landing clock reads when main advanced, never when a merged
+    /// branch's commits were written: a merge landing now whose second parent
+    /// is a day old starts its lane's five minutes now.
+    #[test]
+    #[serial_test::serial(jj)]
+    fn the_landing_clock_counts_main_advances_not_a_merged_branchs_old_commits() {
+        let Some(bin) = crate::jj::tests::jj_bin() else {
+            return;
+        };
+        const DAY: u64 = 86_400;
+        let base_at = 1_800_000_000;
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let repo = project.path();
+        crate::jj::tests::init_project(repo);
+        let commit = |args: &[&str], at: u64| {
+            let stamp = format!("@{at} +0000");
+            let out = cairn_platform::env::git()
+                .args(args)
+                .current_dir(repo)
+                .env("GIT_AUTHOR_DATE", &stamp)
+                .env("GIT_COMMITTER_DATE", &stamp)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        let head = || crate::jj::tests::git_stdout(repo, &["rev-parse", "HEAD"]);
+        let covered = head();
+        commit(&["checkout", "-q", "-b", "side"], base_at);
+        std::fs::write(repo.join("side.rs"), "side\n").unwrap();
+        commit(&["add", "-A"], base_at);
+        commit(
+            &["commit", "-q", "-m", "written a day before it lands"],
+            base_at + DAY,
+        );
+        commit(&["checkout", "-q", "main"], base_at);
+        commit(
+            &["merge", "-q", "--no-ff", "side", "-m", "land side"],
+            base_at + 2 * DAY,
+        );
+        let merged = head();
+        std::fs::write(repo.join("later.rs"), "later\n").unwrap();
+        commit(&["add", "-A"], base_at);
+        commit(
+            &["commit", "-q", "-m", "a later landing"],
+            base_at + 2 * DAY + 60,
+        );
+        let tip = head();
+
+        let jj = crate::jj::environment(&bin, home.path());
+        let store = crate::jj::coordinate_repository(&jj, home.path(), repo).unwrap();
+        assert_eq!(
+            oldest_landing_since(&jj, &store, &covered, &tip).unwrap(),
+            Some((base_at + 2 * DAY) * 1_000),
+            "the merge's landing, not its second parent's authoring"
+        );
+        assert_eq!(
+            oldest_landing_since(&jj, &store, &merged, &tip).unwrap(),
+            Some((base_at + 2 * DAY + 60) * 1_000)
+        );
+        assert_eq!(oldest_landing_since(&jj, &store, &tip, &tip).unwrap(), None);
+    }
 
     #[test]
     #[serial_test::serial(jj)]

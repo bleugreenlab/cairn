@@ -64,6 +64,8 @@ use cairn_common::executor_protocol::{
 };
 use cairn_common::wire_vocabulary::CellPriority;
 
+use super::seat::Seat;
+
 pub(crate) type MachineId = String;
 pub(crate) type EntryId = String;
 
@@ -151,9 +153,11 @@ impl HardKey {
 #[derive(Debug, Clone)]
 pub(crate) struct Waiting {
     pub(crate) entry_id: EntryId,
-    /// The live answer to a standing question (a main-cadence lane): ahead of
-    /// one-off work, and entitled to hold room at once (tenet 1444).
-    pub(crate) standing: bool,
+    /// Where this work sits among kinds of waiting work, ranked ahead of the
+    /// executor's own order (tenet 1502). A main-cadence lane's seat changes
+    /// tier at its `reserve_from_unix_ms`, which is the instant its freshness
+    /// ceiling passes, so that deadline is also its promotion.
+    pub(crate) seat: Seat,
     pub(crate) priority: CellPriority,
     pub(crate) queued_at_unix_ms: u64,
     pub(crate) sequence: u64,
@@ -170,10 +174,10 @@ pub(crate) struct Waiting {
 }
 
 impl Waiting {
-    /// Larger is earlier: standing work, then the executor's own order.
-    fn rank(&self, now_unix_ms: u64) -> (bool, QueueRank) {
+    /// Larger is earlier: the seat's tier, then the executor's own order.
+    fn rank(&self, now_unix_ms: u64) -> (u8, QueueRank) {
         (
-            self.standing,
+            self.seat.tier(now_unix_ms),
             queue_rank(
                 self.priority,
                 self.queued_at_unix_ms,
@@ -184,7 +188,7 @@ impl Waiting {
     }
 
     fn entitled(&self, now_unix_ms: u64) -> bool {
-        self.standing || now_unix_ms >= self.reserve_from_unix_ms
+        now_unix_ms >= self.reserve_from_unix_ms
     }
 }
 
@@ -475,8 +479,8 @@ pub(crate) struct Dispatcher {
     eligible: HashMap<MachineId, HashSet<EntryId>>,
     /// Every entry's pending reserve-from and horizon instants.
     deadlines: BTreeSet<(u64, EntryId)>,
-    /// The entries entitled to hold room: standing work, and work whose
-    /// reserve-from instant has passed. One holding none asks again when a
+    /// The entries entitled to hold room: work whose reserve-from instant
+    /// has passed. One holding none asks again when a
     /// machine it may run on announces new figures.
     entitled: HashSet<EntryId>,
     work: Work,
@@ -604,6 +608,14 @@ impl Dispatcher {
         };
         entry.waiting.candidates.contains_key(executor_id)
             && entry.turned_away_under(executor_id, announced.figures_seq)
+    }
+
+    /// The seat and reserve-from instant `entry_id` is ranked and entitled by.
+    #[cfg(test)]
+    pub(crate) fn seat_of(&self, entry_id: &str) -> Option<(Seat, u64)> {
+        self.entries
+            .get(entry_id)
+            .map(|entry| (entry.waiting.seat, entry.waiting.reserve_from_unix_ms))
     }
 
     /// Every entitled waiting entry, with the machine holding room for it.
@@ -844,7 +856,7 @@ impl Dispatcher {
         now_unix_ms: u64,
         admit: &mut impl FnMut(&str, &str) -> bool,
     ) -> Effects {
-        let mut behind: Vec<((bool, QueueRank), EntryId)> = self
+        let mut behind: Vec<((u8, QueueRank), EntryId)> = self
             .eligible
             .get(executor_id)
             .into_iter()
@@ -1352,7 +1364,7 @@ impl Dispatcher {
         let Some(eligible) = self.eligible.get(executor_id) else {
             return Effects::default();
         };
-        let mut asking: Vec<((bool, QueueRank), EntryId)> = self
+        let mut asking: Vec<((u8, QueueRank), EntryId)> = self
             .entitled
             .iter()
             .filter(|entry_id| eligible.contains(*entry_id))
@@ -1412,8 +1424,8 @@ impl Dispatcher {
         }
         self.deadlines
             .insert((waiting.horizon_unix_ms, entry_id.clone()));
-        // Standing work is entitled before this instant, but the machine
-        // reads the authorization's instant, so precedence moves here too.
+        // The machine reads an authorization from this instant, and a
+        // main-cadence lane's seat promotes at it.
         if waiting.reserve_from_unix_ms > now_unix_ms {
             self.deadlines
                 .insert((waiting.reserve_from_unix_ms, entry_id.clone()));
@@ -1439,8 +1451,134 @@ impl Dispatcher {
                 hold_lost: HashMap::new(),
             },
         );
+        effects.absorb(self.release_yielding_holds(&entry_id, now_unix_ms, admit));
         effects.absorb(self.place(&entry_id, now_unix_ms, admit));
         effects.absorb(self.walk_held_for(&entry_id, machines, now_unix_ms, admit));
+        effects
+    }
+
+    /// `entry_id`'s seat changed: another request coalesced onto its
+    /// execution. It is matched again at its new seat, and holds it now
+    /// outranks give way. A main-cadence ceiling it took on is also its
+    /// entitlement and promotion deadline, so its reserve-from instant moves
+    /// no later than that.
+    pub(crate) fn set_seat(
+        &mut self,
+        entry_id: &str,
+        seat: Seat,
+        now_unix_ms: u64,
+        admit: &mut impl FnMut(&str, &str) -> bool,
+    ) -> Effects {
+        let Some(entry) = self.entries.get_mut(entry_id) else {
+            return Effects::default();
+        };
+        if entry.waiting.seat == seat {
+            return Effects::default();
+        }
+        entry.waiting.seat = seat;
+        if let Seat::Cadence {
+            standing_from_unix_ms,
+            ..
+        } = seat
+        {
+            let stands = standing_from_unix_ms.max(now_unix_ms);
+            if stands < entry.waiting.reserve_from_unix_ms {
+                self.deadlines
+                    .remove(&(entry.waiting.reserve_from_unix_ms, entry_id.to_string()));
+                entry.waiting.reserve_from_unix_ms = stands;
+                if stands > now_unix_ms {
+                    self.deadlines.insert((stands, entry_id.to_string()));
+                } else {
+                    self.entitled.insert(entry_id.to_string());
+                }
+            }
+        }
+        let mut effects = self.release_yielding_holds(entry_id, now_unix_ms, admit);
+        effects.absorb(self.place(entry_id, now_unix_ms, admit));
+        effects
+    }
+
+    /// Whether `entry` must not hold room on `executor_id` at `now`: it
+    /// yields ([`Seat::yields`]), and work of a higher tier is in the
+    /// dispatcher that may run there. So every protected hold on a machine
+    /// where higher-tier work waits is that work's own tier or above, and the
+    /// executor's seniority rule for passing a hold ([`passes_protected_hold`],
+    /// by waiting-since) never lets a yielding hold stand against it.
+    ///
+    /// Work with an offer out counts as much as work waiting: it is still
+    /// owed this machine's room if the offer comes back. So the answer moves
+    /// only when an entry joins, leaves, changes machines or changes seat, and
+    /// each of those places what it bears on again
+    /// ([`Self::release_yielding_holds`], [`Self::place_ungated`]).
+    fn hold_yields_on(&self, entry: &Entry, executor_id: &str, now_unix_ms: u64) -> bool {
+        let seat = entry.waiting.seat;
+        if !seat.yields(now_unix_ms) {
+            return false;
+        }
+        let tier = seat.tier(now_unix_ms);
+        self.eligible
+            .get(executor_id)
+            .into_iter()
+            .flatten()
+            .filter(|other_id| **other_id != entry.waiting.entry_id)
+            .filter_map(|other_id| self.entries.get(other_id))
+            .any(|other| {
+                other.waiting.seat.tier(now_unix_ms) > tier
+                    && other
+                        .waiting
+                        .candidates
+                        .get(executor_id)
+                        .is_some_and(|candidate| !candidate.away)
+            })
+    }
+
+    /// Release the holds of waiting work that yields to `entry_id` on the
+    /// machines it may run on, and place each released entry again: it keeps
+    /// backfilling room that fits it, and holds room only where nothing above
+    /// it waits ([`Self::hold_yields_on`]). Called when `entry_id` joins, its
+    /// machines change, or its seat rises.
+    fn release_yielding_holds(
+        &mut self,
+        entry_id: &str,
+        now_unix_ms: u64,
+        admit: &mut impl FnMut(&str, &str) -> bool,
+    ) -> Effects {
+        let Some(entry) = self.entries.get(entry_id) else {
+            return Effects::default();
+        };
+        let tier = entry.waiting.seat.tier(now_unix_ms);
+        let mut yielded: Vec<(EntryId, MachineId)> = Vec::new();
+        for (executor_id, candidate) in &entry.waiting.candidates {
+            if candidate.away {
+                continue;
+            }
+            for other_id in self.eligible.get(executor_id).into_iter().flatten() {
+                let Some(other) = self.entries.get(other_id) else {
+                    continue;
+                };
+                if other_id != entry_id
+                    && other.standing == Standing::Waiting
+                    && other.reserved_here(executor_id)
+                    && other.waiting.seat.yields(now_unix_ms)
+                    && other.waiting.seat.tier(now_unix_ms) < tier
+                {
+                    yielded.push((other_id.clone(), executor_id.clone()));
+                }
+            }
+        }
+        let mut effects = Effects::default();
+        for (other_id, executor_id) in &yielded {
+            if let Some(other) = self.entries.get_mut(other_id) {
+                other.reserved_on = None;
+            }
+            let generation = self.machines.get(executor_id).map_or(0, |m| m.generation);
+            effects
+                .released
+                .push((other_id.clone(), executor_id.clone(), generation));
+        }
+        for (other_id, _) in yielded {
+            effects.absorb(self.place(&other_id, now_unix_ms, admit));
+        }
         effects
     }
 
@@ -1510,10 +1648,15 @@ impl Dispatcher {
                 .or_default()
                 .insert(entry_id.to_string());
         }
+        // Holds of work that yields to it give way on the machines it may now
+        // run on, and work it kept from holding room on the machines it left
+        // may hold room there now.
+        effects.absorb(self.release_yielding_holds(entry_id, now_unix_ms, admit));
         effects.absorb(self.place(entry_id, now_unix_ms, admit));
         before.extend(now_eligible);
         before.sort();
         before.dedup();
+        effects.absorb(self.place_ungated(before.clone(), now_unix_ms, admit));
         effects.absorb(self.walk_held_for(entry_id, before, now_unix_ms, admit));
         effects
     }
@@ -1712,12 +1855,24 @@ impl Dispatcher {
     /// A machine claimed the entry: it leaves the dispatcher, and any room
     /// held for it on another machine is released. What its offer took stays
     /// taken until the machine announces figures that count it, and the
-    /// machine's count of refusals under its figures starts again.
-    pub(crate) fn claimed(&mut self, entry_id: &str, executor_id: &str) -> Effects {
+    /// machine's count of refusals under its figures starts again. Work that
+    /// yielded to it may hold room on its machines now.
+    pub(crate) fn claimed(
+        &mut self,
+        entry_id: &str,
+        executor_id: &str,
+        now_unix_ms: u64,
+        admit: &mut impl FnMut(&str, &str) -> bool,
+    ) -> Effects {
         let mut effects = Effects::default();
         let Some(entry) = self.remove(entry_id) else {
             return effects;
         };
+        effects.absorb(self.place_ungated(
+            entry.waiting.candidates.keys().cloned().collect(),
+            now_unix_ms,
+            admit,
+        ));
         if let Some(reserved) = entry
             .reserved_on
             .map(|reservation| reservation.executor_id)
@@ -1754,8 +1909,42 @@ impl Dispatcher {
                 .released
                 .push((entry_id.to_string(), reserved, generation));
         }
+        let machines: Vec<MachineId> = entry.waiting.candidates.keys().cloned().collect();
         if let Some(executor_id) = self.give_back(entry_id, entry.standing) {
             effects.absorb(self.walk(&executor_id, now_unix_ms, admit));
+        }
+        effects.absorb(self.place_ungated(machines, now_unix_ms, admit));
+        effects
+    }
+
+    /// Place again the entitled waiting work that yields and holds no room
+    /// on `machines`: an entry that may have kept it from holding room there
+    /// ([`Self::hold_yields_on`]) left, or may no longer run there.
+    fn place_ungated(
+        &mut self,
+        machines: Vec<MachineId>,
+        now_unix_ms: u64,
+        admit: &mut impl FnMut(&str, &str) -> bool,
+    ) -> Effects {
+        let mut yielding: Vec<EntryId> = machines
+            .iter()
+            .filter_map(|executor_id| self.eligible.get(executor_id))
+            .flatten()
+            .filter(|entry_id| {
+                self.entitled.contains(*entry_id)
+                    && self.entries.get(*entry_id).is_some_and(|entry| {
+                        entry.standing == Standing::Waiting
+                            && entry.reserved_on.is_none()
+                            && entry.waiting.seat.yields(now_unix_ms)
+                    })
+            })
+            .cloned()
+            .collect();
+        yielding.sort();
+        yielding.dedup();
+        let mut effects = Effects::default();
+        for entry_id in yielding {
+            effects.absorb(self.place(&entry_id, now_unix_ms, admit));
         }
         effects
     }
@@ -1831,6 +2020,9 @@ impl Dispatcher {
                 if entry.waiting.entitled(now_unix_ms) {
                     self.entitled.insert(entry_id.clone());
                 }
+                // A main-cadence lane's reserve-from instant is also where its
+                // seat stops yielding: holds it now outranks give way.
+                effects.absorb(self.release_yielding_holds(&entry_id, now_unix_ms, admit));
                 effects.absorb(self.place(&entry_id, now_unix_ms, admit));
             }
         }
@@ -2209,7 +2401,10 @@ impl Dispatcher {
                             fits(&announced.capacity, &candidate.need).is_ok()
                         })
                 });
-            if still_fits && self.blocker(entry, &reserved, now_unix_ms).is_none() {
+            if still_fits
+                && self.blocker(entry, &reserved, now_unix_ms).is_none()
+                && !self.hold_yields_on(entry, &reserved, now_unix_ms)
+            {
                 return effects;
             }
             let generation = self.machines.get(&reserved).map_or(0, |m| m.generation);
@@ -2257,6 +2452,7 @@ impl Dispatcher {
             };
             if entry.refused_under(executor_id, announced.figures_seq)
                 || entry.hold_lost_under(executor_id, announced.figures_seq)
+                || self.hold_yields_on(entry, executor_id, now_unix_ms)
             {
                 continue;
             }
@@ -2548,6 +2744,7 @@ impl Dispatcher {
                 let unheld = self.entitled.contains(entry_id)
                     && !held
                     && !entry.hold_lost_under(executor_id, announced.figures_seq)
+                    && !self.hold_yields_on(entry, executor_id, now_unix_ms)
                     && fits(&announced.room.drained(), &candidate.need).is_ok();
                 let fits = self.fits_left(entry, executor_id, left, &candidate.need, now_unix_ms);
                 // The named exception: the machine refused twice under these
@@ -2603,6 +2800,8 @@ mod tests {
 
     const GIB: u64 = 1 << 30;
     const HOUR: u64 = 3_600_000;
+    /// A main-cadence lane past its freshness ceiling.
+    const STOOD: Seat = Seat::cadence(0);
 
     fn grouped_dispatcher() -> Dispatcher {
         let mut d = Dispatcher::default();
@@ -2641,7 +2840,7 @@ mod tests {
             let short = d.shortfall("e1", second, 0).unwrap().unwrap_err();
             assert!(matches!(short, RoomShort::Closed(closure)
                 if closure.detail.as_deref().is_some_and(|text| text.contains("shared-host group host"))));
-            d.claimed("e0", first);
+            d.claimed("e0", first, 0, &mut yes());
             assert!(d
                 .set_room(first, 1, 2, room(32, 127), 1, &mut yes())
                 .assigned
@@ -2750,7 +2949,7 @@ mod tests {
     fn waiting(id: usize, machines: &[&str], need: &Need) -> Waiting {
         Waiting {
             entry_id: format!("e{id}"),
-            standing: false,
+            seat: Seat::Ordinary,
             priority: CellPriority::ReviewCheck,
             queued_at_unix_ms: 1_000 + id as u64,
             sequence: id as u64,
@@ -2778,7 +2977,8 @@ mod tests {
     fn check_preference(favoured: Preference, disfavoured: Preference) {
         let entry = || {
             let mut w = waiting(0, &["favoured", "other"], &need(2, 2));
-            w.standing = true;
+            w.seat = STOOD;
+            w.reserve_from_unix_ms = 0;
             w.reserve_from_unix_ms = 0;
             w.candidates.get_mut("favoured").unwrap().preference = favoured;
             let other = w.candidates.get_mut("other").unwrap();
@@ -2892,7 +3092,7 @@ mod tests {
         d.attach("other", 1);
         d.set_room("favoured", 1, 1, busy(8, 8), 0, &mut yes());
         let mut unentitled = entry();
-        unentitled.standing = false;
+        unentitled.seat = Seat::Ordinary;
         unentitled.reserve_from_unix_ms = 5 * HOUR;
         assert!(d.enqueue(unentitled, 0, &mut yes()).assigned.is_empty());
         assert_eq!(
@@ -2994,7 +3194,7 @@ mod tests {
         assert_eq!(dispatcher.candidates("e0").unwrap()["m"].need.cores, 10);
         assert_eq!(dispatcher.room("m").unwrap().2.free_slots(), 0);
 
-        dispatcher.claimed("e0", "m");
+        dispatcher.claimed("e0", "m", 0, &mut yes());
         // The next announcement already includes the claim, so it must
         // replace the dispatcher's provisional charge rather than add to it.
         testing.charge(&compile);
@@ -3077,7 +3277,8 @@ mod tests {
         idle.slots = CompileSlots::net(12, idle.standing.cores);
         dispatcher.set_room("mac", 1, 1, idle, 0, &mut yes());
         let mut impossible = waiting(0, &["mac"], &need(11, 1));
-        impossible.standing = true;
+        impossible.seat = STOOD;
+        impossible.reserve_from_unix_ms = 0;
         impossible.reserve_from_unix_ms = 0;
         let effects = dispatcher.enqueue(impossible, 0, &mut yes());
         assert!(
@@ -3123,7 +3324,8 @@ mod tests {
         occupied.cores.committed = 12;
         dispatcher.set_room("mac", 1, 1, occupied, 0, &mut yes());
         let mut senior = waiting(0, &["mac"], &need(11, 1));
-        senior.standing = true;
+        senior.seat = STOOD;
+        senior.reserve_from_unix_ms = 0;
         senior.reserve_from_unix_ms = 0;
         let held = dispatcher.enqueue(senior, 0, &mut yes());
         assert!(held.assigned[0].reserve);
@@ -3251,6 +3453,214 @@ mod tests {
         assert!(early.stranded(0).is_empty());
     }
 
+    const MINUTE: u64 = 60_000;
+
+    /// A main-cadence lane before its freshness ceiling waits behind branch
+    /// review for freed room, though it queued first, and holds no room while
+    /// it yields: the review is entitled to hold room, it is not, and its
+    /// ceiling is the deadline that promotes it (tenet 1502).
+    #[test]
+    fn a_fresh_cadence_lane_yields_room_to_a_waiting_review_check() {
+        let now = HOUR;
+        let each = need(16, 40);
+        let fresh = || {
+            let mut cadence = waiting(0, &["a"], &each);
+            cadence.seat = Seat::cadence(now + 5 * MINUTE);
+            cadence.reserve_from_unix_ms = now + 5 * MINUTE;
+            cadence
+        };
+
+        let mut d = Dispatcher::default();
+        d.attach("a", 1);
+        d.set_room("a", 1, 1, busy(32, 64), now, &mut yes());
+        assert_eq!(d.enqueue(fresh(), now, &mut yes()), Effects::default());
+        assert_eq!(
+            d.enqueue(waiting(1, &["a"], &each), now, &mut yes()),
+            Effects::default()
+        );
+        let freed = d.set_room("a", 1, 2, room(32, 64), now, &mut yes());
+        assert_eq!(offered(&freed), ["e1"], "the review goes first");
+        assert!(d.stranded(now).is_empty());
+
+        let mut d = Dispatcher::default();
+        d.attach("a", 1);
+        d.set_room("a", 1, 1, busy(32, 64), now, &mut yes());
+        assert_eq!(d.enqueue(fresh(), now, &mut yes()), Effects::default());
+        let mut review = waiting(1, &["a"], &each);
+        review.reserve_from_unix_ms = now;
+        let joined = d.enqueue(review, now, &mut yes());
+        assert_eq!(assigned_to(&joined), [("e1", "a")]);
+        assert!(joined.assigned[0].reserve);
+        d.decline("e1", "a", 1, now, &mut yes());
+        assert_eq!(d.reserved_on("e1"), Some("a"));
+        assert_eq!(d.reserved_on("e0"), None);
+        assert!(!d.entitled_waiting().contains_key("e0"));
+        d.deadline_reached(now + FIRST_ROOM_PREFERENCE_MS, &mut yes());
+        assert_eq!(d.next_deadline(), Some(now + 5 * MINUTE));
+        assert!(d.stranded(now + FIRST_ROOM_PREFERENCE_MS).is_empty());
+    }
+
+    /// Past its ceiling a main-cadence lane is entitled and holds room at
+    /// once, and takes the freed room ahead of review work, both younger and
+    /// older. A lane with no complete row stands from the moment it queues.
+    #[test]
+    fn a_cadence_lane_past_its_ceiling_stands_ahead_of_new_review_checks() {
+        let now = HOUR;
+        let ceiling = now + 5 * MINUTE;
+        let each = need(16, 40);
+        let mut d = Dispatcher::default();
+        d.attach("a", 1);
+        d.set_room("a", 1, 1, busy(32, 64), now, &mut yes());
+        let mut older = waiting(2, &["a"], &each);
+        older.queued_at_unix_ms = 0;
+        d.enqueue(older, now, &mut yes());
+        let mut cadence = waiting(0, &["a"], &each);
+        cadence.seat = Seat::cadence(ceiling);
+        cadence.reserve_from_unix_ms = ceiling;
+        assert_eq!(d.enqueue(cadence, now, &mut yes()), Effects::default());
+        d.enqueue(waiting(1, &["a"], &each), now, &mut yes());
+
+        let promoted = d.deadline_reached(ceiling, &mut yes());
+        assert_eq!(assigned_to(&promoted), [("e0", "a")]);
+        assert!(promoted.assigned[0].reserve);
+        d.decline("e0", "a", 1, ceiling, &mut yes());
+        let freed = d.set_room(
+            "a",
+            1,
+            2,
+            holding(room(32, 64), 0, &each),
+            ceiling,
+            &mut yes(),
+        );
+        assert_eq!(offered(&freed), ["e0"]);
+        assert!(d.stranded(ceiling).is_empty());
+
+        // A lane with no complete row stands from the moment it queues.
+        let mut d = Dispatcher::default();
+        d.attach("a", 1);
+        d.set_room("a", 1, 1, busy(32, 64), now, &mut yes());
+        let mut older = waiting(2, &["a"], &each);
+        older.queued_at_unix_ms = 0;
+        d.enqueue(older, now, &mut yes());
+        let mut stood = waiting(0, &["a"], &each);
+        stood.seat = Seat::cadence(now);
+        stood.reserve_from_unix_ms = now;
+        let joined = d.enqueue(stood, now, &mut yes());
+        assert_eq!(assigned_to(&joined), [("e0", "a")], "it holds room at once");
+        assert!(joined.assigned[0].reserve);
+        d.decline("e0", "a", 1, now, &mut yes());
+        let freed = d.set_room("a", 1, 2, holding(room(32, 64), 0, &each), now, &mut yes());
+        assert_eq!(offered(&freed), ["e0"]);
+        assert!(d.stranded(now).is_empty());
+    }
+
+    /// A deliberate one-off run waits behind a review check that queued after
+    /// it, though aging gives both the same priority and the executor's own
+    /// order would put it first: the seat decides. Lifted out of the deferred
+    /// seat, it goes first again.
+    #[test]
+    fn a_manual_request_waits_behind_review_even_after_aging() {
+        let now = 60_000;
+        let each = need(16, 40);
+        let mut manual = waiting(0, &["a"], &each);
+        manual.seat = Seat::Deferred;
+        manual.queued_at_unix_ms = 0;
+        let mut review = waiting(1, &["a"], &each);
+        review.queued_at_unix_ms = 20_000;
+        let (manual_rank, review_rank) = (manual.rank(now), review.rank(now));
+        assert_eq!(manual_rank.1 .0, review_rank.1 .0, "aged to one priority");
+        assert!(manual_rank.1 > review_rank.1, "the executor's order");
+        assert!(manual_rank < review_rank, "the seat's");
+
+        for lifted in [false, true] {
+            let mut d = Dispatcher::default();
+            d.attach("a", 1);
+            d.set_room("a", 1, 1, busy(32, 64), now, &mut yes());
+            d.enqueue(manual.clone(), now, &mut yes());
+            d.enqueue(review.clone(), now, &mut yes());
+            if lifted {
+                d.set_seat("e0", Seat::Ordinary, now, &mut yes());
+            }
+            let freed = d.set_room("a", 1, 2, room(32, 64), now, &mut yes());
+            assert_eq!(offered(&freed), [if lifted { "e0" } else { "e1" }]);
+            assert!(d.stranded(now).is_empty());
+        }
+    }
+
+    /// Yielding never strands idle room: a lone one-off run is offered at
+    /// once, and one backfills room too small for the review ahead of it.
+    #[test]
+    fn a_manual_request_admits_at_once_when_nothing_higher_waits() {
+        let now = HOUR;
+        let mut d = Dispatcher::default();
+        d.attach("a", 1);
+        d.set_room("a", 1, 1, room(32, 64), now, &mut yes());
+        let mut manual = waiting(0, &["a"], &need(16, 40));
+        manual.seat = Seat::Deferred;
+        assert_eq!(
+            assigned_to(&d.enqueue(manual, now, &mut yes())),
+            [("e0", "a")]
+        );
+
+        let mut d = Dispatcher::default();
+        d.attach("a", 1);
+        d.set_room("a", 1, 1, busy(32, 64), now, &mut yes());
+        d.enqueue(waiting(1, &["a"], &need(16, 40)), now, &mut yes());
+        let mut small = waiting(0, &["a"], &need(4, 8));
+        small.seat = Seat::Deferred;
+        d.enqueue(small, now, &mut yes());
+        let mut partly = room(32, 64);
+        partly.cores.committed = 24;
+        let freed = d.set_room("a", 1, 2, partly, now, &mut yes());
+        assert_eq!(offered(&freed), ["e0"]);
+        assert!(d.stranded(now).is_empty());
+    }
+
+    /// A one-off run's hold gives way to a review check that may run on the
+    /// machine, so every hold a review waits behind is ordinary or standing
+    /// work, judged by the executor's own seniority rule. Nor does a one-off
+    /// run take a hold where a review waits; it still holds room elsewhere.
+    #[test]
+    fn a_manual_hold_gives_way_to_a_review_check() {
+        let now = 6 * HOUR;
+        let each = need(16, 40);
+        let manual = || {
+            let mut manual = waiting(0, &["a", "b"], &each);
+            manual.seat = Seat::Deferred;
+            manual
+        };
+        let mut d = Dispatcher::default();
+        d.attach("a", 1);
+        d.set_room("a", 1, 1, busy(32, 64), now, &mut yes());
+        let mut alone = manual();
+        alone.candidates.remove("b");
+        let joined = d.enqueue(alone, now, &mut yes());
+        assert_eq!(assigned_to(&joined), [("e0", "a")]);
+        assert!(joined.assigned[0].reserve);
+        d.decline("e0", "a", 1, now, &mut yes());
+        assert_eq!(d.reserved_on("e0"), Some("a"));
+        let review = d.enqueue(waiting(1, &["a"], &each), now, &mut yes());
+        assert_eq!(review.released, [("e0".to_string(), "a".to_string(), 1)]);
+        assert_eq!(assigned_to(&review), [("e1", "a")]);
+        assert_eq!(d.reserved_on("e0"), None);
+        d.decline("e1", "a", 1, now, &mut yes());
+        assert!(d.stranded(now).is_empty());
+
+        let mut d = Dispatcher::default();
+        for machine in ["a", "b"] {
+            d.attach(machine, 1);
+            d.set_room(machine, 1, 1, busy(32, 64), now, &mut yes());
+        }
+        let mut review = waiting(1, &["a"], &each);
+        review.reserve_from_unix_ms = now;
+        d.enqueue(review, now, &mut yes());
+        d.decline("e1", "a", 1, now, &mut yes());
+        let joined = d.enqueue(manual(), now, &mut yes());
+        assert_eq!(assigned_to(&joined), [("e0", "b")], "never on a");
+        d.decline("e0", "b", 1, now, &mut yes());
+        assert!(d.stranded(now).is_empty());
+    }
+
     /// A refusal stands while the machine announces the figures it was given
     /// under: a frame repeating them moves the seq, yet neither the walk nor
     /// an entry's own deadline asks again, and nothing calls it superseded.
@@ -3317,7 +3727,10 @@ mod tests {
         assert_eq!(offered(&effects), vec!["e0", "e1"]);
         let effects = dispatcher.decline("e0", "m", 1, 0, &mut yes());
         assert_eq!(offered(&effects), vec!["e2"], "e0's share goes to e2");
-        assert_eq!(dispatcher.claimed("e2", "m"), Effects::default());
+        assert_eq!(
+            dispatcher.claimed("e2", "m", 0, &mut yes()),
+            Effects::default()
+        );
         assert!(dispatcher.stranded(0).is_empty());
         let effects = dispatcher.decline("e1", "m", 1, 0, &mut yes());
         assert_eq!(
@@ -3447,9 +3860,11 @@ mod tests {
             dispatcher.set_room(machine, 1, 1, busy, 0, &mut yes());
         }
         let mut first = waiting(0, &["bbs", "fedora"], &need(8, 16));
-        first.standing = true;
+        first.seat = STOOD;
+        first.reserve_from_unix_ms = 0;
         let mut second = waiting(1, &["bbs", "fedora"], &need(8, 16));
-        second.standing = true;
+        second.seat = STOOD;
+        second.reserve_from_unix_ms = 0;
         let a = dispatcher.enqueue(first, 0, &mut yes());
         assert_eq!(a.assigned[0].executor_id, "bbs");
         assert!(a.assigned[0].reserve);
@@ -3539,7 +3954,9 @@ mod tests {
                 unmeasured(12),
             );
             w.reserve_from_unix_ms = 0;
-            w.standing = id == 3;
+            if id == 3 {
+                w.seat = STOOD;
+            }
             let offered = d.enqueue(w, 0, &mut yes());
             for offer in offered.assigned {
                 d.decline(
@@ -3627,7 +4044,8 @@ mod tests {
             "small",
             CLAMPED,
         );
-        entry.standing = true;
+        entry.seat = STOOD;
+        entry.reserve_from_unix_ms = 0;
         let joined = dispatcher.enqueue(entry, 0, &mut yes());
         assert_eq!(assigned_to(&joined), vec![("e0", "big")]);
         assert!(joined.assigned[0].reserve);
@@ -4032,7 +4450,8 @@ mod tests {
             let a = if reserve { busy(17, 84) } else { room(17, 84) };
             dispatcher.set_room("a", 1, 1, a, 0, &mut yes());
             let mut w = waiting(0, &["a"], &need(3, 31));
-            w.standing = true;
+            w.seat = STOOD;
+            w.reserve_from_unix_ms = 0;
             w.candidates.get_mut("a").unwrap().key = HardKey {
                 unmeasured_capacity: Some(Some(48 * GIB)),
                 clamped: true,
@@ -4214,7 +4633,31 @@ mod tests {
                         w.queued_at_unix_ms = now;
                         w.horizon_unix_ms = now + rng.gen_range(1..HOUR);
                         w.reserve_from_unix_ms = now + rng.gen_range(0..HOUR);
-                        w.standing = rng.gen_bool(0.1);
+                        // Every seat, with a main-cadence lane entitled from
+                        // its ceiling as placement entitles it.
+                        w.seat = match rng.gen_range(0..10) {
+                            0..=1 => Seat::Deferred,
+                            2 => {
+                                let standing_from_unix_ms =
+                                    now.saturating_sub(rng.gen_range(0..HOUR));
+                                w.reserve_from_unix_ms = now;
+                                Seat::cadence(standing_from_unix_ms)
+                            }
+                            3 => {
+                                let standing_from_unix_ms = now + rng.gen_range(0..HOUR);
+                                // Shared with review work, it is entitled
+                                // no later than review work is.
+                                let answers_ordinary = rng.gen_bool(0.5);
+                                if !answers_ordinary {
+                                    w.reserve_from_unix_ms = standing_from_unix_ms;
+                                }
+                                Seat::Cadence {
+                                    standing_from_unix_ms,
+                                    answers_ordinary,
+                                }
+                            }
+                            _ => Seat::Ordinary,
+                        };
                         w.may_spill = rng.gen_bool(0.9);
                         let compile = rng.gen_bool(0.3);
                         for candidate in w.candidates.values_mut() {
@@ -4258,7 +4701,7 @@ mod tests {
                             .find(|m| dispatcher.offered_on(m).contains(&id));
                         match on {
                             Some(on) if rng.gen_bool(0.5) => {
-                                dispatcher.claimed(&id, on);
+                                dispatcher.claimed(&id, on, now, &mut admit);
                             }
                             _ => {
                                 dispatcher.withdraw(&id, now, &mut admit);
@@ -4348,6 +4791,11 @@ mod tests {
                     if dispatcher.hold_lost(id, on).is_some()
                         || (event == 0 && on.as_str() == machine)
                     {
+                        continue;
+                    }
+                    // Work that yields gives its hold up to higher-tier work
+                    // that may run there (tenet 1502).
+                    if dispatcher.hold_yields_on(&dispatcher.entries[id], on, now) {
                         continue;
                     }
                     // A silent machine (no room yet, away, or turned away
@@ -4593,7 +5041,8 @@ mod tests {
         d.attach("demoted", 1);
         d.set_room("demoted", 1, 1, busy(32, 64), 0, &mut yes());
         let mut entry = waiting(0, &["better", "demoted"], &need(8, 8));
-        entry.standing = true;
+        entry.seat = STOOD;
+        entry.reserve_from_unix_ms = 0;
         entry
             .candidates
             .get_mut("demoted")

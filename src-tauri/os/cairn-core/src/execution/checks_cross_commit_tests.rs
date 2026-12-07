@@ -216,7 +216,14 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
     let ao = orch.clone();
     let mut raw_a = cairn_common::task::spawn(async move {
         ao.fleet
-            .submit_pure_verdict_check(&ao, request, item, None, None, None)
+            .submit_pure_verdict_check(
+                &ao,
+                request,
+                item,
+                None,
+                None,
+                crate::fleet::seat::CheckSeat::Ordinary,
+            )
             .await
     });
     let entry_id = loop {
@@ -279,7 +286,17 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
         let co = orch.clone();
         let task = cairn_common::task::spawn(async move {
             co.fleet
-                .submit_pure_verdict_check(&co, request, item, None, None, Some(key))
+                .submit_pure_verdict_check(
+                    &co,
+                    request,
+                    item,
+                    None,
+                    None,
+                    crate::fleet::seat::CheckSeat::Cadence {
+                        purpose: key,
+                        standing_from_unix_ms: 0,
+                    },
+                )
                 .await
         });
         tokio::time::timeout(std::time::Duration::from_secs(20), async {
@@ -337,7 +354,7 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
                 tool_use_id: bstream,
                 node_kind: "manual-check".into(),
                 owner_job_id: None,
-                purpose: None,
+                seat: crate::fleet::seat::CheckSeat::Ordinary,
             },
             true,
             Arc::new(|_| {}),

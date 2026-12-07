@@ -2076,7 +2076,7 @@ async fn run_in_fleet(orch: &Orchestrator, job: &RegenerationJob) -> BatchOutcom
             mutation_policy: MutationPolicy::AllowDelta,
             status_board: None,
             on_group_complete: None,
-            purpose: None,
+            seat: crate::fleet::seat::CheckSeat::Ordinary,
             publication: None,
         },
     )

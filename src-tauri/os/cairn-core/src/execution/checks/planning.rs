@@ -538,7 +538,7 @@ pub(crate) async fn execute_job_verdict(
             run_context: None,
             status_board: None,
             on_complete: None,
-            purpose: None,
+            seat: crate::fleet::seat::CheckSeat::Ordinary,
             publication: None,
         },
     )
@@ -1585,7 +1585,7 @@ pub(super) async fn submit_single_planned_check_batch(
                     .status_board
                     .clone()
                     .filter(|board| board.engine_owns_verdicts() || board.is_observed()),
-                batch.purpose,
+                batch.seat,
             )
         });
         match board {

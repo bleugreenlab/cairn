@@ -1302,8 +1302,8 @@ pub struct PlannedCheckRequest {
     pub status_board: Option<CheckStatusBoard>,
     /// Awaited with the request's result before it is returned.
     pub on_complete: Option<CheckGroupCompletion>,
-    /// See [`PlannedCheckBatchRequest::purpose`].
-    pub purpose: Option<crate::fleet::purpose::PurposeKey>,
+    /// See [`PlannedCheckBatchRequest::seat`].
+    pub seat: crate::fleet::seat::CheckSeat,
     /// See [`PlannedCheckBatchRequest::publication`].
     pub publication: Option<crate::fleet::PublicationCustody>,
 }
@@ -1325,7 +1325,7 @@ impl PlannedCheckRequest {
             mutation_policy,
             status_board: self.status_board,
             on_group_complete: self.on_complete,
-            purpose: self.purpose,
+            seat: self.seat,
             publication: self.publication,
         }
     }
@@ -1355,14 +1355,16 @@ pub(crate) struct PlannedCheckBatchRequest {
     pub status_board: Option<CheckStatusBoard>,
     /// Awaited with the batch's results before they are returned.
     pub on_group_complete: Option<CheckGroupCompletion>,
-    /// The question this batch answers, when it answers a standing one.
+    /// How this batch waits for room among other waiting work (tenet 1502),
+    /// and the question it answers when it answers a standing one.
     ///
-    /// Present for work whose whole point is to hold one answer current —
-    /// default-branch attestation above all, where each new tip is a newer
-    /// answer to the same question and must replace its predecessor rather than
-    /// run beside it. Absent for one-off work, which asks its question once and
-    /// is in competition with nothing.
-    pub purpose: Option<crate::fleet::purpose::PurposeKey>,
+    /// A standing question is work whose whole point is to hold one answer
+    /// current: default-branch attestation above all, where each new tip is a
+    /// newer answer to the same question and must replace its predecessor
+    /// rather than run beside it. One-off work asks its question once and is in
+    /// competition with nothing; a deliberate one-off request also waits
+    /// behind every other kind of work.
+    pub seat: crate::fleet::seat::CheckSeat,
     /// Set for a publication leg: placement offers it by role, and only to a
     /// measured publisher when it carries the release secret.
     pub publication: Option<crate::fleet::PublicationCustody>,

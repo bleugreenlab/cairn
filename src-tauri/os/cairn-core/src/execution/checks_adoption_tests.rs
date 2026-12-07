@@ -222,11 +222,10 @@ fn producer() -> CheckRunProducer {
         tool_use_id: "main-cadence:project-a:smoke:linux".into(),
         node_kind: "main-check".into(),
         owner_job_id: None,
-        purpose: Some(crate::fleet::purpose::PurposeKey::main_cadence(
-            "project-a",
-            "smoke",
-            "linux",
-        )),
+        seat: crate::fleet::seat::CheckSeat::Cadence {
+            purpose: crate::fleet::purpose::PurposeKey::main_cadence("project-a", "smoke", "linux"),
+            standing_from_unix_ms: 0,
+        },
     }
 }
 
@@ -1549,7 +1548,14 @@ async fn shared_manual_grant(
     let mut manual = cairn_common::task::spawn(async move {
         manual_orch
             .fleet
-            .submit_pure_verdict_check(&manual_orch, manual_request, manual_item, None, None, None)
+            .submit_pure_verdict_check(
+                &manual_orch,
+                manual_request,
+                manual_item,
+                None,
+                None,
+                crate::fleet::seat::CheckSeat::Ordinary,
+            )
             .await
     });
     let entry_id = loop {
@@ -1635,7 +1641,10 @@ async fn shared_manual_grant(
                 batch_item("second", &cadence_input, "main-cadence:p:second:linux"),
                 None,
                 None,
-                Some(key),
+                crate::fleet::seat::CheckSeat::Cadence {
+                    purpose: key,
+                    standing_from_unix_ms: 0,
+                },
             )
             .await
     });

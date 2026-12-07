@@ -1286,6 +1286,10 @@ pub(crate) struct ManualCheckRequest<'a> {
     pub selection: RequestedSelection,
     /// The `check_requests` row this run resolves and records under.
     pub check_request: Option<ManualCheckRequestRow<'a>>,
+    /// A deliberate one-off request (filed with the `requested` cadence),
+    /// which waits behind every other kind of work (tenet 1502). A handoff or
+    /// carried request is filed as a request row too, and is not.
+    pub deferred: bool,
 }
 
 /// The durable check request a manual run serves: its row id, and the number
@@ -1392,6 +1396,7 @@ pub(crate) async fn run_manual_configured_check_with_progress(
         retry,
         selection,
         check_request,
+        deferred,
     } = request;
     let contract = resolve_manual_check_contract_snapshot(
         orch,
@@ -1435,7 +1440,11 @@ pub(crate) async fn run_manual_configured_check_with_progress(
             },
             node_kind: "manual-check".to_string(),
             owner_job_id: Some(job_id),
-            purpose: None,
+            seat: if deferred {
+                crate::fleet::seat::CheckSeat::Deferred
+            } else {
+                crate::fleet::seat::CheckSeat::Ordinary
+            },
         },
         retry,
         progress,
@@ -1833,9 +1842,10 @@ pub(crate) struct CheckRunProducer {
     /// The real job this run serves, when there is one. The main cadence has
     /// none: its `main:{project}` identity names no job row.
     pub(crate) owner_job_id: Option<String>,
-    /// The standing question this run answers, when at most one live answer
-    /// may exist at a time.
-    pub(crate) purpose: Option<crate::fleet::purpose::PurposeKey>,
+    /// How this run waits for room among other waiting work, and the
+    /// standing question it answers when at most one live answer may exist at
+    /// a time.
+    pub(crate) seat: crate::fleet::seat::CheckSeat,
 }
 
 /// Execute one resolved configured-check contract and record its observation.
@@ -1915,7 +1925,7 @@ pub(crate) async fn execute_check_contract(
         tool_use_id,
         node_kind,
         owner_job_id,
-        purpose,
+        seat,
         adopt: _,
     } = producer;
     let project_id = context.project_id.clone();
@@ -2000,7 +2010,7 @@ pub(crate) async fn execute_check_contract(
             let status_board = status_board.clone();
             let node_kind = node_kind.clone();
             let owner_job_id = owner_job_id.clone();
-            let purpose = purpose.clone();
+            let seat = seat.clone();
             let attempts = submitted_attempts.clone();
             let submitted_producer = submitted_producer.clone();
             async move {
@@ -2032,7 +2042,7 @@ pub(crate) async fn execute_check_contract(
                         run_context: None,
                         status_board: Some(status_board.clone()),
                         on_complete: None,
-                        purpose,
+                        seat,
                         publication: None,
                     },
                 )

@@ -896,6 +896,7 @@ async fn a_retired_joiner_ends_its_subscription_and_owes_the_execution_it_retire
                 waiter,
                 priority: CellPriority::ReviewCheck,
                 requesting_job_id: None,
+                seat: crate::fleet::seat::Seat::Ordinary,
             },
         )]),
     );
@@ -2907,7 +2908,7 @@ fn a_waiting_report_names_a_reserved_entry_until_its_hold_ends() {
         let (entry_id, waiter) = enqueue_entry(&pool, &key, None);
         let waiting = Waiting {
             entry_id: entry_id.clone(),
-            standing: true,
+            seat: crate::fleet::seat::Seat::cadence(now),
             priority: cairn_common::wire_vocabulary::CellPriority::ReviewCheck,
             queued_at_unix_ms: now,
             sequence: 0,
@@ -2940,7 +2941,7 @@ fn a_waiting_report_names_a_reserved_entry_until_its_hold_ends() {
     assert_eq!(named(&pool, "exec", 1), held);
     assert!(named(&pool, "other", 1).is_empty(), "another link");
     assert!(named(&pool, "exec", 2).is_empty(), "another generation");
-    pool.with_dispatcher_for_test(|core| core.claimed(&entry_id, "other"));
+    pool.with_dispatcher_for_test(|core| core.claimed(&entry_id, "other", now, &mut |_, _| true));
     assert!(named(&pool, "exec", 1).is_empty(), "claimed elsewhere");
 
     let (pool, entry_id, _waiter) = reserved(&["exec"]);
@@ -3025,7 +3026,7 @@ fn acquisition_identity_is_held_by_the_queue_and_released_on_drop() {
         admission_kind: CellAdmissionKind::Residency,
         interactive: true,
         execution_residency: None,
-        standing: false,
+        seat: crate::fleet::seat::Seat::Ordinary,
     };
     let (entry_id, _rx) = pool.queue.enqueue(new_entry(), unix_time_ms()).unwrap();
     assert!(pool.queue.enqueue(new_entry(), unix_time_ms()).is_err());
@@ -3063,7 +3064,7 @@ async fn acquiring_one_environment_never_gates_another() {
                 admission_kind: CellAdmissionKind::Residency,
                 interactive: true,
                 execution_residency: None,
-                standing: false,
+                seat: crate::fleet::seat::Seat::Ordinary,
             },
             unix_time_ms(),
         )
@@ -4086,7 +4087,7 @@ fn enqueue_entry(
                 admission_kind: CellAdmissionKind::Command,
                 interactive: false,
                 execution_residency: None,
-                standing: false,
+                seat: crate::fleet::seat::Seat::Ordinary,
             },
             unix_time_ms(),
         )
@@ -4108,6 +4109,7 @@ fn dispatched_check(pool: &Fleet, leader: &RequestIdentity) -> (RequestIdentity,
             waiter,
             priority: CellPriority::ReviewCheck,
             requesting_job_id: None,
+            seat: crate::fleet::seat::Seat::Ordinary,
         }
     };
     pool.in_flight.lock().unwrap().open(
@@ -4138,7 +4140,7 @@ fn enqueue_owned_entry(pool: &Fleet, key: &RequestIdentity) -> String {
                 admission_kind: CellAdmissionKind::Command,
                 interactive: false,
                 execution_residency: None,
-                standing: false,
+                seat: crate::fleet::seat::Seat::Ordinary,
             },
             unix_time_ms(),
         )
@@ -4492,7 +4494,7 @@ async fn one_account_says_why_a_pinned_or_spillable_request_waits_on_each_machin
                     admission_kind: CellAdmissionKind::Command,
                     interactive: false,
                     execution_residency: None,
-                    standing: false,
+                    seat: crate::fleet::seat::Seat::Ordinary,
                 },
                 now,
             )
@@ -4639,7 +4641,7 @@ async fn a_wait_on_a_machines_update_records_an_unknown_safe_bound_while_work_re
                 admission_kind: CellAdmissionKind::Command,
                 interactive: false,
                 execution_residency: None,
-                standing: false,
+                seat: crate::fleet::seat::Seat::Ordinary,
             },
             now,
         )
@@ -4694,7 +4696,7 @@ async fn place_interactive(
                 admission_kind: CellAdmissionKind::Command,
                 interactive: true,
                 execution_residency: None,
-                standing: false,
+                seat: crate::fleet::seat::Seat::Ordinary,
             },
             unix_time_ms(),
         )
@@ -4923,7 +4925,7 @@ async fn detached_targeted_requests_wait_only_within_the_return_bound() {
                 admission_kind: CellAdmissionKind::Command,
                 interactive: false,
                 execution_residency: None,
-                standing: false,
+                seat: crate::fleet::seat::Seat::Ordinary,
             },
             now,
         )
@@ -5289,6 +5291,7 @@ fn colocated_link_with_executing_leader(followers: usize) -> ColocatedLeaderLink
                 waiter: tx,
                 priority: CellPriority::ReviewCheck,
                 requesting_job_id: None,
+                seat: crate::fleet::seat::Seat::Ordinary,
             },
         );
         follower_waiters.push((identity, rx));
@@ -6378,6 +6381,7 @@ async fn dropped_coalesced_leader_publishes_terminal_outcome() {
                     waiter: tx,
                     priority: CellPriority::ReviewCheck,
                     requesting_job_id: None,
+                    seat: crate::fleet::seat::Seat::Ordinary,
                 },
             )]),
         );
@@ -6431,6 +6435,7 @@ async fn a_leader_that_panics_holding_the_registry_still_releases_its_subscriber
                 waiter: tx,
                 priority: CellPriority::ReviewCheck,
                 requesting_job_id: None,
+                seat: crate::fleet::seat::Seat::Ordinary,
             },
         )]),
     );
@@ -6479,6 +6484,7 @@ async fn old_leader_completion_cannot_complete_a_recycled_result_key() {
                     waiter: tx_a,
                     priority: CellPriority::ReviewCheck,
                     requesting_job_id: None,
+                    seat: crate::fleet::seat::Seat::Ordinary,
                 },
             )]),
         );
@@ -6513,6 +6519,7 @@ async fn old_leader_completion_cannot_complete_a_recycled_result_key() {
                     waiter: tx_b,
                     priority: CellPriority::ReviewCheck,
                     requesting_job_id: None,
+                    seat: crate::fleet::seat::Seat::Ordinary,
                 },
             )]),
         );
@@ -6562,6 +6569,7 @@ async fn a_subscriber_waits_out_its_leaders_preparation() {
                     waiter: tx,
                     priority: CellPriority::ReviewCheck,
                     requesting_job_id: None,
+                    seat: crate::fleet::seat::Seat::Ordinary,
                 },
             )]),
         );
@@ -6658,6 +6666,7 @@ async fn live_command_process_disables_subscriber_acquisition_deadline() {
                     waiter: tx,
                     priority: CellPriority::ReviewCheck,
                     requesting_job_id: None,
+                    seat: crate::fleet::seat::Seat::Ordinary,
                 },
             )]),
         );
@@ -7638,7 +7647,7 @@ async fn immobile_work_waits_out_its_homes_pipe_floor_and_places_on_recovery() {
                 admission_kind: CellAdmissionKind::Command,
                 interactive: false,
                 execution_residency: None,
-                standing: false,
+                seat: crate::fleet::seat::Seat::Ordinary,
             },
             now,
         )
@@ -8385,7 +8394,7 @@ async fn joined(
                 admission_kind: CellAdmissionKind::Command,
                 interactive: false,
                 execution_residency: None,
-                standing: false,
+                seat: crate::fleet::seat::Seat::Ordinary,
             },
             unix_time_ms(),
         )
@@ -8842,7 +8851,7 @@ async fn place_through_dispatcher(
                 admission_kind: CellAdmissionKind::Command,
                 interactive: false,
                 execution_residency: None,
-                standing: false,
+                seat: crate::fleet::seat::Seat::Ordinary,
             },
             unix_time_ms(),
         )
@@ -14837,6 +14846,7 @@ fn cancelling_one_subscriber_job_keeps_other_jobs_execution() {
                     waiter: first_tx,
                     priority: CellPriority::ReviewCheck,
                     requesting_job_id: Some("job-a".into()),
+                    seat: crate::fleet::seat::Seat::Ordinary,
                 },
             ),
             (
@@ -14845,6 +14855,7 @@ fn cancelling_one_subscriber_job_keeps_other_jobs_execution() {
                     waiter: second_tx,
                     priority: CellPriority::ReviewCheck,
                     requesting_job_id: Some("job-b".into()),
+                    seat: crate::fleet::seat::Seat::Ordinary,
                 },
             ),
         ]),
@@ -14884,6 +14895,7 @@ fn admit_request(registry: &mut InFlightRegistry, request: &CellRequest) -> (Coa
             waiter,
             priority: request.priority,
             requesting_job_id: request.requesting_job_id.clone(),
+            seat: crate::fleet::seat::Seat::Ordinary,
         },
     )
 }
@@ -15090,6 +15102,7 @@ fn register_coalesced(
                 waiter,
                 priority: CellPriority::ReviewCheck,
                 requesting_job_id: Some(job.into()),
+                seat: crate::fleet::seat::Seat::Ordinary,
             },
         );
     }
@@ -15131,6 +15144,7 @@ async fn a_compaction_spares_the_jobs_review_priority_work() {
                     waiter,
                     priority,
                     requesting_job_id: Some("job".into()),
+                    seat: crate::fleet::seat::Seat::Ordinary,
                 },
             );
         }
@@ -15193,7 +15207,7 @@ fn a_compaction_cancels_the_jobs_claimed_batch_and_not_its_review_check() {
                     admission_kind: CellAdmissionKind::Command,
                     interactive: false,
                     execution_residency: None,
-                    standing: false,
+                    seat: crate::fleet::seat::Seat::Ordinary,
                 },
                 unix_time_ms(),
             )
@@ -15402,6 +15416,7 @@ async fn a_follower_joining_a_cancelled_execution_learns_why() {
                     waiter: follower_tx,
                     priority: CellPriority::ReviewCheck,
                     requesting_job_id: Some("other-job".into()),
+                    seat: crate::fleet::seat::Seat::Ordinary,
                 },
             );
         registry
@@ -15514,6 +15529,7 @@ fn abandoning_last_subscriber_keeps_the_leader_coalescible_until_terminal_outcom
                     waiter: first_tx,
                     priority: CellPriority::ReviewCheck,
                     requesting_job_id: Some("job".into()),
+                    seat: crate::fleet::seat::Seat::Ordinary,
                 },
             )]),
         );
@@ -15544,6 +15560,7 @@ fn abandoning_last_subscriber_keeps_the_leader_coalescible_until_terminal_outcom
             waiter: resubmit_tx,
             priority: CellPriority::ReviewCheck,
             requesting_job_id: Some("job".into()),
+            seat: crate::fleet::seat::Seat::Ordinary,
         },
     );
     assert!(
@@ -15570,6 +15587,7 @@ fn register_held_subscriber(
                 waiter,
                 priority: CellPriority::ReviewCheck,
                 requesting_job_id: Some("job".into()),
+                seat: crate::fleet::seat::Seat::Ordinary,
             },
         )]),
     );
@@ -15725,6 +15743,7 @@ fn ownerless_preparing_leader_rewrites_stale_capacity_as_connected_stalled() {
                     waiter: tx,
                     priority: CellPriority::ReviewCheck,
                     requesting_job_id: Some("job".into()),
+                    seat: crate::fleet::seat::Seat::Ordinary,
                 },
             )]),
         );
@@ -16882,6 +16901,206 @@ async fn next_work_frame(
     }
 }
 
+/// A branch review check that coalesces onto a main-cadence run still before
+/// its freshness ceiling lifts that run out of yielding: the review waits in
+/// its own ordinary seat, and the run keeps its ceiling as the instant it
+/// stands and is entitled to hold room (tenet 1502).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_review_joining_a_fresh_main_cadence_run_lifts_it_out_of_yielding() {
+    use crate::fleet::seat::{CheckSeat, Seat};
+    let temp = tempfile::tempdir().unwrap();
+    let orch = test_orchestrator(temp.path()).await;
+    let (sender, mut executor) = mpsc::unbounded_channel();
+    orch.fleet.attach_announced_executor(sender);
+    let check = |request_id: &str| {
+        let mut request = provenance_request();
+        request.request_id = request_id.into();
+        request.repository = RepositoryLocator::ScratchOnly {
+            owner_id: request.project_id.clone(),
+        };
+        request.wait_horizon_unix_ms = unix_time_ms() + 60_000;
+        let item = PureVerdictBatchItem {
+            result_identity: result_identity(),
+            process: cache_batch_item(Vec::new()),
+        };
+        (request, item)
+    };
+    let ceiling = unix_time_ms() + 3_600_000;
+    let cadence_orch = orch.clone();
+    let (request, item) = check("cadence");
+    let _cadence = cairn_common::task::spawn(async move {
+        cadence_orch
+            .fleet
+            .submit_pure_verdict_check(
+                &cadence_orch,
+                request,
+                item,
+                None,
+                None,
+                CheckSeat::Cadence {
+                    purpose: purpose::PurposeKey::main_cadence("p", "smoke", "linux"),
+                    standing_from_unix_ms: ceiling,
+                },
+            )
+            .await
+    });
+    let Some(ExecutorMessage::Offer { entry_id, .. }) = next_work_frame(&mut executor).await else {
+        panic!("the cadence run is offered");
+    };
+    let seats = |orch: &crate::orchestrator::Orchestrator| {
+        (
+            orch.fleet.queue.with_entry(&entry_id, |entry| entry.seat()),
+            orch.fleet
+                .with_dispatcher_for_test(|core| core.seat_of(&entry_id)),
+        )
+    };
+    let (queued, placed) = seats(&orch);
+    assert_eq!(queued, Some(Seat::cadence(ceiling)));
+    assert_eq!(placed, Some((Seat::cadence(ceiling), ceiling)));
+    assert!(
+        Seat::cadence(ceiling).yields(unix_time_ms()),
+        "alone, it yields"
+    );
+
+    let review_orch = orch.clone();
+    let (request, item) = check("review");
+    let _review = cairn_common::task::spawn(async move {
+        review_orch
+            .fleet
+            .submit_pure_verdict_check(&review_orch, request, item, None, None, CheckSeat::Ordinary)
+            .await
+    });
+    let shared = Seat::Cadence {
+        standing_from_unix_ms: ceiling,
+        answers_ordinary: true,
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while seats(&orch).1.map(|(seat, _)| seat) != Some(shared) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the review's join reseats the run it joined");
+    let (queued, placed) = seats(&orch);
+    assert_eq!(queued, Some(shared), "the queue's lines agree");
+    let (_, reserve_from) = placed.unwrap();
+    assert!(reserve_from <= ceiling, "its ceiling still entitles it");
+    let now = unix_time_ms();
+    assert_eq!(shared.tier(now), Seat::Ordinary.tier(now));
+    assert!(!shared.yields(now) && shared.stands(ceiling));
+}
+
+/// Two joins racing each other apply their seats in the order placement read
+/// them. A deferred request's reseat that started first but waited on the
+/// placement lock while a review joined reads the review too: it cannot
+/// install the older, yielding combination over the review's lift.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reseat_waiting_on_placement_reads_the_joins_that_arrived_meanwhile() {
+    use crate::fleet::seat::{CheckSeat, Seat};
+    let temp = tempfile::tempdir().unwrap();
+    let orch = test_orchestrator(temp.path()).await;
+    let (sender, mut executor) = mpsc::unbounded_channel();
+    orch.fleet.attach_announced_executor(sender);
+    let mut request = provenance_request();
+    request.request_id = "cadence".into();
+    request.repository = RepositoryLocator::ScratchOnly {
+        owner_id: request.project_id.clone(),
+    };
+    request.wait_horizon_unix_ms = unix_time_ms() + 60_000;
+    let leader = (request.request_id.clone(), request.attempt_id.clone());
+    let item = PureVerdictBatchItem {
+        result_identity: result_identity(),
+        process: cache_batch_item(Vec::new()),
+    };
+    let ceiling = unix_time_ms() + 3_600_000;
+    let cadence_orch = orch.clone();
+    let _cadence = cairn_common::task::spawn(async move {
+        cadence_orch
+            .fleet
+            .submit_pure_verdict_check(
+                &cadence_orch,
+                request,
+                item,
+                None,
+                None,
+                CheckSeat::Cadence {
+                    purpose: purpose::PurposeKey::main_cadence("p", "smoke", "linux"),
+                    standing_from_unix_ms: ceiling,
+                },
+            )
+            .await
+    });
+    let Some(ExecutorMessage::Offer { entry_id, .. }) = next_work_frame(&mut executor).await else {
+        panic!("the cadence run is offered");
+    };
+    let join = |fleet: &Fleet, name: &str, seat: Seat| {
+        let mut registry = fleet.in_flight.lock().unwrap();
+        let key = registry
+            .by_key
+            .keys()
+            .find(|key| key.leader == leader)
+            .cloned()
+            .expect("the cadence run leads an execution");
+        let (waiter, _) = oneshot::channel();
+        registry.by_key.get_mut(&key).unwrap().subscribers.insert(
+            (name.to_string(), format!("{name}-attempt")),
+            CoalescedSubscriber {
+                waiter,
+                priority: CellPriority::ReviewCheck,
+                requesting_job_id: None,
+                seat,
+            },
+        );
+    };
+
+    // Placement is busy; a deferred request joins and its reseat waits.
+    let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder_fleet = orch.fleet.clone();
+    let holder = tokio::task::spawn_blocking(move || {
+        holder_fleet.with_dispatcher_for_test(|_| {
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        })
+    });
+    held_rx.recv().unwrap();
+    join(&orch.fleet, "manual", Seat::Deferred);
+    let reseat_fleet = orch.fleet.clone();
+    let reseat_leader = leader.clone();
+    let deferred_reseat =
+        tokio::task::spawn_blocking(move || reseat_fleet.reseat_leader(&reseat_leader));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // A review joins while that reseat still waits for the lock.
+    join(&orch.fleet, "review", Seat::Ordinary);
+    release_tx.send(()).unwrap();
+    holder.await.unwrap();
+    deferred_reseat.await.unwrap();
+
+    let shared = Seat::Cadence {
+        standing_from_unix_ms: ceiling,
+        answers_ordinary: true,
+    };
+    assert_eq!(
+        orch.fleet
+            .with_dispatcher_for_test(|core| core.seat_of(&entry_id))
+            .map(|(seat, _)| seat),
+        Some(shared),
+        "the waiting reseat read the review that joined meanwhile"
+    );
+    assert_eq!(
+        orch.fleet.queue.with_entry(&entry_id, |entry| entry.seat()),
+        Some(shared)
+    );
+    // A stale read published late is ignored.
+    orch.fleet
+        .queue
+        .set_seat(&leader, Seat::cadence(ceiling), 0);
+    assert_eq!(
+        orch.fleet.queue.with_entry(&entry_id, |entry| entry.seat()),
+        Some(shared)
+    );
+}
+
 /// A shared execution belongs to everyone who joined it, not to the caller
 /// that happened to open it.
 ///
@@ -16925,7 +17144,7 @@ async fn a_shared_execution_outlives_the_runtime_of_the_wave_that_opened_it() {
             tokio::select! {
                 _ = wave_orch
                     .fleet
-                    .submit_pure_verdict_check(&wave_orch, request, item, None, None, None) => {
+                    .submit_pure_verdict_check(&wave_orch, request, item, None, None, crate::fleet::seat::CheckSeat::Ordinary) => {
                     panic!("the wave is cancelled before its check settles")
                 }
                 _ = wave_cancelled => {}
@@ -16942,7 +17161,14 @@ async fn a_shared_execution_outlives_the_runtime_of_the_wave_that_opened_it() {
     let follower = cairn_common::task::spawn(async move {
         follower_orch
             .fleet
-            .submit_pure_verdict_check(&follower_orch, request, item, None, None, None)
+            .submit_pure_verdict_check(
+                &follower_orch,
+                request,
+                item,
+                None,
+                None,
+                crate::fleet::seat::CheckSeat::Ordinary,
+            )
             .await
     });
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -17074,7 +17300,7 @@ async fn a_success_callback_waits_for_the_enclosing_storage_outcome() {
                     },
                     None,
                     Some(board),
-                    None,
+                    crate::fleet::seat::CheckSeat::Ordinary,
                 )
                 .await
         }
@@ -17627,7 +17853,7 @@ async fn work_refused_a_model_s_room_waits_reports_the_refusal_and_places_when_i
                 admission_kind: CellAdmissionKind::Command,
                 interactive: false,
                 execution_residency: None,
-                standing: false,
+                seat: crate::fleet::seat::Seat::Ordinary,
             },
             unix_time_ms(),
         )
@@ -17710,7 +17936,7 @@ async fn unmeasured_work_waits_out_a_loading_model_and_places_once_it_is_healthy
                 admission_kind: CellAdmissionKind::Command,
                 interactive: false,
                 execution_residency: None,
-                standing: false,
+                seat: crate::fleet::seat::Seat::Ordinary,
             },
             unix_time_ms(),
         )

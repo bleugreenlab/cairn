@@ -1200,7 +1200,7 @@ impl Fleet {
                     // An acquisition is what provisions the environment, so
                     // it never names one to run inside.
                     execution_residency: None,
-                    standing: false,
+                    seat: crate::fleet::seat::Seat::Ordinary,
                 },
                 unix_time_ms(),
             ) else {

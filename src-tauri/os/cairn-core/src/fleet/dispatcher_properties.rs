@@ -159,7 +159,7 @@ fn new_entry(request: &CellRequest) -> queue::NewEntry {
         admission_kind: CellAdmissionKind::Command,
         interactive: false,
         execution_residency: None,
-        standing: false,
+        seat: crate::fleet::seat::Seat::Ordinary,
     }
 }
 

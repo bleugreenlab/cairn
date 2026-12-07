@@ -67,7 +67,7 @@ fn request() -> PlannedCheckRequest {
         run_context: None,
         status_board: None,
         on_complete: None,
-        purpose: None,
+        seat: crate::fleet::seat::CheckSeat::Ordinary,
         publication: None,
     }
 }

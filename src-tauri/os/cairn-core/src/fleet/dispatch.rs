@@ -2008,6 +2008,7 @@ impl Fleet {
                     waiter: tx,
                     priority: request.priority,
                     requesting_job_id: request.requesting_job_id.clone(),
+                    seat: super::seat::Seat::Ordinary,
                 },
             );
             if opened {
@@ -2275,8 +2276,9 @@ impl Fleet {
         item: PureVerdictBatchItem,
         run_context: Option<crate::mcp::handlers::RunContext>,
         check_status_board: Option<crate::execution::checks::CheckStatusBoard>,
-        purpose: Option<purpose::PurposeKey>,
+        seat: super::seat::CheckSeat,
     ) -> CoalescedDelivery {
+        let purpose = seat.purpose().cloned();
         if request.mutation_policy != MutationPolicy::PureVerdict {
             return Err(CoalescedWaitError::refused(executor_unavailable(
                 "a check verdict requires the pure-verdict mutation policy".into(),
@@ -2298,11 +2300,12 @@ impl Fleet {
             // admitting first could dispatch beside one this process has not
             // read yet.
             self.await_purpose_debts_loaded().await;
+            let armed_at = unix_time_ms();
             let admission =
                 self.purposes
                     .lock()
                     .unwrap()
-                    .admit(key.clone(), leader.clone(), unix_time_ms());
+                    .admit(key.clone(), leader.clone(), armed_at);
             match admission {
                 purpose::Admission::Admitted => {}
                 purpose::Admission::Replaced { retire, phase } => {
@@ -2392,6 +2395,7 @@ impl Fleet {
                     waiter: tx,
                     priority: request.priority,
                     requesting_job_id: request.requesting_job_id.clone(),
+                    seat: seat.seat(),
                 },
             );
             if let Some(handle) = &manual_handle {
@@ -2414,6 +2418,13 @@ impl Fleet {
                 (physical, None)
             }
         };
+        // A joined execution now answers this request too, so it waits in
+        // the seat of all its requests together: a review lifts a one-off or
+        // a fresh main-cadence run out of yielding, and a main-cadence lane
+        // brings its ceiling.
+        if newly_claimed.is_none() {
+            self.reseat_leader(&physical);
+        }
         let admission_subscriber = CoalescedSubscriberDropGuard {
             pool: self.clone(),
             identity: subscriber.clone(),
@@ -3540,7 +3551,7 @@ impl Fleet {
             .collect();
         let batch_items_share_the_machine = plan.parallel_width > 1;
         let profile_identity = request.command_resource_identity.clone();
-        let standing = self.purposes.lock().unwrap().live_key_of(&key).is_some();
+        let seat = self.seat_of(&key);
         // One entry stands for this work from here until it settles. Placement
         // may offer it to several machines in turn; the entry, the waiter behind
         // it, and its binding chain outlive every one of those attempts.
@@ -3552,7 +3563,7 @@ impl Fleet {
                 execution_residency: batch
                     .as_ref()
                     .and_then(|batch| batch.execution_residency.clone()),
-                standing,
+                seat,
             },
             unix_time_ms(),
         ) else {

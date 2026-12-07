@@ -2598,7 +2598,7 @@ async fn run_turn_end_checks_inner(
                     // A turn-end request answers for one node's own tip, so no
                     // other request asks its question and there is nothing for
                     // it to displace.
-                    purpose: None,
+                    seat: crate::fleet::seat::CheckSeat::Ordinary,
                     publication: None,
                 }
             })
@@ -3025,7 +3025,7 @@ async fn run_pin_bump_lane(
             ),
             node_kind: format!("pin-bump {}", lane.platform),
             owner_job_id: Some(scope.job_id.clone()),
-            purpose: None,
+            seat: crate::fleet::seat::CheckSeat::Ordinary,
         },
         false,
         std::sync::Arc::new(|_| {}),
