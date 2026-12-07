@@ -1146,7 +1146,9 @@ async fn fixed_sql_helpers_name_their_statement_instead_of_a_raw_borrow() {
 #[tokio::test]
 async fn a_database_short_of_a_lineage_head_is_not_audited() {
     let temp = tempdir().unwrap();
-    let db = LocalDb::open(temp.path().join("toy.db")).await.unwrap();
+    let db = LocalDb::open_unsynced_for_test(temp.path().join("toy.db"))
+        .await
+        .unwrap();
     db.execute_batch(
         "CREATE TABLE executions (id TEXT PRIMARY KEY, snapshot TEXT, released_at INTEGER)",
     )

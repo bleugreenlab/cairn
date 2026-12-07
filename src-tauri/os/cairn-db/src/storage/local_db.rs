@@ -781,11 +781,10 @@ pub struct LocalDb {
     #[cfg(test)]
     connections_created: AtomicUsize,
     /// Every connection this handle opens runs `PRAGMA synchronous = OFF`, so
-    /// commits and checkpoints skip `fsync`. Set only by
-    /// [`Self::open_unsynced_for_test`], for throwaway test databases whose
+    /// commits and checkpoints skip `fsync`. Set only by [`Self::open_scratch`]
+    /// (and the test opens built on it), for throwaway databases whose
     /// durability across a power loss is meaningless; on a write-saturated
     /// disk-backed temp dir those fsyncs dominated database-backed tests.
-    #[cfg(any(test, feature = "test-utils"))]
     synchronous_off: bool,
     /// [`READ_STATEMENT_BOUND`] outside tests, which shorten it.
     read_bound: Duration,
@@ -840,15 +839,25 @@ impl LocalDb {
         Self::open_local(path, RetryConfig::default(), Some(lineage)).await
     }
 
-    /// Open a throwaway test database whose connections never `fsync`.
-    ///
-    /// Production opens keep the engine's default `synchronous = FULL`; only the
-    /// migrated-test-database fixture and its template build come through here.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub(super) async fn open_unsynced_for_test(path: impl AsRef<Path>) -> DbResult<Self> {
+    /// Open a scratch database whose connections never `fsync`: one its caller
+    /// creates in a temporary directory and removes before returning, so no
+    /// state in it can outlive a power loss that would need the sync. Every
+    /// database that outlives the call opens with [`open`](Self::open) and keeps
+    /// the engine's default `synchronous = FULL`.
+    pub(crate) async fn open_scratch(path: impl AsRef<Path>) -> DbResult<Self> {
         let mut db = Self::unconfigured(path, RetryConfig::default()).await?;
         db.synchronous_off = true;
         db.finish_open(None).await
+    }
+
+    /// Open a throwaway test database whose connections never `fsync`, as
+    /// [`open_scratch`](Self::open_scratch) does. A test that needs a bare or
+    /// partly migrated database opens it here; one that needs the full private
+    /// chain takes [`open_migrated_for_test`](Self::open_migrated_for_test)'s
+    /// template copy instead.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub async fn open_unsynced_for_test(path: impl AsRef<Path>) -> DbResult<Self> {
+        Self::open_scratch(path).await
     }
 
     async fn open_local(
@@ -887,7 +896,6 @@ impl LocalDb {
             write_transaction_count: AtomicUsize::new(0),
             #[cfg(test)]
             connections_created: AtomicUsize::new(0),
-            #[cfg(any(test, feature = "test-utils"))]
             synchronous_off: false,
             read_bound: READ_STATEMENT_BOUND,
             #[cfg(any(test, feature = "test-utils"))]
@@ -1331,7 +1339,6 @@ impl LocalDb {
             .await?;
         // Per connection in the engine: the sync mode a commit or checkpoint
         // honours is the one on the connection that runs it.
-        #[cfg(any(test, feature = "test-utils"))]
         if self.synchronous_off {
             conn.execute("PRAGMA synchronous = OFF", ()).await?;
         }
@@ -4406,11 +4413,12 @@ mod tests {
         );
     }
 
-    /// Only the test fixture trades durability for speed: a production open
-    /// keeps the engine's `synchronous = FULL` (2), while every connection of a
-    /// migrated test database, pooled or direct, runs with `OFF` (0).
+    /// Only test fixtures and scratch databases trade durability for speed: a
+    /// production open keeps the engine's `synchronous = FULL` (2), while every
+    /// connection of a migrated test database or a scratch database, pooled or
+    /// direct, runs with `OFF` (0).
     #[tokio::test]
-    async fn only_test_databases_skip_fsync() {
+    async fn only_test_and_scratch_databases_skip_fsync() {
         let dir = tempdir().unwrap();
         let production = LocalDb::open(dir.path().join("production.db"))
             .await
@@ -4428,6 +4436,14 @@ mod tests {
             .unwrap();
         assert_eq!(query_i64(&test, "PRAGMA synchronous").await.unwrap(), 0);
         let direct = test.connect().await.unwrap();
+        let mut rows = direct.query("PRAGMA synchronous", ()).await.unwrap();
+        assert_eq!(rows.next().await.unwrap().unwrap().i64(0).unwrap(), 0);
+
+        let scratch = LocalDb::open_scratch(dir.path().join("scratch.db"))
+            .await
+            .unwrap();
+        assert_eq!(query_i64(&scratch, "PRAGMA synchronous").await.unwrap(), 0);
+        let direct = scratch.connect().await.unwrap();
         let mut rows = direct.query("PRAGMA synchronous", ()).await.unwrap();
         assert_eq!(rows.next().await.unwrap().unwrap().i64(0).unwrap(), 0);
     }

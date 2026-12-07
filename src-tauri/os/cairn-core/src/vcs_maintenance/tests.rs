@@ -143,7 +143,7 @@ mod rows {
     #[tokio::test]
     async fn the_object_store_migration_keeps_existing_rows_and_accepts_compactions() {
         let temp = TempDir::new().unwrap();
-        let db = LocalDb::open(temp.path().join("migration.db"))
+        let db = LocalDb::open_unsynced_for_test(temp.path().join("migration.db"))
             .await
             .unwrap();
         // Select by name, since a sibling migration can renumber this one, and

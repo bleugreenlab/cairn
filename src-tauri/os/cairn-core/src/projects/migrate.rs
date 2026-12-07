@@ -482,23 +482,11 @@ pub(super) mod tests {
 
     use async_trait::async_trait;
     use cairn_db::storage::skyline_watermarks::{record_event_insert, record_vibe_change};
-    use tempfile::tempdir;
 
     use super::*;
     use crate::channels::discord::{DiscordApi, DiscordGuildPermissions, DiscordRemoteChannel};
     use crate::channels::discord_surfaces::DiscordSurfaceReconciler;
-    use crate::storage::{MigrationRunner, RowExt, TURSO_MIGRATIONS};
-
-    pub(in crate::projects) async fn migrated_db(
-        name: &str,
-        migrations: Vec<crate::storage::Migration>,
-    ) -> LocalDb {
-        let temp = tempdir().unwrap();
-        let path = temp.keep().join(name);
-        let db = LocalDb::open(path).await.unwrap();
-        MigrationRunner::new(migrations).run(&db).await.unwrap();
-        db
-    }
+    use crate::storage::{migrated_test_db, RowExt};
 
     #[derive(Default)]
     struct CountingDiscordApi {
@@ -810,8 +798,7 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn routed_delete_sweeps_channel_state_and_quiets_discord() {
-        let db =
-            Arc::new(migrated_db("project-delete-channels.db", TURSO_MIGRATIONS.to_vec()).await);
+        let db = Arc::new(migrated_test_db("project-delete-channels.db").await);
         seed_complete_project_graph(&db).await;
         seed_key_addressed_channel_state(&db, "delete").await;
         db.execute_batch(
@@ -918,8 +905,7 @@ pub(super) mod tests {
     /// stays.
     #[tokio::test]
     async fn routed_delete_sweeps_operator_delivery_rows_by_their_message() {
-        let db =
-            Arc::new(migrated_db("project-delete-operator.db", TURSO_MIGRATIONS.to_vec()).await);
+        let db = Arc::new(migrated_test_db("project-delete-operator.db").await);
         seed_complete_project_graph(&db).await;
         db.execute_batch(
             r#"
@@ -968,11 +954,7 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn turso_enforces_declared_foreign_key_delete_actions() {
-        let db = migrated_db(
-            "project-delete-fk-enforcement.db",
-            TURSO_MIGRATIONS.to_vec(),
-        )
-        .await;
+        let db = migrated_test_db("project-delete-fk-enforcement.db").await;
         seed_complete_project_graph(&db).await;
 
         let error = db
@@ -1016,7 +998,7 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn channel_key_manifest_covers_project_key_columns() {
-        let db = migrated_db("channel-key-coverage.db", TURSO_MIGRATIONS.to_vec()).await;
+        let db = migrated_test_db("channel-key-coverage.db").await;
         let tables = db
             .query_all(
                 "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '__turso_internal_%'",

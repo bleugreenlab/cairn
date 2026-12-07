@@ -891,7 +891,7 @@ async fn a_rolled_back_write_stores_and_announces_nothing() {
 async fn the_backfill_stores_what_the_oracle_derives_from_legacy_rows() {
     use cairn_db::storage::{MigrationRunner, TURSO_MIGRATIONS};
     let temp = tempfile::tempdir().unwrap();
-    let db = LocalDb::open(temp.path().join("stored-backfill.turso.db"))
+    let db = LocalDb::open_unsynced_for_test(temp.path().join("stored-backfill.turso.db"))
         .await
         .unwrap();
     let first = "operator_notifications";

@@ -382,7 +382,7 @@ async fn copy_into(
     let started = Instant::now();
     let mut phases = CopyPhases::default();
 
-    let source = LocalDb::open(source_path).await?;
+    let source = open_store(source_path).await?;
     let source_fold = fold(&source, 0).await?;
     if source_fold.log_bytes_after > SOURCE_LOG_LIMIT {
         return Err(ReclaimError::Refused(format!(
@@ -398,7 +398,7 @@ async fn copy_into(
     phases.schema_check_ms = check_replay(&entries, dest_path).await?;
 
     let schema_started = Instant::now();
-    let dest = LocalDb::open(dest_path).await?;
+    let dest = open_store(dest_path).await?;
     let mut dest_page_size = scalar(&dest, "PRAGMA page_size").await?.unwrap_or(0);
     if source_page_size > 0 && dest_page_size != source_page_size {
         dest.consume_query(&format!("PRAGMA page_size = {source_page_size}"))
@@ -719,11 +719,22 @@ fn dedupe(rows: Vec<(i64, SchemaEntry)>) -> (Vec<SchemaEntry>, Vec<SchemaDuplica
     (entries, duplicates.into_values().collect())
 }
 
+/// Open a copy's source or destination. Both are real stores, so they keep
+/// `synchronous = FULL`; under test both are throwaway files in a temp dir, so
+/// their connections skip `fsync` as every other test database's do.
+async fn open_store(path: &Path) -> DbResult<LocalDb> {
+    #[cfg(test)]
+    return LocalDb::open_unsynced_for_test(path).await;
+    #[cfg(not(test))]
+    LocalDb::open(path).await
+}
+
 /// Replay `entries` into an empty scratch database beside `dest`, in the
 /// copy's order, and compare what it holds with them: the copy will execute
 /// the same statements, so a statement that fails or stores something else
 /// here would fail or differ there, after the rows. Returns the check's wall
-/// time; the scratch database is removed either way.
+/// time; the scratch database is removed either way, so it is opened without
+/// `fsync`.
 async fn check_replay(entries: &[SchemaEntry], dest: &Path) -> Result<u64, ReclaimError> {
     let started = Instant::now();
     let dir = dest
@@ -739,7 +750,7 @@ async fn check_replay(entries: &[SchemaEntry], dest: &Path) -> Result<u64, Recla
                 dir.display()
             ))
         })?;
-    let db = LocalDb::open(scratch.path().join("schema-check.db")).await?;
+    let db = LocalDb::open_scratch(scratch.path().join("schema-check.db")).await?;
     let mut writer = Writer::default();
     let mut problems = Vec::new();
     for kind in REPLAY_ORDER {
@@ -1194,8 +1205,8 @@ async fn verify_in(
 ) -> Result<Verification, ReclaimError> {
     let started = Instant::now();
     let mut phases = VerifyPhases::default();
-    let source = LocalDb::open(source_path).await?;
-    let dest = LocalDb::open(dest_path).await?;
+    let source = open_store(source_path).await?;
+    let dest = open_store(dest_path).await?;
 
     let phase = Instant::now();
     let (source_schema, source_schema_duplicates) = read_schema(&source).await?;

@@ -1983,7 +1983,7 @@ mod tests {
     /// is never written.
     #[tokio::test]
     async fn a_row_gone_by_its_page_is_vanished_and_a_reused_rowid_is_not_written() {
-        let db = migrated_db("export-vanished.db", TURSO_MIGRATIONS.to_vec()).await;
+        let db = migrated_test_db("export-vanished.db").await;
         seed_complete_project_graph(&db).await;
         insert_other_project(&db).await;
         let rowid_of = |id: &'static str| {
@@ -2044,8 +2044,6 @@ mod tests {
         assert_eq!(issues[0]["id"], "issue-delete");
     }
 
-    use crate::storage::TURSO_MIGRATIONS;
-
     async fn insert_other_project(db: &LocalDb) {
         db.execute_batch(
             "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
@@ -2065,5 +2063,6 @@ mod tests {
             .collect()
     }
 
-    use crate::projects::migrate::tests::{migrated_db, seed_complete_project_graph};
+    use crate::projects::migrate::tests::seed_complete_project_graph;
+    use crate::storage::migrated_test_db;
 }

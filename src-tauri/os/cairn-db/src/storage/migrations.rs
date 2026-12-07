@@ -2093,10 +2093,14 @@ mod tests {
              `NEXT_name.sql` file with a `-- lineage:` header",
             crate::storage::migration_files::CUTOVER
         );
-        // The runner applied the registry in order (`migrated_db` holds it to
-        // that), so the tail's stems are the registry's past the pin.
+        // The runner applied every registered migration once, in registry
+        // order, so the tail's stems are the registry's past the pin.
         let registry = TURSO_MIGRATIONS;
-        assert_eq!(applied.len(), registry.len());
+        let registered: Vec<String> = registry
+            .iter()
+            .map(|migration| format!("{}_{}", migration.version(), migration.name()))
+            .collect();
+        assert_eq!(applied, registered);
         let tail: Vec<String> = registry[pinned.len()..]
             .iter()
             .map(|migration| {
@@ -2136,24 +2140,18 @@ mod tests {
         assert_eq!(registered, expected);
     }
 
-    /// The full private lineage applied to a fresh database.
+    /// The full private lineage applied to a fresh database, copied from the
+    /// run's migrated template rather than replayed.
     ///
-    /// Checks only that the runner applied every registered migration once, in
-    /// registry order. Which migrations those are, and in what order, is
-    /// `private_migrations_apply_in_order`'s pin, so adding a migration fails
-    /// that one test rather than every test that merely needs the real schema.
+    /// That the runner applies every registered migration once, in registry
+    /// order, and which migrations those are, is
+    /// `private_migrations_apply_in_order`'s replay and pin, so adding a
+    /// migration fails that one test rather than every test that merely needs
+    /// the real schema.
     async fn migrated_db() -> DbResult<LocalDb> {
         let temp = tempdir()?;
         let path = temp.keep().join("cairn-real-turso-schema.db");
-        let db = LocalDb::open(path).await?;
-        let applied = MigrationRunner::new(TURSO_MIGRATIONS.to_vec())
-            .run(&db)
-            .await?;
-        let registered: Vec<String> = TURSO_MIGRATIONS
-            .iter()
-            .map(|migration| format!("{}_{}", migration.version(), migration.name()))
-            .collect();
-        assert_eq!(applied, registered);
+        let db = LocalDb::open_migrated_for_test(path).await?;
         assert_eq!(
             query_i64(
                 &db,
@@ -2176,7 +2174,7 @@ mod tests {
     #[tokio::test]
     async fn pending_withdrawal_migration_deduplicates_deterministically() {
         let temp = tempdir().unwrap();
-        let db = LocalDb::open(temp.path().join("pending-migration.db"))
+        let db = LocalDb::open_unsynced_for_test(temp.path().join("pending-migration.db"))
             .await
             .unwrap();
         db.execute_script(
@@ -2262,7 +2260,7 @@ mod tests {
     #[tokio::test]
     async fn misfired_legacy_write_requests_are_deleted_and_their_consumers_cancelled() {
         let temp = tempdir().unwrap();
-        let db = LocalDb::open(temp.path().join("legacy-write-misfire.db"))
+        let db = LocalDb::open_unsynced_for_test(temp.path().join("legacy-write-misfire.db"))
             .await
             .unwrap();
         db.execute_script(
@@ -2316,7 +2314,7 @@ mod tests {
     #[tokio::test]
     async fn private_migrations_apply_in_order() {
         let temp = tempdir().unwrap();
-        let db = LocalDb::open(temp.path().join("private.turso.db"))
+        let db = LocalDb::open_unsynced_for_test(temp.path().join("private.turso.db"))
             .await
             .unwrap();
         let applied = MigrationRunner::new(TURSO_MIGRATIONS.to_vec())
@@ -2631,7 +2629,7 @@ mod tests {
     #[tokio::test]
     async fn snapshot_child_wakes_are_retired_without_touching_deliberate_rows() {
         let temp = tempdir().unwrap();
-        let db = LocalDb::open(temp.path().join("retire-child-wakes.turso.db"))
+        let db = LocalDb::open_unsynced_for_test(temp.path().join("retire-child-wakes.turso.db"))
             .await
             .unwrap();
         let before = TURSO_MIGRATIONS
@@ -2697,9 +2695,10 @@ mod tests {
     #[tokio::test]
     async fn invalid_job_worktree_paths_are_cleared() {
         let temp = tempdir().unwrap();
-        let db = LocalDb::open(temp.path().join("invalid-worktree-paths.turso.db"))
-            .await
-            .unwrap();
+        let db =
+            LocalDb::open_unsynced_for_test(temp.path().join("invalid-worktree-paths.turso.db"))
+                .await
+                .unwrap();
         let before_0104 = TURSO_MIGRATIONS
             .iter()
             .take_while(|migration| migration.version != "0104")
@@ -2747,7 +2746,7 @@ mod tests {
     #[tokio::test]
     async fn virtual_coordinates_preserve_job_and_reconcile_state() {
         let temp = tempdir().unwrap();
-        let db = LocalDb::open(temp.path().join("virtual-coordinates.turso.db"))
+        let db = LocalDb::open_unsynced_for_test(temp.path().join("virtual-coordinates.turso.db"))
             .await
             .unwrap();
         let before_0118 = TURSO_MIGRATIONS
@@ -2900,7 +2899,7 @@ mod tests {
     async fn uri_segment_backfill_handles_natural_suffix_collisions() {
         let temp = tempdir().unwrap();
         let path = temp.keep().join("cairn-uri-collision.db");
-        let db = LocalDb::open(path).await.unwrap();
+        let db = LocalDb::open_unsynced_for_test(path).await.unwrap();
         MigrationRunner::new(TURSO_MIGRATIONS[..5].to_vec())
             .run(&db)
             .await
@@ -3027,7 +3026,7 @@ mod tests {
     async fn migration_0042_backfills_memory_spine_columns() {
         let temp = tempdir().unwrap();
         let path = temp.keep().join("cairn-memory-0042.db");
-        let db = LocalDb::open(path).await.unwrap();
+        let db = LocalDb::open_unsynced_for_test(path).await.unwrap();
 
         let pre = MigrationRunner::new(TURSO_MIGRATIONS[..41].to_vec())
             .run(&db)
@@ -3221,7 +3220,7 @@ mod tests {
     async fn migration_0025_removes_managers_with_referencing_data() {
         let temp = tempdir().unwrap();
         let path = temp.keep().join("cairn-remove-managers.db");
-        let db = LocalDb::open(path).await.unwrap();
+        let db = LocalDb::open_unsynced_for_test(path).await.unwrap();
 
         // Everything before 0025 (manager tables + manager_id columns present).
         let pre = MigrationRunner::new(TURSO_MIGRATIONS[..24].to_vec())
@@ -3369,7 +3368,7 @@ mod tests {
     #[tokio::test]
     async fn migrates_issue_backed_threads_to_first_class_ownership() {
         let temp = tempdir().unwrap();
-        let db = LocalDb::open(temp.path().join("thread-cutover.turso.db"))
+        let db = LocalDb::open_unsynced_for_test(temp.path().join("thread-cutover.turso.db"))
             .await
             .unwrap();
         let before = TURSO_MIGRATIONS
@@ -3509,9 +3508,10 @@ mod tests {
     #[tokio::test]
     async fn backfills_thread_ownership_onto_children_of_thread_jobs() {
         let temp = tempdir().unwrap();
-        let db = LocalDb::open(temp.path().join("thread-child-backfill.turso.db"))
-            .await
-            .unwrap();
+        let db =
+            LocalDb::open_unsynced_for_test(temp.path().join("thread-child-backfill.turso.db"))
+                .await
+                .unwrap();
         let before = TURSO_MIGRATIONS
             .iter()
             .take_while(|migration| migration.version != "0167")
@@ -3581,9 +3581,10 @@ mod tests {
     #[tokio::test]
     async fn backfill_closes_only_the_sessions_something_replaced() {
         let temp = tempdir().unwrap();
-        let db = LocalDb::open(temp.path().join("close-replaced-sessions.turso.db"))
-            .await
-            .unwrap();
+        let db =
+            LocalDb::open_unsynced_for_test(temp.path().join("close-replaced-sessions.turso.db"))
+                .await
+                .unwrap();
         let before = TURSO_MIGRATIONS
             .iter()
             .take_while(|migration| migration.version != "0224")
@@ -3656,9 +3657,10 @@ mod tests {
     #[tokio::test]
     async fn queued_answer_authorship_backfills_only_prompt_rows() {
         let temp = tempdir().unwrap();
-        let db = LocalDb::open(temp.path().join("queued-answer-authorship.turso.db"))
-            .await
-            .unwrap();
+        let db =
+            LocalDb::open_unsynced_for_test(temp.path().join("queued-answer-authorship.turso.db"))
+                .await
+                .unwrap();
         let name = "queued_answer_authorship";
         let before: Vec<_> = TURSO_MIGRATIONS
             .iter()
@@ -3736,7 +3738,7 @@ mod tests {
     #[tokio::test]
     async fn message_recipients_backfill_moves_each_direct_s_recipient_off_messages() {
         let temp = tempdir().unwrap();
-        let db = LocalDb::open(temp.path().join("message-recipients.turso.db"))
+        let db = LocalDb::open_unsynced_for_test(temp.path().join("message-recipients.turso.db"))
             .await
             .unwrap();
         let name = "message_recipients";
@@ -3859,7 +3861,7 @@ mod tests {
     #[tokio::test]
     async fn address_numbers_backfill_in_creation_order_and_are_never_reused() {
         let temp = tempdir().unwrap();
-        let db = LocalDb::open(temp.path().join("address-numbers.turso.db"))
+        let db = LocalDb::open_unsynced_for_test(temp.path().join("address-numbers.turso.db"))
             .await
             .unwrap();
         let named = |name: &str| {
@@ -4139,9 +4141,10 @@ mod tests {
     #[tokio::test]
     async fn pin_backfill_separates_pin_outcomes_from_delivery_failures() {
         let temp = tempdir().unwrap();
-        let db = LocalDb::open(temp.path().join("state-card-pin-attempts.turso.db"))
-            .await
-            .unwrap();
+        let db =
+            LocalDb::open_unsynced_for_test(temp.path().join("state-card-pin-attempts.turso.db"))
+                .await
+                .unwrap();
         let before = TURSO_MIGRATIONS
             .iter()
             .take_while(|migration| migration.name() != "state_card_pin_attempts")
@@ -4226,7 +4229,7 @@ mod tests {
     #[tokio::test]
     async fn memory_kill_migration_retires_only_unsupported_host_inference() {
         let temp = tempdir().unwrap();
-        let db = LocalDb::open(temp.path().join("kill-cause.db"))
+        let db = LocalDb::open_unsynced_for_test(temp.path().join("kill-cause.db"))
             .await
             .unwrap();
         let previous = TURSO_MIGRATIONS
@@ -4506,7 +4509,7 @@ mod tests {
     #[tokio::test]
     async fn unsalted_act_digests_are_scrubbed_from_cards_and_grants() {
         let temp = tempdir().unwrap();
-        let db = LocalDb::open(temp.path().join("scrub-act-digests.turso.db"))
+        let db = LocalDb::open_unsynced_for_test(temp.path().join("scrub-act-digests.turso.db"))
             .await
             .unwrap();
         let name = "scrub_unsalted_act_digests";
@@ -4665,9 +4668,11 @@ mod tests {
 
         for (lineage, migrations) in [("private", TURSO_MIGRATIONS.to_vec())] {
             let temp = tempdir().unwrap();
-            let db = LocalDb::open(temp.path().join("artifact-embedding-scan.turso.db"))
-                .await
-                .unwrap();
+            let db = LocalDb::open_unsynced_for_test(
+                temp.path().join("artifact-embedding-scan.turso.db"),
+            )
+            .await
+            .unwrap();
             let before = migrations
                 .iter()
                 .take_while(|migration| migration.name() != MIGRATION)
@@ -4814,7 +4819,7 @@ mod camps_conversations_migration_tests {
     #[tokio::test]
     async fn camps_migrate_to_conversations_and_keep_their_mutes() {
         let temp = tempfile::tempdir().unwrap();
-        let db = LocalDb::open(temp.keep().join("camps-conversations.db"))
+        let db = LocalDb::open_unsynced_for_test(temp.keep().join("camps-conversations.db"))
             .await
             .unwrap();
         let at = TURSO_MIGRATIONS
@@ -4940,7 +4945,7 @@ mod camps_conversations_migration_tests {
     #[tokio::test]
     async fn operator_messages_rebuild_keeps_every_outbound_row() {
         let temp = tempfile::tempdir().unwrap();
-        let db = LocalDb::open(temp.path().join("operator-messages.turso.db"))
+        let db = LocalDb::open_unsynced_for_test(temp.path().join("operator-messages.turso.db"))
             .await
             .unwrap();
         let name = "operator_messages";
@@ -5065,7 +5070,7 @@ mod camps_conversations_migration_tests {
     #[tokio::test]
     async fn decision_feedback_preserves_seeded_ambient_labels_and_cursor() {
         let temp = tempfile::tempdir().unwrap();
-        let db = LocalDb::open(temp.path().join("decision-feedback.turso.db"))
+        let db = LocalDb::open_unsynced_for_test(temp.path().join("decision-feedback.turso.db"))
             .await
             .unwrap();
         let name = "route_decision_feedback";
@@ -5147,7 +5152,7 @@ mod camps_conversations_migration_tests {
     #[tokio::test]
     async fn retiring_channel_following_drops_follows_and_keeps_every_inbound_row() {
         let temp = tempfile::tempdir().unwrap();
-        let db = LocalDb::open(temp.path().join("retire-following.turso.db"))
+        let db = LocalDb::open_unsynced_for_test(temp.path().join("retire-following.turso.db"))
             .await
             .unwrap();
         let name = "retire_channel_following";
@@ -5330,7 +5335,7 @@ mod publication_triggers_migration_tests {
     #[tokio::test]
     async fn the_0455_publication_triggers_replace_the_0438_text() {
         let temp = tempfile::tempdir().unwrap();
-        let db = LocalDb::open(temp.keep().join("publication-triggers.db"))
+        let db = LocalDb::open_unsynced_for_test(temp.keep().join("publication-triggers.db"))
             .await
             .unwrap();
         let at = TURSO_MIGRATIONS

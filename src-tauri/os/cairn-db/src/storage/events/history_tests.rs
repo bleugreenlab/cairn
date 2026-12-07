@@ -2069,7 +2069,7 @@ async fn matching_selector_applies_quarantine_before_the_predicate() {
 async fn history_capability_initialization_fails_closed_on_a_broken_catalog() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("broken-catalog.db");
-    let db = LocalDb::open(&path).await.unwrap();
+    let db = LocalDb::open_unsynced_for_test(&path).await.unwrap();
     db.execute_batch("CREATE TABLE history_tier(execution_id TEXT PRIMARY KEY)")
         .await
         .unwrap();

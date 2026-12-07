@@ -14,7 +14,9 @@ async fn private_db() -> (TempDir, LocalDb) {
 
 async fn bare_db() -> (TempDir, LocalDb) {
     let temp = tempdir().unwrap();
-    let db = LocalDb::open(temp.path().join("bare.db")).await.unwrap();
+    let db = LocalDb::open_unsynced_for_test(temp.path().join("bare.db"))
+        .await
+        .unwrap();
     (temp, db)
 }
 

@@ -44,29 +44,21 @@ async fn seeded_source() -> (TempDir, PathBuf) {
     let path = temp.path().join("source.db");
     let db = LocalDb::open_migrated_for_test(&path).await.unwrap();
     db.execute_batch(SHAPES).await.unwrap();
-    for i in 0..50 {
-        db.execute(
-            "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES (?1, ?2, 1, 1)",
-            (format!("w{i}"), format!("name-{i}")),
-        )
-        .await
-        .unwrap();
-    }
+    let workspaces: Vec<String> = (0..50)
+        .map(|i| format!("('w{i}', 'name-{i}', 1, 1)"))
+        .collect();
+    let autos: Vec<String> = (1..=10).map(|i| format!("('row-{i}')")).collect();
     db.execute_script(format!(
-        "INSERT INTO reclaim_parent VALUES ('p1', randomblob({BIG_ROW_BYTES})), ('p2', X'01');
+        "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES {};
+         INSERT INTO reclaim_parent VALUES ('p1', randomblob({BIG_ROW_BYTES})), ('p2', X'01');
          INSERT INTO reclaim_child(id, parent_id, note) VALUES (1, 'p1', 'a'), (2, 'p2', NULL), (5, 'p1', 'e');
-         INSERT INTO reclaim_gaps(rowid, body, n) VALUES (5, X'0102', 1.5), (7, NULL, NULL), (1000, 'text', 2.0), (-3, X'', NULL);"
+         INSERT INTO reclaim_gaps(rowid, body, n) VALUES (5, X'0102', 1.5), (7, NULL, NULL), (1000, 'text', 2.0), (-3, X'', NULL);
+         INSERT INTO reclaim_auto(body) VALUES {};",
+        workspaces.join(", "),
+        autos.join(", ")
     ))
     .await
     .unwrap();
-    for i in 1..=10 {
-        db.execute(
-            "INSERT INTO reclaim_auto(body) VALUES (?1)",
-            (format!("row-{i}"),),
-        )
-        .await
-        .unwrap();
-    }
     // The counter stays at 10 with the largest rowid at 8.
     db.execute("DELETE FROM reclaim_auto WHERE id > 8", ())
         .await
@@ -83,7 +75,7 @@ fn set_absent(path: &Path) -> bool {
 async fn the_copy_folds_its_log_whenever_it_passes_the_bound() {
     let temp = tempdir().unwrap();
     let source = temp.path().join("source.db");
-    let db = LocalDb::open(&source).await.unwrap();
+    let db = LocalDb::open_unsynced_for_test(&source).await.unwrap();
     db.execute_batch("CREATE TABLE filler (body TEXT)")
         .await
         .unwrap();
@@ -209,7 +201,7 @@ async fn verification_catches_a_changed_value_and_a_missing_row() {
         .await
         .unwrap();
 
-    let copy = LocalDb::open(&dest).await.unwrap();
+    let copy = LocalDb::open_unsynced_for_test(&dest).await.unwrap();
     copy.execute("UPDATE reclaim_gaps SET body = X'0103' WHERE rowid = 5", ())
         .await
         .unwrap();
@@ -348,7 +340,7 @@ CREATE TRIGGER dup_target_log AFTER INSERT ON dup_target BEGIN INSERT INTO dup_l
 /// fit on page 1.
 async fn small_source(temp: &TempDir) -> (PathBuf, Vec<MasterRow>) {
     let path = temp.path().join("small.db");
-    let db = LocalDb::open(&path).await.unwrap();
+    let db = LocalDb::open_unsynced_for_test(&path).await.unwrap();
     db.execute_batch(SMALL_SCHEMA).await.unwrap();
     let ledger: Vec<String> = TURSO_MIGRATIONS
         .iter()
@@ -390,7 +382,7 @@ async fn a_trigger_listed_twice_reclaims_and_verifies_naming_the_duplicate() {
         new_rowid,
         ("trigger", &name, &table, rootpage, &sql),
     );
-    let db = LocalDb::open(&source).await.unwrap();
+    let db = LocalDb::open_unsynced_for_test(&source).await.unwrap();
     let listed = master_rows(&db).await;
     assert_eq!(
         listed.iter().filter(|row| row.2 == name).count(),
@@ -417,7 +409,7 @@ async fn a_trigger_listed_twice_reclaims_and_verifies_naming_the_duplicate() {
     let verification = verify(&source, &dest).await.unwrap();
     assert!(verification.passed(), "{:?}", verification.failures());
     assert_eq!(verification.source_schema_duplicates, expected);
-    let copy = LocalDb::open(&dest).await.unwrap();
+    let copy = LocalDb::open_unsynced_for_test(&dest).await.unwrap();
     let triggers: Vec<String> = master_rows(&copy)
         .await
         .into_iter()

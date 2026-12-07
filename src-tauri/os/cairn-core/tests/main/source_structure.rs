@@ -54,7 +54,10 @@ fn the_bump_version_request_kind_is_named_nowhere() {
     assert!(!names_it("fn pin_bump_versions_order()"));
     let offenders: Vec<_> = workspace_rust_files()
         .iter()
-        .filter(|(path, _)| !path.ends_with("tests/main/source_structure.rs"))
+        .filter(|(path, source)| {
+            !path.ends_with("tests/main/source_structure.rs")
+                && (source.contains("bump_version") || source.contains("BumpVersion"))
+        })
         .flat_map(|(path, source)| {
             source
                 .lines()
@@ -237,9 +240,10 @@ fn block_in_place_is_reached_only_through_the_handoff_wrapper() {
     ];
     let offenders: Vec<String> = workspace_rust_files()
         .iter()
-        .filter(|(path, _)| {
+        .filter(|(path, source)| {
             let display = path.to_string_lossy().replace('\\', "/");
-            !display.ends_with("cairn-platform/src/runtime_regions.rs")
+            source.contains("block_in_place")
+                && !display.ends_with("cairn-platform/src/runtime_regions.rs")
                 && !display.ends_with("tests/main/source_structure.rs")
         })
         .flat_map(|(path, source)| {
@@ -306,25 +310,59 @@ fn offenders_outside(
     needles: &[&str],
     allowed: &[&str],
 ) -> Vec<String> {
-    let test_only = test_only_module_files(files);
-    let mut offenders = Vec::new();
-    for (path, source) in files {
-        let display = path.to_string_lossy().into_owned();
-        if display.ends_with("tests/main/source_structure.rs")
-            || allowed.iter().any(|allow| display.ends_with(allow))
-            || test_only.contains(path)
-        {
-            continue;
+    Scan::new(files).offenders_outside(needles, allowed)
+}
+
+/// `files` for one or more needle scans, with the set of test-only files among
+/// them worked out at most once, and only when a scan meets a file it has to
+/// rule on: that set costs a pass over every declaring file, while most bans
+/// match no file outside their allowlist at all.
+struct Scan<'a> {
+    files: &'a [(PathBuf, String)],
+    test_only: std::cell::OnceCell<HashSet<PathBuf>>,
+}
+
+impl<'a> Scan<'a> {
+    fn new(files: &'a [(PathBuf, String)]) -> Self {
+        Self {
+            files,
+            test_only: std::cell::OnceCell::new(),
         }
-        for (line_number, line) in non_test_lines(source) {
-            for needle in needles {
-                if line.contains(needle) {
-                    offenders.push(format!("{display}:{line_number} ({needle})"));
+    }
+
+    /// [`offenders_outside`] over this scan's files.
+    fn offenders_outside(&self, needles: &[&str], allowed: &[&str]) -> Vec<String> {
+        let mut offenders = Vec::new();
+        for (path, source) in self.files {
+            // No line can hold a needle the whole file does not.
+            if !needles.iter().any(|needle| source.contains(needle)) {
+                continue;
+            }
+            let display = path.to_string_lossy().into_owned();
+            if display.ends_with("tests/main/source_structure.rs")
+                || allowed.iter().any(|allow| display.ends_with(allow))
+                || self
+                    .test_only
+                    .get_or_init(|| test_only_module_files(self.files))
+                    .contains(path)
+            {
+                continue;
+            }
+            for (line_number, line) in non_test_lines(source) {
+                for needle in needles {
+                    if line.contains(needle) {
+                        offenders.push(format!("{display}:{line_number} ({needle})"));
+                    }
                 }
             }
         }
+        offenders
     }
-    offenders
+
+    /// [`sites_of`] over this scan's files.
+    fn sites_of(&self, needle: &str) -> Vec<String> {
+        self.offenders_outside(&[needle], &[])
+    }
 }
 
 /// Files the compiler builds only under `cfg(test)`, which the bans skip whole
@@ -344,15 +382,23 @@ fn test_only_module_files(files: &[(PathBuf, String)]) -> HashSet<PathBuf> {
     // Each declared file, with every (declaring file, gated) that names it.
     let mut declarations: HashMap<PathBuf, Vec<(&Path, bool)>> = HashMap::new();
     for (path, source) in files {
-        let live: HashSet<usize> = non_test_lines(source)
-            .into_iter()
-            .map(|(number, _)| number)
-            .collect();
+        // Most files declare no out-of-line module, and the live lines are a
+        // pass over the whole file, so both wait for a declaration.
+        if !source.contains("mod ") {
+            continue;
+        }
+        let mut live: Option<HashSet<usize>> = None;
         let lines: Vec<&str> = source.lines().collect();
         for (index, line) in lines.iter().enumerate() {
             let Some(name) = declared_module(line) else {
                 continue;
             };
+            let live = live.get_or_insert_with(|| {
+                non_test_lines(source)
+                    .into_iter()
+                    .map(|(number, _)| number)
+                    .collect()
+            });
             let mut gated = !live.contains(&(index + 1));
             let mut path_attribute = None;
             for attribute in lines[..index]
@@ -502,7 +548,7 @@ fn credential_stores_are_reached_only_through_the_broker() {
 
 /// Every non-test `path:line` in workspace Rust whose line contains `needle`.
 fn sites_of(files: &[(PathBuf, String)], needle: &str) -> Vec<String> {
-    offenders_outside(files, &[needle], &[])
+    Scan::new(files).sites_of(needle)
 }
 
 /// A stored secret becomes plaintext in one place: the broker, which registers
@@ -519,6 +565,7 @@ fn sites_of(files: &[(PathBuf, String)], needle: &str) -> Vec<String> {
 #[test]
 fn secrets_are_unsealed_only_by_the_broker() {
     let files = workspace_rust_files();
+    let scan = Scan::new(&files);
     let in_broker = |sites: &[String]| {
         sites
             .iter()
@@ -530,7 +577,7 @@ fn secrets_are_unsealed_only_by_the_broker() {
         ".unseal_slot(",
         "BrokeredSecret::registered(",
     ] {
-        let sites = sites_of(&files, needle);
+        let sites = scan.sites_of(needle);
         let outside: Vec<_> = sites
             .iter()
             .filter(|site| !site.contains("cairn-core/src/security/broker.rs:"))
@@ -545,11 +592,12 @@ fn secrets_are_unsealed_only_by_the_broker() {
         );
     }
     assert_eq!(
-        in_broker(&sites_of(&files, "BrokerKey::new")),
+        in_broker(&scan.sites_of("BrokerKey::new")),
         1,
         "the broker holds exactly one BrokerKey"
     );
-    let imports: Vec<String> = sites_of(&files, "unseal_slot")
+    let imports: Vec<String> = scan
+        .sites_of("unseal_slot")
         .into_iter()
         .filter(|site| {
             let Some((path, number)) = site

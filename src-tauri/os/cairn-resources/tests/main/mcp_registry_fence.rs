@@ -12,7 +12,7 @@ use std::sync::Arc;
 use crate::common::orchestrator;
 use cairn_core::internal::mcp::handlers::write::handle_write;
 use cairn_core::internal::mcp::types::McpCallbackRequest;
-use cairn_core::internal::storage::LocalDb;
+use cairn_core::internal::storage::{LocalDb, RowExt};
 use cairn_core::models::{
     AgentSnapshot, ExecutionSnapshot, Fence, LegacyOnEscape, LegacySandbox, RecipeSnapshot,
     RecipeTrigger, TriggerContext, TriggerType,
@@ -139,6 +139,10 @@ fn create_request() -> McpCallbackRequest {
 /// Fence allow only clears the filesystem boundary. A workspace MCP registry
 /// change still crosses the authority boundary and must suspend for operator
 /// approval before touching settings.
+///
+/// The clock is paused once the fixture is seeded, so the inline permission
+/// wait's budget elapses as soon as the runtime has nothing else to do rather
+/// than after its real 45 seconds.
 #[tokio::test]
 async fn workspace_mcp_create_allowed_by_fence_still_awaits_authority() {
     let (temp, db) = common::migrated_db().await;
@@ -151,14 +155,28 @@ async fn workspace_mcp_create_allowed_by_fence_still_awaits_authority() {
         LegacyOnEscape::Allow,
     )
     .await;
-    let orch = orchestrator(&temp, db);
+    let orch = orchestrator(&temp, db.clone());
 
     let path = settings_path(&temp);
     assert!(!path.exists(), "precondition: no settings file yet");
 
+    tokio::time::pause();
     handle_write(&orch, &create_request()).await;
     assert!(
         !path.exists(),
         "a suspended registry change must not create settings.yaml"
+    );
+    let requests = db
+        .query_all(
+            "SELECT status FROM permission_requests WHERE run_id = 'run-1'",
+            (),
+            |row| row.text(0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        requests,
+        ["pending"],
+        "the registry change waits on one unanswered permission request"
     );
 }

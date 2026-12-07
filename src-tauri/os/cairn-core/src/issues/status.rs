@@ -2372,7 +2372,7 @@ mod projection_tests {
     async fn the_migration_closes_the_sessions_of_cancelled_jobs() {
         use crate::storage::{MigrationRunner, TURSO_MIGRATIONS};
         let dir = tempfile::tempdir().unwrap();
-        let db = LocalDb::open(dir.path().join("cancelled-sessions.db"))
+        let db = LocalDb::open_unsynced_for_test(dir.path().join("cancelled-sessions.db"))
             .await
             .unwrap();
         let before = TURSO_MIGRATIONS
@@ -2472,7 +2472,7 @@ mod projection_tests {
     async fn the_migration_closes_the_sessions_of_resolved_issues() {
         use crate::storage::{MigrationRunner, TURSO_MIGRATIONS};
         let dir = tempfile::tempdir().unwrap();
-        let db = LocalDb::open(dir.path().join("resolved-sessions.db"))
+        let db = LocalDb::open_unsynced_for_test(dir.path().join("resolved-sessions.db"))
             .await
             .unwrap();
         let before = TURSO_MIGRATIONS
@@ -2691,7 +2691,7 @@ mod projection_tests {
             "retire_late_reviews_of_resolved_issues",
         ] {
             let dir = tempfile::tempdir().unwrap();
-            let db = LocalDb::open(dir.path().join("resolved-review-pushes.db"))
+            let db = LocalDb::open_unsynced_for_test(dir.path().join("resolved-review-pushes.db"))
                 .await
                 .unwrap();
             let before = TURSO_MIGRATIONS
