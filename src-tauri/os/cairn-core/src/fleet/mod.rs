@@ -139,6 +139,8 @@ use colocated::require_colocated_population;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 use colocated::PendingTreeAdoptionResult;
 pub use colocated::{kernel_wait_diagnostic, NO_COLOCATED_EXECUTOR};
+#[cfg(test)]
+pub(crate) use dispatch::grant_left_without_result;
 pub use dispatch::CancelOutcome;
 #[cfg(test)]
 use dispatch::{

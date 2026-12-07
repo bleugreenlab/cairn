@@ -393,7 +393,11 @@ pub(super) fn no_start(reason: &cairn_common::executor_protocol::CellUnavailable
         | CellUnavailableReason::Checkout
         | CellUnavailableReason::Preparation
         | CellUnavailableReason::PreparationCommandNotFound { .. } => Substrate(Shape::Preparation),
-        CellUnavailableReason::SlotUnhealthy => Substrate(Shape::EnvironmentRetired),
+        // Nothing ran, and the environment the work was fenced to is gone:
+        // the same account as a slot retired before the work started.
+        CellUnavailableReason::SlotUnhealthy | CellUnavailableReason::ResidencySuperseded => {
+            Substrate(Shape::EnvironmentRetired)
+        }
         CellUnavailableReason::BuildVolumeAbsent { .. } => Substrate(Shape::BuildVolumeAbsent),
         CellUnavailableReason::BuildVolumeLost { .. } => Substrate(Shape::BuildVolumeLost),
         // The environment was ready and the command still could not be launched,

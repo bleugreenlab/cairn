@@ -353,9 +353,17 @@ fn failure_without_result(
         // move, which is first of all whether a machine was handed this batch.
         CellOutcome::Unavailable { reason, diagnostic } => {
             log::warn!("run batch ended without a result ({reason:?}): {diagnostic}");
+            // Refused before a lease, so the agent is told plainly that the
+            // batch can simply be run again.
+            let detail = match reason {
+                cairn_common::executor_protocol::CellUnavailableReason::ResidencySuperseded => {
+                    format!("{diagnostic}. It is safe to run it again.")
+                }
+                _ => format!("{diagnostic}."),
+            };
             Some(unexecuted_failure(
                 handle,
-                format!("{diagnostic}."),
+                detail,
                 grant_without_result,
                 commits,
             ))
@@ -435,6 +443,66 @@ mod failure_contract_tests {
                 opening: "The agent process serving this call ended (it crashed) before its result reached you.".to_string(),
             },
         ]
+    }
+
+    /// A machine that refused a batch's residency fence before leasing a cell
+    /// ran none of it, even though it had been granted the batch: the batch
+    /// settles as not run, saying it can be run again, and a fence refused
+    /// twice is not presented a third time.
+    #[test]
+    fn a_superseded_residency_refusal_settles_as_not_run_once_it_stops_progressing() {
+        use cairn_common::executor_protocol::{
+            CellUnavailableReason, ResidencyFence, ResidencyHolder,
+        };
+        let refusal = CellOutcome::Unavailable {
+            reason: CellUnavailableReason::ResidencySuperseded,
+            diagnostic: "this job's execution environment was replaced".into(),
+        };
+        let fence = |incarnation: &str| ResidencyFence {
+            holder: ResidencyHolder::Job {
+                job_id: "job".into(),
+            },
+            incarnation_id: incarnation.into(),
+            cell_epoch: 1,
+        };
+        let mut last = None;
+        assert!(reacquire_after_superseded(
+            &refusal,
+            Some(&fence("a")),
+            &mut last
+        ));
+        assert!(reacquire_after_superseded(
+            &refusal,
+            Some(&fence("b")),
+            &mut last
+        ));
+        assert!(!reacquire_after_superseded(
+            &refusal,
+            Some(&fence("b")),
+            &mut last
+        ));
+        assert!(!reacquire_after_superseded(&refusal, None, &mut None));
+        let provisioning = CellOutcome::Unavailable {
+            reason: CellUnavailableReason::Provisioning,
+            diagnostic: "provisioning".into(),
+        };
+        assert!(!reacquire_after_superseded(
+            &provisioning,
+            Some(&fence("c")),
+            &mut None
+        ));
+
+        let text = failure_without_result("handle", &refusal, None, true, None)
+            .expect("a refusal is a failure")
+            .text();
+        assert!(text.starts_with(RUN_NOT_EXECUTED), "{text}");
+        assert!(text.contains("It is safe to run it again."), "{text}");
+        assert!(text.contains("No commands ran."), "{text}");
+        assert!(
+            !crate::fleet::grant_left_without_result(&refusal),
+            "a granted batch refused this way still ran nothing"
+        );
+        assert!(crate::fleet::grant_left_without_result(&provisioning));
     }
 
     #[test]
@@ -9983,6 +10051,10 @@ async fn place_and_run_attempts(
     // hold this batch, and kept for every later attempt: a machine's size does
     // not change between them.
     let mut cannot_hold: Option<CannotHold> = None;
+    // The last fence a machine refused because the residency it named had been
+    // replaced, so a re-acquisition that hands back that same fence settles
+    // instead of presenting the batch to the same refusal again.
+    let mut superseded_fence: Option<cairn_common::executor_protocol::ResidencyFence> = None;
     // The job's home runs one batch at a time. Decide before acquiring it,
     // since acquisition itself waits on the executor for the batch in there
     // with nothing anywhere saying so (cairn/6426).
@@ -10188,6 +10260,7 @@ async fn place_and_run_attempts(
             BatchResidence::Home => fence,
             BatchResidence::Detached => None,
         };
+        let sent_fence = attempt.execution_residency.clone();
         // Where this attempt is bound, as far as placement knows before a
         // machine claims it: what a restart's texts name the batch's machine.
         let bound = request.pinned_executor_id.clone().or_else(|| {
@@ -10219,6 +10292,12 @@ async fn place_and_run_attempts(
             control.note_claimed();
         }
         let outcome = executed.outcome;
+        if reacquire_after_superseded(&outcome, sent_fence.as_ref(), &mut superseded_fence) {
+            log::info!(
+                "run batch {request_id}: its job's execution environment was replaced while it waited; acquiring the current one"
+            );
+            continue;
+        }
         if residence == BatchResidence::Home && cannot_hold.is_none() {
             if let Some(learned) = CannotHold::from_outcome(&outcome) {
                 cannot_hold = Some(learned);
@@ -10279,6 +10358,38 @@ async fn place_and_run_attempts(
             None => return cancelled_batch(residence),
         }
     }
+}
+
+/// Whether an attempt the machine refused because its residency fence was
+/// superseded goes around again: the loop acquires the job's current residency
+/// and presents the batch under that fence. A batch waits in the queue under the
+/// fence it was given, and its job's residency can be re-established meanwhile
+/// (a machine that came back, a reclaimed home), so the fence it reaches the
+/// machine with can be one incarnation behind.
+///
+/// Nothing of a superseded attempt ran, so going again is safe. It is bounded by
+/// progress rather than a count: a re-acquisition that hands back the very fence
+/// just refused would meet the same refusal, so that one settles, as not run.
+fn reacquire_after_superseded(
+    outcome: &CellOutcome,
+    sent: Option<&cairn_common::executor_protocol::ResidencyFence>,
+    last_refused: &mut Option<cairn_common::executor_protocol::ResidencyFence>,
+) -> bool {
+    let superseded = matches!(
+        outcome,
+        CellOutcome::Unavailable {
+            reason: cairn_common::executor_protocol::CellUnavailableReason::ResidencySuperseded,
+            ..
+        }
+    );
+    let Some(sent) = sent.filter(|_| superseded) else {
+        return false;
+    };
+    if last_refused.as_ref() == Some(sent) {
+        return false;
+    }
+    *last_refused = Some(sent.clone());
+    true
 }
 
 /// Correlate this batch's callback with the `run` tool call that issued it, by
@@ -17557,14 +17668,9 @@ pub(crate) mod host_batch_tests {
         let (verdict, _) = settled_verdict_and_output(&orch, &control.request_id).await;
         assert_eq!(verdict, "it was cancelled");
     }
-    /// Start at routing rather than synthesizing a cancellation outcome: the
-    /// real attempt loop must return before the routed settlement can answer.
-    async fn park_real_placement(
-        orch: &Orchestrator,
-        control: &Arc<BatchControl>,
-        mut placement: BatchPlacement,
-        start: Option<tokio::sync::oneshot::Receiver<()>>,
-    ) -> tokio::task::JoinHandle<()> {
+    /// A one-item committing batch of job-1's, resolved as the run tool
+    /// resolves it before placement.
+    async fn real_placement_batch(orch: &Orchestrator) -> (RunBatchSettlement, ResolvedRunBatch) {
         let snapshot = json!({
             "recipe": {"id":"recipe", "name":"Recipe", "trigger":"manual", "nodes":[], "edges":[]},
             "agents": {"agent": {
@@ -17595,10 +17701,8 @@ pub(crate) mod host_batch_tests {
         let (mut settlement, _) =
             batch_of(orch, ("true".into(), shell(None).1.unwrap()), true).await;
         settlement.commit_msg = Some("verify".into());
-        placement.template.request_id = control.request_id.clone();
-        let request = settlement.request.clone();
         let batch = ResolvedRunBatch {
-            request: request.clone(),
+            request: settlement.request.clone(),
             run_context: settlement.run_context.clone(),
             resolved: vec![shell(None)],
             tool_use_id: "tool-1".into(),
@@ -17607,6 +17711,19 @@ pub(crate) mod host_batch_tests {
             execution_residency: None,
             node_scratch: None,
         };
+        (settlement, batch)
+    }
+    /// Start at routing rather than synthesizing a cancellation outcome: the
+    /// real attempt loop must return before the routed settlement can answer.
+    async fn park_real_placement(
+        orch: &Orchestrator,
+        control: &Arc<BatchControl>,
+        mut placement: BatchPlacement,
+        start: Option<tokio::sync::oneshot::Receiver<()>>,
+    ) -> tokio::task::JoinHandle<()> {
+        let (settlement, batch) = real_placement_batch(orch).await;
+        placement.template.request_id = control.request_id.clone();
+        let request = settlement.request.clone();
         let deadlines = CallDeadlines::new(
             tokio::time::Instant::now(),
             ms(100),
@@ -17839,6 +17956,162 @@ pub(crate) mod host_batch_tests {
             );
         }
         assert!(orch.fleet.snapshot().queued_requests.is_empty());
+    }
+    /// The cairn/8397 specimen: a batch queued under its job's residency
+    /// reaches the machine after that residency was re-established, and the
+    /// machine refuses the old fence. The batch is presented again under the
+    /// current residency's fence instead of settling.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_batch_refused_on_a_superseded_residency_runs_under_the_current_one() {
+        use cairn_common::executor_protocol::{
+            CellUnavailableReason, ExecutorMessage, ResidencyOperation, ResidencyResult,
+        };
+        let orch = env().await;
+        let mut frames = orch.fleet.attach_reported_machine_for_test("exec-a", &[]);
+        let control = BatchControl::new(true);
+        let mut placement = test_placement(true);
+        placement.home_selector = Some(named("exec-a"));
+        placement.environment = Some(JobEnvironment {
+            db: orch.db.local.clone(),
+            job_id: "job-1".into(),
+            base_commit: "base".into(),
+        });
+        placement.template.request_id = control.request_id.clone();
+        // The scripted machine serves project `p`, and the batch names it.
+        placement.template.project_id = "p".into();
+        placement.template.repository = RepositoryLocator::ColocatedPath {
+            project_id: "p".into(),
+            repository_id: "repo".into(),
+            absolute_path: "/repo".into(),
+        };
+        placement.template.executor = Some(named("exec-a"));
+        placement.template.wait_horizon_unix_ms = u64::MAX;
+        let (_settlement, batch) = real_placement_batch(&orch).await;
+        let task = {
+            let orch = orch.clone();
+            let control = control.clone();
+            tokio::spawn(async move { place_and_run_batch(&orch, placement, batch, control).await })
+        };
+        let mut incarnation = "incarnation-1";
+        let mut repository = None;
+        let mut granted = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
+        let machine = async {
+            loop {
+                let frame = frames.recv().await.unwrap();
+                let label = format!("{frame:?}");
+                seen.push(label.chars().take(160).collect());
+                match frame {
+                    ExecutorMessage::Offer { entry_id, .. } => {
+                        let _ = orch.fleet.handle_executor_message(
+                            "exec-a",
+                            1,
+                            ExecutorMessage::Claim { entry_id },
+                        );
+                    }
+                    ExecutorMessage::ResidencyRequest {
+                        correlation_id,
+                        operation,
+                        ..
+                    } => {
+                        // The home holds whatever repository its acquisition
+                        // named, as a machine's would.
+                        if let ResidencyOperation::Acquire { request } = operation {
+                            repository = Some(request.repository);
+                        }
+                        let mut cell = crate::fleet::Fleet::job_home_cell_for_test(
+                            "exec-a",
+                            "job-1",
+                            incarnation,
+                        );
+                        if let (Some(residency), Some(repository)) =
+                            (cell.residency.as_mut(), repository.clone())
+                        {
+                            residency.repository = repository;
+                        }
+                        let _ = orch.fleet.handle_executor_message(
+                            "exec-a",
+                            1,
+                            ExecutorMessage::ResidencyResponse {
+                                correlation_id,
+                                result: ResidencyResult::State { cell },
+                            },
+                        );
+                    }
+                    ExecutorMessage::Granted { request, batch, .. } => {
+                        granted.push(
+                            batch
+                                .and_then(|batch| batch.execution_residency)
+                                .map(|fence| fence.incarnation_id),
+                        );
+                        let outcome = if granted.len() == 1 {
+                            // Re-established while the batch waited.
+                            incarnation = "incarnation-2";
+                            CellOutcome::Unavailable {
+                                reason: CellUnavailableReason::ResidencySuperseded,
+                                diagnostic: "replaced".into(),
+                            }
+                        } else {
+                            CellOutcome::Unavailable {
+                                reason: CellUnavailableReason::Spawn,
+                                diagnostic: "reached the current home".into(),
+                            }
+                        };
+                        let _ = orch.fleet.handle_executor_message(
+                            "exec-a",
+                            1,
+                            ExecutorMessage::Result {
+                                request_id: request.request_id,
+                                attempt_id: request.attempt_id,
+                                outcome,
+                            },
+                        );
+                        if granted.len() == 2 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        };
+        let mut task = task;
+        let early = tokio::select! {
+            _ = machine => None,
+            finished = &mut task => Some(finished.unwrap()),
+            _ = tokio::time::sleep(ms(20_000)) => panic!("the batch was not granted again in time"),
+        };
+        if let Some(attempts) = early {
+            let placed = match attempts.placed {
+                PlacedBatch::Cell(outcome, ..) => format!("cell {outcome:?}"),
+                PlacedBatch::Refused(text) => format!("refused: {text}"),
+                PlacedBatch::NoEnvironment(text) => format!("no environment: {text}"),
+                PlacedBatch::NoRoom(text) => format!("no room: {text}"),
+            };
+            panic!("placement ended before the second grant: {placed}; granted {granted:?}, frames:\n{}", seen.join("\n"));
+        }
+        let attempts = tokio::time::timeout(ms(10_000), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            granted,
+            vec![
+                Some("incarnation-1".to_string()),
+                Some("incarnation-2".to_string())
+            ],
+            "the second attempt carries the current residency's fence"
+        );
+        let PlacedBatch::Cell(outcome, residence, _) = attempts.placed else {
+            panic!("the batch was not placed");
+        };
+        assert_eq!(residence, BatchResidence::Home);
+        assert!(
+            matches!(
+                &*outcome,
+                CellOutcome::Unavailable { diagnostic, .. } if diagnostic == "reached the current home"
+            ),
+            "{outcome:?}"
+        );
     }
     #[tokio::test(flavor = "multi_thread")]
     async fn real_placement_cancel_while_command_queued_on_update_resumes_once() {

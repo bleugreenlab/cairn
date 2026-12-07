@@ -5424,11 +5424,22 @@ impl From<CellOutcome> for ExecutedRequest {
 /// all of them carry the grant. For a refusal that really was pre-spawn, that
 /// costs the requester a needless look at its tree; the reverse would cost it a
 /// false "nothing ran".
-pub(super) fn grant_left_without_result(outcome: &CellOutcome) -> bool {
-    matches!(
-        outcome,
-        CellOutcome::Unavailable { .. } | CellOutcome::StorageFailure { .. }
-    )
+///
+/// The one exception is a refusal whose reason the executor reserves for a
+/// pre-lease check: `ResidencySuperseded` is answered only when the batch's
+/// residency fence no longer names a live residency, before any cell is leased,
+/// so it does say nothing ran.
+pub(crate) fn grant_left_without_result(outcome: &CellOutcome) -> bool {
+    match outcome {
+        CellOutcome::Unavailable {
+            reason: CellUnavailableReason::ResidencySuperseded,
+            ..
+        } => false,
+        CellOutcome::Unavailable { .. } | CellOutcome::StorageFailure { .. } => true,
+        CellOutcome::Completed { .. }
+        | CellOutcome::FailedAfterExecution { .. }
+        | CellOutcome::Cancelled { .. } => false,
+    }
 }
 
 pub(super) fn executor_unavailable(diagnostic: String) -> CellOutcome {

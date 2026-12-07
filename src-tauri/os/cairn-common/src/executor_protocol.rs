@@ -10582,7 +10582,10 @@ pub struct LearnedResourceEstimate {
 /// verdict that quietly skips is a wrong read rather than a refusal, so the
 /// number moves. An older runner sends no override, and a newer executor runs
 /// every item in the batch's mode as before.
-/// Older executors: gated by [`PeerFeature::ItemSandboxMode`].
+/// Older executors: raises the minimum to this version, because every attached
+/// executor runs v192 (execution, cairn://p/cairn/messages/298963) and
+/// cairn/8397's version would otherwise widen the supported range past
+/// [`MAX_SUPPORTED_EXECUTOR_PROTOCOL_SPAN`].
 ///
 /// cairn/8149 does not move the number. The runner now accepts an executor
 /// whose Hello names any version from [`MIN_SUPPORTED_EXECUTOR_PROTOCOL`] to
@@ -10970,7 +10973,21 @@ pub struct LearnedResourceEstimate {
 /// would fail to start with a decode error rather than a stated refusal. An
 /// older runner never sends the mode.
 /// Older executors: gated by [`PeerFeature::PreviewSandbox`].
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 193;
+///
+/// Version 194 (cairn/8397) adds
+/// [`CellUnavailableReason::ResidencySuperseded`], the refusal an executor
+/// answers a bound batch with when the residency its fence names is no longer
+/// active there. It used to be `Provisioning`, which the executor also reports
+/// after commands ran, so the runner could not tell a batch that never started
+/// from one that might have: a batch queued while its job's residency was
+/// re-established was refused on the old fence and settled as outcome unknown.
+/// A newer runner acquires the job's current residency and presents the batch
+/// again, and settles one it still cannot present as not run. What a
+/// mismatched pair gets wrong: an older runner cannot decode the new reason,
+/// so the number moves. A newer runner talking to an older executor receives
+/// `Provisioning` as before and settles the batch exactly as it did.
+/// Older executors: gated by [`PeerFeature::ResidencySupersededRefusal`].
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 194;
 
 /// The version `build.rs` derived from the paragraphs above
 /// [`EXECUTOR_PROTOCOL_VERSION`].
@@ -11076,10 +11093,6 @@ impl std::fmt::Display for PeerProtocol {
 /// version, the variant and its gate line are deleted together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PeerFeature {
-    /// Version 186: a [`ProcessBatchItem`] may carry its own `sandbox_mode`.
-    /// An older peer drops it and runs a declared check under the batch's
-    /// fence, so a batch that carries one is not placed there.
-    ItemSandboxMode,
     /// Version 187: live writable-volume protection and typed storage stops.
     LiveStorageGuard,
     /// Agent batches charge preparation to their grant schedule and can
@@ -11103,11 +11116,15 @@ pub enum PeerFeature {
     /// [`ProcessSandboxMode::Preview`] and the [`PreviewSandbox`] it reads. An
     /// older peer cannot decode the mode, so no preview batch is placed there.
     PreviewSandbox,
+    /// A bound batch whose residency was replaced before it started is refused
+    /// as [`CellUnavailableReason::ResidencySuperseded`]. An older peer refuses
+    /// it as `Provisioning`, which the runner settles as before; nothing is
+    /// placed differently.
+    ResidencySupersededRefusal,
 }
 
 impl PeerFeature {
     pub const ALL: [Self; 8] = [
-        Self::ItemSandboxMode,
         Self::LiveStorageGuard,
         Self::BoundedBatchPreparation,
         Self::HealthOnlyUpdate,
@@ -11115,6 +11132,7 @@ impl PeerFeature {
         Self::BlobPeerTransfer,
         Self::OperatorUnsandboxed,
         Self::PreviewSandbox,
+        Self::ResidencySupersededRefusal,
     ];
 
     /// The ledger's version, including the number assigned to NEXT at landing.
@@ -11125,7 +11143,6 @@ impl PeerFeature {
     /// The variant's name, as a ledger gate line spells it.
     pub const fn name(self) -> &'static str {
         match self {
-            Self::ItemSandboxMode => "ItemSandboxMode",
             Self::LiveStorageGuard => "LiveStorageGuard",
             Self::BoundedBatchPreparation => "BoundedBatchPreparation",
             Self::HealthOnlyUpdate => "HealthOnlyUpdate",
@@ -11133,13 +11150,13 @@ impl PeerFeature {
             Self::BlobPeerTransfer => "BlobPeerTransfer",
             Self::OperatorUnsandboxed => "OperatorUnsandboxed",
             Self::PreviewSandbox => "PreviewSandbox",
+            Self::ResidencySupersededRefusal => "ResidencySupersededRefusal",
         }
     }
 
     /// What it is, in the words a placement wait reason uses.
     pub const fn describe(self) -> &'static str {
         match self {
-            Self::ItemSandboxMode => "a per-item sandbox mode for a declared check",
             Self::LiveStorageGuard => "live writable-volume storage protection",
             Self::BoundedBatchPreparation => {
                 "cancellable preparation charged to an agent batch's timeout"
@@ -11149,6 +11166,9 @@ impl PeerFeature {
             Self::BlobPeerTransfer => "weight files pulled from a LAN peer",
             Self::OperatorUnsandboxed => "an accepted operator act run with no sandbox",
             Self::PreviewSandbox => "a branch preview's confinement",
+            Self::ResidencySupersededRefusal => {
+                "a typed refusal for a batch whose residency was replaced before it started"
+            }
         }
     }
 }
@@ -11260,8 +11280,9 @@ mod peer_protocol_tests {
         }
     }
 
-    /// The frames a deployed v184 executor sends, as v184's own serializer
-    /// wrote them, read by today's decoder. A field this build added to a frame
+    /// The frames a deployed v186 executor sends, as v186's serializer writes
+    /// them (its wire shape is v184's recording with v186's number), read by
+    /// today's decoder. A field this build added to a frame
     /// an executor sends must default, or the oldest accepted executor stops
     /// decoding; re-recorded from the binding commit whenever the minimum rises.
     #[test]
@@ -11271,32 +11292,32 @@ mod peer_protocol_tests {
             document["frame"].to_string()
         }
         let hello = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v185/hello.json"
+            "../../../../fixtures/executor-protocol-peers/v186/hello.json"
         ));
         let claim = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v185/claim_report.json"
+            "../../../../fixtures/executor-protocol-peers/v186/claim_report.json"
         ));
         let result = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v185/process_batch_result.json"
+            "../../../../fixtures/executor-protocol-peers/v186/process_batch_result.json"
         ));
         let ExecutorMessage::Hello {
             protocol_version, ..
         } = decode_executor_message(&hello).unwrap()
         else {
-            panic!("a v185 Hello decodes as a Hello");
+            panic!("a v186 Hello decodes as a Hello");
         };
         assert_eq!(protocol_version, MIN_SUPPORTED_EXECUTOR_PROTOCOL);
         assert!(PeerProtocol::accept(protocol_version).is_some());
         assert!(matches!(
             decode_executor_message(&claim).unwrap(),
-            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v185"
+            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v186"
         ));
         let ExecutorMessage::Result {
             outcome: CellOutcome::Completed { output, .. },
             ..
         } = decode_executor_message(&result).unwrap()
         else {
-            panic!("a v185 batch Result decodes as a completed outcome");
+            panic!("a v186 batch Result decodes as a completed outcome");
         };
         let items: Vec<ProcessBatchItemOutcome> = serde_json::from_str(&output).unwrap();
         assert_eq!(items.len(), 1);
@@ -17951,6 +17972,15 @@ pub enum CellUnavailableReason {
     BuildVolumeLost {
         path: String,
     },
+    /// A batch bound to a residency reached admission after that residency
+    /// stopped being active on this machine: released, replaced by a new
+    /// incarnation, or moved to a new cell epoch while the batch waited in the
+    /// queue. The executor answers this only from its residency checks before
+    /// a lease, so nothing of the batch ran. It is distinct from `Provisioning`
+    /// because of what it licenses: the runner acquires the holder's current
+    /// residency and presents the batch again under that fence, and a batch it
+    /// cannot present again is settled as never having run.
+    ResidencySuperseded,
 }
 
 impl Serialize for CellUnavailableReason {
@@ -29266,14 +29296,9 @@ pub struct PreviewSandbox {
 impl ProcessBatch {
     /// What this batch needs of its executor beyond the oldest protocol a
     /// runner accepts: read from what the batch carries, so the gate and the
-    /// serializer that set it cannot drift. An item with its own
-    /// `sandbox_mode` needs [`PeerFeature::ItemSandboxMode`]: an older executor
-    /// would drop it and run that item under the batch's fence.
+    /// serializer that set it cannot drift.
     pub fn required_peer_features(&self) -> Vec<PeerFeature> {
         let mut features = Vec::new();
-        if self.items.iter().any(|item| item.sandbox_mode.is_some()) {
-            features.push(PeerFeature::ItemSandboxMode);
-        }
         if self
             .items
             .iter()

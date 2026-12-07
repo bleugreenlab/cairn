@@ -1883,7 +1883,7 @@ async fn a_result_read_off_the_replaced_link_settles_the_rebound_claim() {
 #[tokio::test]
 async fn a_result_records_the_protocol_its_work_was_placed_at_across_a_redial() {
     use cairn_common::executor_protocol::{PeerFeature, PeerProtocol};
-    let older = PeerProtocol::accept(PeerFeature::ItemSandboxMode.since() - 1).unwrap();
+    let older = PeerProtocol::accept(PeerFeature::LiveStorageGuard.since() - 1).unwrap();
     let pool = Fleet::default();
     let (_, connection) = fleet_entry("fedora", "linux", 0, &[]);
     let first = pool
@@ -2290,15 +2290,18 @@ fn a_placed_batch_hands_its_env_to_every_command_and_exempts_only_declared_check
     assert!(batch.items.iter().all(|item| item.sandbox_mode.is_none()));
 }
 
-/// Testing's acceptance case for the per-item sandbox gate (cairn/8149): a
+/// Testing's acceptance case for the per-item sandbox mode (cairn/8149): a
 /// fenced batch carrying a declared check, serialized as dispatch serializes
-/// it, waits rather than placing on an executor older than the item mode,
-/// which would run the check fenced and let its fence-sensitive tests skip
-/// to green. A current executor takes it, and the cadence lane, fenced at the
-/// batch's own level, still places on the older one.
+/// it, must never run on an executor that would drop the item mode and run the
+/// check fenced, letting its fence-sensitive tests skip to green. Since the
+/// minimum rose to v186 every accepted executor honours the mode, so the batch
+/// asks for no peer feature and places on the oldest one; a batch whose
+/// feature an executor does predate still waits for it, saying why.
 #[test]
-fn a_fenced_batch_with_a_declared_check_waits_for_an_executor_that_honours_its_item_mode() {
-    use cairn_common::executor_protocol::{PeerFeature, PeerProtocol};
+fn a_fenced_batch_with_a_declared_check_places_on_the_oldest_accepted_executor() {
+    use cairn_common::executor_protocol::{
+        PeerFeature, PeerProtocol, MIN_SUPPORTED_EXECUTOR_PROTOCOL,
+    };
     let project = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(project.path().join(".cairn")).unwrap();
     std::fs::write(
@@ -2334,17 +2337,24 @@ fn a_fenced_batch_with_a_declared_check_waits_for_an_executor_that_honours_its_i
         )
         .expect("the batch serializes")
     };
-    let gate = PeerFeature::ItemSandboxMode;
-    let older = PeerProtocol::accept(gate.since() - 1).unwrap();
+    let oldest = PeerProtocol::accept(MIN_SUPPORTED_EXECUTOR_PROTOCOL).unwrap();
     let (id, mut entry) = fleet_entry("bgsrv-ub", "linux", 0, &[]);
-    entry.peer_protocol = older;
+    entry.peer_protocol = oldest;
     let mut connections = HashMap::from([(id.clone(), entry)]);
 
+    let batch = serialize(ProcessSandboxMode::Confined);
+    assert!(batch.items.iter().any(|item| item.sandbox_mode.is_some()));
     let mut fenced = targeted_request("linux");
-    fenced.required_peer_features =
-        serialize(ProcessSandboxMode::Confined).required_peer_features();
-    assert_eq!(fenced.required_peer_features, [gate]);
-    let draft = place(&connections, &fenced).expect("the batch waits rather than being refused");
+    fenced.required_peer_features = batch.required_peer_features();
+    assert!(fenced.required_peer_features.is_empty());
+    assert!(place(&connections, &fenced).unwrap().selected.is_some());
+
+    let gate = PeerFeature::BoundedBatchPreparation;
+    let mut agent = targeted_request("linux");
+    agent.required_peer_features = vec![gate];
+    connections.get_mut(&id).unwrap().peer_protocol =
+        PeerProtocol::accept(gate.since() - 1).unwrap();
+    let draft = place(&connections, &agent).expect("the batch waits rather than being refused");
     assert!(
         draft.selected.is_none(),
         "placed on an executor that predates the gate"
@@ -2364,32 +2374,10 @@ fn a_fenced_batch_with_a_declared_check_waits_for_an_executor_that_honours_its_i
         gate.since() - 1,
         gate.since()
     )));
-
-    let mut cadence = targeted_request("linux");
-    cadence.required_peer_features =
-        serialize(Fleet::CHECK_CADENCE_SANDBOX_MODE).required_peer_features();
-    assert!(cadence.required_peer_features.is_empty());
-    assert!(place(&connections, &cadence).unwrap().selected.is_some());
-
-    let preparation = PeerFeature::BoundedBatchPreparation;
-    let mut agent = targeted_request("linux");
-    agent.required_peer_features = vec![preparation];
-    connections.get_mut(&id).unwrap().peer_protocol =
-        PeerProtocol::accept(preparation.since() - 1).unwrap();
-    let draft = place(&connections, &agent).unwrap();
-    assert!(draft.selected.is_none());
-    assert_eq!(
-        draft.rejected[0].reason,
-        PlacementRejectionReason::PeerProtocol {
-            speaks: preparation.since() - 1,
-            needs: preparation.since(),
-            feature: preparation.describe().into(),
-        }
-    );
-    assert!(place(&connections, &cadence).unwrap().selected.is_some());
+    assert!(place(&connections, &fenced).unwrap().selected.is_some());
 
     connections.get_mut(&id).unwrap().peer_protocol = PeerProtocol::CURRENT;
-    assert!(place(&connections, &fenced).unwrap().selected.is_some());
+    assert!(place(&connections, &agent).unwrap().selected.is_some());
 }
 
 /// An operator act's request requires what its batch carries, so placement
@@ -7145,6 +7133,19 @@ impl Fleet {
             .unwrap()
             .insert((id, route.holder.storage_key()), route);
         (receiver, generation, cell)
+    }
+
+    /// A job's home as a machine reports it once acquired, under
+    /// `incarnation_id`, for tests that script a machine's residency answers.
+    pub(crate) fn job_home_cell_for_test(
+        executor_id: &str,
+        job_id: &str,
+        incarnation_id: &str,
+    ) -> cairn_common::executor_protocol::PersistentCellState {
+        let mut cell = materialization_read_cell("job-home", job_id);
+        cell.executor_id = executor_id.into();
+        cell.residency.as_mut().unwrap().incarnation_id = incarnation_id.into();
+        cell
     }
 
     /// Attach one test executor whose snapshot reports exactly `cells`, so a

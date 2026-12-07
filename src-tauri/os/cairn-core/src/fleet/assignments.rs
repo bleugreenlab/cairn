@@ -774,8 +774,8 @@ fn admit_pair(
         .map_or(&pending.request.resource_reservation, |resolved| {
             &resolved.reservation
         });
-    // The machine is offered the reservation resolved for it, not the
-    // request's own, so an older executor's memory gate reads that one.
+    // The last look: an executor that predates a feature the work needs is
+    // turned away here as in its candidate status.
     if peer_protocol_rejection(machine, PlacementScope { ..scope }).is_some() {
         refused_on.push(executor_id.to_string());
         return false;
@@ -1372,10 +1372,6 @@ impl Fleet {
                 .map_or(&request.resource_reservation, |resolved| {
                     &resolved.reservation
                 });
-            // An older executor's memory gate is judged again on the
-            // reservation resolved here, which is what it would be offered:
-            // a request that passed on its own figures can resolve to a
-            // measured peak the older ledger would charge differently.
             if let Some(reason) = hard_process_refusal(machine, resolved.as_ref())
                 .or_else(|| executor_bound_rejection(machine, reservation))
                 .or_else(|| {
