@@ -650,6 +650,7 @@ pub fn upsert_project_mcp_server(
     config: &McpServerConfig,
 ) -> Result<(), String> {
     let path = super::project_settings::get_project_config_path(project_path);
+    super::ensure_project_config_write_allowed(Some(project_path))?;
     upsert_mcp_server_in_file(&path, PROJECT_HEADER, name, config)?;
     super::commit_and_maybe_push(
         std::slice::from_ref(&path),
@@ -663,6 +664,7 @@ pub fn upsert_project_mcp_server(
 /// Succeeds even if the server (or the file) does not exist.
 pub fn delete_project_mcp_server(project_path: &Path, name: &str) -> Result<(), String> {
     let path = super::project_settings::get_project_config_path(project_path);
+    super::ensure_project_config_write_allowed(Some(project_path))?;
     delete_mcp_server_from_file(&path, PROJECT_HEADER, name)?;
     super::commit_and_maybe_push(
         std::slice::from_ref(&path),
@@ -1940,15 +1942,6 @@ args: ["@playwright/mcp@latest"]
             .unwrap_or(0)
     }
 
-    fn git_branch(path: &Path) -> String {
-        let out = crate::env::git()
-            .args(["rev-parse", "--abbrev-ref", "HEAD"])
-            .current_dir(path)
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
-    }
-
     fn origin_has_branch(origin: &Path, branch: &str) -> bool {
         crate::env::git()
             .args(["rev-parse", "--verify", "--quiet"])
@@ -1978,7 +1971,7 @@ args: ["@playwright/mcp@latest"]
     }
 
     #[test]
-    fn project_mcp_upsert_commits_once_and_does_not_push() {
+    fn project_mcp_writes_refuse_without_mutation_commit_or_push() {
         let temp = TempDir::new().unwrap();
         let origin = temp.path().join("origin.git");
         std::fs::create_dir_all(&origin).unwrap();
@@ -1988,13 +1981,17 @@ args: ["@playwright/mcp@latest"]
         git_init(&proj);
         git_set_origin(&proj, &origin);
 
-        upsert_project_mcp_server(&proj, "axon", &axon_config()).unwrap();
-
-        assert!(git_status(&proj).is_empty(), "project save left repo dirty");
-        // Exactly one scoped commit — the removed mcp.rs commit no longer doubles up.
-        assert_eq!(git_commit_count(&proj), 1);
-        // Project scope is commit-only: origin must not have received a push.
-        assert!(!origin_has_branch(&origin, &git_branch(&proj)));
+        let path = super::super::project_settings::get_project_config_path(&proj);
+        let original = "mcpServers:\n  axon:\n    command: original\n";
+        std::fs::write(&path, original).unwrap();
+        let before = git_status(&proj);
+        upsert_project_mcp_server(&proj, "axon", &axon_config()).unwrap_err();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        delete_project_mcp_server(&proj, "axon").unwrap_err();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(git_status(&proj), before);
+        assert_eq!(git_commit_count(&proj), 0);
+        assert!(!origin_has_branch(&origin, "main"));
     }
 
     #[test]

@@ -214,6 +214,7 @@ impl Orchestrator {
             script_content: &input.script_content,
             layer: &super::config_resource::scope_origin(project_path.as_deref()),
         };
+        crate::config::ensure_project_config_write_allowed(project_path.as_deref())?;
         let dest = config_workflows::save_workflow(
             &LibraryRoots::at(&self.config_dir, project_path.as_deref()),
             &spec,
@@ -262,6 +263,11 @@ impl Orchestrator {
         let project_path: Option<PathBuf> =
             project_id.map(|pid| self.project_path(pid)).transpose()?;
         let roots = LibraryRoots::at(&self.config_dir, project_path.as_deref());
+        if let Some(existing) = config_workflows::get_workflow(&roots, id)? {
+            if existing.origin.is_project() {
+                crate::config::ensure_project_config_write_allowed(Some(&existing.dir_path))?;
+            }
+        }
         if let Some(changed) = config_workflows::delete_workflow(&roots, id, None)? {
             let root: &Path = match &project_path {
                 Some(p) => p.as_path(),
@@ -327,6 +333,7 @@ impl Orchestrator {
             ));
         }
 
+        crate::config::ensure_project_config_write_allowed(target_project_path.as_deref())?;
         config_workflows::copy_workflow_package(&source.dir_path, &dest_dir)?;
         let root: &Path = match &target_project_path {
             Some(p) => p.as_path(),

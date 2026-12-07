@@ -291,6 +291,7 @@ impl Orchestrator {
         project_path: Option<&Path>,
         event: RecipeChangeEvent<'_>,
     ) -> Result<Recipe, String> {
+        crate::config::ensure_project_config_write_allowed(project_path)?;
         let file_recipe = config_recipes::FileRecipe {
             recipe: recipe.clone(),
             bundles: Vec::new(),

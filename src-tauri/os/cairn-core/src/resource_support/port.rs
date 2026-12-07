@@ -47,6 +47,17 @@ pub trait ResourcePort: Send + Sync {
     ) -> RenderedResource;
 
     // ── writes ─────────────────────────────────────────────
+    /// Plan file-backed resource writes without persisting anything. The engine
+    /// publishes the returned relative file edits through its normal transaction.
+    async fn plan_file_changes(
+        &self,
+        _orch: &Orchestrator,
+        _request: &McpCallbackRequest,
+        _changes: &[ChangeItem],
+        _preview: bool,
+    ) -> Result<Option<super::values::ResourceFilePlan>, ResourceMutationFailure> {
+        Ok(None)
+    }
     /// Normalize every resource item's payload keys against its contract.
     async fn normalize_payloads(
         &self,

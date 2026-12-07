@@ -471,6 +471,20 @@ async fn a_local_default_landing_lands_exactly_onto_the_prepared_target() {
         .await
         .unwrap();
     let target = advance_main(&fx, "incoming.rs", "incoming\n");
+    // Model an earlier local landing, rather than a foreign default writer.
+    fx.orch
+        .db
+        .local
+        .execute(
+            "INSERT INTO merge_requests
+               (id, job_id, project_id, title, source_branch, target_branch,
+                status, merged_commit, opened_at, updated_at, is_local)
+             VALUES ('prior-local', 'job-int', 'proj-1', 'Prior landing',
+                     'agent/main-line', 'main', 'merged', ?1, 1, 1, 1)",
+            (target.clone(),),
+        )
+        .await
+        .unwrap();
     retarget(&fx, "main").await;
     let mut ctx = fx.ctx.clone();
     ctx.target_branch = "main".to_string();

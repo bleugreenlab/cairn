@@ -286,10 +286,12 @@ fn apply_file_changes<'a>(
     batch: &'a [IndexedChange<'a>],
     allow_escape: bool,
     atomic: bool,
-    logical_snapshot: &mut std::collections::HashMap<String, Option<String>>,
+    logical_snapshot: &mut logical_snapshot::LogicalSnapshot,
+    effects: &file_mutations::ItemFileEffects,
 ) -> Vec<Result<FileBatchSuccess, Box<IndexedFailure>>> {
     if atomic {
-        let result = apply_logical_file_batch(request, batch, allow_escape, logical_snapshot);
+        let result =
+            apply_logical_file_batch(request, batch, allow_escape, logical_snapshot, effects);
         if let Ok(success) = &result {
             apply_snapshot_mutations(logical_snapshot, &success.logical_mutations);
         }
@@ -305,6 +307,7 @@ fn apply_file_changes<'a>(
             }],
             allow_escape,
             logical_snapshot,
+            effects,
         );
         if let Ok(success) = &result {
             apply_snapshot_mutations(logical_snapshot, &success.logical_mutations);
@@ -315,17 +318,11 @@ fn apply_file_changes<'a>(
 }
 
 fn apply_snapshot_mutations(
-    snapshot: &mut std::collections::HashMap<String, Option<String>>,
+    snapshot: &mut logical_snapshot::LogicalSnapshot,
     mutations: &[cairn_vcs::LogicalTreeMutation],
 ) {
     for mutation in mutations {
-        snapshot.insert(
-            format!("file:{}", mutation.path),
-            mutation
-                .content
-                .as_ref()
-                .map(|bytes| String::from_utf8_lossy(bytes).into_owned()),
-        );
+        snapshot.insert(format!("file:{}", mutation.path), mutation.content.clone());
     }
 }
 
@@ -1290,6 +1287,50 @@ async fn handle_write_attempt(
     // [`home_targets`].
     let home_targets = home_targets::resolve(orch, request, &mut payload.changes).await;
 
+    let library_plan = match orch
+        .resources()
+        .plan_file_changes(
+            orch,
+            request,
+            &payload.changes,
+            payload.preview.unwrap_or(false),
+        )
+        .await
+    {
+        Ok(plan) => plan,
+        Err(failure) => {
+            // A replayed create may now fail planning because its definition is
+            // already present. Only a sealed file report supersedes that error;
+            // resource-only claims retain their normal structured stall path.
+            if !payload.preview.unwrap_or(false) {
+                if let Some(call) = replay::invoking_write_call(orch, request).await {
+                    if let Ok(Some(report)) =
+                        replay::recorded_report_checked(&orch.db.local, &call).await
+                    {
+                        if serde_json::from_str::<serde_json::Value>(&report)
+                            .ok()
+                            .is_some_and(|report| !report["commit"].is_null())
+                        {
+                            return replay::answer_file_replay(&orch.db.local, &call).await;
+                        }
+                    }
+                }
+            }
+            return deny_change(&payload.changes, failure.index, failure.error);
+        }
+    };
+    let library_plan_commit = library_plan.as_ref().map(|plan| plan.commit_id.clone());
+    // Planner-prepared bytes per original item; the carriers that replace
+    // those items only name their paths.
+    let mut file_effects = file_mutations::ItemFileEffects::new();
+    if let Some(plan) = library_plan {
+        payload.changes = plan.changes;
+        file_effects = plan.mutations;
+        if payload.commit_msg.is_none() && !payload.preview.unwrap_or(false) {
+            payload.commit_msg = Some("Edit project library definitions".to_string());
+        }
+    }
+
     let has_file_targets = payload
         .changes
         .iter()
@@ -1318,7 +1359,7 @@ async fn handle_write_attempt(
 
     // Direct-to-base remains forbidden: a thread's commit would land on the
     // default branch with no pull request.
-    if payload.commit_msg.is_some() {
+    if payload.commit_msg.is_some() && !payload.preview.unwrap_or(false) {
         if let Some(refusal) =
             crate::mcp::handlers::run_context::commit_posture_refusal(&orch.db, request).await
         {
@@ -1342,11 +1383,11 @@ async fn handle_write_attempt(
             .iter()
             .any(|item| item.mode == ChangeMode::Rename)
     {
-        return off_frame(|| preview_change(orch, request, &payload)).await;
+        return off_frame(|| preview_change(orch, request, &payload, &file_effects)).await;
     }
 
     if payload.preview.unwrap_or(false) {
-        return off_frame(|| preview_change(orch, request, &payload)).await;
+        return off_frame(|| preview_change(orch, request, &payload, &file_effects)).await;
     }
 
     // Targets are canonical now, and preview/apply have selected the actual
@@ -2040,6 +2081,28 @@ async fn handle_write_attempt(
         {
             test_pause::interpreting(request.tool_use_id.as_deref(), &resolution.commit_id, base);
         }
+        // Planning and publication must use the same immutable tree. Preparation
+        // may carry the branch onto a newer base; re-plan instead of publishing
+        // definitions synthesized from the previous head.
+        if library_plan_commit.as_ref().is_some_and(|commit| {
+            logical_resolution
+                .as_ref()
+                .is_some_and(|resolution| &resolution.commit_id != commit)
+        }) {
+            drop(write_store_guard);
+            drop(write_reservation);
+            *epoch = ReplayEpoch::Checked;
+            return Box::pin(handle_write_attempt(
+                orch,
+                request,
+                drained,
+                WriteLocking::Locked,
+                epoch,
+                preparation_attempt + 1,
+                expected_hashes,
+            ))
+            .await;
+        }
         let mut logical_snapshot = std::collections::HashMap::new();
         if revert_commit.is_none() {
             if let Some(resolution) = logical_resolution.as_ref() {
@@ -2083,12 +2146,21 @@ async fn handle_write_attempt(
         // Preparation may replay or adopt held work after the preview's initial
         // drift check. Validate the exact snapshot this attempt will interpret;
         // an optimistic seal retries here if that immutable head moves.
-        for expected in expected_hashes
-            .iter()
-            .filter(|hash| matches!(hash.kind.as_str(), "file" | "logical-tree"))
-        {
+        for expected in expected_hashes.iter().filter(|hash| {
+            matches!(
+                hash.kind.as_str(),
+                "file" | "logical-tree" | "resource-effects"
+            )
+        }) {
             let actual = if expected.kind == "logical-tree" {
                 Ok(logical_snapshot::hash_namespace(&logical_snapshot))
+            } else if expected.kind == "resource-effects" {
+                // This attempt's own plan, so a source that moved after the
+                // preview cannot publish bytes the preview never showed.
+                Ok(
+                    crate::resource_support::values::resource_file_effects_hash(&file_effects)
+                        .into(),
+                )
             } else if expected
                 .target
                 .strip_prefix("file:")
@@ -2284,21 +2356,13 @@ async fn handle_write_attempt(
             {
                 let worktree = std::path::Path::new(&request.cwd);
                 let rename_result = match file_mutations::parse_rename_spec(worktree, item) {
-                    Ok((_route_file, spec, new_name)) => {
-                        let files = logical_snapshot
-                            .iter()
-                            .filter_map(|(target, content)| {
-                                content.as_ref().map(|content| {
-                                    (
-                                        worktree
-                                            .join(target.strip_prefix("file:").unwrap_or(target)),
-                                        content.clone(),
-                                    )
-                                })
-                            })
-                            .collect::<Vec<_>>();
+                    Ok((_route_file, spec, new_name)) => logical_snapshot::rename_sources(
+                        &logical_snapshot,
+                        worktree,
+                    )
+                    .and_then(|files| {
                         crate::symbols::rename::compute_plan_from_files(&files, spec, &new_name)
-                    }
+                    }),
                     Err(error) => Err(error),
                 };
                 match rename_result {
@@ -2528,8 +2592,14 @@ async fn handle_write_attempt(
                     item,
                 })
                 .collect::<Vec<_>>();
-            let batch_results =
-                apply_file_changes(request, &batch, allow_escape, atomic, &mut logical_snapshot);
+            let batch_results = apply_file_changes(
+                request,
+                &batch,
+                allow_escape,
+                atomic,
+                &mut logical_snapshot,
+                &file_effects,
+            );
             for result in batch_results {
                 match result {
                     Ok(success) => {
@@ -2965,6 +3035,7 @@ async fn handle_write_attempt(
                     });
                 }
                 commit = Some(CommitReport {
+                    branch: commit.as_ref().and_then(|report| report.branch.clone()),
                     status: "sealed locally; unpublished".to_string(),
                     sha: sealed_sha,
                     pr_number: commit.as_ref().and_then(|report| report.pr_number),
@@ -3443,13 +3514,14 @@ mod change_preview_tests {
 
     #[derive(Default)]
     struct SnapshotFixture {
-        files: std::collections::HashMap<String, Option<String>>,
+        files: super::logical_snapshot::LogicalSnapshot,
+        effects: super::file_mutations::ItemFileEffects,
     }
 
     impl SnapshotFixture {
-        fn insert(&mut self, path: &str, content: impl AsRef<str>) {
+        fn insert(&mut self, path: &str, content: impl AsRef<[u8]>) {
             self.files
-                .insert(format!("file:{path}"), Some(content.as_ref().to_string()));
+                .insert(format!("file:{path}"), Some(content.as_ref().to_vec()));
         }
 
         fn prepare(
@@ -3461,8 +3533,146 @@ mod change_preview_tests {
                 changes,
                 false,
                 self.files.clone(),
+                &self.effects,
             )
         }
+    }
+
+    fn written(change: &PreparedChange) -> &str {
+        match change {
+            PreparedChange::Write { content, .. } => std::str::from_utf8(content).unwrap(),
+            PreparedChange::Delete { .. } => panic!("expected write"),
+        }
+    }
+
+    /// Text modes decode at their own boundary; replacing or deleting a
+    /// non-UTF-8 file never decodes it.
+    #[test]
+    fn binary_files_are_replaced_and_deleted_without_decoding() {
+        let binary = [0xff_u8, 0x00, 0xfe];
+        let mut snapshot = SnapshotFixture::default();
+        snapshot.insert("asset.bin", binary);
+        let delete = ChangeItem {
+            target: "file:asset.bin".to_string(),
+            mode: ChangeMode::Delete,
+            payload: None,
+        };
+        let (prepared, _) = snapshot
+            .prepare(&[IndexedChange {
+                index: 0,
+                item: &delete,
+            }])
+            .unwrap();
+        assert!(matches!(prepared[0], PreparedChange::Delete { .. }));
+        let replace = content_item("file:asset.bin", ChangeMode::Replace, "text\n");
+        let (prepared, _) = snapshot
+            .prepare(&[IndexedChange {
+                index: 0,
+                item: &replace,
+            }])
+            .unwrap();
+        assert_eq!(written(&prepared[0]), "text\n");
+        let patch = patch_item("file:asset.bin", "a", "b");
+        let error = match snapshot.prepare(&[IndexedChange {
+            index: 0,
+            item: &patch,
+        }]) {
+            Ok(_) => panic!("a text edit must not interpret binary bytes"),
+            Err(error) => error.failure.error,
+        };
+        assert!(error.contains("not valid UTF-8"), "{error}");
+        let hash = super::logical_snapshot::hash_target(&snapshot.files, "file:asset.bin").unwrap();
+        assert_eq!(hash.hash, sha256_hex(&binary));
+    }
+
+    /// A planner-prepared item publishes its exact bytes, never its carrier's
+    /// payload, and refuses when the in-flight view drifted from its `before`.
+    #[test]
+    fn prepared_item_effects_replace_carrier_interpretation() {
+        use crate::resource_support::values::ResourceFileMutation;
+        let mut snapshot = SnapshotFixture::default();
+        snapshot.insert("lib/a.bin", [1_u8, 2]);
+        let carrier = ChangeItem {
+            target: "file:".to_string(),
+            mode: ChangeMode::UnifiedPatch,
+            payload: Some(serde_json::json!({
+                "patch": "*** Begin Patch\n*** Delete File: lib/a.bin\n*** Add File: lib/b.bin\n+\n*** End Patch\n",
+                "_resource_effects": true,
+                "_resource_target": "cairn://p/test/skills/example",
+                "_resource_mode": "patch",
+            })),
+        };
+        snapshot.effects.insert(
+            3,
+            vec![
+                ResourceFileMutation {
+                    path: "lib/a.bin".to_string(),
+                    before: Some(vec![1, 2]),
+                    after: None,
+                },
+                ResourceFileMutation {
+                    path: "lib/b.bin".to_string(),
+                    before: None,
+                    after: Some(vec![0xff, b'\r', b'\n']),
+                },
+            ],
+        );
+        let (prepared, summaries) = snapshot
+            .prepare(&[IndexedChange {
+                index: 3,
+                item: &carrier,
+            }])
+            .unwrap();
+        assert!(matches!(prepared[0], PreparedChange::Delete { .. }));
+        match &prepared[1] {
+            PreparedChange::Write {
+                content, is_new, ..
+            } => {
+                assert_eq!(content, &[0xff, b'\r', b'\n']);
+                assert!(is_new);
+            }
+            PreparedChange::Delete { .. } => panic!("expected write"),
+        }
+        assert_eq!(summaries, ["-file:lib/a.bin", "+file:lib/b.bin"]);
+        for preview in [false, true] {
+            let receipt = super::file_mutations::summarize_prepared_changes(
+                &[IndexedChange {
+                    index: 3,
+                    item: &carrier,
+                }],
+                &prepared,
+                &summaries,
+                preview,
+            );
+            assert_eq!(receipt.len(), 1);
+            assert_eq!(receipt[0].index, 3);
+            assert_eq!(receipt[0].target, "cairn://p/test/skills/example");
+            assert_eq!(receipt[0].mode, "patch");
+            assert_eq!(receipt[0].kind, "resource");
+            assert!(receipt[0].summary.contains("lib/a.bin"));
+            assert!(receipt[0].summary.contains("lib/b.bin"));
+        }
+
+        snapshot.insert("lib/a.bin", [9_u8]);
+        let error = match snapshot.prepare(&[IndexedChange {
+            index: 3,
+            item: &carrier,
+        }]) {
+            Ok(_) => panic!("drifted bytes must refuse the item"),
+            Err(error) => error.failure,
+        };
+        assert_eq!(error.index, 3);
+        assert!(error.error.contains("changed after this item was planned"));
+
+        let without_effects = SnapshotFixture::default();
+        let error = match without_effects.prepare(&[IndexedChange {
+            index: 3,
+            item: &carrier,
+        }]) {
+            Ok(_) => panic!("a marked carrier must never publish its placeholders"),
+            Err(error) => error.failure.error,
+        };
+        assert!(error.contains("without its prepared effects"), "{error}");
     }
 
     #[test]
@@ -3523,7 +3733,7 @@ mod change_preview_tests {
         match &prepared[0] {
             PreparedChange::Write { content, .. } => {
                 assert_eq!(
-                    content,
+                    std::str::from_utf8(content).unwrap(),
                     "fn lookup_project_by_cwd() {\n    new_impl();\n}\n\npub async fn handle_read_resource() {\n    body();\n}\n"
                 );
             }
@@ -3549,7 +3759,10 @@ mod change_preview_tests {
         let (prepared, _) = snapshot.prepare(&changes).unwrap();
         match &prepared[0] {
             PreparedChange::Write { content, .. } => {
-                assert_eq!(content, "fn main() {\n    z;\n}\n");
+                assert_eq!(
+                    std::str::from_utf8(content).unwrap(),
+                    "fn main() {\n    z;\n}\n"
+                );
             }
             _ => panic!("expected write"),
         }
@@ -3571,7 +3784,10 @@ mod change_preview_tests {
         let (prepared, _) = snapshot.prepare(&changes).unwrap();
         match &prepared[0] {
             PreparedChange::Write { content, .. } => {
-                assert_eq!(content, "keep REPLACED here\n");
+                assert_eq!(
+                    std::str::from_utf8(content).unwrap(),
+                    "keep REPLACED here\n"
+                );
             }
             _ => panic!("expected write"),
         }
@@ -3690,7 +3906,7 @@ mod change_preview_tests {
             PreparedChange::Write {
                 content, is_new, ..
             } => {
-                assert_eq!(content, "hello\nworld\n");
+                assert_eq!(std::str::from_utf8(content).unwrap(), "hello\nworld\n");
                 assert!(is_new);
             }
             _ => panic!("expected write"),
@@ -3713,7 +3929,7 @@ mod change_preview_tests {
             PreparedChange::Write {
                 content, is_new, ..
             } => {
-                assert_eq!(content, "new\n");
+                assert_eq!(std::str::from_utf8(content).unwrap(), "new\n");
                 assert!(!is_new);
             }
             _ => panic!("expected write"),
@@ -3736,7 +3952,7 @@ mod change_preview_tests {
             PreparedChange::Write {
                 content, is_new, ..
             } => {
-                assert_eq!(content, "first\nsecond\n");
+                assert_eq!(std::str::from_utf8(content).unwrap(), "first\nsecond\n");
                 assert!(!is_new);
             }
             _ => panic!("expected write"),
@@ -3757,7 +3973,7 @@ mod change_preview_tests {
             PreparedChange::Write {
                 content, is_new, ..
             } => {
-                assert_eq!(content, "created\n");
+                assert_eq!(std::str::from_utf8(content).unwrap(), "created\n");
                 assert!(is_new);
             }
             _ => panic!("expected write"),
@@ -3785,7 +4001,7 @@ mod change_preview_tests {
             PreparedChange::Write {
                 content, is_new, ..
             } => {
-                assert_eq!(content, "one\ntwo\n");
+                assert_eq!(std::str::from_utf8(content).unwrap(), "one\ntwo\n");
                 assert!(!is_new);
             }
             _ => panic!("expected write"),
@@ -3812,7 +4028,10 @@ mod change_preview_tests {
         let (prepared, _) = snapshot.prepare(&changes).unwrap();
         match &prepared[0] {
             PreparedChange::Write { content, .. } => {
-                assert_eq!(content, "line one\nline 2\nline three\n");
+                assert_eq!(
+                    std::str::from_utf8(content).unwrap(),
+                    "line one\nline 2\nline three\n"
+                );
             }
             _ => panic!("expected write"),
         }
@@ -3840,7 +4059,7 @@ mod change_preview_tests {
         let (prepared, _) = snapshot.prepare(&changes).unwrap();
         match &prepared[0] {
             PreparedChange::Write { content, .. } => {
-                assert_eq!(content, "y\ny\ny\n");
+                assert_eq!(std::str::from_utf8(content).unwrap(), "y\ny\ny\n");
             }
             _ => panic!("expected write"),
         }
@@ -4022,6 +4241,7 @@ mod change_preview_tests {
                 error: "old_string not found".to_string(),
             }],
             Some(CommitReport {
+                branch: None,
                 status: "failed".to_string(),
                 sha: None,
                 pr_number: None,
@@ -4106,4 +4326,98 @@ mod change_preview_tests {
         assert!(finalizer.find("revalidate_for_publication").unwrap() < publication);
         assert!(finalizer.find("branch_write_permit").unwrap() < publication);
     }
+}
+
+/// Advance a read-only authoring view of exact repository bytes using the same
+/// interpreter as file preview/publication. Host paths never participate in
+/// this logical view.
+pub fn advance_file_planning_bytes(
+    cwd: &str,
+    files: &mut std::collections::BTreeMap<String, Vec<u8>>,
+    item: &crate::mcp::types::ChangeItem,
+) -> Result<(), String> {
+    use file_mutations::{prepare_file_changes_with_snapshot, PreparedChange};
+    let worktree = std::path::Path::new(cwd);
+    let snapshot: logical_snapshot::LogicalSnapshot = files
+        .iter()
+        .map(|(path, content)| (format!("file:{path}"), Some(content.clone())))
+        .collect();
+    let prepared = if item.mode == ChangeMode::Rename {
+        let (_, spec, new_name) = file_mutations::parse_rename_spec(worktree, item)?;
+        let sources = logical_snapshot::rename_sources(&snapshot, worktree)?;
+        let plan = crate::symbols::rename::compute_plan_from_files(&sources, spec, &new_name)?;
+        file_mutations::prepare_rename_changes(worktree, 0, &plan).0
+    } else {
+        let indexed = [IndexedChange { index: 0, item }];
+        prepare_file_changes_with_snapshot(
+            worktree,
+            &indexed,
+            false,
+            snapshot,
+            &file_mutations::ItemFileEffects::new(),
+        )
+        .map_err(|error| error.failure.error)?
+        .0
+    };
+    for change in prepared {
+        match change {
+            PreparedChange::Write {
+                repo_path,
+                content,
+                outside_worktree: false,
+                ..
+            } => {
+                files.insert(repo_path, content);
+            }
+            PreparedChange::Delete {
+                repo_path,
+                outside_worktree: false,
+                ..
+            } => {
+                files.remove(&repo_path);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Read only configuration plus explicitly addressed file inputs for library
+/// lowering. Unrelated repository blobs and gitignore visibility are irrelevant.
+pub fn library_planning_files(
+    resolution: &super::branch::BranchResolution,
+    request: &McpCallbackRequest,
+    changes: &[crate::mcp::types::ChangeItem],
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut files = std::collections::BTreeMap::new();
+    let service = super::read::object_read::ObjectReadService::new(
+        resolution.object_repository_path.clone(),
+        resolution.commit_id.clone(),
+        ".cairn".into(),
+    )?;
+    files.extend(service.tracked_files().map_err(|error| error.to_string())?);
+    let indexed = changes
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.target.starts_with("file:"))
+        .map(|(index, item)| IndexedChange { index, item })
+        .collect::<Vec<_>>();
+    let paths = file_mutations::logical_paths_for_changes(
+        std::path::Path::new(&request.cwd),
+        &indexed,
+        false,
+    )?;
+    for path in paths {
+        if files.contains_key(&path) {
+            continue;
+        }
+        if let Some(bytes) = super::read::file_at_commit(
+            resolution.object_repository_path.clone(),
+            resolution.commit_id.clone(),
+            &path,
+        )? {
+            files.insert(path, bytes);
+        }
+    }
+    Ok(files.into_iter().collect())
 }

@@ -34,7 +34,7 @@ async fn change_default(
 /// along with it.
 #[tokio::test]
 async fn busy_store_refuses_a_default_change_before_any_write() {
-    let fixture = fixture().await;
+    let fixture = unversioned_fixture().await;
     let _preparation = fixture
         .orch
         .hold_jj_store_lock_on_another_task(
@@ -61,7 +61,7 @@ async fn busy_store_refuses_a_default_change_before_any_write() {
 /// only after the preparation releases it.
 #[tokio::test]
 async fn default_change_waits_for_a_base_preparation_holding_the_guard() {
-    let fixture = Arc::new(fixture().await);
+    let fixture = Arc::new(unversioned_fixture().await);
     let preparation_guard = fixture
         .orch
         .acquire_jj_store_lock(
@@ -99,7 +99,7 @@ async fn default_change_waits_for_a_base_preparation_holding_the_guard() {
 /// with file targets) lends it, and the change completes inside that hold.
 #[tokio::test]
 async fn held_guard_is_lent_rather_than_reacquired() {
-    let fixture = Arc::new(fixture().await);
+    let fixture = Arc::new(unversioned_fixture().await);
     let task = {
         let fixture = fixture.clone();
         cairn_common::task::spawn(async move {
@@ -127,10 +127,63 @@ async fn held_guard_is_lent_rather_than_reacquired() {
         .unwrap();
     assert_eq!(fixture.stored_default().await.as_deref(), Some("develop"));
 }
+/// A versioned checkout cannot be changed through the direct settings writer.
+#[tokio::test]
+async fn versioned_default_change_preserves_declaration_and_row() {
+    let fixture = fixture().await;
+    let config = get_project_config_path(&fixture.repo);
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let original = "defaultBranch: main\nsetupCommands:\n  - echo original\n";
+    std::fs::write(&config, original).unwrap();
+    git(&["add", ".cairn/config.yaml"], &fixture.repo);
+    git(&["commit", "-qm", "declare default"], &fixture.repo);
+    let before = crate::jj::tests::git_stdout(&fixture.repo, &["rev-parse", "HEAD"]);
+    let error = change_default(&fixture, declare("develop"), None, Duration::from_secs(5))
+        .await
+        .unwrap_err();
+    assert!(error.contains("reviewed branch"), "{error}");
+    assert_eq!(fixture.stored_default().await.as_deref(), Some("main"));
+    assert_eq!(std::fs::read_to_string(config).unwrap(), original);
+    assert_eq!(
+        crate::jj::tests::git_stdout(&fixture.repo, &["rev-parse", "HEAD"]),
+        before
+    );
+}
+/// A stored default may follow a reviewed declaration without rewriting it.
+#[tokio::test]
+async fn versioned_noop_config_allows_database_default_transition() {
+    let fixture = fixture().await;
+    let config = get_project_config_path(&fixture.repo);
+    for declaration in [None, Some("release")] {
+        if let Some(branch) = declaration {
+            std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+            std::fs::write(&config, format!("defaultBranch: {branch}\n")).unwrap();
+        }
+        let before = std::fs::read(&config).ok();
+        let branch = declaration.unwrap_or("develop");
+        write_project_settings_within(
+            &fixture.orch,
+            &fixture.orch.db.local,
+            "p",
+            &fixture.repo,
+            Some(DefaultBranchChange {
+                branch,
+                config: ConfigDefault::FollowIfDeclared,
+            }),
+            None,
+            Duration::from_secs(5),
+            |_| Ok(()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fixture.stored_default().await.as_deref(), Some(branch));
+        assert_eq!(std::fs::read(&config).ok(), before);
+    }
+}
 /// A held guard on another store does not stand in for this project's guard.
 #[tokio::test]
 async fn guard_on_another_store_does_not_cover_the_project() {
-    let fixture = fixture().await;
+    let fixture = unversioned_fixture().await;
     let other = fixture
         .orch
         .acquire_jj_store_lock(
@@ -162,7 +215,7 @@ async fn guard_on_another_store_does_not_cover_the_project() {
 /// declaration only where one exists, since a declared value wins.
 #[tokio::test]
 async fn follow_if_declared_rewrites_only_an_existing_declaration() {
-    let fixture = fixture().await;
+    let fixture = unversioned_fixture().await;
     let follow = |branch| {
         Some(DefaultBranchChange {
             branch,

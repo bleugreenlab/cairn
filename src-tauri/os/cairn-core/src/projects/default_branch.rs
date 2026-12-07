@@ -202,12 +202,23 @@ pub mod testing {
     /// A project `p` (key `demo`) whose checkout is a fresh git repository and
     /// whose stored default is `main`.
     pub async fn fixture() -> Fixture {
+        fixture_with_versioning(true).await
+    }
+
+    /// An unversioned project for exercising direct settings transitions.
+    pub async fn unversioned_fixture() -> Fixture {
+        fixture_with_versioning(false).await
+    }
+
+    async fn fixture_with_versioning(versioned: bool) -> Fixture {
         let root = tempfile::tempdir().unwrap();
         let repo = root.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
-        git(&["init", "-q", "-b", "main"], &repo);
-        git(&["config", "user.email", "t@e.com"], &repo);
-        git(&["config", "user.name", "T"], &repo);
+        if versioned {
+            git(&["init", "-q", "-b", "main"], &repo);
+            git(&["config", "user.email", "t@e.com"], &repo);
+            git(&["config", "user.name", "T"], &repo);
+        }
         let config_dir = root.path().join("config");
         std::fs::create_dir_all(&config_dir).unwrap();
         let db = crate::storage::LocalDb::open_migrated_for_test(root.path().join("cairn.db"))

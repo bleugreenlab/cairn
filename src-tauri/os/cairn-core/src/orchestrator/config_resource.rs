@@ -576,6 +576,7 @@ pub(crate) fn create_config<R: ConfigResource>(
     let file = R::build_create_file(input, id.clone(), origin, now);
     R::check_before_save(orch, &file, project_id.as_deref())?;
 
+    crate::config::ensure_project_config_write_allowed(project_path.as_deref())?;
     let dest_path = R::save_file(&write_root, &file, project_path.as_deref(), None)?;
     // Offer the resolved write root as the push target; commit_and_maybe_push
     // only pushes when that repo actually received one of these commits AND has a
@@ -647,6 +648,10 @@ pub(crate) fn update_config<R: ConfigResource>(
     } else {
         R::file_origin(&existing)
     };
+    crate::config::ensure_project_config_write_allowed(new_project_path.as_deref())?;
+    if R::file_origin(&existing).is_project() {
+        crate::config::ensure_project_config_write_allowed(R::primary_path(&existing).parent())?;
+    }
     let file = R::build_update_file(&existing, input, id, new_origin, scope_changing, now);
     R::check_before_save(orch, &file, new_project_id.as_deref())?;
     let dest_path = R::save_file(&write_base, &file, new_project_path.as_deref(), None)?;
@@ -720,6 +725,7 @@ fn save_pack_item_in_layer<R: ConfigResource>(
     let now = now_timestamp();
     let file = R::build_update_file(&existing, input, id, existing_origin, false, now);
     R::check_before_save(orch, &file, project_id.as_deref())?;
+    crate::config::ensure_project_config_write_allowed(project_path.as_deref())?;
     let dest_path = R::save_file(&write_base, &file, project_path.as_deref(), Some(&origin))?;
     crate::config::commit_and_maybe_push(
         &R::stage_paths(&write_base, &dest_path),
@@ -758,6 +764,13 @@ pub(crate) fn delete_config<R: ConfigResource>(
             (ws_root, None)
         }
     };
+    if let Some(existing) = R::get_file(&delete_root, id, delete_project)? {
+        if R::file_origin(&existing).is_project() {
+            crate::config::ensure_project_config_write_allowed(
+                R::primary_path(&existing).parent(),
+            )?;
+        }
+    }
     if let Some(changed) = R::delete_file(&delete_root, id, delete_project)? {
         crate::config::commit_and_maybe_push(
             &R::stage_paths(&delete_root, &changed),
@@ -1103,6 +1116,7 @@ pub(crate) fn copy_config<R: ConfigResource>(
         project_id_string.clone(),
         now,
     );
+    crate::config::ensure_project_config_write_allowed(target_project_path.as_deref())?;
     let dest_path = R::save_file(&save_base, &file, target_project_path.as_deref(), None)?;
     R::post_save_copy(&source, &dest_path)?;
     crate::config::commit_and_maybe_push(
@@ -1334,13 +1348,9 @@ mod tests {
         );
     }
 
-    /// Regression: moving a workspace-scoped config into a project commits the
-    /// workspace-side deletion into `~/.cairn` AND pushes it to the workspace
-    /// remote, while the project repo's origin is never touched. Guards the
-    /// asymmetry where keying push_root on the *new* (project) scope dropped the
-    /// push of the workspace deletion.
+    /// Refusing a move into a versioned project preserves the workspace source.
     #[tokio::test]
-    async fn workspace_to_project_move_pushes_workspace_deletion_only() {
+    async fn workspace_to_project_move_refuses_without_changing_either_side() {
         use crate::db::DbState;
         use crate::models::{CreateAgentConfig, UpdateAgentConfig};
         use crate::orchestrator::OrchestratorBuilder;
@@ -1358,11 +1368,6 @@ mod tests {
         }
         fn rev(dir: &Path, r: &str) -> String {
             String::from_utf8_lossy(&git(&["rev-parse", r], dir).stdout)
-                .trim()
-                .to_string()
-        }
-        fn branch(dir: &Path) -> String {
-            String::from_utf8_lossy(&git(&["rev-parse", "--abbrev-ref", "HEAD"], dir).stdout)
                 .trim()
                 .to_string()
         }
@@ -1460,43 +1465,41 @@ mod tests {
         })
         .unwrap();
 
-        // Move it into the project: the workspace file is deleted+committed in
-        // `~/.cairn`, and the new project file is committed in the project repo.
-        orch.update_agent_config(
-            "planner",
-            UpdateAgentConfig {
-                project_id: Some(Some("project".to_string())),
-                ..Default::default()
-            },
-            Some("project"),
-            None,
-        )
-        .unwrap();
-
-        let ws_branch = branch(&config_dir);
+        let source = config_dir.join("agents/planner.md");
+        let original = std::fs::read(&source).unwrap();
         let ws_head = rev(&config_dir, "HEAD");
-
-        // The workspace deletion must reach the workspace origin. The push is a
-        // detached best-effort thread, so poll briefly for it to land.
-        let mut pushed = false;
+        // The source creation pushes asynchronously; settle it before measuring the move.
         for _ in 0..120 {
-            if origin_ref(&ws_origin, &ws_branch).as_deref() == Some(ws_head.as_str()) {
-                pushed = true;
+            if origin_ref(&ws_origin, "main").as_deref() == Some(ws_head.as_str()) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
-        assert!(
-            pushed,
-            "workspace origin should advance to the deletion commit {ws_head}"
+        assert_eq!(
+            origin_ref(&ws_origin, "main").as_deref(),
+            Some(ws_head.as_str())
         );
-
-        // The project origin must never receive a push: project scope is commit-only.
-        let proj_branch = branch(&project_repo);
-        assert!(
-            origin_ref(&proj_origin, &proj_branch).is_none(),
-            "project origin must not be pushed on a config scope change"
-        );
+        let ws_origin_before = origin_ref(&ws_origin, "main");
+        let error = orch
+            .update_agent_config(
+                "planner",
+                UpdateAgentConfig {
+                    project_id: Some(Some("project".to_string())),
+                    ..Default::default()
+                },
+                Some("project"),
+                None,
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("reviewed branch"), "{error}");
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+        assert!(!project_repo.join(".cairn/agents/planner.md").exists());
+        assert_eq!(rev(&config_dir, "HEAD"), ws_head);
+        assert!(!git(&["rev-parse", "--verify", "HEAD"], &project_repo)
+            .status
+            .success());
+        assert_eq!(origin_ref(&ws_origin, "main"), ws_origin_before);
+        assert!(origin_ref(&proj_origin, "main").is_none());
     }
 
     mod context_lists {

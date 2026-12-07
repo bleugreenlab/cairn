@@ -314,3 +314,78 @@ pub struct ProjectCrossing {
     /// project or running git on one still needs an authenticated run.
     pub ambient_allowed: bool,
 }
+
+/// A resource batch lowered to ordinary logical file mutations at one immutable head.
+pub struct ResourceFilePlan {
+    /// One file carrier per original caller item. Carriers enumerate the paths
+    /// for authorization and hashing; mutations below carry the prepared bytes.
+    pub changes: Vec<crate::mcp::types::ChangeItem>,
+    pub commit_id: String,
+    pub mutations: std::collections::BTreeMap<usize, Vec<ResourceFileMutation>>,
+}
+
+/// One file effect synthesized by a resource authoring operation. Its expected
+/// bytes belong to the in-flight logical view immediately before this item.
+#[derive(Clone)]
+pub struct ResourceFileMutation {
+    pub path: String,
+    pub before: Option<Vec<u8>>,
+    pub after: Option<Vec<u8>>,
+}
+
+impl ResourceFilePlan {
+    /// Bind a preview to all synthesized after-bytes, including inherited host
+    /// definitions and binary assets. Only clock-generated provenance timestamps
+    /// are volatile; every other metadata field remains part of the digest.
+    pub fn effects_hash(&self) -> ResourceTargetHash {
+        resource_file_effects_hash(&self.mutations)
+    }
+}
+
+pub fn resource_file_effects_hash(
+    mutations: &std::collections::BTreeMap<usize, Vec<ResourceFileMutation>>,
+) -> ResourceTargetHash {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for (index, files) in mutations {
+        hash.update((*index as u64).to_le_bytes());
+        let mut files = files.iter().collect::<Vec<_>>();
+        files.sort_by(|left, right| left.path.cmp(&right.path));
+        for file in files {
+            hash.update((file.path.len() as u64).to_le_bytes());
+            hash.update(file.path.as_bytes());
+            match &file.after {
+                None => hash.update([0]),
+                Some(content) => {
+                    hash.update([1]);
+                    let mut canonical = None;
+                    let provenance = file
+                        .path
+                        .strip_prefix(".cairn/skills/")
+                        .and_then(|relative| relative.split_once('/'))
+                        .is_some_and(|(id, tail)| !id.is_empty() && tail == ".meta.json");
+                    if provenance {
+                        if let Ok(mut metadata) =
+                            serde_json::from_slice::<serde_json::Value>(content)
+                        {
+                            if let Some(object) = metadata.as_object_mut() {
+                                object.remove("created_at");
+                                object.remove("updated_at");
+                                canonical = serde_json::to_vec(&metadata).ok();
+                            }
+                        }
+                    }
+                    let bytes = canonical.as_deref().unwrap_or(content);
+                    hash.update((bytes.len() as u64).to_le_bytes());
+                    hash.update(bytes);
+                }
+            }
+        }
+    }
+    ResourceTargetHash {
+        target: "resource-effects".into(),
+        kind: "resource-effects".into(),
+        exists: true,
+        hash: format!("{:x}", hash.finalize()),
+    }
+}

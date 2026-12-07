@@ -2526,6 +2526,24 @@ impl Context<'_> {
         Ok(reservation)
     }
 
+    async fn refuse_unpublished_default(
+        &self,
+        relationship: &BaseRelationship,
+    ) -> Result<(), PreparationRefusal> {
+        if relationship.base_branch != relationship.project_default {
+            return Ok(());
+        }
+        crate::orchestrator::unlanded_default::refuse_base_carry(
+            self.db,
+            &self.request.project_id,
+            Path::new(&self.repo_path),
+            &self.store,
+            &relationship.base_branch,
+        )
+        .await
+        .map_err(PreparationRefusal::Repository)
+    }
+
     async fn attempt(
         &self,
         attempt: u32,
@@ -2697,6 +2715,10 @@ impl Context<'_> {
                 status: debt.status,
             }));
         }
+        // An already-current branch imports nothing from the default. Only a
+        // replay needs its source to agree with origin; install checks again
+        // because computation releases this guard.
+        self.refuse_unpublished_default(&relationship).await?;
         // A replay is needed. First the same safe repair the locked replay
         // always made: track origin's copy of this branch when it shares the
         // branch's lineage. It tracks only a remote the local bookmark equals or
@@ -3307,6 +3329,7 @@ impl Context<'_> {
             return Ok(Attempt::Raced(relationship_change(&relationship, &current)));
         }
         self.refuse_held_branch(&current).await?;
+        self.refuse_unpublished_default(&current).await?;
         self.refuse_parent_conflict(&current).await?;
         self.refuse_fenced(&guard, &[branch]).await?;
         let current_merge_mode = crate::orchestrator::catch_up::mode_for(

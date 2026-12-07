@@ -54,26 +54,22 @@ fn git_commit_paths_with_identity(
         .then(|| String::from_utf8_lossy(&head.stdout).trim().to_string())
 }
 
-/// Commit one project config path and require that its containing repository
-/// actually received a commit. Routine project-setting writes use this stricter
-/// boundary so a successful response cannot leave config bytes uncommitted.
-pub fn commit_config_path_required(path: &Path, msg: &str) -> Result<(), String> {
-    let Some(root) = path.parent().and_then(git_work_tree_root) else {
-        return Ok(());
-    };
-    let commits = commit_config_paths(&[path.to_path_buf()], msg);
-    if commits
-        .iter()
-        .any(|(committed_root, _)| *committed_root == root)
-    {
-        std::thread::spawn(move || push_workspace_repo_best_effort(&root));
-        Ok(())
-    } else {
-        Err(format!(
-            "failed to commit project config {} after writing it",
-            path.display()
-        ))
+/// Direct settings editors have no review branch. Refuse a versioned project's
+/// files before persistence rather than creating a foreign default-branch commit.
+/// Unversioned directories have no branch to advance.
+pub fn ensure_project_config_write_allowed(project_path: Option<&Path>) -> Result<(), String> {
+    if let Some(path) = project_path {
+        // A missing/broken Git executable must not turn a versioned checkout
+        // into an unversioned write target. Worktrees use a .git file, too.
+        let has_git_marker = path.ancestors().any(|parent| parent.join(".git").exists());
+        if has_git_marker || git_work_tree_root(path).is_some() {
+            return Err(
+                "Project definitions and .cairn/config.yaml must arrive through a reviewed branch, not a direct Settings save. Create a child issue with its own branch and edit the project's .cairn/ files there, or save a library definition in the workspace layer instead. No project files were changed."
+                    .to_string(),
+            );
+        }
     }
+    Ok(())
 }
 
 // Git reports a canonical root, while callers may reach the checkout through
@@ -92,10 +88,9 @@ pub(crate) fn git_relative_path(path: &Path, root: &Path) -> Option<PathBuf> {
 ///
 /// Both the shared `ConfigResource` mutation path (the Settings UI) and the MCP
 /// resource mutation handlers funnel their post-write commits through here, for
-/// workspace scope (`~/.cairn`, a repo since CAIRN-1468) and project scope (the
-/// project checkout) alike. Paths are grouped by their containing repository, so
-/// a scope change that moves a config from one repo to another commits each side
-/// once.
+/// workspace scope (`~/.cairn`, a repo since CAIRN-1468). Versioned project
+/// callers must use a logical branch transaction rather than this direct Git
+/// writer. Paths are grouped by their containing repository.
 ///
 /// Best effort: the file write has already succeeded and is never rolled back,
 /// so a git failure is logged rather than surfaced as a mutation error. A path
@@ -160,12 +155,9 @@ pub fn commit_config_paths(paths: &[PathBuf], msg: &str) -> Vec<(PathBuf, String
 /// the repo whose commit should be pushed as `push_root`, and the committed-repo
 /// check above decides whether it actually pushes: the fixed-scope `settings.yaml`
 /// writers pass `Some(config_dir)`, the scope-flexible config-resource path passes
-/// the workspace repo unconditionally so a workspace->project move still pushes
-/// the workspace-side deletion, and the project `config.yaml` writer passes
-/// `Some(project_path)` so its commit reaches `origin`. Pushing project config is
-/// deliberate: `.cairn/config.yaml` is versioned on the project's shared branch,
-/// and a diverged local main (committed-but-unpushed config) breaks issue PR
-/// merges until a manual push. A caller with nothing to push may pass `None`.
+/// the workspace repo unconditionally. Versioned project edits must instead use
+/// a reviewed branch transaction; this helper does not publish project settings.
+/// A caller with nothing to push may pass `None`.
 ///
 /// The push is fire-and-forget on a detached thread so a slow network round-trip
 /// never blocks the UI save, and is skipped entirely when nothing committed.

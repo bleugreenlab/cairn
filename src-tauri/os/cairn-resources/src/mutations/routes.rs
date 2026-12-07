@@ -35,7 +35,9 @@ fn reject(r: &McpCallbackRequest, id: &str, p: Option<&str>) -> Result<(), Strin
         Ok(())
     }
 }
-fn definition(pay: &serde_json::Value) -> Result<(String, String, RouteDefinition), String> {
+pub(super) fn definition(
+    pay: &serde_json::Value,
+) -> Result<(String, String, RouteDefinition), String> {
     let value = pay
         .get("definition")
         .ok_or("payload.definition is required")?;
@@ -70,7 +72,7 @@ async fn context_path(
 /// The settings canvas and this door hold a route to one standard: a decision
 /// nothing in scope can answer is refused when it is written, not discovered
 /// when it fires.
-async fn refuse_unanswerable(
+pub(super) async fn refuse_unanswerable(
     o: &Orchestrator,
     route: &RouteDefinition,
     project_key: Option<&str>,

@@ -61,7 +61,10 @@ fn parse_enum<T: serde::de::DeserializeOwned>(
 }
 
 /// Apply present payload fields onto an agent. Used by both create and patch.
-fn apply_fields(agent: &mut FileAgent, payload: &serde_json::Value) -> Result<(), String> {
+pub(super) fn apply_fields(
+    agent: &mut FileAgent,
+    payload: &serde_json::Value,
+) -> Result<(), String> {
     if let Some(description) = super::payload_str(payload, "description", &[]) {
         agent.description = description.to_string();
     }

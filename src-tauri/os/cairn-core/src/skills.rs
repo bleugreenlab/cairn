@@ -309,19 +309,19 @@ pub fn skill_to_markdown(data: SkillExportData) -> String {
 }
 
 /// Parameters for spec-compliant export with slug ID separate from display name.
-pub(crate) struct SkillExportDataSpec<'a> {
+pub struct SkillExportDataSpec<'a> {
     /// Lowercase slug (directory/id name)
-    pub(crate) slug: &'a str,
+    pub slug: &'a str,
     /// Display name
-    pub(crate) display_name: &'a str,
-    pub(crate) description: &'a str,
-    pub(crate) allowed_tools: Option<&'a [String]>,
-    pub(crate) bundles: &'a [String],
-    pub(crate) prompt: &'a str,
+    pub display_name: &'a str,
+    pub description: &'a str,
+    pub allowed_tools: Option<&'a [String]>,
+    pub bundles: &'a [String],
+    pub prompt: &'a str,
 }
 
 /// Convert skill to spec-compliant markdown with explicit slug.
-pub(crate) fn skill_to_markdown_spec(data: SkillExportDataSpec) -> String {
+pub fn skill_to_markdown_spec(data: SkillExportDataSpec) -> String {
     let SkillExportDataSpec {
         slug,
         display_name,

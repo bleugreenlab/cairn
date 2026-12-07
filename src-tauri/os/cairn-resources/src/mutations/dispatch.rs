@@ -253,7 +253,7 @@ fn unknown_payload_keys<'a>(
 /// Rejecting unknown keys is what keeps a caller error from becoming phantom
 /// success: before this, a mistyped or unsupported key was silently dropped and
 /// the write reported as delivered (CAIRN #4136).
-fn gate_resource_change(
+pub(super) fn gate_resource_change(
     index: usize,
     item: &ChangeItem,
     resource: &CairnResource,
@@ -480,6 +480,11 @@ pub async fn dispatch_resource_change_under_store(
         return Err(build_failure(index, item, refusal));
     }
     gate_resource_change(index, item, &resource)?;
+    if !dry_run {
+        super::library_plan::refuse_direct(orch, request, &resource, item)
+            .await
+            .map_err(|error| build_failure(index, item, error))?;
+    }
 
     // Optional structured echo of the post-mutation state, surfaced to UI
     // renderers via the change result. Set by the issue, todos, and pack arms,

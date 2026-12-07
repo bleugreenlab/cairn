@@ -13,7 +13,7 @@ use std::time::Duration;
 /// runs under the lent guard instead of queueing behind the batch's own hold.
 #[tokio::test]
 async fn settings_patch_runs_under_the_write_batch_guard() {
-    let fixture = Arc::new(fixture().await);
+    let fixture = Arc::new(unversioned_fixture().await);
     let task = {
         let fixture = fixture.clone();
         cairn_common::task::spawn(async move {

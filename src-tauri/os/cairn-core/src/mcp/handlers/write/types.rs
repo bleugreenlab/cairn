@@ -73,6 +73,8 @@ pub(super) struct ChangeFailure {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct CommitReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) branch: Option<String>,
     pub(super) status: String,
     pub(super) sha: Option<String>,
     pub(super) pr_number: Option<i32>,
@@ -184,6 +186,16 @@ pub(super) fn mode_name(mode: ChangeMode) -> &'static str {
     }
 }
 
+/// Internal resource carriers retain the caller's identity for receipts.
+pub(super) fn resource_origin(item: &ChangeItem) -> Option<(&str, &str)> {
+    let payload = item.payload.as_ref()?;
+    payload.get("_resource_effects")?;
+    Some((
+        payload.get("_resource_target")?.as_str()?,
+        payload.get("_resource_mode")?.as_str()?,
+    ))
+}
+
 pub(super) fn build_failure(
     index: usize,
     item: &ChangeItem,
@@ -192,9 +204,18 @@ pub(super) fn build_failure(
     Box::new(IndexedFailure {
         failure: ChangeFailure {
             index,
-            target: item.target.clone(),
-            mode: mode_name(item.mode).to_string(),
-            kind: change_kind_for_target(&item.target).to_string(),
+            target: resource_origin(item)
+                .map_or(item.target.as_str(), |origin| origin.0)
+                .to_string(),
+            mode: resource_origin(item)
+                .map_or(mode_name(item.mode), |origin| origin.1)
+                .to_string(),
+            kind: if resource_origin(item).is_some() {
+                "resource"
+            } else {
+                change_kind_for_target(&item.target)
+            }
+            .to_string(),
             error: error.into(),
         },
         commit: None,

@@ -33,7 +33,7 @@ async fn root(
         o.config_dir.join("responses")
     })
 }
-fn markdown(
+pub(super) fn markdown(
     payload: &serde_json::Value,
     old: Option<&cairn_core::config::responses::FileResponse>,
 ) -> Result<String, String> {

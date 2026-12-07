@@ -46,6 +46,19 @@ impl ResourcePort for ResourcesHost {
         crate::produce_cairn_resource(orch, request, uri).await
     }
 
+    async fn plan_file_changes(
+        &self,
+        orch: &Orchestrator,
+        request: &McpCallbackRequest,
+        changes: &[ChangeItem],
+        preview: bool,
+    ) -> Result<
+        Option<cairn_core::internal::resource_support::values::ResourceFilePlan>,
+        ResourceMutationFailure,
+    > {
+        crate::mutations::library_plan::plan(orch, request, changes, preview).await
+    }
+
     async fn normalize_payloads(
         &self,
         orch: &Orchestrator,

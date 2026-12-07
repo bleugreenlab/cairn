@@ -5,7 +5,7 @@ use super::handle_write_with_expected_hashes;
 use super::is_change_tool_name;
 use super::logical_snapshot;
 use super::types::{
-    build_failure, empty_change_report, mode_name, resource_failure, AppliedChange, ChangeFailure,
+    build_failure, empty_change_report, resource_failure, AppliedChange, ChangeFailure,
     ChangeReport, IndexedChange,
 };
 use crate::mcp::handlers::target::{target_family, TargetFamily};
@@ -385,6 +385,7 @@ pub(super) async fn preview_change(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     payload: &ChangePayload,
+    effects: &super::file_mutations::ItemFileEffects,
 ) -> String {
     if payload
         .changes
@@ -423,6 +424,12 @@ pub(super) async fn preview_change(
     }) {
         target_hashes.push(logical_snapshot::hash_namespace(&initial_snapshot));
     }
+    // Planned bytes also come from inputs no file hash covers (inherited
+    // definitions, host packages); bind the preview to what it showed.
+    if !effects.is_empty() {
+        target_hashes
+            .push(crate::resource_support::values::resource_file_effects_hash(effects).into());
+    }
     let mut index = 0;
 
     while index < payload.changes.len() {
@@ -437,18 +444,9 @@ pub(super) async fn preview_change(
         {
             let rename_result = match super::file_mutations::parse_rename_spec(worktree, item) {
                 Ok((_route_file, spec, new_name)) => {
-                    let files = snapshot
-                        .iter()
-                        .filter_map(|(target, content)| {
-                            content.as_ref().map(|content| {
-                                (
-                                    worktree.join(target.strip_prefix("file:").unwrap_or(target)),
-                                    content.clone(),
-                                )
-                            })
-                        })
-                        .collect::<Vec<_>>();
-                    crate::symbols::rename::compute_plan_from_files(&files, spec, &new_name)
+                    logical_snapshot::rename_sources(&snapshot, worktree).and_then(|files| {
+                        crate::symbols::rename::compute_plan_from_files(&files, spec, &new_name)
+                    })
                 }
                 Err(error) => Err(error),
             };
@@ -610,7 +608,8 @@ pub(super) async fn preview_change(
 
         // Preview never fences: resolve allowing escape so an out-of-worktree
         // crossing is reported in the change report rather than rejected.
-        match prepare_file_changes_with_snapshot(worktree, &batch, true, snapshot.clone()) {
+        match prepare_file_changes_with_snapshot(worktree, &batch, true, snapshot.clone(), effects)
+        {
             Ok((prepared, summaries)) => {
                 for prepared_change in &prepared {
                     let change = &batch[prepared_change.change_pos()];
@@ -634,18 +633,8 @@ pub(super) async fn preview_change(
                     }
                 }
                 update_snapshot(&mut snapshot, &prepared);
-                applied.extend(prepared.iter().zip(summaries.iter()).map(
-                    |(prepared_change, summary)| {
-                        let change = &batch[prepared_change.change_pos()];
-                        AppliedChange {
-                            index: change.index,
-                            target: prepared_change.target_uri().to_string(),
-                            mode: mode_name(change.item.mode).to_string(),
-                            kind: "file".to_string(),
-                            summary: format!("Would apply {summary}"),
-                            data: None,
-                        }
-                    },
+                applied.extend(super::file_mutations::summarize_prepared_changes(
+                    &batch, &prepared, &summaries, true,
                 ));
             }
             Err(failure) => {
@@ -870,6 +859,30 @@ pub(super) async fn handle_apply_change(
             )
         });
 
+    // The transcript stores the resource call, while preview hashes name its
+    // lowered files. Re-plan into a separate view for loading and hashing
+    // those files; the apply itself is handed the original resource items so
+    // its own planning re-derives their typed file effects.
+    let mut lowered_payload = original_payload.clone();
+    super::home_targets::resolve(orch, request, &mut lowered_payload.changes).await;
+    let mut effects_hash = None;
+    match orch
+        .resources()
+        .plan_file_changes(orch, request, &lowered_payload.changes, false)
+        .await
+    {
+        Ok(Some(plan)) => {
+            effects_hash = Some(super::types::TargetHash::from(plan.effects_hash()));
+            lowered_payload.changes = plan.changes;
+        }
+        Ok(None) => {}
+        Err(error) => {
+            return Some(format!(
+                "Cannot apply project library preview: {}",
+                error.error
+            ))
+        }
+    }
     let snapshot = if preview_report
         .target_hashes
         .iter()
@@ -883,7 +896,7 @@ pub(super) async fn handle_apply_change(
                 ))
             }
         };
-        match logical_snapshot::load(&resolution, request, &original_payload, true) {
+        match logical_snapshot::load(&resolution, request, &lowered_payload, true) {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 return Some(format!(
@@ -899,6 +912,10 @@ pub(super) async fn handle_apply_change(
     for expected in &preview_report.target_hashes {
         let actual = if expected.kind == "logical-tree" {
             Ok(logical_snapshot::hash_namespace(&snapshot))
+        } else if expected.kind == "resource-effects" {
+            effects_hash
+                .clone()
+                .ok_or_else(|| "no project library effects are planned any more".to_string())
         } else if expected.kind == "file" {
             hash_preview_target(
                 &snapshot,
@@ -906,11 +923,11 @@ pub(super) async fn handle_apply_change(
                 &expected.target,
             )
         } else {
-            let item = original_payload
+            let item = lowered_payload
                 .changes
                 .iter()
                 .find(|item| item.target == expected.target)
-                .or_else(|| original_payload.changes.first());
+                .or_else(|| lowered_payload.changes.first());
             let Some(item) = item else {
                 stale.push(format!("{}: missing original change", expected.target));
                 continue;
@@ -938,7 +955,7 @@ pub(super) async fn handle_apply_change(
         ));
     }
 
-    let first_file = original_payload.changes.iter().position(|item| {
+    let first_file = lowered_payload.changes.iter().position(|item| {
         cairn_common::change_validation::classify_target(&item.target)
             == cairn_common::change_validation::TargetKind::File
     });

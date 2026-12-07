@@ -834,10 +834,6 @@ pub enum ProjectConfigError {
         path: PathBuf,
         source: String,
     },
-    Commit {
-        path: PathBuf,
-        source: String,
-    },
 }
 
 impl fmt::Display for ProjectConfigError {
@@ -852,7 +848,6 @@ impl fmt::Display for ProjectConfigError {
             Self::Render { path, source } => write!(f, "failed to render project config at {}: {source}", path.display()),
             Self::DestructiveChange { path, before_lines, after_lines, before_bytes, after_bytes } => write!(f, "refusing destructive project config rewrite at {} (non-comment lines {before_lines} -> {after_lines}, bytes {before_bytes} -> {after_bytes})", path.display()),
             Self::Persist { path, source } => write!(f, "failed to persist project config at {}: {source}", path.display()),
-            Self::Commit { path, source } => write!(f, "failed to commit project config at {}: {source}", path.display()),
         }
     }
 }
@@ -1385,9 +1380,8 @@ pub fn load_setup_commands(project_path: &Path) -> Result<Vec<String>, String> {
 
 /// Load just the `checks` contract from a project's `.cairn/config.yaml`.
 ///
-/// Reads the file directly without the migration rewrite (and its scoped git
-/// commit) that `load_project_settings_read_only` performs, mirroring
-/// [`load_terminal_commands`]. The synchronous `when:write` check runner calls
+/// Reads the file without a migration rewrite, like
+/// [`load_project_settings_read_only`] and [`load_terminal_commands`]. The synchronous `when:write` check runner calls
 /// this against the project's LIVE main checkout on every sealed commit, so it
 /// must stay side-effect free — a migration commit fired from inside an agent
 /// run would be surprising. Returns `None` when the file is absent, invalid, or
@@ -1476,8 +1470,9 @@ static PROJECT_SETTINGS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 ///
 /// Existing non-empty documents are always updated through the preserving YAML
 /// merge. A missing or empty file may be serialized from scratch. The rendered
-/// bytes are canonically reparsed and atomically replaced before a scoped commit
-/// is attempted.
+/// bytes are canonically reparsed and atomically replaced for unversioned
+/// directories. Versioned project changes are refused before persistence: they
+/// must be authored on a review branch through the ordinary file transaction.
 pub fn mutate_project_settings<T>(
     project_path: &Path,
     mutate: impl FnOnce(&mut ProjectSettingsFile) -> Result<T, String>,
@@ -1498,8 +1493,6 @@ fn mutate_project_settings_inner<T>(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let path = get_project_config_path(project_path);
-    let index_already_tracked = project_config_is_tracked(&path);
-    let staged_index_entry = staged_project_config_entry(&path);
     let original = match std::fs::read(&path) {
         Ok(bytes) => Some(bytes),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -1551,6 +1544,12 @@ fn mutate_project_settings_inner<T>(
         guard_destructive_change(&path, original, rendered.as_bytes())?;
     }
 
+    super::ensure_project_config_write_allowed(Some(project_path)).map_err(|source| {
+        ProjectConfigError::Mutation {
+            path: path.clone(),
+            source,
+        }
+    })?;
     let parent = path.parent().expect("project config always has a parent");
     std::fs::create_dir_all(parent).map_err(|error| ProjectConfigError::Persist {
         path: path.clone(),
@@ -1575,135 +1574,7 @@ fn mutate_project_settings_inner<T>(
             source: format!("failed to atomically replace config: {}", error.error),
         })?;
 
-    if let Err(source) = super::commit_config_path_required(&path, "cairn: update project config") {
-        rollback_project_config(&path, original.as_deref(), index_already_tracked).map_err(
-            |rollback| ProjectConfigError::Commit {
-                path: path.clone(),
-                source: format!("{source}; rollback also failed: {rollback}"),
-            },
-        )?;
-        return Err(ProjectConfigError::Commit { path, source });
-    }
-    if let Some(entry) = staged_index_entry {
-        restore_project_config_index(&path, &entry).map_err(|source| {
-            ProjectConfigError::Commit {
-                path: path.clone(),
-                source: format!(
-                    "config committed but prior staged state could not be restored: {source}"
-                ),
-            }
-        })?;
-    }
     Ok(value)
-}
-
-#[derive(Debug)]
-struct StagedIndexEntry {
-    mode: String,
-    object: String,
-    root: PathBuf,
-    relative: PathBuf,
-}
-
-fn staged_project_config_entry(path: &Path) -> Option<StagedIndexEntry> {
-    let root = super::git_work_tree_root(path.parent()?)?;
-    let relative = super::git_relative_path(path, &root)?;
-    let output = crate::env::git()
-        .args(["ls-files", "--stage", "--"])
-        .arg(&relative)
-        .current_dir(&root)
-        .output()
-        .ok()?;
-    let line = std::str::from_utf8(&output.stdout).ok()?.lines().next()?;
-    let mut fields = line.split_whitespace();
-    let mode = fields.next()?.to_string();
-    let object = fields.next()?.to_string();
-    let head_object = crate::env::git()
-        .arg("rev-parse")
-        .arg(format!("HEAD:{}", relative.to_string_lossy()))
-        .current_dir(&root)
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string());
-    if head_object.as_deref() == Some(object.as_str()) {
-        return None;
-    }
-    Some(StagedIndexEntry {
-        mode,
-        object,
-        root,
-        relative,
-    })
-}
-
-fn restore_project_config_index(_path: &Path, entry: &StagedIndexEntry) -> Result<(), String> {
-    let cache_info = format!(
-        "{},{},{}",
-        entry.mode,
-        entry.object,
-        entry.relative.to_string_lossy()
-    );
-    let output = crate::env::git()
-        .args(["update-index", "--cacheinfo", &cache_info])
-        .current_dir(&entry.root)
-        .output()
-        .map_err(|error| format!("failed to restore staged config entry: {error}"))?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
-    }
-}
-
-fn project_config_is_tracked(path: &Path) -> bool {
-    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-        return false;
-    };
-    crate::env::git()
-        .args(["ls-files", "--error-unmatch", "--"])
-        .arg(name)
-        .current_dir(parent)
-        .output()
-        .is_ok_and(|output| output.status.success())
-}
-
-fn rollback_project_config(
-    path: &Path,
-    original: Option<&[u8]>,
-    index_already_tracked: bool,
-) -> Result<(), String> {
-    match original {
-        Some(bytes) => std::fs::write(path, bytes)
-            .map_err(|error| format!("failed to restore original bytes: {error}"))?,
-        None => match std::fs::remove_file(path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(format!("failed to remove newly created config: {error}")),
-        },
-    }
-    if index_already_tracked {
-        return Ok(());
-    }
-    let parent = path
-        .parent()
-        .ok_or_else(|| "config has no parent".to_string())?;
-    let name = path
-        .file_name()
-        .ok_or_else(|| "config has no file name".to_string())?;
-    let output = crate::env::git()
-        .args(["reset", "--"])
-        .arg(name)
-        .current_dir(parent)
-        .output()
-        .map_err(|error| format!("failed to restore Git index: {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "failed to restore Git index: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(())
 }
 
 impl ProjectSettingsFile {
@@ -1985,7 +1856,6 @@ mod tests {
     #[test]
     fn saving_onto_generated_template_preserves_comments_and_appends_keys() {
         let temp = TempDir::new().unwrap();
-        init_git_repo(temp.path());
         create_default_project_config(temp.path()).unwrap();
         let config_path = get_project_config_path(temp.path());
         let template = std::fs::read_to_string(&config_path).unwrap();
@@ -2065,7 +1935,6 @@ mod tests {
     #[test]
     fn transactional_mutation_refuses_malformed_and_preserves_unknown_content() {
         let temp = TempDir::new().unwrap();
-        init_git_repo(temp.path());
         let path = get_project_config_path(temp.path());
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "checks: [").unwrap();
@@ -2093,7 +1962,6 @@ mod tests {
     #[test]
     fn transactional_mutation_creates_noops_and_guards_large_deletions() {
         let temp = TempDir::new().unwrap();
-        init_git_repo(temp.path());
         let path = get_project_config_path(temp.path());
         mutate_project_settings(temp.path(), |settings| {
             settings.default_branch = Some("main".into());
@@ -2621,7 +2489,6 @@ checks:
     #[test]
     fn a_settings_save_keeps_a_check_this_build_cannot_read() {
         let temp = TempDir::new().unwrap();
-        init_git_repo(temp.path());
         let path = get_project_config_path(temp.path());
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(
@@ -2712,7 +2579,6 @@ checks:
     #[test]
     fn test_legacy_copy_files_triggers_migration() {
         let temp = TempDir::new().unwrap();
-        init_git_repo(temp.path());
         let project_path = temp.path();
 
         // Write a legacy config with copyFiles
@@ -2739,7 +2605,6 @@ copyFiles:
     #[test]
     fn test_file_save_and_load() {
         let temp = TempDir::new().unwrap();
-        init_git_repo(temp.path());
         let project_path = temp.path();
 
         let settings = ProjectSettingsFile {
@@ -2795,15 +2660,6 @@ copyFiles:
             .unwrap_or(0)
     }
 
-    fn git_branch(path: &Path) -> String {
-        let out = crate::env::git()
-            .args(["rev-parse", "--abbrev-ref", "HEAD"])
-            .current_dir(path)
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
-    }
-
     fn origin_has_branch(origin: &Path, branch: &str) -> bool {
         crate::env::git()
             .args(["rev-parse", "--verify", "--quiet"])
@@ -2815,7 +2671,7 @@ copyFiles:
     }
 
     #[test]
-    fn save_project_settings_commits_scoped_and_pushes() {
+    fn save_project_settings_refuses_versioned_project_without_commit_or_push() {
         let temp = TempDir::new().unwrap();
         let origin = temp.path().join("origin.git");
         std::fs::create_dir_all(&origin).unwrap();
@@ -2830,38 +2686,18 @@ copyFiles:
             setup_commands: Some(vec!["npm install".to_string()]),
             ..Default::default()
         };
-        save_project_settings(&proj, &settings).unwrap();
-
-        // Exactly one scoped commit (no migration/double commit).
-        assert_eq!(git_commit_count(&proj), 1);
-        let status = git_status(&proj);
-        assert!(
-            status.contains("unrelated.txt"),
-            "unrelated stays dirty: {status:?}"
-        );
-        assert!(
-            !status.contains("config.yaml"),
-            "config.yaml committed: {status:?}"
-        );
-        // The commit is pushed to origin best-effort on a detached thread, so a
-        // diverged local main can never break issue PR merges. Poll until the
-        // background push lands the branch.
-        let branch = git_branch(&proj);
-        let mut pushed = false;
-        for _ in 0..40 {
-            if origin_has_branch(&origin, &branch) {
-                pushed = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        assert!(pushed, "settings save should push its commit to origin");
+        let before = git_status(&proj);
+        let error = save_project_settings(&proj, &settings).unwrap_err();
+        assert!(error.contains("reviewed branch"), "{error}");
+        assert_eq!(git_commit_count(&proj), 0);
+        assert_eq!(git_status(&proj), before);
+        assert!(!get_project_config_path(&proj).exists());
+        assert!(!origin_has_branch(&origin, "main"));
     }
 
     #[test]
     fn test_populate_config_save_and_load_roundtrip() {
         let temp = TempDir::new().unwrap();
-        init_git_repo(temp.path());
         let project_path = temp.path();
 
         let settings = ProjectSettingsFile {
@@ -2908,7 +2744,6 @@ materialization:
     #[test]
     fn test_create_default_config_no_overwrite() {
         let temp = TempDir::new().unwrap();
-        init_git_repo(temp.path());
         let project_path = temp.path();
 
         // Create a custom config first
@@ -3129,7 +2964,7 @@ terminalCommands:
     }
 
     #[test]
-    fn legacy_config_migration_commits_in_canonical_repo() {
+    fn legacy_config_migration_refuses_versioned_project_without_rewriting() {
         let temp = TempDir::new().unwrap();
         let project_path = temp.path();
         init_git_repo(project_path);
@@ -3143,22 +2978,17 @@ terminalCommands:
         .unwrap();
         commit_all(project_path, "seed legacy config");
 
-        // A transaction migrates the file (drops ciCommands) and commits the
-        // rewrite; the tolerant read-only path above remains side-effect free.
-        let loaded =
-            mutate_project_settings(project_path, |settings| Ok(settings.clone())).unwrap();
-        assert_eq!(loaded.setup_commands, Some(vec!["npm install".to_string()]));
-
-        let migrated = std::fs::read_to_string(&config_path).unwrap();
-        assert!(!migrated.contains("ciCommands"));
-        assert!(
-            git_status(project_path).is_empty(),
-            "migration left the canonical repo dirty"
-        );
+        let before = std::fs::read(&config_path).unwrap();
+        let error =
+            mutate_project_settings(project_path, |settings| Ok(settings.clone())).unwrap_err();
+        assert!(matches!(error, ProjectConfigError::Mutation { .. }));
+        assert_eq!(std::fs::read(&config_path).unwrap(), before);
+        assert_eq!(git_commit_count(project_path), 1);
+        assert!(git_status(project_path).is_empty());
     }
 
     #[test]
-    fn transaction_restores_preexisting_staged_config_entry_after_commit() {
+    fn refused_transaction_preserves_staged_config_and_worktree() {
         let temp = TempDir::new().unwrap();
         let repo = temp.path().join("repo");
         std::fs::create_dir(&repo).unwrap();
@@ -3184,11 +3014,15 @@ terminalCommands:
             .success());
         std::fs::write(&config_path, "defaultBranch: worktree\n").unwrap();
 
-        mutate_project_settings(project_path, |settings| {
+        let before = git_status(project_path);
+        let error = mutate_project_settings(project_path, |settings| {
             settings.default_branch = Some("app".to_string());
             Ok(())
         })
-        .unwrap();
+        .unwrap_err();
+        assert!(matches!(error, ProjectConfigError::Mutation { .. }));
+        assert_eq!(git_commit_count(project_path), 1);
+        assert_eq!(git_status(project_path), before);
 
         let staged = crate::env::git()
             .args(["show", ":.cairn/config.yaml"])
@@ -3206,11 +3040,11 @@ terminalCommands:
             .unwrap();
         assert_eq!(
             String::from_utf8_lossy(&committed.stdout),
-            "defaultBranch: app\n"
+            "defaultBranch: main\n"
         );
         assert_eq!(
             std::fs::read_to_string(config_path).unwrap(),
-            "defaultBranch: app\n"
+            "defaultBranch: worktree\n"
         );
     }
 
@@ -3287,7 +3121,6 @@ terminalCommands:
     #[test]
     fn a_project_save_keeps_its_retired_tier_keys() {
         let temp = TempDir::new().unwrap();
-        init_git_repo(temp.path());
         let path = write_project_config(
             temp.path(),
             "# project\ndefaultBranch: main\ntierDefaults: {lg: codex}\nbackends:\n  codex:\n    lg: {model: gpt-5.5}\n",

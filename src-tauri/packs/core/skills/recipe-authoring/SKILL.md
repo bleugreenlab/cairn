@@ -67,7 +67,9 @@ description: One agent measures a quantity on named machines and reports a table
 
 The other deltas follow the same pattern. A different role prompt is `agent: <your agent>` on the agent node, pointing at a project agent (the agent-authoring skill); keep its prose free of PR instructions, since the output section is generated from the artifact node. A recurring report nobody needs to review, such as a scheduled sweep, can set `confirmPolicy: auto`. The pack `report` agent runs under the default fence; a reporter that must work unfenced is a deliberate choice, either a project agent copied from it with `fence: allow` or a one-execution `snapshot:{fence:"allow"}` patch.
 
-Create it by committing the file on your branch, or in one write: `write({changes:[{target:"cairn://p/<P>/recipes", mode:"create", payload:{id:"measure", content:"<the YAML>"}}]})`. The write validates it like the loader does and refuses what the loader would.
+Create it by committing the file on your branch, or in one write: `write({changes:[{target:"cairn://p/<P>/recipes", mode:"create", payload:{id:"measure", content:"<the YAML>"}}]})`. The write validates it through the loader and commits on your job’s own branch, reporting its branch and commit. It does not install the recipe into the live checkout before review. Inspect the draft with `read file:.cairn/recipes/<id>.yaml`; `cairn://p/<P>/recipes/<id>` still reads the live checkout until the change lands. Threads and branchless jobs must create a child issue with a branch or choose the workspace layer.
+
+For validation alone, pass top-level `preview:true` on that same write. The preview parses and validates without saving a definition or advancing any branch. A successful preview is not an installation. Direct Settings saves to versioned project recipes are refused: project recipes arrive by reviewed branch.
 
 ## The shape
 

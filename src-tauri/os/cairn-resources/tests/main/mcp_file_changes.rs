@@ -3371,3 +3371,6 @@ async fn an_uncorrelated_resource_write_cut_off_between_items_stops_there() {
     );
     assert_eq!(item_counts(&repo).await, vec![1, 0, 0]);
 }
+
+#[path = "branch_library_write_tests.rs"]
+mod branch_library_write_tests;

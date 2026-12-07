@@ -182,6 +182,28 @@ impl ObjectReadService {
         Ok(ignored)
     }
 
+    /// Tracked files under this prefix, including tracked ignored entries.
+    /// Mutation planning must not use a human read's visibility filtering.
+    pub fn tracked_files(&self) -> Result<Vec<(String, Vec<u8>)>, ObjectReadError> {
+        let entries = match self
+            .store
+            .walk_commit(&self.commit_id, &self.prefix, &self.limits)
+        {
+            Ok(entries) => entries,
+            Err(ObjectReadError::PathNotFound(_)) => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        entries
+            .into_iter()
+            .filter(|item| item.kind == cairn_codec::objects::TreeEntryKind::Blob)
+            .map(|item| {
+                self.store
+                    .blob(&item.oid, &self.limits)
+                    .map(|bytes| (item.path, bytes))
+            })
+            .collect()
+    }
+
     pub fn files(&self) -> Result<Vec<(String, Vec<u8>)>, ObjectReadError> {
         let entries = self
             .store

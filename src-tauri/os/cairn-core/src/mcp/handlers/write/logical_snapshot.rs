@@ -7,7 +7,32 @@ use crate::mcp::types::{ChangeMode, ChangePayload, McpCallbackRequest};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
-pub(super) type LogicalSnapshot = HashMap<String, Option<String>>;
+/// Exact committed bytes per `file:` target; `None` is an absent path. Only a
+/// text-interpreting mode decodes, through [`decode_text`].
+pub(super) type LogicalSnapshot = HashMap<String, Option<Vec<u8>>>;
+
+/// The UTF-8 boundary for modes that interpret a file as text.
+pub(super) fn decode_text<'a>(target: &str, bytes: &'a [u8]) -> Result<&'a str, String> {
+    std::str::from_utf8(bytes)
+        .map_err(|_| format!("File `{target}` is not valid UTF-8; text edits cannot interpret it"))
+}
+
+/// The rename engine's inputs: bundled-language sources only, the files it
+/// parses, decoded at that boundary.
+pub(super) fn rename_sources(
+    snapshot: &LogicalSnapshot,
+    worktree: &std::path::Path,
+) -> Result<Vec<(std::path::PathBuf, String)>, String> {
+    snapshot
+        .iter()
+        .filter_map(|(target, content)| {
+            let path = target.strip_prefix("file:").unwrap_or(target);
+            let content = content.as_ref()?;
+            crate::symbols::engine::lang_for_path(std::path::Path::new(path))?;
+            Some(decode_text(target, content).map(|text| (worktree.join(path), text.to_owned())))
+        })
+        .collect()
+}
 
 /// Both interpretation paths read one immutable logical head, never a projection.
 pub(super) fn load(
@@ -56,16 +81,10 @@ pub(super) fn load(
             })
             .collect::<Result<_, _>>()?
     };
-    files
+    Ok(files
         .into_iter()
-        .map(|(path, bytes)| {
-            let content = bytes
-                .map(String::from_utf8)
-                .transpose()
-                .map_err(|_| format!("File `{path}` is not valid UTF-8"))?;
-            Ok((format!("file:{path}"), content))
-        })
-        .collect()
+        .map(|(path, bytes)| (format!("file:{path}"), bytes))
+        .collect())
 }
 
 pub(super) fn hash_target(snapshot: &LogicalSnapshot, target: &str) -> Result<TargetHash, String> {
@@ -77,7 +96,7 @@ pub(super) fn hash_target(snapshot: &LogicalSnapshot, target: &str) -> Result<Ta
         kind: "file".to_string(),
         exists: content.is_some(),
         hash: content
-            .map(|content| format!("{:x}", Sha256::digest(content.as_bytes())))
+            .map(|content| format!("{:x}", Sha256::digest(content)))
             .unwrap_or_else(|| "missing".to_string()),
     })
 }
@@ -95,7 +114,7 @@ pub(super) fn hash_namespace(snapshot: &LogicalSnapshot) -> TargetHash {
         hash.update((path.len() as u64).to_le_bytes());
         hash.update(path.as_bytes());
         hash.update((content.len() as u64).to_le_bytes());
-        hash.update(content.as_bytes());
+        hash.update(content);
     }
     TargetHash {
         target: "file:".to_string(),

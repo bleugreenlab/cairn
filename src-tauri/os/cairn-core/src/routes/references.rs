@@ -23,15 +23,36 @@ pub async fn validate_references(
     route: &RouteDefinition,
     project_path: Option<&Path>,
 ) -> Result<(), String> {
+    let roots = LibraryRoots::at(&orch.config_dir, project_path);
+    validate_references_with(
+        orch,
+        route,
+        &|reference| {
+            crate::config::responses::get_response(&roots, reference)
+                .map(|file| file.map(|file| file.definition))
+        },
+        &|reference| {
+            crate::config::recipes::get_recipe(&roots, reference).map(|file| file.is_some())
+        },
+    )
+    .await
+}
+
+/// Validate references with the caller's immutable library view. Project
+/// authoring supplies branch definitions instead of the checkout projection.
+pub async fn validate_references_with(
+    orch: &Orchestrator,
+    route: &RouteDefinition,
+    response: &(impl Fn(&str) -> Result<Option<crate::responses::ResponseDefinition>, String> + Sync),
+    recipe_exists: &(impl Fn(&str) -> Result<bool, String> + Sync),
+) -> Result<(), String> {
+    let response_definition = response;
     let graph = RouteGraph::new(route)?;
     for node in graph.nodes() {
         match &node.config {
             RouteNodeConfig::Response { response, args } => {
-                let file = crate::config::responses::get_response(
-                    &LibraryRoots::at(&orch.config_dir, project_path),
-                    response,
-                )?
-                .ok_or_else(|| format!("Unknown response '{response}'"))?;
+                let definition = response_definition(response)?;
+                let file = definition.ok_or_else(|| format!("Unknown response '{response}'"))?;
                 let mut arguments = serde_json::Map::new();
                 for (name, binding) in args {
                     // A field or an upstream node only has a value at fire time,
@@ -44,8 +65,7 @@ pub async fn validate_references(
                     };
                     arguments.insert(name.clone(), value);
                 }
-                file.definition
-                    .render(&serde_json::Value::Object(arguments))
+                file.render(&serde_json::Value::Object(arguments))
                     .map_err(|error| {
                         format!("Invalid arguments for response '{response}': {error}")
                     })?;
@@ -53,7 +73,7 @@ pub async fn validate_references(
             // Every sink's references are checked: a route is only as valid as
             // its least-resolvable delivery.
             RouteNodeConfig::Sink { sink } => {
-                validate_sink_references(orch, sink, project_path).await?
+                validate_sink_references(orch, sink, recipe_exists).await?
             }
             // A decision names a model, which the decision diagnostics check
             // against the catalog, and option sources, which resolve per
@@ -67,7 +87,7 @@ pub async fn validate_references(
 async fn validate_sink_references(
     orch: &Orchestrator,
     sink: &RouteSink,
-    project_path: Option<&Path>,
+    recipe_exists: &(impl Fn(&str) -> Result<bool, String> + Sync),
 ) -> Result<(), String> {
     if let RouteSink::Issue {
         recipe: Some(recipe),
@@ -75,12 +95,7 @@ async fn validate_sink_references(
     } = sink
     {
         // A recipe is addressed by its file id, not its display name.
-        if crate::config::recipes::get_recipe(
-            &LibraryRoots::at(&orch.config_dir, project_path),
-            recipe,
-        )?
-        .is_none()
-        {
+        if !recipe_exists(recipe)? {
             return Err(format!("Unknown recipe '{recipe}'"));
         }
     }
