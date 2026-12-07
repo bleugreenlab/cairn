@@ -25,6 +25,12 @@ pub(super) struct ChangeReport {
     pub(super) event_uri: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) apply_uri: Option<String>,
+    /// Set on a successful preview that has no `apply_uri`: one sentence saying
+    /// why it cannot be applied by reference and that the call should be
+    /// re-sent without `preview`. Never a failure, because the preview itself
+    /// succeeded and the caller's items are all in `applied`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) apply_unavailable: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) target_hashes: Vec<TargetHash>,
     /// Set only on a report returned for a re-delivered `write` call, naming it
@@ -156,6 +162,7 @@ pub(super) fn empty_change_report(
         preview: false,
         event_uri: None,
         apply_uri: None,
+        apply_unavailable: None,
         target_hashes: Vec::new(),
         replayed: None,
         held_publications: Vec::new(),

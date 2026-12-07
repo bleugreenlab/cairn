@@ -5,8 +5,8 @@ use super::handle_write_with_expected_hashes;
 use super::is_change_tool_name;
 use super::logical_snapshot;
 use super::types::{
-    build_failure, empty_change_report, resource_failure, AppliedChange, ChangeFailure,
-    ChangeReport, IndexedChange,
+    build_failure, empty_change_report, resource_failure, AppliedChange, ChangeReport,
+    IndexedChange,
 };
 use crate::mcp::handlers::target::{target_family, TargetFamily};
 use crate::mcp::types::{ChangeMode, ChangePayload, McpCallbackRequest};
@@ -176,6 +176,96 @@ async fn find_current_change_event(
         })
         .await
         .map_err(|e| e.to_string())
+}
+
+/// How long a preview waits for the assistant event carrying its own tool use
+/// when the run has no message still streaming. The tool call reaches the host
+/// over the MCP callback while the event arrives over the provider's output
+/// stream, so neither is ordered against the other; this covers ordinary
+/// persistence lag.
+const PREVIEW_EVENT_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long the wait may extend while the run still has an open message
+/// stream. A provider can dispatch one tool use while later tool uses of the
+/// same message are still streaming, and the Claude reader holds the finished
+/// assistant event until the message's trailing usage arrives, so the event
+/// lands only when the whole message ends.
+const PREVIEW_EVENT_STREAM_CAP: std::time::Duration = std::time::Duration::from_secs(30);
+const PREVIEW_EVENT_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// [`find_current_change_event`], waiting for the event to be persisted: for
+/// [`PREVIEW_EVENT_GRACE`], and past it for as long as the run still has a
+/// message streaming, up to [`PREVIEW_EVENT_STREAM_CAP`].
+async fn await_current_change_event(
+    orch: &Orchestrator,
+    run_id: &str,
+    tool_use_id: Option<&str>,
+) -> Result<Option<ChangePreviewEvent>, String> {
+    let started = tokio::time::Instant::now();
+    loop {
+        if let Some(event) = find_current_change_event(orch, run_id, tool_use_id).await? {
+            return Ok(Some(event));
+        }
+        let waited = started.elapsed();
+        let keep_waiting = waited < PREVIEW_EVENT_GRACE
+            || (waited < PREVIEW_EVENT_STREAM_CAP
+                && run_has_open_message_stream(&orch.db.local, run_id).await);
+        if !keep_waiting {
+            return Ok(None);
+        }
+        tokio::time::sleep(PREVIEW_EVENT_POLL).await;
+    }
+}
+
+async fn run_has_open_message_stream(db: &crate::storage::LocalDb, run_id: &str) -> bool {
+    let run_id = run_id.to_string();
+    db.read(|conn| {
+        let run_id = run_id.clone();
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    "SELECT 1 FROM message_streams
+                     WHERE run_id = ?1 AND status IN ('open', 'finalizing')
+                     LIMIT 1",
+                    (run_id.as_str(),),
+                )
+                .await?;
+            Ok(rows.next().await?.is_some())
+        })
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// Mark the transcript event carrying this preview pending and return the URI
+/// that applies it, or a plain reason why it cannot be applied by reference.
+async fn register_preview_event(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+) -> Result<String, String> {
+    let Some(run_id) = request.run_id.as_deref() else {
+        return Err("the call carries no run to record it in".to_string());
+    };
+    let event = match await_current_change_event(orch, run_id, request.tool_use_id.as_deref()).await
+    {
+        Ok(Some(event)) => event,
+        Ok(None) => return Err("its tool call did not appear in the transcript".to_string()),
+        Err(error) => {
+            log::warn!("Preview event lookup failed for run {run_id}: {error}");
+            return Err("its tool call could not be found in the transcript".to_string());
+        }
+    };
+    let Some(event_uri) = build_current_event_uri(&orch.db.local, run_id, event.sequence).await
+    else {
+        return Err("its transcript event has no address".to_string());
+    };
+    if let Err(error) = update_preview_status(orch, run_id, event.sequence, "pending", None).await {
+        log::warn!(
+            "Marking preview event {} of run {run_id} pending failed: {error}",
+            event.sequence
+        );
+        return Err("its transcript event could not be marked pending".to_string());
+    }
+    Ok(event_uri)
 }
 
 async fn update_preview_status(
@@ -650,53 +740,18 @@ pub(super) async fn preview_change(
         }
     }
 
-    let (event_uri, preview_status_error) = match request.run_id.as_deref() {
-        Some(run_id) => match find_current_change_event(orch, run_id, request.tool_use_id.as_deref()).await {
-            Ok(Some(event)) => {
-                let event_uri = build_current_event_uri(&orch.db.local, run_id, event.sequence).await;
-                if let Err(error) = update_preview_status(orch, run_id, event.sequence, "pending", None).await {
-                    (event_uri, Some(error))
-                } else {
-                    (event_uri, None)
-                }
-            }
-            Ok(None) => (
-                None,
-                Some("Preview event is not yet visible in the transcript; retry after the tool call is persisted".to_string()),
-            ),
-            Err(error) => (None, Some(error)),
-        },
-        None => (
+    // The preview itself succeeded; failing to register it for `mode:"apply"`
+    // only costs the by-reference apply, so it is said plainly rather than
+    // reported as a failed change.
+    let (event_uri, apply_unavailable) = match register_preview_event(orch, request).await {
+        Ok(uri) => (Some(uri), None),
+        Err(reason) => (
             None,
-            Some("preview=true requires run_id so the transcript event can be marked pending".to_string()),
+            Some(format!(
+                "This preview cannot be applied by reference because {reason}; re-send the same write without `preview` to make the change."
+            )),
         ),
     };
-
-    if let Some(error) = preview_status_error {
-        return serde_json::to_string(&ChangeReport {
-            applied,
-            failures: vec![ChangeFailure {
-                index: 0,
-                target: "change preview event".to_string(),
-                mode: "preview".to_string(),
-                kind: "event".to_string(),
-                error,
-            }],
-            commit: None,
-            partial_success: false,
-            transactional: true,
-            preview: true,
-            event_uri: None,
-            apply_uri: None,
-            target_hashes,
-            replayed: None,
-            held_publications: Vec::new(),
-            advance_pending: None,
-            blocking: None,
-            adjustments: Vec::new(),
-        })
-        .unwrap_or_else(|e| format!("Failed to serialize change report: {e}"));
-    }
 
     serde_json::to_string(&ChangeReport {
         applied,
@@ -707,6 +762,7 @@ pub(super) async fn preview_change(
         preview: true,
         event_uri: event_uri.clone(),
         apply_uri: event_uri,
+        apply_unavailable,
         target_hashes,
         // A preview applies nothing, so it is never a replay to suppress.
         replayed: None,

@@ -1892,6 +1892,157 @@ async fn an_apply_without_commit_msg_commits_under_a_message_from_the_preview() 
     );
 }
 
+/// The assistant event carrying a preview's tool use, emitted the way a
+/// provider batches calls: the `write` beside an unrelated `read` in one
+/// message.
+async fn record_preview_beside_a_read(
+    db: &LocalDb,
+    tool_use_id: &str,
+    payload: &serde_json::Value,
+) {
+    let data = json!({
+        "eventType": "assistant",
+        "sessionId": "session-change",
+        "toolUses": [
+            {"id": tool_use_id, "name": "mcp__cairn__write", "input": payload},
+            {"id": format!("{tool_use_id}-read"), "name": "mcp__cairn__read", "input": {"paths": ["file:"]}}
+        ],
+        "isError": false
+    })
+    .to_string();
+    db.execute(
+        "INSERT INTO events(id, run_id, session_id, sequence, timestamp, event_type, data, created_at, turn_id)
+         VALUES (?1, 'run-change', 'session-change', 1, 1, 'assistant', ?2, 1, 'turn-change')",
+        params![format!("event-{tool_use_id}"), data],
+    ).await.unwrap();
+}
+
+fn late_preview_payload() -> serde_json::Value {
+    json!({
+        "changes": [{
+            "target": "file:late.rs", "mode": "create",
+            "payload": { "content": "late();\n" }
+        }],
+        "preview": true
+    })
+}
+
+/// Start a preview whose own tool-use event has not been persisted yet.
+fn spawn_preview(
+    repo: &ChangeTestRepo,
+    tool_use_id: &str,
+    payload: serde_json::Value,
+) -> tokio::task::JoinHandle<String> {
+    let mut request = make_request_as_run(repo.cwd(), payload, Some("run-change"));
+    request.tool_use_id = Some(tool_use_id.to_string());
+    let orch = repo.orch.clone();
+    cairn_common::task::spawn(async move { handle_write(&orch, &request).await })
+}
+
+/// The tool call reaches the host before the assistant event carrying it, and
+/// that event batches the `write` with a `read`. The preview waits for the
+/// event, so it still answers with an `apply_uri`, and that URI applies.
+#[tokio::test]
+async fn a_preview_whose_batched_tool_use_lands_after_the_call_still_applies() {
+    let Some(repo) = ChangeTestRepo::try_new().await else {
+        eprintln!("skipping: jj not resolvable");
+        return;
+    };
+    let payload = late_preview_payload();
+    let preview = spawn_preview(&repo, "toolu-late-preview", payload.clone());
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    record_preview_beside_a_read(&repo.orch.db.local, "toolu-late-preview", &payload).await;
+    let result = preview.await.unwrap();
+    let report = parse_report(&result);
+    assert_successful_change(&report, 1);
+    assert!(report["apply_uri"].is_string(), "{report:?}");
+    assert!(report.get("apply_unavailable").is_none(), "{report:?}");
+
+    repo.orch
+        .db
+        .local
+        .execute(
+            "INSERT INTO events(id,run_id,session_id,sequence,timestamp,event_type,data,created_at)
+         VALUES ('late-preview-result','run-change','session-change',2,1,'tool_result',?1,1)",
+            params![json!({"toolUseId":"toolu-late-preview","toolResult":result}).to_string()],
+        )
+        .await
+        .unwrap();
+    let applied = repo
+        .change_report(json!({
+            "changes": [{"target": report["apply_uri"], "mode": "apply"}],
+            "commit_msg": "apply the late preview"
+        }))
+        .await;
+    assert_successful_change(&applied, 1);
+    assert_eq!(repo.read("late.rs"), "late();\n");
+}
+
+/// The reporter's shape: a provider dispatches the `write` while later tool
+/// uses of the same message are still streaming, and the message's event lands
+/// only when the stream finishes, past the plain grace period. The preview
+/// keeps waiting while the run's message stream is open.
+#[tokio::test]
+async fn a_preview_waits_past_its_grace_while_its_message_is_still_streaming() {
+    let Some(repo) = ChangeTestRepo::try_new().await else {
+        eprintln!("skipping: jj not resolvable");
+        return;
+    };
+    repo.orch
+        .db
+        .local
+        .execute(
+            "INSERT INTO message_streams(id, run_id, session_id, turn_id, backend, sequence, status, created_at, updated_at)
+             VALUES ('stream-batched', 'run-change', 'session-change', 'turn-change', 'claude', 1, 'open', 1, 1)",
+            (),
+        )
+        .await
+        .unwrap();
+    let payload = late_preview_payload();
+    let preview = spawn_preview(&repo, "toolu-streaming-preview", payload.clone());
+    tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
+    record_preview_beside_a_read(&repo.orch.db.local, "toolu-streaming-preview", &payload).await;
+    repo.orch
+        .db
+        .local
+        .execute(
+            "UPDATE message_streams SET status = 'finalized' WHERE id = 'stream-batched'",
+            (),
+        )
+        .await
+        .unwrap();
+    let report = parse_report(&preview.await.unwrap());
+    assert_successful_change(&report, 1);
+    assert!(report["apply_uri"].is_string(), "{report:?}");
+}
+
+/// When the event never lands, the preview is still the successful preview it
+/// is: one change, no invented failure, not an error, and one sentence saying
+/// to re-send without `preview`.
+#[tokio::test]
+async fn a_preview_whose_tool_use_never_lands_is_a_plain_success_without_apply_uri() {
+    let Some(repo) = ChangeTestRepo::try_new().await else {
+        eprintln!("skipping: jj not resolvable");
+        return;
+    };
+    let result = spawn_preview(&repo, "toolu-lost-preview", late_preview_payload())
+        .await
+        .unwrap();
+    let rendered = cairn_common::delivery::change_result_text(&result);
+    assert!(!rendered.is_error, "{}", rendered.text);
+    assert!(!rendered.text.contains("failed"), "{}", rendered.text);
+    let report = parse_report(&result);
+    assert_successful_change(&report, 1);
+    assert!(report.get("apply_uri").is_none(), "{report:?}");
+    let note = report["apply_unavailable"].as_str().unwrap();
+    assert!(
+        note.contains("cannot be applied by reference")
+            && note.contains("re-send the same write without `preview`"),
+        "{note}"
+    );
+    assert!(!repo.logical_exists("late.rs"));
+}
+
 #[tokio::test]
 async fn change_atomic_true_preserves_file_group_fail_fast() {
     let Some(repo) = ChangeTestRepo::try_new().await else {
