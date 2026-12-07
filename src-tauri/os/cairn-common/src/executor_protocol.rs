@@ -10837,6 +10837,15 @@ pub struct LearnedResourceEstimate {
 /// preserving conservative account-local standing and disabling reconciliation;
 /// newer peers do not change command execution or infer membership from absence.
 ///
+/// cairn/8471 does not move the number. A Windows executor no longer lets a
+/// reading taken during Cairn's own work, or just after it, raise
+/// [`MemoryRecord::standing_bytes`], and on every platform a watched tree no
+/// census has read yet makes a reading unknown rather than zero. The field
+/// still means memory held outside Cairn's work and the executor; only the
+/// executor's estimate of it changes. What a runner gets wrong talking to an
+/// older executor: nothing it did not already; that executor's figure can
+/// still overstate standing use and so refuse a process that would fit.
+///
 /// Version 192 (cairn/8282) adds [`ProcessSandboxMode::OperatorUnsandboxed`],
 /// an accepted operator act spawned with no Seatbelt profile, and a defaulted
 /// [`ProcessBatchItemOutcome::profile_refusal`] naming the sandbox refusal a
