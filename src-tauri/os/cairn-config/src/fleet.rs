@@ -290,6 +290,14 @@ pub struct FleetConfig {
     /// in-memory copy is rebuilt from it whenever it is written or loaded.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub machine_roles: BTreeMap<String, MachineRole>,
+    /// Each machine's extra read-only weight roots, by the key
+    /// [`FleetConfig::drain_key`] gives it: absolute directories on that
+    /// machine, such as another account's Hugging Face cache, where its
+    /// inference starts look for pinned model files to reuse before any
+    /// download (cairn/8494). The runner tells each attached machine its own;
+    /// set only through `weightRoots` on `cairn://executors/<name>`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub weight_roots: BTreeMap<String, Vec<String>>,
     /// Where the runner's own executor keeps its cells, managed objects,
     /// dependency catalog and external caches, when that is a volume apart
     /// from the home: an external drive the machine may be undocked from.
@@ -1012,6 +1020,7 @@ impl FleetConfig {
         self.remote_executors.remove(&executor_id);
         self.remote_host_identities.remove(&executor_id);
         self.machine_roles.remove(Self::drain_key(&executor_id));
+        self.weight_roots.remove(Self::drain_key(&executor_id));
         self.machine_services.forget_machine(&display_name);
         Ok(receipt)
     }
@@ -1024,7 +1033,52 @@ impl FleetConfig {
             return Err("machine has standing owned drains; checked removal is required".into());
         }
         self.machine_roles.remove(Self::drain_key(executor_id));
+        self.weight_roots.remove(Self::drain_key(executor_id));
         Ok(())
+    }
+
+    /// Record a machine's extra weight roots, replacing its earlier ones; an
+    /// empty list removes them. Each must be an absolute path on one line.
+    /// Returns whether the stored state changed.
+    pub fn set_weight_roots(
+        &mut self,
+        executor_id: &str,
+        roots: Vec<String>,
+    ) -> Result<bool, String> {
+        let mut kept: Vec<String> = Vec::new();
+        for root in roots {
+            let root = root.trim().trim_end_matches('/').to_string();
+            if !root.starts_with('/') || root.chars().any(char::is_control) {
+                return Err(format!(
+                    "weight root {root:?} is not an absolute path on one line"
+                ));
+            }
+            if !kept.contains(&root) {
+                kept.push(root);
+            }
+        }
+        let key = Self::drain_key(executor_id).to_string();
+        Ok(if kept.is_empty() {
+            self.weight_roots.remove(&key).is_some()
+        } else {
+            self.weight_roots.insert(key, kept.clone()) != Some(kept)
+        })
+    }
+
+    /// What extra weight roots this runner gives a machine.
+    pub fn weight_roots_of(&self, executor_id: &str) -> Vec<String> {
+        self.weight_roots
+            .get(Self::drain_key(executor_id))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Every machine with extra weight roots, by executor identity.
+    pub fn weight_root_executor_ids(&self) -> Vec<(String, Vec<String>)> {
+        self.weight_roots
+            .iter()
+            .map(|(key, roots)| (Self::executor_id_for_key(key), roots.clone()))
+            .collect()
     }
 
     /// What this runner holds a machine to be for. Absent means general.
@@ -1403,6 +1457,7 @@ impl Default for FleetConfig {
             executor_listener: None,
             drains: DrainState::default(),
             machine_roles: BTreeMap::new(),
+            weight_roots: BTreeMap::new(),
             colocated_build_root: None,
         }
     }

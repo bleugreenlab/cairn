@@ -504,30 +504,11 @@ cairn_size() {{ stat -c %s "$1" 2>/dev/null || stat -f %z "$1" 2>/dev/null || ec
     );
 }
 
-/// `cairn_fetch <rank> <file> <expected|-> <url> <dest> <sha256|blob> <pin>`:
-/// fetch one pinned file into `dest` unless it is there, verified against its
-/// pin and landing whole or not at all, saying so as it goes. While a
-/// transfer runs it samples the partial file's size every
-/// `cairn_progress_every` ticks of 0.2s.
-///
-/// On the head (rank 0), when its executor was granted LAN peers that hold
-/// some of the start's files, `$CAIRN_BLOB_SOURCES` names a private file of
-/// lines `<sha256> <label> <url> <spki-pin|-> <token|->`, in preference
-/// order. A file pinned by sha256 is tried from each of its peer lines before
-/// Hugging Face, each attempt resuming the partial file the last one left; a
-/// peer that is unreachable, busy, stalls, fails or serves bytes that miss
-/// the pin is given up on with a `fetchFallback` event naming why. A peer's
-/// token reaches curl through a file descriptor, never argv, and never the
-/// Hugging Face request; a peer request never carries the Hugging Face token
-/// and follows no redirect. Peer ranks reach their machines over ssh without
-/// the file, so they fetch from Hugging Face. `source` rides on the fetch
-/// events only when the file is set, so an executor that predates peer
-/// sources reads the events it always read.
-///
-/// A Hugging Face transfer or verification that fails says why, removes the
-/// partial file and ends the start; a checksum miss on bytes resumed from a
-/// peer's partial file is retried once from scratch first.
-const CAIRN_FETCH: &str = r#"cairn_progress_every=10
+/// `cairn_verify <file> <sha256|blob> <pin>`, whether a file matches its
+/// pin, and `cairn_learn <sha256|blob> <hash> <file>`, which tells the
+/// executor a file's verified hash at its current size and time through
+/// `$CAIRN_LOCAL_LEARNED`, when that is set.
+const CAIRN_VERIFY: &str = r#"cairn_progress_every=10
 cairn_verify() {
   case "$2" in
     sha256) echo "$3  $1" | sha256sum -c --quiet - ;;
@@ -535,7 +516,119 @@ cairn_verify() {
     *) return 1 ;;
   esac
 }
-cairn_watch() {
+cairn_learn() {
+  if [ -n "${CAIRN_LOCAL_LEARNED:-}" ]; then
+    printf '%s %s %s %s %s\n' "$1" "$2" "$(cairn_size "$3")" "$(cairn_mtime "$3")" "$3" >>"$CAIRN_LOCAL_LEARNED" || true
+  fi
+}"#;
+
+/// `cairn_local <rank> <file> <expected> <dest> <sha256|blob> <pin>`: place
+/// a file found elsewhere on the head's machine at `dest`, without a
+/// transfer, when one matches the pin. `$CAIRN_LOCAL_SOURCES` names the
+/// executor's private list of candidate files, one per line as
+/// `<size> <mtime> <sha256|-> <blob|-> <hint|-> <path>`, where `sha256` and
+/// `blob` are hashes Cairn verified for exactly that size and modification
+/// time, `hint` one the file's download metadata claims, and `#` lines
+/// roots the executor's account could not read. Only a file of the pinned
+/// size is a candidate; one whose verified hash differs is skipped unread,
+/// and the rest are tried verified first, then hinted, then unknown. A
+/// verified hash is trusted only while the file still has that size and
+/// time; any other candidate is hashed now, and every hash computed goes to
+/// `$CAIRN_LOCAL_LEARNED` for the executor to remember. A match is placed
+/// beside `dest` as an APFS clone on macOS or a reflink elsewhere, else a
+/// hardlink, else a copy, and kept only if the source was not modified
+/// meanwhile. The source itself is never moved or written.
+const CAIRN_LOCAL: &str = r#"cairn_mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0; }
+cairn_hash() {
+  case "$2" in
+    sha256) sha256sum "$1" | cut -d ' ' -f 1 ;;
+    blob) { printf 'blob %d\0' "$(wc -c <"$1")"; cat "$1"; } | sha1sum | cut -d ' ' -f 1 ;;
+  esac
+}
+cairn_place() {
+  rm -f "$2"
+  if [ "$(uname)" = Darwin ]; then
+    if cp -c "$1" "$2" 2>/dev/null; then echo clone; return 0; fi
+  elif cp --reflink=always "$1" "$2" 2>/dev/null; then
+    echo clone; return 0
+  fi
+  rm -f "$2"
+  if ln "$1" "$2" 2>/dev/null; then echo link; return 0; fi
+  if cp "$1" "$2" 2>/dev/null; then echo copy; return 0; fi
+  rm -f "$2"
+  return 1
+}
+cairn_local() {
+  local rank="$1" id="$2" expected="$3" f="$4" kind="$5" pin="$6"
+  local column=3 lines size mtime sha blob hint src known hash how
+  if [ "$expected" = - ] || [ -z "${CAIRN_LOCAL_SOURCES:-}" ] || [ ! -r "$CAIRN_LOCAL_SOURCES" ]; then
+    return 1
+  fi
+  if [ "$kind" = blob ]; then column=4; fi
+  lines="$(awk -v s="$expected" -v k="$column" -v p="$pin" '$1 == s && ($k == "-" || $k == p) { print (($k == p) ? 0 : (($5 == p) ? 1 : 2)) " " $0 }' "$CAIRN_LOCAL_SOURCES" | sort -s -n -k 1,1 | cut -d ' ' -f 2-)"
+  if [ -z "$lines" ]; then
+    return 1
+  fi
+  cairn_event localBegin "$rank" ",\"file\":\"$id\""
+  while read -r size mtime sha blob hint src <&4; do
+    if [ ! -f "$src" ] || [ ! -r "$src" ] || [ "$(cairn_size "$src")" != "$size" ] || [ "$(cairn_mtime "$src")" != "$mtime" ]; then
+      continue
+    fi
+    if [ "$kind" = sha256 ]; then known="$sha"; else known="$blob"; fi
+    if [ "$known" != "$pin" ]; then
+      hash="$(cairn_hash "$src" "$kind" || true)"
+      if [ -n "$hash" ] && [ -n "${CAIRN_LOCAL_LEARNED:-}" ]; then
+        printf '%s %s %s %s %s\n' "$kind" "$hash" "$size" "$mtime" "$src" >>"$CAIRN_LOCAL_LEARNED" || true
+      fi
+      if [ "$hash" != "$pin" ]; then
+        continue
+      fi
+    fi
+    if ! how="$(cairn_place "$src" "$f.local")"; then
+      continue
+    fi
+    if [ "$(cairn_size "$src")" != "$size" ] || [ "$(cairn_mtime "$src")" != "$mtime" ] || [ "$(cairn_size "$f.local")" != "$size" ]; then
+      rm -f "$f.local"
+      continue
+    fi
+    mv "$f.local" "$f"
+    echo "$id: reused $src ($how), no transfer" >&2
+    cairn_event found "$rank" ",\"file\":\"$id\",\"bytes\":$size,\"from\":\"$src\""
+    return 0
+  done 4<<<"$lines"
+  return 1
+}
+if [ -n "${CAIRN_LOCAL_SOURCES:-}" ] && [ -r "$CAIRN_LOCAL_SOURCES" ]; then
+  sed -n 's/^# //p' "$CAIRN_LOCAL_SOURCES" >&2
+fi"#;
+
+/// `cairn_fetch <rank> <file> <expected|-> <url> <dest> <sha256|blob> <pin>`:
+/// fetch one pinned file into `dest` unless it is there, verified against its
+/// pin and landing whole or not at all, saying so as it goes. While a
+/// transfer runs it samples the partial file's size every
+/// `cairn_progress_every` ticks of 0.2s.
+///
+/// On the head (rank 0) a file of the pinned size elsewhere on the machine
+/// that matches the pin is placed first, with no transfer ([`CAIRN_LOCAL`]).
+/// Then, when its executor was granted LAN peers that hold some of the
+/// start's files, `$CAIRN_BLOB_SOURCES` names a private file of lines
+/// `<sha256> <label> <url> <spki-pin|-> <token|->`, in preference order. A
+/// file pinned by sha256 is tried from each of its peer lines before Hugging
+/// Face, each attempt resuming the partial file the last one left; a peer
+/// that is unreachable, busy, stalls, fails or serves bytes that miss the pin
+/// is given up on with a `fetchFallback` event naming why. A peer's token
+/// reaches curl through a file descriptor, never argv, and never the Hugging
+/// Face request; a peer request never carries the Hugging Face token and
+/// follows no redirect. Peer ranks reach their machines over ssh without
+/// either file, so they fetch from Hugging Face. `source` rides on the fetch
+/// events only when the peer file is set, so an executor that predates peer
+/// sources reads the events it always read. A file that lands is reported to
+/// the executor with its pin ([`CAIRN_VERIFY`]'s `cairn_learn`).
+///
+/// A Hugging Face transfer or verification that fails says why, removes the
+/// partial file and ends the start; a checksum miss on bytes resumed from a
+/// peer's partial file is retried once from scratch first.
+const CAIRN_FETCH: &str = r#"cairn_watch() {
   local rank="$1" id="$2" f="$3" pid="$4" ticks=0
   while kill -0 "$pid" 2>/dev/null; do
     sleep 0.2
@@ -573,6 +666,9 @@ cairn_fetch() {
     return 0
   fi
   mkdir -p "$(dirname "$f")"
+  if [ "$rank" = 0 ] && cairn_local "$rank" "$id" "$expected" "$f" "$kind" "$pin"; then
+    return 0
+  fi
   if [ "$rank" = 0 ] && [ -n "${CAIRN_BLOB_SOURCES:-}" ] && [ -r "$CAIRN_BLOB_SOURCES" ]; then
     tagged=1
     if [ "$kind" = sha256 ]; then
@@ -653,6 +749,7 @@ cairn_fetch() {
     by=hf
   fi
   mv "$f.part" "$f"
+  cairn_learn "$kind" "$pin" "$f"
   more=""
   if [ "$tagged" = 1 ]; then
     more=",\"source\":\"$by\""
@@ -666,6 +763,10 @@ cairn_fetch() {
 fn cache_prelude(out: &mut String) {
     out.push_str("hf=\"${HF_HOME:-$HOME/.cache/huggingface}\"\n");
     out.push_str(HF_GET);
+    out.push('\n');
+    out.push_str(CAIRN_VERIFY);
+    out.push('\n');
+    out.push_str(CAIRN_LOCAL);
     out.push('\n');
     out.push_str(CAIRN_FETCH);
 }
@@ -2930,6 +3031,134 @@ export CAIRN_BLOB_SOURCES="$d/sources"
                 }
             )));
             assert!(calls(dir.path()).iter().all(|call| call.starts_with("hf ")));
+        }
+
+        /// Local sources as the executor writes them: `local_line <path>
+        /// [verified sha256] [hint]` lists a file at its size and time. Hugging
+        /// Face serves `$src` and records each call in `$d/calls`.
+        const LOCAL: &str = r#"
+hf_get() { echo hf >>"$d/calls"; cat "$src" >"$2"; }
+export CAIRN_LOCAL_SOURCES="$d/local" CAIRN_LOCAL_LEARNED="$d/learned"
+mkdir -p "$d/elsewhere"
+local_line() { printf '%s %s %s - %s %s\n' "$(cairn_size "$1")" "$(cairn_mtime "$1")" "${2:--}" "${3:--}" "$1" >>"$d/local"; }
+"#;
+
+        fn learned(dir: &std::path::Path) -> Vec<String> {
+            std::fs::read_to_string(dir.join("learned"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+
+        #[test]
+        fn a_matching_file_elsewhere_on_the_machine_is_placed_not_downloaded() {
+            let dir = tempfile::tempdir().unwrap();
+            let body = format!(
+                "{LOCAL}cp \"$src\" \"$d/elsewhere/other rev.bin\"; head -c 5000 /dev/urandom >\"$d/elsewhere/decoy\"\nlocal_line \"$d/elsewhere/decoy\"; local_line \"$d/elsewhere/other rev.bin\"\ncairn_fetch 0 'o/m@r/w' 5000 unused \"$d/hf/w\" sha256 \"$pin\"\n"
+            );
+            let ran = run(dir.path(), &body);
+            assert!(ran.ok, "{:?}", ran.events);
+            let from = dir.path().join("elsewhere/other rev.bin");
+            assert_eq!(
+                ran.events,
+                [
+                    StartEvent::LocalBegin {
+                        rank: 0,
+                        file: "o/m@r/w".into(),
+                    },
+                    StartEvent::Found {
+                        rank: 0,
+                        file: "o/m@r/w".into(),
+                        bytes: 5000,
+                        from: from.display().to_string(),
+                    },
+                ]
+            );
+            assert!(calls(dir.path()).is_empty(), "nothing was downloaded");
+            assert_eq!(
+                std::fs::read(dir.path().join("hf/w")).unwrap(),
+                vec![0u8; 5000]
+            );
+            assert_eq!(
+                std::fs::read(&from).unwrap(),
+                vec![0u8; 5000],
+                "the source is left as it was"
+            );
+            let learned = learned(dir.path());
+            assert_eq!(learned.len(), 2, "{learned:?}");
+            assert!(learned[0].ends_with("/elsewhere/decoy"), "{learned:?}");
+            assert!(
+                learned[1].starts_with("sha256 ")
+                    && learned[1].ends_with("/elsewhere/other rev.bin"),
+                "{learned:?}"
+            );
+        }
+
+        #[test]
+        fn a_file_of_the_pinned_size_that_misses_the_pin_is_downloaded() {
+            let dir = tempfile::tempdir().unwrap();
+            let body = format!(
+                "{LOCAL}head -c 5000 /dev/urandom >\"$d/elsewhere/decoy\"; local_line \"$d/elsewhere/decoy\"\ncairn_fetch 0 'o/m@r/w' 5000 unused \"$d/hf/w\" sha256 \"$pin\"\n"
+            );
+            let ran = run(dir.path(), &body);
+            assert!(ran.ok, "{:?}", ran.events);
+            assert!(matches!(
+                ran.events.first(),
+                Some(StartEvent::LocalBegin { .. })
+            ));
+            assert!(matches!(
+                ran.events.last(),
+                Some(StartEvent::FetchEnd { bytes: 5000, .. })
+            ));
+            assert!(!ran
+                .events
+                .iter()
+                .any(|event| matches!(event, StartEvent::Found { .. })));
+            assert_eq!(calls(dir.path()), ["hf"]);
+            let learned = learned(dir.path());
+            assert_eq!(learned.len(), 2, "{learned:?}");
+            assert!(learned[0].ends_with("/elsewhere/decoy"), "{learned:?}");
+            assert!(
+                learned[1].ends_with(&format!("{}", dir.path().join("hf/w").display())),
+                "a file that lands is remembered with its pin: {learned:?}"
+            );
+        }
+
+        #[test]
+        fn a_remembered_hash_is_trusted_only_at_its_size_and_time_and_a_different_one_is_not_read()
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let other = "0".repeat(64);
+            let body = format!(
+                "{LOCAL}cp \"$src\" \"$d/elsewhere/known\"; local_line \"$d/elsewhere/known\" \"$pin\"\n\
+                 cairn_fetch 0 'o/m@r/a' 5000 unused \"$d/hf/a\" sha256 \"$pin\"\n\
+                 : >\"$d/local\"; head -c 5000 /dev/urandom >\"$d/elsewhere/liar\"; local_line \"$d/elsewhere/liar\" \"$pin\"; touch -m -t 202001010000 \"$d/elsewhere/liar\"\n\
+                 cp \"$src\" \"$d/elsewhere/differs\"; local_line \"$d/elsewhere/differs\" {other}\n\
+                 cairn_fetch 0 'o/m@r/b' 5000 unused \"$d/hf/b\" sha256 \"$pin\"\n"
+            );
+            let ran = run(dir.path(), &body);
+            assert!(ran.ok, "{:?}", ran.events);
+            assert!(ran.events.iter().any(|event| matches!(
+                event,
+                StartEvent::Found { file, .. } if file == "o/m@r/a"
+            )));
+            assert!(matches!(
+                ran.events.last(),
+                Some(StartEvent::FetchEnd { file, .. }) if file == "o/m@r/b"
+            ));
+            assert_eq!(
+                calls(dir.path()),
+                ["hf"],
+                "only the second file was downloaded"
+            );
+            let learned = learned(dir.path());
+            assert!(
+                learned
+                    .iter()
+                    .all(|line| !line.contains("/elsewhere/")),
+                "no candidate was hashed: the first was trusted, the liar had moved, the third's hash differs: {learned:?}"
+            );
         }
     }
 

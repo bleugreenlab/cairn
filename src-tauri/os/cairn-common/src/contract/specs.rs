@@ -789,6 +789,11 @@ pub(crate) const EXECUTOR_BUILD_ROOT: KeySpec = KeySpec::new(
     KeyType::Str,
     "local only: an existing directory on another volume where the runner's own executor keeps its cells, managed objects, dependency catalog and build caches; null restores the home. Written while the volume is mounted (it gets a marker), and takes effect at the next runner start. While the volume is unplugged the machine stays attached and declines work that needs a cell, and it adopts its cells again when the volume returns",
 );
+pub(crate) const EXECUTOR_WEIGHT_ROOTS: KeySpec = KeySpec::new(
+    "weightRoots",
+    KeyType::Array(&KeyType::Str),
+    "absolute directories on this machine, such as another account's Hugging Face cache or model folder, where its inference starts look for pinned model files to reuse (verified by hash) before any download; replaces the earlier list, [] removes them. A root its executor's account cannot read is named on this page once the machine reports",
+);
 pub(crate) const EXECUTOR_MEMORY_DIAGNOSTIC: KeySpec = KeySpec::new(
     "memoryDiagnostic", KeyType::Object,
     "development local executor only: {runId,durationMs} attaches one measurement-only comparison to a currently registered runner process for 1..=60000 ms; null detaches. Requires expectedGeneration. Cannot be combined with other configuration. Reads never attach or sample",

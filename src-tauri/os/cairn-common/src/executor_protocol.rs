@@ -10672,7 +10672,11 @@ pub struct LearnedResourceEstimate {
 /// the new runtime stage and kind. Item completion callbacks are progress only;
 /// the enclosing outcome, after enforcement and cleanup, alone authorizes
 /// verdict delivery and reuse. The obsolete callback result payload is removed.
-/// Older executors: gated by [`PeerFeature::LiveStorageGuard`].
+/// Older executors: raises the minimum to this version, because every attached
+/// executor runs v192 or later, so the fleet updates this paragraph waited for
+/// are done (execution, cairn://p/cairn/messages/299090), and cairn/8494's
+/// version would otherwise widen the supported range past
+/// [`MAX_SUPPORTED_EXECUTOR_PROTOCOL_SPAN`].
 ///
 /// cairn/8190 does not move the number. [`DiskAccounting`] gains an optional
 /// `nodes` list attributing each node scratch replica's scratch and cache
@@ -10995,7 +10999,22 @@ pub struct LearnedResourceEstimate {
 /// so the number moves. A newer runner talking to an older executor receives
 /// `Provisioning` as before and settles the batch exactly as it did.
 /// Older executors: gated by [`PeerFeature::ResidencySupersededRefusal`].
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 194;
+///
+/// Version 195 (cairn/8494) lets an inference start reuse a pinned file
+/// already on its machine wherever it lies, found by size and verified by
+/// its pin, before any peer or Hugging Face. The runner names the machine's
+/// extra read-only weight roots ([`ExecutorMessage::WeightRoots`], sent at
+/// attach and whenever the operator changes them).
+/// [`ExecutorMessage::WeightHoldings`] gains a defaulted `local`, the model
+/// files found outside the machine's own Hugging Face snapshots, and a
+/// defaulted `roots`, every root scanned and whether the executor's account
+/// could read it. [`WeightTotals`] gains a defaulted `reused`. What a runner
+/// gets wrong talking to an older executor: that executor cannot decode
+/// `WeightRoots`, so it is never sent one; it reports neither field, so its
+/// machine's builds read as present only from its Hugging Face cache, and its
+/// starts reuse nothing.
+/// Older executors: gated by [`PeerFeature::LocalWeightReuse`].
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 195;
 
 /// The version `build.rs` derived from the paragraphs above
 /// [`EXECUTOR_PROTOCOL_VERSION`].
@@ -11101,8 +11120,6 @@ impl std::fmt::Display for PeerProtocol {
 /// version, the variant and its gate line are deleted together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PeerFeature {
-    /// Version 187: live writable-volume protection and typed storage stops.
-    LiveStorageGuard,
     /// Agent batches charge preparation to their grant schedule and can
     /// cancel preparation. An older executor cannot uphold that bound.
     BoundedBatchPreparation,
@@ -11129,11 +11146,14 @@ pub enum PeerFeature {
     /// it as `Provisioning`, which the runner settles as before; nothing is
     /// placed differently.
     ResidencySupersededRefusal,
+    /// Local weight reuse: the executor takes [`ExecutorMessage::WeightRoots`]
+    /// and reports the model files its machine holds outside its own Hugging
+    /// Face snapshots. An older peer is never sent the roots.
+    LocalWeightReuse,
 }
 
 impl PeerFeature {
     pub const ALL: [Self; 8] = [
-        Self::LiveStorageGuard,
         Self::BoundedBatchPreparation,
         Self::HealthOnlyUpdate,
         Self::OperatorLoginShell,
@@ -11141,6 +11161,7 @@ impl PeerFeature {
         Self::OperatorUnsandboxed,
         Self::PreviewSandbox,
         Self::ResidencySupersededRefusal,
+        Self::LocalWeightReuse,
     ];
 
     /// The ledger's version, including the number assigned to NEXT at landing.
@@ -11151,7 +11172,6 @@ impl PeerFeature {
     /// The variant's name, as a ledger gate line spells it.
     pub const fn name(self) -> &'static str {
         match self {
-            Self::LiveStorageGuard => "LiveStorageGuard",
             Self::BoundedBatchPreparation => "BoundedBatchPreparation",
             Self::HealthOnlyUpdate => "HealthOnlyUpdate",
             Self::OperatorLoginShell => "OperatorLoginShell",
@@ -11159,13 +11179,13 @@ impl PeerFeature {
             Self::OperatorUnsandboxed => "OperatorUnsandboxed",
             Self::PreviewSandbox => "PreviewSandbox",
             Self::ResidencySupersededRefusal => "ResidencySupersededRefusal",
+            Self::LocalWeightReuse => "LocalWeightReuse",
         }
     }
 
     /// What it is, in the words a placement wait reason uses.
     pub const fn describe(self) -> &'static str {
         match self {
-            Self::LiveStorageGuard => "live writable-volume storage protection",
             Self::BoundedBatchPreparation => {
                 "cancellable preparation charged to an agent batch's timeout"
             }
@@ -11177,6 +11197,7 @@ impl PeerFeature {
             Self::ResidencySupersededRefusal => {
                 "a typed refusal for a batch whose residency was replaced before it started"
             }
+            Self::LocalWeightReuse => "weight files reused from elsewhere on the machine",
         }
     }
 }
@@ -11288,8 +11309,8 @@ mod peer_protocol_tests {
         }
     }
 
-    /// The frames a deployed v186 executor sends, as v186's serializer writes
-    /// them (its wire shape is v184's recording with v186's number), read by
+    /// The frames a deployed v187 executor sends, as v187's serializer writes
+    /// them (its wire shape is v184's recording with v187's number), read by
     /// today's decoder. A field this build added to a frame
     /// an executor sends must default, or the oldest accepted executor stops
     /// decoding; re-recorded from the binding commit whenever the minimum rises.
@@ -11300,32 +11321,32 @@ mod peer_protocol_tests {
             document["frame"].to_string()
         }
         let hello = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v186/hello.json"
+            "../../../../fixtures/executor-protocol-peers/v187/hello.json"
         ));
         let claim = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v186/claim_report.json"
+            "../../../../fixtures/executor-protocol-peers/v187/claim_report.json"
         ));
         let result = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v186/process_batch_result.json"
+            "../../../../fixtures/executor-protocol-peers/v187/process_batch_result.json"
         ));
         let ExecutorMessage::Hello {
             protocol_version, ..
         } = decode_executor_message(&hello).unwrap()
         else {
-            panic!("a v186 Hello decodes as a Hello");
+            panic!("a v187 Hello decodes as a Hello");
         };
         assert_eq!(protocol_version, MIN_SUPPORTED_EXECUTOR_PROTOCOL);
         assert!(PeerProtocol::accept(protocol_version).is_some());
         assert!(matches!(
             decode_executor_message(&claim).unwrap(),
-            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v186"
+            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v187"
         ));
         let ExecutorMessage::Result {
             outcome: CellOutcome::Completed { output, .. },
             ..
         } = decode_executor_message(&result).unwrap()
         else {
-            panic!("a v186 batch Result decodes as a completed outcome");
+            panic!("a v187 batch Result decodes as a completed outcome");
         };
         let items: Vec<ProcessBatchItemOutcome> = serde_json::from_str(&output).unwrap();
         assert_eq!(items.len(), 1);
@@ -30471,6 +30492,23 @@ pub struct WeightTotals {
     pub files_cached: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub by_source: Vec<WeightSourceTotals>,
+    /// Files found elsewhere on the machine by content and placed without a
+    /// transfer, by the directory they came from. They count in neither
+    /// `transferred` nor `cached`. Empty from an executor that predates local
+    /// reuse.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reused: Vec<WeightReuseTotals>,
+}
+
+/// The files one local directory supplied to a finished start. `ms` is the
+/// wall-clock union of their verification and placement.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WeightReuseTotals {
+    pub dir: String,
+    pub files: u32,
+    pub bytes: u64,
+    pub ms: u64,
 }
 
 /// Where a fetched pinned file's bytes came from.
@@ -30533,6 +30571,56 @@ pub struct HeldWeightRef {
     pub repo: String,
     pub name: String,
     pub revision: String,
+}
+
+/// One model file a machine holds outside its own Hugging Face snapshots: in
+/// another revision's blobs, an oMLX or LM Studio model directory, or an
+/// extra weight root. A hint for choosing a build; a start reuses it only
+/// once its pin verifies.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalWeight {
+    /// Where it is on the machine, absolute.
+    pub path: String,
+    pub size: u64,
+    /// Its path within its model directory or snapshot, which a build's file
+    /// list names.
+    pub name: String,
+    /// The commit its download recorded: the snapshot it sits in, or the
+    /// Hugging Face metadata a `local_dir` download leaves beside it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    /// The sha256 Cairn verified for this exact size and modification time,
+    /// else the one its download metadata or blob name claims.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+/// One directory a machine looks in for model files, and what came of it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WeightRootReport {
+    pub path: String,
+    pub kind: WeightRootKind,
+    /// Why the executor's account could not read it; `None` when it could,
+    /// or when it does not exist and was not configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreadable: Option<String>,
+    pub files: u32,
+}
+
+/// Where a weight root came from.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum WeightRootKind {
+    /// The executor account's own `$HF_HOME/hub`.
+    HfCache,
+    /// A model directory oMLX's settings name, or its default.
+    Omlx,
+    /// LM Studio's model directory.
+    LmStudio,
+    /// One the operator configured on the machine's record.
+    Configured,
 }
 
 /// Which directory a granted blob is read from. Only the Hugging Face hub
@@ -31155,6 +31243,18 @@ pub enum ExecutorMessage {
         files: Vec<HeldWeight>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         refs: Vec<HeldWeightRef>,
+        /// Model files found outside the cache's own snapshots.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        local: Vec<LocalWeight>,
+        /// Every root looked in, readable or not.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        roots: Vec<WeightRootReport>,
+    },
+    /// Runner → executor. The extra read-only directories, absolute, this
+    /// machine looks in for model files besides its own caches, replacing
+    /// those it was told before. Sent at attach and whenever they change.
+    WeightRoots {
+        roots: Vec<String>,
     },
     /// Runner → executor. Serve these blobs to the requesters they name.
     /// Answered by [`Self::BlobGrantsAck`] with the same `correlation_id`.
@@ -32604,6 +32704,12 @@ mod tests {
                                     ms: 9_000,
                                 },
                             ],
+                            reused: vec![WeightReuseTotals {
+                                dir: "/Users/dev/models/model".into(),
+                                files: 1,
+                                bytes: 5_000_000_000,
+                                ms: 4_000,
+                            }],
                         },
                     }),
                 },
@@ -32664,6 +32770,22 @@ mod tests {
                     name: "main".into(),
                     revision: "c".repeat(40),
                 }],
+                local: vec![LocalWeight {
+                    path: "/Users/dev/models/model/model-00001-of-00002.safetensors".into(),
+                    size: 4_000_000_000,
+                    name: "model-00001-of-00002.safetensors".into(),
+                    revision: Some("c".repeat(40)),
+                    sha256: Some("ab".repeat(32)),
+                }],
+                roots: vec![WeightRootReport {
+                    path: "/Users/other/.cache/huggingface".into(),
+                    kind: WeightRootKind::Configured,
+                    unreadable: Some("permission denied".into()),
+                    files: 0,
+                }],
+            },
+            ExecutorMessage::WeightRoots {
+                roots: vec!["/Users/other/.cache/huggingface".into()],
             },
             ExecutorMessage::BlobGrants {
                 correlation_id: "grants-1".into(),
@@ -32925,7 +33047,7 @@ mod tests {
     /// Every variant, by position. No wildcard arm, so a new variant does not
     /// compile here until it is counted, and `every_message_variant` is held
     /// to it by the tests below.
-    const MESSAGE_VARIANTS: usize = 65;
+    const MESSAGE_VARIANTS: usize = 66;
     fn message_variant_ordinal(message: &ExecutorMessage) -> usize {
         use ExecutorMessage::*;
         match message {
@@ -32994,6 +33116,7 @@ mod tests {
             BlobGrantsAck { .. } => 62,
             RevokeBlobGrants { .. } => 63,
             PeerSourceFailed { .. } => 64,
+            WeightRoots { .. } => 65,
         }
     }
 

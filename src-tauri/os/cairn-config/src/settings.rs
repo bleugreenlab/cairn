@@ -225,6 +225,7 @@ pub fn set_fleet(
         next.colocated_build_root = held_build_root;
         next.host_memory_groups = held.host_memory_groups;
         next.machine_services = held.machine_services;
+        next.weight_roots = held.weight_roots;
         next.drains = held.drains;
         insert_fleet(root, &next)
     })

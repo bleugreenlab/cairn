@@ -54,6 +54,11 @@ struct ConfigureRequest {
     build_root: Option<Option<String>>,
     #[serde(default, deserialize_with = "present_diagnostic")]
     memory_diagnostic: Option<Option<management::MemoryDiagnosticSelection>>,
+    /// Extra read-only directories this machine's inference starts look in
+    /// for pinned model files to reuse, replacing the earlier list; `[]`
+    /// removes them.
+    #[serde(alias = "weight_roots")]
+    weight_roots: Option<Vec<String>>,
 }
 
 impl ConfigureRequest {
@@ -70,6 +75,7 @@ impl ConfigureRequest {
             || self.repaired.is_some()
             || self.build_root.is_some()
             || self.memory_diagnostic.is_some()
+            || self.weight_roots.is_some()
     }
 
     fn diagnostic_generation(&self) -> Result<u64, &'static str> {
@@ -82,6 +88,7 @@ impl ConfigureRequest {
             || self.machine_services.is_some()
             || self.repaired.is_some()
             || self.build_root.is_some()
+            || self.weight_roots.is_some()
         {
             return Err("memoryDiagnostic cannot be combined with configuration changes");
         }
@@ -399,7 +406,7 @@ pub(super) async fn dispatch(
                         index,
                         item,
                         format!(
-                            "invalid executor configuration: {error}. A patch accepts newName, runtimePolicy, draining, reason, refs, or notice alone; role ({}), machineServices ({{\"<pack>/<service>\": {{}} | {{override:{{command}}}} | null}}), repaired, buildRoot, memoryDiagnostic ({{runId,durationMs}} or null), and expectedGeneration.",
+                            "invalid executor configuration: {error}. A patch accepts newName, runtimePolicy, draining, reason, refs, or notice alone; role ({}), machineServices ({{\"<pack>/<service>\": {{}} | {{override:{{command}}}} | null}}), repaired, buildRoot, weightRoots ([absolute paths]), memoryDiagnostic ({{runId,durationMs}} or null), and expectedGeneration.",
                             cairn_common::executor_protocol::MachineRole::ALL
                                 .map(cairn_common::executor_protocol::MachineRole::as_str)
                                 .join(", ")
@@ -454,11 +461,12 @@ pub(super) async fn dispatch(
                 && request.machine_services.is_none()
                 && request.repaired.is_none()
                 && request.build_root.is_none()
+                && request.weight_roots.is_none()
             {
                 return Err(build_failure(
                     index,
                     item,
-                    "a patch changes newName, runtimePolicy, draining, role, machineServices, repaired, or buildRoot; none was supplied",
+                    "a patch changes newName, runtimePolicy, draining, role, machineServices, repaired, buildRoot, or weightRoots; none was supplied",
                 ));
             }
             // Resolve first, so an unknown machine is refused identically whether
@@ -530,6 +538,16 @@ pub(super) async fn dispatch(
                         ),
                     });
                 }
+                if let Some(roots) = &request.weight_roots {
+                    planned.push(if roots.is_empty() {
+                        format!("remove {name}'s extra weight roots")
+                    } else {
+                        format!(
+                            "make {name} also look for model files in {}",
+                            roots.join(", ")
+                        )
+                    });
+                }
                 format!("Would {}", planned.join(", "))
             } else {
                 let mut applied = Vec::new();
@@ -577,6 +595,12 @@ pub(super) async fn dispatch(
                         management::set_colocated_build_root(orch, name, build_root.as_deref())
                             .map_err(|error| build_failure(index, item, error))?;
                     applied.push(outcome.summary());
+                }
+                if let Some(roots) = &request.weight_roots {
+                    applied.push(
+                        management::set_weight_roots(orch, name, roots.clone())
+                            .map_err(|error| build_failure(index, item, error))?,
+                    );
                 }
                 if request.repaired == Some(true) {
                     let epoch = cairn_core::internal::fleet::repair::mark_repaired(

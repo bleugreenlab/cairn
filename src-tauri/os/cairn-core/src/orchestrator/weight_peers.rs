@@ -274,6 +274,7 @@ mod tests {
                     revision: "c1".into(),
                 }],
                 reported_at_ms,
+                ..Holdings::default()
             }),
         }
     }

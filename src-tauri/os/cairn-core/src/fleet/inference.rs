@@ -9,11 +9,12 @@ use std::sync::{Arc, Mutex};
 
 use cairn_common::executor_protocol::{
     BlobGrant, BlobServing, DeploymentOperation, DeploymentPhaseReport, ExecutorMessage,
-    HeldWeight, HeldWeightRef, MachineRole, PeerFeature, PeerSourceFailure,
-    MACHINE_READING_STALE_AFTER_MS,
+    HeldWeight, HeldWeightRef, LocalWeight, MachineRole, PeerFeature, PeerSourceFailure,
+    WeightRootReport, MACHINE_READING_STALE_AFTER_MS,
 };
 use cairn_common::wire_vocabulary::CellPriority;
 use cairn_inference::control::gib;
+use cairn_inference::hf::WeightSource;
 use tokio::sync::{mpsc, oneshot};
 
 use super::models::room::RunningBatch;
@@ -53,12 +54,15 @@ impl Preemption {
 /// reach.
 const UNREACHABLE_FOR_MS: u64 = 60 * 60 * 1_000;
 
-/// What one machine's Hugging Face cache holds, as it last reported it
-/// (cairn/8318).
+/// What one machine holds, as it last reported it: its Hugging Face cache
+/// (cairn/8318), and the model files under its other weight roots with every
+/// root it looked in (cairn/8494).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Holdings {
     pub files: Vec<HeldWeight>,
     pub refs: Vec<HeldWeightRef>,
+    pub local: Vec<LocalWeight>,
+    pub roots: Vec<WeightRootReport>,
     pub reported_at_ms: u64,
 }
 
@@ -82,6 +86,100 @@ impl Holdings {
             })
             .map(|held| held.revision.as_str())
     }
+
+    /// Where this machine holds `path` of `repo` at `revision`, `size` bytes
+    /// pinned by `sha256`: its Hugging Face cache, or the directory of a file
+    /// elsewhere whose verified or claimed sha256 is the pin, or which its
+    /// download recorded as that path at that revision. A hint for choosing
+    /// a build: a start still verifies every file it reuses.
+    pub fn place_of(
+        &self,
+        repo: &str,
+        revision: &str,
+        path: &str,
+        size: u64,
+        sha256: &str,
+    ) -> Option<String> {
+        if self.snapshot_of(repo, revision, path, size).is_some() {
+            return Some("its Hugging Face cache".to_string());
+        }
+        self.local
+            .iter()
+            .find(|held| {
+                held.size == size
+                    && (held.sha256.as_deref() == Some(sha256)
+                        || (held.revision.as_deref() == Some(revision) && held.name == path))
+            })
+            .map(|held| {
+                std::path::Path::new(&held.path)
+                    .parent()
+                    .map_or(held.path.clone(), |dir| dir.display().to_string())
+            })
+    }
+}
+
+/// How much of one build a machine holds, and where.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildPresence {
+    pub machine: String,
+    pub files: usize,
+    pub of: usize,
+    /// Where the held files are: `its Hugging Face cache`, or directories.
+    pub places: Vec<String>,
+}
+
+impl BuildPresence {
+    pub fn complete(&self) -> bool {
+        self.files == self.of
+    }
+
+    /// `already on bginf-studio (all 7 files, in /Users/dev/models/x)`.
+    pub fn sentence(&self) -> String {
+        let held = if self.complete() {
+            format!("all {} files", self.of)
+        } else {
+            format!("{} of {} files", self.files, self.of)
+        };
+        format!(
+            "already on {} ({held}, in {})",
+            self.machine,
+            self.places.join(" and ")
+        )
+    }
+}
+
+/// Each machine in `holders` that holds any of `source`'s files.
+pub fn build_presence(
+    holders: &[(String, Arc<Holdings>)],
+    source: &WeightSource,
+) -> Vec<BuildPresence> {
+    holders
+        .iter()
+        .filter_map(|(machine, holdings)| {
+            let mut places = BTreeSet::new();
+            let files = source
+                .files
+                .iter()
+                .filter_map(|file| {
+                    holdings.place_of(
+                        &source.repo,
+                        &source.revision,
+                        &file.path,
+                        file.size,
+                        &file.sha256,
+                    )
+                })
+                .map(|place| places.insert(place))
+                .count();
+            (files > 0).then(|| BuildPresence {
+                machine: machine.clone(),
+                files,
+                of: source.files.len(),
+                places: places.into_iter().collect(),
+            })
+        })
+        .collect()
 }
 
 /// A holder's answer to a set of grants.
@@ -112,6 +210,9 @@ pub(crate) struct PeerWeights {
     unreachable: Mutex<HashMap<(String, String), u64>>,
     /// A start's command id to each holder's grant ids.
     grants: Mutex<HashMap<String, StartGrants>>,
+    /// Each machine's extra read-only weight roots, by executor identity, as
+    /// the fleet settings hold them.
+    roots: Mutex<HashMap<String, Vec<String>>>,
 }
 
 /// Each holder a start was granted, by public name, with its grant ids.
@@ -234,15 +335,106 @@ impl Fleet {
         executor_id: &str,
         files: Vec<HeldWeight>,
         refs: Vec<HeldWeightRef>,
+        local: Vec<LocalWeight>,
+        roots: Vec<WeightRootReport>,
     ) {
         self.peer_weights.holdings.lock().unwrap().insert(
             executor_id.to_string(),
             Arc::new(Holdings {
                 files,
                 refs,
+                local,
+                roots,
                 reported_at_ms: super::unix_time_ms(),
             }),
         );
+    }
+
+    /// What each attached machine holds, by public name.
+    pub fn attached_holdings(&self) -> Vec<(String, Arc<Holdings>)> {
+        let holdings = self.peer_weights.holdings.lock().unwrap().clone();
+        let connections = self.lock_connections();
+        let mut attached: Vec<(String, Arc<Holdings>)> = connections
+            .iter()
+            .filter_map(|(id, entry)| {
+                Some((executor_public_name(entry), holdings.get(id)?.clone()))
+            })
+            .collect();
+        attached.sort_by(|a, b| a.0.cmp(&b.0));
+        attached
+    }
+
+    /// What one machine last reported holding, attached or not.
+    pub fn holdings_of(&self, executor_id: &str) -> Option<Arc<Holdings>> {
+        self.peer_weights
+            .holdings
+            .lock()
+            .unwrap()
+            .get(executor_id)
+            .cloned()
+    }
+
+    /// The extra weight roots the settings give each machine, by executor
+    /// identity. Every attached machine new enough to take them is told its
+    /// own, so a change reaches it without a reconnect.
+    pub fn hydrate_weight_roots(&self, roots: impl IntoIterator<Item = (String, Vec<String>)>) {
+        let roots: HashMap<String, Vec<String>> = roots.into_iter().collect();
+        let before =
+            std::mem::replace(&mut *self.peer_weights.roots.lock().unwrap(), roots.clone());
+        let connections = self.lock_connections();
+        for (id, entry) in connections.iter() {
+            if before.get(id) != roots.get(id)
+                && entry.peer_protocol.supports(PeerFeature::LocalWeightReuse)
+            {
+                let _ = entry.sender.send(ExecutorMessage::WeightRoots {
+                    roots: roots.get(id).cloned().unwrap_or_default(),
+                });
+            }
+        }
+    }
+
+    /// The weight roots this runner gives the attached machine `name`, and
+    /// what that machine last reported holding; `None` when it is not
+    /// attached.
+    pub fn weight_roots_of(&self, name: &str) -> Option<(Vec<String>, Option<Arc<Holdings>>)> {
+        let id = {
+            let connections = self.lock_connections();
+            connections
+                .iter()
+                .find(|(_, entry)| executor_names_match(name, &executor_public_name(entry)))
+                .map(|(id, _)| id.clone())?
+        };
+        let configured = self
+            .peer_weights
+            .roots
+            .lock()
+            .unwrap()
+            .get(&id)
+            .cloned()
+            .unwrap_or_default();
+        Some((configured, self.holdings_of(&id)))
+    }
+
+    /// The message that tells a newly attached machine its weight roots;
+    /// `None` for one given none, which an executor starts with, or one too
+    /// old to take it.
+    pub(super) fn weight_roots_message(
+        &self,
+        executor_id: &str,
+        peer: cairn_common::executor_protocol::PeerProtocol,
+    ) -> Option<ExecutorMessage> {
+        if !peer.supports(PeerFeature::LocalWeightReuse) {
+            return None;
+        }
+        let roots = self
+            .peer_weights
+            .roots
+            .lock()
+            .unwrap()
+            .get(executor_id)
+            .cloned()
+            .filter(|roots| !roots.is_empty())?;
+        Some(ExecutorMessage::WeightRoots { roots })
     }
 
     pub(super) fn deliver_blob_ack(

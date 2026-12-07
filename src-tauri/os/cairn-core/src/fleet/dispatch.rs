@@ -916,8 +916,13 @@ impl Fleet {
                 self.deliver_deployment_report(executor_id, command_id, deployment, phase);
                 false
             }
-            ExecutorMessage::WeightHoldings { files, refs } => {
-                self.record_weight_holdings(executor_id, files, refs);
+            ExecutorMessage::WeightHoldings {
+                files,
+                refs,
+                local,
+                roots,
+            } => {
+                self.record_weight_holdings(executor_id, files, refs, local, roots);
                 false
             }
             ExecutorMessage::BlobGrantsAck {

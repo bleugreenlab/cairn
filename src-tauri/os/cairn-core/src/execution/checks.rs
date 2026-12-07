@@ -1475,18 +1475,21 @@ fn executor_base_content_paths(
     // Over every path the changed-file transport names, a rename's source
     // included: the script judges what a rename removed from a wire path too,
     // and a source with no entry here reads to it as missing evidence.
-    for path in transport_paths(changed).into_iter().filter_map(|path| {
-        (path.ends_with(".rs")
-            && !policy
-                .non_wire_runtime_paths
-                .iter()
-                .any(|excluded| excluded == path)
-            && policy
-                .wire_behavior_paths
-                .iter()
-                .any(|wire| path == wire || path.starts_with(wire)))
-        .then(|| path.to_string())
-    }) {
+    for path in transport_paths(changed)
+        .into_iter()
+        .filter(|path| {
+            path.ends_with(".rs")
+                && !policy
+                    .non_wire_runtime_paths
+                    .iter()
+                    .any(|excluded| excluded == path)
+                && policy
+                    .wire_behavior_paths
+                    .iter()
+                    .any(|wire| path == wire || path.starts_with(wire))
+        })
+        .map(|path| path.to_string())
+    {
         if let Some((current, legacy)) = policy
             .process_path_renames
             .iter()

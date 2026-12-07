@@ -429,7 +429,7 @@ mod tests {
                 "('i-resolved-{number}', 'p-threads', {number}, 'Resolved {number}', '', '{status}', '{status}', 'none', 0, 't-design', 4, 4)"
             ));
         }
-        db.execute_script(&format!(
+        db.execute_script(format!(
             "INSERT INTO issues (id, project_id, number, title, description, status, progress, attention, priority, parent_thread_id, created_at, updated_at) VALUES {};",
             rows.join(",\n")
         ))

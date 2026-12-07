@@ -115,6 +115,21 @@ pub enum StartEvent {
         file: String,
         bytes: u64,
     },
+    /// The file is not where the start needs it, but files of its size lie
+    /// elsewhere on the machine and are being checked against its pin.
+    LocalBegin {
+        rank: u32,
+        file: String,
+    },
+    /// A file elsewhere on the machine, at `from`, matched the pin and was
+    /// placed where the start needs it without a transfer. The helper prints
+    /// both local events only when its executor gave it local sources.
+    Found {
+        rank: u32,
+        file: String,
+        bytes: u64,
+        from: String,
+    },
     PrepareBegin {
         rank: u32,
         step: PrepareStep,
@@ -158,6 +173,8 @@ impl StartEvent {
             | Self::FetchEnd { rank, .. }
             | Self::FetchFailed { rank, .. }
             | Self::Cached { rank, .. }
+            | Self::LocalBegin { rank, .. }
+            | Self::Found { rank, .. }
             | Self::PrepareBegin { rank, .. }
             | Self::PrepareEnd { rank, .. }
             | Self::EngineStart { rank } => *rank,
@@ -262,6 +279,23 @@ pub fn fixtures() -> Vec<(&'static str, Option<StartEvent>)> {
                 rank: 0,
                 file: file(),
                 bytes: 4_280_000_000,
+            }),
+        ),
+        (
+            r#"cairn-inference-event/1 {"event":"localBegin","rank":0,"file":"Qwen/Qwen3-Embedding-4B-GGUF@6821d6ad/Qwen3-Embedding-4B-Q8_0.gguf"}"#,
+            Some(StartEvent::LocalBegin {
+                rank: 0,
+                file: file(),
+            }),
+        ),
+        (
+            r#"cairn-inference-event/1 {"event":"found","rank":0,"file":"Qwen/Qwen3-Embedding-4B-GGUF@6821d6ad/Qwen3-Embedding-4B-Q8_0.gguf","bytes":4280000000,"from":"/Users/dev/models/Qwen3-Embedding-4B-GGUF/Qwen3-Embedding-4B-Q8_0.gguf"}"#,
+            Some(StartEvent::Found {
+                rank: 0,
+                file: file(),
+                bytes: 4_280_000_000,
+                from: "/Users/dev/models/Qwen3-Embedding-4B-GGUF/Qwen3-Embedding-4B-Q8_0.gguf"
+                    .into(),
             }),
         ),
         (

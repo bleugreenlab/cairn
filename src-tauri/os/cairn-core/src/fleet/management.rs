@@ -2045,6 +2045,30 @@ pub fn set_machine_role(
     })
 }
 
+/// Give a machine extra read-only weight roots, replacing its earlier ones
+/// (an empty list removes them). The machine is told at once when attached,
+/// and at every attach after. Returns the sentence a patch answers with.
+pub fn set_weight_roots(
+    orch: &Orchestrator,
+    reference: &str,
+    roots: Vec<String>,
+) -> Result<String, String> {
+    let executor_id = resolve_executor_reference(orch, reference)?;
+    let kept = mutate_fleet(orch, |config| {
+        config.set_weight_roots(&executor_id, roots)?;
+        Ok(config.weight_roots_of(&executor_id))
+    })?;
+    let name = public_name(orch, &executor_id);
+    Ok(if kept.is_empty() {
+        format!("{name} has no extra weight roots now; it looks only in its own caches")
+    } else {
+        format!(
+            "{name} also looks for model files to reuse in {}; a root its executor's account cannot read is named on cairn://executors/{name} once it reports",
+            kept.join(", ")
+        )
+    })
+}
+
 /// The overlap an operator authorizes: one question, one displaced item, and
 /// the machine it may still be running on (absent only for an item that was
 /// never placed).
@@ -2276,6 +2300,8 @@ pub fn mutate_fleet<T>(
 ) -> Result<T, String> {
     crate::config::settings::mutate_fleet(&orch.config_dir, mutate, |config| {
         orch.fleet.hydrate_machine_roles(config.role_executor_ids());
+        orch.fleet
+            .hydrate_weight_roots(config.weight_root_executor_ids());
         orch.fleet.hydrate_publisher_hosts(config.publisher_hosts());
         orch.fleet.publish_drain_projection(config);
     })

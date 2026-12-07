@@ -1150,6 +1150,7 @@ impl Fleet {
 
 pub(crate) mod node_scratch;
 pub use inference::DeploymentReportReceived;
+pub use inference::{build_presence, BuildPresence, Holdings};
 pub(crate) use node_scratch::NodeScratchEvent;
 
 /// Consecutive refusals of one machine on the same pair of protocols.

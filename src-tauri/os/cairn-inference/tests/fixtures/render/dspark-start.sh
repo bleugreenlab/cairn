@@ -22,6 +22,74 @@ cairn_verify() {
     *) return 1 ;;
   esac
 }
+cairn_learn() {
+  if [ -n "${CAIRN_LOCAL_LEARNED:-}" ]; then
+    printf '%s %s %s %s %s\n' "$1" "$2" "$(cairn_size "$3")" "$(cairn_mtime "$3")" "$3" >>"$CAIRN_LOCAL_LEARNED" || true
+  fi
+}
+cairn_mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0; }
+cairn_hash() {
+  case "$2" in
+    sha256) sha256sum "$1" | cut -d ' ' -f 1 ;;
+    blob) { printf 'blob %d\0' "$(wc -c <"$1")"; cat "$1"; } | sha1sum | cut -d ' ' -f 1 ;;
+  esac
+}
+cairn_place() {
+  rm -f "$2"
+  if [ "$(uname)" = Darwin ]; then
+    if cp -c "$1" "$2" 2>/dev/null; then echo clone; return 0; fi
+  elif cp --reflink=always "$1" "$2" 2>/dev/null; then
+    echo clone; return 0
+  fi
+  rm -f "$2"
+  if ln "$1" "$2" 2>/dev/null; then echo link; return 0; fi
+  if cp "$1" "$2" 2>/dev/null; then echo copy; return 0; fi
+  rm -f "$2"
+  return 1
+}
+cairn_local() {
+  local rank="$1" id="$2" expected="$3" f="$4" kind="$5" pin="$6"
+  local column=3 lines size mtime sha blob hint src known hash how
+  if [ "$expected" = - ] || [ -z "${CAIRN_LOCAL_SOURCES:-}" ] || [ ! -r "$CAIRN_LOCAL_SOURCES" ]; then
+    return 1
+  fi
+  if [ "$kind" = blob ]; then column=4; fi
+  lines="$(awk -v s="$expected" -v k="$column" -v p="$pin" '$1 == s && ($k == "-" || $k == p) { print (($k == p) ? 0 : (($5 == p) ? 1 : 2)) " " $0 }' "$CAIRN_LOCAL_SOURCES" | sort -s -n -k 1,1 | cut -d ' ' -f 2-)"
+  if [ -z "$lines" ]; then
+    return 1
+  fi
+  cairn_event localBegin "$rank" ",\"file\":\"$id\""
+  while read -r size mtime sha blob hint src <&4; do
+    if [ ! -f "$src" ] || [ ! -r "$src" ] || [ "$(cairn_size "$src")" != "$size" ] || [ "$(cairn_mtime "$src")" != "$mtime" ]; then
+      continue
+    fi
+    if [ "$kind" = sha256 ]; then known="$sha"; else known="$blob"; fi
+    if [ "$known" != "$pin" ]; then
+      hash="$(cairn_hash "$src" "$kind" || true)"
+      if [ -n "$hash" ] && [ -n "${CAIRN_LOCAL_LEARNED:-}" ]; then
+        printf '%s %s %s %s %s\n' "$kind" "$hash" "$size" "$mtime" "$src" >>"$CAIRN_LOCAL_LEARNED" || true
+      fi
+      if [ "$hash" != "$pin" ]; then
+        continue
+      fi
+    fi
+    if ! how="$(cairn_place "$src" "$f.local")"; then
+      continue
+    fi
+    if [ "$(cairn_size "$src")" != "$size" ] || [ "$(cairn_mtime "$src")" != "$mtime" ] || [ "$(cairn_size "$f.local")" != "$size" ]; then
+      rm -f "$f.local"
+      continue
+    fi
+    mv "$f.local" "$f"
+    echo "$id: reused $src ($how), no transfer" >&2
+    cairn_event found "$rank" ",\"file\":\"$id\",\"bytes\":$size,\"from\":\"$src\""
+    return 0
+  done 4<<<"$lines"
+  return 1
+}
+if [ -n "${CAIRN_LOCAL_SOURCES:-}" ] && [ -r "$CAIRN_LOCAL_SOURCES" ]; then
+  sed -n 's/^# //p' "$CAIRN_LOCAL_SOURCES" >&2
+fi
 cairn_watch() {
   local rank="$1" id="$2" f="$3" pid="$4" ticks=0
   while kill -0 "$pid" 2>/dev/null; do
@@ -60,6 +128,9 @@ cairn_fetch() {
     return 0
   fi
   mkdir -p "$(dirname "$f")"
+  if [ "$rank" = 0 ] && cairn_local "$rank" "$id" "$expected" "$f" "$kind" "$pin"; then
+    return 0
+  fi
   if [ "$rank" = 0 ] && [ -n "${CAIRN_BLOB_SOURCES:-}" ] && [ -r "$CAIRN_BLOB_SOURCES" ]; then
     tagged=1
     if [ "$kind" = sha256 ]; then
@@ -140,6 +211,7 @@ cairn_fetch() {
     by=hf
   fi
   mv "$f.part" "$f"
+  cairn_learn "$kind" "$pin" "$f"
   more=""
   if [ "$tagged" = 1 ]; then
     more=",\"source\":\"$by\""
@@ -178,6 +250,74 @@ cairn_verify() {
     *) return 1 ;;
   esac
 }
+cairn_learn() {
+  if [ -n "${CAIRN_LOCAL_LEARNED:-}" ]; then
+    printf '%s %s %s %s %s\n' "$1" "$2" "$(cairn_size "$3")" "$(cairn_mtime "$3")" "$3" >>"$CAIRN_LOCAL_LEARNED" || true
+  fi
+}
+cairn_mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0; }
+cairn_hash() {
+  case "$2" in
+    sha256) sha256sum "$1" | cut -d ' ' -f 1 ;;
+    blob) { printf 'blob %d\0' "$(wc -c <"$1")"; cat "$1"; } | sha1sum | cut -d ' ' -f 1 ;;
+  esac
+}
+cairn_place() {
+  rm -f "$2"
+  if [ "$(uname)" = Darwin ]; then
+    if cp -c "$1" "$2" 2>/dev/null; then echo clone; return 0; fi
+  elif cp --reflink=always "$1" "$2" 2>/dev/null; then
+    echo clone; return 0
+  fi
+  rm -f "$2"
+  if ln "$1" "$2" 2>/dev/null; then echo link; return 0; fi
+  if cp "$1" "$2" 2>/dev/null; then echo copy; return 0; fi
+  rm -f "$2"
+  return 1
+}
+cairn_local() {
+  local rank="$1" id="$2" expected="$3" f="$4" kind="$5" pin="$6"
+  local column=3 lines size mtime sha blob hint src known hash how
+  if [ "$expected" = - ] || [ -z "${CAIRN_LOCAL_SOURCES:-}" ] || [ ! -r "$CAIRN_LOCAL_SOURCES" ]; then
+    return 1
+  fi
+  if [ "$kind" = blob ]; then column=4; fi
+  lines="$(awk -v s="$expected" -v k="$column" -v p="$pin" '$1 == s && ($k == "-" || $k == p) { print (($k == p) ? 0 : (($5 == p) ? 1 : 2)) " " $0 }' "$CAIRN_LOCAL_SOURCES" | sort -s -n -k 1,1 | cut -d ' ' -f 2-)"
+  if [ -z "$lines" ]; then
+    return 1
+  fi
+  cairn_event localBegin "$rank" ",\"file\":\"$id\""
+  while read -r size mtime sha blob hint src <&4; do
+    if [ ! -f "$src" ] || [ ! -r "$src" ] || [ "$(cairn_size "$src")" != "$size" ] || [ "$(cairn_mtime "$src")" != "$mtime" ]; then
+      continue
+    fi
+    if [ "$kind" = sha256 ]; then known="$sha"; else known="$blob"; fi
+    if [ "$known" != "$pin" ]; then
+      hash="$(cairn_hash "$src" "$kind" || true)"
+      if [ -n "$hash" ] && [ -n "${CAIRN_LOCAL_LEARNED:-}" ]; then
+        printf '%s %s %s %s %s\n' "$kind" "$hash" "$size" "$mtime" "$src" >>"$CAIRN_LOCAL_LEARNED" || true
+      fi
+      if [ "$hash" != "$pin" ]; then
+        continue
+      fi
+    fi
+    if ! how="$(cairn_place "$src" "$f.local")"; then
+      continue
+    fi
+    if [ "$(cairn_size "$src")" != "$size" ] || [ "$(cairn_mtime "$src")" != "$mtime" ] || [ "$(cairn_size "$f.local")" != "$size" ]; then
+      rm -f "$f.local"
+      continue
+    fi
+    mv "$f.local" "$f"
+    echo "$id: reused $src ($how), no transfer" >&2
+    cairn_event found "$rank" ",\"file\":\"$id\",\"bytes\":$size,\"from\":\"$src\""
+    return 0
+  done 4<<<"$lines"
+  return 1
+}
+if [ -n "${CAIRN_LOCAL_SOURCES:-}" ] && [ -r "$CAIRN_LOCAL_SOURCES" ]; then
+  sed -n 's/^# //p' "$CAIRN_LOCAL_SOURCES" >&2
+fi
 cairn_watch() {
   local rank="$1" id="$2" f="$3" pid="$4" ticks=0
   while kill -0 "$pid" 2>/dev/null; do
@@ -216,6 +356,9 @@ cairn_fetch() {
     return 0
   fi
   mkdir -p "$(dirname "$f")"
+  if [ "$rank" = 0 ] && cairn_local "$rank" "$id" "$expected" "$f" "$kind" "$pin"; then
+    return 0
+  fi
   if [ "$rank" = 0 ] && [ -n "${CAIRN_BLOB_SOURCES:-}" ] && [ -r "$CAIRN_BLOB_SOURCES" ]; then
     tagged=1
     if [ "$kind" = sha256 ]; then
@@ -296,6 +439,7 @@ cairn_fetch() {
     by=hf
   fi
   mv "$f.part" "$f"
+  cairn_learn "$kind" "$pin" "$f"
   more=""
   if [ "$tagged" = 1 ]; then
     more=",\"source\":\"$by\""

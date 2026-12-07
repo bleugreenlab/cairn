@@ -2200,6 +2200,13 @@ pub(crate) fn render_executor_with_kills(
     out.push_str(&render_storage_block(executor));
     out.push('\n');
 
+    if let Some((configured, holdings)) = fleet.weight_roots_of(&executor.name) {
+        out.push_str(&render_weight_roots(
+            &executor.name,
+            &configured,
+            holdings.as_deref(),
+        ));
+    }
     out.push_str(&render_room(
         executor.room.as_ref(),
         executor.captured_at_unix_ms,
@@ -6271,6 +6278,56 @@ pub(crate) fn render_compile_cache_fitness(sentences: &[String]) -> String {
 
 /// What placing queued work has cost this runner: the last whole minute's
 /// growth, which is the rate a reader compares, and the totals since start.
+/// Where a machine looks for model files an inference start can reuse
+/// without a download, and what each place held when it last reported
+/// (cairn/8494). Empty for a machine that has reported nothing and was given
+/// no roots.
+fn render_weight_roots(
+    name: &str,
+    configured: &[String],
+    holdings: Option<&cairn_core::internal::fleet::Holdings>,
+) -> String {
+    let reported = holdings.map_or(&[][..], |held| held.roots.as_slice());
+    if configured.is_empty() && reported.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("## Weight roots\n");
+    out.push_str(&format!(
+        "- Where inference starts on {name} look for a pinned file before any peer or download; a file is reused only once its hash verifies. Extra roots: {}. Set with `weightRoots` on this resource.\n",
+        if configured.is_empty() {
+            "none".to_string()
+        } else {
+            configured.join(", ")
+        }
+    ));
+    use cairn_common::executor_protocol::WeightRootKind;
+    for root in reported {
+        let kind = match root.kind {
+            WeightRootKind::HfCache => "its Hugging Face cache",
+            WeightRootKind::Omlx => "oMLX",
+            WeightRootKind::LmStudio => "LM Studio",
+            WeightRootKind::Configured => "configured",
+        };
+        match &root.unreadable {
+            Some(why) => out.push_str(&format!(
+                "  - {} ({kind}): NOT READABLE by the executor's account: {why}; nothing under it is reused\n",
+                root.path
+            )),
+            None => out.push_str(&format!(
+                "  - {} ({kind}): {} file(s)\n",
+                root.path, root.files
+            )),
+        }
+    }
+    if holdings.is_none() && !configured.is_empty() {
+        out.push_str(
+            "  - not reported yet: the machine has not sent its holdings since attaching\n",
+        );
+    }
+    out.push('\n');
+    out
+}
+
 /// The room a machine last announced (cairn/7303): what its own admission
 /// decides by, in the figures it announced them, with what closes it to which
 /// work. Placement does not read it yet; the room-driven dispatcher will.

@@ -1,0 +1,25 @@
+{
+  "description": "the Result a v187 executor sends for a finished process batch, its items serialized in the output. Derived from the v184 recording (serialized by cairn-common at 1e8cbe6ce0d6e3af7547e7e613be5d52e7383216) when the minimum rose to v187 (cairn/8494): neither v185 (cairn/8084), v186 (cairn/8099, a field the runner sends) nor v187 (cairn/8039: defaulted fields, new variants, and a field removed from a callback) changed these frames as an executor sends them, so only the version number and the version-named identifiers moved to v187. The current decoder must read it (cairn/8149). Re-record it from the binding commit of the new minimum whenever the minimum rises.",
+  "frame": {
+    "type": "result",
+    "request_id": "request-v187",
+    "attempt_id": "attempt-v187",
+    "outcome": {
+      "status": "completed",
+      "request_id": "request-v187",
+      "attempt_id": "attempt-v187",
+      "exit_code": 0,
+      "output": "[{\"header\":\"cargo test\",\"body\":\"test result: ok. 3 passed\",\"succeeded\":true,\"suspended\":false,\"images\":[],\"exitCode\":0,\"timedOut\":false,\"startedAtUnixMs\":10,\"finishedAtUnixMs\":30,\"durationMs\":20,\"environmentFingerprint\":\"env-v187\",\"verdictPlatform\":\"linux\",\"verdictArch\":\"x86_64\"}]",
+      "timed_out": false,
+      "metadata": {
+        "executorId": "e",
+        "executorDeviceId": "d",
+        "executorConnectionGeneration": 1,
+        "slotId": "s",
+        "cellEpoch": 2,
+        "startedAtUnixMs": 3,
+        "finishedAtUnixMs": 4
+      }
+    }
+  }
+}

@@ -404,6 +404,9 @@ impl Fleet {
                 policy,
             });
         }
+        if let Some(roots) = self.weight_roots_message(&executor_id, peer_protocol) {
+            let _ = sender.send(roots);
+        }
         // A machine whose turn it is stays held across a link bounce; the pass
         // that ends the turn is what releases it.
         let update_hold = self.self_update.lock().unwrap().holds(&executor_id);

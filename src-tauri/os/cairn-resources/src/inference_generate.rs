@@ -14,6 +14,7 @@ use cairn_inference::AcceleratorFamily;
 use cairn_inference::{control::gib, Model};
 use serde::Serialize;
 
+use cairn_core::internal::fleet::{build_presence, BuildPresence};
 use cairn_core::internal::orchestrator::inference::load_inventory;
 use cairn_core::internal::orchestrator::inference_generate::{
     self as generate, FitAnswer, GenerationView, PoolFacts, StatedHardware,
@@ -124,11 +125,20 @@ pub(crate) async fn render_model_files(
         Ok(read) => read,
         Err(error) => return format!("{name}'s files could not be read: {error}"),
     };
+    let holders = orch.fleet.attached_holdings();
+    let present: BTreeMap<&str, Vec<BuildPresence>> = files
+        .sources
+        .iter()
+        .map(|source| (source.key.as_str(), build_presence(&holders, source)))
+        .filter(|(_, present)| !present.is_empty())
+        .collect();
     if as_data {
-        return data(&serde_json::json!({ "files": files, "unreadDerivatives": skipped }));
+        return data(
+            &serde_json::json!({ "files": files, "unreadDerivatives": skipped, "present": present }),
+        );
     }
     let mut out = format!(
-        "# {name}: weight files\n\nIts own repository and the quantized derivatives its organisation or a trusted quantizer publishes, each at its current revision. A source key (`<repo>@<quantization>`) is what cairn://inference/fit and cairn://inference/templates/<id> take as `source`.\n\n## Weight sources\n\n"
+        "# {name}: weight files\n\nIts own repository and the quantized derivatives its organisation or a trusted quantizer publishes, each at its current revision. A source key (`<repo>@<quantization>`) is what cairn://inference/fit and cairn://inference/templates/<id> take as `source`. A source marked `already on <machine>` has its files on that attached machine, matched by size and hash or by the revision and path its download recorded; a start reuses them with no download once each verifies.\n\n## Weight sources\n\n"
     );
     if files.sources.is_empty() {
         out.push_str("None.\n");
@@ -151,6 +161,9 @@ pub(crate) async fn render_model_files(
                 ),
             }
         );
+        for held in present.get(source.key.as_str()).into_iter().flatten() {
+            let _ = writeln!(out, "  - {}", held.sentence());
+        }
         if source.files.len() > 1 {
             for file in &source.files {
                 let mapped = if source.mapped.contains(&file.path) {
@@ -303,22 +316,46 @@ pub(crate) async fn render_fit(orch: &Orchestrator, params: &[QueryParam]) -> St
             find_query_value(params, "source"),
             &stated,
         )?;
-        Ok::<_, String>((as_data, model, detected.key.0, fits))
+        // Only the pool's own machines: a build elsewhere still downloads, or
+        // copies from a peer, before it runs here.
+        let holders: Vec<_> = orch
+            .fleet
+            .attached_holdings()
+            .into_iter()
+            .filter(|(machine, _)| {
+                detected
+                    .members
+                    .iter()
+                    .any(|member| member.machine == *machine)
+            })
+            .collect();
+        let present: BTreeMap<String, Vec<BuildPresence>> = files
+            .sources
+            .iter()
+            .map(|source| (source.key.clone(), build_presence(&holders, source)))
+            .filter(|(_, present)| !present.is_empty())
+            .collect();
+        Ok::<_, String>((as_data, model, detected.key.0, fits, present))
     }
     .await;
-    let (as_data, model, pool, fits) = match answer {
+    let (as_data, model, pool, fits, present) = match answer {
         Ok(answer) => answer,
         Err(error) => return error,
     };
     if as_data {
-        return data(&serde_json::json!({ "model": model.name, "pool": pool, "fits": fits }));
+        return data(
+            &serde_json::json!({ "model": model.name, "pool": pool, "fits": fits, "present": present }),
+        );
     }
     let mut out = format!(
-        "# Fit of {} on pool {pool}\n\nPredicted, not measured: verification decides. Weights count as resident, except lookup tables an engine maps from disk (oMLX's Engram tables), which need disk and are shown beside the fit, not in it.\n\n",
+        "# Fit of {} on pool {pool}\n\nPredicted, not measured: verification decides. Weights count as resident, except lookup tables an engine maps from disk (oMLX's Engram tables), which need disk and are shown beside the fit, not in it. A source marked `already on <machine>` is on that machine of the pool, so a profile of it starts with no download.\n\n",
         model.name
     );
     for fit in &fits {
         fit_line(&mut out, fit);
+        for held in present.get(&fit.source).into_iter().flatten() {
+            let _ = writeln!(out, "  - {}", held.sentence());
+        }
     }
     out
 }
