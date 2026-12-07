@@ -24,7 +24,7 @@ use serde_json::Value;
 use super::build_failure;
 use cairn_core::authorization::revoke::{check_holder, Revoker};
 use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
-use cairn_core::internal::orchestrator::served_api::clients::{self, ImportedKey};
+use cairn_core::internal::orchestrator::served_api::clients::{self, remote_account, ImportedKey};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 
@@ -294,13 +294,6 @@ fn provenance(_request: &McpCallbackRequest) -> AuthorityProvenance {
     }
 }
 
-/// The workspace's OpenRouter account, which remote use spends.
-fn remote_account(orch: &Orchestrator) -> Result<String, String> {
-    cairn_core::internal::backends::openrouter::openrouter_api_account(orch)
-        .map(|(account, _)| account)
-        .ok_or_else(|| "remote use spends the workspace's OpenRouter account, and none is configured; add one at cairn://models/accounts first".to_string())
-}
-
 pub(super) async fn dispatch(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -373,24 +366,18 @@ pub(super) async fn dispatch(
             } else {
                 None
             };
-            let (client, key) = clients::mint(db, &name).await.map_err(fail)?;
-            cairn_core::security::broker::backend::register_injected(
-                clients::API_ISSUER,
-                &client.id,
-                &key,
-            );
-            if let Some(account) = account {
-                clients::grant_remote(db, &client, "openrouter", &account, provenance(request))
-                    .await
-                    .map_err(fail)?;
-            }
-            if correspond {
-                clients::grant_correspondence(db, &client, provenance(request))
-                    .await
-                    .map_err(fail)?;
-            }
-            // The key is scrubbed from every transcript and reply, so it
-            // reaches the operator through a file only they can read.
+            let (client, key) = clients::mint_client(
+                db,
+                &name,
+                account.as_deref(),
+                correspond,
+                provenance(request),
+            )
+            .await
+            .map_err(fail)?;
+            // The key is scrubbed from every transcript and reply, so an
+            // agent's mint reaches the operator through a file only they can
+            // read.
             let path = clients::write_key_file(&orch.config_dir, &client, &key).map_err(fail)?;
             format!(
                 "Minted client {} ({}){}{}. Cairn keeps only its hash; the key itself is in {} (readable only by this account), to hand to the client and then delete. Clients send it as `Authorization: Bearer <key>`{}. Manage it at cairn://models/clients/{}.",

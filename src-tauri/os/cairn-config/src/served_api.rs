@@ -15,6 +15,9 @@ use serde::{Deserialize, Serialize};
 /// it is answered 503, when the section does not say.
 pub const DEFAULT_LOAD_WAIT_SECS: u64 = 1200;
 
+/// The port Settings → Grants → API clients offers for local-network access.
+pub const DEFAULT_LAN_PORT: u16 = 8090;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ServedApiSettings {

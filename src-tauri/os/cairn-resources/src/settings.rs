@@ -309,16 +309,28 @@ pub(super) async fn read_settings(orch: &Orchestrator) -> String {
 
     // --- Served API ---
     out.push_str("## Served API\n\n");
-    match &served.bind {
-        None => out.push_str("- listener: off (no `servedApi.bind`)\n"),
-        Some(bind) => out.push_str(&format!(
-            "- listener: {bind} ({})\n",
-            if served.tls.is_some() {
-                "TLS"
-            } else {
-                "plain HTTP"
-            }
-        )),
+    {
+        use cairn_core::internal::orchestrator::served_api::{listener, listener_status};
+        match &served.bind {
+            None => out.push_str("- bind: none (off)\n"),
+            Some(bind) => out.push_str(&format!(
+                "- bind: {bind} ({})\n",
+                if served.tls.is_some() {
+                    "TLS"
+                } else {
+                    "plain HTTP"
+                }
+            )),
+        }
+        if let Some(flag) = listener::flag() {
+            out.push_str(&format!(
+                "- held by the orch's --served-api-listen {flag}, over the bind\n"
+            ));
+        }
+        out.push_str(&format!(
+            "- listener: {} (follows a write at once)\n",
+            listener_status()
+        ));
     }
     out.push_str(&format!("- load wait: {}s\n", served.load_wait().as_secs()));
     out.push_str("- clients and status: cairn://models/clients\n\n");

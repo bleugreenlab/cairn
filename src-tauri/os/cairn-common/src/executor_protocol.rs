@@ -7342,6 +7342,11 @@ pub struct LearnedResourceEstimate {
 /// `None` as it always has. The number moves as a rollout trigger, as 137 and
 /// 151 did: without it no attached machine would run the corrected forecast.
 ///
+/// cairn/8489 does not move the number. The blob server's LAN address
+/// enumeration moved into `cairn_common::net` unchanged so the served API
+/// can name the same address; no frame, field or variant changes, and an
+/// older peer binds and reads the same addresses.
+///
 /// cairn/8424 does not move the number. A compile held behind a lane that
 /// runs alone is now described by its hold alone, both in a runner's
 /// placement diagnostic and in `describe_memory_short`, whenever the memory

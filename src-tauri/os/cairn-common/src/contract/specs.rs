@@ -1058,7 +1058,7 @@ pub(crate) const SETTINGS_INFERENCE: KeySpec = KeySpec::new(
 pub(crate) const SETTINGS_SERVED_API: KeySpec = KeySpec::new(
     "servedApi",
     KeyType::Object,
-    "{bind?:\"addr:port\", tls?:{certPath,keyPath}, loadWaitSecs?}|null replaces the section; the OpenAI-compatible listener for outside clients (off without bind; a restart applies a changed bind), and how long a request waits for a local model to load; clients name models by their real names; client keys live at cairn://models/clients",
+    "{bind?:\"addr:port\", tls?:{certPath,keyPath}, loadWaitSecs?}|null replaces the section; the OpenAI-compatible listener for outside clients (off without bind; the listener starts, stops or rebinds as the section changes, unless the orch's --served-api-listen holds it), and how long a request waits for a local model to load; clients name models by their real names; client keys live at cairn://models/clients",
 );
 pub(crate) const SETTINGS_MAX_THINKING_TOKENS: KeySpec = KeySpec::new(
     "maxThinkingTokens",

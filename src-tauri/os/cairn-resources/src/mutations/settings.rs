@@ -15,6 +15,7 @@ use cairn_core::config::keybinds::KeySequence;
 use cairn_core::config::settings;
 use cairn_core::credentials::{ApiProvider, ProviderAuth};
 use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::orchestrator::served_api;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::models::UpdateSettings;
 use cairn_uri::ResourceKind;
@@ -310,6 +311,24 @@ fn parse_served_api(
     Ok(served)
 }
 
+/// What a `servedApi` write does to the listener, which follows the section
+/// at once unless the orch's `--served-api-listen` flag holds it.
+fn served_api_summary(
+    served: &cairn_config::served_api::ServedApiSettings,
+    flag: Option<&str>,
+) -> String {
+    let wanted = match &served.bind {
+        Some(bind) => format!("served API on {bind}"),
+        None => "served API off".to_string(),
+    };
+    match flag {
+        Some(flag) => format!(
+            "{wanted} (the orch's --served-api-listen holds the listener on {flag} while it runs)"
+        ),
+        None => wanted,
+    }
+}
+
 fn settings_object(payload: &Value) -> Result<&serde_json::Map<String, Value>, String> {
     payload
         .as_object()
@@ -572,16 +591,13 @@ fn write_settings_sections(
             });
         }
 
-        // --- Served API listener and aliases (replaces the section) ---
+        // --- Served API listener (replaces the section; the listener follows) ---
         if let Some(section) = obj.get("servedApi") {
             let served = parse_served_api(section)?;
             if !dry_run {
-                settings::set_served_api(&orch.config_dir, &served)?;
+                served_api::listener::write_settings(&orch.config_dir, &served)?;
             }
-            let listener = match &served.bind {
-                Some(bind) => format!("served API on {bind} (applies at the next orch start)"),
-                None => "served API off".to_string(),
-            };
+            let listener = served_api_summary(&served, served_api::listener::flag().as_deref());
             summary.push(format!(
                 "{listener}; load wait {}s",
                 served.load_wait().as_secs()
@@ -759,6 +775,12 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.bind.as_deref(), Some("0.0.0.0:80"));
         assert_eq!(parse_served_api(&Value::Null).unwrap(), Default::default());
+        assert_eq!(
+            served_api_summary(&parsed, None),
+            "served API on 0.0.0.0:80"
+        );
+        assert!(served_api_summary(&Default::default(), Some("127.0.0.1:9"))
+            .contains("--served-api-listen holds the listener on 127.0.0.1:9"));
     }
 
     #[test]

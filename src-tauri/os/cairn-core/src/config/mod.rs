@@ -60,6 +60,7 @@ pub mod workflows;
 pub mod yaml_edit;
 pub use cairn_config::files::*;
 pub use cairn_config::library;
+pub use cairn_config::served_api;
 
 use cairn_config::library::LibraryRoots;
 use std::path::{Path, PathBuf};
