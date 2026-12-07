@@ -7348,6 +7348,16 @@ pub struct LearnedResourceEstimate {
 /// `None` as it always has. The number moves as a rollout trigger, as 137 and
 /// 151 did: without it no attached machine would run the corrected forecast.
 ///
+/// cairn/8542 does not move the number. An executor whose node scratch cannot
+/// be prepared now refuses a batch as `CellOutcome::Unavailable` with
+/// `CellUnavailableReason::Preparation`, and a resident process as a `Process`
+/// residency failure, each naming the scratch error, where it used to run them
+/// with an empty private `$TMPDIR` and set `ScratchSyncReport::unavailable`.
+/// Both refusals already exist and every runner handles them. `unavailable`
+/// stays, for a write-back that cannot open the replica after the work ran and
+/// for older executors. A failed scratch Git's error text gains a line naming
+/// its pid and how it ended, which a runner only displays.
+///
 /// cairn/8467 does not move the number. The executor binary's source
 /// (`main.rs` and the refresh, self-update and credential-file modules it
 /// declares) moved, unchanged, from the `cairn-exec` package to its own

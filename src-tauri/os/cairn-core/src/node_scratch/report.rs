@@ -159,7 +159,7 @@ pub fn compose(
     let mut lines = Vec::new();
     if let Some(unavailable) = &report.unavailable {
         lines.push(format!(
-            "Scratch: unavailable on {machine} ({unavailable}); this batch ran with a private `$TMPDIR` that does not travel."
+            "Scratch: unavailable on {machine} ({unavailable}); what this batch wrote to `$TMPDIR` stays on that machine and does not travel."
         ));
         return Some(lines.join("\n"));
     }
