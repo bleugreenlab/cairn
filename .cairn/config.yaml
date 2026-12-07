@@ -790,6 +790,8 @@ checks:
     - .cairn/services/echo/service.yaml
     - .cairn/services/judge/main.ts
     - .cairn/services/judge/service.yaml
+    # cairn-core's search catalog guard include_str!s it.
+    - docs/search.md
     # Whole pack directories, not the files MIRROR_ASSETS names today: a new
     # include_str! of a pack file publishes it, and a per-file list misses it
     # (cairn/8264). The directories are small and this lane is cheap.
@@ -1383,6 +1385,8 @@ extraInputs:
   - src-tauri/os/cairn-common/src/companion_protocol.rs
   # orchestrator/build_services.rs ships and installs the cache wrapper.
   - scripts/cache-wrapper.sh
+  # search/catalog.rs tests hold the coverage registry to its document.
+  - docs/search.md
   # runtime.rs embeds the Cairn runtime package file rule release staging reads,
   # and its tests run that staging script to hold the two file sets equal.
   - packages/runtime-files.json

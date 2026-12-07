@@ -1,0 +1,717 @@
+# Search
+
+Cairn's search answers one question: **where did we discuss this?** Everything
+below follows from taking that question literally — the answer is a place you can
+open, not a document that happens to contain a word.
+
+Two lanes retrieve, and they answer different halves of that question. The text
+index matches the words a conversation used. The semantic lane matches what a
+conversation was about, so a question asked in different vocabulary than the
+conversation used still finds it. Neither is a fallback for the other: they are
+fused.
+
+The subsystem has these homes:
+
+| Layer | Home | Responsibility |
+|---|---|---|
+| Text index + query | `src-tauri/os/cairn-db/src/storage/search_index.rs` | Tantivy schema, outbox drain, query construction, ranking |
+| Document metadata | `src-tauri/os/cairn-db/src/storage/search_index/documents.rs` | One `search_documents` row per indexed document, in `cairn.search.db` |
+| Semantic corpus + retrieval | `src-tauri/os/cairn-core/src/embeddings/turns.rs` | Per-turn vectors, the sweep that builds them, cosine ranking |
+| Enrichment, spans, fusion | `src-tauri/os/cairn-core/src/search/mod.rs` | Resolve coordinates, merge hits into hotspots, fuse the lanes, build URIs |
+| The search resource | `src-tauri/os/cairn-core/src/search/resource.rs` | Scopes, filters, the ranked `q=` rendering |
+| Search SQL | `src-tauri/os/cairn-core/src/search/sql.rs` | The `sql=` planner, views, `hits()`, lazy hydration |
+| Grant | `src-tauri/os/cairn-core/src/search/grant.rs` | Which kinds a caller's reads may see |
+| Coverage catalog | `src-tauri/os/cairn-core/src/search/catalog.rs` | Every table classified as indexed, later or never, held to the schema, the triggers and this document |
+| Backfills | `src-tauri/os/cairn-db/src/storage/search_index/backfill.rs` | Resumable re-queueing of rows indexed before a document's shape changed |
+
+The app navigation overlay consumes `search_content` for conversation matches;
+agents and every other reader use the search resource below. App destinations
+are a separate metadata lookup: a matching issue title or Settings page must not
+compete with an incidental mention inside a transcript.
+
+## What search covers
+
+Search is meant to be the first place to look for anything Cairn holds, so
+what it does not cover is a decision, recorded here and in the catalog
+registry (`search/catalog.rs`). The registry classifies every table of the
+application database, and its tests fail when a table is added without a
+classification, when a table gains `search_*` triggers without being marked
+indexed, or when a class below loses its row in this document.
+
+Indexed content, by public kind:
+
+| Content | Kind and address | What is indexed |
+|---|---|---|
+| Issues | `issue`, `cairn://p/P/N` | Title; body is the description and a `labels:` line. Issues keep no status history. |
+| Issue comments | `comment`, `cairn://p/P/N/comments/S` | The comment; title is its author class. Comments attached to a thread rather than an issue are not indexed yet. |
+| Posts and post comments | `post` and `comment`, `cairn://posts/ID` | The post or comment. |
+| Tenets | `tenet`, `cairn://p/P/tenets/N` | Statement, rationale, and once answered the verdict and its comment. Errata and evidence are below. |
+| Artifacts | `artifact`, the node's or task's `/artifact` | Every stored version, each its own document at the artifact's one URI. The body is `content`, else title and `body` together (PR bodies, reports), else `summary`, else the title. A ranked read shows one hit per artifact, labelled when the best match is in an earlier version. |
+| Chat transcripts | `chat_turn`, `.../chat/turn/T` | The `content` of `user`, `assistant`, `tool_result` and legacy `text` events, archived history included. Tool inputs, thinking, `user:seed`/`launch`/`continuation` briefings and read results are not indexed. |
+| Messages | `message`, `cairn://p/P/messages/N` | Directs, issue-channel, thread-channel and project-board messages. The title is `from SENDER to RECIPIENTS`; the role is `system` for machine notices (`system`, `main cadence`, `route:*`, camp senders), `operator` for the operator, else `agent`. A message is found from its sender's and every recipient's thread and issue. |
+| Thread database rows | `thread_row`, `cairn://p/P/THREAD/db/TABLE/PK` | Every row of a thread table with a single-column primary key, text columns as `column: value` lines. A table without such a key has no row address and is not indexed. |
+
+Not indexed, in the application database. **Later** is a named follow-up;
+**never** is a decision, with its reason. Where to look instead is the
+address given.
+
+| Content | Where to look | Status |
+|---|---|---|
+| Questions to the operator and answers | `.../NODE/questions/SEG` | Later: a `question` kind (about 2.4k rows). |
+| Thread eras and compaction overviews | `.../NODE/eras/SEQ` | Later: an `era` kind (about 3k rows). |
+| Threads | `cairn://p/P/THREAD`, `cairn://p/P/threads` | Later: a `thread` kind for name and jurisdiction, the text that finds an owner. |
+| Operator run requests | `cairn://requests/ID` | Later: the report is JSON and needs a rendering. |
+| Permission asks and decisions | `.../NODE/permissions/SEG` | Later, with chat tool inputs: both are tool-input JSON. |
+| Check observations and failures | `cairn://p/P/check-observations/N` | Later: one row per test per run, so it needs deduplication by failure signature first. |
+| Main-incident evidence | the incident's issue | Later: first check whether each body is already posted as an issue comment. |
+| Route decision feedback | the route's history | Later: a few hundred operator notes. |
+| Wake reasons | `.../NODE/wakes` | Later: a handful of rows. |
+| REPL exchanges | `.../NODE/repl/SLUG` | Later, with chat tool inputs. |
+| Inbound channel text | `cairn://channels/P/C` | Later: operator-typed, but an external channel's visibility is unsettled. |
+| Operator messages | `cairn://operator/messages/N` | Later: the table is unused. |
+| Tenet errata | the tenet | Later: an erratum needs an address. |
+| Inference draft rationale | `cairn://inference/...` | Later: tiny. |
+| Attachments and images | `cairn://p/P/N/images/K` | Later: file names alone are thin; captions or OCR need a design. |
+| Resource notices | the resource they annotate | Later: a small kind for authored standing notices. |
+| Tenet evidence | the quoted source documents | Never: evidence quotes documents that are indexed themselves. |
+| Check bookkeeping | `cairn://p/P/check-observations/N` | Never: audit findings, caches, rosters and lanes are regenerated per observation. |
+| Notifications | the ask, question or failure each points at | Never: machine pointers. |
+| Fact log and route firings | `cairn://p/P/events/ID` | Never: one machine record per state change of things that are indexed. |
+| Wake subscriptions | `.../NODE/wakes` | Never: machine state. |
+| Todos | `.../NODE/todos` | Never: working lists written through tool calls, readable in the transcript. |
+| Terminal output | `.../NODE/terminal/SLUG` | Never: machine output, pruned a week after exit. |
+| Service logs and workflow records | `cairn://p/P/services/S/log` | Never: machine log lines. |
+| PR title and body | the node's `create-pr` artifact | Never: the same text is indexed as the artifact. |
+| Task and launch prompts | the task's chat | Never: a full prompt per launch, the same text as the task chat's seed. |
+| Queued operator input | the transcript | Never: delivered into the transcript as user events. |
+| External channel outbound | the message or question it rendered | Never: renders content that is indexed. |
+| Stream buffers and injections | the transcript | Never: transient buffers whose text lands in events. |
+| Skill prompts and configurations | `cairn://skills/ID` | Never here: derived from skill files. |
+| Supersession reasons and run errors | the execution or run | Never: audit and machine error text shown on its own surface. |
+| Credentials | none | Never: secrets or credential-bearing rows. |
+| Executor, fleet and model records | `cairn://executors`, `cairn://models` | Never: machine state, read live. |
+| Embeddings, history tiers and caches | none | Never: indexes, catalogs or blob stores of content indexed elsewhere. |
+| Everything else | `cairn://db?sql=` | Never: scheduler, queue, cursor, ledger and configuration state with no authored text. Each table is named in the registry. |
+
+Not indexed, outside the database:
+
+| Content | Where to look | Status |
+|---|---|---|
+| Repository docs, skills, recipes and agent definitions | `file:docs`, `cairn://skills` | Later: indexed per revision, under a new kind. |
+| Commit messages | `cairn:@/vcs/log?grep=` | Later: needs a decision on which branches. |
+| Node scratch | the node's scratch | Never: working space, deleted when its owner resolves. |
+| App logs | `~/.cairn/logs` | Never: machine noise that may carry secrets. |
+| Bug-sink reports | the bug API | Never locally: not held by this install. |
+| Archived history | its chat address | Indexed: packs are reconstructed into `chat_turn` documents. |
+
+## The search resource
+
+Search is one resource at three scopes, all served by one reader:
+
+| Address | Scope |
+|---|---|
+| `cairn://p/PROJECT/search` (`cairn:@/search`) | One project's corpus, plus workspace posts |
+| `cairn://p/PROJECT/N/E/NODE/search` (`cairn:~/search`) | A home: from a thread, the thread's own chat, its database rows and every document of the issues beneath it; from an issue node or task, that issue's history |
+| `cairn://search` | Every project; `project=KEY` narrows to one |
+
+The corpus is issues, comments, artifacts, messages, chat turns (one document
+per indexed transcript event), posts, tenets and thread-database rows (see
+"What search covers"). The `kind` vocabulary is those names in the order of
+`SearchContentType`, from which the resource derives both the accepted values
+and the `kind` help: `issue`, `comment`, `artifact`, `chat_turn`, `message`,
+`post`, `tenet`, `thread_row`.
+
+A scope is a set of documents, not of rows: a message counts as inside a
+thread or issue scope when its own thread or issue is in scope, or when one of
+its parties' is (its sender's job, and every recipient's). The index writes a
+message's party threads and issues as extra values of its multi-valued
+`thread_id` and `issue_id` fields, so a term filter matches any of them, and
+the metadata file records them in `search_document_parties`, which the `sql=`
+views' scope predicate unions in.
+
+### Two questions, two keys
+
+`?q=` answers *where should I look*: a ranked list of places, two lines each
+(address, kind, time, role and turn span, then an excerpt), with adjacent turns
+of one conversation merged into one place. It is lexical by default. The bare
+`&semantic` flag fuses in the meaning lane, which costs about a second for the
+query embedding, so it is opt-in rather than the default an agent pays on every
+lookup. Filters (`kind`, `since`, `until`, `issue`, `thread`, `role`, `in=title`)
+push down into the index as zero-score clauses, so filtering never perturbs
+ranking. Times take epoch seconds, a `YYYY-MM-DD` date (the whole day for
+`until`) or RFC 3339.
+
+`?sql=` answers *how much, where, and when*: counting, grouping and joining
+that a ranked list cannot. It runs one read-only `SELECT` or `WITH` over:
+
+- `documents(key, uri, kind, project, issue, node, turn, thread, role, title, body, created_at)`;
+- `thread_rows(key, uri, thread, table_name, row_key, row, created_at)`;
+- `hits('query'[, 'filters'])(key, rank, snippet)`, the ranked index as a table
+  to join on `key`, whose filter string takes `q=`'s grammar.
+
+The statement runs against `cairn.search.db`, the metadata file beside the
+Tantivy index, never the application database, so a heavy statement cannot
+block a write and no application table is reachable. The planner admits only
+the views, `hits()` and the statement's own CTEs; the views are CTEs it
+prepends, and they carry the scope and grant predicates, so a statement cannot
+widen either. Names are not stored in the metadata: `project` and `thread` are
+today's names, joined in per request from a small literal table, which is why a
+renamed thread's documents answer to its new name.
+
+`body`, `snippet` and `row` are **lazy**: the statement runs with a sentinel in
+their place and the reader fills the surviving rows afterwards (bodies and
+snippets from the index's stored text, rows live from the thread's database).
+That is what keeps a `GROUP BY` over a hundred thousand documents from reading
+a hundred thousand bodies. The cost is a rule: a lazy column may appear only as
+a bare item of the outermost select list (an alias may name it, and is then
+refused anywhere else, as are `ORDER BY`/`GROUP BY` ordinals in such a
+statement). For a model-facing read, a statement selecting one must also end
+in `LIMIT n` with `n` at most 100; code reads have no such size restriction.
+A sentinel is only a key, so the statement could forge one; hydration
+therefore fills a placeholder only for a key the scope and grant admit
+(`eligible_keys` in `search/sql.rs`), and leaves any other NULL.
+
+Both modes page in records. `offset` and `limit` choose the page (hits for
+`q=`, rows for `sql=`), the reply reports whether more follow, and a reply the
+read budget cuts continues at the first hit or row it did not show, never a
+line count further on. A ranked page re-ranks from the top, so model-facing
+`q=` pages at most 900 hits deep; a `sql=` page re-runs the statement and skips `offset`
+rows before hydrating only the page.
+
+A model-facing read returns 50 SQL rows by default and 200 at most, or 20
+ranked hits by default and 100 at most. Each `hits()` call contributes at most
+1,000 ranked keys, with a note when more matched. A `limit` above its maximum
+is refused naming the maximum rather than clamped.
+
+A read from code uses the same renderer without those default or maximum
+counts: absent `limit` means every hit or row, and a supplied positive limit
+is exact. Ranked and SQL offsets have no code-side ceiling. Each `hits()`
+call joins every match, so code-side aggregates count the full matching set.
+The 5 s statement execution bound still applies to both audiences.
+
+### What a caller may see
+
+Search returns only what a plain read would. Reads are workspace-open, so a
+workspace search shows every project. The exception is thread-database rows,
+which a caller that speaks for no run (an enrolled API client, or an unverified
+local process) cannot read, because its grant covers rendered resources and not
+storage. Search excludes `thread_row` from both keys for such a caller, and
+naming `thread_rows` or `row` in its SQL is refused (`grant.rs`). Every body, snippet and row the reader hydrates
+passes through the secret scrubber before it is rendered.
+
+The retired spellings (`cairn://p/PROJECT?search=`, `cairn://posts?search=`,
+`/issues?search=`) are refused with a message naming the search resource.
+
+## App navigation
+
+`src/components/navigation/` owns the Cmd+K composition. Its results page and
+interactive detail are mutually exclusive. An empty query shows individual live
+agents, including agents awaiting an unanswered question or permission, rather
+than a recent-issues list. Surviving cards retain their opening order as activity
+changes; new cards append deterministically. The census aggregates authorized
+private and open team databases on this runner. Team-prefixed resource IDs and
+project context remain intact; retained private copies are excluded by backend
+authority checks. Only visible cards subscribe to session skyline summaries. Full transcript views mount only in detail.
+
+`src/lib/navigationDestinations.ts` resolves known places, metadata hits, canonical
+addresses and conversation hits into one destination contract. It preserves the
+project identity and canonical address separately from the local detail route. Settings
+visibility comes from the existing settings registry, evaluated in each actual
+scope; selecting Inference opens the installation's settings even when a real
+project is focused. Destinations without a lossless workspace conversion do not
+advertise placement.
+
+Local place and project-name filtering runs immediately. Bounded metadata reads
+and debounced content searches query this runner across its authorized projects.
+Destination matches always precede content matches, regardless of backend score.
+Exact identifiers and useful name prefixes lead within that partition, with
+workspace context and resource-keyed visit/update recency breaking ties. Selection
+tracks explicit choices by identity rather than row position. Until the operator
+chooses a row, Enter activates the current top result, allowing a destination to
+replace an unchosen content default as metadata arrives. Responses for a previous
+query are not activatable. Retrieval failures are distinguished from an empty answer.
+
+Each opening owns its query, selection, scroll and detail navigation. Escape from
+detail restores those results; Escape from results dismisses the overlay. Explicit
+navigation and workspace transfer do not restore focus to the original editor;
+ordinary dismissal restores both focus and selection. Message text and uploaded
+attachment references belong to the resource's shared draft, so closing a detail
+does not create or discard a separate composition. Search results use compact
+flat rows, while the empty-query overview retains the agent-card grid. The panel
+sizes to its results within a bounded scroll viewport; opening and selection do
+not wait for entrance or layout animation. Cmd+K remains available above the
+Settings home, including its editable fields; nested modal forms retain their
+own reservation boundary and Escape ownership.
+
+Issue destinations carry an explicit overview arrival intent. The detail host and
+placed pane consume it once after hydration, so a saved job workspace cannot
+redirect an issue result into a transcript, while subsequent drilldowns remain
+normal navigation. Content arrivals retain the matched row or event identity in
+the local route. Comment and message highlighting is scoped to the mounted
+reading surface, rather than a document-wide lookup that could scroll a duplicate
+pane. Project-message arrivals page the real Home timeline until the addressed
+message is found or the history is exhausted. Post addresses resolve their owning
+project before advertising placement; a projectless post URI is not an instruction
+to show an unrelated project's timeline.
+
+### Replica freshness and partial availability
+
+Navigation metadata compares ordinary text with names and titles, not URI
+schemes or internal identifiers. Address-shaped queries can also match the
+scheme-less project path. Exact names, numbers and paths rank above prefixes;
+literal infixes and scoped title-index matches (including stems) remain eligible
+even for old, closed issues.
+
+Physical team pulls do not fire receiver-side search outbox triggers.
+`DbState` marks a replica dirty on pull without starting work. A content read
+requests a coalesced background snapshot refresh, with at least 30 seconds
+between refresh starts per replica. A read during an active refresh can request
+one follow-up; pulls alone do not keep the worker running. It samples the dirty
+generation before loading, so an older snapshot cannot acknowledge a newer pull.
+The first hydration attempt can hold the initial content read. If that attempt
+fails, subsequent reads return healthy databases' rows promptly while the failed
+replica retries in the background. Warm reads use the last committed index.
+Reads never ingest; the background outbox drain takes the index's operation
+gate, preserving ordering between full snapshots and incremental writes.
+
+Metadata, content and census aggregation isolate failures by database.
+`get_navigation_availability` reports whether snapshots are refreshing and which
+database/lane failed, without changing the result-array APIs. A successful query
+clears its lane failure; snapshot failures persist until a successful refresh.
+Only changes to the public availability snapshot emit a
+`navigation_availability` database-change notification.
+
+## What a document is
+
+The index holds one document per source row: an issue, a comment, an artifact, a
+message, a single transcript **event**, a post, a tenet, or a thread-database
+row. Documents are fed by a database outbox that a background task drains
+every half second (see [Database Layer](./database.md)); a search never drains
+it, so a read never waits on the index's operation gate. Each indexed document
+also gets a `search_documents` row in `cairn.search.db`, which is what the
+search resource's SQL reads. Archived events are reconstructed before indexing
+so compressed history stays searchable.
+
+Every document's `created_at` is epoch seconds. Sources disagree (thread
+tables are written by agent SQL, which may stamp milliseconds), so the time is
+normalized once at ingest (`epoch_seconds`), and a document dated more than 30
+years ahead after that is refused and logged rather than written, since it
+would pass every `since=` and fail every `until=`. Nothing downstream guesses
+units.
+
+A source query whose document shape changes reaches rows already indexed only
+when they are queued again. Rather than force a full rebuild (all-or-nothing,
+and unable to resume), the migration that changes a shape seeds a
+`search_backfills` row naming the source table and its last rowid. Whenever
+the outbox is otherwise empty, the drain queues the next window of 2,000 source
+rowids and advances that row's cursor in the same transaction, so live writes
+always drain first, a crash resumes at the cursor, and a row queued twice
+replaces its document by source key. A rebuild reads every source with the
+current queries, so it marks every backfill finished.
+
+`cairn.search.db` is a `LocalDb`, so the engine never checkpoints it on its
+own, and an unfolded logical log is paid for in memory: opening the file
+replays every unfolded row into the MVCC store, which holds it until a fold.
+The search index therefore folds the file's log by the shared
+`storage::fold_if_due` rule at a small threshold (`documents.rs`): when the
+file is opened, between a rebuild's write batches, unconditionally when a
+rebuild finishes, and after each drain batch.
+
+That granularity is right for storage and wrong for answers. A conversation is
+not an event; it is a stretch of them.
+
+## Query semantics: scored disjunction
+
+A multi-token query is a disjunction — every token is a `Should` clause — with an
+extra all-tokens clause boosted alongside it. So a document holding every word
+still ranks first, but a document holding one of them is reachable.
+
+Requiring every token in one document was the earlier behavior, and it made a
+whole class of question structurally unanswerable: the words of a discussion are
+spread across adjacent events, and no single event carries the phrase. Ranking,
+not exclusion, is what filters now.
+
+Within a token, both the title and body fields contribute an exact term, and the
+trailing token — the word the user is still typing — also contributes a
+prefix-fuzzy term. Title matches carry a boost; a small recency term breaks ties
+between near-equal scores without reordering meaningfully different ones.
+
+## Result shape: transcripts are hotspots
+
+Issues, comments and messages are already places, so each hit is one row. An
+artifact is one place across its versions: every version stays indexed
+(removed text is exactly what someone searches for), and a ranked read keeps
+the best-ranked version's excerpt, counts every matching version, orders by
+the current version's time, and says `matched an earlier version, TIME` when
+the best match is older than the current version. The `documents` view keeps
+one row per stored version. Transcript hits are merged:
+
+- Hits group by **(job, session)** — one continuous transcript.
+- Within a group they split on **turn distance**: turns close together are one
+  stretch, and a wide gap starts a new one. Two discussions in the same node stay
+  two places.
+- Each span renders as one row carrying the **peak** hit's excerpt, the number of
+  matches merged, and the turn range covered.
+- A span's rank is the peak hit's score plus a damped share of the rest, so a
+  stretch where the query's words recur outranks a lone strong hit. This is the
+  other half of the disjunction: the query lets partial matches through, and the
+  span re-concentrates them where they actually cluster.
+
+Because merging is lossy in row count, the index is asked for several times the
+caller's limit whenever transcripts can appear, then the merged rows are ranked
+and truncated.
+
+## The semantic lane
+
+The semantic lane retrieves by meaning. It exists because the text index cannot
+reach a conversation whose words differ from the question's — asking about "the
+scheduling fairness thing" finds nothing if the discussion said "starvation" and
+"round-robin".
+
+### The corpus is one vector per turn
+
+A turn is the smallest stretch of a conversation that holds a complete exchange,
+and that is why it is the unit. The two stores either side of it are the wrong
+grain: `resource_embeddings` folds a whole session into one vector, so a long
+session blurs every topic it touched, while a single event is a fragment of a
+thought whose vocabulary only makes sense beside its neighbors.
+
+Each vector is **one embedding of the turn's concatenated prose**, not a pool of
+its events' vectors. The embed worker does compute a vector per event already,
+so pooling would be free on the live path — and it is still the wrong choice,
+because the corpus has to be built one way. Nothing persists those per-event
+vectors, so backfilling history by pooling would mean re-embedding every
+historical event individually, which is *more* gateway calls than one per turn,
+not fewer. Pairing a pooled live path with a single-embedding backfill instead
+would put two differently-constructed vector families into one cosine-comparable
+space, and a query vector can only be compared honestly against one
+construction. Embedding the turn as a document also gives the model the question
+and its answer together, rather than a centroid that drifts toward the corpus
+mean as a turn grows.
+
+Turn text excludes tool results, which are bulk — file contents, command output
+— that would swamp the subject. When a turn's parts do not fit the character
+budget, short parts are kept whole and the remainder is shared among the long
+ones, so a turn's conclusion survives as well as its opening.
+
+Turn vectors ask for 256 dimensions as a preference (`Corpus::Turns`); an offer
+that cannot shorten its vectors answers at its native width, and the row stores
+whatever width came back. Cairn's gateway ignores widths, so today every turn
+vector is 1536 wide. A 100k-turn workspace is still small enough that ranking
+is an exhaustive scan with no vector index.
+
+The scan reads one space only: the model and width the query vector came back
+in, filtered in SQL, and the resident copy is cached per project, model and
+width. Two models' vectors are not comparable even at one width, so after the
+`embeddingModel` setting changes the lane answers from fewer vectors while the
+sweep refills it, never from a mix (see `docs/embeddings.md`).
+
+### One sweep serves both live and historical
+
+Because there is one construction there is one code path. A sweep pass takes
+turns that have ENDED and carry no vector, and embeds them. Live and history
+differ only in where a pass looks, and both look through cursors over `turns`
+in arrival (rowid) order, recorded in `embedding_state`:
+
+- the **forward walk** reads the turns that arrived since its head, so a turn
+  becomes searchable within a loop of ending;
+- the **backward walk** starts where the forward walk began and reads history
+  newest-first, once per embedding space, then stops;
+- a turn either walk passes before it can be settled (still running, or its
+  call or write failed) joins the **open set**, which the forward walk re-reads
+  every pass until the turn settles.
+
+Rowids are not visible in order. `turns` writes run as concurrent MVCC
+transactions, which take a rowid at insert and become visible at commit, so a
+turn can appear below one that is already visible. The forward head therefore
+never moves over a turn created within the last minute: those are re-read
+every pass until every turn allocated before them has committed. A new walk's
+head is placed by the same rule, and a pass that finds the newest rowid below
+the head (the newest turns were deleted, and after a restart their rowids are
+handed out again) lowers it.
+
+The open set rotates: a turn re-read and kept goes to the back, so a pass's
+revisit cap (256) never starves the turns behind the ones that never settle.
+A turn still running a day after it started is treated as orphaned (a crash
+mid-turn leaves its row `running` and nothing ends it) and leaves the set, as
+does a turn that consent no longer covers, since regaining consent restarts
+the backward walk.
+
+So every turn behind a cursor is settled, outside the consent scope, or open,
+and a pass reads at most one window of rows (1,024) plus the open set. Its cost
+follows the work it finds, never the size of history: a caught-up pass reads
+nothing. That needs no instrumentation of the turn state machine's many
+terminal transitions, which is why the open set is filled by the walk rather
+than by the code that ends a turn. A switch of embedding model clears the
+cursors in the same transaction that purges the old vectors, and an epoch in
+the same row discards the cursor write of a pass that was in flight across it.
+The epoch does not fence that pass's vectors: one it writes under the old model
+is harmless because a turn counts as settled only by a vector of the active
+model, so the restarted walk embeds over it.
+
+The design replaced a re-derived pending set: an anti-join of every turn
+against `turn_embeddings` on each pass, floored for the live path at the
+newest settled `created_at`. The floor itself was a scan of every turn (about
+0.4 s per minute at 180k turns, held for 7 to 8 s under contention in
+production), and a turn that outlived a newer one fell below it. A wider
+reconcile pass every 30 minutes had to find those, and when it found a full
+page it dropped the loop into 2-second passes that each re-scanned all of
+history (about 2.8 s each).
+
+A turn still `pending` or `running` is skipped because it can still gain events.
+Archived events reconstruct before their text is read, the same as they do
+before indexing.
+
+The sweep runs as a sibling task of the embed worker rather than another arm of
+its loop: a first backfill walks tens of thousands of turns, and the worker owes
+each incoming event its color and position fold promptly.
+
+#### Two scopes, because uploading history is not the same act
+
+The sweep distinguishes turns this install **watched happen** from **history
+that predates the feature**, and the two need different permission.
+
+Persisting a vector for a live turn changes what is *kept*, not what is *sent*:
+the embed worker already puts every live event's text through the same gateway
+on every install, which is how vibe colors work when logged out. So live turns
+embed wherever a gateway token exists, which is everywhere — every install
+registers an anonymous device token.
+
+Walking back through pre-existing transcripts is the genuinely new act: a bulk
+upload of prose that has never left the machine, irreversible once sent. That
+scope requires **consent**: a connected account, or an embedding model the
+operator chose explicitly (`Orchestrator::history_consented`), not merely a
+usable token. An install that did neither gets full-text search plus semantic
+coverage of every turn it watched happen — nothing predating it is uploaded. This is also the
+reversible direction: the check can be removed later, but an upload cannot be
+undone.
+
+Consent and correctness are separate questions, and one flag cannot carry both.
+A turn can miss the pass that reaches it: it was still running at the time, it
+could not be read, or its write failed. In Cairn that is ordinary rather than
+exotic, since a node's long turn is routinely outlived by the shorter sub-agent
+turns it spawned. The walks keep such a turn in the open set (or, unreadable,
+behind a deferral marker), and recovering it is not a history upload, so it
+runs without an account. Without consent both walks pass over turns created
+before **this install's participation boundary**, recorded once in
+`embedding_state`; gaining consent restarts the backward walk so it reaches
+them. Gating recovery on the account check instead would strand turns forever
+on exactly the installs the consent split protects, and would bias the corpus
+against long turns, the substantial ones a semantic search most wants to find.
+
+On an install without consent, the pre-boundary turns therefore stay without a
+vector indefinitely. That is the consent gate working, not a backlog: the sweep
+idles beside them.
+
+#### Tombstones mean one thing
+
+A turn that carried no prose is recorded with `dims = 0` — a tombstone saying
+"swept, nothing here" — so it is not reconsidered forever. Because nothing ever
+clears a tombstone, it must never stand in for uncertainty. Two other outcomes
+are therefore distinct:
+
+- A **failed read** aborts the pass. Every turn in it stays pending, rather
+  than a transient error writing a page of tombstones that would silently
+  remove that history from the corpus for good.
+- A **failed embedding call** stops the pass where it is. Each call's vectors
+  are written before the next call is sent, so a failure costs one call (at
+  most 16 turns), never the pass, and the turns not reached stay pending. The
+  sweep then waits until the shared embedding gate opens again (see
+  `docs/embeddings.md`), and while the gate is closed it loads no pages at all.
+- An **archived event whose stored form would not decode** yields no text,
+  which reads the same as having none. That turn is marked `dims = -1` —
+  unsettled, not answered — and retried on the slow cadence once its blobs may
+  have arrived. The sweep tells this apart from a genuine absence by the
+  outcome `reconstruct_events_reporting` names for each event, not by whether
+  the event was archived: the archived shapes a content event takes (`zstd`,
+  and a `gitcoord` write) keep their prose in the compressed remainder, so only
+  `Undecodable` leaves the question open. A turn of cleanly restored tool calls
+  has no prose and is tombstoned; a write `Degraded` by an unresolvable commit
+  lost only its regenerated diff, never its prose.
+
+The deferral has to be a *row*, not a counter. The walks move past every turn
+they read, so an unreadable turn left unmarked would be lost behind the cursor,
+and held in the open set it would be re-read every loop although its blobs
+arrive, if ever, on the timescale of archival restores. The marker hands it to
+the slow retry instead. Both markers are excluded from retrieval by `dims > 0`.
+
+The marker is written once, when a turn is first found unreadable. The retry
+walks deferred turns in turn-id order from a cursor the sweep holds in memory,
+starting over when a page comes back short, so a retry that still cannot read a
+turn writes nothing. A turn that has become readable is embedded over its
+marker, and one that is now certainly empty becomes a tombstone. (An earlier
+version rotated by rewriting every still-unreadable marker on each pass, which
+showed up in usage data as a re-embed of old turns that embedded nothing.) The
+retry pages through `idx_turn_embeddings_deferred`, a partial index holding only
+the markers, so a page costs its own rows.
+
+### The lane cannot judge its own relevance
+
+A dense retriever always returns nearest neighbors, and the geometry of
+"nearest" looks the same whether or not the query has a real answer. Both
+obvious guards were measured against this workspace's real history, and both
+failed:
+
+| Guard | Why it fails |
+|---|---|
+| Absolute similarity floor | A nonsense query's best hit scored 0.308 while genuine matches for a real query scored as low as 0.287. Cosine magnitude tracks the query's own shape, so scores compare within a query and not across queries. |
+| Prominence above the corpus | Normalizing to a z-score fares no better: `asdfjkl qwertyuiop` peaked at +4.75 standard deviations, above most genuine matches for a real query. The distributions are the same shape. |
+
+So there is no threshold to tune, and the judgment moves to where the evidence
+exists. **The semantic lane runs only when the text index found something.**
+With scored disjunction any single token suffices, so a natural-language
+question about work that happened matches *something*, while a nonsense string
+or an identifier that appears nowhere matches nothing. Silence is then the
+honest answer, and it is the answer search already gave. It is also free: no
+query is embedded and no gateway call is made.
+
+## Fusion: reciprocal rank over places
+
+Both lanes produce transcript hits in the SAME shape and go through the SAME
+span merge, so what is fused is two ranked lists of **places**, not of raw hits.
+A semantic hit resolves to its turn's most substantial content event, which
+gives it the event id, excerpt, and coordinates a text hit carries.
+
+The lanes score in incommensurable units — a Tantivy relevance score and a
+cosine similarity — so their values cannot be combined. Their positions can:
+each place takes `1/(60 + position)` from every lane that ranked it, and a place
+both lanes rank highly beats one that only a single lane found. Two spans are
+recognized as the same place when they sit in the same job and their turn ranges
+touch within the same gap that built them; the lanes merge different hits, so
+their spans overlap rather than coincide. A place found by both keeps the text
+lane's row wholesale, because its excerpt is the passage that literally matched.
+
+The lanes are weighted **equally**, which is what reciprocal-rank fusion is for:
+you do not know in advance which retriever is right, so you reward agreement
+instead of picking a favorite. Down-weighting the semantic lane was tried and
+measured, and it buried genuinely on-topic hits beneath text hits that had
+matched only the stopwords "the" and "thing" — which scored disjunction lets
+through by design.
+
+### Degrading to text alone
+
+The semantic lane is additive and never required. It declines — silently and
+totally — when no vectors are stored yet, when embedding is not configured or
+paused by the shared gate, and when the query fails to embed or takes longer
+than 2.5 s to (the facet retries a failing provider inside the call, which a
+background sweep can afford and a person typing cannot). When it returns nothing, the text lane's result is returned
+untouched rather than passed through a degenerate one-list fusion, which is what
+makes the offline case identical to text search rather than merely similar.
+
+## Addressing a result
+
+A result's URI is the whole point, so the coordinates are resolved rather than
+guessed:
+
+- Node segments come from `jobs.uri_segment` (`builder`), never the display
+  `jobs.node_name` (`Builder`). The URI grammar and the app's routes both address
+  the segment.
+- A sub-agent hit is addressed through its **parent** node plus its own task
+  segment: `.../{node}/task/{task}/chat/turn/{n}`.
+- A thread's work has no issue and no execution; it is addressed by the thread's
+  name at the zero node coordinate: `cairn://p/CAIRN/general/chat/turn/3`.
+- A turn is only appended when it resolves. `chat/turn/{n}` is keyed to the job's
+  FIRST session, so a hit in a rotated successor session degrades to the
+  conversation URI rather than linking at a turn that would not open. This is the
+  same rule the transcript digest follows when it omits drill-down links for
+  rotated sessions.
+
+Those coordinates are resolved in bulk rather than per row. A page of hits costs
+a fixed number of queries — one per kind of referent (project keys, issue
+number and title, job navigation, event locations, turn coordinates) — each a
+single `WHERE id IN (…)` keyed by the ids that page collected. An id with no row
+is simply absent from the resulting map, so a hit whose referent has since been
+deleted loses that context instead of failing the search.
+
+## Filters
+
+`kind`, `role` (`assistant`/`user`/`tool` for events, `user`/`agent` for
+comments, `agent`/`operator`/`system` for messages), `issue`, `thread`, `since`,
+`until`, and `in=title` all push down into the Tantivy query as zero-score
+clauses, so filtering never perturbs ranking. `kind=message&role=agent,operator`
+is not a filter the grammar takes (a role is one value); to leave machine
+notices out, filter `role=agent` or `role=operator`.
+
+## Navigation metadata and live agents
+
+Navigation discovery is separate from conversation retrieval. The runner read
+`search_navigation_metadata({query, limit?})` returns issue and thread
+destinations from the database. It has no
+status or recent-issue cutoff. It matches titles, thread stable names, issue
+numbers (including `#number`), and partial canonical paths. Existing Tantivy
+title search supplies forgiving issue-title candidates; authoritative SQL adds
+identifiers and thread metadata without another full-text engine. A thread's
+canonical name is also its display label; its retired prose-title column is
+not restored or searched. The response
+is bounded to 100 rows (50 by default); the query is limited to 512 bytes.
+Exact identifiers/names rank before prefixes and substrings, with update recency
+and project/resource identity breaking ties. SQL substring matching scans
+metadata, not transcript bodies; bounded output is not a constant-work guarantee.
+
+Each metadata row includes `projectId`, `projectKey`, and canonical `uri`.
+Per-lane failures are exposed through `get_navigation_availability`, so partial
+results are not presented as a complete empty answer.
+
+`get_live_agent_census({})` returns compact individual working agents, not owner
+rollups or transcripts. After one compact project-authority lookup,
+one batched census statement starts from nonterminal jobs with active heads,
+open prompts or pending permissions, then walks only those candidates toward
+their addressable ancestors. It includes old executions, thread sessions and
+recursive task descendants without expanding every historical job. Terminal
+jobs are excluded even when stale turns, prompts or permissions remain. It
+shares the node-status head-turn fallback and activity mapping: a pending/running
+head turn is running; an unanswered, unwithdrawn current prompt or pending
+permission is awaiting input. A blocked artifact gate alone is idle. Cards carry job/session identity,
+owner coordinates and exact URI; jobs with no addressable issue/thread home
+are omitted. Deterministic source/project/URI/job ordering does not prioritize
+waiting agents. Clients preserve their opening order while updating entries.
+
+The app's `search_content` command retrieves against authorized project sets
+before Tantivy's result limit, then enriches hits against the database.
+
+`resolve_navigation_passage({uri, projectId?})` resolves supported canonical
+node/task/thread `chat/turn/N` and `chat/run/event` addresses to an event ID
+without loading event bodies. Turn selection is shared with resource reads:
+node turns refer to the primary run session; a task spanning multiple sessions
+has an ambiguous turn address and is refused. Run/event addresses retain their
+exact run ordinal and stored event sequence. Missing coordinates return null;
+unsupported addresses and ambiguous project keys return an explanation.
+Supplying `projectId` disambiguates matching project keys.
+Workflow jobs remain addressable roots even when they have a delegation parent;
+their tasks use the same root predicate as node resolution and census.
+Content hits already carry the representative event ID and need no resolution.
+
+### Carrier authority and measurement
+
+These reads are registered only on the runner-user invoke surface, shared by
+HTTP `/api/invoke` and `/ws`. They inherit that carrier's existing authentication:
+configured servers require a runner-user JWT; no-JWT developer/desktop runners
+deliberately admit ordinary loopback work without resource-scoped filtering.
+An invoke argument such as `projectId` is not a grant. The run-bearer MCP surface
+and grant-scoped resource reads do not expose these commands; no metadata or
+census resource URI was added. This distinction must remain explicit if either
+read is later exposed to a grant-scoped carrier.
+
+The fixture regression `bounded_navigation_and_census_report_real_query_plans_and_fixture_cost`
+uses the actual metadata and census statements for `EXPLAIN QUERY PLAN` and
+prints cold/warm metadata and census elapsed times over 2,002 issues and 2,000
+jobs (20 live). It does not impose a platform-dependent timing threshold or
+substitute fixture timings for live deployment measurements. Index ingestion as
+well as retrieval is scope-aware on the runner-wide path, so a retained private
+copy's outbox cannot replace or delete its owning team's indexed documents.
+
+Post comments retain their comment ID as the hit identity, while bulk enrichment
+resolves their parent post so both post and comment hits navigate to the exact
+`cairn://posts/<post-id>` destination, including workspace-global posts.
+
+A message hit addresses the message itself, `cairn://p/P/messages/N` (its
+`messages.number`), placed in the project its URI read accepts: a channel
+message's channel's project, a direct's first recipient's. Project-channel
+message hits open the project's merged conversation around
+the addressed message (`NavigationContentDetail`); it is not a browsable tab.
+Its canonical query includes those messages alongside thread prose and
+thread-touching messages, scoped to the requested project. The project-message
+branch uses the channel index and applies the same timestamp/ID cursor before
+its own limit; blank messages are excluded before counting the page. Home entry
+IDs retain message IDs, so a search passage can be located without a new payload
+shape or a separate message-only timeline.

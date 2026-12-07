@@ -24,6 +24,7 @@
 //! requested page, while code with no explicit limit retrieves every match
 //! before place merging and rank fusion.
 
+pub mod catalog;
 pub(crate) mod grant;
 pub mod resource;
 mod sql;
@@ -537,7 +538,7 @@ fn candidate_limit(
     limits: ReadLimits,
 ) -> Option<usize> {
     let limit = limit?;
-    if !includes_events(filters) {
+    if !includes_events(filters) && !includes(filters, "artifact") {
         return Some(limit);
     }
     let depth = limit.saturating_mul(SPAN_CANDIDATE_FACTOR);
@@ -569,11 +570,35 @@ fn semantic_applies(filters: &SearchFilters) -> bool {
 }
 
 fn includes_events(filters: &SearchFilters) -> bool {
-    filters.content_types.as_ref().is_none_or(|content_types| {
-        content_types
-            .iter()
-            .any(|content_type| content_type == "event")
-    })
+    includes(filters, "event")
+}
+
+/// Whether hits of the internal content type `content_type` can match.
+fn includes(filters: &SearchFilters, content_type: &str) -> bool {
+    filters
+        .content_types
+        .as_ref()
+        .is_none_or(|content_types| content_types.iter().any(|named| named == content_type))
+}
+
+/// Merge an artifact's versions into one row. Every version is its own
+/// document at the artifact's one URI, so a ranked list would otherwise repeat
+/// the address once per matching version. The best-ranked version's row
+/// stays, counting every version that matched; `results` is best first.
+fn collapse_artifact_versions(results: Vec<SearchResult>) -> Vec<SearchResult> {
+    let mut out: Vec<SearchResult> = Vec::with_capacity(results.len());
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for result in results {
+        if result.content_type == SearchContentType::Artifact {
+            if let Some(&index) = seen.get(&result.uri) {
+                out[index].hit_count += result.hit_count;
+                continue;
+            }
+            seen.insert(result.uri.clone(), out.len());
+        }
+        out.push(result);
+    }
+    out
 }
 
 /// Everything the row builders need to turn index hits into navigable results.
@@ -583,6 +608,7 @@ struct Enrichment {
     job_nav: HashMap<String, JobNav>,
     event_locations: HashMap<String, EventLocation>,
     post_comment_parents: HashMap<String, i64>,
+    message_numbers: HashMap<String, i64>,
 }
 
 impl Enrichment {
@@ -604,6 +630,22 @@ impl Enrichment {
                         .filter(|hit| hit.content_type == SearchContentType::PostComment)
                         .map(|hit| Some(&hit.id)),
                 ),
+            )
+            .await?,
+            message_numbers: load_by_ids(
+                db,
+                &unique(
+                    all()
+                        .filter(|hit| hit.content_type == SearchContentType::Message)
+                        .map(|hit| Some(&hit.id)),
+                ),
+                |placeholders| {
+                    format!(
+                        "SELECT id, number FROM messages \
+                         WHERE id IN ({placeholders}) AND number IS NOT NULL"
+                    )
+                },
+                |row| Ok((row.text(0)?, row.i64(1)?)),
             )
             .await?,
             project_keys: load_project_keys(db, unique(all().map(|hit| Some(&hit.project_id))))
@@ -645,7 +687,7 @@ impl Enrichment {
                 .then(b.created_at.cmp(&a.created_at))
                 .then(a.id.cmp(&b.id))
         });
-        results
+        collapse_artifact_versions(results)
     }
 
     /// Issue number and title context for a hit, as the result rows carry it.
@@ -676,6 +718,14 @@ impl Enrichment {
             SearchContentType::Post => format!("cairn://posts/{}", hit.id),
             SearchContentType::PostComment => {
                 format!("cairn://posts/{}", self.post_comment_parents.get(&hit.id)?)
+            }
+            SearchContentType::Message if self.message_numbers.contains_key(&hit.id) => {
+                cairn_uri::build_message_uri(
+                    project_key
+                        .as_deref()
+                        .expect("non-post project was enriched"),
+                    self.message_numbers[&hit.id] as u64,
+                )
             }
             _ => build_uri(
                 project_key
@@ -1528,6 +1578,27 @@ mod tests {
             turn_start: turns.map(|(start, _)| start),
             turn_end: turns.map(|(_, end)| end),
         }
+    }
+
+    #[test]
+    fn an_artifacts_versions_are_one_row() {
+        let version = |id: &str, rank: f64| SearchResult {
+            content_type: SearchContentType::Artifact,
+            uri: "cairn://p/proj/12/1/builder/artifact".to_string(),
+            ..span(id, "builder", None, rank)
+        };
+        let other = span("turn", "builder", Some((1, 1)), 1.5);
+        let rows = collapse_artifact_versions(vec![
+            version("v2", 3.0),
+            other,
+            version("v1", 2.0),
+            version("v3", 1.0),
+        ]);
+        let shape: Vec<(&str, usize)> = rows
+            .iter()
+            .map(|row| (row.id.as_str(), row.hit_count))
+            .collect();
+        assert_eq!(shape, [("v2", 3), ("turn", 1)]);
     }
 
     #[test]

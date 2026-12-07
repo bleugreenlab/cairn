@@ -717,6 +717,10 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     keep("analytics_rollup_backfill_state", MARKER),
     keep("app_boot_state", MARKER),
     keep("archival_backfill_state", MARKER),
+    keep(
+        "search_backfills",
+        "one cursor row per search backfill a migration seeds; a handful of rows",
+    ),
     keep("archival_progress", "one row per maintenance pass"),
     keep(
         "history_tier",

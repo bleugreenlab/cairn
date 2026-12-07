@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use cairn_common::query::QueryParam;
-use cairn_db::storage::{SearchDocumentMeta, SearchIndexHit};
+use cairn_db::storage::{ArtifactAddress, SearchDocumentMeta, SearchIndex, SearchIndexHit};
 use cairn_db::turso::Value;
 use cairn_uri::{build_project_uri, build_thread_uri, parse_uri, CairnResource, NodeAddress};
 
@@ -44,17 +44,19 @@ const RANKED_KEYS: &[&str] = &[
 ];
 const SQL_KEYS: &[&str] = &["sql", "offset", "limit", "project"];
 
-/// The public kinds, in the order the contract lists them.
-pub(super) const KINDS: &[&str] = &[
-    "issue",
-    "comment",
-    "artifact",
-    "message",
-    "chat_turn",
-    "post",
-    "tenet",
-    "thread_row",
-];
+/// The public kinds, each once, in the order of the content-type enumeration
+/// they come from. The contract's `kind` help (`SEARCH_KIND_VALUES`) is held
+/// to this list by `the_kind_help_lists_every_public_kind`.
+pub(super) fn kinds() -> Vec<&'static str> {
+    let mut kinds = Vec::new();
+    for content_type in SearchContentType::ALL {
+        let kind = content_type.public_kind();
+        if !kinds.contains(&kind) {
+            kinds.push(kind);
+        }
+    }
+    kinds
+}
 
 /// Where one read searches. Every document in scope matches `project_ids`;
 /// a thread or issue scope narrows that by one more term.
@@ -72,15 +74,25 @@ pub(super) struct Scope {
 }
 
 impl Scope {
-    /// The scope as a predicate over `search_documents` aliased `alias`.
+    /// The scope as a predicate over `search_documents` aliased `alias`. A
+    /// thread or issue scope takes a document filed under it as its own or as
+    /// one of its parties' (`search_document_parties`), each half seeking its
+    /// index.
     pub(super) fn sql_predicate(&self, alias: &str) -> String {
         if let Some(thread_id) = &self.thread_id {
-            return format!("{alias}.thread_id = {}", sql_literal(thread_id));
+            let thread = sql_literal(thread_id);
+            return format!(
+                "{alias}.key IN (SELECT key FROM search_documents WHERE thread_id = {thread} \
+                 UNION SELECT key FROM search_document_parties WHERE thread_id = {thread})"
+            );
         }
         if let (Some((_, number)), Some((project_id, _))) = (&self.issue, &self.project) {
+            let project = sql_literal(project_id);
             return format!(
-                "{alias}.project_id = {} AND {alias}.issue = {number}",
-                sql_literal(project_id)
+                "{alias}.key IN (SELECT key FROM search_documents \
+                 WHERE project_id = {project} AND issue = {number} \
+                 UNION SELECT key FROM search_document_parties \
+                 WHERE project_id = {project} AND issue = {number})"
             );
         }
         format!(
@@ -441,11 +453,12 @@ impl FilterArgs {
                         .filter(|kind| !kind.is_empty())
                         .map(str::to_string)
                         .collect();
-                    if let Some(unknown) = kinds.iter().find(|kind| !KINDS.contains(&kind.as_str()))
+                    let known = super::resource::kinds();
+                    if let Some(unknown) = kinds.iter().find(|kind| !known.contains(&kind.as_str()))
                     {
                         return Err(format!(
                             "Unknown kind '{unknown}' in {context}; kinds are {}",
-                            KINDS.join(", ")
+                            known.join(", ")
                         ));
                     }
                     args.kinds = Some(kinds);
@@ -576,7 +589,8 @@ async fn resolve_thread_ref(db: &LocalDb, scope: &Scope, raw: &str) -> Result<St
     thread_by_name(db, project_id, key, raw).await
 }
 
-/// One rendered hit: a document, or a stretch of one conversation's turns.
+/// One rendered hit: a document, a stretch of one conversation's turns, or
+/// an artifact across its versions.
 struct Place {
     uri: String,
     kind: String,
@@ -586,6 +600,9 @@ struct Place {
     matches: usize,
     snippet: String,
     rank: f64,
+    /// When the best match is in an artifact version older than its current
+    /// one: that version's time.
+    earlier_version: Option<i64>,
 }
 
 struct Member<'a> {
@@ -605,7 +622,26 @@ impl Place {
             matches: 1,
             snippet: member.hit.snippet.clone(),
             rank: member.hit.rank,
+            earlier_version: None,
         }
+    }
+
+    /// One artifact's matching versions as one place: the best-ranked
+    /// version's excerpt and rank, every version's match counted, and the
+    /// current version's time, labelled with the matched version's when that
+    /// one is older. `newest` is the newest version's time at the URI.
+    fn versions(members: &[&Member<'_>], newest: Option<i64>) -> Option<Self> {
+        let best = members
+            .iter()
+            .max_by(|a, b| a.hit.rank.total_cmp(&b.hit.rank))?;
+        let mut place = Self::of(best);
+        place.matches = members.len();
+        let newest = newest
+            .into_iter()
+            .chain(members.iter().map(|member| member.hit.created_at))
+            .max();
+        (place.created_at, place.earlier_version) = version_time(best.hit.created_at, newest);
+        Some(place)
     }
 
     /// A stretch of one conversation: the peak hit's place and excerpt, the
@@ -630,16 +666,28 @@ impl Place {
     }
 }
 
+/// An artifact hit's time and provenance, the one rule both read paths use:
+/// the current version's time, and the matched version's when it is older.
+fn version_time(matched: i64, newest: Option<i64>) -> (i64, Option<i64>) {
+    let current = newest.map_or(matched, |newest| newest.max(matched));
+    (current, (matched < current).then_some(matched))
+}
+
 /// Index hits as places: one per document, except that a conversation's
-/// adjacent turns merge into one stretch. A hit whose metadata row is missing
-/// (not yet drained) or whose project is gone has no address and is dropped.
+/// adjacent turns merge into one stretch and an artifact's versions (each its
+/// own document, all sharing its URI) merge into one hit. A hit whose metadata
+/// row is missing (not yet drained) or whose project is gone has no address
+/// and is dropped. `newest_versions` maps an artifact to its newest version's
+/// time.
 fn places(
     hits: Vec<SearchIndexHit>,
     rows: &HashMap<String, SearchDocumentMeta>,
     names: &Names,
+    newest_versions: &HashMap<ArtifactAddress, i64>,
 ) -> Vec<Place> {
     let mut out = Vec::new();
     let mut conversations: HashMap<String, Vec<Member<'_>>> = HashMap::new();
+    let mut artifacts: HashMap<String, Vec<Member<'_>>> = HashMap::new();
     for hit in hits {
         let Some(row) = rows.get(&hit.key) else {
             continue;
@@ -648,7 +696,12 @@ fn places(
             continue;
         };
         let member = Member { hit, row, uri };
-        if row.kind == "chat_turn" {
+        if row.kind == "artifact" {
+            artifacts
+                .entry(member.uri.clone())
+                .or_default()
+                .push(member);
+        } else if row.kind == "chat_turn" {
             // A turned hit merges within its job; a turnless one is its whole
             // conversation, which its URI names.
             let conversation = match (&row.job_id, row.turn) {
@@ -659,6 +712,14 @@ fn places(
         } else {
             out.push(Place::of(&member));
         }
+    }
+    for members in artifacts.into_values() {
+        let newest = members.first().and_then(|member| {
+            newest_versions
+                .get(&ArtifactAddress::of(member.row))
+                .copied()
+        });
+        out.extend(Place::versions(&members.iter().collect::<Vec<_>>(), newest));
     }
     for (conversation, mut members) in conversations {
         if conversation.starts_with("uri:") {
@@ -685,11 +746,18 @@ fn places(
     out
 }
 
-fn semantic_place(result: SearchResult) -> Place {
+/// A fused result as a place. An artifact row is its best-ranked matching
+/// version (`collapse_artifact_versions`); `newest` is that artifact's newest
+/// version's time, so it carries the same provenance as a text-lane place.
+fn semantic_place(result: SearchResult, newest: Option<i64>) -> Place {
+    let (created_at, earlier_version) = match result.content_type {
+        SearchContentType::Artifact => version_time(result.created_at, newest),
+        _ => (result.created_at, None),
+    };
     Place {
         uri: result.uri,
         kind: result.content_type.public_kind().to_string(),
-        created_at: result.created_at,
+        created_at,
         role: String::new(),
         turns: result
             .turn_start
@@ -698,7 +766,106 @@ fn semantic_place(result: SearchResult) -> Place {
         matches: result.hit_count,
         snippet: result.snippet,
         rank: result.rank,
+        earlier_version,
     }
+}
+
+/// The newest version's time of each artifact `keys` names, by source key.
+async fn newest_by_key(
+    index: &SearchIndex,
+    rows: &HashMap<String, SearchDocumentMeta>,
+) -> Result<HashMap<String, i64>, String> {
+    let artifacts: Vec<ArtifactAddress> = rows
+        .values()
+        .filter(|row| row.kind == "artifact")
+        .map(ArtifactAddress::of)
+        .collect();
+    let newest = index
+        .newest_artifact_versions(&artifacts)
+        .await
+        .map_err(|error| format!("Search metadata lookup failed: {error}"))?;
+    Ok(rows
+        .iter()
+        .filter_map(|(key, row)| {
+            (row.kind == "artifact")
+                .then(|| {
+                    newest
+                        .get(&ArtifactAddress::of(row))
+                        .map(|time| (key.clone(), *time))
+                })
+                .flatten()
+        })
+        .collect())
+}
+
+/// The text lane's places for a search whose `filters.limit` is set.
+async fn text_places(
+    db: &LocalDb,
+    index: &SearchIndex,
+    query: &str,
+    filters: SearchFilters,
+    projects: &[String],
+) -> Result<Vec<Place>, String> {
+    let hits = index
+        .search_in_projects(query, Some(filters), projects)
+        .map_err(|error| format!("Search failed: {error}"))?;
+    let keys: Vec<String> = hits.iter().map(|hit| hit.key.clone()).collect();
+    let rows = index
+        .document_metadata(&keys)
+        .await
+        .map_err(|error| format!("Search metadata lookup failed: {error}"))?;
+    let artifacts: Vec<ArtifactAddress> = rows
+        .values()
+        .filter(|row| row.kind == "artifact")
+        .map(ArtifactAddress::of)
+        .collect();
+    let newest_versions = index
+        .newest_artifact_versions(&artifacts)
+        .await
+        .map_err(|error| format!("Search metadata lookup failed: {error}"))?;
+    let names = Names::load(db).await?;
+    Ok(places(hits, &rows, &names, &newest_versions))
+}
+
+/// The fused lanes' places (the text lane alone when `lane` is `None` or
+/// cannot answer), with each artifact's provenance as `text_places` gives it.
+async fn fused_places(
+    db: &LocalDb,
+    index: &SearchIndex,
+    query: &str,
+    filters: SearchFilters,
+    limits: ReadLimits,
+    lane: Option<SemanticLane<'_>>,
+    projects: &[String],
+) -> Result<Vec<Place>, String> {
+    let results = super::search_content_scoped(
+        db,
+        index,
+        query,
+        Some(filters),
+        limits,
+        lane,
+        Some(projects),
+    )
+    .await?;
+    let keys: Vec<String> = results
+        .iter()
+        .filter(|result| result.content_type == SearchContentType::Artifact)
+        .map(|result| cairn_db::storage::source_key(&result.content_type, &result.id))
+        .collect();
+    let rows = index
+        .document_metadata(&keys)
+        .await
+        .map_err(|error| format!("Search metadata lookup failed: {error}"))?;
+    let newest = newest_by_key(index, &rows).await?;
+    Ok(results
+        .into_iter()
+        .map(|result| {
+            let key = cairn_db::storage::source_key(&result.content_type, &result.id);
+            let newest = newest.get(&key).copied();
+            semantic_place(result, newest)
+        })
+        .collect())
 }
 
 async fn ranked(
@@ -739,33 +906,24 @@ async fn ranked(
     let places = if semantic {
         filters.limit = wanted;
         let embedder = orch.embedder();
-        let results = super::search_content_scoped(
+        let lane = SemanticLane {
+            search: orch.semantic_search(),
+            embedder: embedder.as_ref(),
+            vectors: db,
+        };
+        fused_places(
             db,
             index,
             query,
-            Some(filters),
+            filters,
             limits,
-            Some(SemanticLane {
-                search: orch.semantic_search(),
-                embedder: embedder.as_ref(),
-                vectors: db,
-            }),
-            Some(&scope.project_ids),
+            Some(lane),
+            &scope.project_ids,
         )
-        .await?;
-        results.into_iter().map(semantic_place).collect()
+        .await?
     } else {
         filters.limit = candidate_limit(&filters, wanted, limits);
-        let hits = index
-            .search_in_projects(query, Some(filters), &scope.project_ids)
-            .map_err(|error| format!("Search failed: {error}"))?;
-        let keys: Vec<String> = hits.iter().map(|hit| hit.key.clone()).collect();
-        let rows = index
-            .document_metadata(&keys)
-            .await
-            .map_err(|error| format!("Search metadata lookup failed: {error}"))?;
-        let names = Names::load(db).await?;
-        places(hits, &rows, &names)
+        text_places(db, index, query, filters, &scope.project_ids).await?
     };
     let end = limit
         .map_or(places.len(), |limit| offset.saturating_add(limit))
@@ -809,6 +967,12 @@ fn render_places(
     for (index, place) in places.iter().enumerate() {
         let index = offset + index;
         let mut facets = vec![place.kind.clone(), format_time(place.created_at)];
+        if let Some(matched) = place.earlier_version {
+            facets.push(format!(
+                "matched an earlier version, {}",
+                format_time(matched)
+            ));
+        }
         if !place.role.is_empty() {
             facets.push(place.role.clone());
         }
@@ -842,14 +1006,10 @@ fn render_places(
     (out, unit_ends)
 }
 
-/// Host-local, zone-labelled time for a timestamp in seconds or milliseconds.
+/// Host-local, zone-labelled time for a document's `created_at`, which the
+/// index stores in epoch seconds for every kind.
 pub(super) fn format_time(created_at: i64) -> String {
-    let seconds = if created_at > 1_000_000_000_000 {
-        created_at / 1000
-    } else {
-        created_at
-    };
-    crate::clock::stamp(seconds).unwrap_or_else(|| created_at.to_string())
+    crate::clock::stamp(created_at).unwrap_or_else(|| created_at.to_string())
 }
 
 /// Redacts registered secrets from text search renders: every excerpt, body
@@ -876,6 +1036,174 @@ impl Scrubber {
 #[cfg(test)]
 mod local_time_tests {
     use super::*;
+
+    /// Three stored versions of one plan, the newest at 30.
+    fn versions(hits: &[(&str, f64, i64)]) -> String {
+        let row = |key: &str, created_at: i64| SearchDocumentMeta {
+            key: key.to_string(),
+            kind: "artifact".to_string(),
+            project_id: "p".to_string(),
+            issue: Some(7),
+            thread_id: None,
+            job_id: Some("job".to_string()),
+            node: Some("1/builder".to_string()),
+            turn: None,
+            role: String::new(),
+            title: "plan".to_string(),
+            uri_base: "project".to_string(),
+            uri_tail: "/7/1/builder/artifact".to_string(),
+            created_at,
+            parties: Vec::new(),
+        };
+        let rows: HashMap<String, SearchDocumentMeta> = [("v1", 10), ("v2", 20), ("v3", 30)]
+            .into_iter()
+            .map(|(id, time)| (format!("event:{id}"), row(&format!("event:{id}"), time)))
+            .collect();
+        let hits = hits
+            .iter()
+            .map(|(id, rank, time)| {
+                SearchIndexHit::transcript(
+                    id.to_string(),
+                    "p".to_string(),
+                    None,
+                    None,
+                    "plan".to_string(),
+                    format!("excerpt of {id}"),
+                    *rank,
+                    *time,
+                )
+            })
+            .collect();
+        let names = Names {
+            projects: HashMap::from([("p".to_string(), "proj".to_string())]),
+            threads: HashMap::new(),
+        };
+        let newest = HashMap::from([(
+            ArtifactAddress {
+                project_id: "p".to_string(),
+                thread_id: None,
+                uri_base: "project".to_string(),
+                uri_tail: "/7/1/builder/artifact".to_string(),
+            },
+            30,
+        )]);
+        let places = places(hits, &rows, &names, &newest);
+        let scope = Scope {
+            label: "project proj".to_string(),
+            project_ids: vec!["p".to_string()],
+            project: None,
+            thread_id: None,
+            issue: None,
+        };
+        render_places("plan", &scope, &places, 0, false, Instant::now()).0
+    }
+
+    #[test]
+    fn an_artifact_is_one_hit_across_its_versions() {
+        let all = versions(&[("v1", 1.0, 10), ("v2", 3.0, 20), ("v3", 2.0, 30)]);
+        assert_eq!(
+            all.matches("cairn://p/proj/7/1/builder/artifact").count(),
+            1
+        );
+        assert!(all.contains("(3 matches)"), "{all}");
+        assert!(all.contains("excerpt of v2"), "{all}");
+        assert!(all.contains("matched an earlier version"), "{all}");
+
+        let first_only = versions(&[("v1", 1.0, 10)]);
+        assert!(first_only.contains("1 hit "), "{first_only}");
+        assert!(
+            first_only.contains(&format!("matched an earlier version, {}", format_time(10))),
+            "{first_only}"
+        );
+
+        let current = versions(&[("v3", 2.0, 30), ("v1", 1.0, 10)]);
+        assert!(!current.contains("earlier version"), "{current}");
+    }
+
+    /// Project A's issue 7 and project B's issue 7 store one relative URI for
+    /// their builders' artifacts, as do two threads of A. Each artifact's
+    /// provenance is its own, on the text path and the fused path alike.
+    #[tokio::test]
+    async fn artifact_provenance_is_per_artifact_on_both_read_paths() {
+        let db = crate::storage::migrated_test_db("search-artifact-versions.db").await;
+        db.execute_script(
+            "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES ('w', 'W', 1, 1);
+             INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+               VALUES ('pa', 'w', 'A', 'a', '/tmp/a', 1, 1), ('pb', 'w', 'B', 'b', '/tmp/b', 1, 1);
+             INSERT INTO issues(id, project_id, number, title, created_at, updated_at)
+               VALUES ('issue-a', 'pa', 7, 'A seven', 1, 1), ('issue-b', 'pb', 7, 'B seven', 1, 1);
+             INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq)
+               VALUES ('exec-a', 'r', 'issue-a', 'pa', 'running', 1, 1),
+                      ('exec-b', 'r', 'issue-b', 'pb', 'running', 1, 1);
+             INSERT INTO jobs(id, execution_id, issue_id, project_id, status, node_name, uri_segment,
+                              created_at, updated_at)
+               VALUES ('job-a', 'exec-a', 'issue-a', 'pa', 'running', 'Builder', 'builder', 1, 1),
+                      ('job-b', 'exec-b', 'issue-b', 'pb', 'running', 'Builder', 'builder', 1, 1);
+             INSERT INTO threads(id, project_id, name, created_at, updated_at)
+               VALUES ('th-x', 'pa', 'xray', 1, 1), ('th-y', 'pa', 'yank', 1, 1);
+             INSERT INTO jobs(id, project_id, status, thread_id, created_at, updated_at)
+               VALUES ('job-x', 'pa', 'running', 'th-x', 1, 1),
+                      ('job-y', 'pa', 'running', 'th-y', 1, 1);
+             INSERT INTO artifacts(id, job_id, artifact_type, data, created_at, updated_at)
+               VALUES ('a-1', 'job-a', 'plan', '{\"content\":\"oldword quill\"}', 100, 100),
+                      ('a-2', 'job-a', 'plan', '{\"content\":\"quill\"}', 150, 150),
+                      ('b-1', 'job-b', 'plan', '{\"content\":\"quill elsewhere\"}', 200, 200),
+                      ('x-1', 'job-x', 'plan', '{\"content\":\"kestrel\"}', 100, 100),
+                      ('y-1', 'job-y', 'plan', '{\"content\":\"unrelated\"}', 400, 400);",
+        )
+        .await
+        .unwrap();
+        let index_dir = tempfile::tempdir().unwrap();
+        let index = SearchIndex::open_or_create(index_dir.path()).unwrap();
+        index.rebuild(&db).await.unwrap();
+        let projects = vec!["pa".to_string()];
+        let filters = || SearchFilters {
+            content_types: Some(vec!["artifact".to_string()]),
+            limit: Some(10),
+            ..Default::default()
+        };
+        let shape = |places: Vec<Place>| -> Vec<(i64, Option<i64>, usize)> {
+            places
+                .into_iter()
+                .map(|place| (place.created_at, place.earlier_version, place.matches))
+                .collect()
+        };
+        for (query, expected) in [
+            // B's newer artifact at the same relative URI does not count.
+            ("quill", vec![(150, None, 2)]),
+            // Only A's first version matches: labelled with A's own current.
+            ("oldword", vec![(150, Some(100), 1)]),
+            // Thread Y's newer artifact at the same relative URI does not count.
+            ("kestrel", vec![(100, None, 1)]),
+        ] {
+            let text = text_places(&db, &index, query, filters(), &projects)
+                .await
+                .unwrap();
+            let fused = fused_places(
+                &db,
+                &index,
+                query,
+                filters(),
+                ReadLimits::Whole,
+                None,
+                &projects,
+            )
+            .await
+            .unwrap();
+            assert_eq!(text.len(), 1, "{query}: one place");
+            assert_eq!(text[0].uri, fused[0].uri, "{query}");
+            assert_eq!(shape(text), expected, "{query}: text path");
+            assert_eq!(shape(fused), expected, "{query}: fused path");
+        }
+    }
+
+    #[test]
+    fn the_kind_help_lists_every_public_kind() {
+        assert_eq!(
+            cairn_common::contract::SEARCH_KIND_VALUES,
+            format!("comma list of {}", kinds().join(", "))
+        );
+    }
 
     #[test]
     fn search_bounds_use_the_same_local_day_as_chat() {

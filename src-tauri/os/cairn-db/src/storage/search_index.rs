@@ -22,10 +22,15 @@ use tantivy::{DocAddress, Index, IndexReader, IndexWriter, ReloadPolicy, Term};
 
 use super::{DbError, DbResult, LocalDb, MigrationRunner, RowExt};
 
+pub mod backfill;
+#[cfg(test)]
+mod coverage_tests;
 mod documents;
 
+pub use documents::{
+    ArtifactAddress, SearchDocumentMeta, SEARCH_MIGRATIONS, SEARCH_SCHEMA_VERSION,
+};
 use documents::{Locator, MetaChange};
-pub use documents::{SearchDocumentMeta, SEARCH_MIGRATIONS, SEARCH_SCHEMA_VERSION};
 
 /// Pending outbox entries one drain applies: one index commit and one
 /// metadata transaction per batch, however long the queue.
@@ -72,6 +77,10 @@ pub struct SearchIndexHit {
     pub job_id: Option<String>,
     /// The thread the document belongs to (see [`ThreadOwners`]).
     pub thread_id: Option<String>,
+    /// Every issue and thread the document is filed under: its own, then a
+    /// message's parties'. The `issue_id`/`thread_id` filters match any.
+    issue_ids: Vec<String>,
+    thread_ids: Vec<String>,
     /// Author-role facet (see `SearchFilters::role`); empty when not applicable.
     role: String,
     pub title: String,
@@ -104,9 +113,11 @@ impl SearchIndexHit {
             id,
             content_type: SearchContentType::Event,
             project_id,
+            issue_ids: issue_id.iter().cloned().collect(),
             issue_id,
             job_id,
             thread_id: None,
+            thread_ids: Vec::new(),
             role: String::new(),
             title,
             snippet,
@@ -133,6 +144,80 @@ struct SearchDocument {
     /// place it without reading the event (or its pack) again.
     turn_id: Option<String>,
     session_id: Option<String>,
+    /// A message's parties (its sender's and every recipient's thread and
+    /// issue), indexed beside the document's own thread and issue so a scoped
+    /// search from any party finds it. Empty for every other kind.
+    party_threads: Vec<String>,
+    party_issues: Vec<String>,
+    /// A direct's recipient jobs in position order, which the locator renders
+    /// into its title. Not stored in the index.
+    recipient_jobs: Vec<String>,
+}
+
+impl SearchDocument {
+    fn push_party_thread(&mut self, thread_id: String) {
+        if self.thread_id.as_ref() != Some(&thread_id) && !self.party_threads.contains(&thread_id) {
+            self.party_threads.push(thread_id);
+        }
+    }
+
+    fn push_party_issue(&mut self, issue_id: String) {
+        if self.issue_id.as_ref() != Some(&issue_id) && !self.party_issues.contains(&issue_id) {
+            self.party_issues.push(issue_id);
+        }
+    }
+}
+
+/// Raw timestamps at or above this are milliseconds: as seconds it would be
+/// the year 5138, and as milliseconds it is March 1973.
+const MILLISECONDS_FLOOR: i64 = 100_000_000_000;
+
+/// How far past now a document's time may be once normalized.
+const MAX_FUTURE_SECS: i64 = 30 * 365 * 24 * 60 * 60;
+
+/// A timestamp in epoch seconds, whichever unit its writer used. Every
+/// document's `created_at` passes through here at ingest, so the index and
+/// the metadata file hold one unit and `since=`/`until=` compare like with
+/// like. Thread tables in particular are written by agent SQL, which stamps
+/// whatever it likes.
+pub fn epoch_seconds(raw: i64) -> i64 {
+    if raw >= MILLISECONDS_FLOOR {
+        raw / 1000
+    } else {
+        raw
+    }
+}
+
+/// A document whose time, normalized, still lies implausibly far ahead (a
+/// microsecond stamp, or garbage). It is refused rather than written: it
+/// would pass every `since=` and fail every `until=`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FutureTimestamp {
+    pub key: String,
+    pub created_at: i64,
+}
+
+impl std::fmt::Display for FutureTimestamp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "search document {} is dated {} (epoch seconds), more than 30 years ahead; not indexed",
+            self.key, self.created_at
+        )
+    }
+}
+
+impl std::error::Error for FutureTimestamp {}
+
+/// Refuse a document dated past `now` plus [`MAX_FUTURE_SECS`].
+fn admit_time(document: &SearchDocument, now: i64) -> Result<(), FutureTimestamp> {
+    if document.created_at > now.saturating_add(MAX_FUTURE_SECS) {
+        return Err(FutureTimestamp {
+            key: source_key(&document.content_type, &document.source_id),
+            created_at: document.created_at,
+        });
+    }
+    Ok(())
 }
 
 /// Ranked keys from [`SearchIndex::search_keys`].
@@ -439,12 +524,26 @@ impl SearchIndex {
         documents::rows_by_key(&*self.metadata_db().await?, keys).await
     }
 
+    /// The newest stored version's time of each artifact. Every version is
+    /// its own document; this is what a hit on an older one is compared
+    /// against.
+    pub async fn newest_artifact_versions(
+        &self,
+        artifacts: &[ArtifactAddress],
+    ) -> DbResult<HashMap<ArtifactAddress, i64>> {
+        if artifacts.is_empty() {
+            return Ok(HashMap::new());
+        }
+        documents::newest_artifact_versions(&*self.metadata_db().await?, artifacts).await
+    }
+
     pub async fn rebuild(&self, db: &LocalDb) -> DbResult<usize> {
         let metadata = self.metadata_db().await?;
         let _operation = self.operation_gate.lock().await;
         let part = self.rebuild_part(db).await?;
         let (indexed_count, mut pending) = self.write_rebuild(&metadata, vec![part]).await?;
         mark_applied(db, &pending.pop().unwrap_or_default()).await?;
+        backfill::complete_all(db).await?;
         self.needs_rebuild.store(false, Ordering::SeqCst);
         Ok(indexed_count)
     }
@@ -468,6 +567,7 @@ impl SearchIndex {
         // rebuild commits.
         for (db, outbox_ids) in dbs.iter().zip(pending) {
             mark_applied(db, &outbox_ids).await?;
+            backfill::complete_all(db).await?;
         }
         self.needs_rebuild.store(false, Ordering::SeqCst);
         Ok(indexed_count)
@@ -506,13 +606,18 @@ impl SearchIndex {
         let mut indexed_count = 0;
         let mut rows = Vec::new();
         let mut pending = Vec::with_capacity(parts.len());
+        let now = chrono::Utc::now().timestamp();
         self.with_writer(|writer| {
             writer.delete_all_documents()?;
             for part in parts {
-                indexed_count += part.documents.len();
                 // Consumed one by one, so each body is handed to the writer
                 // and dropped while the metadata rows accumulate.
                 for mut document in part.documents {
+                    if let Err(refused) = admit_time(&document, now) {
+                        log::warn!("search: {refused}");
+                        continue;
+                    }
+                    indexed_count += 1;
                     rows.extend(part.locator.locate(&mut document));
                     writer.add_document(self.tantivy_document(document))?;
                 }
@@ -741,6 +846,7 @@ impl SearchIndex {
         let retags = issue_subtree_threads(db, retagged_issues).await?;
 
         let mut changes = Vec::with_capacity(actions.len());
+        let now = chrono::Utc::now().timestamp();
         self.with_writer(|writer| {
             for action in actions {
                 match action {
@@ -756,6 +862,11 @@ impl SearchIndex {
                         owners.tag(&mut document);
                         let key = source_key(&document.content_type, &document.source_id);
                         writer.delete_term(Term::from_field_text(self.fields.source_key, &key));
+                        if let Err(refused) = admit_time(&document, now) {
+                            log::warn!("search: {refused}");
+                            changes.push(MetaChange::Delete(key));
+                            continue;
+                        }
                         changes.push(match locator.locate(&mut document) {
                             Some(meta) => MetaChange::Upsert(Box::new(meta)),
                             None => MetaChange::Delete(key),
@@ -884,6 +995,12 @@ impl SearchIndex {
             for address in searcher.search(query.as_ref(), &DocSetCollector)? {
                 let mut document =
                     self.stored_document(&searcher.doc::<TantivyDocument>(address)?)?;
+                // A message filed under the issue only as a party keeps its
+                // own thread; its party thread refreshes when it is next
+                // indexed.
+                if document.issue_id.as_ref() != Some(issue_id) {
+                    continue;
+                }
                 if document.thread_id != *thread_id {
                     document.thread_id = thread_id.clone();
                     retagged.push(document);
@@ -1440,12 +1557,21 @@ impl SearchIndex {
         doc.add_text(self.fields.source_id, document.source_id);
         doc.add_text(self.fields.content_type, document.content_type.to_string());
         doc.add_text(self.fields.project_id, document.project_id);
+        // The document's own issue and thread are each field's first value
+        // (empty when absent), and a message's parties follow: the fields are
+        // multi-valued, so a term filter matches any of them.
         doc.add_text(self.fields.issue_id, document.issue_id.unwrap_or_default());
+        for issue_id in document.party_issues {
+            doc.add_text(self.fields.issue_id, issue_id);
+        }
         doc.add_text(self.fields.job_id, document.job_id.unwrap_or_default());
         doc.add_text(
             self.fields.thread_id,
             document.thread_id.unwrap_or_default(),
         );
+        for thread_id in document.party_threads {
+            doc.add_text(self.fields.thread_id, thread_id);
+        }
         doc.add_text(self.fields.role, document.role);
         doc.add_text(self.fields.title, document.title);
         doc.add_text(self.fields.body, document.body);
@@ -1471,6 +1597,9 @@ impl SearchIndex {
             created_at: doc_i64(doc, self.fields.created_at)?,
             turn_id: None,
             session_id: None,
+            party_threads: doc_texts(doc, self.fields.thread_id).skip(1).collect(),
+            party_issues: doc_texts(doc, self.fields.issue_id).skip(1).collect(),
+            recipient_jobs: Vec::new(),
         })
     }
 
@@ -1493,6 +1622,12 @@ impl SearchIndex {
             issue_id: empty_to_none(doc_text(doc, self.fields.issue_id)?),
             job_id: empty_to_none(doc_text(doc, self.fields.job_id)?),
             thread_id: empty_to_none(doc_text(doc, self.fields.thread_id)?),
+            issue_ids: doc_texts(doc, self.fields.issue_id)
+                .filter(|value| !value.is_empty())
+                .collect(),
+            thread_ids: doc_texts(doc, self.fields.thread_id)
+                .filter(|value| !value.is_empty())
+                .collect(),
             role: doc_text(doc, self.fields.role)?,
             title: doc_text(doc, self.fields.title)?,
             snippet: snippet_text(snippet_generator, doc, &body),
@@ -1540,13 +1675,156 @@ fn search_fields(schema: &Schema) -> DbResult<SearchFields> {
     })
 }
 
+// Each source's SELECT, shared by the single-row drain (`source_query`) and the
+// rebuild (`rebuild_source_queries`) so the two cannot drift. Columns: 0 id,
+// 1 content type, 2 project, 3 issue, 4 job, 5 title, 6 body, 7 created_at;
+// events add 8 turn and 9 session; messages add 10 role, 11 thread, 12 the
+// recipient parties and 13 the sender party (`message_parties`).
+
+/// An issue's body is its description and a `labels:` line.
+macro_rules! issues_select {
+    () => {
+        "SELECT i.id, 'issue', i.project_id, i.id, NULL, i.title,
+                COALESCE(i.description, '') || COALESCE(char(10) || 'labels: ' || (
+                    SELECT group_concat(l.name, ', ')
+                      FROM issue_labels il JOIN labels l ON l.id = il.label_id
+                     WHERE il.issue_id = i.id), ''),
+                i.created_at
+         FROM issues i"
+    };
+}
+
+macro_rules! comments_select {
+    () => {
+        "SELECT c.id, 'comment', i.project_id, c.issue_id, NULL,
+                CASE WHEN c.source = 'user' THEN 'User Comment' ELSE 'Agent Comment' END,
+                c.content,
+                c.created_at
+         FROM comments c
+         JOIN issues i ON i.id = c.issue_id"
+    };
+}
+
+/// An artifact's body is its `content`; else, for the `{title, body}` shape
+/// (PR bodies, reports, implementation and verification records), the title
+/// and body together; else its `summary`; else its title alone.
+macro_rules! artifacts_select {
+    () => {
+        "SELECT a.id, 'artifact', j.project_id, j.issue_id, a.job_id, a.artifact_type,
+                COALESCE(
+                    json_extract(a.data, '$.content'),
+                    CASE WHEN json_extract(a.data, '$.body') IS NOT NULL THEN
+                        COALESCE(json_extract(a.data, '$.title') || char(10), '')
+                            || json_extract(a.data, '$.body')
+                    END,
+                    json_extract(a.data, '$.summary'),
+                    json_extract(a.data, '$.title'),
+                    ''
+                ),
+                a.created_at
+         FROM artifacts a
+         JOIN jobs j ON j.id = a.job_id
+         WHERE a.job_id IS NOT NULL"
+    };
+}
+
+/// A tenet's body is its statement and rationale, then its verdict and the
+/// verdict comment once answered.
+macro_rules! tenets_select {
+    () => {
+        "SELECT t.id, 'tenet', t.project_id, NULL, NULL, t.statement,
+                t.statement || char(10) || char(10) || COALESCE(t.rationale, '')
+                    || COALESCE(char(10) || char(10) || 'verdict: ' || t.verdict, '')
+                    || COALESCE(char(10) || 'comment: ' || t.comment, ''),
+                t.created_at
+         FROM tenets t"
+    };
+}
+
+/// A message, placed by the rule its URI's read applies (`message_in_project`
+/// in cairn-resources): a channel message in the project its channel names
+/// (`KEY` for a project board, `KEY/NUMBER` for an issue, a thread's id); a
+/// direct in the project of its first recipient job. A direct also takes that
+/// recipient's issue and thread. The role is `system` for a machine sender,
+/// `operator` for the operator (in-app as `operator`, through a channel as
+/// `operator via ...`, on a thread's opening as `external`), else `agent`.
+macro_rules! messages_select {
+    () => {
+        "SELECT m.id, 'message',
+                CASE m.channel_type
+                    WHEN 'project' THEN (
+                        SELECT p.id FROM projects p WHERE lower(p.key) = lower(m.channel_id))
+                    WHEN 'issue' THEN (
+                        SELECT p.id FROM projects p
+                         WHERE lower(p.key) = lower(substr(m.channel_id, 1, instr(m.channel_id, '/') - 1)))
+                    WHEN 'thread' THEN (SELECT t.project_id FROM threads t WHERE t.id = m.channel_id)
+                    ELSE (
+                        SELECT COALESCE(ri.project_id, rj.project_id)
+                          FROM message_recipients r
+                          JOIN jobs rj ON rj.id = r.recipient_job_id
+                          LEFT JOIN issues ri ON ri.id = rj.issue_id
+                         WHERE r.message_id = m.id
+                         ORDER BY r.position LIMIT 1)
+                END,
+                CASE m.channel_type
+                    WHEN 'issue' THEN (
+                        SELECT i.id FROM issues i JOIN projects p ON p.id = i.project_id
+                         WHERE lower(p.key) = lower(substr(m.channel_id, 1, instr(m.channel_id, '/') - 1))
+                           AND i.number = CAST(substr(m.channel_id, instr(m.channel_id, '/') + 1) AS INTEGER))
+                    WHEN 'direct' THEN (
+                        SELECT COALESCE(rj.issue_id, rp.issue_id)
+                          FROM message_recipients r
+                          JOIN jobs rj ON rj.id = r.recipient_job_id
+                          LEFT JOIN jobs rp ON rp.id = rj.parent_job_id
+                         WHERE r.message_id = m.id
+                         ORDER BY r.position LIMIT 1)
+                END,
+                NULL,
+                m.sender_name,
+                m.content,
+                m.created_at,
+                NULL,
+                NULL,
+                CASE
+                    WHEN m.sender_name IN ('system', 'main cadence', 'default-branch watch')
+                      OR m.sender_name LIKE 'route:%'
+                      OR m.sender_name LIKE '%/camps/%' THEN 'system'
+                    WHEN m.sender_name IN ('operator', 'external')
+                      OR m.sender_name LIKE 'operator via %' THEN 'operator'
+                    ELSE 'agent'
+                END,
+                CASE m.channel_type
+                    WHEN 'thread' THEN m.channel_id
+                    WHEN 'direct' THEN (
+                        SELECT COALESCE(rj.thread_id, rp.thread_id)
+                          FROM message_recipients r
+                          JOIN jobs rj ON rj.id = r.recipient_job_id
+                          LEFT JOIN jobs rp ON rp.id = rj.parent_job_id
+                         WHERE r.message_id = m.id
+                         ORDER BY r.position LIMIT 1)
+                END,
+                (SELECT group_concat(
+                            r.position || char(31) || COALESCE(rj.id, '') || char(31)
+                              || COALESCE(rj.thread_id, rp.thread_id, '') || char(31)
+                              || COALESCE(rj.issue_id, rp.issue_id, ''),
+                            char(30))
+                   FROM message_recipients r
+                   LEFT JOIN jobs rj ON rj.id = r.recipient_job_id
+                   LEFT JOIN jobs rp ON rp.id = rj.parent_job_id
+                  WHERE r.message_id = m.id),
+                (SELECT COALESCE(sj.id, '') || char(31) || COALESCE(sj.thread_id, sp.thread_id, '')
+                          || char(31) || COALESCE(sj.issue_id, sp.issue_id, '')
+                   FROM runs s
+                   JOIN jobs sj ON sj.id = s.job_id
+                   LEFT JOIN jobs sp ON sp.id = sj.parent_job_id
+                  WHERE s.id = m.sender_run_id)
+         FROM messages m"
+    };
+}
+
 fn source_query(source_table: &str) -> Option<&'static str> {
     match source_table {
-        "issues" => Some(
-            "SELECT id, 'issue', project_id, id, NULL, title, COALESCE(description, ''), created_at
-             FROM issues
-             WHERE id = ?1",
-        ),
+        "issues" => Some(concat!(issues_select!(), " WHERE i.id = ?1")),
         "posts" => Some(
             "SELECT CAST(id AS TEXT), 'post', COALESCE(project_id, ''), NULL, NULL,
                     COALESCE(title, 'Post'), content, created_at
@@ -1558,35 +1836,9 @@ fn source_query(source_table: &str) -> Option<&'static str> {
              FROM post_comments c JOIN posts p ON p.id = c.post_id
              WHERE c.id = CAST(?1 AS INTEGER)",
         ),
-        "comments" => Some(
-            "SELECT c.id, 'comment', i.project_id, c.issue_id, NULL,
-                    CASE WHEN c.source = 'user' THEN 'User Comment' ELSE 'Agent Comment' END,
-                    c.content,
-                    c.created_at
-             FROM comments c
-             JOIN issues i ON i.id = c.issue_id
-             WHERE c.id = ?1",
-        ),
-        "artifacts" => Some(
-            "SELECT a.id, 'artifact', j.project_id, j.issue_id, a.job_id, a.artifact_type,
-                    COALESCE(
-                        json_extract(a.data, '$.content'),
-                        json_extract(a.data, '$.title'),
-                        json_extract(a.data, '$.summary'),
-                        json_extract(a.data, '$.body'),
-                        ''
-                    ),
-                    a.created_at
-             FROM artifacts a
-             JOIN jobs j ON j.id = a.job_id
-             WHERE a.id = ?1 AND a.job_id IS NOT NULL",
-        ),
-        "tenets" => Some(
-            "SELECT id, 'tenet', project_id, NULL, NULL, statement,
-                    statement || char(10) || char(10) || COALESCE(rationale, ''),
-                    created_at
-             FROM tenets WHERE id = ?1",
-        ),
+        "comments" => Some(concat!(comments_select!(), " WHERE c.id = ?1")),
+        "artifacts" => Some(concat!(artifacts_select!(), " AND a.id = ?1")),
+        "tenets" => Some(concat!(tenets_select!(), " WHERE t.id = ?1")),
         // The two trailing columns place the event in its conversation
         // (`row_to_search_document`).
         "events" => Some(
@@ -1599,22 +1851,7 @@ fn source_query(source_table: &str) -> Option<&'static str> {
                AND e.event_type IN ('assistant', 'text', 'tool_result', 'user')
                AND json_extract(e.data, '$.content') IS NOT NULL",
         ),
-        "messages" => Some(
-            "SELECT m.id, 'message',
-                    CASE
-                        WHEN m.channel_type = 'project' THEN m.channel_id
-                        WHEN m.channel_type = 'issue' THEN i.project_id
-                        ELSE NULL
-                    END,
-                    CASE WHEN m.channel_type = 'issue' THEN m.channel_id ELSE NULL END,
-                    NULL,
-                    m.sender_name,
-                    m.content,
-                    m.created_at
-             FROM messages m
-             LEFT JOIN issues i ON m.channel_type = 'issue' AND i.id = m.channel_id
-             WHERE m.id = ?1",
-        ),
+        "messages" => Some(concat!(messages_select!(), " WHERE m.id = ?1")),
         _ => None,
     }
 }
@@ -1692,6 +1929,7 @@ impl ThreadOwners {
         for document in documents {
             job_ids.extend(document.job_id.clone());
             issue_ids.extend(document.issue_id.clone());
+            issue_ids.extend(document.party_issues.iter().cloned());
         }
         if job_ids.is_empty() && issue_ids.is_empty() {
             return Ok(Self::default());
@@ -1722,7 +1960,7 @@ impl ThreadOwners {
         if document.content_type == SearchContentType::ThreadRow {
             return;
         }
-        document.thread_id = document
+        let derived = document
             .job_id
             .as_ref()
             .and_then(|job_id| self.jobs.get(job_id))
@@ -1733,6 +1971,20 @@ impl ThreadOwners {
                     .and_then(|issue_id| self.issues.get(issue_id))
             })
             .cloned();
+        // A message under no issue thread keeps the thread its row names (a
+        // thread channel's, a direct's first recipient's).
+        document.thread_id = match document.content_type {
+            SearchContentType::Message => derived.or(document.thread_id.take()),
+            _ => derived,
+        };
+        let party_threads: Vec<String> = document
+            .party_issues
+            .iter()
+            .filter_map(|issue_id| self.issues.get(issue_id).cloned())
+            .collect();
+        for thread_id in party_threads {
+            document.push_party_thread(thread_id);
+        }
     }
 
     fn tag_all(&self, documents: &mut [SearchDocument]) {
@@ -1791,48 +2043,16 @@ async fn issue_project(db: &LocalDb, issue_id: &str) -> DbResult<Option<String>>
 /// separately by `load_event_documents` so archived rows reconstruct first.
 fn rebuild_source_queries() -> [&'static str; 7] {
     [
-        "SELECT id, 'issue', project_id, id, NULL, title, COALESCE(description, ''), created_at
-         FROM issues",
-        "SELECT c.id, 'comment', i.project_id, c.issue_id, NULL,
-                CASE WHEN c.source = 'user' THEN 'User Comment' ELSE 'Agent Comment' END,
-                c.content,
-                c.created_at
-         FROM comments c
-         JOIN issues i ON i.id = c.issue_id",
-        "SELECT a.id, 'artifact', j.project_id, j.issue_id, a.job_id, a.artifact_type,
-                COALESCE(
-                    json_extract(a.data, '$.content'),
-                    json_extract(a.data, '$.title'),
-                    json_extract(a.data, '$.summary'),
-                    json_extract(a.data, '$.body'),
-                    ''
-                ),
-                a.created_at
-         FROM artifacts a
-         JOIN jobs j ON j.id = a.job_id
-         WHERE a.job_id IS NOT NULL",
-        "SELECT m.id, 'message',
-                CASE
-                    WHEN m.channel_type = 'project' THEN m.channel_id
-                    WHEN m.channel_type = 'issue' THEN i.project_id
-                    ELSE NULL
-                END,
-                CASE WHEN m.channel_type = 'issue' THEN m.channel_id ELSE NULL END,
-                NULL,
-                m.sender_name,
-                m.content,
-                m.created_at
-         FROM messages m
-         LEFT JOIN issues i ON m.channel_type = 'issue' AND i.id = m.channel_id",
+        issues_select!(),
+        comments_select!(),
+        artifacts_select!(),
+        messages_select!(),
         "SELECT CAST(id AS TEXT), 'post', COALESCE(project_id, ''), NULL, NULL,
                 COALESCE(title, 'Post'), content, created_at FROM posts",
         "SELECT CAST(c.id AS TEXT), 'post_comment', COALESCE(p.project_id, ''), NULL, NULL,
                 'Post Comment', c.content, c.created_at
          FROM post_comments c JOIN posts p ON p.id = c.post_id",
-        "SELECT id, 'tenet', project_id, NULL, NULL, statement,
-                statement || char(10) || char(10) || COALESCE(rationale, ''),
-                created_at
-         FROM tenets",
+        tenets_select!(),
     ]
 }
 
@@ -2001,9 +2221,12 @@ fn event_search_document(
         role,
         title: event.event_type,
         body: normalize_search_body(&body),
-        created_at: event.created_at,
+        created_at: epoch_seconds(event.created_at),
         turn_id: event.turn_id,
         session_id: event.session_id,
+        party_threads: Vec::new(),
+        party_issues: Vec::new(),
+        recipient_jobs: Vec::new(),
     })
 }
 
@@ -2110,14 +2333,21 @@ fn row_to_search_document(row: &turso::Row) -> DbResult<Option<SearchDocument>> 
         .parse::<SearchContentType>()
         .map_err(DbError::Search)?;
     let title = row.text(5)?;
-    let role = derive_role(&content_type, &title);
+    let mut role = derive_role(&content_type, &title);
     // Only the event source query selects the turn and session.
     let (turn_id, session_id) = if content_type == SearchContentType::Event {
         (row.opt_text(8)?, row.opt_text(9)?)
     } else {
         (None, None)
     };
-    Ok(Some(SearchDocument {
+    let mut thread_id = None;
+    let mut parties = MessageParties::default();
+    if content_type == SearchContentType::Message {
+        role = row.opt_text(10)?.unwrap_or_default();
+        thread_id = row.opt_text(11)?;
+        parties = message_parties(row.opt_text(12)?.as_deref(), row.opt_text(13)?.as_deref());
+    }
+    let mut document = SearchDocument {
         turn_id,
         session_id,
         source_id: row.text(0)?,
@@ -2125,12 +2355,68 @@ fn row_to_search_document(row: &turso::Row) -> DbResult<Option<SearchDocument>> 
         project_id,
         issue_id: row.opt_text(3)?,
         job_id: row.opt_text(4)?,
-        thread_id: None,
+        thread_id,
         role,
         title,
         body: normalize_search_body(&body),
-        created_at: row.i64(7)?,
-    }))
+        created_at: epoch_seconds(row.i64(7)?),
+        party_threads: Vec::new(),
+        party_issues: Vec::new(),
+        recipient_jobs: parties.recipient_jobs,
+    };
+    for thread_id in parties.threads {
+        document.push_party_thread(thread_id);
+    }
+    for issue_id in parties.issues {
+        document.push_party_issue(issue_id);
+    }
+    Ok(Some(document))
+}
+
+/// A message's parties, read from its source row's party columns.
+#[derive(Debug, Default, PartialEq)]
+struct MessageParties {
+    /// Recipient jobs, in position order.
+    recipient_jobs: Vec<String>,
+    /// Every party's thread and issue, recipients then sender.
+    threads: Vec<String>,
+    issues: Vec<String>,
+}
+
+/// Parse the recipient column (one `position US job US thread US issue` per
+/// recipient, joined by RS, in no promised order) and the sender column
+/// (`job US thread US issue`). Empty fields are absent values.
+fn message_parties(recipients: Option<&str>, sender: Option<&str>) -> MessageParties {
+    const UNIT: char = '\u{1f}';
+    const RECORD: char = '\u{1e}';
+    let present = |value: &str| (!value.is_empty()).then(|| value.to_string());
+    let mut ordered: Vec<(i64, Vec<&str>)> = recipients
+        .unwrap_or_default()
+        .split(RECORD)
+        .filter_map(|record| {
+            let fields: Vec<&str> = record.split(UNIT).collect();
+            (fields.len() == 4).then(|| (fields[0].parse().unwrap_or(i64::MAX), fields))
+        })
+        .collect();
+    ordered.sort_by_key(|(position, _)| *position);
+    let mut parties = MessageParties::default();
+    let mut push = |job: &str, thread: &str, issue: &str, recipient: bool| {
+        if recipient {
+            parties.recipient_jobs.extend(present(job));
+        }
+        parties.threads.extend(present(thread));
+        parties.issues.extend(present(issue));
+    };
+    for (_, fields) in &ordered {
+        push(fields[1], fields[2], fields[3], true);
+    }
+    if let Some(sender) = sender {
+        let fields: Vec<&str> = sender.split(UNIT).collect();
+        if fields.len() == 3 {
+            push(fields[0], fields[1], fields[2], false);
+        }
+    }
+    parties
 }
 
 fn normalize_search_body(body: &str) -> String {
@@ -2227,9 +2513,12 @@ fn thread_row_document(
         role: String::new(),
         title: row.table,
         body: row.body,
-        created_at: row.created_at.unwrap_or(now),
+        created_at: row.created_at.map_or(now, epoch_seconds),
         turn_id: None,
         session_id: None,
+        party_threads: Vec::new(),
+        party_issues: Vec::new(),
+        recipient_jobs: Vec::new(),
     }
 }
 
@@ -2279,15 +2568,9 @@ fn boost_if(query: Box<dyn Query>, apply: bool) -> Box<dyn Query> {
 }
 
 /// Small additive recency bonus in `(0, RECENCY_WEIGHT]`, decaying with document
-/// age. `created_at` units vary by source table (seconds vs milliseconds), so a
-/// value that is clearly milliseconds is normalized down to seconds first.
+/// age. `created_at` is epoch seconds for every document ([`epoch_seconds`]).
 fn recency_bonus(now_secs: i64, created_at: i64) -> f32 {
-    let created_secs = if created_at > 1_000_000_000_000 {
-        created_at / 1000
-    } else {
-        created_at
-    };
-    let age = (now_secs - created_secs).max(0) as f64;
+    let age = (now_secs - created_at).max(0) as f64;
     (RECENCY_WEIGHT as f64 / (1.0 + age / RECENCY_HALF_LIFE_SECS)) as f32
 }
 
@@ -2328,6 +2611,12 @@ fn doc_text(doc: &TantivyDocument, field: Field) -> DbResult<String> {
         .ok_or_else(|| DbError::Search(format!("missing stored text field {field:?}")))
 }
 
+/// Every value of a multi-valued text field, in the order it was written.
+fn doc_texts(doc: &TantivyDocument, field: Field) -> impl Iterator<Item = String> + '_ {
+    doc.get_all(field)
+        .filter_map(|value| value.as_str().map(ToString::to_string))
+}
+
 fn doc_i64(doc: &TantivyDocument, field: Field) -> DbResult<i64> {
     doc.get_first(field)
         .and_then(|value| value.as_i64())
@@ -2342,13 +2631,13 @@ fn hit_matches_filters(hit: &SearchIndexHit, filters: &SearchFilters) -> bool {
     }
 
     if let Some(ref issue_id) = filters.issue_id {
-        if hit.issue_id.as_ref() != Some(issue_id) {
+        if !hit.issue_ids.contains(issue_id) {
             return false;
         }
     }
 
     if let Some(ref thread_id) = filters.thread_id {
-        if hit.thread_id.as_ref() != Some(thread_id) {
+        if !hit.thread_ids.contains(thread_id) {
             return false;
         }
     }

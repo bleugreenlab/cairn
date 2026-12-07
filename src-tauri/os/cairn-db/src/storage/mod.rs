@@ -113,9 +113,10 @@ pub use runtime_admission::{
     CALL_ADMISSION_WORKSPACE, DEFAULT_URGENT_BURST,
 };
 pub use search_index::{
-    source_key, SearchDocumentMeta, SearchIndex, SearchIndexHit, SearchKeyHits, StoredBody,
-    ThreadRowDoc, ThreadRowSource, JOB_EVENTS_OUTBOX_TABLE, SEARCH_MIGRATIONS,
-    SEARCH_SCHEMA_VERSION, THREAD_ROWS_OUTBOX_TABLE,
+    backfill as search_backfill, epoch_seconds, source_key, ArtifactAddress, FutureTimestamp,
+    SearchDocumentMeta, SearchIndex, SearchIndexHit, SearchKeyHits, StoredBody, ThreadRowDoc,
+    ThreadRowSource, JOB_EVENTS_OUTBOX_TABLE, SEARCH_MIGRATIONS, SEARCH_SCHEMA_VERSION,
+    THREAD_ROWS_OUTBOX_TABLE,
 };
 
 #[cfg(any(test, feature = "test-utils"))]

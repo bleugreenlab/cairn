@@ -150,17 +150,19 @@ impl ThreadRowSource for ThreadStoreRows {
     }
 }
 
-/// A `ts` or `created_at` value as a timestamp: an integer as stored (seconds
-/// or milliseconds, which the index normalizes), or RFC 3339 / SQLite
-/// `YYYY-MM-DD HH:MM:SS` text as seconds.
+/// A `ts` or `created_at` value as epoch seconds: an integer in seconds or
+/// milliseconds (thread tables are written by agent SQL, which stamps either),
+/// or RFC 3339 / SQLite `YYYY-MM-DD HH:MM:SS` text.
 fn parse_time(value: &Value) -> Option<i64> {
+    use cairn_db::storage::epoch_seconds;
     match value {
-        Value::Integer(value) => Some(*value),
-        Value::Real(value) => Some(*value as i64),
+        Value::Integer(value) => Some(epoch_seconds(*value)),
+        Value::Real(value) => Some(epoch_seconds(*value as i64)),
         Value::Text(text) => {
             let text = text.trim();
             text.parse::<i64>()
                 .ok()
+                .map(epoch_seconds)
                 .or_else(|| {
                     chrono::DateTime::parse_from_rfc3339(text)
                         .ok()
