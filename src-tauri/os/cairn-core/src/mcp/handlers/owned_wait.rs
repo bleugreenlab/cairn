@@ -156,27 +156,40 @@ async fn claim_wait_tool_use_id(
     .await
 }
 
-/// Serve a `waitFor`. A duration outside 1ms..7d waits the nearest bound and
-/// the answer says so; nothing about the wait is unclear.
+/// Serve a `waitFor`. A wait with one nearest correct reading is carried out as
+/// that reading and the answer says so: a duration outside 1ms..7d waits the
+/// nearest bound, and a settled checks wait naming a suite waits on that
+/// suite's verdict.
 pub(crate) async fn handle_owned_wait(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     wait: &WaitFor,
     adjustments: &[cairn_common::adjustment::Adjustment],
 ) -> String {
-    let (wait, note) = clamp_wait_duration(wait);
-    let mut resume_adjustments = adjustments.to_vec();
-    resume_adjustments.extend(note.iter().cloned());
-    let answer = serve_owned_wait(orch, request, &wait, resume_adjustments).await;
-    match note {
-        None => answer,
-        Some(note) => match serde_json::from_str::<serde_json::Value>(&answer) {
-            Ok(serde_json::Value::Object(mut fields)) => {
-                fields.insert("adjusted".into(), note.to_string().into());
-                serde_json::Value::Object(fields).to_string()
-            }
-            _ => format!("{note}\n{answer}"),
-        },
+    let (served, note) = clamp_wait_duration(wait);
+    let mut own: Vec<_> = note.into_iter().collect();
+    let answer = serve_owned_wait(orch, request, wait, &served, adjustments, &mut own).await;
+    with_wait_adjustments(answer, &own)
+}
+
+/// `answer` carrying the adjustments made to its wait: an `adjusted` field on a
+/// JSON answer, `Adjusted:` lines after any other. A suspension hand-off is
+/// left whole, because the transcript recognises it only by its exact text;
+/// the resumed result carries the adjustments instead.
+fn with_wait_adjustments(
+    answer: String,
+    adjustments: &[cairn_common::adjustment::Adjustment],
+) -> String {
+    if adjustments.is_empty() || answer.starts_with(WAIT_SUSPENDED_MARKER) {
+        return answer;
+    }
+    let rendered = cairn_common::adjustment::render(adjustments);
+    match serde_json::from_str::<serde_json::Value>(&answer) {
+        Ok(serde_json::Value::Object(mut fields)) => {
+            fields.insert("adjusted".into(), rendered.into());
+            serde_json::Value::Object(fields).to_string()
+        }
+        _ => cairn_common::adjustment::with_summary(answer, adjustments),
     }
 }
 
@@ -215,11 +228,16 @@ fn clamp_wait_duration(wait: &WaitFor) -> (WaitFor, Option<cairn_common::adjustm
     )
 }
 
+/// `asked` is the wait as the agent wrote it, which is what its tool call
+/// records and so what the call is claimed by; `wait` is the one served.
+/// Adjustments made while normalizing land in `own`.
 async fn serve_owned_wait(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
+    asked: &WaitFor,
     wait: &WaitFor,
-    resume_adjustments: Vec<cairn_common::adjustment::Adjustment>,
+    adjustments: &[cairn_common::adjustment::Adjustment],
+    own: &mut Vec<cairn_common::adjustment::Adjustment>,
 ) -> String {
     let (ctx, db) = match super::run_context::lookup_run_routed(&orch.db, request).await {
         Ok(value) => value,
@@ -230,11 +248,13 @@ async fn serve_owned_wait(
     // see [`bind_call`].
     let tool_use_id = request.tool_use_id.clone().unwrap_or_default();
     let created = chrono::Utc::now().timestamp_millis();
-    let (condition, deadline) =
+    let (condition, deadline, adjustment) =
         match normalize(orch, request, &db, &ctx.job_id, wait, created).await {
             Ok(value) => value,
             Err(error) => return error,
         };
+    own.extend(adjustment);
+    let resume_adjustments: Vec<_> = adjustments.iter().chain(own.iter()).cloned().collect();
     // A reissue of a wait whose answer was lost after it armed. Its turn is
     // already yielded (so the process reports no live turn), which is why the
     // turn is the one its active suspension belongs to.
@@ -286,7 +306,7 @@ async fn serve_owned_wait(
             // A refusal is already a complete, agent-facing sentence: it says
             // what happened to this wait and what to do next, so it is returned
             // as the call's own result rather than wrapped in another prefix.
-            let record = match bind_call(&db, record, wait).await {
+            let record = match bind_call(&db, record, asked).await {
                 Ok(record) => record,
                 Err(refusal) => return refusal,
             };
@@ -410,11 +430,18 @@ async fn normalize(
     caller_job_id: &str,
     wait: &WaitFor,
     now: i64,
-) -> Result<(Condition, Option<i64>), String> {
+) -> Result<
+    (
+        Condition,
+        Option<i64>,
+        Option<cairn_common::adjustment::Adjustment>,
+    ),
+    String,
+> {
     match wait {
         WaitFor::Duration { duration } => {
             let ms = parse_duration(duration)?;
-            Ok((Condition::Duration, Some(now + ms as i64)))
+            Ok((Condition::Duration, Some(now + ms as i64), None))
         }
         WaitFor::Terminal {
             reference,
@@ -459,6 +486,7 @@ async fn normalize(
                     phrase: phrase.clone(),
                 },
                 None,
+                None,
             ))
         }
         WaitFor::Checks {
@@ -473,9 +501,9 @@ async fn normalize(
             if let Some(condition) =
                 check_requests_condition(orch, reference, home.as_deref(), suite.as_deref()).await?
             {
-                return Ok((condition, None));
+                return Ok((condition, None, None));
             }
-            let suite = checks_suite(on, suite.as_deref())?;
+            let (suite, adjustment) = checks_suite(on, suite.as_deref())?;
             let target = resolve_checks_target(orch, reference, home.as_deref()).await?;
             // Your own lanes are the one thing this cannot answer. Turn-end
             // checks are armed by the END of a turn, so a node waiting on its
@@ -509,6 +537,7 @@ async fn normalize(
                     suite,
                 },
                 None,
+                adjustment,
             ))
         }
     }
@@ -602,22 +631,30 @@ pub async fn check_requests_condition(
     }))
 }
 
-/// The lane set a checks wait watches, from the `on`/`suite` pair.
+/// The lane set a checks wait watches, from the `on`/`suite` pair, with the
+/// adjustment that names any reading of the pair other than as written.
 ///
-/// The two keys are one decision, so a mismatched pair is refused rather than
-/// silently resolved: watching the whole node when a suite was named, or one
-/// suite when none was, is a different wait than the one that was asked for.
-fn checks_suite(on: &ChecksWaitEvent, suite: Option<&str>) -> Result<Option<String>, String> {
+/// A settled wait that names a suite can mean only that suite's verdict, so it
+/// is carried out as one and the reply says so. A verdict wait that names no
+/// suite could mean any lane, so it is refused.
+fn checks_suite(
+    on: &ChecksWaitEvent,
+    suite: Option<&str>,
+) -> Result<(Option<String>, Option<cairn_common::adjustment::Adjustment>), String> {
     match (on, suite.map(str::trim).filter(|s| !s.is_empty())) {
-        (ChecksWaitEvent::Settled, Some(_)) => Err(
-            "checks settled wait watches the whole node and does not accept suite; \
-             use on:\"verdict\" to watch one suite"
-                .into(),
-        ),
+        (ChecksWaitEvent::Settled, Some(suite)) => Ok((
+            Some(suite.to_string()),
+            Some(cairn_common::adjustment::Adjustment::new(
+                "waitFor.on",
+                format!("`settled` with suite `{suite}`"),
+                format!("`verdict` on suite `{suite}`"),
+                "a settled wait watches every lane of the node, so a named suite is watched by its verdict",
+            )),
+        )),
         (ChecksWaitEvent::Verdict, None) => Err("checks verdict wait requires suite, e.g. \
              {kind:\"checks\",ref:\"…/checks\",on:\"verdict\",suite:\"rust-tests\"}"
             .into()),
-        (_, suite) => Ok(suite.map(ToString::to_string)),
+        (_, suite) => Ok((suite.map(ToString::to_string), None)),
     }
 }
 
@@ -1722,19 +1759,42 @@ mod tests {
     }
 
     #[test]
-    fn a_checks_wait_refuses_a_mismatched_on_and_suite_pair() {
+    fn a_checks_wait_reads_its_on_and_suite_pair_as_one_lane_set() {
         assert_eq!(
             checks_suite(&ChecksWaitEvent::Settled, None).unwrap(),
-            None,
+            (None, None),
             "a settled wait watches every lane"
         );
         assert_eq!(
             checks_suite(&ChecksWaitEvent::Verdict, Some("rust-tests")).unwrap(),
-            Some("rust-tests".to_string())
+            (Some("rust-tests".to_string()), None)
         );
-        assert!(checks_suite(&ChecksWaitEvent::Settled, Some("rust-tests"))
-            .unwrap_err()
-            .contains("does not accept suite"));
+        let (suite, adjustment) =
+            checks_suite(&ChecksWaitEvent::Settled, Some("rust-tests")).unwrap();
+        assert_eq!(
+            suite.as_deref(),
+            Some("rust-tests"),
+            "a settled wait naming a suite watches what a verdict wait on it watches"
+        );
+        let adjustment = adjustment.expect("the reading is reported");
+        let answer = with_wait_adjustments(
+            serde_json::json!({"outcome":"settled","verdict":"pass"}).to_string(),
+            std::slice::from_ref(&adjustment),
+        );
+        let value: serde_json::Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(
+            value["adjusted"],
+            "Adjusted: `waitFor.on` `settled` with suite `rust-tests` \u{2192} `verdict` on suite `rust-tests` \
+             (a settled wait watches every lane of the node, so a named suite is watched by its verdict)."
+        );
+        assert_eq!(
+            with_wait_adjustments(
+                WAIT_SUSPENDED_MARKER.to_string(),
+                std::slice::from_ref(&adjustment)
+            ),
+            WAIT_SUSPENDED_MARKER,
+            "a hand-off stays whole; the resumed result carries the adjustment"
+        );
         for empty in [None, Some(""), Some("   ")] {
             assert!(
                 checks_suite(&ChecksWaitEvent::Verdict, empty)
@@ -2349,7 +2409,7 @@ mod tests {
                     on,
                     phrase,
                 };
-                let (condition, deadline) = normalize(&orch, &request, db, "job-1", &wait, 0)
+                let (condition, deadline, _) = normalize(&orch, &request, db, "job-1", &wait, 0)
                     .await
                     .unwrap();
                 assert!(deadline.is_none());

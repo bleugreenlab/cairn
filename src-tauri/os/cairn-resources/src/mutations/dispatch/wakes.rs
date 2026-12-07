@@ -620,11 +620,16 @@ async fn normalize_checks_filter(
     if filter.kind != "checks" {
         return Ok(filter);
     }
-    if filter.suite.is_some() {
+    if let Some(suite) = filter.suite.as_deref() {
         return Err(build_failure(
             index,
             item,
-            "a checks wake watches a whole node or one check request, and does not accept suite",
+            format!(
+                "a checks wake watches a whole node or one check request and has no per-suite form, so it does not accept suite. \
+                 For one suite of another node, wait inline: run({{commands:[{{waitFor:{{kind:\"checks\",ref:\"<node>/checks\",on:\"verdict\",suite:\"{suite}\"}}}}]}}). \
+                 For one suite of your own head, file a check request, whose outcome wakes you: \
+                 write({{changes:[{{target:\"cairn:~/checks\",mode:\"append\",payload:{{suite:\"{suite}\"}}}}]}})"
+            ),
         ));
     }
     let home = cairn_uri::build_node_uri(project, number, exec_seq, node_id);

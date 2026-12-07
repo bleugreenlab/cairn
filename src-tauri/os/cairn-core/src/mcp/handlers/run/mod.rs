@@ -6829,8 +6829,13 @@ fn run_reply_with_adjustments(
     }
     match serde_json::from_str::<cairn_common::read::RunBatchEnvelope>(&reply) {
         Ok(mut envelope) => {
+            // A wait's hand-off may carry a detail sentence after its marker;
+            // its resumed result carries these adjustments instead.
             if envelope.text == RUN_BATCH_SUSPENDED_MARKER
                 || envelope.text == RUN_ITEM_SUSPENDED_MARKER
+                || envelope
+                    .text
+                    .starts_with(crate::mcp::handlers::owned_wait::WAIT_SUSPENDED_MARKER)
             {
                 return reply;
             }
