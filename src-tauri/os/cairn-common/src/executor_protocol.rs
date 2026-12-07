@@ -10860,6 +10860,12 @@ pub struct LearnedResourceEstimate {
 /// resident sampler also anchors a joined process by any member that is its
 /// parent or leads its group or session, and no longer fails a resident over
 /// a join it cannot anchor yet; that changes no frame.
+///
+/// cairn/8427 does not move the number. Mounted-volume inventory cadence and
+/// runtime freshness are executor-local policy; StorageGuardReport and stop
+/// evidence retain their existing wire shapes and meanings. A runner talking
+/// to an older executor sees the same capacity and inventory observations,
+/// with the older executor's stricter inventory timeout, and misdecodes nothing.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 192;
 
 /// The version `build.rs` derived from the paragraphs above
