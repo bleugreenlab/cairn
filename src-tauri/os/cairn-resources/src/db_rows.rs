@@ -441,10 +441,10 @@ pub(crate) fn is_text_edit(
 }
 
 /// A row patch's in-place text edit, `{old_string, new_string, field?,
-/// replace_all?}`, on one column, beside any whole column values the payload
-/// also carries. `column` is `None` when no `field` was named and the table
-/// has several text columns: the row's text decides it
-/// ([`TextReplacement::apply_to_one_of`]).
+/// replace_all?}`, beside any whole column values the payload also carries.
+/// `column` is `None` when no `field` was named and the table has several text
+/// columns: the row's text decides which one, or under `replace_all` which ones
+/// ([`TextReplacement::apply_where_found`]).
 struct RowTextEdit {
     column: Option<String>,
     old: String,
@@ -455,7 +455,8 @@ struct RowTextEdit {
 
 /// Parse the edit [`is_text_edit`] recognized. `field` names the column; without
 /// it the table's only non-key TEXT column is meant, or, when it has several,
-/// whichever one the row's text shows old_string in.
+/// whichever one the row's text shows old_string in (each of them, under
+/// `replace_all`).
 fn parse_row_text_edit(
     shape: &TableShape,
     payload: &serde_json::Map<String, serde_json::Value>,
@@ -539,12 +540,21 @@ fn refuse_whole_value_beside_edit(
     }
 }
 
+/// A row patch resolved into the column map it amounts to.
+pub(crate) struct ResolvedRowPatch {
+    pub columns: serde_json::Map<String, serde_json::Value>,
+    /// `Replaced 3 matches in `note` and 1 in `refs`.` when one text edit
+    /// landed in several columns, for the reply.
+    pub replaced: Option<String>,
+}
+
 /// Resolve a row patch into the column map it amounts to. A column map is
 /// returned as given. An in-place text edit reads the row's current text,
 /// applies the edit through [`TextReplacement`] (the one replacement issues
-/// and artifacts use), and returns the payload's other columns plus the edited
-/// column's whole new value, so [`payload_columns`] checks it like any patch.
-/// A column chosen by searching the row's text is reported in `adjustments`.
+/// and artifacts use), and returns the payload's other columns plus each
+/// edited column's whole new value, so [`payload_columns`] checks them like any
+/// patch and one UPDATE writes them all or none. Columns chosen by searching
+/// the row's text are reported in `adjustments`.
 pub(crate) async fn resolve_row_patch(
     db: &LocalDb,
     shape: &TableShape,
@@ -553,9 +563,12 @@ pub(crate) async fn resolve_row_patch(
     row_uri: &str,
     payload: serde_json::Map<String, serde_json::Value>,
     adjustments: &mut Vec<Adjustment>,
-) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+) -> Result<ResolvedRowPatch, String> {
     if !is_text_edit(shape, &payload) {
-        return Ok(payload);
+        return Ok(ResolvedRowPatch {
+            columns: payload,
+            replaced: None,
+        });
     }
     let edit = parse_row_text_edit(shape, &payload)?;
     let searched: Vec<String> = match &edit.column {
@@ -593,7 +606,7 @@ pub(crate) async fn resolve_row_patch(
         new: &edit.new,
         replace_all: edit.replace_all,
     };
-    let (column, replaced) = match edit.column {
+    let (edited, replaced_summary) = match edit.column {
         Some(column) => {
             let current = match row.first() {
                 Some(Value::Text(text)) => text,
@@ -609,9 +622,10 @@ pub(crate) async fn resolve_row_patch(
                 }
             };
             let replaced = replacement.apply(current)?;
-            (column, replaced)
+            (vec![(column, replaced)], None)
         }
-        // No table-wide default: the row's text decides which column is meant.
+        // No table-wide default: the row's text decides which column is meant,
+        // or under replace_all which columns.
         None => {
             let texts: Vec<(&str, Option<&str>)> = searched
                 .iter()
@@ -622,20 +636,33 @@ pub(crate) async fn resolve_row_patch(
                 })
                 .collect();
             let owner = format!("`{}`", shape.table);
-            let chosen = replacement.apply_to_one_of(&FieldSearch {
+            let found = replacement.apply_where_found(&FieldSearch {
                 noun: FieldNoun::Column,
                 owner: &owner,
                 default: None,
                 texts: &texts,
             })?;
-            refuse_whole_value_beside_edit(shape, &edit.rest, &chosen.name)?;
-            adjustments.extend(chosen.adjustment);
-            (chosen.name, chosen.replaced)
+            for field in &found.fields {
+                refuse_whole_value_beside_edit(shape, &edit.rest, &field.name)?;
+            }
+            let summary = found.replaced_summary();
+            adjustments.extend(found.adjustment);
+            let edited = found
+                .fields
+                .into_iter()
+                .map(|field| (field.name, field.replaced))
+                .collect();
+            (edited, summary)
         }
     };
     let mut columns = edit.rest;
-    columns.insert(column, serde_json::Value::String(replaced));
-    Ok(columns)
+    for (column, replaced) in edited {
+        columns.insert(column, serde_json::Value::String(replaced));
+    }
+    Ok(ResolvedRowPatch {
+        columns,
+        replaced: replaced_summary,
+    })
 }
 
 fn quoted_list<'a>(names: impl Iterator<Item = &'a str>) -> String {
@@ -1511,7 +1538,7 @@ pub(crate) fn table_affordance(
                         only.name
                     ),
                     _ => format!(
-                        "the text column to edit, one of: {}; without it, the one whose text contains old_string",
+                        "the text column to edit, one of: {}; without it, the one whose text contains old_string, or with replace_all every one that does (the primary key and non-text columns are never edited)",
                         text_column_list(shape)
                     ),
                 };
@@ -1536,7 +1563,12 @@ pub(crate) fn table_affordance(
                     ],
                     optional: vec![
                         operation_key("field", "str", field_note),
-                        operation_key("replace_all", "bool", "replace every match".to_string()),
+                        operation_key(
+                            "replace_all",
+                            "bool",
+                            "replace every match; with no field, in every text column containing old_string"
+                                .to_string(),
+                        ),
                     ],
                     example: format!(
                         "write({{changes:[{{target:\"{target}\",mode:\"patch\",payload:{{old_string:\"old\",new_string:\"new\",field:{example_field}}}}}]}})"

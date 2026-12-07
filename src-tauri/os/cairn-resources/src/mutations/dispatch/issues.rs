@@ -301,7 +301,9 @@ pub(super) async fn dispatch(
                     let edited = issues::check_issue_text_edit(orch, project, *number, edit)
                         .await
                         .map_err(|error| build_failure(index, item, error))?;
-                    details.push(format!("{} edited in place", edited.field.key()));
+                    for (field, _) in &edited.edits {
+                        details.push(format!("{} edited in place", field.key()));
+                    }
                     adjustments.extend(edited.adjustment);
                 }
                 if let Some(status) = status.as_deref() {

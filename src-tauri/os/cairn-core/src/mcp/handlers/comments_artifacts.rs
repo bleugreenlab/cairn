@@ -3,7 +3,7 @@
 //! Handles: add_comment, and artifact writes/patches submitted through the
 //! `write` verb (the replacement for the deleted dynamic `return` tool).
 
-use crate::mcp::text_replacement::{ChosenField, FieldNoun, FieldSearch, TextReplacement};
+use crate::mcp::text_replacement::{FieldNoun, FieldSearch, FieldsEdited, TextReplacement};
 use crate::mcp::types::McpCallbackRequest;
 use crate::models::ConfirmPolicy;
 use crate::orchestrator::inference_generate::profile as inference_profile;
@@ -1387,7 +1387,7 @@ fn apply_artifact_text_replacement(
 
     reject_mixed_artifact_text_patch_keys(patch_obj)?;
 
-    let (field, updated) = match patch_obj.get("field") {
+    let edits = match patch_obj.get("field") {
         Some(field) => {
             let field = field.as_str().ok_or_else(|| {
                 "Artifact text replacement field selector must be a string".to_string()
@@ -1398,15 +1398,21 @@ fn apply_artifact_text_replacement(
                 .ok_or_else(|| {
                     format!("Artifact text replacement field `{field}` is missing or not a string")
                 })?;
-            (field.to_string(), edit.apply(current)?)
+            vec![(field.to_string(), edit.apply(current)?)]
         }
         None => {
-            let chosen = choose_artifact_text_field(&base_obj, edit)?;
-            adjustments.extend(chosen.adjustment);
-            (chosen.name, chosen.replaced)
+            let edited = choose_artifact_text_fields(&base_obj, edit)?;
+            adjustments.extend(edited.adjustment);
+            edited
+                .fields
+                .into_iter()
+                .map(|field| (field.name, field.replaced))
+                .collect()
         }
     };
-    base_obj.insert(field, serde_json::Value::String(updated));
+    for (field, updated) in edits {
+        base_obj.insert(field, serde_json::Value::String(updated));
+    }
     Ok(serde_json::Value::Object(base_obj))
 }
 
@@ -1429,14 +1435,15 @@ fn reject_mixed_artifact_text_patch_keys(
     }
 }
 
-/// Apply a text replacement that names no `field` to the artifact's one field
-/// it can mean, among its top-level string fields. The prose field (`content`,
-/// else `body`) is the default and takes the edit whenever it contains
-/// old_string; otherwise the one other string field that does.
-fn choose_artifact_text_field(
+/// Apply a text replacement that names no `field` to the artifact fields it
+/// means, among its top-level string fields. The prose field (`content`, else
+/// `body`) is the default and takes the edit whenever it contains old_string;
+/// otherwise the one other string field that does, or under `replace_all`
+/// every one that does.
+fn choose_artifact_text_fields(
     base_obj: &serde_json::Map<String, serde_json::Value>,
     edit: TextReplacement<'_>,
-) -> Result<ChosenField, String> {
+) -> Result<FieldsEdited, String> {
     let text = |name: &str| base_obj.get(name).and_then(|value| value.as_str());
     let default = ["content", "body"]
         .into_iter()
@@ -1458,7 +1465,7 @@ fn choose_artifact_text_field(
                 .to_string(),
         );
     }
-    edit.apply_to_one_of(&FieldSearch {
+    edit.apply_where_found(&FieldSearch {
         noun: FieldNoun::Field,
         owner: "this artifact",
         default,

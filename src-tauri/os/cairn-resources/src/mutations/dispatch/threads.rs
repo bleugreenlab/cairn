@@ -681,11 +681,12 @@ pub(super) async fn dispatch(
                 build_failure(index, item, db_rows::rows_have_no_uri(&root, table))
             })?;
             let mut adjustments = Vec::new();
+            let mut replaced = None;
             let (sql, params, action) = if mode == ChangeMode::Patch {
                 let db = cairn_core::threads::db_store::open(&scope.thread_id)
                     .await
                     .map_err(|error| build_failure(index, item, error))?;
-                let payload = db_rows::resolve_row_patch(
+                let resolved = db_rows::resolve_row_patch(
                     &db,
                     &shape,
                     key,
@@ -696,9 +697,10 @@ pub(super) async fn dispatch(
                 )
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
+                replaced = resolved.replaced;
                 let columns = db_rows::payload_columns(
                     &shape,
-                    &payload,
+                    &resolved.columns,
                     PayloadUse::Update,
                     "payload",
                     &mut adjustments,
@@ -727,8 +729,12 @@ pub(super) async fn dispatch(
             } else {
                 "Deleted"
             };
+            let replaced = replaced.map(|line| format!(". {line}")).unwrap_or_default();
             if dry_run {
-                format!("Would have {} {row_uri}", verb.to_ascii_lowercase())
+                format!(
+                    "Would have {} {row_uri}{replaced}",
+                    verb.to_ascii_lowercase()
+                )
             } else {
                 apply_write(
                     &scope,
@@ -738,7 +744,7 @@ pub(super) async fn dispatch(
                 )
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
-                let summary = format!("{verb} {row_uri}");
+                let summary = format!("{verb} {row_uri}{replaced}");
                 *applied_data = Some(serde_json::json!({ "uri": row_uri }));
                 cairn_common::adjustment::with_summary(summary, &adjustments)
             }

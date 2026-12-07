@@ -588,7 +588,7 @@ impl IssueTextField {
 pub struct IssueTextEdit {
     /// The field the caller named. `None` edits the description when it
     /// contains old_string, and otherwise the one other field that does
-    /// ([`TextReplacement::apply_to_one_of`]).
+    /// ([`TextReplacement::apply_where_found`]).
     pub field: Option<IssueTextField>,
     pub old: String,
     pub new: String,
@@ -598,12 +598,19 @@ pub struct IssueTextEdit {
 /// An in-place edit applied to the issue's text as it stands.
 #[derive(Debug)]
 pub struct IssueTextEdited {
-    pub field: IssueTextField,
-    /// The edited field's whole new text.
-    pub text: String,
+    /// Each edited field with its whole new text. One field in practice: the
+    /// description is the default and takes any edit it contains, leaving the
+    /// title as the only other candidate.
+    pub edits: Vec<(IssueTextField, String)>,
     /// Present when the field was found by searching rather than named or
     /// defaulted, so the reply can say where the edit went.
     pub adjustment: Option<cairn_common::adjustment::Adjustment>,
+}
+
+impl IssueTextEdited {
+    pub fn edited(&self, field: IssueTextField) -> bool {
+        self.edits.iter().any(|(edited, _)| *edited == field)
+    }
 }
 
 impl IssueTextEdit {
@@ -624,12 +631,11 @@ impl IssueTextEdit {
                 IssueTextField::Description => description,
             };
             return Ok(IssueTextEdited {
-                field,
-                text: replacement.apply(current)?,
+                edits: vec![(field, replacement.apply(current)?)],
                 adjustment: None,
             });
         }
-        let chosen = replacement.apply_to_one_of(&FieldSearch {
+        let edited = replacement.apply_where_found(&FieldSearch {
             noun: FieldNoun::Field,
             owner: "this issue",
             default: Some(IssueTextField::Description.key()),
@@ -638,15 +644,21 @@ impl IssueTextEdit {
                 (IssueTextField::Title.key(), Some(title)),
             ],
         })?;
-        let field = if chosen.name == IssueTextField::Title.key() {
-            IssueTextField::Title
-        } else {
-            IssueTextField::Description
-        };
+        let edits = edited
+            .fields
+            .into_iter()
+            .map(|field| {
+                let which = if field.name == IssueTextField::Title.key() {
+                    IssueTextField::Title
+                } else {
+                    IssueTextField::Description
+                };
+                (which, field.replaced)
+            })
+            .collect();
         Ok(IssueTextEdited {
-            field,
-            text: chosen.replaced,
-            adjustment: chosen.adjustment,
+            edits,
+            adjustment: edited.adjustment,
         })
     }
 }
@@ -711,10 +723,10 @@ async fn update_issue_row(
             let text_edited = match &text_edit {
                 Some(edit) => match edit.apply_to(&row.text(1)?, &row.text(2)?) {
                     Ok(edited) => {
-                        match edited.field {
-                            IssueTextField::Title => title = Some(edited.text.clone()),
-                            IssueTextField::Description => {
-                                description = Some(edited.text.clone())
+                        for (field, text) in &edited.edits {
+                            match field {
+                                IssueTextField::Title => title = Some(text.clone()),
+                                IssueTextField::Description => description = Some(text.clone()),
                             }
                         }
                         Some(edited)
@@ -913,7 +925,7 @@ pub async fn update_issue_by_project_number(
     let description_changed = description_set
         || text_edited
             .as_ref()
-            .is_some_and(|edited| edited.field == IssueTextField::Description);
+            .is_some_and(|edited| edited.edited(IssueTextField::Description));
     if description_changed {
         orch.enqueue_resource_embed(
             &issue_uri,

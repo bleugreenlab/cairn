@@ -283,6 +283,145 @@ async fn a_text_edit_without_field_lands_in_the_one_column_containing_old_string
     assert_eq!(json_document(&after)["row"], json_document(&read)["row"]);
 }
 
+/// replace_all with no `field` asks for every match in the row changed, so
+/// text found in several columns is replaced in each, in one write, and the
+/// reply counts it per column. Without replace_all the same edit stays
+/// refused, a named `field` edits only that column, a single-column match
+/// reports nothing extra, and a result a JSON column rejects writes nothing.
+#[tokio::test]
+async fn replace_all_without_field_edits_every_column_containing_old_string() {
+    let fixture = fixture().await;
+    let journal = format!("{}/journal", root());
+    let appended = report(
+        &write(
+            &fixture,
+            &journal,
+            "append",
+            Some(json!({
+                "kind": "event",
+                "note": "Filed 8463 [draft]; 8463 owns it.",
+                "refs": ["cairn://p/cairn/8463"],
+            })),
+        )
+        .await,
+    );
+    let row = appended["applied"][0]["data"]["uri"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{appended}"))
+        .to_string();
+    // `note` and `refs` as stored, `refs` parsed whichever way the row renders it.
+    let stored = || async {
+        let read = common::read_resource(&fixture.orch, format!("{row}?format=json")).await;
+        let row = json_document(&read)["row"].clone();
+        let refs = match &row["refs"] {
+            Value::String(text) => serde_json::from_str(text).unwrap_or_else(|e| panic!("{e}")),
+            other => other.clone(),
+        };
+        (row["note"].clone(), refs)
+    };
+    let summary_of = |rendered: &str| -> String {
+        report(rendered)["applied"][0]["summary"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{rendered}"))
+            .to_string()
+    };
+    let original = stored().await;
+
+    let single = write(
+        &fixture,
+        &row,
+        "patch",
+        Some(json!({ "old_string": "8463", "new_string": "8465" })),
+    )
+    .await;
+    assert_eq!(
+        report(&single)["failures"][0]["error"],
+        "old_string occurs in more than one column of `journal`: note, refs. Name the one to edit with payload.field, e.g. field:\"note\"",
+        "{single}"
+    );
+
+    let invalid = write(
+        &fixture,
+        &row,
+        "patch",
+        Some(json!({ "old_string": "]", "new_string": ")", "replace_all": true })),
+    )
+    .await;
+    assert!(invalid.contains("`journal.refs` holds"), "{invalid}");
+    assert_eq!(stored().await, original, "a refused write changes nothing");
+
+    let named = summary_of(
+        &write(
+            &fixture,
+            &row,
+            "patch",
+            Some(json!({ "old_string": "8463", "new_string": "8464", "field": "note", "replace_all": true })),
+        )
+        .await,
+    );
+    assert!(!named.contains("Adjusted:"), "{named}");
+    assert!(!named.contains("Replaced"), "{named}");
+    assert_eq!(
+        stored().await,
+        (
+            json!("Filed 8464 [draft]; 8464 owns it."),
+            original.1.clone()
+        )
+    );
+
+    // Back to the text in both columns, then the correction a thread makes.
+    write(
+        &fixture,
+        &row,
+        "patch",
+        Some(json!({ "note": "Filed 8463 [draft]; 8463 owns it." })),
+    )
+    .await;
+    let all = summary_of(
+        &write(
+            &fixture,
+            &row,
+            "patch",
+            Some(json!({ "old_string": "8463", "new_string": "8465", "replace_all": true })),
+        )
+        .await,
+    );
+    assert!(
+        all.contains("Replaced 2 matches in `note` and 1 in `refs`."),
+        "{all}"
+    );
+    assert_eq!(all.matches("Adjusted:").count(), 1, "{all}");
+    assert!(
+        all.contains(
+            "Adjusted: `payload.field` absent \u{2192} `note` and `refs` (replace_all was set and no field named, so every column containing old_string was edited)."
+        ),
+        "{all}"
+    );
+    assert_eq!(
+        stored().await,
+        (
+            json!("Filed 8465 [draft]; 8465 owns it."),
+            json!(["cairn://p/cairn/8465"])
+        )
+    );
+
+    let one_column = summary_of(
+        &write(
+            &fixture,
+            &row,
+            "patch",
+            Some(json!({ "old_string": "owns", "new_string": "holds", "replace_all": true })),
+        )
+        .await,
+    );
+    assert!(!one_column.contains("Replaced"), "{one_column}");
+    assert!(!one_column.contains("every column"), "{one_column}");
+    assert!(
+        one_column.contains("(the only column containing old_string)"),
+        "{one_column}"
+    );
+}
+
 /// A column with no declared type has no affinity: a stored `7` never equals
 /// the text `'7'`. The URI an append returns must still read, patch, and
 /// delete its row, and a filter on such a column must still match, while a
