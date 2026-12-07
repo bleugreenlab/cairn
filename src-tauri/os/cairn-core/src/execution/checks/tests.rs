@@ -3837,7 +3837,7 @@ fn summary_appends_failing_test_names_and_excerpt() {
         suppressed_after: None,
         not_recorded: None,
     }];
-    let s = format_check_summary(&results, &HashMap::new());
+    let s = format_check_summary(&results, &HashMap::new(), &HashMap::new());
     // Then a detail block naming the failing test and quoting the error.
     assert!(s.contains("TS2322: Type 'string' is not assignable"));
 }
@@ -7226,7 +7226,11 @@ async fn a_rust_lint_red_stores_its_findings_ahead_of_the_compile_chatter() {
         stored.failures[0].name,
         "src-tauri/os/cairn-core/src/execution/checks_turn_end.rs:2811 clippy::cloned_ref_to_slice_refs"
     );
-    let summary = format_check_summary(std::slice::from_ref(&outcome), &HashMap::new());
+    let summary = format_check_summary(
+        std::slice::from_ref(&outcome),
+        &HashMap::new(),
+        &HashMap::new(),
+    );
     assert!(
         summary.contains(
             "```\n❌ clippy: 1 finding(s) in files your diff changed (lint every file you touch)"
@@ -8781,7 +8785,7 @@ async fn a_lane_no_known_machine_can_take_is_recorded_once_per_commit_until_one_
         "unverified",
         "a terminal non-verdict"
     );
-    format_check_summary(&[wave("commit-a").await], &HashMap::new());
+    format_check_summary(&[wave("commit-a").await], &HashMap::new(), &HashMap::new());
     assert_eq!(count_rows(&db, ROWS).await, 1, "one row for the commit");
     assert_eq!(
         count_rows(&db, OBSERVATIONS).await,
@@ -9839,7 +9843,7 @@ async fn miss_classifies_and_persists_timeout_spawn_and_signal() {
         .unwrap()
         .is_none());
 
-    let summary = format_check_summary(&results, &HashMap::new());
+    let summary = format_check_summary(&results, &HashMap::new(), &HashMap::new());
     assert!(summary.contains("mycrate mod::hangs"), "got: {summary}");
 }
 

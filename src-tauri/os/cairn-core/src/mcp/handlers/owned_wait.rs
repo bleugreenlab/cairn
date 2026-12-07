@@ -1783,6 +1783,7 @@ mod tests {
 
         let lane = |name: &str, state: NodeCheckState| NodeCheckStatus {
             observation_id: None,
+            citation: None,
             job_id: "job".to_string(),
             request_id: None,
             name: name.to_string(),

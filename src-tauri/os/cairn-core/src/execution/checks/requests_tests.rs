@@ -1572,3 +1572,165 @@ async fn an_ending_requester_leaves_no_settle_wake_behind() {
     assert_eq!(armed(stopped_uri).await, 0, "the stop took the wake back");
     assert!(settle_notices(&orch).await.is_empty(), "nothing was told");
 }
+
+/// What is already recorded for the requested suite at the exact commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Recorded {
+    /// A complete code red from a turn-end lane's filtered selection.
+    Red,
+    /// The same red, with the request filed `retry:true`.
+    RedWithRetry,
+    /// An infrastructure stop: not a verdict.
+    InfrastructureStop,
+}
+
+/// A request for a suite and exact commit whose newest complete verdict is a
+/// code red is answered with that observation, whatever selection it ran, and
+/// nothing is placed. `retry:true` runs the suite afresh, and a recorded
+/// infrastructure stop is no verdict, so it runs too.
+#[test]
+#[serial_test::serial(jj)]
+fn a_recorded_red_at_the_exact_commit_answers_a_request_unless_retried_or_infrastructure() {
+    for recorded in [
+        Recorded::Red,
+        Recorded::RedWithRetry,
+        Recorded::InfrastructureStop,
+    ] {
+        request_against_recorded(recorded);
+    }
+}
+
+fn request_against_recorded(recorded: Recorded) {
+    use crate::execution::checks::write_check_stack_headroom::commit;
+    use crate::jj::tests::{init_project, jj_bin};
+    use cairn_common::executor_protocol::ExecutorMessage;
+    let Some(bin) = jj_bin() else {
+        return;
+    };
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let repo = project.path().to_path_buf();
+    init_project(&repo);
+    let head = commit(
+        &repo,
+        &[(
+            ".cairn/config.yaml",
+            "checks:\n  unit:\n    command: echo ok\n    when: review\n",
+        )],
+        "declare unit",
+    );
+    crate::stack_headroom::within_budget("check request against the record", move || async move {
+        let config_dir = home.path().to_path_buf();
+        let local = Arc::new(
+            crate::storage::LocalDb::open_migrated_for_test(config_dir.join("checks.db"))
+                .await
+                .unwrap(),
+        );
+        let failure_kind = match recorded {
+            Recorded::InfrastructureStop => "'infrastructure'",
+            Recorded::Red | Recorded::RedWithRetry => "NULL",
+        };
+        local
+            .execute_script(format!(
+                "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('ws','w',1,1);
+                 INSERT INTO projects(id,workspace_id,name,key,repo_path,default_branch,created_at,updated_at)
+                   VALUES('p','ws','P','proj','{}','main',1,1);
+                 INSERT INTO jobs(id,project_id,branch,status,created_at,updated_at)
+                   VALUES('j','p','agent/requester','running',1,1);
+                 INSERT INTO check_result_observations(id,project_id,commit_sha,tree_hash,check_name,input_hash,
+                     environment_fingerprint,exit_code,verdict,failure_kind,complete,reusable,parser_version,
+                     result_schema_version,ran_at,duration_ms,cadence,output_tail,verdict_platform,selection)
+                   VALUES('turn-end-red','p','{head}','tree','unit','filtered-selection-key','env',1,'failed',
+                     {failure_kind},1,1,1,1,1000,10,'review','unit failed','{}','filtered');",
+                repo.to_string_lossy(),
+                crate::execution::check_identity::gating_platform(),
+            ))
+            .await
+            .unwrap();
+        let search = Arc::new(
+            crate::storage::SearchIndex::open_or_create(config_dir.join("search")).unwrap(),
+        );
+        let orch = Orchestrator::builder(
+            Arc::new(crate::db::DbState::new(local.clone(), search)),
+            Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
+            config_dir.clone(),
+            crate::resource_support::testing::port(),
+        )
+        .jj_binary_path(bin.clone())
+        .build();
+        let (sender, mut machine) = tokio::sync::mpsc::unbounded_channel();
+        orch.fleet.attach_announced_executor(sender);
+        let mut request = spec("unit", Some("main"));
+        request.retry = recorded == Recorded::RedWithRetry;
+        let filed = file_check_request(&orch, request).await.unwrap();
+
+        if recorded != Recorded::Red {
+            tokio::time::timeout(std::time::Duration::from_secs(120), async {
+                loop {
+                    if let Some(ExecutorMessage::Offer { .. }) = machine.recv().await {
+                        return;
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{recorded:?}: the request runs the suite afresh"));
+            let open = load_request(&local, "p", &filed.id).await.unwrap().unwrap();
+            assert!(open.is_open(), "{recorded:?}: {:?}", open.evidence);
+            assert!(open.observation_id.is_none(), "{recorded:?}");
+            return;
+        }
+
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            loop {
+                let mut settled = subscribe_settlements();
+                let row = load_request(&local, "p", &filed.id).await.unwrap().unwrap();
+                if !row.is_open() {
+                    return;
+                }
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_millis(500), settled.changed())
+                        .await;
+            }
+        })
+        .await
+        .expect("the request settles from the record");
+        let answered = load_request(&local, "p", &filed.id).await.unwrap().unwrap();
+        assert_eq!(answered.state, "recorded", "{:?}", answered.evidence);
+        assert_eq!(answered.commit_sha.as_deref(), Some(head.as_str()));
+        assert_eq!(answered.observation_id.as_deref(), Some("turn-end-red"));
+        assert!(answered.request_id.is_none(), "nothing was submitted");
+        while let Ok(Some(frame)) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), machine.recv()).await
+        {
+            assert!(
+                !matches!(frame, ExecutorMessage::Offer { .. }),
+                "nothing is placed for a request the record answers"
+            );
+        }
+        let answer = request_answer(&orch, local.clone(), &answered)
+            .await
+            .unwrap();
+        let words = verdict_words(&answer);
+        assert!(
+            words.starts_with("answered from the record: unit already failed"),
+            "{words}"
+        );
+        assert!(
+            words.contains("cairn://p/proj/check-observations/"),
+            "{words}"
+        );
+        assert!(words.contains("retry:true"), "{words}");
+        assert_eq!(
+            local
+                .query_one(
+                    "SELECT COUNT(*) FROM check_result_observations WHERE check_name='unit'",
+                    (),
+                    |row| row.i64(0),
+                )
+                .await
+                .unwrap(),
+            1,
+            "no new observation"
+        );
+    });
+}

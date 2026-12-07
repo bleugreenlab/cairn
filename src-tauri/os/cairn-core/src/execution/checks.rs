@@ -153,7 +153,7 @@ pub(crate) use manual::{
     recover_manual_check_result, resolve_check_contract_at_commit,
     run_manual_configured_check_with_progress, CheckContractSnapshot, CheckRunProducer,
     CheckRunTarget, ManualCheckError, ManualCheckRequest, ManualCheckRequestRow,
-    ManualCheckRevision, NO_VERDICT_SUPPRESSED,
+    ManualCheckRevision, NO_VERDICT_SUPPRESSED, RECORDED_DISPOSITION,
 };
 pub use manual::{
     manual_check_cache_context, CheckCapture, CheckMachine, ManualCheckCacheContext,

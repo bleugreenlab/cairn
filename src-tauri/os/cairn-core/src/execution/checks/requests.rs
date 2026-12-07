@@ -1103,6 +1103,9 @@ async fn drive_fresh(
             check_request: Some(super::ManualCheckRequestRow {
                 id,
                 number: row.number,
+                // Only a check someone explicitly asked for: a handoff lane
+                // compares its own lane key's failures, so it always runs.
+                answer_from_record: !row.retry && row.cadence.as_deref() == Some("requested"),
             }),
         },
         progress,
@@ -2063,6 +2066,10 @@ pub async fn request_answer(
     })
 }
 
+/// How a requester runs a suite whose answer came from the ledger.
+const RUN_AFRESH: &str =
+    "To run it afresh, file the request again with retry:true (`cairn check run --retry`).";
+
 /// The settled answer in a few words, never `passed` for a non-verdict.
 pub fn verdict_words(answer: &CheckRequestAnswer) -> String {
     use CheckRequestAnswer as A;
@@ -2073,6 +2080,17 @@ pub fn verdict_words(answer: &CheckRequestAnswer) -> String {
                 format!("no verdict for the requested placement: {unmet}")
             } else if let Some(no_verdict) = &result.no_verdict {
                 format!("no verdict ({}): {}", no_verdict.kind, no_verdict.cause)
+            } else if result.disposition == super::RECORDED_DISPOSITION {
+                let selection = result
+                    .selection
+                    .as_deref()
+                    .map(|selection| format!(" ({selection})"))
+                    .unwrap_or_default();
+                format!(
+                    "answered from the record: {} already failed at {}{selection} in {reference}, so nothing was placed. {RUN_AFRESH}",
+                    result.check_name,
+                    result.commit_sha.get(..12).unwrap_or(&result.commit_sha),
+                )
             } else {
                 // A related run names its selection in the verdict itself, so
                 // its green never reads as the whole suite's.
@@ -2081,7 +2099,12 @@ pub fn verdict_words(answer: &CheckRequestAnswer) -> String {
                     None => result.disposition.clone(),
                 };
                 let verdict = if result.passed { "passed" } else { "failed" };
-                format!("recorded {verdict} ({how}), {reference}")
+                let afresh = if result.disposition == "cached" {
+                    format!(". {RUN_AFRESH}")
+                } else {
+                    String::new()
+                };
+                format!("recorded {verdict} ({how}), {reference}{afresh}")
             }
         }
         A::Failed { error } => format!("failed without a verdict: {error}"),

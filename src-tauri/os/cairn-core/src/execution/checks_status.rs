@@ -647,6 +647,7 @@ pub(crate) fn test_status(
 ) -> NodeCheckStatus {
     NodeCheckStatus {
         observation_id: None,
+        citation: None,
         job_id: "job".to_string(),
         request_id: None,
         name: name.to_string(),
@@ -743,6 +744,13 @@ pub struct NodeCheckStatus {
     /// one: the evidence a citation of this lane names.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) observation_id: Option<String>,
+    /// That observation's citation in the form its own page prints,
+    /// `[rust-tests@060f1aee6d16](cairn://p/cairn/check-observations/269246)`.
+    /// Every lane line that reports the verdict ends with it
+    /// ([`NodeCheckStatus::citation_suffix`]); filled by [`cite_observations`]
+    /// once the projection is read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) citation: Option<String>,
     pub(crate) name: String,
     pub(crate) state: NodeCheckState,
     pub(crate) policy: String,
@@ -1143,6 +1151,7 @@ fn unsupported_lanes<'a>(
         };
         NodeCheckStatus {
             observation_id: None,
+            citation: None,
             job_id: job_id.clone(),
             request_id: None,
             name: name.clone(),
@@ -1202,7 +1211,9 @@ pub async fn node_check_statuses(
             .await
             .ok()?;
         let coords = resolve_job_coords(&db, job_id).await.ok().flatten()?;
-        return retired_statuses(orch, job_id, &db, &coords, &retired).await;
+        let mut statuses = retired_statuses(orch, job_id, &db, &coords, &retired).await?;
+        cite_observations(&db, &coords, &mut statuses).await;
+        return Some(statuses);
     }
     // Both branches go through one cache. While a wave runs, its lanes move
     // with nothing to announce each move, so the live branch is bounded by age
@@ -1291,6 +1302,7 @@ fn clear_conflicting_verdict(status: &mut NodeCheckStatus, diagnostic: &str) {
     status.state = NodeCheckState::Pending;
     status.request_id = None;
     status.observation_id = None;
+    status.citation = None;
     status.cached = None;
     status.duration_ms = None;
     status.ran_at = None;
@@ -1366,6 +1378,8 @@ async fn compute_node_check_statuses(
     append_durability_notices(&mut statuses, durability);
     append_durability_notices(&mut statuses, Ok(orch.review_durability_errors(job_id)));
     clock.lap("durability");
+    cite_observations(&db, &coords, &mut statuses).await;
+    clock.lap("citations");
     clock.report(job_id, branch);
     Some(statuses)
 }
@@ -1916,7 +1930,7 @@ pub(crate) async fn node_check_statuses_at_head(
         .filter(|base| base != head),
     };
     clock.lap("judged_range");
-    let statuses = statuses_at_range(
+    let mut statuses = statuses_at_range(
         orch,
         job_id,
         &db,
@@ -1928,6 +1942,7 @@ pub(crate) async fn node_check_statuses_at_head(
         &mut clock,
     )
     .await?;
+    cite_observations(&db, &coords, &mut statuses).await;
     clock.report(job_id, "at-head");
     Some(statuses)
 }
@@ -2307,6 +2322,7 @@ fn assemble_statuses(
                 .or(handoff_notice);
             NodeCheckStatus {
                 observation_id: None,
+                citation: None,
                 job_id: job_id.to_string(),
                 request_id: request_ids.get(&name).cloned(),
                 name,
@@ -2485,6 +2501,7 @@ fn status_from_row(
     let evidence = row_evidence(row, parsed.as_ref(), expects_enumeration);
     NodeCheckStatus {
         observation_id: row.source_observation_id.clone(),
+        citation: None,
         job_id: job_id.to_string(),
         request_id,
         name: row.check_name.clone(),
@@ -2708,6 +2725,91 @@ pub(crate) fn format_status_annotation(status: &NodeCheckStatus) -> Option<Strin
 
 fn short_commit(commit: &str) -> &str {
     &commit[..commit.len().min(12)]
+}
+
+impl NodeCheckStatus {
+    /// ` <citation>` for a lane line to end with, or nothing for a lane whose
+    /// verdict has no observation (not applicable, main cadence only, still
+    /// running, or an infrastructure row).
+    pub(crate) fn citation_suffix(&self) -> String {
+        self.citation
+            .as_deref()
+            .map(|citation| format!(" {citation}"))
+            .unwrap_or_default()
+    }
+}
+
+/// An observation's citation, in the form its own page prints:
+/// `[rust-tests@060f1aee6d16](cairn://p/cairn/check-observations/269246)`.
+pub(crate) fn observation_citation(
+    project_key: &str,
+    check_name: &str,
+    commit_sha: &str,
+    number: u64,
+) -> String {
+    format!(
+        "[{check_name}@{}]({})",
+        short_commit(commit_sha),
+        cairn_uri::build_project_check_observation_uri(project_key, number)
+    )
+}
+
+/// Each named observation's citation, by observation id. An id the project's
+/// ledger does not hold (or holds without a number) is absent, and an
+/// unreadable ledger answers with none: a lane line without its citation is
+/// still a true line.
+pub(crate) async fn observation_citations(
+    db: &LocalDb,
+    project_id: &str,
+    project_key: &str,
+    ids: Vec<String>,
+) -> HashMap<String, String> {
+    if ids.is_empty() {
+        return HashMap::new();
+    }
+    let ids = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".into());
+    let (project_id, project_key) = (project_id.to_string(), project_key.to_string());
+    db.read(|conn| {
+        let (project_id, project_key, ids) = (project_id.clone(), project_key.clone(), ids.clone());
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    "SELECT id, check_name, commit_sha, number FROM check_result_observations
+                      WHERE project_id = ?1 AND number IS NOT NULL
+                        AND id IN (SELECT value FROM json_each(?2))",
+                    cairn_db::turso::params![project_id, ids],
+                )
+                .await?;
+            let mut citations = HashMap::new();
+            while let Some(row) = rows.next().await? {
+                let number = u64::try_from(row.i64(3)?).unwrap_or_default();
+                citations.insert(
+                    row.text(0)?,
+                    observation_citation(&project_key, &row.text(1)?, &row.text(2)?, number),
+                );
+            }
+            Ok(citations)
+        })
+    })
+    .await
+    .map_err(|error| log::debug!("check observation citations unreadable: {error}"))
+    .unwrap_or_default()
+}
+
+/// Fill each lane's [`NodeCheckStatus::citation`] from the observation its
+/// verdict projects, in one read.
+async fn cite_observations(db: &LocalDb, coords: &JobCoords, statuses: &mut [NodeCheckStatus]) {
+    let ids = statuses
+        .iter()
+        .filter_map(|status| status.observation_id.clone())
+        .collect::<Vec<_>>();
+    let citations = observation_citations(db, &coords.project_id, &coords.project_key, ids).await;
+    for status in statuses {
+        status.citation = status
+            .observation_id
+            .as_ref()
+            .and_then(|id| citations.get(id).cloned());
+    }
 }
 
 /// The line a not-placeable lane renders as: the fleet's first sentence of why,
@@ -3466,6 +3568,47 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    /// A lane's citation is read from its project's own ledger: an observation
+    /// another project numbered, or one never numbered, is cited nowhere.
+    #[tokio::test]
+    async fn citations_name_each_numbered_observation_of_the_project_only() {
+        let db = crate::storage::migrated_test_db("citations.db").await;
+        db.execute_script(
+            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
+             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
+               VALUES('p','w','P','cairn','/unused',1,1),('q','w','Q','other','/unused',1,1);
+             INSERT INTO check_result_observations(id,project_id,commit_sha,tree_hash,check_name,input_hash,
+                 environment_fingerprint,exit_code,verdict,complete,reusable,parser_version,result_schema_version,
+                 ran_at,duration_ms,cadence,output_tail)
+               VALUES('red','p','060f1aee6d1690b4a17493abe12558ad51027309','t','rust-tests','i','e',1,'failed',1,1,1,1,1,1,'review',''),
+                     ('foreign','q','060f1aee6d1690b4a17493abe12558ad51027309','t','rust-tests','i','e',0,'passed',1,1,1,1,1,1,'review','');",
+        )
+        .await
+        .unwrap();
+        let number: i64 = db
+            .query_one(
+                "SELECT number FROM check_result_observations WHERE id='red'",
+                (),
+                |row| row.i64(0),
+            )
+            .await
+            .unwrap();
+        let citations = observation_citations(
+            &db,
+            "p",
+            "cairn",
+            vec!["red".into(), "foreign".into(), "absent".into()],
+        )
+        .await;
+        assert_eq!(
+            citations,
+            HashMap::from([(
+                "red".to_string(),
+                format!("[rust-tests@060f1aee6d16](cairn://p/cairn/check-observations/{number})")
+            )])
+        );
+    }
 
     #[test]
     fn a_new_review_wave_never_reads_a_retained_previous_wave_log() {

@@ -1294,6 +1294,11 @@ pub(crate) struct ManualCheckRequest<'a> {
 pub(crate) struct ManualCheckRequestRow<'a> {
     pub id: &'a str,
     pub number: u64,
+    /// Whether a complete red already recorded for this suite at the judged
+    /// commit answers the request before anything is placed
+    /// ([`recorded_red_at_commit`]): an explicitly requested check filed
+    /// without `retry`.
+    pub answer_from_record: bool,
 }
 
 /// Write what a check request's one capture resolved to onto its row: the
@@ -1398,6 +1403,7 @@ pub(crate) async fn run_manual_configured_check_with_progress(
         selection,
     )
     .await?;
+    let answer_from_record = check_request.is_some_and(|request| request.answer_from_record);
     let check_request = check_request.map(|request| request.id);
     let db = crate::execution::routing::owning_db_for_job(&orch.db, &contract.context.job_id)
         .await
@@ -1405,6 +1411,12 @@ pub(crate) async fn run_manual_configured_check_with_progress(
     let job_id = contract.context.job_id.clone();
     if let Some(handle) = check_request {
         record_request_resolution(&db, handle, &contract).await?;
+        if answer_from_record && !retry {
+            if let Some(result) = recorded_red_at_commit(orch, db.clone(), &contract).await {
+                note_recorded_disposition(&db, handle, &contract.context.project_id).await;
+                return Ok(result);
+            }
+        }
     }
     execute_check_contract(
         orch,
@@ -1430,6 +1442,161 @@ pub(crate) async fn run_manual_configured_check_with_progress(
     )
     .await
     .map_err(Into::into)
+}
+
+/// [`ManualConfiguredCheckResult::disposition`] of a request answered by a red
+/// already in the ledger at its exact commit, without placing anything.
+pub(crate) const RECORDED_DISPOSITION: &str = "recorded";
+
+/// The answer the ledger already holds for an explicit check request: the
+/// newest complete verdict of the suite at the exact commit the request
+/// judges, when that verdict is a red the code owns.
+///
+/// The ordinary reuse path answers only an identical input key, and a request
+/// is keyed by the suite's whole-suite command, so a turn-end lane's red over a
+/// filtered selection never answered it: the request ran the suite again. A
+/// red of any selection does answer the whole suite, because every test it
+/// failed is a test the whole suite runs. A green does not: a filtered or
+/// fast-tier pass says nothing about the tests it did not select, so a newest
+/// green leaves the request to run (an identical whole-suite green is reused by
+/// the cache path as before).
+///
+/// Only a verdict answers. A row with a `failure_kind` (timeout, spawn error,
+/// signal death, infrastructure, runner error, environment, cancellation) or
+/// one recorded incomplete is not one and is never read here, so such a stop
+/// always reruns. The verdict must come from a platform the suite counts and
+/// satisfy any placement the request demanded; otherwise the request runs.
+async fn recorded_red_at_commit(
+    orch: &Orchestrator,
+    db: Arc<LocalDb>,
+    contract: &CheckContractSnapshot,
+) -> Option<ManualConfiguredCheckResult> {
+    let (project, commit, suite) = (
+        contract.context.project_id.clone(),
+        contract.context.commit_sha.clone(),
+        contract.plan.name.clone(),
+    );
+    let platforms = contract.placement.verdict_platforms.clone();
+    let lane = format!("{suite} at {commit}");
+    let found = db
+        .read(|conn| {
+            let (project, commit, suite, platforms) =
+                (project.clone(), commit.clone(), suite.clone(), platforms.clone());
+            Box::pin(async move {
+                let mut rows = conn
+                    .query(
+                        "SELECT id,number,tree_hash,input_hash,environment_fingerprint,reusable,ran_at,
+                                exit_code,verdict,verdict_result_json,output_tail,duration_ms,
+                                executor_id,verdict_platform,toolchain_fingerprint
+                           FROM check_result_observations
+                          WHERE project_id=?1 AND commit_sha=?2 AND check_name=?3
+                            AND complete=1 AND failure_kind IS NULL AND number IS NOT NULL
+                          ORDER BY ran_at DESC, number DESC LIMIT 32",
+                        cairn_db::turso::params![project.as_str(), commit.as_str(), suite.as_str()],
+                    )
+                    .await?;
+                while let Some(row) = rows.next().await? {
+                    let platform = row.opt_text(13)?;
+                    if !platforms.is_empty()
+                        && !platform
+                            .as_ref()
+                            .is_some_and(|platform| platforms.contains(platform))
+                    {
+                        continue;
+                    }
+                    if row.text(8)? != "failed" {
+                        return Ok(None);
+                    }
+                    let parsed = row
+                        .opt_text(9)?
+                        .and_then(|json| serde_json::from_str::<ParsedCheckResult>(&json).ok());
+                    let executor_id = row.opt_text(12)?;
+                    let outcome = CheckOutcome {
+                        left_running: None,
+                        consumer_guard: None,
+                        name: suite.clone(),
+                        passed: false,
+                        exit_code: Some(row.i64(7)? as i32),
+                        failure_kind: None,
+                        parsed,
+                        output_tail: row.text(10)?,
+                        cached: false,
+                        duration_ms: row.i64(11)?,
+                        suppressed_after: None,
+                        recorded: Some(crate::execution::cache::RecordedCheckObservation {
+                            id: row.text(0)?,
+                            number: u64::try_from(row.i64(1)?).unwrap_or_default(),
+                            ran_at: row.i64(6)?,
+                            environment_fingerprint: row.text(4)?,
+                            executor_id: executor_id.clone(),
+                            reusable: row.i64(5)? != 0,
+                        }),
+                        not_recorded: None,
+                    };
+                    let machine = crate::execution::cache::ObservationMachine {
+                        executor_id,
+                        verdict_platform: platform,
+                        toolchain_fingerprint: row.opt_text(14)?,
+                    };
+                    return Ok(Some((outcome, row.text(2)?, row.text(3)?, machine)));
+                }
+                Ok(None)
+            })
+        })
+        .await
+        .map_err(|error| {
+            log::warn!("recorded verdicts of {lane} unreadable, so it runs: {error}")
+        })
+        .ok()
+        .flatten()?;
+    let (outcome, tree_hash, input_hash, machine) = found;
+    let mut result = manual_configured_check_result(
+        &contract.plan.name,
+        &contract.context.project_key,
+        contract.context.commit_sha.clone(),
+        tree_hash,
+        input_hash,
+        Some(contract.plan.command.as_str()),
+        outcome,
+    );
+    if result.no_verdict.is_some() {
+        return None;
+    }
+    let instruments = contract
+        .plan
+        .verdict_runtime
+        .iter()
+        .map(|(name, _)| name.clone())
+        .collect::<Vec<_>>();
+    enrich_manual_check_result(
+        orch,
+        &mut result,
+        Some(machine),
+        &contract.placement,
+        &instruments,
+    );
+    if result.placement_unmet.is_some() {
+        return None;
+    }
+    result.disposition = RECORDED_DISPOSITION.to_string();
+    result.capture = contract.capture.clone();
+    Some(result)
+}
+
+/// Say on the request row that the ledger answered it, so nothing reads the
+/// resolution's provisional `fresh` as a run it placed.
+async fn note_recorded_disposition(db: &LocalDb, handle: &str, project_id: &str) {
+    if let Err(error) = db
+        .execute(
+            "UPDATE check_requests SET disposition=?3 WHERE project_id=?1 AND id=?2",
+            cairn_db::turso::params![project_id, handle, RECORDED_DISPOSITION],
+        )
+        .await
+    {
+        log::warn!(
+            "check request {handle} was answered from the ledger but could not say so: {error}"
+        );
+    }
 }
 
 /// The physical batch item a restarted runner re-attaches a check run to: the

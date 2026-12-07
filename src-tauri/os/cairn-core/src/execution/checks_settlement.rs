@@ -435,7 +435,8 @@ impl ChecksSnapshot {
         attention
     }
 
-    /// One lane on its own line: name, state and annotation.
+    /// One lane on its own line: name, state, annotation, and the citation of
+    /// the observation its verdict came from.
     fn lane_line(&self, status: &NodeCheckStatus, annotation: Option<String>) -> String {
         let state = if self.settlement.is_settled() {
             status.state.settled_label()
@@ -445,9 +446,10 @@ impl ChecksSnapshot {
                 state => state.settled_label(),
             }
         };
+        let citation = status.citation_suffix();
         let line = match annotation {
-            Some(annotation) => format!("- {} [{state}] {annotation}", status.name),
-            None => format!("- {} [{state}]", status.name),
+            Some(annotation) => format!("- {} [{state}] {annotation}{citation}", status.name),
+            None => format!("- {} [{state}]{citation}", status.name),
         };
         // The buckets themselves are on `/checks`; the resume carries only the
         // headline of what the base's rows observed.
@@ -764,6 +766,7 @@ mod tests {
     fn lane(name: &str, state: NodeCheckState) -> NodeCheckStatus {
         NodeCheckStatus {
             observation_id: None,
+            citation: None,
             job_id: "job".to_string(),
             request_id: None,
             name: name.to_string(),

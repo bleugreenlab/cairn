@@ -3658,7 +3658,9 @@ fn format_retired_checks_section(
     out
 }
 
-/// One line per lane, with a failing or running lane's output beneath it.
+/// One line per lane, with a failing or running lane's output beneath it. A
+/// lane whose verdict has an observation ends its line with that
+/// observation's citation.
 ///
 /// The words follow [`crate::execution::checks_status::LaneExistence`], the
 /// same states the merge's verdict gate names, so the block a reader sees
@@ -3697,8 +3699,9 @@ fn push_check_lines(
                     .map(|a| format!(" \u{2014} {a}"))
                     .unwrap_or_default();
                 out.push_str(&format!(
-                    "- \u{2298} {}: died without a verdict{annotation}\n",
-                    status.name
+                    "- \u{2298} {}: died without a verdict{annotation}{}\n",
+                    status.name,
+                    status.citation_suffix()
                 ));
                 if let Some(detail) = status
                     .output_tail
@@ -3733,20 +3736,32 @@ fn push_check_lines(
                 let annotation = format_status_annotation(status)
                     .map(|a| format!(" ({a})"))
                     .unwrap_or_default();
-                out.push_str(&format!("- \u{2713} {}{annotation}\n", status.name));
+                out.push_str(&format!(
+                    "- \u{2713} {}{annotation}{}\n",
+                    status.name,
+                    status.citation_suffix()
+                ));
             }
             NodeCheckState::Unverified => {
                 let annotation = format_status_annotation(status)
                     .map(|a| format!(" — {a}"))
                     .unwrap_or_default();
-                out.push_str(&format!("- ⚠ {}{annotation}\n", status.name));
+                out.push_str(&format!(
+                    "- ⚠ {}{annotation}{}\n",
+                    status.name,
+                    status.citation_suffix()
+                ));
             }
             NodeCheckState::Failed => {
                 let annotation = format_status_annotation(status)
                     .map(|a| format!(" \u{2014} {a}"))
                     .or_else(|| formatted_failure_names(status).map(|n| format!(" \u{2014} {n}")))
                     .unwrap_or_default();
-                out.push_str(&format!("- \u{2717} {}{annotation}\n", status.name));
+                out.push_str(&format!(
+                    "- \u{2717} {}{annotation}{}\n",
+                    status.name,
+                    status.citation_suffix()
+                ));
                 if let Some(attribution) = &status.base_attribution {
                     out.push_str(&format!("  - of these, {}\n", attribution.headline()));
                     for line in attribution.line_texts() {
@@ -5375,6 +5390,7 @@ mod tests {
     fn status(name: &str, state: NodeCheckState) -> NodeCheckStatus {
         NodeCheckStatus {
             observation_id: None,
+            citation: None,
             job_id: "job".to_string(),
             request_id: None,
             name: name.to_string(),

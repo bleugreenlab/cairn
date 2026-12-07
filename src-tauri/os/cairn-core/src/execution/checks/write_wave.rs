@@ -2244,7 +2244,25 @@ pub(super) async fn drive_write_wave(
         return None;
     }
     let attributions = write_check_attributions(orch, run_context.job_id.as_str(), &results).await;
-    let summary = format!("Checks: {}", format_check_summary(&results, &attributions));
+    let citations = crate::execution::checks_status::observation_citations(
+        &owning_db,
+        &run_context.project_id,
+        &run_context.project_key,
+        results
+            .iter()
+            .filter_map(|outcome| {
+                outcome
+                    .recorded
+                    .as_ref()
+                    .map(|recorded| recorded.id.clone())
+            })
+            .collect(),
+    )
+    .await;
+    let summary = format!(
+        "Checks: {}",
+        format_check_summary(&results, &attributions, &citations)
+    );
     let summary = match format_answered_elsewhere(&answered_elsewhere) {
         Some(line) => format!("{summary}\n{line}"),
         None => summary,

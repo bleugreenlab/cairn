@@ -644,6 +644,7 @@ fn lane(
 ) -> NodeCheckStatus {
     NodeCheckStatus {
         observation_id: None,
+        citation: None,
         job_id: "job".into(),
         request_id: None,
         name: name.into(),

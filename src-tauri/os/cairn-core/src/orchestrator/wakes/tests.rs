@@ -908,6 +908,7 @@ async fn one_checks_settlement_is_one_message_per_watcher_however_often_routed()
     let snapshot = |observation: &str| {
         let statuses = vec![NodeCheckStatus {
             observation_id: Some(observation.to_string()),
+            citation: None,
             job_id: "job".to_string(),
             request_id: None,
             name: "rust-tests".to_string(),
@@ -1005,6 +1006,7 @@ async fn checks_settled_wake_fires_once_for_its_own_node_then_is_consumed() {
 
     let statuses = vec![NodeCheckStatus {
         observation_id: None,
+        citation: None,
         job_id: "job".to_string(),
         request_id: None,
         name: "rust-tests".to_string(),
@@ -1090,6 +1092,7 @@ fn a_verdictless_subscribe_time_reading_is_confirmed_rather_than_fired_on() {
 
     let lane = |name: &str, state: NodeCheckState| NodeCheckStatus {
         observation_id: None,
+        citation: None,
         job_id: "job".to_string(),
         request_id: None,
         name: name.to_string(),
@@ -1155,6 +1158,7 @@ fn checks_settled_message_carries_verdict_tally_lanes_and_gaps() {
 
     let lane = |name: &str, state: NodeCheckState| NodeCheckStatus {
         observation_id: None,
+        citation: None,
         job_id: "job".to_string(),
         request_id: None,
         name: name.to_string(),
@@ -1202,6 +1206,84 @@ fn checks_settled_message_carries_verdict_tally_lanes_and_gaps() {
     assert!(message.contains(uri));
 }
 
+/// A lane's verdict is cited by the observation it came from, on every surface
+/// that prints the lane: the `/checks` page and PR artifact block, and the
+/// settled wake. A lane with no observation prints none.
+#[test]
+fn every_lane_surface_ends_a_verdict_line_with_the_same_observation_citation() {
+    use crate::execution::checks_settlement::{classify, ChecksSnapshot};
+    use crate::execution::checks_status::{observation_citation, test_status, NodeCheckState};
+    use crate::execution::checks_turn_end::format_checks_section;
+    use crate::messages::delivery::HeadTurn;
+
+    let passed_citation = observation_citation("cairn", "api", &"0a".repeat(20), 269245);
+    let failed_citation = observation_citation(
+        "cairn",
+        "rust-tests",
+        &format!("060f1aee6d16{}", "9".repeat(28)),
+        269246,
+    );
+    assert_eq!(
+        failed_citation,
+        "[rust-tests@060f1aee6d16](cairn://p/cairn/check-observations/269246)"
+    );
+    let mut passed = test_status("api", "gate", "review", NodeCheckState::Passed);
+    passed.citation = Some(passed_citation.clone());
+    passed.executor = Some("bginf-sp2".into());
+    let mut failed = test_status("rust-tests", "advisory", "review", NodeCheckState::Failed);
+    failed.citation = Some(failed_citation.clone());
+    failed.executor = Some("bginf-sp2".into());
+    let not_applicable = test_status(
+        "frontend-tests",
+        "advisory",
+        "review",
+        NodeCheckState::NotApplicable,
+    );
+    let statuses = vec![passed, failed, not_applicable];
+
+    let block = format_checks_section(
+        &statuses,
+        crate::execution::checks_status::WaveCadence::default(),
+    )
+    .unwrap();
+    let snapshot = ChecksSnapshot {
+        settlement: classify(&statuses, HeadTurn::Idle, false),
+        statuses,
+        terminal_reason: None,
+        wave_state: None,
+        retired: None,
+    };
+    let wake =
+        format_checks_settled_message("builder", "cairn://p/cairn/1/1/builder/checks", &snapshot);
+
+    for (surface, text) in [("checks block", &block), ("settled wake", &wake)] {
+        let line = |name: &str| {
+            text.lines()
+                .find(|line| line.contains(name))
+                .unwrap_or_else(|| panic!("{surface} has no {name} line:\n{text}"))
+                .to_string()
+        };
+        let api = line("api");
+        assert!(api.ends_with(&passed_citation), "{surface}: {api}");
+        assert!(
+            api.contains("on bginf-sp2"),
+            "{surface} keeps the machine: {api}"
+        );
+        let rust = line("rust-tests");
+        assert!(rust.ends_with(&failed_citation), "{surface}: {rust}");
+        assert_eq!(
+            rust.matches("check-observations/").count(),
+            1,
+            "{surface}: {rust}"
+        );
+        let frontend = line("frontend-tests");
+        assert!(
+            !frontend.contains("check-observations"),
+            "{surface}: {frontend}"
+        );
+    }
+}
+
 /// A settled wave is read for its verdict, its reds and its greens. Lanes that
 /// need attention lead, and lanes that did not run are rolled up one line per
 /// reason, so a dozen main-only lanes say their shared remedy once.
@@ -1213,6 +1295,7 @@ fn checks_settled_message_leads_with_attention_and_rolls_up_lanes_that_did_not_r
 
     let lane = |name: &str, state: NodeCheckState, when: &str| NodeCheckStatus {
         observation_id: None,
+        citation: None,
         job_id: "job".to_string(),
         request_id: None,
         name: name.to_string(),
@@ -3878,6 +3961,7 @@ mod settled_endings {
         let snapshot = |state: NodeCheckState, wave: &str, reason: &str| {
             let lane = crate::execution::checks_status::NodeCheckStatus {
                 observation_id: None,
+                citation: None,
                 job_id: TARGET.to_string(),
                 request_id: None,
                 name: "rust-lint".to_string(),

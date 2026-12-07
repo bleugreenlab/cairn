@@ -699,7 +699,7 @@ fn check_machine_clause(result: &serde_json::Value, disposition: &str) -> Option
     } else {
         format!("{name} ({})", described.join(", "))
     };
-    Some(if disposition == "cached" {
+    Some(if disposition == "cached" || disposition == "recorded" {
         format!("reused from {machine}")
     } else {
         machine
@@ -767,10 +767,16 @@ fn render_check_run_response(raw: &str) -> Result<(String, bool), String> {
         .get("disposition")
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| incomplete_check_result("the disposition"))?;
-    let cache_line = if disposition == "cached" {
-        "cache hit: suite input tree, verdict environment, schema, and reusable verdict matched"
-    } else {
-        "cache miss: no reusable verdict matched suite input tree, verdict environment, and schema"
+    let cache_line = match disposition {
+        "cached" => {
+            "cache hit: suite input tree, verdict environment, schema, and reusable verdict matched"
+        }
+        "recorded" => {
+            "answered from the record: a complete red is already recorded for this suite at this exact commit, so nothing was placed; --retry runs it afresh"
+        }
+        _ => {
+            "cache miss: no reusable verdict matched suite input tree, verdict environment, and schema"
+        }
     };
     // An inherited batch pin the suite's configuration overruled is stated
     // before anything else, so a lane that landed elsewhere says why.

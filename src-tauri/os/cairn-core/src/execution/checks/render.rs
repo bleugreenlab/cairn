@@ -645,11 +645,14 @@ pub fn lane_breaker_sentence(suppressed: &SuppressedCheck) -> String {
 /// excerpt, so the agent learns WHAT broke without re-running the suite. A red
 /// test lane in `attributions` splits its tally by what main at the branch's
 /// base already fails (`3 of 900 failed; 1 is this branch's`) and lists its
-/// failures by bucket, as the turn-checks wake does. Pure, so it is unit-tested
-/// directly.
+/// failures by bucket, as the turn-checks wake does. A check whose recorded
+/// observation has an entry in `citations` (by observation id, see
+/// [`crate::execution::checks_status::observation_citations`]) ends its status
+/// with that citation. Pure, so it is unit-tested directly.
 pub fn format_check_summary(
     results: &[CheckOutcome],
     attributions: &HashMap<String, crate::execution::checks_base::BaseAttribution>,
+    citations: &HashMap<String, String>,
 ) -> String {
     let header = results
         .iter()
@@ -670,9 +673,15 @@ pub fn format_check_summary(
             } else {
                 '\u{2713}'
             };
+            let citation = o
+                .recorded
+                .as_ref()
+                .and_then(|recorded| citations.get(&recorded.id))
+                .map(|citation| format!(" {citation}"))
+                .unwrap_or_default();
             match summary_annotation(o) {
-                Some(ann) => format!("{mark} {} ({ann})", o.name),
-                None => format!("{mark} {}", o.name),
+                Some(ann) => format!("{mark} {} ({ann}){citation}", o.name),
+                None => format!("{mark} {}{citation}", o.name),
             }
         })
         .collect::<Vec<_>>()
