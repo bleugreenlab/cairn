@@ -40,18 +40,22 @@
 //! detection regime, a silent detector is the dangerous case.
 //!
 //! Every attempt is recorded (its row, its overview line); only news wakes the
-//! `notify` thread ([`observe`], [`CadenceSlots::wake`]). A complete row wakes
+//! `notify` thread ([`observe`], [`CadenceSlots::wake`]). A complete row is news
 //! when it moved something since its own host's previous row, is the first on
-//! its host or the lane's baseline, or is the first row after a non-verdict
-//! ([`row_news`]). A row that moved nothing wakes no one: when it ends a silence
-//! ([`SILENCE_BOUND_MS`] since its predecessor) or is an unchanged per-test red,
-//! it is one line delivered passively under its lane's key, so it rides into
-//! the thread's next turn and replaces the lane's line still unread there. A
-//! non-verdict wakes when it is not the one the lane last announced. An unchanged one (a hold waiting on the same debt, a suppression
+//! its host or the lane's baseline ([`row_movement`]), or is the first row after
+//! a non-verdict. A non-verdict is news when it is not the one the lane last
+//! announced. An unchanged one (a hold waiting on the same debt, a suppression
 //! of the same inputs, a retried refusal whose only change is how stale its
-//! evidence is) wakes no one, and a standing hold re-announces once per bound as
-//! still held. Each wake costs the thread a turn, and a channel that repeats
-//! itself trains its reader to skim the notice that differs.
+//! evidence is) is not, and a standing hold re-announces once per
+//! [`SILENCE_BOUND_MS`] as still held.
+//!
+//! The thread hears its lanes a **bout** at a time ([`bouts`]): every lane a
+//! pass arms for a tip reports into one message, told when the lanes settle or
+//! at the bout's cap, listing only what changed and counting the rest. It wakes
+//! the thread when anything in it is news, and is delivered passively when
+//! nothing is. Incident filing is not held for the bout. Each wake costs the
+//! thread a turn, and a channel that repeats itself trains its reader to skim
+//! the notice that differs.
 //!
 //! Store identity: cadence observations record `cadence = 'main'` and
 //! `job_id = 'main:{project_id}'`. A row is measured against the newest such
@@ -65,6 +69,7 @@
 //! comparison could not be read, keeps the row's measured verdict, and claims
 //! no movement and no merge list.
 
+mod bouts;
 mod corroboration;
 mod incident_sources;
 mod incidents;
@@ -107,14 +112,9 @@ const SETTLE_WINDOW: Duration = Duration::from_secs(10);
 const BOOT_SETTLE_WINDOW: Duration = Duration::from_secs(60);
 /// How often every project is re-armed without a merge.
 pub(crate) const HEARTBEAT: Duration = Duration::from_secs(6 * 60 * 60);
-/// How long after its predecessor a row that moved nothing ends a silence,
-/// owing its thread one passive line that it still stands (never a wake); and
-/// how often a standing hold re-announces itself as still held.
+/// How often a standing hold re-announces itself as still held, and the least
+/// time between two extra filing notices for a project.
 const SILENCE_BOUND_MS: i64 = 60 * 60 * 1000;
-/// The push key prefix of an unmoved row's passive line. One key per lane, so
-/// the attention queue's same-key supersession keeps at most one unread line
-/// per lane for a thread: see [`try_deliver_line`].
-const STANDING_LINE_KEY: &str = "main-cadence-line:";
 /// The name cadence messages are sent under.
 const SENDER: &str = crate::messages::reporters::MAIN_CADENCE.name;
 const REPORTER_URI: &str = crate::messages::reporters::MAIN_CADENCE.uri;
@@ -366,36 +366,22 @@ impl Default for Attempted {
     }
 }
 
-/// What a complete row tells its lane's thread: see [`row_news`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RowNews {
-    /// It changes what the thread knows: the full report wakes the thread.
-    Moved,
-    /// It moved nothing, but the thread's next turn is owed the fact that it
-    /// still stands: one passive line.
-    Standing,
-    /// It moved nothing and is owed nothing: recorded, not posted.
-    Unmoved,
-}
-
 /// An attempt as the announce step weighs it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Observed {
-    /// A complete row, and what it tells its thread: see [`row_news`].
-    Row { news: RowNews },
+    /// A complete row, and whether it moved anything: see [`row_movement`].
+    Row { moved: bool },
     /// An attempt without a verdict, by identity: see [`observe`].
     Unobserved { identity: String, reminds: bool },
 }
 
-/// What the announce step does with an attempt's report. The row and the
-/// overview line are recorded whichever it is.
+/// What the announce step makes of an attempt's report: whether it is news to
+/// the thread, in its bout or on its own. The row and the overview line are
+/// recorded whichever it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Wake {
-    /// Post the report: it carries a change.
+    /// The report carries a change.
     Announce,
-    /// Post one passive line for a row that moved nothing but still stands:
-    /// see [`RowNews::Standing`].
-    RideAlong,
     /// Post that the non-verdict first announced at `since_ms` still stands.
     StillHeld { since_ms: i64 },
     /// Post nothing: the attempt is identical to the one before it.
@@ -458,6 +444,8 @@ pub(crate) struct CadenceSlots {
     standing: HashMap<(String, LaneKey), Standing>,
     /// Extra filing notices share a project bound across its hosts and lanes.
     filing_notices: HashMap<String, i64>,
+    /// Each notify thread's open bout: see [`bouts`].
+    bouts: bouts::Bouts,
     /// Whether the startup default-advance catch-up has observed origin. Until
     /// it has, a pass must not fetch; see [`run_pass`].
     origin_observed: bool,
@@ -621,24 +609,22 @@ impl CadenceSlots {
         self.standing.retain(|key, _| kept(key));
     }
 
-    /// What the announce step does with `observed` on `lane`. A complete row
-    /// wakes when it moved something ([`RowNews::Moved`]), and when it is the
-    /// first row after a standing non-verdict, which it ends. Otherwise it
-    /// rides along as one passive line when it still stands, and posts nothing
-    /// when it is unmoved: ending a silence is not news. A non-verdict wakes
+    /// What the announce step makes of `observed` on `lane`. A complete row is
+    /// news when it moved something ([`row_movement`]), and when it is the
+    /// first row after a standing non-verdict, which it ends; otherwise it is
+    /// quiet, however long after its predecessor it ran. A non-verdict is news
     /// when it is not the one standing, and becomes the one standing; while it
-    /// stands unchanged it wakes again only once per [`SILENCE_BOUND_MS`], and
-    /// only if it reminds.
+    /// stands unchanged it is news again only once per [`SILENCE_BOUND_MS`],
+    /// and only if it reminds.
     fn wake(&mut self, project_id: &str, lane: &CadenceLane, observed: Observed, now: i64) -> Wake {
         let key = (project_id.to_string(), lane.key());
         match observed {
-            Observed::Row { news } => {
+            Observed::Row { moved } => {
                 let ended = self.standing.remove(&key).is_some();
-                match news {
-                    _ if ended => Wake::Announce,
-                    RowNews::Moved => Wake::Announce,
-                    RowNews::Standing => Wake::RideAlong,
-                    RowNews::Unmoved => Wake::Quiet,
+                if ended || moved {
+                    Wake::Announce
+                } else {
+                    Wake::Quiet
                 }
             }
             Observed::Unobserved { identity, reminds } => match self.standing.get_mut(&key) {
@@ -739,8 +725,11 @@ impl CadenceSlots {
     /// Offer `tip` to `lane`. Returns `true` when the caller must start the
     /// lane's run; otherwise the lane is busy and `tip` becomes its one queued
     /// successor, replacing an older queued tip. Another lane's run never
-    /// enters into it.
+    /// enters into it. Either way the lane is armed into its thread's bout,
+    /// which a busy lane's queued run keeps open.
     fn offer(&mut self, lane: &CadenceLane, tip: &Tip, trigger: Trigger, now: i64) -> bool {
+        self.bouts
+            .armed(&tip.project_id, &lane.notify, lane.key(), &tip.commit);
         let key = (tip.project_id.clone(), lane.key());
         match self.lanes.get_mut(&key) {
             Some(run) => {
@@ -766,8 +755,17 @@ impl CadenceSlots {
         }
     }
 
+    /// The bouts of `project_id` ready to tell their threads: see
+    /// [`bouts::Bouts::due`]. An arm resolving a newer tip holds them, since
+    /// its lanes join them.
+    fn due_bouts(&mut self, project_id: &str, now: i64) -> Vec<bouts::Telling> {
+        let arming = self.arming.contains_key(project_id);
+        self.bouts.due(project_id, arming, now)
+    }
+
     /// A lane's run ended. Returns its queued successor, keeping the slot held
-    /// for it, or releases the slot when nothing queued.
+    /// for it, or releases the slot when nothing queued, which settles the
+    /// lane in its bout.
     fn lane_finished(
         &mut self,
         project_id: &str,
@@ -785,6 +783,7 @@ impl CadenceSlots {
             }
             None => {
                 self.lanes.remove(&key);
+                self.bouts.released(project_id, &lane.key());
                 None
             }
         }
@@ -1041,6 +1040,8 @@ fn arm(
                 None => break,
             }
         }
+        // The arm no longer holds back a bout whose lanes all settled.
+        deliver_bouts(&orch, &project_id).await;
     });
 }
 
@@ -1082,6 +1083,7 @@ fn start_lane(orch: &Orchestrator, tip: Tip, lane: CadenceLane, trigger: Trigger
                 None => break,
             }
         }
+        deliver_bouts(&orch, &tip.project_id).await;
     });
 }
 
@@ -3021,6 +3023,9 @@ async fn try_report_lane(
             log::error!("{content}")
         }
     }
+    let movement = verdict
+        .row()
+        .map(|row| row_movement(lane.verdict, row, &comparison));
     let observed = observe(lane.verdict, &verdict, &comparison, commit, attempted);
     let lane_key = (project_id.to_string(), lane.key());
     let (previous_standing, previous_filing_notice) = {
@@ -3041,33 +3046,34 @@ async fn try_report_lane(
     // posts only when it is news of its own, and a pass cancelled yet again
     // posts nothing, since the next boot counts it and announces the rise.
     let filing_news = filing_notice_due(orch, project_id, &filing_note, now);
-    let notice = |text: String| Some(Post::Notice(text));
-    let message = match (escalated, filing_news) {
-        (_, true) => notice(content.clone()),
-        (true, false) => match (&verdict, wake) {
+    // A lane a pass armed reports into its thread's bout, which is told once
+    // its lanes settle. Incident filing is not held for it.
+    let batched =
+        orch.main_cadence
+            .lock()
+            .unwrap()
+            .bouts
+            .is_armed(project_id, &lane.notify, &lane.key());
+    let message = match (filing_news, batched, escalated) {
+        (true, _, _) => Some(content.clone()),
+        (false, true, _) => None,
+        (false, false, true) => match (&verdict, wake) {
             (CadenceVerdict::Cancelled { .. }, _) => None,
-            (_, Wake::Announce) => notice(content.clone()),
-            (_, Wake::StillHeld { since_ms }) => notice(render_still_held(&report, since_ms)),
-            (_, Wake::RideAlong) => Some(Post::Line(render_standing_line(&report))),
+            (_, Wake::Announce) => Some(content.clone()),
+            (_, Wake::StillHeld { since_ms }) => Some(render_still_held(&report, since_ms)),
             (_, Wake::Quiet) => None,
         },
-        (false, false) if rearmed.is_some() => notice(content.clone()),
-        (false, false) => match (wake, &cleared_line) {
-            (Wake::Announce, _) => notice(content.clone()),
-            (Wake::StillHeld { since_ms }, _) => notice(render_still_held(&report, since_ms)),
+        (false, false, false) if rearmed.is_some() => Some(content.clone()),
+        (false, false, false) => match wake {
+            Wake::Announce => Some(content.clone()),
+            Wake::StillHeld { since_ms } => Some(render_still_held(&report, since_ms)),
             // A streak's end is news even on a row that is otherwise not.
-            (Wake::RideAlong, Some(cleared)) => {
-                notice(format!("{}\n{cleared}", render_standing_line(&report)))
-            }
-            (Wake::RideAlong, None) => Some(Post::Line(render_standing_line(&report))),
-            (Wake::Quiet, cleared) => cleared.clone().map(Post::Notice),
+            Wake::Quiet => cleared_line.clone(),
         },
     };
     let delivered = match &message {
-        Some(Post::Notice(message)) => {
-            try_deliver(orch, db, project_id, &lane.notify, message).await
-        }
-        Some(Post::Line(line)) => try_deliver_line(orch, db, project_id, lane, line).await,
+        Some(message) => try_deliver(orch, db, project_id, &lane.notify, message).await,
+        None if batched => Ok(()),
         None => {
             log::info!(
                 "main cadence {} on {}: identical to its predecessor, so recorded and not posted",
@@ -3107,6 +3113,33 @@ async fn try_report_lane(
             restart_streaks::restore(orch, cleared).await;
         }
         return Err(error);
+    }
+    if batched {
+        // Past one cancel, the escalation posted as the lane started stands
+        // in for the boot re-arm's citation, and a pass cancelled yet again is
+        // counted and announced by the next boot.
+        let wake = match (&verdict, escalated) {
+            (CadenceVerdict::Cancelled { .. }, true) => Wake::Quiet,
+            _ => wake,
+        };
+        let mut notes = Vec::new();
+        if let (Some(interruption), false) = (&rearmed, escalated) {
+            notes.push(format!(
+                "re-armed at boot: this pass succeeds {}",
+                interruption.describe()
+            ));
+        }
+        notes.extend(cleared_line);
+        let row = bout_row(lane, &report, movement, wake, notes, filing_news);
+        let opened =
+            orch.main_cadence
+                .lock()
+                .unwrap()
+                .bouts
+                .record(project_id, &lane.notify, row, now);
+        if opened {
+            watch_bout_cap(orch, project_id);
+        }
     }
     if let Some(interruption) = &rearmed {
         let count = !verdict.is_complete();
@@ -3337,7 +3370,7 @@ static DEBT: LazyLock<Regex> =
 
 /// The announce step's one predicate, before the lane's standing non-verdict
 /// is consulted ([`CadenceSlots::wake`]): a complete row and what it tells its
-/// thread ([`row_news`]), or a non-verdict and what makes it the same as
+/// thread ([`row_moved`]), or a non-verdict and what makes it the same as
 /// another.
 ///
 /// A **hold** (the fleet refused to dispatch because the lane's question still
@@ -3358,7 +3391,7 @@ fn observe(
     let (class, cause) = match verdict {
         CadenceVerdict::Complete(row) => {
             return Observed::Row {
-                news: row_news(kind, row, comparison),
+                moved: row_moved(kind, row, comparison),
             }
         }
         CadenceVerdict::NoVerdict { cause, .. } => ("no-verdict", cause),
@@ -3422,9 +3455,14 @@ fn hold_debts(cause: &str) -> Option<(&str, String)> {
     Some((reason, debts.join(" | ")))
 }
 
-/// What a complete row tells its thread. Two questions decide it, and only the
-/// first can wake: whether the row **moved** something since its predecessor,
-/// and, when it did not, whether the thread is still owed one passive line.
+/// Whether a complete row moved anything since its predecessor: the one
+/// decision both the lane's standing ([`observe`]) and its bout read. See
+/// [`row_movement`].
+fn row_moved(kind: LaneVerdict, row: &CadenceRow, comparison: &Comparison) -> bool {
+    row_movement(kind, row, comparison).moved()
+}
+
+/// What a complete row moved since its predecessor.
 ///
 /// A row with no predecessor moved: a baseline, or a lane whose history could
 /// not be read. An exit lane's row moved unless it is a green after a green:
@@ -3438,57 +3476,94 @@ fn hold_debts(cause: &str) -> Option<(&str, String)> {
 /// was red or passed, found no new failure the host explains, and moved no plan-audit
 /// finding or state: then its failing tests and findings are exactly the
 /// previous row's. A row measured against another host's is the first on its
-/// host, which moved.
+/// host, which moved. A test first observed green moved nothing on its own: it
+/// is new, and a rename's move is the removal beside it.
 ///
-/// A row that moved nothing is [`RowNews::Standing`] when it is red, since an
-/// already-announced red that has not changed needs no fresh judgment but the
-/// thread's next turn should know it still stands, or when it ends a silence:
-/// [`SILENCE_BOUND_MS`] or more after its predecessor. Ending a silence is not
-/// news, so neither wakes. Any other row that moved nothing is unmoved.
-fn row_news(kind: LaneVerdict, row: &CadenceRow, comparison: &Comparison) -> RowNews {
+/// A row that moved nothing is not news, however long after its predecessor
+/// it ran and whether it is green or an unchanged red: its bout counts it.
+fn row_movement(kind: LaneVerdict, row: &CadenceRow, comparison: &Comparison) -> bouts::Movement {
+    use bouts::Fact;
+    let mut movement = bouts::Movement::default();
     let Some(previous) = comparison.previous() else {
-        return RowNews::Moved;
+        movement.moves.push(match comparison {
+            Comparison::Unavailable { .. } => "its history could not be read".to_string(),
+            _ => "the lane's baseline".to_string(),
+        });
+        return movement;
     };
-    if row_moved(kind, row, previous, comparison) {
-        RowNews::Moved
-    } else if !row.verdict_passed || row.ran_at_ms - previous.ran_at_ms >= SILENCE_BOUND_MS {
-        RowNews::Standing
-    } else {
-        RowNews::Unmoved
-    }
-}
-
-/// Whether `row` moved anything since `previous`: see [`row_news`].
-fn row_moved(
-    kind: LaneVerdict,
-    row: &CadenceRow,
-    previous: &CadenceRow,
-    comparison: &Comparison,
-) -> bool {
     match kind {
-        LaneVerdict::Exit => !(row.verdict_passed && previous.verdict_passed),
+        LaneVerdict::Exit => match (previous.verdict_passed, row.verdict_passed) {
+            (true, true) => {}
+            (true, false) => movement
+                .moves
+                .push(format!("newly red (exit {})", row.exit_code)),
+            (false, true) => movement.moves.push("newly green".to_string()),
+            (false, false) => movement.moves.push(format!(
+                "red again (exit {}); an exit row cannot tell one failure from another",
+                row.exit_code
+            )),
+        },
         LaneVerdict::PerTest => {
             if !matches!(comparison, Comparison::SameExecutor { .. }) {
-                return true;
+                movement.moves.push(format!(
+                    "the first row on `{}`, compared with the {}",
+                    host(row),
+                    armed(previous)
+                ));
+                return movement;
             }
             let diff = row_diff(row, comparison);
-            !(diff
-                .host_conditions
-                .iter()
-                .all(|group| group.tests.is_empty())
-                && diff.newly_red.is_empty()
-                && diff.newly_green.is_empty()
-                && diff.first_red.is_empty()
-                && diff.removed.is_empty()
-                && diff.red_now_skipped == 0
-                && diff.newly_skipped.is_empty()
-                && diff.audit_newly_red.is_empty()
-                && diff.audit_newly_green.is_empty()
-                // An audit that stopped or started judging moved no finding, but
-                // a row saying nothing about it would read as clean.
-                && audit_state(row) == audit_state(previous))
+            movement.moves.extend(
+                diff.host_conditions
+                    .iter()
+                    .filter(|group| !group.tests.is_empty())
+                    .map(HostConditionGroup::headline),
+            );
+            if diff.red_now_skipped > 0 {
+                movement.moves.push(format!(
+                    "{} red test{} now skipped",
+                    diff.red_now_skipped,
+                    plural(diff.red_now_skipped)
+                ));
+            }
+            // An audit that stopped or started judging moved no finding, but a
+            // row saying nothing about it would read as clean.
+            if audit_state(row) != audit_state(previous) {
+                movement.moves.push(
+                    match audit_state(row) {
+                        Some(true) => "plan audit judging again",
+                        Some(false) => "plan audit not evaluated",
+                        None => "no plan audit recorded",
+                    }
+                    .to_string(),
+                );
+            }
+            let grouped = |groups: &FailureGroups<'_>| -> Vec<String> {
+                groups
+                    .iter()
+                    .flat_map(|(_, tests)| tests.iter().map(|test| test.to_string()))
+                    .collect()
+            };
+            let listed = |tests: &[&str]| -> Vec<String> {
+                tests.iter().map(|test| test.to_string()).collect()
+            };
+            for (fact, tests) in [
+                (Fact::NewlyRed, grouped(&diff.newly_red)),
+                (Fact::FirstRed, grouped(&diff.first_red)),
+                (Fact::AuditNewlyRed, listed(&diff.audit_newly_red)),
+                (Fact::NewlySkipped, listed(&diff.newly_skipped)),
+                (Fact::Removed, listed(&diff.removed)),
+                (Fact::NewlyGreen, listed(&diff.newly_green)),
+                (Fact::AuditNewlyGreen, listed(&diff.audit_newly_green)),
+                (Fact::FirstGreen, listed(&diff.first_green)),
+            ] {
+                movement
+                    .tests
+                    .extend(tests.into_iter().map(|test| (fact, test)));
+            }
         }
     }
+    movement
 }
 
 async fn announce_quiet_lane(
@@ -3608,12 +3683,121 @@ async fn deliver(orch: &Orchestrator, db: &LocalDb, project_id: &str, thread: &s
     }
 }
 
-/// What a report posts to its lane's thread.
-enum Post {
-    /// A report or notice, appended to the thread at the reporter's urgency.
-    Notice(String),
-    /// An unmoved row's one line, delivered passively: see [`try_deliver_line`].
-    Line(String),
+/// Tell every due bout of `project_id` to its thread: one waking message when
+/// anything in it is news, else one passive one. See [`bouts`].
+async fn deliver_bouts(orch: &Orchestrator, project_id: &str) {
+    let tellings = orch
+        .main_cadence
+        .lock()
+        .unwrap()
+        .due_bouts(project_id, now_ms());
+    if tellings.is_empty() {
+        return;
+    }
+    let db = match crate::execution::routing::owning_db_for_project(&orch.db, project_id).await {
+        Ok(db) => db,
+        Err(error) => {
+            for telling in tellings {
+                log::error!(
+                    "main cadence bout for project {project_id}: the project's database is unreachable: {error}; undelivered:\n{}",
+                    telling.content
+                );
+            }
+            return;
+        }
+    };
+    for telling in tellings {
+        let sent = if telling.wakes {
+            try_deliver(orch, &db, project_id, &telling.thread, &telling.content).await
+        } else {
+            let key = format!("{}{project_id}:{}", bouts::BOUT_KEY, telling.thread);
+            try_deliver_passive(
+                orch,
+                &db,
+                project_id,
+                &telling.thread,
+                &key,
+                &telling.content,
+            )
+            .await
+        };
+        if let Err(error) = sent {
+            log::error!("{error}; undelivered:\n{}", telling.content);
+        }
+    }
+}
+
+/// Tell `project_id`'s bouts that have not settled once their cap has passed.
+fn watch_bout_cap(orch: &Orchestrator, project_id: &str) {
+    let orch = orch.clone();
+    let project_id = project_id.to_string();
+    cairn_common::task::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(bouts::BOUT_CAP_MS as u64)).await;
+        deliver_bouts(&orch, &project_id).await;
+    });
+}
+
+/// What `report` contributes to its lane's bout.
+fn bout_row(
+    lane: &CadenceLane,
+    report: &CadenceReport<'_>,
+    movement: Option<bouts::Movement>,
+    wake: Wake,
+    notes: Vec<String>,
+    announced: bool,
+) -> bouts::BoutRow {
+    let row = report.verdict.row();
+    let outcome = match report.verdict {
+        CadenceVerdict::Complete(row) => {
+            let movement = movement.unwrap_or_default();
+            bouts::Outcome::Row {
+                green: row.verdict_passed,
+                recovered: wake == Wake::Announce && !movement.moved(),
+                movement,
+            }
+        }
+        _ => bouts::Outcome::Unobserved {
+            line: unobserved_line(report, wake),
+            news: wake != Wake::Quiet,
+        },
+    };
+    bouts::BoutRow {
+        lane: lane.key(),
+        host: row.map(|row| host(row).to_string()),
+        commit: report
+            .commit
+            .or(row.map(|row| row.commit.as_str()))
+            .map(str::to_string),
+        observation: row.map(|row| row.reference.clone()),
+        merges: report.bracket.merges.clone(),
+        outcome,
+        notes,
+        announced,
+    }
+}
+
+/// A non-verdict as its bout lists it: its class and the first line of its
+/// cause. The lane's observation, when it recorded one, carries the rest.
+fn unobserved_line(report: &CadenceReport<'_>, wake: Wake) -> String {
+    let first_line = |cause: &str| truncate(cause.lines().next().unwrap_or_default().trim(), 240);
+    let line = match report.verdict {
+        CadenceVerdict::Death { cause, .. } => format!("death — {}", first_line(cause)),
+        CadenceVerdict::NoVerdict { cause, .. } => format!("no-verdict — {}", first_line(cause)),
+        CadenceVerdict::Cancelled {
+            stopped_at_unix_ms, ..
+        } => format!("cancelled by restart at {}", stamp(*stopped_at_unix_ms)),
+        CadenceVerdict::AwaitingAdoption { .. } | CadenceVerdict::Complete(_) => {
+            outcome_summary(report.kind, report.verdict)
+        }
+    };
+    match wake {
+        Wake::StillHeld { since_ms } => format!(
+            "still held for {} since {}: {line}",
+            age(report.now_ms, since_ms),
+            stamp(since_ms)
+        ),
+        _ => line,
+    }
 }
 
 async fn notify_thread_id(db: &LocalDb, project_id: &str, thread: &str) -> Result<String, String> {
@@ -3650,30 +3834,28 @@ async fn try_deliver(
     .map_err(|error| format!("main cadence delivery to thread {thread:?} failed: {error}"))
 }
 
-/// Deliver an unmoved row's line to its lane's thread passively, under the
-/// lane's push key. A passive push never rouses an idle thread: it rides into
-/// the thread's next turn. A keyed push supersedes an undelivered push of the
-/// same key in place (`cairn_attention::direct`), so a newer line for a lane
-/// replaces one the thread has not read yet, and a turn reads at most one line
-/// per lane. A thread session that has never run has no next turn for a line
-/// to ride along with, so nothing is written for it.
-async fn try_deliver_line(
+/// Deliver `content` to `thread` passively, under `key`. A passive push never
+/// rouses an idle thread: it rides into the thread's next turn. A keyed push
+/// supersedes an undelivered push of the same key in place
+/// (`cairn_attention::direct`), so a newer one replaces one the thread has not
+/// read yet. It is written only as a direct to the thread's session, not into
+/// its message channel: the observation rows are the record. A thread session
+/// that has never run has no next turn to ride along with, so nothing is
+/// written for it.
+async fn try_deliver_passive(
     orch: &Orchestrator,
     db: &LocalDb,
     project_id: &str,
-    lane: &CadenceLane,
-    line: &str,
+    thread: &str,
+    key: &str,
+    content: &str,
 ) -> Result<(), String> {
-    let thread = lane.notify.as_str();
     let thread_id = notify_thread_id(db, project_id, thread).await?;
     if !crate::threads::thread_is_active(db, &thread_id).await? {
         return Err(format!("main cadence notify thread {thread:?} is closed"));
     }
-    let key = format!(
-        "{STANDING_LINE_KEY}{project_id}:{}:{}",
-        lane.check, lane.platform
-    );
-    let line = line.to_string();
+    let key = key.to_string();
+    let line = content.to_string();
     let written = db
         .write(move |conn| {
             let (thread_id, key, line) = (thread_id.clone(), key.clone(), line.clone());
@@ -3704,7 +3886,9 @@ async fn try_deliver_line(
             })
         })
         .await
-        .map_err(|error| format!("main cadence line to thread {thread:?} failed: {error}"))?;
+        .map_err(|error| {
+            format!("main cadence passive delivery to thread {thread:?} failed: {error}")
+        })?;
     if written {
         let _ = orch.services.emitter.emit(
             "db-change",
@@ -3713,9 +3897,7 @@ async fn try_deliver_line(
         orch.notifier.emit_change("attention_pushes");
     } else {
         log::info!(
-            "main cadence {} on {}: thread {thread:?} has never run, so its line has no turn to ride along with",
-            lane.check,
-            lane.platform
+            "main cadence: thread {thread:?} has never run, so a passive notice has no turn to ride along with"
         );
     }
     Ok(())
@@ -7142,33 +7324,6 @@ fn render_still_held(report: &CadenceReport<'_>, since_ms: i64) -> String {
     )
 }
 
-/// The one line a row that moved nothing posts ([`RowNews::Standing`]): the
-/// lane, its host and tree, its verdict, and how long after its predecessor it
-/// ran. The predecessor's report already carried everything else, and the next
-/// row that moves lists every merge since.
-fn render_standing_line(report: &CadenceReport<'_>) -> String {
-    let (CadenceVerdict::Complete(row), Some(previous)) =
-        (report.verdict, report.comparison.previous())
-    else {
-        return render_report(report);
-    };
-    let standing = if row.verdict_passed {
-        "still green"
-    } else {
-        "still red, unchanged"
-    };
-    format!(
-        "Main cadence · {} · {} on `{}` · `{}`: {} — {standing} (the previous row ran {} earlier) · {}\n",
-        report.check,
-        report.platform,
-        host(row),
-        short_commit(&row.commit),
-        headline_clause(row, report.kind),
-        age(row.ran_at_ms, previous.ran_at_ms),
-        row.reference,
-    )
-}
-
 /// The heartbeat's note for a lane whose current inputs a complete row already
 /// answers but which has posted nothing for a whole heartbeat interval.
 pub(crate) fn render_heartbeat(
@@ -7401,17 +7556,11 @@ mod tests {
         let diff = row_diff(&cleared, &comparison);
         assert_eq!(diff.audit_newly_green, [WIDE]);
         assert!(diff.audit_newly_red.is_empty());
-        assert_eq!(
-            row_news(LaneVerdict::PerTest, &cleared, &comparison),
-            RowNews::Moved
-        );
+        assert!(row_moved(LaneVerdict::PerTest, &cleared, &comparison));
 
-        // The same finding still red moved nothing: it rides along, never wakes.
+        // The same finding still red moved nothing: its bout counts it.
         let unmoved = audited(all_passed("b", HOUR + 1), &[(WIDE, "failed")]);
-        assert_eq!(
-            row_news(LaneVerdict::PerTest, &unmoved, &comparison),
-            RowNews::Standing
-        );
+        assert!(!row_moved(LaneVerdict::PerTest, &unmoved, &comparison));
     }
 
     /// A row that judged nothing moved nothing: not green from a clean row's red,
@@ -7424,19 +7573,13 @@ mod tests {
         let comparison = same(&red);
         let diff = row_diff(&unjudged, &comparison);
         assert!(diff.audit_newly_green.is_empty() && diff.audit_newly_red.is_empty());
-        assert_eq!(
-            row_news(LaneVerdict::PerTest, &unjudged, &comparison),
-            RowNews::Moved
-        );
+        assert!(row_moved(LaneVerdict::PerTest, &unjudged, &comparison));
 
         let comparison = same(&unjudged);
         let diff = row_diff(&red, &comparison);
         assert!(diff.audit_newly_green.is_empty() && diff.audit_newly_red.is_empty());
         assert_eq!(diff.audit_still_red, 0);
-        assert_eq!(
-            row_news(LaneVerdict::PerTest, &red, &comparison),
-            RowNews::Moved
-        );
+        assert!(row_moved(LaneVerdict::PerTest, &red, &comparison));
 
         let clean = audited(all_passed("c", 3 * HOUR), &[]);
         let diff = row_diff(&clean, &comparison);
@@ -9814,9 +9957,7 @@ mod tests {
                 None,
                 &Attempted::default()
             ),
-            Observed::Row {
-                news: RowNews::Moved
-            }
+            Observed::Row { moved: true }
         );
         let text = exit_report(&verdict, &comparison, &bracket);
         assert!(
@@ -10009,39 +10150,27 @@ mod tests {
         let green = || tsc_row("g", "c", HOUR, 0);
         let red = || tsc_row("r", "c", HOUR, 2);
         let exit = |row: &CadenceRow, comparison: &Comparison| {
-            row_news(LaneVerdict::Exit, row, comparison)
+            row_moved(LaneVerdict::Exit, row, comparison)
         };
-        assert_eq!(
-            exit(&green(), &same(&green())),
-            RowNews::Unmoved,
-            "still green"
-        );
-        assert_eq!(
-            exit(&green(), &Comparison::OtherExecutor { previous: green() }),
-            RowNews::Unmoved,
+        assert!(!exit(&green(), &same(&green())), "still green");
+        assert!(
+            !exit(&green(), &Comparison::OtherExecutor { previous: green() }),
             "still green across hosts"
         );
-        assert_eq!(exit(&green(), &same(&red())), RowNews::Moved, "newly green");
-        assert_eq!(
+        assert!(exit(&green(), &same(&red())), "newly green");
+        assert!(
             exit(&red(), &same(&red())),
-            RowNews::Moved,
             "still red: nothing an exit row stores tells one failure from another"
         );
-        assert_eq!(
-            exit(&green(), &Comparison::Baseline),
-            RowNews::Moved,
-            "baseline"
-        );
+        assert!(exit(&green(), &Comparison::Baseline), "baseline");
         let mut later = green();
         later.ran_at_ms += SILENCE_BOUND_MS + MINUTE;
-        assert_eq!(
-            exit(&later, &same(&green())),
-            RowNews::Standing,
-            "a green ending a silence rides along and does not wake"
+        assert!(
+            !exit(&later, &same(&green())),
+            "a green ending a silence is not news"
         );
-        assert_eq!(
+        assert!(
             exit(&later, &same(&red())),
-            RowNews::Moved,
             "after a red it is newly green, however late"
         );
     }
@@ -10238,8 +10367,8 @@ mod tests {
         assert_eq!(wake(&r3, &same(&r2)), Wake::Announce, "one newly red");
         assert_eq!(
             wake(&r4, &same(&r3)),
-            Wake::RideAlong,
-            "an unchanged still-red set rides along and wakes no one"
+            Wake::Quiet,
+            "an unchanged still-red set wakes no one"
         );
         assert_eq!(
             wake(&r5, &same(&r4)),
@@ -10268,55 +10397,130 @@ mod tests {
     /// cairn/8447: 954 of 1,590 cadence notices in four days were a green
     /// after a green that woke its thread only for ending an hour's silence.
     #[test]
-    fn ending_a_silence_rides_along_while_a_first_row_or_a_move_wakes() {
+    fn ending_a_silence_is_not_news_while_a_first_row_or_a_move_is() {
         let green = [("a", TestOutcome::Passed)];
         let before = row("r1", "c1", 0, &green);
-        let news = |current: &CadenceRow, comparison: &Comparison| {
-            row_news(LaneVerdict::PerTest, current, comparison)
+        let moved = |current: &CadenceRow, comparison: &Comparison| {
+            row_moved(LaneVerdict::PerTest, current, comparison)
         };
-        assert_eq!(
-            news(
-                &row("r2", "c2", SILENCE_BOUND_MS - 1, &green),
-                &same(&before)
-            ),
-            RowNews::Unmoved
-        );
         let late = 61 * MINUTE;
-        assert_eq!(
-            news(&row("r2", "c2", late, &green), &same(&before)),
-            RowNews::Standing,
-            "a silence ended and nothing moved: one passive line"
+        assert!(
+            !moved(&row("r2", "c2", late, &green), &same(&before)),
+            "a silence ended and nothing moved"
         );
-        assert_eq!(
-            news(
+        assert!(
+            moved(
                 &row("r2", "c2", late, &[("a", failed("boom"))]),
                 &same(&before)
             ),
-            RowNews::Moved,
             "a test turned red"
         );
-        assert_eq!(
-            news(
+        assert!(
+            moved(
                 &on("fedora", row("r2", "c2", MINUTE, &green)),
                 &Comparison::OtherExecutor {
                     previous: before.clone()
                 }
             ),
-            RowNews::Moved,
             "the first row on a host"
         );
-        assert_eq!(
-            news(&row("r2", "c2", late, &green), &Comparison::Baseline),
-            RowNews::Moved,
+        assert!(
+            moved(&row("r2", "c2", late, &green), &Comparison::Baseline),
             "a baseline"
         );
+        // A rename is a removal and a first-observed green, and the removal
+        // is the move: the new name alone says only that a test is new.
+        let renamed = row("r3", "c3", MINUTE, &[("b", TestOutcome::Passed)]);
+        let movement = row_movement(LaneVerdict::PerTest, &renamed, &same(&before));
+        assert_eq!(
+            movement.tests,
+            [
+                (bouts::Fact::Removed, "a".to_string()),
+                (bouts::Fact::FirstGreen, "b".to_string())
+            ]
+        );
+        assert!(movement.moved());
 
         let lane = linux_lane();
         let mut slots = CadenceSlots::default();
-        let mut wake = |news: RowNews| slots.wake("p", &lane, Observed::Row { news }, late);
-        assert_eq!(wake(RowNews::Standing), Wake::RideAlong);
-        assert_eq!(wake(RowNews::Unmoved), Wake::Quiet);
-        assert_eq!(wake(RowNews::Moved), Wake::Announce);
+        let mut wake = |moved: bool| slots.wake("p", &lane, Observed::Row { moved }, late);
+        assert_eq!(wake(false), Wake::Quiet);
+        assert_eq!(wake(true), Wake::Announce);
+    }
+
+    /// Acceptance (cairn/8476): a merge that supersedes the tip mid-bout rolls
+    /// the bout into the newer tip. Each busy lane queues the newer tip and
+    /// stays armed, so the thread is told once, after the last lane settles,
+    /// with both tips' merges.
+    #[test]
+    fn a_bout_superseded_mid_way_is_told_once_with_both_tips_merges() {
+        let mut slots = CadenceSlots::default();
+        let (linux, macos) = (linux_lane(), macos_lane());
+        let (t1, t2) = (tip("p", "1111111111111111"), tip("p", "2222222222222222"));
+        let at = |lane: &CadenceLane, host: &str, tip: &Tip, merges: &[&str]| bouts::BoutRow {
+            lane: lane.key(),
+            host: Some(host.to_string()),
+            commit: Some(tip.commit.clone()),
+            observation: Some(format!(
+                "cairn://p/cairn/check-observations/{host}-{}",
+                short_commit(&tip.commit)
+            )),
+            merges: merges
+                .iter()
+                .map(|commit| BracketMerge {
+                    commit: commit.to_string(),
+                    subject: format!("merge {commit}"),
+                    pr: None,
+                    issue: None,
+                })
+                .collect(),
+            outcome: bouts::Outcome::Row {
+                green: true,
+                movement: bouts::Movement::default(),
+                recovered: false,
+            },
+            notes: Vec::new(),
+            announced: false,
+        };
+        assert!(slots.offer(&linux, &t1, Trigger::Merge, 0));
+        assert!(slots.offer(&macos, &t1, Trigger::Merge, 0));
+        slots
+            .bouts
+            .record("p", "testing", at(&linux, "bbs", &t1, &["m1"]), MINUTE);
+        // The next merge lands while both lanes still run t1.
+        assert!(!slots.offer(&linux, &t2, Trigger::Merge, 2 * MINUTE));
+        assert!(!slots.offer(&macos, &t2, Trigger::Merge, 2 * MINUTE));
+        assert!(slots.lane_finished("p", &linux, 3 * MINUTE).is_some());
+        slots
+            .bouts
+            .record("p", "testing", at(&linux, "bbs", &t2, &["m2"]), 4 * MINUTE);
+        assert!(slots.lane_finished("p", &linux, 4 * MINUTE).is_none());
+        assert!(slots.due_bouts("p", 4 * MINUTE).is_empty(), "macos runs");
+        slots
+            .bouts
+            .record("p", "testing", at(&macos, "sp2", &t1, &["m1"]), 20 * MINUTE);
+        assert!(slots.lane_finished("p", &macos, 20 * MINUTE).is_some());
+        assert!(
+            slots.due_bouts("p", 20 * MINUTE).is_empty(),
+            "macos runs t2"
+        );
+        slots
+            .bouts
+            .record("p", "testing", at(&macos, "sp2", &t2, &["m2"]), 40 * MINUTE);
+        assert!(slots.lane_finished("p", &macos, 40 * MINUTE).is_none());
+        let told = slots.due_bouts("p", 40 * MINUTE);
+        assert_eq!(told.len(), 1, "{told:#?}");
+        let content = &told[0].content;
+        assert!(
+            content.starts_with(
+                "**Main cadence · bout at `222222222222`** (rolled up from `111111111111`) — 2 lanes on 2 hosts: nothing changed."
+            ),
+            "{content}"
+        );
+        assert!(content.contains("**Merges (2)**"), "{content}");
+        assert_eq!(content.matches("merge m1").count(), 1, "{content}");
+        assert_eq!(content.matches("merge m2").count(), 1, "{content}");
+        assert!(slots.due_bouts("p", 41 * MINUTE).is_empty());
     }
 
     /// An exit lane's comparison rows are its own check's whole-command rows:
@@ -10488,10 +10692,7 @@ mod tests {
             }
             other => panic!("expected the same-host comparison kept, got {other:?}"),
         }
-        assert_eq!(
-            row_news(LaneVerdict::PerTest, &current, &compared),
-            RowNews::Unmoved
-        );
+        assert!(!row_moved(LaneVerdict::PerTest, &current, &compared));
 
         // The neighbour lookup fails: the same-host diff stands, but how far
         // another host covers main is unknown, so no merge is listed uncovered.
@@ -10523,10 +10724,7 @@ mod tests {
             "{compared:?}"
         );
         assert!(bracket_base(&complete, &compared).is_none());
-        assert_eq!(
-            row_news(LaneVerdict::PerTest, &current, &compared),
-            RowNews::Moved
-        );
+        assert!(row_moved(LaneVerdict::PerTest, &current, &compared));
 
         // No row on this host, and the platform lookup fails: unknown, not a
         // cross-host comparison and not a baseline.
@@ -11126,12 +11324,12 @@ mod tests {
         ).await.unwrap(), 1);
     }
 
-    /// cairn/8447: a green after a green past the silence bound reaches the
-    /// thread as one passive line, a second one for the lane before the thread
-    /// reads the first replaces it, and a green after a red still steers in
-    /// full.
+    /// cairn/8476: an armed lane's report posts nothing of its own. Its bout
+    /// is told once the lane settles: passively when nothing changed, a newer
+    /// passive bout replacing one the thread has not read, and as one waking
+    /// message listing the change when something did.
     #[tokio::test]
-    async fn an_unmoved_row_rides_along_as_one_line_per_lane_and_a_moved_one_steers() {
+    async fn an_armed_lane_is_told_in_its_bout_passive_unless_something_changed() {
         let root = tempfile::tempdir().unwrap();
         let (orch, db) = notifying_orchestrator(&root).await;
         db.execute_script(
@@ -11198,53 +11396,167 @@ mod tests {
             .filing_notices
             .insert("p".into(), now_ms());
 
+        let arm = |commit: &str| {
+            orch.main_cadence
+                .lock()
+                .unwrap()
+                .offer(&lane, &tip("p", commit), Trigger::Merge, 0)
+        };
+        let settle = || {
+            let (orch, lane) = (&orch, &lane);
+            async move {
+                orch.main_cadence
+                    .lock()
+                    .unwrap()
+                    .lane_finished("p", lane, 0);
+                deliver_bouts(orch, "p").await;
+            }
+        };
+
         db.execute_script(recorded("g0", start, 0)).await.unwrap();
+        assert!(arm("c-g1"));
         report(tsc_row("g1", "c-g1", start + late, 0)).await;
+        assert!(
+            directs("passive").await.is_empty() && directs("steer").await.is_empty(),
+            "an armed lane posts nothing until its bout settles"
+        );
+        settle().await;
         db.execute_script(recorded("g1", start + late, 0))
             .await
             .unwrap();
+        assert!(arm("c-g2"));
         report(tsc_row("g2", "c-g2", start + 2 * late, 0)).await;
+        settle().await;
 
-        let lines = directs("passive").await;
-        assert_eq!(lines.len(), 2, "{lines:#?}");
-        for line in &lines {
-            assert_eq!(line.trim_end().lines().count(), 1, "one line: {line}");
-            assert!(
-                line.contains("passed — still green (the previous row ran 1h 1m earlier)"),
-                "{line}"
-            );
-        }
+        let told = directs("passive").await;
+        assert_eq!(told.len(), 2, "{told:#?}");
+        assert!(
+            told[1].starts_with(
+                "**Main cadence · bout at `c-g2`** — 1 lane on 1 host: nothing changed."
+            ) && told[1].contains("Unchanged: 1 lane still green.")
+                && told[1].contains("typecheck · linux cairn://p/cairn/check-observations/g2"),
+            "{}",
+            told[1]
+        );
         assert!(directs("steer").await.is_empty(), "nothing woke the thread");
         assert!(cadence_messages(&db).await.is_empty());
         let pending = db
             .query_all(
                 "SELECT p.wake, m.content FROM attention_pushes p JOIN messages m ON m.id = p.fingerprint
-                  WHERE p.recipient='thread-job' AND p.key LIKE 'main-cadence-line:%'
+                  WHERE p.recipient='thread-job' AND p.key LIKE 'main-cadence-bout:%'
                     AND p.delivered_event_id IS NULL AND p.retired_at IS NULL",
                 (),
                 |row| Ok((row.text(0)?, row.text(1)?)),
             )
             .await
             .unwrap();
-        assert_eq!(pending.len(), 1, "one unread line per lane: {pending:#?}");
+        assert_eq!(pending.len(), 1, "one unread passive bout: {pending:#?}");
         assert_eq!(pending[0].0, "passive");
         assert!(
             pending[0].1.contains("check-observations/g2"),
-            "the newer line replaced the older: {}",
+            "the newer bout replaced the older: {}",
             pending[0].1
         );
 
         db.execute_script(recorded("r3", start + 3 * late, 2))
             .await
             .unwrap();
+        assert!(arm("c-g4"));
         report(tsc_row("g4", "c-g4", start + 4 * late, 0)).await;
+        settle().await;
         let woke = directs("steer").await;
         assert_eq!(woke.len(), 1, "{woke:#?}");
         assert!(
-            woke[0].starts_with("**Main cadence · typecheck · linux on")
-                && woke[0].contains("passed — newly green**"),
-            "the full report: {}",
+            woke[0].starts_with("**Main cadence · bout at `c-g4`** — 1 lane on 1 host: 1 changed.")
+                && woke[0].contains(
+                    "- typecheck · linux on `bbs` · `c-g4`: green; newly green — cairn://p/cairn/check-observations/g4"
+                ),
+            "{}",
             woke[0]
+        );
+    }
+
+    /// Acceptance (cairn/8476): a lane death files its incident as the lane
+    /// reports, never held for its bout, and the bout still names the death.
+    #[tokio::test]
+    async fn a_lane_death_files_at_once_and_its_bout_still_names_it() {
+        let root = tempfile::tempdir().unwrap();
+        let (orch, db) = notifying_orchestrator(&root).await;
+        db.execute_script(
+            "INSERT INTO runs(id, project_id, job_id, status, created_at, updated_at)
+               VALUES('thread-run','p','thread-job','live',1,1);",
+        )
+        .await
+        .unwrap();
+        let lane = CadenceLane {
+            platform: "windows".into(),
+            ..linux_lane()
+        };
+        let mut tip = tip("p", "tip");
+        tip.repository = root.path().join("absent-repo");
+        let context = tip.context(Trigger::Merge);
+        assert!(orch
+            .main_cadence
+            .lock()
+            .unwrap()
+            .offer(&lane, &tip, Trigger::Merge, 1));
+        // No windows machine: the lane dies.
+        run_resolved_lane(
+            &orch,
+            db.clone(),
+            &context,
+            &lane,
+            Ok(CheckContractSnapshot::for_cadence_test(&orch, "windows")),
+        )
+        .await;
+        assert_eq!(
+            db.query_one("SELECT COUNT(*) FROM main_incidents", (), |r| r.i64(0))
+                .await
+                .unwrap(),
+            1,
+            "the death's incident is filed before its bout settles"
+        );
+        let directs = || {
+            let db = &db;
+            async move {
+                db.query_all(
+                    "SELECT content, urgency FROM messages WHERE channel_type='direct'
+                       AND sender_name='main cadence' ORDER BY rowid",
+                    (),
+                    |row| Ok((row.text(0)?, row.opt_text(1)?)),
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let before = directs().await;
+        assert!(before
+            .iter()
+            .all(|(content, _)| !content.starts_with("**Main cadence · bout")));
+        orch.main_cadence
+            .lock()
+            .unwrap()
+            .lane_finished("p", &lane, 2);
+        deliver_bouts(&orch, "p").await;
+        let after = directs().await;
+        let bouts: Vec<_> = after
+            .iter()
+            .filter(|(content, _)| content.starts_with("**Main cadence · bout at `tip`**"))
+            .collect();
+        assert_eq!(bouts.len(), 1, "{after:#?}");
+        let (content, urgency) = bouts[0];
+        assert!(
+            content.contains("- rust-tests · windows · `tip`: death — "),
+            "{content}"
+        );
+        // A death posted in full with its filing note is not news twice.
+        let posted_in_full = before
+            .iter()
+            .any(|(content, _)| content.contains("MAIN CADENCE DID NOT COMPLETE"));
+        assert_eq!(
+            urgency.as_deref() == Some("passive"),
+            posted_in_full,
+            "{content}"
         );
     }
 
