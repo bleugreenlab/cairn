@@ -282,6 +282,12 @@ pub(crate) async fn publish_managed_branch(
         .is_some_and(|repo| crate::mcp::git::has_remote(Path::new(&repo)));
     if !has_origin {
         log::info!("publish `{branch}`: no `origin` remote; nothing to publish");
+        crate::mcp::handlers::run::held::settle_unpublished(
+            &orch.db.local,
+            &owner.project_id,
+            branch,
+        )
+        .await;
         return Ok(());
     }
     let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
@@ -295,6 +301,10 @@ pub(crate) async fn publish_managed_branch(
         admission,
     };
     let published = publisher.publish().await?;
+    // Still under the reservation, so no drain marked a row `unpublished`
+    // after the head this push carried was read.
+    crate::mcp::handlers::run::held::settle_unpublished(&orch.db.local, &owner.project_id, branch)
+        .await;
     let observation = orch.base_branch_sync.observe();
     crate::orchestrator::base_branch_sync::record_publication(
         orch,
@@ -1385,6 +1395,14 @@ async fn merge_request_jobs_for_branch(
     .unwrap_or_default()
 }
 
+/// How [`InflightRunBatch::hold_clause`] opens, and what follows the batch's
+/// description in it. A refusal stored as text (a held publication's last
+/// error) is rendered later as history by cutting the clause out between these
+/// two, because by then the batch and its cancel command are usually stale.
+pub(crate) const HOLD_CLAUSE_LEAD: &str = "run batch `";
+pub(crate) const HOLD_CLAUSE_RELEASE: &str =
+    ", which carries a commit_msg and may commit to this branch; cancel it with ";
+
 /// A `run` batch whose durable suspension row is still open: the thing that
 /// holds a branch at the base-advance mutation boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1454,7 +1472,7 @@ impl InflightRunBatch {
             .as_ref()
             .map(|progress| format!("; {}", progress.describe(now_ms)))
             .unwrap_or_default();
-        format!("run batch `{batch}`{label}{owner}{parked}{progress}")
+        format!("{HOLD_CLAUSE_LEAD}{batch}`{label}{owner}{parked}{progress}")
     }
 
     /// Its handle segment: its number, or its request id for a batch received
@@ -1466,7 +1484,7 @@ impl InflightRunBatch {
     /// The capability behind every branch refusal, with its direct release.
     pub fn hold_clause(&self) -> String {
         format!(
-            "{}, which carries a commit_msg and may commit to this branch; cancel it with {}",
+            "{}{HOLD_CLAUSE_RELEASE}{}",
             self.describe(),
             cancel_action(self)
         )

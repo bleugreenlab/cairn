@@ -5383,6 +5383,71 @@ pub(crate) mod slot_publication_tests {
             .expect("once a push carries it, the merge may proceed");
         assert_eq!(held_status(&orch, "attempt-3231").await.0, "landed");
     }
+    /// An owed push is discharged by the next landing on the branch whose
+    /// push succeeds, not only by a PR artifact action: that push carries the
+    /// branch's whole head. Left owed, the row reads as queued work nothing
+    /// will publish (cairn/8356).
+    #[tokio::test]
+    #[serial_test::serial(jj)]
+    async fn an_ordinary_landing_whose_push_succeeds_settles_an_unpublished_held_row() {
+        let Some(mut fx) = straddle(None, &[("mine.rs", "the batch's work\n")]).await else {
+            eprintln!("skipping an_ordinary_landing_settles_an_unpublished_row: jj not resolvable");
+            return;
+        };
+        let orch = orchestrator(&fx).await;
+        hold(&orch, &mut fx, "later").await;
+        create_bookmark(&fx, "later", &fx.base);
+        let unreachable = fx.repository.join("no-such-origin.git");
+        git(
+            &fx.repository,
+            &["remote", "add", "origin", &unreachable.to_string_lossy()],
+        );
+        let drained = drain(&orch, &fx, "later").await;
+        let notes =
+            held::settle_drained(&orch, drained, crate::orchestrator::BatchAdmission::None).await;
+        assert_eq!(
+            held_status(&orch, "attempt-3231").await.0,
+            "unpublished",
+            "the refused push leaves it owed: {notes:?}"
+        );
+
+        let origin = tempfile::tempdir().unwrap();
+        git(origin.path(), &["init", "-b", "main", "-q", "--bare"]);
+        git(
+            &fx.repository,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                &origin.path().to_string_lossy(),
+            ],
+        );
+        // The rung every landing climbs after its logical-head transaction.
+        let head = bookmark_at(&fx, "later");
+        let report = climb_landing_rungs(
+            &orch,
+            &LandingRungs {
+                project_id: "project",
+                store_dir: fx.store(),
+                branch: "later",
+                routed: None,
+                admission: crate::orchestrator::BatchAdmission::None,
+            },
+            &head,
+            Ok(()),
+        )
+        .await;
+        report.published.expect("the push succeeds");
+        assert_eq!(
+            held_status(&orch, "attempt-3231").await.0,
+            "landed",
+            "the successful push settled it"
+        );
+        assert!(held::blocking_rows(&orch.db.local, "project", "later")
+            .await
+            .unwrap()
+            .is_empty());
+    }
     /// A base that advances between preparation and the lock is caught by
     /// revalidation: the branch is prepared again onto the new base and the
     /// sealed delta is planned again onto that preparation, so what lands
