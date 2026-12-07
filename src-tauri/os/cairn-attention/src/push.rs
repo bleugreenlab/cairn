@@ -868,6 +868,25 @@ const PENDING_DRAIN_ORDER: &str = "ORDER BY CASE
                          ELSE 2 END,
                        p.created_at ASC, p.id ASC";
 
+/// A recipient's (`?1`) active pending pushes, in [`PENDING_DRAIN_ORDER`],
+/// and only those at boundary `?2` when `at_boundary`.
+///
+/// `delivered_event_id IS NULL AND retired_at IS NULL` is spelled term for
+/// term as the partial indexes over active pending rows spell their predicate
+/// (migration 0196): Turso substitutes a partial index only when the query's
+/// terms imply it, and without one the drain walks every push the recipient
+/// ever received.
+fn pending_drain_sql(at_boundary: bool) -> String {
+    let boundary = if at_boundary { "AND p.boundary=?2" } else { "" };
+    format!(
+        "SELECT p.id, p.recipient, p.content_ref, p.wake, p.boundary, p.key, p.created_at, p.delivered_event_id, p.generation
+           FROM attention_pushes p
+          WHERE p.recipient=?1 AND p.delivered_event_id IS NULL AND p.retired_at IS NULL
+            {boundary}
+          {PENDING_DRAIN_ORDER}"
+    )
+}
+
 /// All undelivered pushes for a recipient, in [`PENDING_DRAIN_ORDER`]. The
 /// general drain primitive; wake/boundary filtering for specific drain sites is
 /// a caller concern (see [`pending_at_boundary`] for the per-boundary view).
@@ -877,15 +896,7 @@ pub async fn list_pending(db: &LocalDb, recipient: &str) -> DbResult<Vec<Push>> 
         let recipient = recipient.clone();
         Box::pin(async move {
             let mut rows = conn
-                .query(
-                    format!(
-                        "SELECT p.id, p.recipient, p.content_ref, p.wake, p.boundary, p.key, p.created_at, p.delivered_event_id, p.generation
-                     FROM attention_pushes p
-                     WHERE p.recipient=?1 AND p.delivered_event_id IS NULL AND p.retired_at IS NULL
-                     {PENDING_DRAIN_ORDER}"
-                    ),
-                    params![recipient.as_str()],
-                )
+                .query(pending_drain_sql(false), params![recipient.as_str()])
                 .await?;
             let mut out = Vec::new();
             while let Some(row) = rows.next().await? {
@@ -912,13 +923,7 @@ pub async fn pending_at_boundary(
         Box::pin(async move {
             let mut rows = conn
                 .query(
-                    format!(
-                        "SELECT p.id, p.recipient, p.content_ref, p.wake, p.boundary, p.key, p.created_at, p.delivered_event_id, p.generation
-                     FROM attention_pushes p
-                     WHERE p.recipient=?1 AND p.delivered_event_id IS NULL AND p.retired_at IS NULL
-                       AND p.boundary=?2
-                     {PENDING_DRAIN_ORDER}"
-                    ),
+                    pending_drain_sql(true),
                     params![recipient.as_str(), boundary.as_str()],
                 )
                 .await?;
@@ -3128,6 +3133,44 @@ mod tests {
         // router resolves every unretired review push in one batch.
         for batch in [64, 400] {
             subject_resolution_plans_at(&db, batch).await;
+        }
+    }
+
+    /// Both drains run on every MCP tool call, so their cost must follow the
+    /// recipient's live backlog, never the push history retirement exists to
+    /// leave behind. That holds only while they seek one of the two partial
+    /// indexes over active pending rows (`idx_attention_pushes_pending` or
+    /// `idx_attention_pushes_supersede`, migration 0196): either leads with the
+    /// recipient and contains only those rows, and the planner may pick either.
+    /// The sort is expected: [`PENDING_DRAIN_ORDER`] leads with a steer
+    /// priority no index can supply, so the drain sorts that small set.
+    #[tokio::test]
+    async fn pending_drains_seek_only_the_live_backlog() {
+        let db = migrated_db().await;
+        for (name, sql, binds) in [
+            (
+                "list_pending",
+                pending_drain_sql(false),
+                vec![Value::Text("r".into())],
+            ),
+            (
+                "pending_at_boundary",
+                pending_drain_sql(true),
+                vec![Value::Text("r".into()), Value::Text("event".into())],
+            ),
+        ] {
+            let plan = query_plan(&db, &sql, binds).await;
+            assert!(
+                plan.contains("SEARCH p USING INDEX idx_attention_pushes_pending (recipient=?")
+                    || plan.contains(
+                        "SEARCH p USING INDEX idx_attention_pushes_supersede (recipient=?"
+                    ),
+                "{name} must seek a partial index over active pending rows:\n{plan}"
+            );
+            assert!(
+                !plan.lines().any(|step| step.starts_with("SCAN ")),
+                "{name} must never walk attention_pushes:\n{plan}"
+            );
         }
     }
 

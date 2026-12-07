@@ -2952,12 +2952,21 @@ async fn render_resource_body(
             name,
             path,
         } => off_frame(|| async move {
+            let selection = match super::thread_seed::ChildSelection::from_query(
+                find_query_value(&params, "children"),
+            ) {
+                Ok(selection) => selection,
+                Err(error) => return error,
+            };
             let mut overview =
                 match cairn_core::internal::execution::jobs::liveness::WorkObserver::read(orch)
                     .await
                 {
                     Ok(observer) => {
-                        super::threads::read_thread(db, &project, &name, &path, &observer).await
+                        super::threads::read_thread(
+                            db, &project, &name, &path, selection, &observer,
+                        )
+                        .await
                     }
                     Err(error) => format!("Failed to read thread '{name}': {error}"),
                 };
@@ -2967,7 +2976,7 @@ async fn render_resource_body(
                         orch,
                         db,
                         &project,
-                        super::vcs::BranchSummaryScope::Thread(name),
+                        super::vcs::BranchSummaryScope::Thread(name, selection),
                     )
                     .await,
                 );

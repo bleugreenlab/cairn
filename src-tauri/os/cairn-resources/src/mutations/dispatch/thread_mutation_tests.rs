@@ -931,6 +931,7 @@ async fn thread_overview(orch: &Orchestrator) -> String {
         "prj",
         "roadmap",
         &[],
+        crate::thread_seed::ChildSelection::Live,
         &cairn_core::internal::execution::jobs::liveness::WorkObserver::read(orch)
             .await
             .unwrap(),

@@ -1253,9 +1253,14 @@ fn render_coordinated_children(
         } else {
             "children are"
         };
+        // A thread's root lists only live children by default; its resolved
+        // ones are behind the `children` key.
+        let all_of_them = match parent {
+            ChildParent::Thread(uri) => format!("`{uri}?children=resolved`"),
+            ChildParent::Issue(uri) => format!("`{uri}` (its children list)"),
+        };
         out.push_str(&format!(
-            "\n{count} resolved {noun} not listed; they no longer wake you. All of them: `{}` (its children list)\n",
-            parent.uri()
+            "\n{count} resolved {noun} not listed; they no longer wake you. All of them: {all_of_them}\n"
         ));
     }
     out

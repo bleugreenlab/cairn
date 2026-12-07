@@ -5937,8 +5937,8 @@ const DEPENDENT_COUNT_CAP: usize = 512;
 const DEPENDENT_LOOKUP_BUDGET: Duration = Duration::from_secs(2);
 
 /// One parent's direct dependents. Seeks `idx_jobs_project_base_branch`
-/// (migration 0267, in both the private and team lineages); the plan is pinned
-/// by `the_dependent_lookup_seeks_its_index_in_both_lineages`.
+/// (migration 0267); the plan is pinned by
+/// `base_advance::tests::the_dependent_lookup_seeks_project_and_base_branch`.
 pub(super) const DEPENDENT_BRANCHES_SQL: &str = "SELECT DISTINCT TRIM(j.branch) FROM jobs j
       WHERE j.project_id = ?1 AND j.base_branch = ?2
         AND TRIM(COALESCE(j.branch, '')) <> ''

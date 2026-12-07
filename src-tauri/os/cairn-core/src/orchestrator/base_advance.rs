@@ -5364,6 +5364,34 @@ mod tests {
         }
     }
 
+    /// A replay follows declared dependents one parent at a time under the
+    /// snapshot guard's hard budget, so each lookup must seek
+    /// `jobs(project_id, base_branch)` (migration 0267). Walking the project's
+    /// jobs instead returns the same branches, which is why only the plan
+    /// witnesses the regression.
+    #[tokio::test]
+    async fn the_dependent_lookup_seeks_project_and_base_branch() {
+        let db = migrated_db().await;
+        let plan = crate::storage::query_plan(
+            &db,
+            preparation::DEPENDENT_BRANCHES_SQL,
+            vec!["p".into(), "agent/x".into(), 513_i64.into()],
+        )
+        .await;
+        assert!(
+            plan.contains(
+                "SEARCH j USING INDEX idx_jobs_project_base_branch (project_id=? AND base_branch=?)"
+            ),
+            "dependents must be sought on project and base branch, got\n{plan}"
+        );
+        assert!(
+            !plan.lines().any(|step| step.starts_with("SCAN ")
+                || step.contains("SORTER")
+                || step.contains("TEMP B-TREE")),
+            "no table walk or sort, got\n{plan}"
+        );
+    }
+
     fn test_orchestrator(db: LocalDb, git: MockGitClient) -> Orchestrator {
         let temp = tempfile::tempdir().unwrap();
         let config_dir = temp.keep();

@@ -24,12 +24,13 @@
 -- the session's range. Neither touches the table, and neither can be made
 -- slower by a thread that has been ignored for a month.
 --
--- The predicate must stay written exactly as `jobs::queries::UNREAD_EVENT_SHAPE`
--- spells it. Turso only substitutes a partial index when the query's WHERE terms
--- imply the index's predicate, so a rewording on either side silently drops the
--- optimization back to a full transcript scan. `thread_unread_rows_use_indexed_access_paths`
--- asserts the resulting plan, since Turso keeps no table statistics and the plan
--- is the only evidence the index is load-bearing.
+-- The predicate must stay written exactly as the transcript walks in cairn-db's
+-- `stored_status::threads` spell it (`e.parent_tool_use_id IS NULL`). Turso only
+-- substitutes a partial index when the query's WHERE terms imply the index's
+-- predicate, so a rewording on either side silently drops the optimization back
+-- to a full transcript scan. `stored_status::threads::tests::thread_unread_counts_seek_the_top_level_index`
+-- asserts the resulting plans, since Turso keeps no table statistics and the
+-- plan is the only evidence the index is load-bearing.
 --
 -- Building this index the first time reads the existing `events` table once. On
 -- the sample workspace behind CAIRN-4331 that is ~1.5M rows and a few seconds of

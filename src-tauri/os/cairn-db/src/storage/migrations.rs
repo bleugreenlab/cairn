@@ -2857,8 +2857,7 @@ mod tests {
         );
         // Deliberately NOT asserting the absence of "SCAN": this engine labels
         // an ordered covering-index read SCAN even though `LIMIT 1` stops it at
-        // the first entry. That the cost really is constant is measured by
-        // `assigning_a_vibe_revision_costs_the_same_at_any_table_size`; what
+        // the first entry. No test measures that the cost is constant; what
         // this test pins is that the index supplies the order, which is what
         // lets the limit stop early at all.
         assert!(

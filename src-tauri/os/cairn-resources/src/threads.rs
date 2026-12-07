@@ -4,6 +4,7 @@
 //! it onto the node-family resource that answers for it.
 
 use super::common::{lookup_project_by_key, read_resource};
+use super::thread_seed::{render_root_children, ChildSelection};
 use cairn_core::internal::execution::jobs::liveness::WorkObserver;
 use cairn_db::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
@@ -157,25 +158,28 @@ pub(super) async fn read_thread(
     project_key: &str,
     name: &str,
     path: &[String],
-    _observer: &WorkObserver,
+    selection: ChildSelection,
+    observer: &WorkObserver,
 ) -> String {
     let project_key = project_key.to_owned();
     let name = name.to_owned();
     let path = path.to_vec();
-    read_resource(db, move |conn| {
+    // The header is read on one connection; the census below takes its own
+    // pooled reads, so it must not run while this one is held.
+    let header = read_resource(db, move |conn| {
             Box::pin(async move {
             let project_key = project_key.as_str();
             let name = name.as_str();
             let path = path.as_slice();
             let project = match lookup_project_by_key(conn, project_key).await {
                 Ok(v) => v,
-                Err(e) => return Ok(e),
+                Err(e) => return Err(e),
             };
             let mut rows = match conn.query("SELECT id, jurisdiction, status, attention, definition FROM threads WHERE project_id = ?1 AND name = ?2 LIMIT 1", params![project.project_id.as_str(), name]).await {
-                Ok(v) => v, Err(e) => return Ok(format!("Failed to load thread: {e}"))
+                Ok(v) => v, Err(e) => return Err(format!("Failed to load thread: {e}"))
             };
             let Some(row) = rows.next().await.ok().flatten() else {
-                return Ok(format!("Thread '{}' not found in {}", name, project.project_key));
+                return Err(format!("Thread '{}' not found in {}", name, project.project_key));
             };
             let (Ok(id), Ok(jurisdiction), Ok(status), Ok(attention), Ok(definition)) = (
                 row.text(0),
@@ -184,7 +188,7 @@ pub(super) async fn read_thread(
                 row.text(3),
                 row.opt_text(4),
             ) else {
-                return Ok("Failed to decode thread".into());
+                return Err("Failed to decode thread".into());
             };
             let mut jobs = match conn
                 .query(
@@ -199,7 +203,7 @@ pub(super) async fn read_thread(
                 .await
             {
                 Ok(v) => v,
-                Err(e) => return Ok(format!("Failed to load thread session: {e}")),
+                Err(e) => return Err(format!("Failed to load thread session: {e}")),
             };
             let session = jobs
                 .next()
@@ -211,7 +215,7 @@ pub(super) async fn read_thread(
             // by `cairn_uri::delegate_thread_descendant` before dispatch reached here, so anything
             // still arriving with a path is a shape nothing answers for.
             if !path.is_empty() {
-                return Ok(format!(
+                return Err(format!(
                     "Unknown thread session resource '{}'. Read {} for the thread overview.",
                     path.join("/"),
                     cairn_uri::build_thread_uri(&project.project_key, name)
@@ -255,56 +259,27 @@ pub(super) async fn read_thread(
                 None => out.push_str("- Live session: not started\n"),
             }
             out.push_str(&format!("\n{}\n", thread_delivery_semantics(&status)));
-            let mut children = match conn
-                .query(
-                    "SELECT i.id, i.number, i.title, i.status
-                       FROM issues i WHERE i.parent_thread_id = ?1 ORDER BY i.number",
-                    params![id.as_str()],
-                )
-                .await
-            {
-                Ok(v) => v,
-                Err(_) => return Ok(out),
-            };
-            let mut listed = Vec::new();
-            while let Ok(Some(row)) = children.next().await {
-                let (Ok(issue_id), Ok(number), Ok(title), Ok(status)) =
-                    (row.text(0), row.i64(1), row.text(2), row.text(3))
-                else {
-                    continue;
-                };
-                listed.push((issue_id, number, title, status));
-            }
-            drop(children);
-            out.push_str("\n## Children\n\n");
-            for (issue_id, number, title, status) in &listed {
-                let failed_line = if status == "failed" {
-                    match cairn_attention::delivery::issue_failure_conn(conn, issue_id)
-                        .await
-                        .ok()
-                        .flatten()
-                    {
-                        Some(failure) => format!(
-                            " · Failed: {} — `{}`", failure.reason, failure.node_uri
-                        ),
-                        None => " · Failed".to_string(),
-                    }
-                } else {
-                    String::new()
-                };
-                out.push_str(&format!(
-                    "- [{number} — {title}](cairn://p/{}/{number}) · {status}{failed_line}\n",
-                    project.project_key
-                ));
-            }
-            if listed.is_empty() {
-                out.push_str("None.\n");
-            }
-            Ok(out)
+            Ok(Ok((out, id, canonical)))
         })
     })
     .await
-    .unwrap_or_else(|error| error)
+    .and_then(|header| header);
+    let (mut out, id, canonical) = match header {
+        Ok(header) => header,
+        Err(error) => return error,
+    };
+    out.push_str(
+        &render_root_children(
+            db,
+            &id,
+            &canonical,
+            selection,
+            observer,
+            chrono::Utc::now().timestamp(),
+        )
+        .await,
+    );
+    out
 }
 
 #[cfg(test)]
@@ -356,10 +331,17 @@ mod tests {
             "a closed thread is not offered as somewhere to address: {collection}"
         );
 
-        let overview =
-            read_thread(&db, "thr", "retired-topic", &[], &WorkObserver::nothing()).await;
+        let overview = read_thread(
+            &db,
+            "thr",
+            "retired-topic",
+            &[],
+            ChildSelection::Live,
+            &WorkObserver::nothing(),
+        )
+        .await;
         assert!(
-            overview.contains("[44 — Still open child](cairn://p/thr/44)"),
+            overview.contains("- `cairn://p/thr/44` **backlog** · Still open child\n"),
             "closing routes attention, it does not disown children: {overview}"
         );
     }
@@ -397,16 +379,102 @@ mod tests {
         let marker = "3 resolved children are not listed; they no longer wake you. All of them: `";
         let start = wakes.find(marker).expect("one count line") + marker.len();
         let address = &wakes[start..start + wakes[start..].find('`').unwrap()];
-        assert_eq!(address, "cairn://p/thr/design-review");
+        assert_eq!(address, "cairn://p/thr/design-review?children=resolved");
 
-        let name = address.rsplit('/').next().unwrap();
-        let overview = read_thread(&db, "thr", name, &[], &WorkObserver::nothing()).await;
+        let overview = read_root(&db, address).await;
         for listed in ["cairn://p/thr/14", "cairn://p/thr/15", "cairn://p/thr/16"] {
             assert!(
                 overview.contains(listed),
                 "the printed address lists every resolved child: {overview}"
             );
         }
+    }
+
+    /// Read a thread root at a printed address, honouring its `children` key.
+    async fn read_root(db: &LocalDb, address: &str) -> String {
+        let (path, query) = address.split_once('?').unwrap_or((address, ""));
+        let children = query
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("children="));
+        let name = path.rsplit('/').next().unwrap();
+        read_thread(
+            db,
+            "thr",
+            name,
+            &[],
+            ChildSelection::from_query(children).unwrap(),
+            &WorkObserver::nothing(),
+        )
+        .await
+    }
+
+    /// The root is a jumping-off point: live children are listed, the many
+    /// resolved ones are one count line, and the address on that line lists
+    /// exactly the resolved ones.
+    #[tokio::test]
+    async fn the_root_lists_live_children_and_folds_resolved_ones_behind_a_count() {
+        let db = fixture().await;
+        let mut rows = vec![
+            "('i-waiting', 'p-threads', 13, 'Waiting child', '', 'waiting', 'waiting', 'none', 0, 't-design', 4, 4)".to_string(),
+            "('i-failed', 'p-threads', 14, 'Failed child', '', 'failed', 'failed', 'none', 0, 't-design', 4, 4)".to_string(),
+        ];
+        for (offset, status) in ["merged", "closed", "done"]
+            .iter()
+            .cycle()
+            .take(12)
+            .enumerate()
+        {
+            let number = 100 + offset;
+            rows.push(format!(
+                "('i-resolved-{number}', 'p-threads', {number}, 'Resolved {number}', '', '{status}', '{status}', 'none', 0, 't-design', 4, 4)"
+            ));
+        }
+        db.execute_script(&format!(
+            "INSERT INTO issues (id, project_id, number, title, description, status, progress, attention, priority, parent_thread_id, created_at, updated_at) VALUES {};",
+            rows.join(",\n")
+        ))
+        .await
+        .unwrap();
+
+        let root = read_root(&db, "cairn://p/thr/design-review").await;
+        let children = &root[root.find("## Children").expect("a children section")..];
+        for live in [
+            "`cairn://p/thr/12` **backlog**",
+            "`cairn://p/thr/13` **waiting**",
+            "`cairn://p/thr/14` **failed**",
+        ] {
+            assert!(children.contains(live), "{root}");
+        }
+        for number in 100..112 {
+            assert!(
+                !children.contains(&format!("`cairn://p/thr/{number}`")),
+                "no resolved child is listed by default: {root}"
+            );
+        }
+        let marker = "_12 resolved children (merged, closed or done) → `";
+        let start = children.find(marker).expect("one count line") + marker.len();
+        let address = &children[start..start + children[start..].find('`').unwrap()];
+        assert_eq!(address, "cairn://p/thr/design-review?children=resolved");
+        assert!(
+            children.find("cairn://p/thr/14").unwrap() < children.find(marker).unwrap(),
+            "live children come before the count: {root}"
+        );
+
+        let resolved = read_root(&db, address).await;
+        for number in 100..112 {
+            assert!(
+                resolved.contains(&format!("`cairn://p/thr/{number}`")),
+                "{resolved}"
+            );
+        }
+        for live in [
+            "cairn://p/thr/12`",
+            "cairn://p/thr/13`",
+            "cairn://p/thr/14`",
+        ] {
+            assert!(!resolved.contains(live), "{resolved}");
+        }
+        assert!(ChildSelection::from_query(Some("everything")).is_err());
     }
 
     #[tokio::test]

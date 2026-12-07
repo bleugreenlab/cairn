@@ -22,9 +22,12 @@
 --    The re-point after a branch merges (reparent_children_of_merged_branch)
 --    selects the same population and benefits identically.
 --
--- base_advance::tests::sibling_job_statement_seeks_both_lookups pins the plan
--- for the exact statement text. Turso keeps no table statistics, so a plan is
--- the only evidence an index is load-bearing rather than dead weight.
+-- The sibling sweep this was built for is gone (lazy, branch-scoped base
+-- advance). jobs(project_id, base_branch) now serves the preparer's dependent
+-- lookup, pinned by base_advance::tests::the_dependent_lookup_seeks_project_and_base_branch;
+-- no test pins idx_mr_project_source_branch. Turso keeps no table statistics,
+-- so a plan is the only evidence an index is load-bearing rather than dead
+-- weight.
 CREATE INDEX IF NOT EXISTS idx_mr_project_source_branch
     ON merge_requests(project_id, source_branch);
 CREATE INDEX IF NOT EXISTS idx_jobs_project_base_branch

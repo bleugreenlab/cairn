@@ -18,8 +18,11 @@
 --
 -- The snapshot is the primary fix: an idle app now runs this statement zero
 -- times instead of continuously. This bounds the cost of the rebuilds that
--- genuinely have to happen. `jobs::queries`'s
--- thread_status_rows_use_indexed_access_paths asserts the resulting plan, since
--- Turso keeps no table statistics and a plan is the only evidence an index is
--- load-bearing rather than dead weight.
+-- genuinely have to happen. The rollup has since become stored state; the
+-- index's production readers are a thread's attention fold and its unread
+-- recount, and cairn-db's stored_status::threads tests
+-- (thread_attention_seeks_jobs_by_thread,
+-- thread_unread_counts_seek_the_top_level_index) assert both plans seek it,
+-- since Turso keeps no table statistics and a plan is the only evidence an
+-- index is load-bearing rather than dead weight.
 CREATE INDEX IF NOT EXISTS idx_jobs_thread_id ON jobs(thread_id);

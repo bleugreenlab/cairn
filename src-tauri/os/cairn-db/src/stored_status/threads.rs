@@ -174,6 +174,13 @@ const THREAD_ATTENTION_SQL: &str = "(SELECT CASE
         ELSE 'none' END
    FROM jobs j WHERE j.thread_id = ?1)";
 
+fn write_thread_attention_sql() -> String {
+    format!(
+        "UPDATE threads SET attention = {THREAD_ATTENTION_SQL}, updated_at = ?2
+          WHERE id = ?1 AND attention IS NOT {THREAD_ATTENTION_SQL}"
+    )
+}
+
 /// Write thread `thread_id`'s attention from its jobs' stored facts, only on
 /// change, so `threads.updated_at` moves only when the attention does. Called
 /// by every writer of an input: the input counters' setters and the job-status
@@ -184,13 +191,7 @@ pub async fn write_thread_attention(
     now: i64,
 ) -> DbResult<StatusWritten> {
     let changed = conn
-        .execute(
-            &format!(
-                "UPDATE threads SET attention = {THREAD_ATTENTION_SQL}, updated_at = ?2
-                  WHERE id = ?1 AND attention IS NOT {THREAD_ATTENTION_SQL}"
-            ),
-            params![thread_id, now],
-        )
+        .execute(&write_thread_attention_sql(), params![thread_id, now])
         .await?;
     let written = StatusWritten::from_rows(changed);
     if written.changed {
@@ -199,20 +200,24 @@ pub async fn write_thread_attention(
     Ok(written)
 }
 
+/// The newest top-level entry of session job `?1` below rowid `?2`.
+///
+/// `e.parent_tool_use_id IS NULL` is spelled exactly as the partial index
+/// `idx_events_session_top_level` (migration 0206) spells its predicate: Turso
+/// substitutes a partial index only when the query's terms imply it.
+const NEWEST_ENTRY_BELOW_SQL: &str = "SELECT COALESCE(MAX(newest), 0) FROM (
+        SELECT (SELECT e.rowid FROM events e
+                 WHERE e.session_id = s.id AND e.parent_tool_use_id IS NULL
+                   AND e.rowid < ?2
+                 ORDER BY e.rowid DESC LIMIT 1) AS newest
+          FROM sessions s WHERE s.job_id = ?1)";
+
 /// The newest top-level entry of session job `job_id` below `rowid`, walking
 /// each of its sessions down from the newest end (Turso does not seek a rowid
 /// bound, so the descending walk is the bounded form).
 async fn newest_entry_below(conn: &TrackedConnection, job_id: &str, rowid: i64) -> DbResult<i64> {
     let mut rows = conn
-        .query(
-            "SELECT COALESCE(MAX(newest), 0) FROM (
-                SELECT (SELECT e.rowid FROM events e
-                         WHERE e.session_id = s.id AND e.parent_tool_use_id IS NULL
-                           AND e.rowid < ?2
-                         ORDER BY e.rowid DESC LIMIT 1) AS newest
-                  FROM sessions s WHERE s.job_id = ?1)",
-            params![job_id, rowid],
-        )
+        .query(NEWEST_ENTRY_BELOW_SQL, params![job_id, rowid])
         .await?;
     Ok(match rows.next().await? {
         Some(row) => row.opt_i64(0)?.unwrap_or(0),
@@ -286,7 +291,21 @@ async fn unread_above(
     rowid: i64,
     bound: i64,
 ) -> DbResult<i64> {
-    let sql = format!(
+    let mut rows = conn
+        .query(&unread_above_sql(), params![thread_id, rowid, bound.max(0)])
+        .await?;
+    Ok(match rows.next().await? {
+        Some(row) => row.opt_i64(0)?.unwrap_or(0),
+        None => 0,
+    })
+}
+
+/// Binds thread `?1`, rowid `?2` and per-session bound `?3`. The descending
+/// walk has to stay inside the per-session correlated subquery: hoisted above
+/// the `sessions` join, it sorts the thread's whole transcript instead of
+/// stopping at the newest `?3` entries.
+fn unread_above_sql() -> String {
+    format!(
         "SELECT COALESCE(SUM((
                 SELECT COUNT(*) FROM (
                     SELECT e.rowid AS rowid FROM events e
@@ -295,12 +314,85 @@ async fn unread_above(
                  WHERE newest.rowid > ?2)), 0)
            FROM jobs j JOIN sessions s ON s.job_id = j.id
           WHERE j.thread_id = ?1 AND {SESSION_JOB_SHAPE}"
-    );
-    let mut rows = conn
-        .query(&sql, params![thread_id, rowid, bound.max(0)])
-        .await?;
-    Ok(match rows.next().await? {
-        Some(row) => row.opt_i64(0)?.unwrap_or(0),
-        None => 0,
-    })
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::storage::{migrated_test_db, query_plan};
+    use crate::turso::Value;
+
+    fn text(value: &str) -> Value {
+        Value::Text(value.to_string())
+    }
+
+    /// Every plan step that reads a table rather than seeking it, sorts, or
+    /// builds an index for itself. `SCAN newest` and `SCAN (subquery-N)` walk
+    /// a bounded subquery result, not a table.
+    fn unbounded_steps(plan: &str) -> Vec<&str> {
+        plan.lines()
+            .filter(|step| {
+                (step.starts_with("SCAN ")
+                    && !step.starts_with("SCAN newest")
+                    && !step.starts_with("SCAN (subquery"))
+                    || step.contains("SORTER")
+                    || step.contains("TEMP B-TREE")
+                    || step.contains("AUTOMATIC")
+                    || step.contains("ephemeral_")
+            })
+            .collect()
+    }
+
+    /// The recount when the operator reads part of a thread, and the newest
+    /// entry after one is deleted, are index-only walks of each session's
+    /// newest end. Both stay correct if Turso drops the partial index (a
+    /// reworded predicate) or hoists the descending walk into a sorter, so
+    /// only the plan witnesses either regression.
+    #[tokio::test]
+    async fn thread_unread_counts_seek_the_top_level_index() {
+        let db = migrated_test_db("thread-unread-plan").await;
+        let above = query_plan(
+            &db,
+            &super::unread_above_sql(),
+            vec![text("th"), Value::Integer(1), Value::Integer(100)],
+        )
+        .await;
+        assert!(
+            above.contains("idx_jobs_thread_id") && above.contains("idx_events_session_top_level"),
+            "the recount reaches jobs by thread and entries through the \
+             top-level partial index:\n{above}"
+        );
+        assert!(unbounded_steps(&above).is_empty(), "{above}");
+
+        let below = query_plan(
+            &db,
+            super::NEWEST_ENTRY_BELOW_SQL,
+            vec![text("j"), Value::Integer(1)],
+        )
+        .await;
+        assert!(
+            below.contains("idx_events_session_top_level"),
+            "the newest-entry walk seeks the top-level partial index:\n{below}"
+        );
+        assert!(unbounded_steps(&below).is_empty(), "{below}");
+    }
+
+    /// A thread's attention is folded from its jobs on every input change.
+    /// `jobs(thread_id)` (migration 0198) is what keeps that a seek; without
+    /// it Turso builds an ephemeral index per execution.
+    #[tokio::test]
+    async fn thread_attention_seeks_jobs_by_thread() {
+        let db = migrated_test_db("thread-attention-plan").await;
+        let plan = query_plan(
+            &db,
+            &super::write_thread_attention_sql(),
+            vec![text("th"), Value::Integer(1)],
+        )
+        .await;
+        assert!(
+            plan.contains("SEARCH j USING INDEX idx_jobs_thread_id"),
+            "{plan}"
+        );
+        assert!(unbounded_steps(&plan).is_empty(), "{plan}");
+    }
 }

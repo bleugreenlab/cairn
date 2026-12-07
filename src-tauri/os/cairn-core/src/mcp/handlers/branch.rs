@@ -1594,10 +1594,9 @@ mod tests {
 
     /// A timed-out or cooling-down preparation reaches the caller as an
     /// explicit preparation outcome: never "conflicts with base", never a
-    /// verdict, and naming the refusal itself. (The preparer's own runtime test
-    /// `an_expired_budget_times_the_fast_path_out_with_a_cooldown_and_installs_nothing`
-    /// proves the refusal and cooldown are produced; this proves what a check
-    /// or run makes of them.)
+    /// verdict, and naming the refusal itself. This proves what a check or run
+    /// makes of the refusals; no test drives the preparer itself into a
+    /// timeout or cooldown.
     #[test]
     fn timeout_and_cooldown_refusals_are_preparation_outcomes_not_verdicts() {
         use crate::orchestrator::base_advance::preparation::PreparationRefusal;

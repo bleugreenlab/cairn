@@ -1455,8 +1455,7 @@ mod tests {
             pinned_operation: None,
         };
 
-        // Same load-sensitivity as `managed_command_times_out_and_kills_child`,
-        // and the same remedy. The bound must outlast the script's own startup,
+        // The bound must outlast the script's own startup,
         // not merely be short: at 500ms a loaded machine loses the race, the
         // deadline fires before `exit 0` runs, and the SIGKILL to the process
         // group reaps the backgrounded sleep as well — so the pipes close, the

@@ -737,11 +737,13 @@ and grant-scoped resource reads do not expose these commands; no metadata or
 census resource URI was added. This distinction must remain explicit if either
 read is later exposed to a grant-scoped carrier.
 
-The fixture regression `bounded_navigation_and_census_report_real_query_plans_and_fixture_cost`
-uses the actual metadata and census statements for `EXPLAIN QUERY PLAN` and
-prints cold/warm metadata and census elapsed times over 2,002 issues and 2,000
-jobs (20 live). It does not impose a platform-dependent timing threshold or
-substitute fixture timings for live deployment measurements. Index ingestion as
+Neither statement's plan is pinned by a test. Both are scans by design: the
+metadata read walks each authorized project's issues and threads through their
+project indexes and matches substrings row by row, and the census scans
+`prompts` and `turns` once for its live candidates before seeking each
+candidate's job and ancestors by primary key. Their cost therefore grows with
+the workspace's issue, thread, prompt and turn counts, and no live deployment
+measurement of it is recorded here. Index ingestion as
 well as retrieval is scope-aware on the runner-wide path, so a retained private
 copy's outbox cannot replace or delete its owning team's indexed documents.
 

@@ -1138,7 +1138,9 @@ fn collapsed_eras(count: usize) -> String {
 /// child that vanishes from the census is a child the thread does not know it
 /// has.
 fn collapsed_census(children: &[ChildStatus], thread_uri: &str, budget: usize) -> String {
-    let (open, mut terminal): (Vec<_>, Vec<_>) = children.iter().partition(|child| child.is_open());
+    let (mut open, mut terminal): (Vec<_>, Vec<_>) =
+        children.iter().partition(|child| child.is_open());
+    most_recently_active_first(&mut open);
     terminal.sort_by_key(|child| std::cmp::Reverse(child.resolved_at.unwrap_or(0)));
     let lines: Vec<String> = open
         .into_iter()
@@ -1169,7 +1171,7 @@ fn render_collapsed_census(lines: &[String], take: usize, thread_uri: &str) -> S
     }
     if take < lines.len() {
         out.push_str(&format!(
-            "- _… and {} more children → `{thread_uri}`._\n",
+            "- _… and {} more children → `{thread_uri}?children=all`._\n",
             lines.len() - take
         ));
     }
@@ -2740,6 +2742,13 @@ impl ChildStatus {
             || (self.status == "failed" && !self.held.is_empty())
     }
 
+    /// Whether the child's resolution ended its work (merged, closed, done).
+    /// Narrower than `!is_open`: a failed child is history to a seed but still
+    /// something a reader of the thread's root has to act on.
+    fn is_resolved(&self) -> bool {
+        matches!(self.status.as_str(), "merged" | "closed" | "done")
+    }
+
     /// The one line that addresses a child: where it lives, where it stands,
     /// what it is. Every census renders this; what a census decides is whether
     /// an open child also gets its detail block underneath.
@@ -2881,28 +2890,16 @@ fn render_children(children: &[ChildStatus], now: i64) -> String {
         return out;
     }
 
-    let (open, mut terminal): (Vec<_>, Vec<_>) = children.iter().partition(|child| child.is_open());
+    let (mut open, mut terminal): (Vec<_>, Vec<_>) =
+        children.iter().partition(|child| child.is_open());
+    most_recently_active_first(&mut open);
     terminal.sort_by_key(|child| std::cmp::Reverse(child.resolved_at.unwrap_or(0)));
 
     for child in open
         .into_iter()
         .chain(terminal.iter().take(CENSUS_TERMINAL_CHILDREN).copied())
     {
-        out.push_str(&child.census_line());
-        if child.is_open() {
-            let detail = child.detail_line(now);
-            if !detail.is_empty() {
-                out.push_str(&format!("  {detail}\n"));
-            }
-            // The one census facet that is an action for the reader: the
-            // address to confirm, so approving is a copy rather than a read.
-            for approval in child.approvals.iter().filter(|a| a.approver.is_none()) {
-                out.push_str(&format!("  confirm {}\n", approval.artifact_uri));
-            }
-            for line in child.held.iter().chain(&child.wont_start) {
-                out.push_str(&format!("  {line}\n"));
-            }
-        }
+        out.push_str(&census_entry(child, now, child.is_open()));
     }
     if terminal.len() > CENSUS_TERMINAL_CHILDREN {
         out.push_str(&format!(
@@ -2911,6 +2908,151 @@ fn render_children(children: &[ChildStatus], now: i64) -> String {
         ));
     }
     out.push('\n');
+    out
+}
+
+/// A child's address line, and with `detail` the live-state block beneath it.
+fn census_entry(child: &ChildStatus, now: i64, detail: bool) -> String {
+    let mut out = child.census_line();
+    if !detail {
+        return out;
+    }
+    let facets = child.detail_line(now);
+    if !facets.is_empty() {
+        out.push_str(&format!("  {facets}\n"));
+    }
+    // The one census facet that is an action for the reader: the address to
+    // confirm, so approving is a copy rather than a read.
+    for approval in child.approvals.iter().filter(|a| a.approver.is_none()) {
+        out.push_str(&format!("  confirm {}\n", approval.artifact_uri));
+    }
+    for line in child.held.iter().chain(&child.wont_start) {
+        out.push_str(&format!("  {line}\n"));
+    }
+    out
+}
+
+/// Live children in the order a reader picks one up: the work that moved last
+/// first. The sort is stable, so children with no recorded activity keep issue
+/// order after every child that has some.
+fn most_recently_active_first(children: &mut [&ChildStatus]) {
+    children.sort_by_key(|child| std::cmp::Reverse(child.last_activity_at));
+}
+
+/// Which of a thread's children its root read lists: the `children` query key
+/// on `cairn://p/{project}/{name}`. Both the children census and the child
+/// branch table follow it, so the two sections always describe one set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ChildSelection {
+    /// Unresolved children only; resolved ones fold into a count line.
+    #[default]
+    Live,
+    Resolved,
+    All,
+}
+
+impl ChildSelection {
+    pub(crate) fn from_query(value: Option<&str>) -> Result<Self, String> {
+        match value {
+            None | Some("live") => Ok(Self::Live),
+            Some("resolved") => Ok(Self::Resolved),
+            Some("all") => Ok(Self::All),
+            Some(other) => Err(format!(
+                "Unsupported value for a thread read's `children` key: '{other}'. Use live (the default), resolved, or all."
+            )),
+        }
+    }
+
+    /// The same selection as a predicate over an `issues` row aliased `i`.
+    pub(crate) fn issue_predicate(self) -> &'static str {
+        match self {
+            Self::Live => concat!(
+                "i.status NOT IN (",
+                cairn_db::resolved_issue_statuses_sql!(),
+                ")"
+            ),
+            Self::Resolved => concat!(
+                "i.status IN (",
+                cairn_db::resolved_issue_statuses_sql!(),
+                ")"
+            ),
+            Self::All => "1 = 1",
+        }
+    }
+}
+
+/// The `## Children` section of a thread's root read, from the same census a
+/// rebuilt thread session is seeded with.
+///
+/// The root is a jumping-off point, not a history: by default it lists the
+/// unresolved children with their live detail, most recently active first, and
+/// counts the resolved ones on one line whose address lists them. A long-lived
+/// thread's resolved children outnumber its live ones by hundreds.
+pub(crate) async fn render_root_children(
+    db: &LocalDb,
+    thread_id: &str,
+    thread_uri: &str,
+    selection: ChildSelection,
+    observer: &WorkObserver,
+    now: i64,
+) -> String {
+    match load_children(db, Some(thread_id), observer).await {
+        Ok(children) => render_root_census(&children, thread_uri, selection, now),
+        Err(error) => format!("\n## Children\n\nChildren unknown: {error}\n"),
+    }
+}
+
+fn render_root_census(
+    children: &[ChildStatus],
+    thread_uri: &str,
+    selection: ChildSelection,
+    now: i64,
+) -> String {
+    let mut out = String::from("\n## Children\n\n");
+    if children.is_empty() {
+        out.push_str("None.\n");
+        return out;
+    }
+    let (mut live, mut resolved): (Vec<_>, Vec<_>) =
+        children.iter().partition(|child| !child.is_resolved());
+    most_recently_active_first(&mut live);
+    resolved.sort_by_key(|child| std::cmp::Reverse(child.resolved_at.unwrap_or(0)));
+
+    if selection == ChildSelection::Resolved {
+        out.push_str(&format!(
+            "_Resolved children (merged, closed or done), most recently resolved first. Live ones: `{thread_uri}`._\n\n"
+        ));
+    } else {
+        if live.is_empty() {
+            out.push_str("No live children.\n");
+        }
+        for child in &live {
+            out.push_str(&census_entry(child, now, true));
+        }
+    }
+    match selection {
+        ChildSelection::Live => {
+            if !resolved.is_empty() {
+                let noun = if resolved.len() == 1 {
+                    "child"
+                } else {
+                    "children"
+                };
+                out.push_str(&format!(
+                    "\n_{} resolved {noun} (merged, closed or done) → `{thread_uri}?children=resolved`; every child → `{thread_uri}?children=all`._\n",
+                    resolved.len()
+                ));
+            }
+        }
+        ChildSelection::Resolved | ChildSelection::All => {
+            if resolved.is_empty() {
+                out.push_str("No resolved children.\n");
+            }
+            for child in &resolved {
+                out.push_str(&child.census_line());
+            }
+        }
+    }
     out
 }
 
@@ -2985,12 +3127,7 @@ async fn load_children(
     // history line already says the child is done.
     let unresolved: Vec<String> = at
         .iter()
-        .filter(|(_, index)| {
-            !matches!(
-                children[**index].status.as_str(),
-                "merged" | "closed" | "done"
-            )
-        })
+        .filter(|(_, index)| !children[**index].is_resolved())
         .map(|(id, _)| id.clone())
         .collect();
     if unresolved.is_empty() {

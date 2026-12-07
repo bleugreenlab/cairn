@@ -10,9 +10,9 @@
 -- orchestrator/attention_push.rs.
 --
 -- Both plans below were measured against the real schema with
--- EXPLAIN QUERY PLAN; the storage::migrations test
--- migration_0195_indexes_attention_push_liveness_joins asserts each one so they
--- cannot silently regress. Turso keeps no table statistics, so a plan is the
+-- EXPLAIN QUERY PLAN; cairn-attention's
+-- push::tests::subject_resolution_statements_stay_on_the_backlog asserts each
+-- one, for the production statements, so they cannot silently regress. Turso keeps no table statistics, so a plan is the
 -- only evidence an index is load-bearing rather than dead weight.
 
 -- 1. issues(number). Resolving a whole backlog's `cairn://p/<key>/<n>` refs to

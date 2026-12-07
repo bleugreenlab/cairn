@@ -17,6 +17,7 @@
   "cacheWrite",
   "capacity",
   "char_offset",
+  "children",
   "client",
   "commit",
   "console",

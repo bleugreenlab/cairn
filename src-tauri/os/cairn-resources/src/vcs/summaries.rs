@@ -6,11 +6,13 @@ use futures_util::{stream, StreamExt};
 
 use super::{ancestry_answer, capped, escape_table, AncestryAnswer, Orchestrator, QUERY_LIMIT};
 use crate::common::read_resource;
+use crate::thread_seed::ChildSelection;
 use cairn_core::internal::storage::{LocalDb, RowExt};
 
 pub(crate) enum BranchSummaryScope {
     Issue(i32),
-    Thread(String),
+    /// A thread's children's branches, for the children its root read lists.
+    Thread(String, ChildSelection),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,7 +33,7 @@ pub(crate) async fn branch_summaries(
     let project = project.to_string();
     let heading = match &scope {
         BranchSummaryScope::Issue(_) => "Branches",
-        BranchSummaryScope::Thread(_) => "Child branches",
+        BranchSummaryScope::Thread(..) => "Child branches",
     };
     let loaded = read_resource(db, move |conn| {
         Box::pin(async move {
@@ -51,8 +53,14 @@ pub(crate) async fn branch_summaries(
             );
             drop(projects);
             let (predicate, selector) = match scope {
-                BranchSummaryScope::Issue(number) => ("i.number = CAST(?2 AS INTEGER)", number.to_string()),
-                BranchSummaryScope::Thread(name) => ("i.parent_thread_id = (SELECT id FROM threads WHERE project_id = ?1 AND name = ?2)", name),
+                BranchSummaryScope::Issue(number) => ("i.number = CAST(?2 AS INTEGER)".to_string(), number.to_string()),
+                BranchSummaryScope::Thread(name, selection) => (
+                    format!(
+                        "i.parent_thread_id = (SELECT id FROM threads WHERE project_id = ?1 AND name = ?2) AND {}",
+                        selection.issue_predicate()
+                    ),
+                    name,
+                ),
             };
             let sql = format!(
                 "SELECT DISTINCT i.number, j.branch, COALESCE(j.base_branch, ?3)

@@ -154,8 +154,9 @@ pub async fn gate_owner_for_child_conn(
 }
 
 /// The home a job's children hang from: the parent issue it runs on, or the
-/// thread it is the session of. Each carries the home's canonical URI, whose
-/// own read lists every child it has ever had, resolved ones included.
+/// thread it is the session of. Each carries the home's canonical URI: an
+/// issue's read lists every child it has ever had, and a thread's lists its
+/// resolved ones under `?children=resolved`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChildParent {
     Issue(String),
