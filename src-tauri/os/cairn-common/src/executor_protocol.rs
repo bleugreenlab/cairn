@@ -10962,6 +10962,14 @@ pub struct LearnedResourceEstimate {
 /// before. An older runner sends no `serves`, and a newer executor then does
 /// the same.
 ///
+/// cairn/8559 does not move the number. The executor's storage guard now
+/// discounts excused guard stall from a sample's runtime age and lets a lone
+/// alias whose own probe is in flight wait for it while the worker is under
+/// the freshness window, so a healthy volume is no longer stopped with
+/// `AccountingUnavailable`. Only when local evidence latches changes; no
+/// frame, field or variant changes, and an older peer reads the same
+/// guard report and stop evidence.
+///
 /// Version 193 (cairn/8457) adds [`ProcessSandboxMode::Preview`] and a
 /// defaulted `preview` ([`PreviewSandbox`]) on [`ProcessBatch`] and
 /// [`ResidentProcessSpec`]: the directories and loopback ports a branch
