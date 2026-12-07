@@ -10875,6 +10875,13 @@ pub struct LearnedResourceEstimate {
 /// evidence retain their existing wire shapes and meanings. A runner talking
 /// to an older executor sees the same capacity and inventory observations,
 /// with the older executor's stricter inventory timeout, and misdecodes nothing.
+///
+/// cairn/8470 does not move the number. Executor-local reclamation removes a
+/// Windows directory symlink or NTFS junction it meets inside a condemned
+/// tree with `RemoveDirectoryW` instead of `DeleteFileW`, which refused it, so
+/// quarantines holding a linked `node_modules` stop failing their reclaim.
+/// No frame, field or variant changes; such a quarantine simply stops
+/// appearing in the reclamation alarms an executor already reports.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 192;
 
 /// The version `build.rs` derived from the paragraphs above
