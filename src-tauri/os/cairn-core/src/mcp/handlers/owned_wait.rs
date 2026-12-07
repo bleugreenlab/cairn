@@ -2048,7 +2048,7 @@ mod tests {
             "{section}"
         );
 
-        // Only a planner exclusion warrants not_applicable.
+        // A suite the head declared and the wave did not plan has no reading.
         let json = orch
             .db
             .local
@@ -2070,9 +2070,13 @@ mod tests {
             )
             .await
             .unwrap();
-        let excluded = wait_on_child_suite(&orch, Some("lint")).await;
-        assert_eq!(excluded["verdict"], "not_applicable", "{excluded}");
-        assert_eq!(excluded["outcome"], "settled", "{excluded}");
+        let refused = node_checks_settlement(&orch, "child", Some("lint"))
+            .await
+            .unwrap_err();
+        assert!(
+            refused.contains("its last review wave did not plan it"),
+            "{refused}"
+        );
     }
 
     /// A node that retired before any review wave recorded a plan has no lanes

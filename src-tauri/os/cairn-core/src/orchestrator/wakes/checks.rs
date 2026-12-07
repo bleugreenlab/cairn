@@ -38,7 +38,12 @@ pub(crate) fn format_checks_settled_message(
         out.push_str("\n\n");
         out.push_str(&lanes.join("\n"));
     }
-    if let Some(note) = snapshot.retirement_note() {
+    // With no lanes on record the headline's tally already says why.
+    let lanes_on_record = snapshot
+        .retired
+        .as_ref()
+        .is_none_or(|retired| retired.head.is_some());
+    if let Some(note) = snapshot.retirement_note().filter(|_| lanes_on_record) {
         out.push_str("\n\n");
         out.push_str(&note);
     }

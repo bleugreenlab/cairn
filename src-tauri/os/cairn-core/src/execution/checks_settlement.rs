@@ -338,8 +338,16 @@ impl ChecksSnapshot {
         }
     }
 
-    /// A one-line tally of the watched lanes, for the resume's headline.
+    /// A one-line tally of the watched lanes, for the resume's headline. A node
+    /// that retired with no lanes on record says so in their place.
     pub(crate) fn tally(&self) -> String {
+        if let Some(retired) = self
+            .retired
+            .as_ref()
+            .filter(|retired| retired.head.is_none())
+        {
+            return format!("{} before any review wave recorded a plan", retired.outcome);
+        }
         let count = |state: NodeCheckState| {
             self.statuses
                 .iter()
@@ -499,6 +507,19 @@ pub(crate) async fn node_checks_settlement(
                 .cloned()
                 .collect();
             if matched.is_empty() {
+                // A retired node lists only the lanes its last wave planned,
+                // so a suite its head declared can be missing from them. That
+                // is not a misspelling: nothing was recorded for it.
+                if retired
+                    .as_ref()
+                    .and_then(|retired| retired.plan.as_ref())
+                    .is_some_and(|plan| plan.checks.contains_key(suite))
+                {
+                    return Err(format!(
+                        "'{suite}' was configured at this node's last head, but its last review \
+                         wave did not plan it, so nothing was recorded for it"
+                    ));
+                }
                 let configured = statuses
                     .iter()
                     .map(|status| status.name.as_str())

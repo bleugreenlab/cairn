@@ -3639,18 +3639,19 @@ fn format_retired_checks_section(
     let mut out = String::from("\n### Systematic checks\n\n");
     let Some(head) = retired.head() else {
         out.push_str(&format!(
-            "This node was {outcome}. No readable review-wave plan is on record, so its \
-             captured coordinates and lanes are unknown.\n"
+            "This node was {outcome} before any review wave recorded a plan, so no lanes are \
+             on record.\n"
         ));
         return out;
     };
     let head = &head[..head.len().min(12)];
     out.push_str(&format!(
-        "This node was {outcome}. Its branch is retired, so these are the lanes recorded for \
-         its last head, `{head}`, and nothing will run them again.\n\n"
+        "This node was {outcome}. Its branch is retired, so these are the lanes its last \
+         review wave planned for its head, `{head}`, each with what was recorded for it; \
+         nothing will run them again.\n\n"
     ));
     match statuses {
-        Some([]) => out.push_str("That head configured no checks.\n"),
+        Some([]) => out.push_str("That wave planned no lanes.\n"),
         Some(statuses) => push_check_lines(&mut out, statuses, None, None),
         None => out.push_str("Its recorded lanes could not be read just now.\n"),
     }

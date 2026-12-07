@@ -1202,8 +1202,7 @@ pub async fn node_check_statuses(
             .await
             .ok()?;
         let coords = resolve_job_coords(&db, job_id).await.ok().flatten()?;
-        return retired_statuses(orch, job_id, &db, &coords, &retired, WaveCadence::default())
-            .await;
+        return retired_statuses(orch, job_id, &db, &coords, &retired).await;
     }
     // Both branches go through one cache. While a wave runs, its lanes move
     // with nothing to announce each move, so the live branch is bounded by age
@@ -1348,7 +1347,7 @@ async fn compute_node_check_statuses(
     let (branch, statuses) = if let Some(retired) = retired {
         (
             "retired",
-            retired_statuses(orch, job_id, &db, &coords, &retired, cadence).await,
+            retired_statuses(orch, job_id, &db, &coords, &retired).await,
         )
     } else if cadence.any() {
         (
@@ -1625,72 +1624,79 @@ pub(crate) async fn node_retirement(orch: &Orchestrator, job_id: &str) -> Option
         .flatten()
 }
 
-/// The projection for a retired node: its last recorded plan's lanes, keyed
-/// exactly as the live projection keys them, so a wave that was still running
-/// at the merge and recorded afterwards is shown too. Verdicts are read from
-/// the database alone; which lanes apply is measured over the judged head
-/// ([`retired_applicability`]). `None` when no wave ever recorded a plan,
-/// which callers tell apart from an unreadable node through
-/// [`node_retirement`].
+/// The projection for a retired node: the lanes its last recorded plan owed
+/// ([`recorded_lanes`]), each with the verdict recorded for it, keyed exactly
+/// as the live projection keys them, so a wave that was still running at the
+/// merge and recorded afterwards is shown too.
+///
+/// It reports only what was recorded. Nothing is measured again: the branch
+/// is gone, and a measurement taken now runs today's selection over the old
+/// head, which owes lanes no wave of the node's ever planned. So no lane reads
+/// as not applicable, and one with no verdict reads as exactly that. `None`
+/// when no wave ever recorded a plan, which callers tell apart from an
+/// unreadable node through [`node_retirement`].
 async fn retired_statuses(
     orch: &Orchestrator,
     job_id: &str,
     db: &Arc<LocalDb>,
     coords: &JobCoords,
     retired: &RetiredNode,
-    cadence: WaveCadence,
 ) -> Option<Vec<NodeCheckStatus>> {
     let plan = retired.plan.as_ref()?;
-    let rows = plan_verdict_rows(db, &coords.project_id, job_id, plan).await;
-    let measured = applicable_names_at(orch, coords, &plan.head, &plan.base).await;
-    let applicable = retired_applicability(plan, measured);
+    let mut rows = rows_by_name(plan_verdict_rows(db, &coords.project_id, job_id, plan).await);
+    let lanes = recorded_lanes(plan, &rows);
+    rows.retain(|name, _| lanes.contains_key(name));
     let attributions = attribute_lanes(
         orch,
         db,
         coords,
         job_id,
         &plan.base,
-        rows.iter().map(|lane| &lane.row),
+        rows.values().map(|lane| &lane.row),
     )
     .await;
     let statuses = assemble_statuses(
         orch,
         job_id,
-        &plan.checks,
+        &lanes,
         LaneVerdicts {
-            rows: rows_by_name(rows),
+            rows,
             verified_on: HashMap::new(),
             attributions,
             handoff: None,
         },
-        Some(&applicable),
+        None,
         &orch.recent_turn_end_check_request_ids(job_id),
-        cadence,
+        WaveCadence::default(),
         None,
     );
     Some(with_unsupported_lanes(statuses, job_id, &plan.unsupported))
 }
 
-/// Which of a retired node's lanes apply.
+/// The lanes recorded for a retired node: each `write` or `review` check its
+/// last plan selected for the head's change, and any `write`, `main` or
+/// `handoff` check with a verdict recorded at the head (`rows`, read by the
+/// plan's input hashes), whether the plan selected it or not.
 ///
-/// A recorded plan cannot answer this alone: one recorded before plans listed
-/// every cadence names only the review lanes it ran, and a write lane missing
-/// from it would read as excluded when it applied and simply has no verdict at
-/// this head. So applicability is `measured` over the judged head by the same
-/// selection the live projection runs, and every lane the wave planned is kept
-/// with it. Unmeasured, only a review lane the wave left out is known not to
-/// apply; a lane of any other cadence is undecided, which reads as without a
-/// verdict rather than as excluded.
-fn retired_applicability(plan: &WavePlan, measured: Option<HashSet<String>>) -> HashSet<String> {
-    let mut applicable = measured.unwrap_or_else(|| {
-        plan.checks
-            .iter()
-            .filter(|(_, check)| check.when != CheckWhen::Review)
-            .map(|(name, _)| name.clone())
-            .collect()
-    });
-    applicable.extend(plan.applicable_names.iter().cloned());
-    applicable
+/// A write lane runs after each commit, outside the review wave's plan, so its
+/// verdict at the head is a recorded fact the plan may not mention: a plan
+/// recorded before plans listed every cadence names only the review lanes it
+/// ran. An unselected lane with nothing recorded is not listed at all. The
+/// plan's whole declared contract is not the lane list: it names every check
+/// the head configured, most of which the change never selected.
+fn recorded_lanes(
+    plan: &WavePlan,
+    rows: &HashMap<String, LaneRow>,
+) -> HashMap<String, CheckCommand> {
+    plan.checks
+        .iter()
+        .filter(|(name, check)| match check.when {
+            CheckWhen::Review => plan.applicable_names.contains(*name),
+            CheckWhen::Write => plan.applicable_names.contains(*name) || rows.contains_key(*name),
+            CheckWhen::Main | CheckWhen::Handoff => rows.contains_key(*name),
+        })
+        .map(|(name, check)| (name.clone(), check.clone()))
+        .collect()
 }
 
 /// The checks that apply to a change: the impact and scope selection, over
@@ -5769,19 +5775,20 @@ mod moved_wave_projection_tests {
         );
     }
 
-    /// cairn/6681's retired `/checks`. The review wave's recorded plan names
-    /// only the review lanes it ran, so rust-fmt, a write lane with no row at
-    /// the judged head, read "not applicable" though the change touched the
-    /// Rust it formats. Applicability is measured over the judged head: that
-    /// lane has no verdict recorded, and a write lane whose impact the change
-    /// misses is still not applicable.
+    /// cairn/8465. A merged node's reading lists the lanes its last wave
+    /// planned, each with what was recorded for it, and nothing else: not a
+    /// lane its head declared that the change never selected, and not one the
+    /// project configured after the merge. The project config here later gains
+    /// a lane and loses the one that passed; neither moves the reading, on the
+    /// page or in the settled wake.
     #[tokio::test]
-    async fn a_retired_write_lane_without_a_row_reads_as_no_verdict_not_as_excluded() {
+    async fn a_retired_reading_lists_only_the_lanes_its_last_wave_planned() {
         let Some(bin) = jj_bin() else { return };
         let config = "checks:\n\
             \x20 rust-lint:\n    command: bun run check:rust\n    when: review\n    policy: advisory\n    impact: ['src-tauri/**/*.rs']\n\
             \x20 rust-fmt:\n    command: bun run fmt:check\n    when: write\n    policy: advisory\n    impact: ['src-tauri/**/*.rs']\n\
-            \x20 docs-lint:\n    command: bun run docs:lint\n    when: write\n    policy: advisory\n    impact: ['docs/**']\n";
+            \x20 docs-lint:\n    command: bun run docs:lint\n    when: write\n    policy: advisory\n    impact: ['docs/**']\n\
+            \x20 docs-fmt:\n    command: bun run docs:fmt\n    when: write\n    policy: advisory\n    impact: ['docs/**']\n";
         let mut f = Fixture::new("rust-lint").await;
         f.orch.jj_binary_path = bin.clone();
         f.checks = crate::config::project_settings::parse_project_settings(config)
@@ -5828,15 +5835,14 @@ mod moved_wave_projection_tests {
         let jj = crate::jj::environment(&bin, &f.orch.config_dir);
         let store = crate::jj::coordinate_repository(&jj, &f.orch.config_dir, &repo).unwrap();
         let judged = captured_keys(&f, &jj, &store, &head, &base);
-        // As the review planner recorded it before plans listed every
-        // cadence: the review lanes it ran, and nothing else.
+        // The head declares four lanes; the change selected two of them.
         let plan = WavePlan {
             capture: None,
             head: head.clone(),
             base: base.clone(),
             tree_hash: judged.tree_hash.clone(),
             checks: f.checks.clone(),
-            applicable_names: HashSet::from(["rust-lint".into()]),
+            applicable_names: HashSet::from(["rust-lint".into(), "rust-fmt".into()]),
             input_hashes: judged.input_hashes.clone(),
             expected_toolchain: judged.expected_toolchain.clone(),
             unsupported: BTreeMap::new(),
@@ -5849,6 +5855,19 @@ mod moved_wave_projection_tests {
         .await
         .unwrap();
         f.observe(&judged, true, "rust-lint-pass");
+        // A write wave after the last commit recorded a red for a lane the
+        // review plan never selected.
+        f.name = "docs-fmt".into();
+        f.observe(&judged, false, "docs-fmt-fail");
+
+        // After the merge the project drops the lane that passed and adds one.
+        git(&repo, &["checkout", "-q", "main"]);
+        std::fs::write(
+            repo.join(".cairn/config.yaml"),
+            "checks:\n  new-lane:\n    command: true\n    when: write\n",
+        )
+        .unwrap();
+        git(&repo, &["commit", "-qam", "later config"]);
 
         // A cached live projection must not answer a retired head's lanes.
         let mut stale = test_status(
@@ -5867,57 +5886,63 @@ mod moved_wave_projection_tests {
         let statuses = node_check_statuses(&f.orch, "job-a")
             .await
             .expect("a retired node with a recorded plan has lanes");
-        let state = |name: &str| {
-            statuses
-                .iter()
-                .find(|status| status.name == name)
-                .unwrap_or_else(|| panic!("{name} is listed: {statuses:?}"))
-                .state
-        };
-        assert_eq!(state("rust-lint"), NodeCheckState::Passed, "{statuses:?}");
+        let lanes: Vec<(&str, NodeCheckState)> = statuses
+            .iter()
+            .map(|status| (status.name.as_str(), status.state))
+            .collect();
         assert_eq!(
-            state("rust-fmt"),
-            NodeCheckState::Pending,
-            "an applicable write lane with no row is unanswered, not excluded: {statuses:?}"
+            lanes,
+            [
+                ("docs-fmt", NodeCheckState::Failed),
+                ("rust-fmt", NodeCheckState::Pending),
+                ("rust-lint", NodeCheckState::Passed),
+            ],
+            "the planned lanes and every recorded verdict, nothing else"
         );
-        assert_eq!(
-            state("docs-lint"),
-            NodeCheckState::NotApplicable,
-            "a write lane the change misses stays excluded: {statuses:?}"
-        );
-    }
 
-    /// With the judged head unreadable, nothing measures a non-review lane, so
-    /// none is declared excluded; a review lane the wave left out still is.
-    #[test]
-    fn unmeasured_retired_applicability_excludes_only_review_lanes_the_wave_left_out() {
-        let check = |when: &str| -> CheckCommand {
-            serde_yaml::from_str(&format!("command: true\nwhen: {when}\n")).unwrap()
-        };
-        let plan = WavePlan {
-            capture: None,
-            head: "head".into(),
-            base: "base".into(),
-            tree_hash: "tree".into(),
-            checks: HashMap::from([
-                ("ran".to_string(), check("review")),
-                ("skipped".to_string(), check("review")),
-                ("fmt".to_string(), check("write")),
-            ]),
-            applicable_names: HashSet::from(["ran".into()]),
-            input_hashes: HashMap::new(),
-            expected_toolchain: String::new(),
-            unsupported: BTreeMap::new(),
-        };
-        assert_eq!(
-            retired_applicability(&plan, None),
-            HashSet::from(["ran".to_string(), "fmt".to_string()])
+        let page = crate::execution::checks_turn_end::render_turn_end_checks_section(
+            &f.orch,
+            "job-a",
+            crate::execution::checks_turn_end::PlacementDetail::Full,
+        )
+        .await
+        .unwrap();
+        assert!(
+            page.contains("rust-fmt: no verdict recorded at this head"),
+            "{page}"
         );
-        assert_eq!(
-            retired_applicability(&plan, Some(HashSet::new())),
-            HashSet::from(["ran".to_string()]),
-            "a lane the wave planned is never excluded by a measurement"
+        assert!(page.contains("docs-fmt"), "{page}");
+
+        let snapshot =
+            crate::execution::checks_settlement::node_checks_settlement(&f.orch, "job-a", None)
+                .await
+                .unwrap();
+        let wake = crate::orchestrator::wakes::format_checks_settled_message(
+            "builder",
+            "cairn://p/p/1/1/builder/checks",
+            &snapshot,
         );
+        assert!(
+            wake.starts_with(
+                "[Checks merged before settlement] `builder` \u{2014} failed \
+                 (1 passed, 1 failed, 1 no verdict)."
+            ),
+            "{wake}"
+        );
+        assert!(
+            wake.contains("- rust-fmt [no verdict recorded at this head]"),
+            "{wake}"
+        );
+        assert!(wake.contains("- docs-fmt [failed]"), "{wake}");
+        assert!(
+            wake.contains("These lanes had no verdict: rust-fmt."),
+            "{wake}"
+        );
+        for text in [&page, &wake] {
+            for absent in ["docs-lint", "new-lane", "not applicable"] {
+                assert!(!text.contains(absent), "{absent} in:\n{text}");
+            }
+        }
     }
 
     fn captured_keys(

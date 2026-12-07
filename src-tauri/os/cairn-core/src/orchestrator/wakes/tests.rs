@@ -1296,6 +1296,33 @@ fn checks_settled_message_leads_with_attention_and_rolls_up_lanes_that_did_not_r
     }
 }
 
+/// A node merged before any review wave recorded a plan has no lanes on
+/// record, and its wake says that in its one line and lists nothing.
+#[test]
+fn a_node_merged_before_any_plan_wakes_with_one_line() {
+    use crate::execution::checks_settlement::{classify, ChecksSnapshot, Retirement};
+    use crate::messages::delivery::HeadTurn;
+
+    let snapshot = ChecksSnapshot {
+        settlement: classify(&[], HeadTurn::Idle, false),
+        statuses: Vec::new(),
+        terminal_reason: None,
+        wave_state: None,
+        retired: Some(Retirement {
+            outcome: "merged".to_string(),
+            head: None,
+        }),
+    };
+    let uri = "cairn://p/p/1/1/builder/checks";
+    assert_eq!(
+        format_checks_settled_message("builder", uri, &snapshot),
+        format!(
+            "[Checks merged before settlement] `builder` \u{2014} incomplete \
+             (merged before any review wave recorded a plan). Read {uri} for the lanes' own output."
+        )
+    );
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn terminal_exit_wake_fires_once_then_is_consumed() {
     let db = migrated_db().await;
@@ -3545,7 +3572,11 @@ mod settled_endings {
         }
         let told = told(&orch).await;
         assert_eq!(told.len(), 1, "{told:?}");
-        assert!(told[0].contains("This node was merged"), "{}", told[0]);
+        assert!(
+            told[0].contains("incomplete (merged before any review wave recorded a plan)"),
+            "{}",
+            told[0]
+        );
         assert!(
             told[0].contains(
                 "The review wave was skipped: it is self-suspended on its own pending work."
