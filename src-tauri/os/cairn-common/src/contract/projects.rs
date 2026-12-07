@@ -454,7 +454,7 @@ pub(crate) const PROJECT_MESSAGES_CONTRACT: ResourceContract =
             },
             ProjectionSpec {
                 key: "offset",
-                values: "N messages skipped, oldest first (a page's footer names the next page)",
+                values: "N messages skipped, oldest first; -N reads the last N (a page's footer names the next page)",
             },
             ProjectionSpec {
                 key: "limit",

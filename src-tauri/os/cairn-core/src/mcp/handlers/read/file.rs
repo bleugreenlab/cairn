@@ -736,7 +736,9 @@ fn object_target_kind(
 
 fn resolve_offset(offset: Option<i64>, total_lines: usize) -> usize {
     match offset.unwrap_or(0) {
-        raw if raw < 0 => total_lines.saturating_sub(raw.unsigned_abs() as usize),
+        raw if raw < 0 => {
+            crate::resource_support::paging::tail_start(raw.unsigned_abs(), total_lines)
+        }
         raw => (raw as usize).min(total_lines),
     }
 }

@@ -35,8 +35,9 @@ use cairn_core::internal::resource_support::affordance::affordance_for_kind;
 use cairn_core::internal::resource_support::affordance::affordance_spec_for_kind;
 use cairn_core::internal::resource_support::affordance::render_affordance;
 use cairn_core::internal::resource_support::home::resolve_home_relative_resource_uri;
-use cairn_core::internal::resource_support::paging::grep_offset_is_line_window;
-use cairn_core::internal::resource_support::paging::{ReadLimits, RecordPage};
+use cairn_core::internal::resource_support::paging::{
+    self, grep_offset_is_line_window, ReadLimits, RecordPage,
+};
 use cairn_core::internal::resource_support::query::find_query_value;
 use cairn_core::internal::resource_support::sql_values::{
     enter_query_only, escape_sql_text, render_sql_value, sql_value_to_json, DB_SQL_DEFAULT_LIMIT,
@@ -1298,7 +1299,7 @@ pub async fn produce_cairn_resource(
         return RenderedResource::line(content, None, None, None);
     }
 
-    let split = match split_target_query(uri) {
+    let mut split = match split_target_query(uri) {
         Ok(split) => split,
         Err(error) => {
             return RenderedResource::line(
@@ -1510,6 +1511,15 @@ pub async fn produce_cairn_resource(
             spec,
         })
     };
+
+    // A record pager's `offset=-N` is the last N records. It becomes the
+    // forward page it names here, once, so no renderer sees a negative offset
+    // and grep, the window, and the continuation footer all see a plain page.
+    match resolve_record_tail(orch, request, &resource, &split.params).await {
+        Ok(Some(params)) => split.params = params,
+        Ok(None) => {}
+        Err(refusal) => return RenderedResource::line(refusal, affordance, None, None),
+    }
 
     // Fallible materialized reads run before the grep and window projections
     // split, so an error remains a failed read under either projection.
@@ -1859,7 +1869,7 @@ pub async fn produce_cairn_resource(
         let shown_turns = rendered_chat_turn_count(&content);
         let total_turns = rendered_chat_total_turns(&content).unwrap_or(shown_turns);
         let resolved_offset = match view_offset.unwrap_or(0) {
-            raw if raw < 0 => total_turns.saturating_sub(raw.unsigned_abs() as usize),
+            raw if raw < 0 => paging::tail_start(raw.unsigned_abs(), total_turns),
             raw => (raw as usize).min(total_turns),
         };
         return RenderedResource::turns(
@@ -1963,6 +1973,134 @@ const MIGRATED_ANNOTATION_LINES: usize = 2;
 fn with_migrated_annotation(canonical: &str, content: &str) -> String {
     format!(
         "> This numeric address is retained for migrated history; this thread is now at {canonical}.\n\n{content}"
+    )
+}
+
+/// The forward page a record pager's `offset=-N` names, as the read's params
+/// with `offset` and `limit` replaced; `None` when the read is not a tail.
+///
+/// The tail is counted from the resource's own total, learned by asking its
+/// producer for a one-record page under the same filters, so every pager that
+/// can count tails the same way and none implements it. A pager that cannot
+/// count is refused with the spelling that reaches the same records.
+async fn resolve_record_tail(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    resource: &CairnResource,
+    params: &[QueryParam],
+) -> Result<Option<Vec<QueryParam>>, String> {
+    if !paging::paging(resource.kind()).renderer_owns_offset() {
+        return Ok(None);
+    }
+    let Some(n) = find_query_value(params, "offset")
+        .and_then(|value| value.trim().strip_prefix('-'))
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|n| *n > 0)
+    else {
+        return Ok(None);
+    };
+    let uri = resource.to_uri();
+    match resource {
+        CairnResource::Db | CairnResource::DevDb | CairnResource::ThreadDb { .. } => {
+            return Err(format!(
+                "`offset=-{n}` cannot tail {uri}: a SQL read's order is the one its `sql` names, \
+                 so the last {n} rows are `ORDER BY <column> DESC LIMIT {n}` in the `sql` itself."
+            ))
+        }
+        CairnResource::ProjectSearch { .. }
+        | CairnResource::WorkspaceSearch
+        | CairnResource::JobSearch { .. } => {
+            return Err(format!(
+                "`offset=-{n}` cannot tail {uri}: a search pages its hits by rank and does not \
+                 count them, so `limit={n}` reads the top {n}; with `sql=`, \
+                 `ORDER BY <column> DESC LIMIT {n}` reads the last {n} rows."
+            ))
+        }
+        _ => {}
+    }
+
+    let mut probe = strip_params(params, GREP_FAMILY_KEYS);
+    probe.retain(|param| param.key != "char_offset");
+    for (key, value) in [("offset", "0"), ("limit", "1")] {
+        probe.push(QueryParam {
+            key: key.to_string(),
+            value: value.to_string(),
+        });
+    }
+    let (total, noun) = match resource {
+        CairnResource::ProjectIssues { project } => {
+            let db = orch.db.for_project(project).await;
+            let page = produce_project_issues(&db, project, &probe, ReadLimits::Whole).await?;
+            (Some(page.total), "issues")
+        }
+        CairnResource::DbTable { table } | CairnResource::ThreadDbTable { table, .. } => {
+            let rows = produce_db_rows_resource(
+                orch,
+                resource,
+                table,
+                None,
+                &probe,
+                None,
+                ReadLimits::Whole,
+            )
+            .await;
+            // A table's rows are always counted, so no total is the read's
+            // own failure, which says more than a tail refusal would.
+            match rows.total_units {
+                Some(total) => (Some(total), "rows"),
+                None => return Err(rows.content),
+            }
+        }
+        _ => match produce_record_page(orch, request, resource, &probe).await {
+            Some(page) => {
+                let page = page?;
+                (page.total, page.noun)
+            }
+            None => return Ok(None),
+        },
+    };
+    let Some(total) = total else {
+        let forward = if newest_first(resource) {
+            format!(
+                "It lists the newest first, so `limit={n}` reads the newest {n}, and `offset=K` \
+                 continues toward the oldest."
+            )
+        } else {
+            format!("Read it forward with `offset=K&limit={n}`; each page's footer names the next.")
+        };
+        return Err(format!(
+            "`offset=-{n}` reads the last {n} {noun} of a collection that counts them, and {uri} \
+             pages its {noun} without a total. {forward}"
+        ));
+    };
+    let limit = find_query_value(params, "limit").and_then(|value| value.parse::<usize>().ok());
+    let (offset, limit) = paging::tail_window(n, total, limit);
+    let mut resolved = strip_params(params, &["offset", "limit"]);
+    resolved.push(QueryParam {
+        key: "offset".to_string(),
+        value: offset.to_string(),
+    });
+    resolved.push(QueryParam {
+        key: "limit".to_string(),
+        value: limit.to_string(),
+    });
+    Ok(Some(resolved))
+}
+
+/// Whether a record pager that cannot count lists its newest record first,
+/// so its first page is already the tail a caller asking for one wants.
+fn newest_first(resource: &CairnResource) -> bool {
+    matches!(
+        resource,
+        CairnResource::Posts
+            | CairnResource::ProjectPosts { .. }
+            | CairnResource::ProjectCampPosts { .. }
+            | CairnResource::ProjectEvents { .. }
+            | CairnResource::WorkspaceEvents
+            | CairnResource::ProjectPublish { .. }
+            | CairnResource::Rebuilds
+            | CairnResource::Requests
+            | CairnResource::ProjectVcsLog { .. }
     )
 }
 
@@ -5099,6 +5237,65 @@ mod tests {
             tool_use_id: None,
             origin: None,
         }
+    }
+
+    /// `offset=-N` on a message collection is its newest N, oldest first, as a
+    /// forward page the header and footer describe like any other.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_negative_message_offset_reads_the_newest_messages_as_a_forward_page() {
+        let db = cairn_core::internal::storage::migrated_test_db("message-tail.db").await;
+        let mut script = String::new();
+        for i in 0..23 {
+            script.push_str(&format!(
+                "INSERT INTO messages(id,channel_type,channel_id,sender_name,content,created_at) \
+                 VALUES('m{i}','issue','p/1','peer','message {i:02}',{at});",
+                at = 1_000 + i
+            ));
+        }
+        db.execute_script(&script).await.unwrap();
+        let orch = crate::test_support::test_orchestrator(db);
+        let request = read_request();
+        let read = |query: &'static str| {
+            let orch = &orch;
+            let request = &request;
+            async move {
+                produce_cairn_resource(orch, request, &format!("cairn://p/p/1/messages?{query}"))
+                    .await
+            }
+        };
+
+        let tail = read("offset=-3").await;
+        let body = &tail.content;
+        assert!(!tail.failed, "{body}");
+        assert_eq!(
+            (tail.offset, tail.shown_units, tail.total_units),
+            (Some(20), Some(3), Some(23)),
+            "{body}"
+        );
+        assert!(body.contains("messages 21\u{2013}23 of 23"), "{body}");
+        assert!(!body.contains("message 19"), "{body}");
+        let at = |text: &str| body.find(text).unwrap_or_else(|| panic!("{text}: {body}"));
+        assert!(at("message 20") < at("message 21") && at("message 21") < at("message 22"));
+
+        let all = read("offset=-90").await;
+        assert!(!all.failed, "{}", all.content);
+        assert_eq!(
+            (all.offset, all.shown_units, all.total_units),
+            (Some(0), Some(23), Some(23)),
+            "{}",
+            all.content
+        );
+        assert!(all.content.contains("23 message(s)"), "{}", all.content);
+
+        let head_of_tail = read("offset=-5&limit=2").await;
+        assert_eq!(
+            (head_of_tail.offset, head_of_tail.shown_units),
+            (Some(18), Some(2)),
+            "the first 2 of the last 5, as a file reads them: {}",
+            head_of_tail.content
+        );
+        assert!(head_of_tail.content.contains("message 18"));
+        assert!(!head_of_tail.content.contains("message 20"));
     }
 
     #[test]

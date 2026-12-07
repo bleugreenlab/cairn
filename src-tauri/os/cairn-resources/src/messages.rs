@@ -120,6 +120,20 @@ fn message_page(
     }
 }
 
+/// A page's count line: how many messages it holds, and which of the whole
+/// stream when it holds fewer than all of them.
+fn count_line(offset: usize, shown: usize, total: usize) -> String {
+    if shown == 0 || shown == total {
+        format!("{shown} message(s)\n\n")
+    } else {
+        format!(
+            "messages {}\u{2013}{} of {total}\n\n",
+            offset + 1,
+            offset + shown
+        )
+    }
+}
+
 /// Append one line per message to `out`, returning where each ends (a
 /// message's content may span lines).
 fn push_messages(out: &mut String, messages: &[cairn_core::models::Message]) -> Vec<usize> {
@@ -204,7 +218,7 @@ pub(super) async fn project_messages_page(
     .map_err(|e| format!("Failed to query messages: {}", e))?;
     let mut out = format!("# Messages — {}\n\n", project_ctx.project_key);
     out.push_str(&project_board_purpose(&project_ctx.project_key));
-    out.push_str(&format!("{} message(s)\n\n", messages.len()));
+    out.push_str(&count_line(offset, messages.len(), total));
     let ends = push_messages(&mut out, &messages);
     out.push_str(&references_after(orch, &messages).await);
     Ok(message_page(out, ends, offset, limit, total))
@@ -483,7 +497,7 @@ pub(super) async fn node_messages_page(
             page.total
         ));
     } else {
-        out.push_str(&format!("{} message(s)\n\n", page.messages.len()));
+        out.push_str(&count_line(page.offset, page.messages.len(), page.total));
     }
     let ends = push_direct_messages(&mut out, &page.messages, project_key);
     out.push_str(&references_after(orch, &page.messages).await);
@@ -531,7 +545,7 @@ pub(super) async fn issue_messages_page(
     )
     .map_err(|e| format!("Failed to query messages: {}", e))?;
     let mut out = format!("# Messages — {}/{}\n\n", project_key, number);
-    out.push_str(&format!("{} message(s)\n\n", messages.len()));
+    out.push_str(&count_line(offset, messages.len(), total));
     let ends = push_messages(&mut out, &messages);
     out.push_str(&references_after(orch, &messages).await);
     Ok(message_page(out, ends, offset, limit, total))
