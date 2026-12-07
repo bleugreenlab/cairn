@@ -349,6 +349,43 @@ async fn a_recorded_checkpoint_finishes_settlement_without_executing_or_recordin
     );
 }
 
+/// A verifier's filer reads its context and settlement as one snapshot. The
+/// driver checkpoints `recorded` and then settles the row; a filer whose two
+/// separate reads straddled that pair saw a settled row with no recording,
+/// answered with an error, and its wave recorded a second observation.
+#[tokio::test]
+async fn a_verifier_recorded_and_settled_answers_its_result_not_its_settlement() {
+    let (_root, orch) = super::super::tests::row_fixture().await;
+    let db = orch.db.local.clone();
+    let id = accepted(&orch, "wave:verifier", WriteLanePhase::Verifier).await;
+    checkpoint(&db, &id, "returned", &returned()).await.unwrap();
+    assert!(
+        lane_state(&db, &id)
+            .await
+            .unwrap()
+            .unwrap()
+            .answer()
+            .is_none(),
+        "a returned verifier waits for its recording"
+    );
+    checkpoint(&db, &id, "terminal", &terminal()).await.unwrap();
+    checkpoint(&db, &id, "recorded", &true).await.unwrap();
+    drive_inner(&orch, db.clone(), &id, None).await.unwrap();
+    let settled = lane_state(&db, &id).await.unwrap().unwrap();
+    assert_eq!(settled.state, "recorded");
+    assert!(matches!(settled.answer(), Some(Ok(_))));
+
+    let lost = accepted(&orch, "wave:lost", WriteLanePhase::Verifier).await;
+    db.execute(
+        "UPDATE check_requests SET state='lost',evidence='lane died',open_key=NULL WHERE id=?1",
+        (lost.clone(),),
+    )
+    .await
+    .unwrap();
+    let lost = lane_state(&db, &lost).await.unwrap().unwrap();
+    assert!(matches!(lost.answer(), Some(Err(e)) if e == "lane died"));
+}
+
 /// While a request is open its launch transport is what a restart relaunches
 /// it with. The write that settles it drops the transport, and the delivery
 /// of its job's last wave drops what only a wave replay reads.

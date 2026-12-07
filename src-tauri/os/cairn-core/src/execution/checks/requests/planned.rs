@@ -393,18 +393,74 @@ async fn context(db: &LocalDb, id: &str) -> Result<Option<Context>, String> {
         )
         .await
         .map_err(|e| e.to_string())?;
+    parse_context(id, value.as_deref())
+}
+
+fn parse_context(id: &str, value: Option<&str>) -> Result<Option<Context>, String> {
     match value {
         Some(value)
-            if serde_json::from_str::<serde_json::Value>(&value)
+            if serde_json::from_str::<serde_json::Value>(value)
                 .ok()
                 .is_some_and(|v| v.get("write_lane").is_some()) =>
         {
-            serde_json::from_str(&value)
+            serde_json::from_str(value)
                 .map(Some)
                 .map_err(|e| format!("invalid durable write lane {id}: {e}"))
         }
         _ => Ok(None),
     }
+}
+
+/// A write request's durable context together with its settlement, read in
+/// one statement. The driver checkpoints `recorded` and only then settles the
+/// row, so a waiter that read the two separately could see the settled row
+/// without the checkpoint that answers it, and report a recorded verdict as a
+/// failure its wave then records a second time.
+struct Lane {
+    context: Context,
+    state: String,
+    evidence: Option<String>,
+}
+
+impl Lane {
+    /// What the request's filer is owed: its raw result once that is final for
+    /// this phase, the settlement that ended the request without one, or
+    /// `None` while it is still open.
+    fn answer(&self) -> Option<Result<&Returned, String>> {
+        let c = &self.context;
+        if c.recorded || (c.write_lane.phase != WriteLanePhase::Verifier && c.returned.is_some()) {
+            return Some(
+                c.returned
+                    .as_ref()
+                    .ok_or_else(|| "recorded write request lost its raw answer".to_string()),
+            );
+        }
+        (!is_open_state(&self.state)).then(|| {
+            Err(self
+                .evidence
+                .clone()
+                .unwrap_or_else(|| format!("write request settled {}", self.state)))
+        })
+    }
+}
+
+async fn lane_state(db: &LocalDb, id: &str) -> Result<Option<Lane>, String> {
+    let row = db
+        .query_opt(
+            "SELECT context_json,state,evidence FROM check_requests WHERE id=?1",
+            (id.to_string(),),
+            |row| Ok((row.opt_text(0)?, row.text(1)?, row.opt_text(2)?)),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    let Some((context, state, evidence)) = row else {
+        return Ok(None);
+    };
+    Ok(parse_context(id, context.as_deref())?.map(|context| Lane {
+        context,
+        state,
+        evidence,
+    }))
 }
 
 async fn checkpoint(
@@ -508,23 +564,11 @@ pub(crate) async fn file_planned_check_request(
     let db = request_db(orch, &project_id).await?;
     let mut settled = subscribe_settlements();
     loop {
-        let c = context(&db, &filed.id)
+        let lane = lane_state(&db, &filed.id)
             .await?
             .ok_or("write request lost its immutable context")?;
-        if c.recorded || (c.write_lane.phase != WriteLanePhase::Verifier && c.returned.is_some()) {
-            return c
-                .returned
-                .as_ref()
-                .ok_or_else(|| "recorded write request lost its raw answer".to_string())
-                .map(|r| r.outcome(orch, &filed.id, &c.write_lane));
-        }
-        let row = load_request(&db, &project_id, &filed.id)
-            .await?
-            .ok_or("write request vanished")?;
-        if !row.is_open() {
-            return Err(row
-                .evidence
-                .unwrap_or_else(|| format!("write request settled {}", row.state)));
+        if let Some(answer) = lane.answer() {
+            return answer.map(|r| r.outcome(orch, &filed.id, &lane.context.write_lane));
         }
         settled
             .changed()
@@ -1166,14 +1210,15 @@ pub(crate) async fn finalize_planned_check_request(
         .or_default()
         .clone();
     let _guard = lock.lock().await;
-    let c = context(&db, &id)
+    // One read: a phase that returned, recorded and settled between a context
+    // read and a row read would look like a loss with nothing to finalize.
+    let Lane {
+        context: c, state, ..
+    } = lane_state(&db, &id)
         .await?
         .ok_or("write phase has not been filed")?;
     if c.returned.is_none() {
-        let row = load_request_by_id(&db, &id)
-            .await?
-            .ok_or("write phase disappeared")?;
-        if !row.is_open() {
+        if !is_open_state(&state) {
             // Loss/cancellation returned no command result. Keep the wave's
             // existing terminal failure; there is nothing to record or fold.
             return Ok(PlannedCheckBatchOutcome {

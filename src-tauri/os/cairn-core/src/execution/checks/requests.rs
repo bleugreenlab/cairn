@@ -157,10 +157,7 @@ impl CheckRequestRow {
     }
 
     pub fn is_open(&self) -> bool {
-        matches!(
-            self.state.as_str(),
-            "accepted" | "queued" | "granted" | "running"
-        )
+        is_open_state(&self.state)
     }
 
     /// Since when no machine has held this request, or `None` while one
@@ -398,6 +395,12 @@ pub async fn request_db(orch: &Orchestrator, project_id: &str) -> Result<Arc<Loc
     crate::execution::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| error.to_string())
+}
+
+/// Whether a request in `state` can still be granted or answered: the
+/// [`OPEN_STATES`] set.
+fn is_open_state(state: &str) -> bool {
+    matches!(state, "accepted" | "queued" | "granted" | "running")
 }
 
 pub async fn load_request(
