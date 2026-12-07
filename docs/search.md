@@ -320,21 +320,66 @@ rebuild finishes, and after each drain batch.
 That granularity is right for storage and wrong for answers. A conversation is
 not an event; it is a stretch of them.
 
-## Query semantics: scored disjunction
+## Query semantics: scored disjunction, ordered by coverage
 
-A multi-token query is a disjunction — every token is a `Should` clause — with an
-extra all-tokens clause boosted alongside it. So a document holding every word
-still ranks first, but a document holding one of them is reachable.
+A multi-word query is a disjunction: every distinct word the corpus holds is a
+`Should` clause, so a document holding one of them is reachable. Requiring
+every word in one document was an earlier behavior, and it made a whole class
+of question structurally unanswerable: the words of a discussion are spread
+across adjacent events, and no single event carries the phrase. Ranking, not
+exclusion, is what filters.
 
-Requiring every token in one document was the earlier behavior, and it made a
-whole class of question structurally unanswerable: the words of a discussion are
-spread across adjacent events, and no single event carries the phrase. Ranking,
-not exclusion, is what filters now.
+Ranking weighs **coverage before relevance**. A document holding more of the
+query's *distinctive* words ranks above one holding fewer, however often the
+fewer repeat; BM25 orders documents that hold as many. A word is distinctive
+when fewer than one document in a thousand holds it. Coverage counts only
+those because the evaluation set showed counting every word does harm: in a
+natural-language query, filler words (`of`, `the`, `when`) bought as much rank
+as the words that carry the topic. A transcript span or an artifact counts every
+word any of its members holds. The collector counts coverage per document by
+gathering each distinctive word's documents once per segment, which is cheap
+precisely because the words are rare.
 
-Within a token, both the title and body fields contribute an exact term, and the
-trailing token — the word the user is still typing — also contributes a
-prefix-fuzzy term. Title matches carry a boost; a small recency term breaks ties
-between near-equal scores without reordering meaningfully different ones.
+A word no document holds (a misspelling, a name never written down) takes no
+part in the query at all, so it can neither match nor keep a document from
+holding every word that can be held. The ranked read's header states the rule
+in force: `all of antigravity, yardstick first` when some place holds every
+distinctive word, `no document has all of …; most first` when none does, and
+`no document contains: autooptimization` for words that took no part.
+
+Within a word, both the title and body fields contribute an exact term, and the
+trailing word (the one the user may still be typing) also contributes a
+prefix-fuzzy term; coverage counts it by its exact form. Title matches carry a
+boost; a small recency term breaks ties between near-equal scores without
+reordering meaningfully different ones. A long body's excerpt comes from a
+window around the first query word found in its first 256 KiB, rather than from
+tokenizing the whole body, which cost up to a second on a multi-megabyte
+document.
+
+### The asking turn is never a result
+
+A search asked from a conversation leaves out that conversation's current turn
+and the turns it merely continues (a resolved wait, an answered question or
+permission, a retry) back to the prompt or message that started the ask. Those
+turns hold the query's words because they are the request that caused the
+search. The exclusion is by identity, as source keys inside the index query, so
+the same words said in another conversation, a minute ago or not, still match.
+Every scope applies it, and the semantic lane drops the same turns.
+
+### Measuring the ranking
+
+`bench/search-ranking/queries.json` is the ranking's evaluation set: real
+multi-word searches agents ran, each with the hit its caller went on to read or
+cite, the moment it was asked, and the events of the turn it was asked from.
+`cairn-core`'s `search::eval` ranks it two ways. `live_ranking_report`
+(ignored; point it at a copy of a live index) prints hit-1, top-3 and top-10
+accuracy, mean reciprocal rank and latency, measuring each query against the
+corpus as it stood when asked; run it at two commits to compare rankings, and
+it can rewrite `corpus.json`, a skeleton of the top documents in which every
+word the queries do not use is length-preserving filler. The skeleton test runs
+with the suite and fails if top-3 accuracy falls below its recorded floor. The
+data stays under `bench/` because its queries and addresses belong to a private
+workspace.
 
 ## Result shape: transcripts are hotspots
 

@@ -13,7 +13,9 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use cairn_common::query::QueryParam;
-use cairn_db::storage::{ArtifactAddress, SearchDocumentMeta, SearchIndex, SearchIndexHit};
+use cairn_db::storage::{
+    ArtifactAddress, QueryTerms, SearchDocumentMeta, SearchIndex, SearchIndexHit,
+};
 use cairn_db::turso::Value;
 use cairn_uri::{build_project_uri, build_thread_uri, parse_uri, CairnResource, NodeAddress};
 
@@ -220,7 +222,12 @@ pub async fn page(
         (_, Some(sql)) => {
             super::sql::run(orch, request, &scope, &grant, sql, params, started).await
         }
-        (Some(query), None) => ranked(orch, &scope, &grant, query, params, limits, started).await,
+        (Some(query), None) => {
+            ranked(
+                orch, request, &scope, &grant, query, params, limits, started,
+            )
+            .await
+        }
         (None, None) => unreachable!("refused above"),
     }
 }
@@ -544,6 +551,7 @@ pub(super) async fn index_filters(
         since: args.since,
         until: args.until,
         exclude_content_types: grant.excluded_content_types(),
+        exclude_keys: Vec::new(),
         limit: None,
     })
 }
@@ -600,6 +608,9 @@ struct Place {
     matches: usize,
     snippet: String,
     rank: f64,
+    /// The query words the place holds (bit `i` is word `i` of the query's
+    /// terms); a stretch holds every word any of its turns holds.
+    matched: u64,
     /// When the best match is in an artifact version older than its current
     /// one: that version's time.
     earlier_version: Option<i64>,
@@ -622,6 +633,7 @@ impl Place {
             matches: 1,
             snippet: member.hit.snippet.clone(),
             rank: member.hit.rank,
+            matched: member.hit.matched,
             earlier_version: None,
         }
     }
@@ -636,6 +648,9 @@ impl Place {
             .max_by(|a, b| a.hit.rank.total_cmp(&b.hit.rank))?;
         let mut place = Self::of(best);
         place.matches = members.len();
+        place.matched = members
+            .iter()
+            .fold(0, |matched, member| matched | member.hit.matched);
         let newest = newest
             .into_iter()
             .chain(members.iter().map(|member| member.hit.created_at))
@@ -659,11 +674,104 @@ impl Place {
         let mut place = Self::of(peak);
         place.matches = members.len();
         place.rank = peak.hit.rank + SPAN_ACCRUAL * accrued;
+        place.matched = members
+            .iter()
+            .fold(0, |matched, member| matched | member.hit.matched);
         if turns.len() == members.len() {
             place.turns = turns.iter().min().copied().zip(turns.iter().max().copied());
         }
         Some(place)
     }
+}
+
+/// A lexical search's places and the words it searched for.
+pub(super) struct Lexical {
+    places: Vec<Place>,
+    terms: QueryTerms,
+}
+
+#[cfg(test)]
+impl Lexical {
+    pub(super) fn uris(&self) -> impl Iterator<Item = &str> {
+        self.places.iter().map(|place| place.uri.as_str())
+    }
+
+    /// Each place's address and when it was written, in rank order.
+    pub(super) fn dated(&self) -> impl Iterator<Item = (&str, i64)> {
+        self.places
+            .iter()
+            .map(|place| (place.uri.as_str(), place.created_at))
+    }
+
+    pub(super) fn terms(&self) -> &QueryTerms {
+        &self.terms
+    }
+
+    /// The header's matching rule for these places.
+    pub(super) fn rule(&self) -> Option<String> {
+        matching_rule(&self.terms, &self.places)
+    }
+}
+
+/// The text lane: rank `query` lexically within `project_ids` (at the depth
+/// `filters.limit` sets), the index's hits as places, each artifact with its
+/// version provenance.
+pub(super) async fn lexical(
+    index: &SearchIndex,
+    names: &Names,
+    query: &str,
+    filters: SearchFilters,
+    project_ids: &[String],
+) -> Result<Lexical, String> {
+    let terms = index
+        .query_terms(query, filters.title_only)
+        .map_err(|error| format!("Search failed: {error}"))?;
+    let hits = index
+        .search_in_projects(query, Some(filters), project_ids)
+        .map_err(|error| format!("Search failed: {error}"))?;
+    let keys: Vec<String> = hits.iter().map(|hit| hit.key.clone()).collect();
+    let rows = index
+        .document_metadata(&keys)
+        .await
+        .map_err(|error| format!("Search metadata lookup failed: {error}"))?;
+    let artifacts: Vec<ArtifactAddress> = rows
+        .values()
+        .filter(|row| row.kind == "artifact")
+        .map(ArtifactAddress::of)
+        .collect();
+    let newest_versions = index
+        .newest_artifact_versions(&artifacts)
+        .await
+        .map_err(|error| format!("Search metadata lookup failed: {error}"))?;
+    let places = places(hits, &rows, names, terms.counted_mask(), &newest_versions);
+    Ok(Lexical { places, terms })
+}
+
+/// The matching rule a lexical read applied, in a few words for its header:
+/// with two or more distinctive words, whether some place holds all of them
+/// (they rank first) or none does (the places holding most rank first); and
+/// which words no document holds at all, which took no part.
+fn matching_rule(terms: &QueryTerms, places: &[Place]) -> Option<String> {
+    let counted = terms.counted_mask();
+    let mut parts = Vec::new();
+    if counted.count_ones() > 1 {
+        let words = terms.counted().join(", ");
+        parts.push(
+            if places
+                .iter()
+                .any(|place| place.matched & counted == counted)
+            {
+                format!("all of {words} first")
+            } else {
+                format!("no document has all of {words}; most first")
+            },
+        );
+    }
+    let dead = terms.dead();
+    if !dead.is_empty() {
+        parts.push(format!("no document contains: {}", dead.join(", ")));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 /// An artifact hit's time and provenance, the one rule both read paths use:
@@ -679,10 +787,16 @@ fn version_time(matched: i64, newest: Option<i64>) -> (i64, Option<i64>) {
 /// row is missing (not yet drained) or whose project is gone has no address
 /// and is dropped. `newest_versions` maps an artifact to its newest version's
 /// time.
+///
+/// A place holding more of the query's distinctive words (the `counted` bits)
+/// ranks above one holding fewer, however often the fewer repeat; relevance
+/// orders places that hold as many. A stretch or an artifact counts every
+/// word any of its members holds.
 fn places(
     hits: Vec<SearchIndexHit>,
     rows: &HashMap<String, SearchDocumentMeta>,
     names: &Names,
+    counted: u64,
     newest_versions: &HashMap<ArtifactAddress, i64>,
 ) -> Vec<Place> {
     let mut out = Vec::new();
@@ -737,9 +851,11 @@ fn places(
             out.extend(Place::span(&span));
         }
     }
+    let covered = |place: &Place| (place.matched & counted).count_ones();
     out.sort_by(|a, b| {
-        b.rank
-            .total_cmp(&a.rank)
+        covered(b)
+            .cmp(&covered(a))
+            .then(b.rank.total_cmp(&a.rank))
             .then(b.created_at.cmp(&a.created_at))
             .then(a.uri.cmp(&b.uri))
     });
@@ -766,6 +882,7 @@ fn semantic_place(result: SearchResult, newest: Option<i64>) -> Place {
         matches: result.hit_count,
         snippet: result.snippet,
         rank: result.rank,
+        matched: 0,
         earlier_version,
     }
 }
@@ -798,37 +915,8 @@ async fn newest_by_key(
         .collect())
 }
 
-/// The text lane's places for a search whose `filters.limit` is set.
-async fn text_places(
-    db: &LocalDb,
-    index: &SearchIndex,
-    query: &str,
-    filters: SearchFilters,
-    projects: &[String],
-) -> Result<Vec<Place>, String> {
-    let hits = index
-        .search_in_projects(query, Some(filters), projects)
-        .map_err(|error| format!("Search failed: {error}"))?;
-    let keys: Vec<String> = hits.iter().map(|hit| hit.key.clone()).collect();
-    let rows = index
-        .document_metadata(&keys)
-        .await
-        .map_err(|error| format!("Search metadata lookup failed: {error}"))?;
-    let artifacts: Vec<ArtifactAddress> = rows
-        .values()
-        .filter(|row| row.kind == "artifact")
-        .map(ArtifactAddress::of)
-        .collect();
-    let newest_versions = index
-        .newest_artifact_versions(&artifacts)
-        .await
-        .map_err(|error| format!("Search metadata lookup failed: {error}"))?;
-    let names = Names::load(db).await?;
-    Ok(places(hits, &rows, &names, &newest_versions))
-}
-
 /// The fused lanes' places (the text lane alone when `lane` is `None` or
-/// cannot answer), with each artifact's provenance as `text_places` gives it.
+/// cannot answer), with each artifact's provenance as [`lexical`] gives it.
 async fn fused_places(
     db: &LocalDb,
     index: &SearchIndex,
@@ -868,8 +956,10 @@ async fn fused_places(
         .collect())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn ranked(
     orch: &Orchestrator,
+    request: &McpCallbackRequest,
     scope: &Scope,
     grant: &SearchGrant,
     query: &str,
@@ -902,7 +992,9 @@ async fn ranked(
     let db = &orch.db.local;
     let index = &orch.db.search_index;
     let mut filters = index_filters(db, scope, &args, grant).await?;
+    filters.exclude_keys = super::asking_turn_keys(orch, request).await;
 
+    let mut rule = None;
     let places = if semantic {
         filters.limit = wanted;
         let embedder = orch.embedder();
@@ -923,14 +1015,25 @@ async fn ranked(
         .await?
     } else {
         filters.limit = candidate_limit(&filters, wanted, limits);
-        text_places(db, index, query, filters, &scope.project_ids).await?
+        let names = Names::load(db).await?;
+        let lexical = lexical(index, &names, query, filters, &scope.project_ids).await?;
+        rule = matching_rule(&lexical.terms, &lexical.places);
+        lexical.places
     };
     let end = limit
         .map_or(places.len(), |limit| offset.saturating_add(limit))
         .min(places.len());
     let more = places.len() > end;
     let page = &places[offset.min(places.len())..end];
-    let (body, unit_ends) = render_places(query, scope, page, offset, semantic, started);
+    let (body, unit_ends) = render_places(
+        query,
+        scope,
+        page,
+        offset,
+        semantic,
+        rule.as_deref(),
+        started,
+    );
     Ok(RecordPage {
         body,
         noun: "hits",
@@ -952,14 +1055,16 @@ fn render_places(
     places: &[Place],
     offset: usize,
     semantic: bool,
+    rule: Option<&str>,
     started: Instant,
 ) -> (String, Vec<usize>) {
     let scrubber = Scrubber::new();
     let mut out = format!(
-        "{} hit{} for \"{query}\" in {} · {} ms{}",
+        "{} hit{} for \"{query}\" in {}{} · {} ms{}",
         places.len(),
         if places.len() == 1 { "" } else { "s" },
         scope.label,
+        rule.map(|rule| format!(" · {rule}")).unwrap_or_default(),
         started.elapsed().as_millis(),
         if semantic { " · semantic" } else { "" }
     );
@@ -1087,7 +1192,7 @@ mod local_time_tests {
             },
             30,
         )]);
-        let places = places(hits, &rows, &names, &newest);
+        let places = places(hits, &rows, &names, 0, &newest);
         let scope = Scope {
             label: "project proj".to_string(),
             project_ids: vec!["p".to_string()],
@@ -1095,7 +1200,7 @@ mod local_time_tests {
             thread_id: None,
             issue: None,
         };
-        render_places("plan", &scope, &places, 0, false, Instant::now()).0
+        render_places("plan", &scope, &places, 0, false, None, Instant::now()).0
     }
 
     #[test]
@@ -1176,9 +1281,11 @@ mod local_time_tests {
             // Thread Y's newer artifact at the same relative URI does not count.
             ("kestrel", vec![(100, None, 1)]),
         ] {
-            let text = text_places(&db, &index, query, filters(), &projects)
+            let names = Names::load(&db).await.unwrap();
+            let text = lexical(&index, &names, query, filters(), &projects)
                 .await
-                .unwrap();
+                .unwrap()
+                .places;
             let fused = fused_places(
                 &db,
                 &index,

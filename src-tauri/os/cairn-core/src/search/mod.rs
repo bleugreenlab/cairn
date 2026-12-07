@@ -25,6 +25,8 @@
 //! before place merging and rank fusion.
 
 pub mod catalog;
+#[cfg(test)]
+mod eval;
 pub(crate) mod grant;
 pub mod resource;
 mod sql;
@@ -431,6 +433,10 @@ async fn semantic_hits(
                 return None;
             }
             let excerpt = excerpts.get(&turn.turn_id)?;
+            let key = cairn_db::storage::source_key(&SearchContentType::Event, &excerpt.event_id);
+            if filters.exclude_keys.contains(&key) {
+                return None;
+            }
             Some(SearchIndexHit::transcript(
                 excerpt.event_id.clone(),
                 coordinate.project_id.clone(),
@@ -1277,6 +1283,69 @@ fn storage_error(error: DbError) -> String {
     error.to_string()
 }
 
+/// The source keys of the turn a search is asked from: its caller's current
+/// turn, and the earlier turns it only continues back to the prompt or message
+/// that started the ask. The asking turn holds the query's words because it is
+/// the request that caused the search, so it is never a result. This is
+/// exclusion by identity: the same words said in another conversation, a
+/// minute ago or not, still match. A caller that speaks for no run asks from
+/// no turn.
+pub(crate) async fn asking_turn_keys(
+    orch: &crate::orchestrator::Orchestrator,
+    request: &crate::mcp::types::McpCallbackRequest,
+) -> Vec<String> {
+    if request.run_id.is_none() {
+        return Vec::new();
+    }
+    let Ok((ctx, run_db)) =
+        crate::mcp::handlers::run_context::lookup_run_routed(&orch.db, request).await
+    else {
+        return Vec::new();
+    };
+    let Some(turn_id) =
+        crate::authorization::current_turn_for_run(orch, &run_db, &ctx.run_id).await
+    else {
+        return Vec::new();
+    };
+    asking_turn_events(&run_db, &turn_id)
+        .await
+        .unwrap_or_else(|error| {
+            log::debug!("search: the asking turn's events were not resolved: {error}");
+            Vec::new()
+        })
+}
+
+/// How far back a chain of continuation turns is followed.
+const ASKING_TURN_DEPTH: i64 = 64;
+
+/// The event keys of `turn_id` and of each predecessor it continues. A turn
+/// that resumes the same ask (a resolved wait, an answered question or
+/// permission, a retry) reaches back to its predecessor; a turn a prompt or
+/// message started (initial, follow-up, a wake) is where the ask began.
+async fn asking_turn_events(db: &LocalDb, turn_id: &str) -> Result<Vec<String>, DbError> {
+    db.query_all(
+        format!(
+            "WITH RECURSIVE asking(id, predecessor_id, start_reason, depth) AS (
+                 SELECT id, predecessor_id, start_reason, 0 FROM turns WHERE id = ?1
+                 UNION ALL
+                 SELECT turn.id, turn.predecessor_id, turn.start_reason, asking.depth + 1
+                   FROM turns turn JOIN asking ON turn.id = asking.predecessor_id
+                  WHERE asking.start_reason IN
+                        ('prompt_response', 'permission_response', 'retry', 'wait_resolved')
+                    AND asking.depth < {ASKING_TURN_DEPTH})
+             SELECT event.id FROM events event JOIN asking ON event.turn_id = asking.id"
+        ),
+        vec![Value::Text(turn_id.to_string())],
+        |row| {
+            Ok(cairn_db::storage::source_key(
+                &SearchContentType::Event,
+                &row.text(0)?,
+            ))
+        },
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1749,6 +1818,72 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    /// A search asked from `turn-resumed` (which resumed `turn-prompt`'s ask
+    /// after a wait) leaves out both turns, and still finds the identical
+    /// words said in another job and in the asking job's earlier ask.
+    #[tokio::test]
+    async fn the_asking_turn_is_left_out_and_the_same_words_elsewhere_are_not() {
+        let db = migrated_db().await;
+        db.execute_script(
+            "
+            INSERT INTO workspaces(id, name, created_at, updated_at) VALUES ('w', 'W', 1, 1);
+            INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+             VALUES ('p', 'w', 'P', 'proj', '/tmp/p', 1, 1);
+            INSERT INTO jobs(id, project_id, status, created_at, updated_at)
+             VALUES ('job-ask', 'p', 'running', 1, 1), ('job-other', 'p', 'running', 1, 1);
+            INSERT INTO runs(id, project_id, job_id, status, session_id, created_at, updated_at)
+             VALUES ('run-ask', 'p', 'job-ask', 'running', 's-ask', 1, 1),
+                    ('run-other', 'p', 'job-other', 'exited', 's-other', 1, 1);
+            INSERT INTO turns(id, session_id, run_id, job_id, sequence, predecessor_id, state,
+                              start_reason, created_at, updated_at)
+             VALUES ('turn-earlier', 's-ask', 'run-ask', 'job-ask', 1, NULL, 'complete',
+                     'initial', 1, 1),
+                    ('turn-prompt', 's-ask', 'run-ask', 'job-ask', 2, 'turn-earlier', 'yielded',
+                     'follow_up', 2, 2),
+                    ('turn-resumed', 's-ask', 'run-ask', 'job-ask', 3, 'turn-prompt', 'running',
+                     'wait_resolved', 3, 3),
+                    ('turn-other', 's-other', 'run-other', 'job-other', 1, NULL, 'complete',
+                     'initial', 1, 1);
+            INSERT INTO events(id, run_id, session_id, sequence, timestamp, event_type, data,
+                               created_at, turn_id)
+             VALUES ('ev-earlier', 'run-ask', 's-ask', 1, 1, 'assistant',
+                     '{\"content\":\"the quetzalfrond yardstick, first time round\"}', 1,
+                     'turn-earlier'),
+                    ('ev-prompt', 'run-ask', 's-ask', 2, 2, 'user',
+                     '{\"content\":\"remember the quetzalfrond yardstick\"}', 2, 'turn-prompt'),
+                    ('ev-asking', 'run-ask', 's-ask', 3, 3, 'assistant',
+                     '{\"content\":\"searching for the quetzalfrond yardstick\"}', 3,
+                     'turn-resumed'),
+                    ('ev-other', 'run-other', 's-other', 1, 1, 'user',
+                     '{\"content\":\"remember the quetzalfrond yardstick\"}', 1, 'turn-other');
+            ",
+        )
+        .await
+        .unwrap();
+        let index_dir = tempdir().unwrap();
+        let index = SearchIndex::open_or_create(index_dir.path()).unwrap();
+        index.rebuild(&db).await.unwrap();
+
+        let mut asking = asking_turn_events(&db, "turn-resumed").await.unwrap();
+        asking.sort();
+        assert_eq!(asking, ["event:ev-asking", "event:ev-prompt"]);
+
+        let mut found: Vec<String> = index
+            .search(
+                "quetzalfrond yardstick",
+                Some(SearchFilters {
+                    exclude_keys: asking,
+                    ..Default::default()
+                }),
+            )
+            .unwrap()
+            .into_iter()
+            .map(|hit| hit.id)
+            .collect();
+        found.sort();
+        assert_eq!(found, ["ev-earlier", "ev-other"]);
     }
 
     #[tokio::test]

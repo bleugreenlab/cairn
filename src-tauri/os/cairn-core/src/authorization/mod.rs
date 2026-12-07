@@ -579,7 +579,7 @@ pub async fn journal_instrumented_write(
 /// grant would never authorize the very write it was minted for — the operator
 /// would click "this turn" and be re-prompted. The durable row is the value that
 /// is correct on both the inline and the suspended path.
-async fn current_turn_for_run(
+pub(crate) async fn current_turn_for_run(
     orch: &Orchestrator,
     run_db: &LocalDb,
     run_id: &str,

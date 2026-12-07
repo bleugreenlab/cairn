@@ -10,7 +10,8 @@ use crate::models::{SearchContentType, SearchFilters};
 use serde_json::Value as JsonValue;
 use tantivy::collector::{Collector, Count, DocSetCollector, TopDocs};
 use tantivy::query::{
-    BooleanQuery, BoostQuery, ConstScoreQuery, FuzzyTermQuery, Occur, Query, RangeQuery, TermQuery,
+    BooleanQuery, BoostQuery, ConstScoreQuery, EnableScoring, FuzzyTermQuery, Occur, Query,
+    RangeQuery, TermQuery, Weight,
 };
 use tantivy::schema::{
     Field, IndexRecordOption, NumericOptions, Schema, TantivyDocument, Value, FAST, STORED, STRING,
@@ -18,7 +19,10 @@ use tantivy::schema::{
 };
 use tantivy::snippet::SnippetGenerator;
 use tantivy::tokenizer::TokenStream;
-use tantivy::{DocAddress, Index, IndexReader, IndexWriter, ReloadPolicy, Term};
+use tantivy::{
+    DocAddress, DocId, DocSet, Index, IndexReader, IndexWriter, ReloadPolicy, Score, Searcher,
+    SegmentReader, Term, TERMINATED,
+};
 
 use super::{DbError, DbResult, LocalDb, MigrationRunner, RowExt};
 
@@ -42,11 +46,28 @@ const INDEX_WRITER_MEMORY_BUDGET: usize = 50_000_000;
 /// same term appearing only in the body.
 const TITLE_BOOST: tantivy::Score = 2.0;
 
-/// Multiplier on the all-tokens clause a multi-token query carries alongside its
-/// per-token should-clauses (see `build_text_query`). At 1.0 a document holding
-/// every token scores its tokens twice — decisively above any partial match —
-/// without the clause being able to exclude a partial match outright.
-const ALL_TOKENS_BOOST: tantivy::Score = 1.0;
+/// The share of documents under which a query word is distinctive: held by
+/// fewer than one document in a thousand. Ranking counts how many distinctive
+/// words a document holds before it weighs relevance (see `build_text_query`).
+/// Measured on real multi-word searches (`bench/search-ranking`): counting
+/// every word let filler (`of`, `the`, `when`) buy as much rank as the words
+/// that carry the topic, and a wider share reached words common enough that
+/// gathering their documents cost seconds.
+const DISTINCTIVE_SHARE: f64 = 0.001;
+
+/// Bodies longer than this are excerpted from a window around their first
+/// query word rather than tokenized whole: an excerpt of a multi-megabyte
+/// document otherwise costs most of a search.
+const SNIPPET_SCAN_BYTES: usize = 32 * 1024;
+
+/// The window a long body is excerpted from.
+const SNIPPET_WINDOW_BYTES: usize = 4 * 1024;
+
+/// How far into a long body its excerpt window is looked for; a match past
+/// it excerpts the body's start instead. Searching a whole multi-hundred-
+/// megabyte body for each query word cost a second, and a megabyte per
+/// candidate still cost a third of one across a page's candidates.
+const SNIPPET_SEARCH_BYTES: usize = 256 * 1024;
 
 /// How many query tokens each additional required match buys. A longer query is
 /// more evidence about the topic, so the bar rises with it: two tokens require
@@ -86,6 +107,10 @@ pub struct SearchIndexHit {
     pub title: String,
     pub snippet: String,
     pub rank: f64,
+    /// The query words this document holds: bit `i` is word `i` of
+    /// [`SearchIndex::query_terms`]. Zero for a hit the text index did not
+    /// produce.
+    pub matched: u64,
     pub created_at: i64,
 }
 
@@ -122,8 +147,78 @@ impl SearchIndexHit {
             title,
             snippet,
             rank,
+            matched: 0,
             created_at,
         }
+    }
+}
+
+/// How many of a query's distinct words take part in it. Coverage is one bit
+/// per word, so a 65th distinct word and any after it are ignored.
+pub const MAX_QUERY_TERMS: usize = 64;
+
+/// One distinct word of a lexical query, as the index's analyzer reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryTerm {
+    pub text: String,
+    /// The query's last word, which also matches as a prefix: the word a
+    /// searcher may still be typing.
+    pub prefix: bool,
+    /// Whether any indexed document holds the word (or, for the last word, a
+    /// word it begins) in its title or body. A word the corpus never holds
+    /// takes no part in matching, so it cannot keep any document from holding
+    /// every word that can be held.
+    pub in_corpus: bool,
+    /// Documents holding the word itself, in title or body (the larger of the
+    /// two fields' counts).
+    pub doc_freq: u64,
+    /// Held by some document but by fewer than `DISTINCTIVE_SHARE` of them:
+    /// a word that carries the query's topic, which coverage counts.
+    pub distinctive: bool,
+}
+
+/// A lexical query's distinct words, in query order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QueryTerms {
+    pub terms: Vec<QueryTerm>,
+    /// Documents in the index when the words were counted.
+    pub num_docs: u64,
+}
+
+impl QueryTerms {
+    /// The bits of the distinctive words: the ones a hit's coverage counts.
+    pub fn counted_mask(&self) -> u64 {
+        self.terms
+            .iter()
+            .enumerate()
+            .filter(|(_, term)| term.distinctive)
+            .fold(0, |mask, (bit, _)| mask | 1 << bit)
+    }
+
+    /// The distinctive words.
+    pub fn counted(&self) -> Vec<&str> {
+        self.terms
+            .iter()
+            .filter(|term| term.distinctive)
+            .map(|term| term.text.as_str())
+            .collect()
+    }
+
+    fn live_words(&self) -> Vec<String> {
+        self.terms
+            .iter()
+            .filter(|term| term.in_corpus)
+            .map(|term| term.text.clone())
+            .collect()
+    }
+
+    /// The words no document holds.
+    pub fn dead(&self) -> Vec<&str> {
+        self.terms
+            .iter()
+            .filter(|term| !term.in_corpus)
+            .map(|term| term.text.as_str())
+            .collect()
     }
 }
 
@@ -281,7 +376,39 @@ enum Action {
 }
 
 /// A search's text query (for snippets) and its filtered query (for retrieval).
-type PreparedQuery = (Box<dyn Query>, Box<dyn Query>);
+/// A search's text query (for snippets), its filtered query (for retrieval),
+/// and each live word's own clause (for coverage).
+struct PreparedQuery {
+    snippet: Box<dyn Query>,
+    search: Box<dyn Query>,
+    coverage: Coverage,
+    /// The words the corpus holds, which a long body's excerpt centres on.
+    words: Vec<String>,
+}
+
+/// Each distinctive query word's clause, by its bit in a hit's `matched`.
+struct Coverage(Vec<(u32, Box<dyn Query>)>);
+
+/// [`Coverage`]'s clauses as weights, shared by every segment's collector.
+type WordWeights = Arc<Vec<(u32, Box<dyn Weight>)>>;
+
+impl Coverage {
+    /// The clauses as weights a collector can open per segment. Scoring is
+    /// off: a clause only answers whether a document holds its word.
+    fn weights(&self, searcher: &Searcher) -> DbResult<WordWeights> {
+        let weights = self
+            .0
+            .iter()
+            .map(|(bit, clause)| {
+                Ok((
+                    *bit,
+                    clause.weight(EnableScoring::disabled_from_searcher(searcher))?,
+                ))
+            })
+            .collect::<DbResult<Vec<_>>>()?;
+        Ok(Arc::new(weights))
+    }
+}
 
 /// One database's share of a rebuild.
 struct RebuildPart {
@@ -1055,6 +1182,7 @@ impl SearchIndex {
     /// or `None` when the search cannot match anything.
     fn prepared_query(
         &self,
+        searcher: &Searcher,
         query: &str,
         filters: &SearchFilters,
         project_ids: Option<&[String]>,
@@ -1068,19 +1196,98 @@ impl SearchIndex {
         {
             return Ok(None);
         }
-        // `in=title` restricts matching to the title field alone; otherwise the
-        // query matches over both title and body.
-        let query_fields: Vec<Field> = if filters.title_only {
+        let fields = self.query_fields(filters.title_only);
+        let terms = self.terms_in(searcher, query, &fields)?;
+        let Some((text_query, coverage)) = self.build_text_query(&terms, &fields) else {
+            return Ok(None);
+        };
+        let snippet = text_query.box_clone();
+        let search = self.filtered_query(text_query, filters, project_ids);
+        Ok(Some(PreparedQuery {
+            snippet,
+            search,
+            coverage,
+            words: terms.live_words(),
+        }))
+    }
+
+    /// `in=title` restricts matching to the title field alone; otherwise a
+    /// query matches over both title and body.
+    fn query_fields(&self, title_only: bool) -> Vec<Field> {
+        if title_only {
             vec![self.fields.title]
         } else {
             vec![self.fields.title, self.fields.body]
-        };
-        let Some(text_query) = self.build_text_query(query, &query_fields)? else {
-            return Ok(None);
-        };
-        let snippet_query = text_query.box_clone();
-        let search_query = self.filtered_query(text_query, filters, project_ids);
-        Ok(Some((snippet_query, search_query)))
+        }
+    }
+
+    /// The distinct words `query` searches for, as [`Self::search`] reads
+    /// it: bit `i` of a hit's `matched` is word `i`.
+    pub fn query_terms(&self, query: &str, title_only: bool) -> DbResult<QueryTerms> {
+        let searcher = self.reader.searcher();
+        self.terms_in(&searcher, query, &self.query_fields(title_only))
+    }
+
+    fn terms_in(&self, searcher: &Searcher, query: &str, fields: &[Field]) -> DbResult<QueryTerms> {
+        let tokens = self.tokenize(query)?;
+        let last = tokens.len().saturating_sub(1);
+        let mut terms: Vec<QueryTerm> = Vec::new();
+        for (index, token) in tokens.into_iter().enumerate() {
+            let prefix = index == last;
+            if let Some(term) = terms.iter_mut().find(|term| term.text == token) {
+                term.prefix |= prefix;
+            } else if terms.len() < MAX_QUERY_TERMS {
+                terms.push(QueryTerm {
+                    text: token,
+                    prefix,
+                    in_corpus: false,
+                    doc_freq: 0,
+                    distinctive: false,
+                });
+            }
+        }
+        let num_docs = searcher.num_docs();
+        for term in &mut terms {
+            term.doc_freq = self.doc_freq(searcher, term, fields)?;
+            term.in_corpus = term.doc_freq > 0 || self.prefix_in_corpus(searcher, term, fields)?;
+            term.distinctive =
+                term.doc_freq > 0 && (term.doc_freq as f64) < DISTINCTIVE_SHARE * num_docs as f64;
+        }
+        Ok(QueryTerms { terms, num_docs })
+    }
+
+    fn doc_freq(&self, searcher: &Searcher, term: &QueryTerm, fields: &[Field]) -> DbResult<u64> {
+        let mut freq = 0;
+        for &field in fields {
+            freq = freq.max(searcher.doc_freq(&Term::from_field_text(field, &term.text))?);
+        }
+        Ok(freq)
+    }
+
+    /// Whether the corpus holds a word the trailing query word begins.
+    fn prefix_in_corpus(
+        &self,
+        searcher: &Searcher,
+        term: &QueryTerm,
+        fields: &[Field],
+    ) -> DbResult<bool> {
+        if !term.prefix {
+            return Ok(false);
+        }
+        for segment in searcher.segment_readers() {
+            for &field in fields {
+                let index = segment.inverted_index(field)?;
+                let mut stream = index
+                    .terms()
+                    .range()
+                    .ge(term.text.as_bytes())
+                    .into_stream()?;
+                if stream.advance() && stream.key().starts_with(term.text.as_bytes()) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     fn search_scoped(
@@ -1096,31 +1303,30 @@ impl SearchIndex {
         if limit == Some(0) {
             return Ok(Vec::new());
         }
-        let Some((snippet_query, search_query)) =
-            self.prepared_query(query, &filters, project_ids)?
-        else {
+        let searcher = self.reader.searcher();
+        let Some(prepared) = self.prepared_query(&searcher, query, &filters, project_ids)? else {
             return Ok(Vec::new());
         };
-        let searcher = self.reader.searcher();
         let mut snippet_generator =
-            SnippetGenerator::create(&searcher, snippet_query.as_ref(), self.fields.body)?;
+            SnippetGenerator::create(&searcher, prepared.snippet.as_ref(), self.fields.body)?;
         snippet_generator.set_max_num_chars(150);
 
         // TopDocs needs a concrete size; an unlimited search sizes it by
         // counting the matches, so it collects exactly every one.
         let collect = match limit {
             Some(limit) => limit,
-            None => searcher.search(search_query.as_ref(), &Count)?,
+            None => searcher.search(prepared.search.as_ref(), &Count)?,
         };
         if collect == 0 {
             return Ok(Vec::new());
         }
-        let top_docs = searcher.search(search_query.as_ref(), &ranked(collect))?;
+        let coverage = prepared.coverage.weights(&searcher)?;
+        let top_docs = searcher.search(prepared.search.as_ref(), &ranked(collect, coverage))?;
 
         let mut hits = Vec::new();
-        for (rank, address) in top_docs {
+        for (key, address) in top_docs {
             let doc = searcher.doc::<TantivyDocument>(address)?;
-            let hit = self.hit_from_doc(&doc, rank as f64, &snippet_generator)?;
+            let hit = self.hit_from_doc(&doc, key, &snippet_generator, &prepared.words)?;
             if hit_matches_filters(&hit, &filters) {
                 hits.push(hit);
                 if limit.is_some_and(|limit| hits.len() >= limit) {
@@ -1146,12 +1352,14 @@ impl SearchIndex {
         if cap == Some(0) || project_ids.is_some_and(<[String]>::is_empty) {
             return Ok(SearchKeyHits::default());
         }
-        let Some((_, search_query)) = self.prepared_query(query, filters, project_ids)? else {
+        let searcher = self.reader.searcher();
+        let Some(prepared) = self.prepared_query(&searcher, query, filters, project_ids)? else {
             return Ok(SearchKeyHits::default());
         };
-        let searcher = self.reader.searcher();
+        let search_query = prepared.search;
+        let coverage = prepared.coverage.weights(&searcher)?;
         let (top_docs, matched) = match cap {
-            Some(cap) => searcher.search(search_query.as_ref(), &(ranked(cap), Count))?,
+            Some(cap) => searcher.search(search_query.as_ref(), &(ranked(cap, coverage), Count))?,
             // TopDocs needs a concrete size: count the matches, then collect
             // exactly every one.
             None => {
@@ -1159,7 +1367,8 @@ impl SearchIndex {
                 if matched == 0 {
                     return Ok(SearchKeyHits::default());
                 }
-                let top_docs = searcher.search(search_query.as_ref(), &ranked(matched))?;
+                let top_docs =
+                    searcher.search(search_query.as_ref(), &ranked(matched, coverage))?;
                 (top_docs, matched)
             }
         };
@@ -1182,7 +1391,7 @@ impl SearchIndex {
             };
             let mut key = String::new();
             if column.ord_to_str(ord, &mut key)? {
-                hits.push((key, rank as f64));
+                hits.push((key, f64::from(rank.score)));
             }
         }
         Ok(SearchKeyHits { hits, matched })
@@ -1196,10 +1405,19 @@ impl SearchIndex {
         query: Option<&str>,
     ) -> DbResult<HashMap<String, StoredBody>> {
         let searcher = self.reader.searcher();
-        let snippet_generator = match query.map(str::trim).filter(|query| !query.is_empty()) {
-            Some(query) => {
-                self.build_text_query(query, &[self.fields.title, self.fields.body])?
-                    .map(|text_query| {
+        let fields = self.query_fields(false);
+        let terms = match query.map(str::trim).filter(|query| !query.is_empty()) {
+            Some(query) => Some(self.terms_in(&searcher, query, &fields)?),
+            None => None,
+        };
+        let words = terms
+            .as_ref()
+            .map(QueryTerms::live_words)
+            .unwrap_or_default();
+        let snippet_generator = match &terms {
+            Some(terms) => {
+                self.build_text_query(terms, &fields)
+                    .map(|(text_query, _)| {
                         SnippetGenerator::create(&searcher, text_query.as_ref(), self.fields.body)
                             .map(|mut generator| {
                                 generator.set_max_num_chars(150);
@@ -1230,7 +1448,7 @@ impl SearchIndex {
             let body = doc_text(&doc, self.fields.body)?;
             let snippet = snippet_generator
                 .as_ref()
-                .map(|generator| snippet_text(generator, &doc, &body));
+                .map(|generator| snippet_text(generator, &doc, &body, &words));
             stored.insert(key.clone(), StoredBody { body, snippet });
         }
         Ok(stored)
@@ -1252,18 +1470,24 @@ impl SearchIndex {
         Ok(tokens)
     }
 
-    /// Build the scored text query.
+    /// Build the scored text query and its coverage clauses.
     ///
-    /// Every token becomes a `Should` clause, so a multi-word query is a scored
-    /// disjunction: one document need not hold every word. That matters because
-    /// the corpus is largely single-event documents, and a conversation spreads
-    /// its vocabulary across adjacent events — requiring all tokens in one
-    /// document made every multi-word question about a discussion structurally
-    /// unanswerable. Ranking, not exclusion, does the filtering: BM25 sums the
-    /// matched should-clauses, and an extra all-tokens clause (boosted by
-    /// `ALL_TOKENS_BOOST`) scores a document holding every word twice, so a full
-    /// match still outranks a partial one. Consumers that group event hits into
-    /// conversation spans then re-concentrate the partial matches (see
+    /// Every word the corpus holds becomes a `Should` clause, so a multi-word
+    /// query is a scored disjunction: one document need not hold every word.
+    /// That matters because the corpus is largely single-event documents, and a
+    /// conversation spreads its vocabulary across adjacent events — requiring
+    /// all words in one document made every multi-word question about a
+    /// discussion structurally unanswerable. A word no document holds is left
+    /// out entirely, so it can neither match nor stand between a document and
+    /// holding every word that can be held.
+    ///
+    /// Ranking, not exclusion, does the filtering, and it weighs coverage before
+    /// relevance: a document holding more of the query's distinctive words
+    /// (`DISTINCTIVE_SHARE`) ranks above one holding fewer, however often the
+    /// fewer repeat, and BM25 orders documents that hold as many. Each
+    /// distinctive word's exact-term clause is returned as [`Coverage`] for the
+    /// collector to count. Consumers that group event hits into conversation
+    /// spans then count a span's words across its turns (see
     /// `cairn_core::search`).
     ///
     /// A floor of required matches scales with query length
@@ -1275,49 +1499,53 @@ impl SearchIndex {
     /// — a prefix-fuzzy term. That is classic search-as-you-type without fuzzing
     /// words the user already finished, the biggest source of fuzz noise.
     /// Title-field clauses are boosted so title matches outrank body matches.
-    fn build_text_query(&self, query: &str, fields: &[Field]) -> DbResult<Option<Box<dyn Query>>> {
-        let tokens = self.tokenize(query)?;
-        let Some(last_index) = tokens.len().checked_sub(1) else {
-            return Ok(None);
-        };
-        let token_clauses: Vec<Box<dyn Query>> = tokens
+    fn build_text_query(
+        &self,
+        terms: &QueryTerms,
+        fields: &[Field],
+    ) -> Option<(Box<dyn Query>, Coverage)> {
+        let live: Vec<(u32, Box<dyn Query>)> = terms
+            .terms
             .iter()
             .enumerate()
-            .map(|(index, token)| self.token_clause(token, index == last_index, fields))
+            .filter(|(_, term)| term.in_corpus)
+            .map(|(bit, term)| {
+                (
+                    bit as u32,
+                    self.token_clause(&term.text, term.prefix, fields),
+                )
+            })
             .collect();
-
-        // A single token has nothing to disjoin: its own cross-field clause is
-        // the whole query, and wrapping it would only add an identical copy.
-        if token_clauses.len() == 1 {
-            return Ok(token_clauses.into_iter().next());
-        }
-
-        let mut clauses: Vec<(Occur, Box<dyn Query>)> = token_clauses
+        let text_query: Box<dyn Query> = match live.len() {
+            0 => return None,
+            1 => live[0].1.box_clone(),
+            count => {
+                let clauses: Vec<(Occur, Box<dyn Query>)> = live
+                    .iter()
+                    .map(|(_, clause)| (Occur::Should, clause.box_clone()))
+                    .collect();
+                Box::new(BooleanQuery::with_minimum_required_clauses(
+                    clauses,
+                    required_matches(count),
+                ))
+            }
+        };
+        // A distinctive word counts by its exact form: the trailing word's
+        // prefix widens what matches, but gathering every word it begins would
+        // make counting as costly as a common word.
+        let coverage = terms
+            .terms
             .iter()
-            .map(|clause| (Occur::Should, clause.box_clone()))
+            .enumerate()
+            .filter(|(_, term)| term.distinctive)
+            .map(|(bit, term)| (bit as u32, self.token_clause(&term.text, false, fields)))
             .collect();
-        let all_tokens: Vec<(Occur, Box<dyn Query>)> = token_clauses
-            .into_iter()
-            .map(|clause| (Occur::Must, clause))
-            .collect();
-        clauses.push((
-            Occur::Should,
-            Box::new(BoostQuery::new(
-                Box::new(BooleanQuery::new(all_tokens)),
-                ALL_TOKENS_BOOST,
-            )),
-        ));
-        // The all-tokens clause rides along as an extra Should. It can only be
-        // satisfied by a document that already matched every token, so it never
-        // helps a document clear the floor it would otherwise miss.
-        Ok(Some(Box::new(BooleanQuery::with_minimum_required_clauses(
-            clauses,
-            required_matches(tokens.len()),
-        ))))
+        Some((text_query, Coverage(coverage)))
     }
 
     /// A single token's cross-field `Should` group (see `build_text_query`).
     fn token_clause(&self, token: &str, is_last: bool, fields: &[Field]) -> Box<dyn Query> {
+        // `is_last`: the word also matches as a prefix.
         let mut inner: Vec<(Occur, Box<dyn Query>)> = Vec::new();
         for &field in fields {
             let boost_title = field == self.fields.title;
@@ -1425,6 +1653,12 @@ impl SearchIndex {
             clauses.push((
                 Occur::MustNot,
                 self.exact_filter_query(self.fields.content_type, content_type),
+            ));
+        }
+        for key in &filters.exclude_keys {
+            clauses.push((
+                Occur::MustNot,
+                self.exact_filter_query(self.fields.source_key, key),
             ));
         }
 
@@ -1606,8 +1840,9 @@ impl SearchIndex {
     fn hit_from_doc(
         &self,
         doc: &TantivyDocument,
-        rank: f64,
+        key: RankKey,
         snippet_generator: &SnippetGenerator,
+        words: &[String],
     ) -> DbResult<SearchIndexHit> {
         let content_type: SearchContentType = doc_text(doc, self.fields.content_type)?
             .parse::<SearchContentType>()
@@ -1630,10 +1865,88 @@ impl SearchIndex {
                 .collect(),
             role: doc_text(doc, self.fields.role)?,
             title: doc_text(doc, self.fields.title)?,
-            snippet: snippet_text(snippet_generator, doc, &body),
-            rank,
+            snippet: snippet_text(snippet_generator, doc, &body, words),
+            rank: f64::from(key.score),
+            matched: key.matched,
             created_at: doc_i64(doc, self.fields.created_at)?,
         })
+    }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl SearchIndex {
+    /// Replace the index and its metadata with `fixture`: each document's
+    /// metadata row and the body indexed under it. The key's content-type
+    /// prefix names the document's type; the title is the row's.
+    ///
+    /// `background` adds that many documents of `background_body` with no
+    /// metadata row and no project, which no scoped search returns: they stand
+    /// in for the rest of a large corpus, so a word's rarity weighs as it
+    /// would there.
+    pub async fn load_fixture(
+        &self,
+        fixture: Vec<(SearchDocumentMeta, String)>,
+        background: usize,
+        background_body: &str,
+    ) -> DbResult<()> {
+        let metadata = self.metadata_db().await?;
+        let mut rows = Vec::with_capacity(fixture.len());
+        self.with_writer(|writer| {
+            writer.delete_all_documents()?;
+            for index in 0..background {
+                writer.add_document(self.tantivy_document(SearchDocument {
+                    source_id: format!("background-{index}"),
+                    content_type: SearchContentType::Post,
+                    project_id: "background".to_string(),
+                    issue_id: None,
+                    job_id: None,
+                    thread_id: None,
+                    role: String::new(),
+                    title: String::new(),
+                    body: background_body.to_string(),
+                    created_at: 0,
+                    turn_id: None,
+                    session_id: None,
+                    party_threads: Vec::new(),
+                    party_issues: Vec::new(),
+                    recipient_jobs: Vec::new(),
+                }))?;
+            }
+            for (meta, body) in fixture {
+                let (content_type, source_id) = meta.key.split_once(':').ok_or_else(|| {
+                    DbError::Search(format!("fixture key {} names no content type", meta.key))
+                })?;
+                let content_type: SearchContentType =
+                    content_type.parse().map_err(DbError::Search)?;
+                writer.add_document(self.tantivy_document(SearchDocument {
+                    source_id: source_id.to_string(),
+                    content_type,
+                    project_id: meta.project_id.clone(),
+                    issue_id: meta.issue.map(|number| number.to_string()),
+                    job_id: meta.job_id.clone(),
+                    thread_id: meta.thread_id.clone(),
+                    role: meta.role.clone(),
+                    title: meta.title.clone(),
+                    body,
+                    created_at: meta.created_at,
+                    turn_id: None,
+                    session_id: None,
+                    party_threads: Vec::new(),
+                    party_issues: Vec::new(),
+                    recipient_jobs: Vec::new(),
+                }))?;
+                rows.push(meta);
+            }
+            writer.commit()?;
+            Ok(())
+        })?;
+        self.reader.reload()?;
+        documents::rewrite_all(&metadata, rows).await
+    }
+
+    /// The words the index's analyzer reads `text` as.
+    pub fn analyze(&self, text: &str) -> DbResult<Vec<String>> {
+        self.tokenize(text)
     }
 }
 
@@ -2467,25 +2780,83 @@ pub fn source_key(content_type: &SearchContentType, source_id: &str) -> String {
 /// BM25 relevance dominates; the recency term (bounded well under a single
 /// point) tips ties toward newer documents without reordering meaningfully
 /// different scores. `created_at` is the existing FAST field.
-fn ranked(limit: usize) -> impl Collector<Fruit = Vec<(tantivy::Score, DocAddress)>> {
+fn ranked(
+    limit: usize,
+    coverage: WordWeights,
+) -> impl Collector<Fruit = Vec<(RankKey, DocAddress)>> {
     let now_secs = chrono::Utc::now().timestamp();
-    TopDocs::with_limit(limit).tweak_score(move |segment_reader: &tantivy::SegmentReader| {
+    TopDocs::with_limit(limit).tweak_score(move |segment_reader: &SegmentReader| {
         let created = segment_reader.fast_fields().i64("created_at").ok();
-        move |doc: tantivy::DocId, original_score: tantivy::Score| {
+        let words = WordMatchers::open(&coverage, segment_reader);
+        move |doc: DocId, original_score: Score| {
             let created_at = created
                 .as_ref()
                 .and_then(|column| column.first(doc))
                 .unwrap_or(0);
-            original_score + recency_bonus(now_secs, created_at)
+            let matched = words.matched(doc);
+            RankKey {
+                covered: matched.count_ones(),
+                score: original_score + recency_bonus(now_secs, created_at),
+                matched,
+            }
         }
     })
 }
 
+/// A hit's place in the ranking: how many of the query's distinctive words it
+/// holds, then relevance (BM25 plus the recency term), compared in that order.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+struct RankKey {
+    covered: u32,
+    score: Score,
+    matched: u64,
+}
+
+/// Each counted word's documents in one segment, gathered once. The counted
+/// words are the corpus's distinctive ones, so each set is small; a word as
+/// common as "the" is never gathered.
+struct WordMatchers(Vec<(u32, HashSet<DocId>)>);
+
+impl WordMatchers {
+    fn open(weights: &[(u32, Box<dyn Weight>)], segment: &SegmentReader) -> Self {
+        Self(
+            weights
+                .iter()
+                .filter_map(|(bit, weight)| {
+                    let mut scorer = weight.scorer(segment, 1.0).ok()?;
+                    let mut docs = HashSet::new();
+                    while scorer.doc() != TERMINATED {
+                        docs.insert(scorer.doc());
+                        scorer.advance();
+                    }
+                    Some((*bit, docs))
+                })
+                .collect(),
+        )
+    }
+
+    fn matched(&self, doc: DocId) -> u64 {
+        self.0
+            .iter()
+            .filter(|(_, docs)| docs.contains(&doc))
+            .fold(0, |matched, (bit, _)| matched | 1 << bit)
+    }
+}
+
 /// A hit's highlighted excerpt, or the body's first 150 characters when the
 /// query matched no body text.
-fn snippet_text(generator: &SnippetGenerator, doc: &TantivyDocument, body: &str) -> String {
-    let snippet = generator
-        .snippet_from_doc(doc)
+fn snippet_text(
+    generator: &SnippetGenerator,
+    doc: &TantivyDocument,
+    body: &str,
+    words: &[String],
+) -> String {
+    let snippet = if body.len() <= SNIPPET_SCAN_BYTES {
+        generator.snippet_from_doc(doc)
+    } else {
+        generator.snippet(match_window(body, words))
+    };
+    let snippet = snippet
         .to_html()
         .replace("<b>", "<mark>")
         .replace("</b>", "</mark>");
@@ -2494,6 +2865,31 @@ fn snippet_text(generator: &SnippetGenerator, doc: &TantivyDocument, body: &str)
     } else {
         snippet
     }
+}
+
+/// `SNIPPET_WINDOW_BYTES` of `body` around the first place any of `words`
+/// appears within its first `SNIPPET_SEARCH_BYTES` (ASCII case folded, as the
+/// analyzer folds), or its start when none does.
+fn match_window<'a>(body: &'a str, words: &[String]) -> &'a str {
+    let mut searched = body.len().min(SNIPPET_SEARCH_BYTES);
+    while !body.is_char_boundary(searched) {
+        searched -= 1;
+    }
+    let folded = body[..searched].to_ascii_lowercase();
+    let at = words
+        .iter()
+        .filter_map(|word| folded.find(word.as_str()))
+        .min()
+        .unwrap_or(0);
+    let mut start = at.saturating_sub(SNIPPET_WINDOW_BYTES / 2);
+    while !body.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut end = (start + SNIPPET_WINDOW_BYTES).min(body.len());
+    while !body.is_char_boundary(end) {
+        end += 1;
+    }
+    &body[start..end]
 }
 
 /// The search document of one thread-database row.
@@ -2667,6 +3063,7 @@ fn hit_matches_filters(hit: &SearchIndexHit, filters: &SearchFilters) -> bool {
     if filters
         .exclude_content_types
         .contains(&hit.content_type.to_string())
+        || filters.exclude_keys.contains(&hit.key)
     {
         return false;
     }
