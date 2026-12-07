@@ -41,6 +41,7 @@ members = [
   "os/cairn-vcs",
   "os/cairn-web",
   "os/cairn-workflow",
+  "os/cairn-workspace-hack",
 ]
 resolver = "2"
 

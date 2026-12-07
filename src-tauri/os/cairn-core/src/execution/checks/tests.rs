@@ -2945,7 +2945,8 @@ fn repository_checks_declare_only_the_toolchains_their_lanes_require() {
             | "macos-tests"
             | "macos-app-compile"
             | "windows-tests"
-            | "third-party-notices" => &["bun", "rust"],
+            | "third-party-notices"
+            | "workspace-hack" => &["bun", "rust"],
             "executor-windows-check" | "macos-compile" => &["rust"],
             _ if check
                 .command

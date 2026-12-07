@@ -308,6 +308,46 @@ checks:
     - scripts/check-lockfile.ts
     - scripts/lib/lockfile-check.ts
     - package.json
+  # The generated cairn-workspace-hack (tenet 1503) holds a related rust-tests
+  # lane's `-p` build in the workspace's feature universe. A dependency,
+  # feature or lock change makes it stale, and a stale hack would make every
+  # scoped lane quietly rebuild a second copy of the graph, so this fails
+  # instead and names the regenerate command. It resolves unit graphs and
+  # compiles nothing: about 1-5 s.
+  workspace-hack:
+    command: bun run check:workspace-hack
+    when: write
+    policy: advisory
+    executor:
+      requiredToolchains:
+      - bun
+      - rust
+    verdictPlatforms:
+    - linux
+    - macos
+    impact:
+    - src-tauri/Cargo.toml
+    - src-tauri/**/Cargo.toml
+    - src-tauri/Cargo.lock
+    - src-tauri/.cargo/**
+    - src-tauri/rust-toolchain*
+    - rust-toolchain*
+    # The command's import closure (it plans scoped builds with rust-related).
+    - scripts/workspace-hack.ts
+    - scripts/lib/workspace-hack.ts
+    - scripts/lib/rust-related.ts
+    - scripts/lib/check-base.ts
+    - scripts/lib/extra-inputs.ts
+    - scripts/lib/findings.ts
+    - scripts/lib/lane-phases.ts
+    - scripts/lib/plan-audit.ts
+    - scripts/lib/rust-cfg-test.ts
+    - scripts/lib/rust-process-outcome.ts
+    - scripts/lib/skip-ledger.ts
+    - scripts/lib/static-reads.ts
+    - scripts/lib/structured-test-result.ts
+    - scripts/lib/vitest-failures.ts
+    - package.json
   # Off the main cadence: a license finding belongs to one crate version, and a
   # version enters the lockfile only through a PR whose own review lane audits
   # that lockfile, so merging two audited graphs adds no crate neither audited.
@@ -1043,12 +1083,13 @@ checks:
   # Evidence that a budgeted pass over the rest catches no branch's red and
   # re-reports main's: cairn/5488.
   #
-  # The related run compiles every workspace test target in one feature
-  # universe (tenet 1285), the review wave's only Rust compile. cairn/7557
-  # re-measured the alternative on one warm fedora slot: `-p` wins low in the
-  # graph (a cairn-common edit 32 s the first time, then 7 s, against 108 s for
-  # the workspace build), but a cairn-core edit cost 1,419 s the first time a
-  # cell met that `-p` set and 123 s after, against 146 s.
+  # The related run compiles only the plan's crates, beside the generated
+  # cairn-workspace-hack that holds them in the workspace's feature universe
+  # (tenet 1503, superseding 1285), so it shares artifacts both ways with
+  # fullCommand's --workspace build. Measured on bginf-sp2 (12-06): a
+  # cairn-common edit 23 s against 734 s, a cairn-core edit 514 s against
+  # 786 s. A dependent crate outside the plan is compiled and tested only on
+  # main. A plan that widens, or names tests by name, builds the workspace.
   #
   # The whole suite runs on Linux only (cairn/7557): the macOS row averaged
   # 2,918 s, and the platform-gated code it covered is held by macos-compile,
