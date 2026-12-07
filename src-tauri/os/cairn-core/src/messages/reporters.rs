@@ -13,7 +13,7 @@ pub struct Reporter {
 pub(crate) const MAIN_CADENCE: Reporter = Reporter {
     name: "main cadence",
     uri: "cairn://reporters/main-cadence",
-    reports: "News from default-branch check lanes, including new red results, infrastructure failures, restart streaks, and recovery.",
+    reports: "News from default-branch check lanes, including new red results, infrastructure failures, restart streaks, and recovery. A row that moved nothing (a green after a green past the hour, an unchanged per-test red) is one passive line instead, at most one per lane awaiting the thread's next turn.",
     urgency: DeliveryUrgency::Steer,
     urgency_reason: "Check news needs prompt triage; a new red must not wait behind the thread's current work.",
 };
