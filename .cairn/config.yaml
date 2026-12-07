@@ -344,6 +344,7 @@ checks:
     - scripts/lib/rust-cfg-test.ts
     - scripts/lib/rust-process-outcome.ts
     - scripts/lib/skip-ledger.ts
+    - scripts/lib/source-scans.ts
     - scripts/lib/static-reads.ts
     - scripts/lib/structured-test-result.ts
     - scripts/lib/vitest-failures.ts
@@ -1131,7 +1132,9 @@ checks:
     # scripts/lib/input-reads.test.ts fails when a crate's source reads a file
     # this list or the declarations miss. Source-scan inputs also key this lane:
     # main's full run ignores the default filter and records scans per test,
-    # with failures notified to testing. Related review runs still exclude them.
+    # with failures notified to testing. Related review runs exclude them,
+    # except that a diff editing a scan's own file (its test module, or the
+    # crate root that holds it) runs that scan beside the selection.
     # A branch can ask: `bun run test:rust --profile source-scans --no-fail-fast`.
     impact:
     - src-tauri/**
