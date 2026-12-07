@@ -77,8 +77,10 @@ pub fn nearest_payload_key(
 }
 
 /// Map each key the payload does not define onto the one declared key it can
-/// only mean, and report every mapping. A refusal carries the `Adjusted:` lines
-/// made before it, so the caller sees what was done to its input.
+/// only mean, wrap a lone scalar sent for a declared list of such scalars into
+/// a one-element list, and report every change. A refusal carries the
+/// `Adjusted:` lines made before it, so the caller sees what was done to its
+/// input.
 pub fn normalize_payload_keys(
     index: usize,
     item: &mut ChangeItem,
@@ -91,31 +93,115 @@ pub fn normalize_payload_keys(
     }
 }
 
-/// How a value fits the declared key a misspelling of it was mapped onto.
+/// How a value fits a declared key: the key it was sent under, or the key a
+/// misspelling of it was mapped onto.
 enum Fit {
     Fits,
     /// A lone scalar for an array of that scalar: a one-element array.
     OneElement,
+    /// A string a list's item type admits that may still mean more than one
+    /// entry, so it has no single meaning: carries the list type and a phrase
+    /// for what was sent.
+    Ambiguous(KeyType, &'static str),
+    /// The value fits no declared type; carries the type to name, preferring a
+    /// list of scalars when the value is a scalar.
     Mismatch(KeyType),
 }
 
-fn fit_to_key(value: &serde_json::Value, key: &str, specs: &[&'static MutationSpec]) -> Fit {
-    let declared: Vec<KeyType> = specs
+/// List keys whose entries are argv words, where `"-y @pkg"` may be two.
+const ARGV_KEYS: &[&str] = &["args", "extraSshArgs"];
+
+/// Every type the specs declare for `key`, matched by canonical name or alias,
+/// with whether that declaration is an argv list.
+fn declared_types(key: &str, specs: &[&'static MutationSpec]) -> Vec<(KeyType, bool)> {
+    specs
         .iter()
         .flat_map(|s| s.required.iter().chain(s.optional.iter()))
-        .filter(|spec| spec.key == key)
-        .map(|spec| spec.ty)
-        .collect();
-    if declared.iter().any(|ty| ty.admits(value)) {
-        Fit::Fits
-    } else if declared
+        .filter(|spec| spec.key == key || spec.aliases.contains(&key))
+        .map(|spec| (spec.ty, ARGV_KEYS.contains(&spec.key)))
+        .collect()
+}
+
+fn fit_to_key(value: &serde_json::Value, key: &str, specs: &[&'static MutationSpec]) -> Fit {
+    let declared = declared_types(key, specs);
+    if declared.iter().any(|(ty, _)| ty.admits(value)) {
+        return Fit::Fits;
+    }
+    let lists: Vec<(KeyType, bool)> = declared
         .iter()
-        .filter_map(|ty| ty.scalar_items())
-        .any(|item| item.admits(value))
+        .copied()
+        .filter(|(ty, _)| ty.scalar_items().is_some())
+        .collect();
+    let wraps = |(ty, _): &(KeyType, bool)| ty.scalar_items().is_some_and(|i| i.admits(value));
+    let text = value.as_str().unwrap_or_default();
+    match lists.iter().find(|list| wraps(list)) {
+        Some((list, _))
+            if text.trim_start().starts_with('[')
+                && serde_json::from_str::<serde_json::Value>(text).is_ok_and(|v| v.is_array()) =>
+        {
+            Fit::Ambiguous(
+                *list,
+                "a string holding a JSON array, which may be the list itself",
+            )
+        }
+        Some((list, true)) if text.split_whitespace().nth(1).is_some() => Fit::Ambiguous(
+            *list,
+            "a string with spaces, which may be several arguments",
+        ),
+        Some(_) => Fit::OneElement,
+        None => match lists.first() {
+            Some((list, _)) if value.is_string() || value.is_number() || value.is_boolean() => {
+                Fit::Mismatch(*list)
+            }
+            _ => Fit::Mismatch(declared[0].0),
+        },
+    }
+}
+
+/// A lone scalar under a key the payload does define: wrapped into a list of
+/// one when the key declares a list of that scalar and the scalar can mean
+/// only one entry, refused naming the key's type otherwise. Every other value
+/// is left to the handler, whose own types the contract describes only
+/// roughly.
+fn fit_declared_scalar(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    specs: &[&'static MutationSpec],
+    location: &str,
+    adjustments: &mut Vec<Adjustment>,
+) -> Option<String> {
+    let value = map.get_mut(key)?;
+    if !(value.is_string() || value.is_number() || value.is_boolean()) {
+        return None;
+    }
+    if !declared_types(key, specs)
+        .iter()
+        .any(|(ty, _)| ty.scalar_items().is_some())
     {
-        Fit::OneElement
-    } else {
-        Fit::Mismatch(declared[0])
+        return None;
+    }
+    match fit_to_key(value, key, specs) {
+        Fit::Fits => None,
+        Fit::OneElement => {
+            let lone = value.take();
+            *value = serde_json::Value::Array(vec![lone]);
+            adjustments.push(Adjustment::new(
+                format!("{location}.{key}"),
+                format!("`{key}`, one value"),
+                format!("`{key}`, a one-element array"),
+                "a lone value for a list of such values is a list of one",
+            ));
+            None
+        }
+        Fit::Ambiguous(list, sent) => Some(format!(
+            "`{key}` takes {}, and you sent {sent}; send the array itself, one entry per value",
+            list.describe()
+        )),
+        Fit::Mismatch(ty) => Some(format!(
+            "`{key}` takes {}, and you sent {}",
+            ty.describe(),
+            describe_value(value)
+        )),
     }
 }
 
@@ -166,6 +252,7 @@ fn normalize_into(
     let retired = retired_noop_keys(kind, item.mode);
     let keys: Vec<String> = map.keys().cloned().collect();
     let mut errors = Vec::new();
+    let mut value_errors = Vec::new();
     let is_message = item.mode == ChangeMode::Append
         && matches!(
             kind,
@@ -179,7 +266,17 @@ fn normalize_into(
                 | ResourceKind::Issue
         );
     for key in keys {
-        if known.contains(&key.as_str()) || retired.contains(&key.as_str()) {
+        if retired.contains(&key.as_str()) {
+            continue;
+        }
+        if known.contains(&key.as_str()) {
+            value_errors.extend(fit_declared_scalar(
+                map,
+                &key,
+                &specs,
+                &location,
+                adjustments,
+            ));
             continue;
         }
         if is_message && key == "title" {
@@ -242,6 +339,13 @@ fn normalize_into(
                             "unique nearest payload key; a lone value for a list of such values is a list of one",
                         ));
                     }
+                    Fit::Ambiguous(list, sent) => {
+                        errors.push(format!(
+                            "`{key}` is not a key here; the nearest is `{meant}`, which takes {}, and you sent {sent}",
+                            list.describe()
+                        ));
+                        map.insert(key, value);
+                    }
                     Fit::Mismatch(ty) => {
                         errors.push(format!(
                             "`{key}` is not a key here; the nearest is `{meant}`, which takes {}, and you sent {}",
@@ -261,7 +365,7 @@ fn normalize_into(
             }),
         }
     }
-    if errors.is_empty() {
+    if errors.is_empty() && value_errors.is_empty() {
         let path = match (kind, item.mode) {
             (ResourceKind::IssueExecutions, ChangeMode::Append) => Some("/overrides/agents"),
             (ResourceKind::ProjectIssues, ChangeMode::Append) => {
@@ -282,8 +386,25 @@ fn normalize_into(
         }
         Ok(())
     } else {
-        Err(format!("Unknown payload key(s) at {location}: {}. Accepted keys: {}. Example: {} Nothing was applied.",
-            errors.join(", "), known.join(", "), specs[0].example))
+        let mut parts = Vec::new();
+        if !value_errors.is_empty() {
+            parts.push(format!(
+                "Wrong payload value at {location}: {}.",
+                value_errors.join("; ")
+            ));
+        }
+        if !errors.is_empty() {
+            parts.push(format!(
+                "Unknown payload key(s) at {location}: {}. Accepted keys: {}.",
+                errors.join(", "),
+                known.join(", ")
+            ));
+        }
+        Err(format!(
+            "{} Example: {} Nothing was applied.",
+            parts.join(" "),
+            specs[0].example
+        ))
     }
 }
 
@@ -434,6 +555,126 @@ mod tests {
             cairn_common::adjustment::render(&adjustments),
             "Adjusted: `changes[0].payload.label` `label`, one value \u{2192} `labels`, a one-element array (unique nearest payload key; a lone value for a list of such values is a list of one)."
         );
+    }
+
+    #[test]
+    fn a_scalar_under_a_declared_array_of_scalars_key_is_a_one_element_array() {
+        let (outcome, payload) = normalize(
+            ResourceKind::Issue,
+            ChangeMode::Patch,
+            json!({"labels": "bug"}),
+        );
+        assert_eq!(payload, json!({"labels": ["bug"]}));
+        assert_eq!(
+            cairn_common::adjustment::render(&outcome.unwrap()),
+            "Adjusted: `changes[0].payload.labels` `labels`, one value \u{2192} `labels`, a one-element array (a lone value for a list of such values is a list of one)."
+        );
+
+        let (outcome, payload) = normalize(
+            ResourceKind::ProjectQueue,
+            ChangeMode::Patch,
+            json!({"unpin": 8214}),
+        );
+        assert_eq!(outcome.unwrap().len(), 1);
+        assert_eq!(payload, json!({"unpin": [8214]}));
+
+        let (outcome, payload) = normalize(
+            ResourceKind::Executors,
+            ChangeMode::Create,
+            json!({"host": "h", "sshUser": "u", "project_keys": "CAIRN"}),
+        );
+        assert_eq!(outcome.unwrap().len(), 1, "an alias is wrapped in place");
+        assert_eq!(payload["project_keys"], json!(["CAIRN"]));
+    }
+
+    #[test]
+    fn values_with_no_single_list_reading_are_left_alone() {
+        for (kind, mode, payload) in [
+            (
+                ResourceKind::Issue,
+                ChangeMode::Patch,
+                json!({"labels": ["bug"]}),
+            ),
+            (
+                ResourceKind::Issue,
+                ChangeMode::Patch,
+                json!({"labels": null}),
+            ),
+            (
+                ResourceKind::JobTodos,
+                ChangeMode::Append,
+                json!({"todos": "buy milk"}),
+            ),
+        ] {
+            let (outcome, after) = normalize(kind, mode, payload.clone());
+            assert_eq!(outcome.unwrap(), vec![], "{payload}");
+            assert_eq!(after, payload);
+        }
+    }
+
+    #[test]
+    fn a_scalar_of_the_wrong_item_type_is_refused_naming_the_key_and_both_types() {
+        let (outcome, payload) =
+            normalize(ResourceKind::Issue, ChangeMode::Patch, json!({"labels": 5}));
+        let error = outcome.unwrap_err();
+        assert!(
+            error.contains("`labels` takes an array of strings, and you sent a number"),
+            "{error}"
+        );
+        assert!(!error.contains("Unknown payload key"), "{error}");
+        assert_eq!(payload, json!({"labels": 5}));
+    }
+
+    #[test]
+    fn an_argv_string_is_one_argument_only_without_spaces() {
+        let (outcome, payload) = normalize(
+            ResourceKind::Mcp,
+            ChangeMode::Patch,
+            json!({"args": "--stdio"}),
+        );
+        assert_eq!(outcome.unwrap().len(), 1);
+        assert_eq!(payload, json!({"args": ["--stdio"]}));
+
+        let (outcome, payload) = normalize(
+            ResourceKind::Mcp,
+            ChangeMode::Patch,
+            json!({"args": "-y @playwright/mcp"}),
+        );
+        let error = outcome.unwrap_err();
+        assert!(
+            error.contains("`args` takes an array of strings, and you sent a string with spaces, which may be several arguments"),
+            "{error}"
+        );
+        assert_eq!(payload, json!({"args": "-y @playwright/mcp"}));
+    }
+
+    #[test]
+    fn a_string_holding_a_json_array_is_not_wrapped() {
+        let (outcome, payload) = normalize(
+            ResourceKind::Issue,
+            ChangeMode::Patch,
+            json!({"labels": "[\"bug\"]"}),
+        );
+        let error = outcome.unwrap_err();
+        assert!(
+            error.contains(
+                "`labels` takes an array of strings, and you sent a string holding a JSON array"
+            ),
+            "{error}"
+        );
+        assert_eq!(payload, json!({"labels": "[\"bug\"]"}));
+
+        let (outcome, payload) = normalize(
+            ResourceKind::Issue,
+            ChangeMode::Patch,
+            json!({"labels": "[wip]"}),
+        );
+        assert_eq!(
+            outcome.unwrap().len(),
+            1,
+            "bracketed text that is not JSON is one label"
+        );
+        assert_eq!(payload, json!({"labels": ["[wip]"]}));
     }
 
     #[test]
