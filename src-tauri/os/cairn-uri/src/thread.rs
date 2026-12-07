@@ -398,6 +398,17 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
             slug: (*slug).to_string(),
             request_id: (*request_id).to_string(),
         ),
+        // What a node's task has no form of, a thread's task has none of either,
+        // for the same reasons and with the same advice.
+        ["task", task, segment, rest @ ..] if crate::TASK_ABSENT_SEGMENTS.contains(segment) => {
+            let owner = crate::build_thread_uri(&project, &name);
+            let task_uri = format!("{owner}/task/{task}");
+            let rest: String = rest.iter().map(|part| format!("/{part}")).collect();
+            return Err(
+                crate::task_absent_refusal(&owner, &task_uri, segment, &rest)
+                    .expect("every TASK_ABSENT_SEGMENTS entry has a refusal"),
+            );
+        }
         ["task", task, artifact] if !is_reserved_node_segment(artifact) => at_thread!(
             TaskArtifact,
             task_name: (*task).to_string(),

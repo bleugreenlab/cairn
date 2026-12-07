@@ -96,6 +96,7 @@ pub(crate) fn resource_uri_hint(uri: &str) -> Option<String> {
         .or_else(|| task_terminal_hint(uri))
         .or_else(|| inference_recipes_hint(uri))
         .or_else(|| cairn_uri::removed_executor_verb_refusal(uri))
+        .or_else(|| cairn_uri::task_home_refusal(uri))
 }
 
 /// Name the address inference recipes moved to when they became profiles, so
@@ -1617,6 +1618,135 @@ mod tests {
                 result.status, "error",
                 "unexpected error for {uri}: {}",
                 result.output
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod task_home_coverage_tests {
+    use super::resource_uri_hint;
+    use crate::resource_support::home::resolve_home_relative_against;
+    use cairn_uri::{delegate_thread_descendant, parse_uri, CairnResource, ResourceKind};
+    use std::collections::BTreeSet;
+
+    /// The node every resource sample is minted under (`samples.rs`).
+    const SAMPLE_NODE: &str = "cairn://p/cairn/42/2/builder";
+
+    /// Every sub-resource a node home answers for, as the `cairn:~/` suffix that
+    /// reaches it: the node-level resource samples, which are exhaustive over
+    /// `CairnResource` by construction, plus each reserved segment that parses
+    /// bare under a node.
+    fn node_suffixes() -> BTreeSet<String> {
+        let prefix = format!("{SAMPLE_NODE}/");
+        let mut suffixes: BTreeSet<String> = cairn_uri::samples::every_resource_variant()
+            .into_iter()
+            .filter_map(|sample| {
+                let uri = sample.resource.to_uri();
+                uri.strip_prefix(&prefix).map(str::to_string)
+            })
+            .filter(|suffix| !suffix.starts_with("task/"))
+            .collect();
+        suffixes.extend(
+            cairn_uri::RESERVED_NODE_SEGMENTS
+                .iter()
+                .filter(|segment| parse_uri(&format!("{SAMPLE_NODE}/{segment}")).is_some())
+                .map(|segment| (*segment).to_string()),
+        );
+        suffixes
+    }
+
+    /// What a task home makes of one node sub-resource: `Ok` when it names a
+    /// real resource or is refused on purpose, `Err` with why when it is neither.
+    fn answer(home: &str, suffix: &str) -> Result<(), String> {
+        let resolved = resolve_home_relative_against(home, &format!("cairn:~/{suffix}"))
+            .expect("a task home is a canonical home URI");
+        let Some(resource) = parse_uri(&resolved) else {
+            return match resource_uri_hint(&resolved) {
+                Some(_) => Ok(()),
+                None => Err(format!("{resolved} is refused as a malformed address")),
+            };
+        };
+        let node_kind = parse_uri(&format!("{SAMPLE_NODE}/{suffix}")).map(|r| r.kind());
+        match delegate_thread_descendant(resource) {
+            // A thread path the one thread reader does not name.
+            Ok(CairnResource::Thread { path, .. }) if !path.is_empty() => {
+                Err(format!("{resolved} names nothing under the thread"))
+            }
+            // The artifact catch-all swallowing a node collection: a type-name
+            // only stands for an artifact when it did under the node too.
+            Ok(resource)
+                if resource.kind() == ResourceKind::TaskArtifact
+                    && node_kind != Some(ResourceKind::NodeArtifact) =>
+            {
+                Err(format!("{resolved} silently reads as a task artifact"))
+            }
+            // A real resource, or a thread's deliberate refusal.
+            Ok(_) | Err(_) => Ok(()),
+        }
+    }
+
+    /// `cairn:~/<segment>` is advertised as resolving against the caller's own
+    /// home, and a sub-agent task's home is a task. Every node sub-resource must
+    /// therefore either have a task form or be refused from a task with what to
+    /// do instead (`cairn_uri::task_home_refusal`). A node collection added
+    /// without either fails here, which is how task questions (cairn/4772),
+    /// task `tasks` (cairn/8063) and task wakes (cairn/8462) were each found by
+    /// an agent hitting them instead.
+    #[test]
+    fn every_node_sub_resource_answers_from_a_task_home() {
+        let suffixes = node_suffixes();
+        assert!(
+            suffixes.contains("wakes") && suffixes.contains("todos") && suffixes.len() >= 25,
+            "the node sub-resource census is too small to mean anything: {suffixes:?}"
+        );
+        let homes = [
+            format!("{SAMPLE_NODE}/task/probe"),
+            format!("{SAMPLE_NODE}/task/probe/task/inner"),
+            "cairn://p/cairn/design-review/task/probe".to_string(),
+        ];
+        let failures: Vec<String> = homes
+            .iter()
+            .flat_map(|home| suffixes.iter().map(move |suffix| answer(home, suffix)))
+            .filter_map(Result::err)
+            .collect();
+        assert!(
+            failures.is_empty(),
+            "node sub-resources with neither a task form nor a deliberate refusal:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    #[test]
+    fn a_task_reaching_for_wakes_is_told_what_to_do_instead() {
+        let resolved = resolve_home_relative_against(
+            "cairn://p/cairn/8430/1/builder/task/implement-project",
+            "cairn:~/wakes?limit=20",
+        )
+        .unwrap();
+        let refusal = super::unparsed_uri_refusal(
+            &resolved,
+            &cairn_uri::classify_uri(&resolved).unwrap_err(),
+        );
+        assert!(!refusal.starts_with("Malformed"), "{refusal}");
+        assert!(refusal.contains("run waitFor"), "{refusal}");
+        // The node's own wakes are untouched.
+        assert_eq!(
+            parse_uri("cairn://p/cairn/8430/1/builder/wakes").map(|r| r.kind()),
+            Some(ResourceKind::NodeWakes)
+        );
+    }
+
+    #[test]
+    fn a_task_reads_symbols_from_its_owning_nodes_worktree() {
+        for home in [
+            "cairn://p/cairn/1/1/builder/task/probe",
+            "cairn://p/cairn/1/1/builder/task/probe/task/inner",
+        ] {
+            assert_eq!(
+                resolve_home_relative_against(home, "cairn:~/symbols/build_widget?op=callers")
+                    .as_deref(),
+                Some("cairn://p/cairn/1/1/builder/symbols/build_widget?op=callers")
             );
         }
     }

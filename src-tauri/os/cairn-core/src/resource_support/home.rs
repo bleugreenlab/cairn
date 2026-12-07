@@ -74,12 +74,12 @@ pub async fn resolve_home_relative_resource_uri(
 /// Home-relative suffixes that a delegated task resolves against its OWNING
 /// NODE rather than itself.
 ///
-/// Both are properties of the branch, not of the agent reading them: a task edits
-/// its owning node's worktree, so the workspace diff is the node's, and a
-/// conflict resolution session belongs to the branch the node owns. A task has
-/// neither of its own, and leaving these task-scoped would produce a URI that
-/// names nothing.
-pub const BRANCH_SCOPED_HOME_SUFFIXES: &[&str] = &["diff", "rebase"];
+/// Each is a property of the branch, not of the agent reading it: a task edits
+/// its owning node's worktree, so the workspace diff and the symbols parsed
+/// from it are the node's, and a conflict resolution session belongs to the
+/// branch the node owns. A task has none of its own, and leaving these
+/// task-scoped would produce a URI that names nothing.
+pub const BRANCH_SCOPED_HOME_SUFFIXES: &[&str] = &["diff", "rebase", "symbols"];
 
 /// Home-relative suffixes that belong to the CONVERSATION a home sits in rather
 /// than to the home itself.
@@ -128,10 +128,7 @@ pub fn resolve_home_suffix(home_uri: &str, suffix: &str) -> String {
     }
     // Project only these capabilities upward; every other home-relative resource
     // remains task-owned.
-    let branch_scoped = BRANCH_SCOPED_HOME_SUFFIXES
-        .iter()
-        .any(|name| suffix == *name || suffix.starts_with(&format!("{name}?")));
-    if branch_scoped {
+    if matches_suffix(BRANCH_SCOPED_HOME_SUFFIXES) {
         // The first `/task/` is where the owning node ends, however deep the
         // task path beneath it runs.
         if let Some((node_uri, task_path)) = home_uri.split_once(cairn_uri::TASK_PATH_SEPARATOR) {

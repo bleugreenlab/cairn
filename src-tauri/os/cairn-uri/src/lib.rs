@@ -22,6 +22,8 @@
 //!   or well formed but naming something this build does not have.
 //! - `thread`: [`delegate_thread_descendant`], the one reader of thread
 //!   sub-paths.
+//! - `task_home`: [`task_home_refusal`], why a sub-agent task has no form of
+//!   a node sub-resource (`wakes`, `calls`, …) and what to do instead.
 //! - `scan`: finding the cairn:// URIs written into free text, by handing
 //!   candidates to `parse` rather than restating the grammar.
 //! - `relative`: joining a typed fragment onto a current location for
@@ -46,6 +48,7 @@ mod relative;
 pub mod samples;
 mod scan;
 mod surface;
+mod task_home;
 mod thread;
 pub mod thread_name;
 mod types;
@@ -60,6 +63,7 @@ pub use refusal::{classify_uri, MalformedUri, UnknownSegment, UriGrammar, UriRef
 pub use relative::*;
 pub use scan::*;
 pub use surface::Surface;
+pub use task_home::*;
 pub use thread::*;
 pub use types::*;
 

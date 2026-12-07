@@ -25,6 +25,9 @@ pub const RESERVED_NODE_SEGMENTS: &[&str] = &[
     "eras",
     "feed",
     "tasks",
+    // Parsed by its own node arm; unlisted, `…/task/{name}/calls` read as an
+    // artifact type-name instead of being answered as a collection.
+    "calls",
     "wakes",
     "checks",
     "batches",

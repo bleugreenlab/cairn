@@ -387,49 +387,6 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
         ["labels", label_id] => Some(CairnResource::Label {
             label_id: (*label_id).to_string(),
         }),
-        [PROJECT_SCOPE, project, number, exec_seq, node_id, "eras"] => {
-            Some(CairnResource::NodeEras {
-                project: canonical_project(project),
-                number: parse_positive_i32(number)?,
-                exec_seq: parse_positive_i32(exec_seq)?,
-                node_id: (*node_id).to_string(),
-            })
-        }
-        [PROJECT_SCOPE, project, number, exec_seq, node_id, "eras", era_seq] => {
-            Some(CairnResource::NodeEra {
-                project: canonical_project(project),
-                number: parse_positive_i32(number)?,
-                exec_seq: parse_positive_i32(exec_seq)?,
-                node_id: (*node_id).to_string(),
-                era_seq: parse_positive_i32(era_seq)?,
-            })
-        }
-        [PROJECT_SCOPE, project, number, exec_seq, node_id, "pages"] => {
-            Some(CairnResource::NodePages {
-                project: canonical_project(project),
-                number: parse_positive_i32(number)?,
-                exec_seq: parse_positive_i32(exec_seq)?,
-                node_id: (*node_id).to_string(),
-            })
-        }
-        [PROJECT_SCOPE, project, number, exec_seq, node_id, "pages", name] => {
-            Some(CairnResource::NodePage {
-                project: canonical_project(project),
-                number: parse_positive_i32(number)?,
-                exec_seq: parse_positive_i32(exec_seq)?,
-                node_id: (*node_id).to_string(),
-                name: (*name).to_string(),
-            })
-        }
-        [PROJECT_SCOPE, project, number, exec_seq, node_id, "pages", name, "log"] => {
-            Some(CairnResource::NodePageLog {
-                project: canonical_project(project),
-                number: parse_positive_i32(number)?,
-                exec_seq: parse_positive_i32(exec_seq)?,
-                node_id: (*node_id).to_string(),
-                name: (*name).to_string(),
-            })
-        }
         ["recipes"] => Some(CairnResource::Recipes),
         ["recipes", recipe_id] => Some(CairnResource::Recipe {
             recipe_id: (*recipe_id).to_string(),
@@ -889,6 +846,53 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
             exec_seq: parse_positive_i32(exec_seq)?,
             node_id: (*node_id).to_string(),
         }),
+        // Node arms bind `number` and `exec_seq` with `?`, which refuses the
+        // WHOLE address when either is not a number, so every one of them must
+        // follow the thread arm: above it, `{thread}/task/{name}/eras` reached
+        // the `eras` arm first and was refused instead of reaching the thread.
+        [PROJECT_SCOPE, project, number, exec_seq, node_id, "eras"] => {
+            Some(CairnResource::NodeEras {
+                project: canonical_project(project),
+                number: parse_positive_i32(number)?,
+                exec_seq: parse_positive_i32(exec_seq)?,
+                node_id: (*node_id).to_string(),
+            })
+        }
+        [PROJECT_SCOPE, project, number, exec_seq, node_id, "eras", era_seq] => {
+            Some(CairnResource::NodeEra {
+                project: canonical_project(project),
+                number: parse_positive_i32(number)?,
+                exec_seq: parse_positive_i32(exec_seq)?,
+                node_id: (*node_id).to_string(),
+                era_seq: parse_positive_i32(era_seq)?,
+            })
+        }
+        [PROJECT_SCOPE, project, number, exec_seq, node_id, "pages"] => {
+            Some(CairnResource::NodePages {
+                project: canonical_project(project),
+                number: parse_positive_i32(number)?,
+                exec_seq: parse_positive_i32(exec_seq)?,
+                node_id: (*node_id).to_string(),
+            })
+        }
+        [PROJECT_SCOPE, project, number, exec_seq, node_id, "pages", name] => {
+            Some(CairnResource::NodePage {
+                project: canonical_project(project),
+                number: parse_positive_i32(number)?,
+                exec_seq: parse_positive_i32(exec_seq)?,
+                node_id: (*node_id).to_string(),
+                name: (*name).to_string(),
+            })
+        }
+        [PROJECT_SCOPE, project, number, exec_seq, node_id, "pages", name, "log"] => {
+            Some(CairnResource::NodePageLog {
+                project: canonical_project(project),
+                number: parse_positive_i32(number)?,
+                exec_seq: parse_positive_i32(exec_seq)?,
+                node_id: (*node_id).to_string(),
+                name: (*name).to_string(),
+            })
+        }
         [PROJECT_SCOPE, project, number, exec_seq, node_id, "chat"] => {
             Some(CairnResource::NodeChat {
                 project: canonical_project(project),
