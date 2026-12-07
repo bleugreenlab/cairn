@@ -2659,6 +2659,119 @@ async fn contract_mutations_all_have_dispatch_arms() {
     }
 }
 
+/// The reverse of `contract_mutations_all_have_dispatch_arms`: what the
+/// contract table does NOT advertise must be refused at the gate, and what it
+/// does advertise must never be refused as unsupported or read-only.
+///
+/// `advertises` stands in for the table so the negative control can hand it a
+/// table that has drifted from the dispatcher. Every mismatch is collected, so
+/// one drift cannot hide the next behind its panic.
+async fn gate_parity_mismatches(
+    orch: &Orchestrator,
+    kinds: &[cairn_uri::ResourceKind],
+    advertises: impl Fn(cairn_uri::ResourceKind, ChangeMode) -> Option<&'static MutationSpec>,
+) -> Vec<String> {
+    const UNSUPPORTED: &str = "Unsupported resource mutation";
+    // The tenet arm refuses every edit ahead of the gate, with a more
+    // instructive message. The exception covers only that exact refusal.
+    let pre_gate_refusal = |kind| match kind {
+        cairn_uri::ResourceKind::ProjectTenet => Some(cairn_core::tenets::IMMUTABLE_REFUSAL),
+        _ => None,
+    };
+    let samples = cairn_uri::samples::every_resource_variant();
+    let mut mismatches = Vec::new();
+    for &kind in kinds {
+        let Some(sample) = samples.iter().find(|sample| sample.resource.kind() == kind) else {
+            mismatches.push(format!("no canonical sample for {kind:?}"));
+            continue;
+        };
+        let uri = sample.resource.to_uri();
+        for &mode in ChangeMode::ALL {
+            // Apply is the preview->apply control mode and revert a commit-wide
+            // bare-file operation; both are refused before resource dispatch.
+            if matches!(mode, ChangeMode::Apply | ChangeMode::Revert) {
+                continue;
+            }
+            let context = format!("{uri} ({kind:?}) mode={}", mode_name(mode));
+            match advertises(kind, mode) {
+                Some(spec) => {
+                    let item = change_item(&uri, mode, Some(required_payload(spec)));
+                    if let Err(failure) = gate_resource_change(0, &item, &sample.resource) {
+                        if failure.error.contains(UNSUPPORTED) {
+                            mismatches.push(format!(
+                                "advertised mutation refused by the gate: {context}: {}",
+                                failure.error
+                            ));
+                        }
+                    }
+                }
+                None => {
+                    let item = change_item(&uri, mode, None);
+                    let refused =
+                        match dispatch_resource_change(orch, &request(), 0, &item, true).await {
+                            Ok(change) => Err(change.summary),
+                            Err(failure) => {
+                                if failure.error.contains(UNSUPPORTED)
+                                    || pre_gate_refusal(kind).is_some_and(|r| failure.error == r)
+                                {
+                                    Ok(())
+                                } else {
+                                    Err(failure.error)
+                                }
+                            }
+                        };
+                    if let Err(outcome) = refused {
+                        mismatches.push(format!(
+                            "unadvertised mutation not refused at the gate: {context}: {outcome}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    mismatches
+}
+
+#[tokio::test]
+async fn unadvertised_mutations_are_refused_at_the_gate() {
+    let orch = seeded_orch().await;
+    let kinds: Vec<_> = cairn_common::contract::RESOURCE_CONTRACTS
+        .iter()
+        .map(|contract| contract.kind)
+        .collect();
+    let mismatches =
+        gate_parity_mismatches(&orch, &kinds, cairn_common::contract::mutation_spec).await;
+    assert!(
+        mismatches.is_empty(),
+        "{} contract/gate mismatches:\n{}",
+        mismatches.len(),
+        mismatches.join("\n")
+    );
+}
+
+/// Negative control: a table that omits a mode the dispatcher handles (an
+/// issue's patch) is caught, because the real gate lets that mode through.
+#[tokio::test]
+async fn gate_parity_catches_a_contract_that_omits_a_handled_mode() {
+    use cairn_uri::ResourceKind as K;
+    assert!(cairn_common::contract::mutation_spec(K::Issue, ChangeMode::Patch).is_some());
+    let orch = seeded_orch().await;
+    let drifted = |kind, mode| {
+        if (kind, mode) == (K::Issue, ChangeMode::Patch) {
+            None
+        } else {
+            cairn_common::contract::mutation_spec(kind, mode)
+        }
+    };
+    let mismatches = gate_parity_mismatches(&orch, &[K::Issue], drifted).await;
+    assert_eq!(mismatches.len(), 1, "{mismatches:#?}");
+    assert!(
+        mismatches[0].contains("not refused at the gate") && mismatches[0].contains("mode=patch"),
+        "{}",
+        mismatches[0]
+    );
+}
+
 /// The same parity claim, aimed at a THREAD's writable subtree.
 ///
 /// `contract_mutations_all_have_dispatch_arms` samples one URI per kind, and
