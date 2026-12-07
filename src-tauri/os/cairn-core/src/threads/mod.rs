@@ -14,6 +14,7 @@
 
 pub mod compaction;
 pub mod crud;
+pub mod db_grants;
 pub(crate) mod db_schema;
 pub mod db_store;
 pub mod definition;

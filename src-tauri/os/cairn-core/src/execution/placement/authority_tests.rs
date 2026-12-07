@@ -501,6 +501,7 @@ async fn a_stale_snapshot_is_refused_after_cap_text_reparent_or_move() {
         project_id: "p".into(),
         project: "p".into(),
         thread_name: "direction".into(),
+        attribution: None,
     };
     async fn write_direction(
         orch: &Orchestrator,

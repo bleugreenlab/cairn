@@ -91,7 +91,7 @@ address given.
 | Credentials | none | Never: secrets or credential-bearing rows. |
 | Executor, fleet and model records | `cairn://executors`, `cairn://models` | Never: machine state, read live. |
 | Embeddings, history tiers and caches | none | Never: indexes, catalogs or blob stores of content indexed elsewhere. |
-| Everything else | `cairn://db?sql=` | Never: scheduler, queue, cursor, ledger and configuration state with no authored text. Each table is named in the registry. |
+| Everything else | `cairn://db?sql=` | Never: scheduler, queue, cursor, ledger and configuration state with no authored text. This includes `thread_db_grants`, whose current authority is shown in the owning thread’s database overview. Each table is named in the registry. |
 
 Not indexed, outside the database:
 

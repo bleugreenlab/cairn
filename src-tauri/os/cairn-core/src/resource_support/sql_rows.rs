@@ -217,6 +217,18 @@ impl TableShape {
         conn: &cairn_db::storage::TrackedConnection,
         table: &str,
     ) -> DbResult<Option<Self>> {
+        let mut names = conn.query(
+            "SELECT name FROM sqlite_schema WHERE type IN ('table', 'view') AND name = ?1 COLLATE NOCASE",
+            [table],
+        ).await?;
+        let declared = names
+            .next()
+            .await?
+            .map(|row| row.get::<String>(0))
+            .transpose()?;
+        drop(names);
+        // SQLite's built-in schema tables need not have a catalog entry.
+        let table = declared.as_deref().unwrap_or(table);
         let mut rows = conn
             .query(
                 &format!("PRAGMA table_info({})", quote_identifier(table)),

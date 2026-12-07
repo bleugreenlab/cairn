@@ -126,7 +126,7 @@ pub(crate) const THREAD_DB_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ThreadDb,
     uri_template: "cairn://p/{project}/{name}/db",
     name: "Thread database",
-    description: "This thread's own durable SQL store: a private database that survives compaction, session teardown, and executor placement. SQL is the whole grammar — CREATE TABLE declares the schema. Read it bare for a compact schema overview (tables, columns with types, each table's max rowid as a size that costs a seek rather than a count, index counts), or with ?sql= (SELECT / read-only WITH / EXPLAIN / schema PRAGMA) — from any thread, by canonical URI. There is no per-task database: cairn:~/db from a spawned task resolves to this owning thread's store. Only the owning thread (and tasks it spawned) may write, and the operator, through a page the thread owns or the app's database browser, may write rows. Every store is born with the thread's record, two tables whose shape is Cairn's and whose rows are the thread's: intent (one row at /db/intent/1) and journal (a kinded running record); the compaction seed renders both (cairn://skills/thread-db). The thread's own tables never enter the seed, which carries a one-line census of them instead. Not synced.",
+    description: "This thread's own durable SQL store: a private database that survives compaction, session teardown, and executor placement. SQL is the whole grammar — CREATE TABLE declares the schema. Read it bare for a compact schema overview (tables, columns with types, each table's max rowid as a size that costs a seek rather than a count, index counts), or with ?sql= (SELECT / read-only WITH / EXPLAIN / schema PRAGMA) — from any thread, by canonical URI. There is no per-task database: cairn:~/db from a spawned task resolves to this owning thread's store. Only the owning thread (and tasks it spawned) may write SQL or grant and revoke row writes on named agent-owned tables to an issue in the same project. Every node of that issue, including its tasks, may write those rows until revocation or issue resolution; reopening does not revive a grant. Granted writes are attributed to their node, and the bare overview lists live grants. The operator, through a page the thread owns or the app's database browser, may write rows. Every store is born with the thread's record, two tables whose shape is Cairn's and whose rows are the thread's: intent (one row at /db/intent/1) and journal (a kinded running record); the compaction seed renders both (cairn://skills/thread-db). The thread's own tables never enter the seed, which carries a one-line census of them instead. Thread-store rows are not exported.",
     read_projections: &[
         ProjectionSpec { key: "sql", values: "read-only SELECT/WITH, EXPLAIN [QUERY PLAN], or schema PRAGMA (literal and unencoded: do not URL-encode it; omit for the schema overview); cut after 60 s" },
         ProjectionSpec { key: "table", values: "NAME — one table's full column list and every index on it (columns or expressions, unique/partial marks, a partial index's WHERE predicate), no elision (overview only)" },
@@ -153,6 +153,18 @@ pub(crate) const THREAD_DB_CONTRACT: ResourceContract = ResourceContract {
         optional: &[KeySpec::new("params", KeyType::Array(&KeyType::Any), "bound values: one flat array for a single statement, or one inner array per statement")],
         label: "execute SQL against this thread's store",
         example: r#"write({changes:[{target:"cairn:~/db",mode:"patch",payload:{sql:"CREATE TABLE notes(body TEXT); INSERT INTO notes(body) VALUES(?)",params:[[],["durable context"]]}}]})"#,
+    }, MutationSpec {
+        mode: ChangeMode::Patch,
+        required: &[KeySpec::new("grant", KeyType::Object, "{tables: array of existing agent-owned table names (strings), to: issue URI in this project}; owner only; adds tables to an existing live grant; do not combine with sql or revoke")],
+        optional: &[],
+        label: "grant an issue row writes on named tables",
+        example: r#"write({changes:[{target:"cairn:~/db",mode:"patch",payload:{grant:{tables:["coord_children","coord_journal"],to:"cairn://p/rs/1080"}}}]})"#,
+    }, MutationSpec {
+        mode: ChangeMode::Patch,
+        required: &[KeySpec::new("revoke", KeyType::Object, "{to: issue URI, tables?: array of table names (strings)}; owner only; omit tables to revoke the whole grant; do not combine with sql or grant")],
+        optional: &[],
+        label: "revoke an issue\'s row writes on some or all tables",
+        example: r#"write({changes:[{target:"cairn:~/db",mode:"patch",payload:{revoke:{to:"cairn://p/rs/1080",tables:["coord_journal"]}}}]})"#,
     }],
 };
 
@@ -545,3 +557,24 @@ pub(crate) const ISSUE_COMMENT_CONTRACT: ResourceContract =
             },
         ],
     };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thread_db_patch_keeps_sql_primary_and_grants_separate() {
+        let mutations = THREAD_DB_CONTRACT.mutations;
+        assert_eq!(mutations.len(), 3);
+        for (spec, key) in mutations.iter().zip(["sql", "grant", "revoke"]) {
+            assert_eq!(spec.mode, ChangeMode::Patch);
+            assert_eq!(spec.required.len(), 1);
+            assert_eq!(spec.required[0].key, key);
+            for other in ["sql", "grant", "revoke"] {
+                assert_eq!(spec.accepts_key(other), other == key);
+            }
+        }
+        assert!(matches!(mutations[1].required[0].ty, KeyType::Object));
+        assert!(matches!(mutations[2].required[0].ty, KeyType::Object));
+    }
+}

@@ -1222,6 +1222,7 @@ pub async fn resolve(
             // Settlement of what the issue's jobs hold is owed from this
             // commit on, until a pass leaves nothing pending.
             crate::execution::resolution_cleanups::record_issue(conn, &id, resolution).await?;
+            crate::threads::db_grants::lapse_for_issue(conn, &id, i64::from(now)).await?;
             let reason = SessionCloseReason::from(resolution);
 
             // Live work was stopped before this write, while the issue was

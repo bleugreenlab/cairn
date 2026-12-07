@@ -286,6 +286,7 @@ async fn write_headline(
         project_id: thread.project_id.clone(),
         project: thread.project.clone(),
         thread_name: thread.name.clone(),
+        attribution: None,
     };
     let outcome = db_store::apply_write(
         &scope,

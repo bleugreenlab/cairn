@@ -478,7 +478,7 @@ async fn only_the_owning_thread_writes_its_rows() {
     )
     .await;
     assert!(
-        intruded.contains("writable only by that thread"),
+        intruded.contains("Only that thread, the tasks it spawns"),
         "{intruded}"
     );
 }

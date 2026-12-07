@@ -14,6 +14,8 @@ pub(super) const THREAD_RECORD: &str = "0005";
 /// lines for an operator who has been away.
 pub(super) const HEADLINES: &str = "0006";
 
+pub(super) const GRANT_WRITES: &str = "0007";
+
 /// A table Cairn owns in every thread store under a friendly name, and the
 /// migration that creates it. Before that migration runs,
 /// `db_store::open_path` moves a thread's own table of the name aside.
@@ -80,5 +82,10 @@ pub(super) const THREAD_MIGRATIONS: &[Migration] = &[
         HEADLINES,
         "headlines",
         include_str!("../../../../thread_migrations/0006_headlines.sql"),
+    ),
+    Migration::new(
+        GRANT_WRITES,
+        "grant_writes",
+        include_str!("../../../../thread_migrations/0007_grant_writes.sql"),
     ),
 ];

@@ -93,6 +93,7 @@ async fn committed_thread_write_notifies_evaluator_and_lands_push() {
             project_id: "p".into(),
             project: "p".into(),
             thread_name: "general".into(),
+            attribution: None,
         },
         vec![cairn_core::threads::db_store::WriteStatement {
             sql: "INSERT INTO findings(id, ready) VALUES(1, 1)".into(),

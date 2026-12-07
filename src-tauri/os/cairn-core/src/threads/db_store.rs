@@ -56,6 +56,7 @@ fn cache() -> &'static RwLock<HashMap<PathBuf, Arc<LocalDb>>> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowAction {
     Insert,
+    Upsert,
     Update,
     Delete,
 }
@@ -64,6 +65,7 @@ impl RowAction {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Insert => "insert",
+            Self::Upsert => "upsert",
             Self::Update => "update",
             Self::Delete => "delete",
         }
@@ -107,6 +109,15 @@ pub struct WriteStatement {
     pub row: Option<RowTarget>,
 }
 
+/// The grant and writer recorded atomically with each structured statement.
+#[derive(Debug, Clone)]
+pub struct GrantAttribution {
+    pub grant_id: String,
+    pub issue: String,
+    pub node: String,
+    pub run_id: Option<String>,
+}
+
 /// Whose store a write lands in, named both ways: by id for the store and by
 /// project and name for the URIs and events it reports.
 #[derive(Debug, Clone)]
@@ -116,6 +127,7 @@ pub struct WriteScope {
     /// The canonical project slug, as it appears in `cairn://p/<project>`.
     pub project: String,
     pub thread_name: String,
+    pub attribution: Option<GrantAttribution>,
 }
 
 impl WriteScope {
@@ -184,22 +196,26 @@ pub async fn apply_write(
     let executed = if changes_schema {
         let statements = statements.clone();
         let failure = failure.clone();
+        let attribution = scope.attribution.clone();
         db.exclusive(move |conn| {
             Box::pin(execute_statements(
                 conn,
                 statements.clone(),
                 failure.clone(),
+                attribution.clone(),
             ))
         })
         .await
     } else {
         let statements = statements.clone();
         let failure = failure.clone();
+        let attribution = scope.attribution.clone();
         db.write(move |conn| {
             Box::pin(execute_statements(
                 conn,
                 statements.clone(),
                 failure.clone(),
+                attribution.clone(),
             ))
         })
         .await
@@ -471,6 +487,7 @@ async fn execute_statements(
     conn: &cairn_db::storage::TrackedConnection,
     statements: Vec<WriteStatement>,
     failure: FailureSlot,
+    attribution: Option<GrantAttribution>,
 ) -> crate::storage::DbResult<Executed> {
     let record = |failed: Option<StatementFailure>| {
         *failure
@@ -528,6 +545,30 @@ async fn execute_statements(
                 returned_key: None,
             }
         };
+        if let (Some(attribution), Some(target)) = (&attribution, &statement.row) {
+            let key = match (&target.key, &result.returned_key) {
+                (RowKey::Known(key), _) | (RowKey::Returned, Some(key)) => Some(key.clone()),
+                _ => None,
+            };
+            // One record per statement, including each row of a bulk append.
+            // This insert is deliberately absent from the public write outcome.
+            conn.execute(
+                "INSERT INTO _cairn_grant_writes
+                 (grant_id, issue, node, run_id, table_name, action, row_key, changed)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                cairn_db::turso::params![
+                    attribution.grant_id.clone(),
+                    attribution.issue.clone(),
+                    attribution.node.clone(),
+                    attribution.run_id.clone(),
+                    target.table.clone(),
+                    target.action.as_str(),
+                    key,
+                    result.changed as i64
+                ],
+            )
+            .await?;
+        }
         executed.changed += result.changed;
         executed.per_statement.push(result);
     }
@@ -1847,6 +1888,7 @@ mod tests {
         assert!(names.iter().any(|name| name == "intent"));
         assert!(names.iter().any(|name| name == "journal"));
         assert!(names.iter().any(|name| name == "headlines"));
+        assert!(names.iter().any(|name| name == "_cairn_grant_writes"));
         assert!(names.iter().any(|name| name == "cairn_schema_migrations"));
         assert!(names
             .iter()
@@ -1854,6 +1896,125 @@ mod tests {
 
         let census = census(thread_id).await.unwrap();
         assert_eq!(census.tables, [("xcairn_notes".to_string(), 1)]);
+    }
+
+    #[tokio::test]
+    async fn granted_statements_attribute_bulk_upserts_and_roll_back_with_their_audit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_path(dir.path().join("grants.db")).await.unwrap();
+        db.execute("CREATE TABLE board(id INTEGER PRIMARY KEY, note TEXT)", ())
+            .await
+            .unwrap();
+        let attribution = GrantAttribution {
+            grant_id: "grant".into(),
+            issue: "cairn://p/p/1".into(),
+            node: "cairn://p/p/1/1/builder".into(),
+            run_id: Some("run".into()),
+        };
+        let statement = |id, action, suffix: &str| WriteStatement {
+            sql: format!("INSERT INTO board VALUES ({id}, 'note') {suffix} RETURNING id"),
+            params: vec![],
+            row: Some(RowTarget {
+                table: "board".into(),
+                action,
+                key: RowKey::Returned,
+                position: Some(id as usize),
+            }),
+        };
+        let apply = |statements: Vec<WriteStatement>, attribution: Option<GrantAttribution>| {
+            let db = db.clone();
+            async move {
+                db.write(move |conn| {
+                    Box::pin(execute_statements(
+                        conn,
+                        statements.clone(),
+                        Arc::default(),
+                        attribution.clone(),
+                    ))
+                })
+                .await
+            }
+        };
+        let bulk = apply(
+            vec![
+                statement(1, RowAction::Insert, ""),
+                statement(2, RowAction::Insert, ""),
+            ],
+            Some(attribution.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bulk.changed, 2);
+        assert_eq!(bulk.per_statement.len(), 2);
+        apply(
+            vec![statement(
+                1,
+                RowAction::Upsert,
+                "ON CONFLICT(id) DO UPDATE SET note = 'updated'",
+            )],
+            Some(attribution.clone()),
+        )
+        .await
+        .unwrap();
+        let records = db.query_all(
+            "SELECT grant_id, issue, node, run_id, table_name, action, row_key, changed FROM _cairn_grant_writes ORDER BY id",
+            (), |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?, row.text(3)?, row.text(4)?, row.text(5)?, row.text(6)?, row.i64(7)?))
+        ).await.unwrap();
+        assert_eq!(records.len(), 3);
+        for (index, record) in records.iter().enumerate() {
+            assert_eq!(record.0, attribution.grant_id);
+            assert_eq!(record.1, attribution.issue);
+            assert_eq!(record.2, attribution.node);
+            assert_eq!(record.3, "run");
+            assert_eq!(record.4, "board");
+            assert_eq!(record.5, if index == 2 { "upsert" } else { "insert" });
+            assert_eq!(record.6, if index == 1 { "2" } else { "1" });
+            assert_eq!(record.7, 1);
+        }
+        // A later failed row rolls back both earlier rows and their records.
+        assert!(apply(
+            vec![
+                statement(3, RowAction::Insert, ""),
+                statement(1, RowAction::Insert, "")
+            ],
+            Some(attribution.clone())
+        )
+        .await
+        .is_err());
+        assert_eq!(
+            db.query_opt_i64("SELECT COUNT(*) FROM board", ())
+                .await
+                .unwrap(),
+            Some(2)
+        );
+        assert_eq!(
+            db.query_opt_i64("SELECT COUNT(*) FROM _cairn_grant_writes", ())
+                .await
+                .unwrap(),
+            Some(3)
+        );
+        apply(vec![statement(4, RowAction::Insert, "")], None)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.query_opt_i64("SELECT COUNT(*) FROM _cairn_grant_writes", ())
+                .await
+                .unwrap(),
+            Some(3)
+        );
+        // An audit failure must also prevent the user's row from committing.
+        db.execute_script("CREATE TRIGGER reject_audit BEFORE INSERT ON _cairn_grant_writes BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END").await.unwrap();
+        assert!(
+            apply(vec![statement(5, RowAction::Insert, "")], Some(attribution))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            db.query_opt_i64("SELECT COUNT(*) FROM board WHERE id = 5", ())
+                .await
+                .unwrap(),
+            Some(0)
+        );
     }
 
     #[test]

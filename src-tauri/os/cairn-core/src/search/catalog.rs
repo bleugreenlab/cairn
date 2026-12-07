@@ -511,6 +511,7 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             "tenet_ruling_imports",
             "thread_compaction_marks",
             "thread_compactions",
+            "thread_db_grants",
             "thread_era_children",
             "thread_read_positions",
             "thread_services",

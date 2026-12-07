@@ -692,7 +692,7 @@ async fn produce_thread_db_resource(
         Err(error) => return sql_read_failure(error, json, affordance),
     };
     let read = agent_sql_read(orch, request, params).await;
-    produce_sql_resource(
+    let mut rendered = produce_sql_resource(
         &db,
         params,
         affordance,
@@ -701,7 +701,126 @@ async fn produce_thread_db_resource(
         read,
         ReadLimits::for_request(request),
     )
-    .await
+    .await;
+    if !rendered.failed
+        && find_query_value(params, "sql").is_none()
+        && find_query_value(params, "table").is_none()
+    {
+        match thread_db_grant_overview(orch, &db, project, name).await {
+            Ok(grants) if json => {
+                if let Ok(mut document) =
+                    serde_json::from_str::<serde_json::Value>(&rendered.content)
+                {
+                    document["grants"] = serde_json::json!(grants);
+                    rendered.content = document.to_string();
+                }
+            }
+            Ok(grants) if !grants.is_empty() => {
+                rendered.content.push_str("\n\n## Write grants\n");
+                for grant in grants {
+                    let tables = grant["tables"].as_array().unwrap();
+                    let tables = tables
+                        .iter()
+                        .map(|table| {
+                            let missing = table["missing"].as_bool().unwrap_or(false);
+                            format!(
+                                "{}{}",
+                                table["name"].as_str().unwrap_or_default(),
+                                if missing { " (missing)" } else { "" }
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    rendered.content.push_str(&format!(
+                        "\n- {}: {}; granted {} by {}; {} writes; last writer: {}\n",
+                        grant["issue"].as_str().unwrap_or_default(),
+                        tables,
+                        grant["grantedAtLocal"].as_str().unwrap_or_default(),
+                        grant["grantedBy"].as_str().unwrap_or_default(),
+                        grant["writeCount"],
+                        grant["lastWriter"].as_str().unwrap_or("none"),
+                    ));
+                }
+            }
+            Ok(_) => {}
+            Err(error) if json => {
+                if let Ok(mut document) =
+                    serde_json::from_str::<serde_json::Value>(&rendered.content)
+                {
+                    document["grantsError"] = serde_json::json!(error);
+                    rendered.content = document.to_string();
+                }
+            }
+            Err(error) => rendered.content.push_str(&format!(
+                "\n\n## Write grants\n\nUnable to inspect write grants: {error}\n"
+            )),
+        }
+    }
+    rendered
+}
+
+async fn thread_db_grant_overview(
+    orch: &Orchestrator,
+    store: &LocalDb,
+    project: &str,
+    name: &str,
+) -> Result<Vec<serde_json::Value>, String> {
+    let routed = orch.db.for_project(project).await;
+    let thread_id = super::threads::resolve_thread_id(&routed, project, name)
+        .await?
+        .ok_or_else(|| format!("Thread '{name}' not found in {project}"))?;
+    let grants = cairn_core::threads::db_grants::live_on_thread(&routed, &thread_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    thread_db_grant_documents(store, grants)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn thread_db_grant_documents(
+    store: &LocalDb,
+    grants: Vec<cairn_core::threads::db_grants::DbGrant>,
+) -> cairn_core::internal::storage::DbResult<Vec<serde_json::Value>> {
+    if grants.is_empty() {
+        return Ok(Vec::new());
+    }
+    store.read(move |conn| {
+        let grants = grants.clone();
+        Box::pin(async move {
+        let mut result = Vec::with_capacity(grants.len());
+        for grant in grants {
+            let mut tables = Vec::with_capacity(grant.tables.len());
+            for table in &grant.tables {
+                // Inspect the catalog, not the granted table: a dropped table
+                // remains visible as missing without making the overview fail.
+                let mut rows = conn.query(
+                    "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1 COLLATE NOCASE",
+                    (table.clone(),),
+                ).await?;
+                let missing = rows.next().await?.is_none();
+                tables.push(serde_json::json!({"name": table, "missing": missing}));
+            }
+            let mut rows = conn.query(
+                "SELECT count(*), (SELECT node FROM _cairn_grant_writes WHERE grant_id = ?1 ORDER BY id DESC LIMIT 1) FROM _cairn_grant_writes WHERE grant_id = ?1",
+                (grant.id.clone(),),
+            ).await?;
+            let (count, last_writer) = match rows.next().await? {
+                Some(row) => (row.get::<i64>(0)?, row.get::<Option<String>>(1)?),
+                None => (0, None),
+            };
+            result.push(serde_json::json!({
+                "id": grant.id,
+                "issue": grant.issue_uri,
+                "tables": tables,
+                "grantedAt": grant.granted_at,
+                "grantedAtLocal": cairn_core::internal::clock::stamp(grant.granted_at),
+                "grantedBy": grant.granted_by,
+                "writeCount": count,
+                "lastWriter": last_writer,
+            }));
+        }
+        Ok(result)
+    })}).await
 }
 
 /// Render the canonical generated SQL source for a thread's existing database.
@@ -5246,6 +5365,60 @@ mod tests {
             tool_use_id: None,
             origin: None,
         }
+    }
+
+    #[tokio::test]
+    async fn grant_overview_keeps_dropped_tables_and_counts_only_its_writers() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = LocalDb::open(dir.path().join("grants.db")).await.unwrap();
+        db.execute_batch(
+            "CREATE TABLE notes(id INTEGER PRIMARY KEY);
+             CREATE TABLE dropped(id INTEGER PRIMARY KEY);
+             DROP TABLE dropped;
+             CREATE TABLE _cairn_grant_writes(id INTEGER PRIMARY KEY, grant_id TEXT, node TEXT);
+             INSERT INTO _cairn_grant_writes VALUES
+                 (1, 'g', 'cairn://p/test/42/1/a'),
+                 (2, 'other', 'not this grant'),
+                 (3, 'g', 'cairn://p/test/42/2/b');",
+        )
+        .await
+        .unwrap();
+        let grant = cairn_core::threads::db_grants::DbGrant {
+            id: "g".into(),
+            thread_id: "thread".into(),
+            issue_id: "issue".into(),
+            issue_uri: "cairn://p/test/42".into(),
+            tables: vec!["NOTES".into(), "dropped".into()],
+            granted_by: "operator".into(),
+            granted_at: 1_700_000_000,
+        };
+        let documents = thread_db_grant_documents(&db, vec![grant.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            documents[0]["tables"],
+            serde_json::json!([
+                {"name": "NOTES", "missing": false}, {"name": "dropped", "missing": true}
+            ])
+        );
+        assert_eq!(documents[0]["writeCount"], 2);
+        assert_eq!(documents[0]["lastWriter"], "cairn://p/test/42/2/b");
+        assert_eq!(documents[0]["issue"], grant.issue_uri);
+        assert_eq!(documents[0]["grantedBy"], "operator");
+        assert_eq!(
+            documents[0]["grantedAtLocal"],
+            cairn_core::internal::clock::stamp(grant.granted_at).unwrap()
+        );
+        db.execute_batch("DELETE FROM _cairn_grant_writes")
+            .await
+            .unwrap();
+        let documents = thread_db_grant_documents(&db, vec![grant]).await.unwrap();
+        assert_eq!(documents[0]["writeCount"], 0);
+        assert!(documents[0]["lastWriter"].is_null());
+        assert!(thread_db_grant_documents(&db, vec![])
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     /// `offset=-N` on a message collection is its newest N, oldest first, as a
