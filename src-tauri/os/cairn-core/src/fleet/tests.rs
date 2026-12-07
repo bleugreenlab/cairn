@@ -12087,6 +12087,7 @@ fn fleet_residency(
     let request = fleet_residency_request(holder.clone());
     CellResidency {
         shared_memory_acquisitions: Vec::new(),
+        retirement: None,
         holder,
         repository: request.repository,
         owner_ref,

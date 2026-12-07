@@ -10849,6 +10849,17 @@ pub struct LearnedResourceEstimate {
 /// executor omits it, and the runner then offers no unsandboxed request and
 /// keeps its earlier refusal wording, so ordinary batches stay placeable.
 /// Older executors: gated by [`PeerFeature::OperatorUnsandboxed`].
+///
+/// cairn/8461 does not move the number. [`CellResidency`] gains a defaulted
+/// `retirement`, the diagnostic an executor retired the residency with, so a
+/// terminal whose environment was retired settles naming the executor and the
+/// cause instead of waiting for the husk to be swept and reading as a lease
+/// nobody holds. What a runner gets wrong talking to an older executor:
+/// nothing new; that executor omits the field, and its retired terminals
+/// settle as they did. An older runner ignores the field. The executor's
+/// resident sampler also anchors a joined process by any member that is its
+/// parent or leads its group or session, and no longer fails a resident over
+/// a join it cannot anchor yet; that changes no frame.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 192;
 
 /// The version `build.rs` derived from the paragraphs above
@@ -18653,6 +18664,12 @@ pub struct CellResidency {
     pub state_revision: u64,
     #[serde(default)]
     pub events: Vec<ResidencyEvent>,
+    /// Why the executor retired this residency, when it did: the diagnostic of
+    /// the operation that found the cell unfit to keep serving it. Written once,
+    /// as the residency becomes a husk, so a process that ended with it can be
+    /// reported with its cause rather than only as an environment that is gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retirement: Option<String>,
 }
 
 impl CellResidency {
@@ -32744,6 +32761,7 @@ mod tests {
     fn a_residency_is_its_holder_and_its_repository_and_nothing_else() {
         let residency = CellResidency {
             shared_memory_acquisitions: Vec::new(),
+            retirement: None,
             holder: ResidencyHolder::Job {
                 job_id: "job".into(),
             },
@@ -33944,6 +33962,7 @@ mod tests {
             cell_id: cell_id.into(),
             residency: Some(CellResidency {
                 shared_memory_acquisitions: Vec::new(),
+                retirement: None,
                 holder: ResidencyHolder::DevInstance {
                     instance_id: format!("project:{selector}"),
                 },
@@ -33985,6 +34004,7 @@ mod tests {
             cell_id: cell_id.into(),
             residency: Some(CellResidency {
                 shared_memory_acquisitions: Vec::new(),
+                retirement: None,
                 holder: ResidencyHolder::Service {
                     service_id: "channel-imessage".into(),
                 },
@@ -34638,6 +34658,7 @@ mod tests {
         };
         let residency = CellResidency {
             shared_memory_acquisitions: Vec::new(),
+            retirement: None,
             holder: ResidencyHolder::Job {
                 job_id: "job".into(),
             },

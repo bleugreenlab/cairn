@@ -6344,6 +6344,7 @@ mod terminal_finalize_tests {
     fn test_terminal_slot(fence: &ResidencyFence) -> PersistentCellState {
         let residency = CellResidency {
             shared_memory_acquisitions: Vec::new(),
+            retirement: None,
             holder: fence.holder.clone(),
             repository: RepositoryLocator::ExistingCheckout {
                 project_id: "p".into(),
@@ -10672,6 +10673,41 @@ mod terminal_finalize_tests {
             judge_terminal_process(&terminal, &at(6, 2, running_status()), true),
             TerminalLiveness::Unknown
         );
+
+        // A retired environment ends a process its record still shows running,
+        // and names the executor's cause; an exit it recorded stays the answer.
+        let retired = |status| {
+            let mut cell = cell_holding(&fence, "sess", 7, 2, status);
+            cell.residency.as_mut().unwrap().retirement = Some("teardown unverified".into());
+            vec![cell]
+        };
+        let retirement = TerminalLiveness::Lost(ProcessLoss::EnvironmentRetired {
+            executor: "bgsrv-ub".into(),
+            diagnostic: "teardown unverified".into(),
+        });
+        assert_eq!(
+            judge_terminal_process(&terminal, &retired(running_status()), true),
+            retirement
+        );
+        assert_eq!(
+            judge_terminal_process(&terminal, &retired(exited(true)), true),
+            retirement
+        );
+        assert_eq!(
+            judge_terminal_process(&terminal, &retired(exited(false)), true),
+            TerminalLiveness::Lost(ProcessLoss::ExitUndelivered {
+                executor: "bgsrv-ub".into(),
+                exit_code: Some(101)
+            })
+        );
+        let TerminalLiveness::Lost(loss) = retirement else {
+            unreachable!()
+        };
+        assert_eq!(
+            loss.reason(),
+            "process lost: executor bgsrv-ub retired this terminal's environment: \
+             teardown unverified"
+        );
     }
 
     /// What the executor's fresh answer to a fenced renewal does with a
@@ -10759,6 +10795,30 @@ mod terminal_finalize_tests {
                 None
             );
         }
+
+        // A retirement is confirmed by the refusal a retired residency gives a
+        // renewal, and survives the husk being swept.
+        let retired = ProcessLoss::EnvironmentRetired {
+            executor: "bgsrv-ub".into(),
+            diagnostic: "teardown unverified".into(),
+        };
+        for kind in [
+            ResidencyFailureKind::InvalidState,
+            ResidencyFailureKind::NotFound,
+        ] {
+            assert_eq!(
+                confirm_suspected_loss(&terminal, &retired, &failed(kind)),
+                Some(retired.clone())
+            );
+        }
+        assert_eq!(
+            confirm_suspected_loss(
+                &terminal,
+                &retired,
+                &failed(ResidencyFailureKind::Unavailable)
+            ),
+            None
+        );
     }
 
     /// An unprobeable absence needs two snapshots from every connected

@@ -1697,6 +1697,7 @@ mod tests {
             preparation_fingerprint: None,
             residency: holder.map(|holder| cairn_common::executor_protocol::CellResidency {
                 shared_memory_acquisitions: Vec::new(),
+                retirement: None,
                 holder,
                 repository: RepositoryLocator::ManagedObjects {
                     project_id: project_id.into(),

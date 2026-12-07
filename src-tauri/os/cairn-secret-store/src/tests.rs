@@ -55,6 +55,22 @@ fn plaintext(store: &SealedFileStore, slot: &SecretRef) -> Result<Option<String>
         .map(|unsealed| unsealed.value.field("value").unwrap().to_string()))
 }
 
+/// Overwrite the store file in place, as an outside editor would, and move
+/// its mtime strictly past the previous one. On a coarse-timestamp
+/// filesystem a same-length in-place write within one clock tick keeps the
+/// store's cache stamp (inode, length, mtime), so the store would rightly
+/// serve its cached copy and the edit would go unseen.
+fn edit_store_file(path: &std::path::Path, contents: &str) {
+    let before = std::fs::metadata(path).unwrap().modified().unwrap();
+    std::fs::write(path, contents).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(before + Duration::from_secs(1))
+        .unwrap();
+}
+
 fn until(mut condition: impl FnMut() -> bool) {
     let deadline = Instant::now() + BOUND;
     while !condition() {
@@ -164,7 +180,7 @@ fn any_metadata_edit_fails_the_manifest_and_is_never_read_as_empty() {
         .unwrap();
     let path = store.path();
     let text = std::fs::read_to_string(&path).unwrap();
-    std::fs::write(&path, text.replace("Linear API key", "Linear API kez")).unwrap();
+    edit_store_file(&path, &text.replace("Linear API key", "Linear API kez"));
 
     let error = store.lookup(&locator("linear", "KEY")).unwrap_err();
     assert!(error.reason().contains("manifest"), "{error}");
@@ -176,7 +192,7 @@ fn any_metadata_edit_fails_the_manifest_and_is_never_read_as_empty() {
         Err(StoreError::Unavailable(_))
     ));
 
-    std::fs::write(&path, text).unwrap();
+    edit_store_file(&path, &text);
     store.lookup(&locator("linear", "KEY")).unwrap();
     assert!(store.health().unwrap().released_at.is_some());
 }
@@ -188,19 +204,17 @@ fn an_unknown_format_or_version_refuses() {
     let path = store.path();
     let text = std::fs::read_to_string(&path).unwrap();
 
-    std::fs::write(
+    edit_store_file(
         &path,
-        text.replace("version: 1", "version: 2\nnewField: true"),
-    )
-    .unwrap();
+        &text.replace("version: 1", "version: 2\nnewField: true"),
+    );
     let newer = store.lookup(&locator("a", "b")).unwrap_err();
     assert!(newer.reason().contains("version 2"), "{newer}");
 
-    std::fs::write(
+    edit_store_file(
         &path,
-        text.replace("cairn-secret-store\n", "something-else\n"),
-    )
-    .unwrap();
+        &text.replace("cairn-secret-store\n", "something-else\n"),
+    );
     let foreign = store.lookup(&locator("a", "b")).unwrap_err();
     assert!(
         foreign.reason().contains("not a secret store file"),

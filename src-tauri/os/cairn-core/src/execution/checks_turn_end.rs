@@ -4681,6 +4681,7 @@ mod tests {
             preparation_fingerprint: None,
             residency: Some(CellResidency {
                 shared_memory_acquisitions: Vec::new(),
+                retirement: None,
                 holder,
                 repository: RepositoryLocator::ColocatedPath {
                     project_id: "p".into(),
