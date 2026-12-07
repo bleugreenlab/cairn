@@ -20,7 +20,7 @@ use cairn_common::read::{
 use cairn_core::internal::resource_support::sql_rows::{
     coerce_for_column, count_sql, describe_filters, equality_sql, has_no_affinity, load_shape,
     match_values, no_column, no_table, parse_filters, pk_segment, run_count, sql_param, where_sql,
-    Column, Filter, PayloadUse, TableShape, COLUMN_MAPPED, WHERE_FORMS,
+    Column, Filter, PayloadUse, TableShape, COLUMN_MAPPED, COLUMN_REASSIGNED, WHERE_FORMS,
 };
 use cairn_db::turso::Value;
 use cairn_uri::{
@@ -341,9 +341,10 @@ pub(crate) fn select_row_sql(
 ///
 /// A key the table does not have is written to the one column it can mean
 /// ([`TableShape::mapped_column`]) and the mapping recorded in `adjustments`
-/// at `location`; a key that could mean none or several is refused, as is a
-/// payload whose keys name one column twice. A headline line too long for the
-/// table is shortened ([`fit_headline_line`]).
+/// at `location`. A key that could mean none or several is refused. Two keys
+/// landing on one column are settled by [`settle_contested_columns`] or
+/// refused. A headline line too long for the table is shortened
+/// ([`fit_headline_line`]).
 pub(crate) fn payload_columns(
     shape: &TableShape,
     payload: &serde_json::Map<String, serde_json::Value>,
@@ -351,32 +352,48 @@ pub(crate) fn payload_columns(
     location: &str,
     adjustments: &mut Vec<Adjustment>,
 ) -> Result<Vec<(String, Value)>, String> {
-    let mut columns: Vec<(String, Value)> = Vec::with_capacity(payload.len());
-    let mut mapped = Vec::new();
-    let mut named_by: Vec<(&str, &str)> = Vec::new();
+    let mut resolved = Vec::with_capacity(payload.len());
     for (key, value) in payload {
-        let column = match shape.column(key) {
-            Some(column) => column,
+        let (column, reach) = match shape.column(key) {
+            Some(column) => (column, KeyReach::Exact),
             None => {
                 let column = shape
                     .mapped_column(key)
                     .ok_or_else(|| no_column(shape, key))?;
-                mapped.push(Adjustment::new(
-                    location,
-                    format!("`{key}`"),
-                    format!("column `{}`", column.name),
-                    COLUMN_MAPPED,
-                ));
-                column
+                (column, KeyReach::of(shape, key, column))
             }
         };
-        if let Some((_, first)) = named_by.iter().find(|(name, _)| *name == column.name) {
-            return Err(format!(
-                "payload keys `{first}` and `{key}` both name `{}`.`{}`; keep one",
-                shape.table, column.name
+        resolved.push(ResolvedKey {
+            key,
+            value,
+            column,
+            reach,
+        });
+    }
+    settle_contested_columns(shape, &mut resolved, use_)?;
+
+    let mut columns: Vec<(String, Value)> = Vec::with_capacity(resolved.len());
+    let mut mapped = Vec::new();
+    for ResolvedKey {
+        key,
+        value,
+        column,
+        reach,
+    } in resolved
+    {
+        let reason = match reach {
+            KeyReach::Exact => None,
+            KeyReach::Named | KeyReach::Spelling => Some(COLUMN_MAPPED),
+            KeyReach::Reassigned => Some(COLUMN_REASSIGNED),
+        };
+        if let Some(reason) = reason {
+            mapped.push(Adjustment::new(
+                location,
+                format!("`{key}`"),
+                format!("column `{}`", column.name),
+                reason,
             ));
         }
-        named_by.push((column.name.as_str(), key.as_str()));
         if use_ == PayloadUse::Update
             && shape.primary_key().is_some_and(|pk| pk.name == column.name)
         {
@@ -392,6 +409,182 @@ pub(crate) fn payload_columns(
     adjustments.extend(mapped);
     fit_headline_line(shape, &mut columns, location, adjustments);
     Ok(columns)
+}
+
+/// How a payload key reached its column, weakest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum KeyReach {
+    /// Within two edits of the column's name: a guess from spelling alone, so
+    /// `link` reaches `line`.
+    Spelling,
+    /// A starter table's alias for the column, or a key that contains the
+    /// column's name or is contained in it (`headline` and `line`): the key
+    /// says the column's word, not merely something spelled like it.
+    Named,
+    /// Given up a contested column to a closer key and moved to the one
+    /// required column the row lacked.
+    Reassigned,
+    /// The column's own name.
+    Exact,
+}
+
+impl KeyReach {
+    /// The reach of `key`, which the table does not have, to `column`, the
+    /// one column [`TableShape::mapped_column`] says it can mean.
+    fn of(shape: &TableShape, key: &str, column: &Column) -> Self {
+        let key = cairn_common::adjustment::fold(key);
+        let name = cairn_common::adjustment::fold(&column.name);
+        let aliased = shape
+            .aliased_column(&key)
+            .is_some_and(|aliased| aliased.name == column.name);
+        let contains = !key.is_empty() && (key.contains(&name) || name.contains(&key));
+        if aliased || contains {
+            Self::Named
+        } else {
+            Self::Spelling
+        }
+    }
+}
+
+struct ResolvedKey<'p, 's> {
+    key: &'p str,
+    value: &'p serde_json::Value,
+    column: &'s Column,
+    reach: KeyReach,
+}
+
+/// The columns an insert must name that no resolved key names yet, in
+/// declared order.
+fn unfilled_required<'s>(
+    shape: &'s TableShape,
+    resolved: &[ResolvedKey<'_, 's>],
+) -> Vec<&'s Column> {
+    shape
+        .columns
+        .iter()
+        .filter(|column| {
+            shape.required_for_insert(column)
+                && !resolved.iter().any(|key| key.column.name == column.name)
+        })
+        .collect()
+}
+
+/// Two keys that resolved to one column. On an insert where both keys were
+/// mapped (neither spells the column), one reaches it more closely
+/// ([`KeyReach`]), and exactly one required column is still unfilled, the
+/// closer key keeps the contested column and the other takes the unfilled
+/// one when its value fits there. Anything else is refused, naming the
+/// table's columns so the writer can name the one meant.
+fn settle_contested_columns<'s>(
+    shape: &'s TableShape,
+    resolved: &mut [ResolvedKey<'_, 's>],
+    use_: PayloadUse,
+) -> Result<(), String> {
+    // Each reassignment fills a column no key named, so it never creates a
+    // new contest and the loop ends.
+    loop {
+        let contest = resolved.iter().enumerate().find_map(|(later, key)| {
+            resolved[..later]
+                .iter()
+                .position(|earlier| earlier.column.name == key.column.name)
+                .map(|earlier| (earlier, later))
+        });
+        let Some((first, second)) = contest else {
+            return Ok(());
+        };
+        let unfilled = match use_ {
+            PayloadUse::Insert => unfilled_required(shape, resolved),
+            PayloadUse::Update => Vec::new(),
+        };
+        let (a, b) = (&resolved[first], &resolved[second]);
+        let weaker = match (a.reach, b.reach) {
+            (KeyReach::Named, KeyReach::Spelling) => Some(second),
+            (KeyReach::Spelling, KeyReach::Named) => Some(first),
+            _ => None,
+        };
+        let target = match (weaker, unfilled.as_slice()) {
+            (Some(weaker), [only])
+                if use_ == PayloadUse::Insert
+                    && value_fits(shape, only, resolved[weaker].value) =>
+            {
+                Some((weaker, *only))
+            }
+            _ => None,
+        };
+        let Some((weaker, column)) = target else {
+            return Err(contest_refusal(
+                shape, a.key, b.key, a.column, &unfilled, use_,
+            ));
+        };
+        resolved[weaker].column = column;
+        resolved[weaker].reach = KeyReach::Reassigned;
+    }
+}
+
+/// The refusal for two keys naming one column: every column with its required
+/// mark, which required ones are still unfilled, and what to name.
+fn contest_refusal(
+    shape: &TableShape,
+    first: &str,
+    second: &str,
+    contested: &Column,
+    unfilled: &[&Column],
+    use_: PayloadUse,
+) -> String {
+    let listed: Vec<String> = shape
+        .columns
+        .iter()
+        .map(|column| {
+            let required = use_ == PayloadUse::Insert && shape.required_for_insert(column);
+            let open = unfilled.iter().any(|open| open.name == column.name);
+            match (required, open) {
+                (true, true) => format!("`{}` (required, unfilled)", column.name),
+                (true, false) => format!("`{}` (required)", column.name),
+                _ => format!("`{}`", column.name),
+            }
+        })
+        .collect();
+    let advice = if unfilled.is_empty() {
+        "Keep one, or name the column each key means.".to_string()
+    } else {
+        let names: Vec<String> = unfilled
+            .iter()
+            .map(|column| format!("`{}`", column.name))
+            .collect();
+        format!("Name {} explicitly.", names.join(" and "))
+    };
+    format!(
+        "payload keys `{first}` and `{second}` both resolve to `{}`; `{}`'s columns are {}. {advice}",
+        contested.name,
+        shape.table,
+        listed.join(", ")
+    )
+}
+
+/// Whether `value` can fill `column` as written: not null, JSON a JSON column
+/// admits, text for a TEXT column, and a number (or text spelling one) for a
+/// numeric column. A column without affinity stores whatever it is given.
+fn value_fits(shape: &TableShape, column: &Column, value: &serde_json::Value) -> bool {
+    if value.is_null() {
+        return false;
+    }
+    if column.json.is_some() {
+        return check_json_value(shape, column, value).is_ok();
+    }
+    if has_no_affinity(&column.decl_type) {
+        return true;
+    }
+    if has_text_affinity(&column.decl_type) {
+        return value.is_string();
+    }
+    let integer_only = column.decl_type.to_ascii_uppercase().contains("INT");
+    match value {
+        serde_json::Value::Bool(_) => true,
+        serde_json::Value::Number(number) => !integer_only || number.is_i64() || number.is_u64(),
+        serde_json::Value::String(text) if integer_only => text.trim().parse::<i64>().is_ok(),
+        serde_json::Value::String(text) => text.trim().parse::<f64>().is_ok_and(f64::is_finite),
+        _ => false,
+    }
 }
 
 /// The payload keys of an in-place text edit. In an edit they are operations,
@@ -2017,6 +2210,123 @@ mod tests {
         .unwrap_err();
         // An alias applies only to the table it belongs to.
         assert!(attempts().mapped_column("body").is_none());
+    }
+
+    /// The starter `headlines` table's shape: `line` and `ref` required, the
+    /// timestamps defaulted.
+    fn headlines() -> TableShape {
+        TableShape {
+            table: "headlines".to_string(),
+            columns: vec![
+                column("id", "INTEGER", false, None, 1),
+                column("ts", "TEXT", true, Some("now"), 0),
+                column("line", "TEXT", true, None, 0),
+                column("ref", "TEXT", true, None, 0),
+                column("until", "TEXT", true, Some("later"), 0),
+            ],
+        }
+    }
+
+    #[test]
+    fn two_keys_on_one_column_settle_on_the_one_unfilled_required_column() {
+        let payload = |value: serde_json::Value| value.as_object().unwrap().clone();
+        let mut adjusted = Vec::new();
+        let columns = payload_columns(
+            &headlines(),
+            &payload(serde_json::json!({"headline": "Shipped it", "link": "cairn://p/cairn/8484"})),
+            PayloadUse::Insert,
+            "payload",
+            &mut adjusted,
+        )
+        .unwrap();
+        assert!(columns.contains(&("line".to_string(), Value::Text("Shipped it".into()))));
+        assert!(columns.contains(&(
+            "ref".to_string(),
+            Value::Text("cairn://p/cairn/8484".into())
+        )));
+        let reported: Vec<String> = adjusted.iter().map(ToString::to_string).collect();
+        assert_eq!(reported.len(), 2, "{reported:?}");
+        assert!(reported
+            .iter()
+            .any(|line| line.contains("`headline` \u{2192} column `line`")));
+        assert!(reported
+            .iter()
+            .any(|line| line.contains("`link` \u{2192} column `ref`")));
+
+        // A value that cannot fill the unfilled column is not moved there.
+        let error = payload_columns(
+            &headlines(),
+            &payload(serde_json::json!({"headline": "Shipped it", "link": 7})),
+            PayloadUse::Insert,
+            "payload",
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert!(error.contains("`ref` (required, unfilled)"), "{error}");
+    }
+
+    #[test]
+    fn two_keys_on_one_column_with_two_unfilled_required_columns_are_refused_by_column() {
+        let shape = TableShape {
+            table: "headlines".to_string(),
+            columns: vec![
+                column("id", "INTEGER", false, None, 1),
+                column("line", "TEXT", true, None, 0),
+                column("ref", "TEXT", true, None, 0),
+                column("kind", "TEXT", true, None, 0),
+                column("until", "TEXT", false, None, 0),
+            ],
+        };
+        let error = payload_columns(
+            &shape,
+            &serde_json::json!({"headline": "Shipped it", "link": "cairn://p/cairn/8484"})
+                .as_object()
+                .unwrap()
+                .clone(),
+            PayloadUse::Insert,
+            "payload",
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "payload keys `headline` and `link` both resolve to `line`; `headlines`'s columns are \
+             `id`, `line` (required), `ref` (required, unfilled), `kind` (required, unfilled), `until`. \
+             Name `ref` and `kind` explicitly."
+        );
+    }
+
+    #[test]
+    fn exact_and_single_mapped_keys_are_unchanged_by_contest_settling() {
+        let payload = |value: serde_json::Value| value.as_object().unwrap().clone();
+        let mut adjusted = Vec::new();
+        let columns = payload_columns(
+            &headlines(),
+            &payload(serde_json::json!({"line": "Shipped it", "ref": "cairn://p/cairn/1"})),
+            PayloadUse::Insert,
+            "payload",
+            &mut adjusted,
+        )
+        .unwrap();
+        assert_eq!(columns.len(), 2);
+        assert!(adjusted.is_empty(), "{adjusted:?}");
+
+        // One mapped key keeps today's mapping and never moves to `ref`, even
+        // though `ref` is required and unfilled.
+        let mut adjusted = Vec::new();
+        let columns = payload_columns(
+            &headlines(),
+            &payload(serde_json::json!({"link": "cairn://p/cairn/1"})),
+            PayloadUse::Insert,
+            "payload",
+            &mut adjusted,
+        )
+        .unwrap();
+        assert_eq!(
+            columns,
+            vec![("line".to_string(), Value::Text("cairn://p/cairn/1".into()))]
+        );
+        assert_eq!(adjusted.len(), 1);
     }
 
     #[test]

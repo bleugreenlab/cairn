@@ -280,17 +280,22 @@ impl TableShape {
     /// starter table's fixed alias (`body` for `journal.note`), or the one
     /// column within two edits of it. `None` when it could mean none or several.
     pub fn mapped_column(&self, name: &str) -> Option<&Column> {
+        self.aliased_column(name).or_else(|| {
+            let names: Vec<&str> = self.columns.iter().map(|c| c.name.as_str()).collect();
+            unique_nearest(name, &names).and_then(|meant| self.column(meant))
+        })
+    }
+
+    /// The column a thread starter table's fixed alias names (`body` for
+    /// `journal.note`), when `name` is one and the table has that column.
+    pub fn aliased_column(&self, name: &str) -> Option<&Column> {
         let folded = cairn_common::adjustment::fold(name);
-        let aliased = STARTER_COLUMN_ALIASES
+        STARTER_COLUMN_ALIASES
             .iter()
             .find(|(table, aliases, _)| {
                 self.table.eq_ignore_ascii_case(table) && aliases.contains(&folded.as_str())
             })
-            .and_then(|(_, _, column)| self.column(column));
-        aliased.or_else(|| {
-            let names: Vec<&str> = self.columns.iter().map(|c| c.name.as_str()).collect();
-            unique_nearest(name, &names).and_then(|meant| self.column(meant))
-        })
+            .and_then(|(_, _, column)| self.column(column))
     }
 
     /// `id, problem, created_at` — for refusals that name the table's columns.
@@ -453,6 +458,12 @@ pub const STARTER_COLUMN_ALIASES: &[(&str, &[&str], &str)] = &[
 /// Why a payload key was written to a column of another name.
 pub const COLUMN_MAPPED: &str =
     "the table has no column of that name, and this is the one column it can mean";
+
+/// Why a payload key was written to a required column it does not spell: it
+/// contested another column with a closer key, and this was the one required
+/// column the row still lacked.
+pub const COLUMN_REASSIGNED: &str =
+    "two keys resolved to one column; the closer match kept it, and this key fills the one required column no key named";
 
 pub fn no_column(shape: &TableShape, name: &str) -> String {
     let names: Vec<&str> = shape.columns.iter().map(|c| c.name.as_str()).collect();
