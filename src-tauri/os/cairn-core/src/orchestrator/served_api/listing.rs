@@ -1,30 +1,40 @@
 //! The served API's `GET /v1/models`, in OpenRouter's shape.
 //!
 //! Every model is listed once, under its real name (tenet 1336), with no alias
-//! entries. Pure: what Cairn's deployments serve, the catalog, and what the
-//! client may use are handed in.
+//! entries. Pure: what Cairn's deployments serve, how placement finds them in
+//! use, the catalog, and what the client may use are handed in.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use cairn_inference::served::{self, ServedModel};
+use cairn_inference::DeploymentId;
 use cairn_models::interface::Catalog;
 use cairn_models::types::catalog::{Modalities, Modality};
 use serde_json::{json, Value};
 
 use super::{relays_to, LOCAL_PROVIDER};
+use crate::fleet::models::DeploymentUse;
 
 /// The listing one client sees. Every entry carries
 /// `architecture.{input_modalities, output_modalities}`.
 ///
 /// 1. Each model Cairn's deployments run, loaded or not (asking loads one),
 ///    under the name of the model its engine loads, with its context clamped
-///    to the engine's measured KV cache.
+///    to the engine's measured KV cache. Each says whether it is `loaded`,
+///    when any of its deployments is per `used`, and its `last_used_at` in
+///    unix seconds, the latest of its deployments' (null when none has one).
 /// 2. The models of each remote provider the client may use, under the
 ///    provider's ids, except one a local deployment runs: a request for it
-///    goes local, so listing it as the provider's would say otherwise.
+///    goes local, so listing it as the provider's would say otherwise. These
+///    carry neither field.
 ///
 /// An id is listed once; the first entry for it wins.
-pub fn compose(served: &[ServedModel], catalog: &Catalog, may_use: impl Fn(&str) -> bool) -> Value {
+pub fn compose(
+    served: &[ServedModel],
+    used: &BTreeMap<DeploymentId, DeploymentUse>,
+    catalog: &Catalog,
+    may_use: impl Fn(&str) -> bool,
+) -> Value {
     let mut entries: Vec<Value> = Vec::new();
     let mut listed: BTreeSet<String> = BTreeSet::new();
     let mut push = |entry: Value, entries: &mut Vec<Value>| {
@@ -34,10 +44,15 @@ pub fn compose(served: &[ServedModel], catalog: &Catalog, may_use: impl Fn(&str)
         }
     };
 
+    // `served::listing` renders one entry per model, in order.
     let local = served::listing(served);
-    for mut entry in local["data"].as_array().cloned().unwrap_or_default() {
+    let rendered = local["data"].as_array().cloned().unwrap_or_default();
+    for (model, mut entry) in served.iter().zip(rendered) {
         if let Some(object) = entry.as_object_mut() {
             object.remove("root");
+            let (loaded, last_used_at) = in_use(model, used);
+            object.insert("loaded".into(), json!(loaded));
+            object.insert("last_used_at".into(), json!(last_used_at));
         }
         push(entry, &mut entries);
     }
@@ -80,6 +95,23 @@ pub fn compose(served: &[ServedModel], catalog: &Catalog, may_use: impl Fn(&str)
     }
 
     json!({ "object": "list", "data": entries })
+}
+
+/// Whether any of `model`'s deployments is loaded, and the latest any was
+/// used, in unix seconds.
+fn in_use(
+    model: &ServedModel,
+    used: &BTreeMap<DeploymentId, DeploymentUse>,
+) -> (bool, Option<i64>) {
+    let uses = || {
+        model
+            .deployments
+            .iter()
+            .filter_map(|deployment| used.get(&deployment.deployment))
+    };
+    let loaded = uses().any(|usage| usage.loaded);
+    let last_ms = uses().filter_map(|usage| usage.last_used_at).max();
+    (loaded, last_ms.map(|ms| ms.div_euclid(1_000)))
 }
 
 fn text_to_text() -> Modalities {
@@ -187,9 +219,23 @@ machines: []
             .unwrap_or_else(|| panic!("{id} is not listed"))
     }
 
+    const DSV4: &str = "deepseek-ai/DeepSeek-V4-Flash-Vision-Exp";
+    const EMBED: &str = "qwen/qwen3-embedding-4b";
+
+    fn unused() -> BTreeMap<DeploymentId, DeploymentUse> {
+        BTreeMap::new()
+    }
+
+    fn usage(loaded: bool, last_used_at: Option<i64>) -> DeploymentUse {
+        DeploymentUse {
+            loaded,
+            last_used_at,
+        }
+    }
+
     #[test]
     fn a_local_only_client_sees_each_local_model_once_by_its_real_name() {
-        let listing = compose(&lab_served(), &openrouter(), |_| false);
+        let listing = compose(&lab_served(), &unused(), &openrouter(), |_| false);
         assert_eq!(
             ids(&listing),
             [
@@ -219,7 +265,9 @@ machines: []
 
     #[test]
     fn remote_models_are_listed_only_for_a_client_that_may_use_them() {
-        let granted = compose(&lab_served(), &openrouter(), |key| key == "openrouter");
+        let granted = compose(&lab_served(), &unused(), &openrouter(), |key| {
+            key == "openrouter"
+        });
         let sonnet = entry(&granted, "anthropic/claude-sonnet-4.5");
         assert_eq!(sonnet["owned_by"], "openrouter");
         assert_eq!(sonnet["context_length"], 200_000);
@@ -229,7 +277,63 @@ machines: []
         );
         // A model the Sparks run is not listed as OpenRouter's.
         assert!(!ids(&granted).contains(&"deepseek/deepseek-v4-flash-vision-exp".to_string()));
-        let local = compose(&lab_served(), &openrouter(), |_| false);
+        let local = compose(&lab_served(), &unused(), &openrouter(), |_| false);
         assert!(!ids(&local).contains(&"anthropic/claude-sonnet-4.5".to_string()));
+    }
+
+    #[test]
+    fn each_local_model_says_whether_it_is_loaded_and_when_it_was_last_used() {
+        let used = BTreeMap::from([
+            (
+                DeploymentId::from("dsv4f-tp2"),
+                usage(true, Some(1_793_470_670_999)),
+            ),
+            (DeploymentId::from("qwen3-embed-4b"), usage(false, None)),
+        ]);
+        let listing = compose(&lab_served(), &used, &openrouter(), |key| {
+            key == "openrouter"
+        });
+        let dsv4 = entry(&listing, DSV4);
+        assert_eq!(dsv4["loaded"], true);
+        assert_eq!(dsv4["last_used_at"], 1_793_470_670);
+        let embed = entry(&listing, EMBED);
+        assert_eq!(embed["loaded"], false);
+        assert_eq!(embed["last_used_at"], Value::Null);
+        // A model placement has no record of is unloaded and unused.
+        let unknown = compose(&lab_served(), &unused(), &openrouter(), |_| false);
+        assert_eq!(entry(&unknown, DSV4)["loaded"], false);
+        assert!(entry(&unknown, DSV4)
+            .as_object()
+            .unwrap()
+            .contains_key("last_used_at"));
+        // A remote model's residency is not Cairn's to report.
+        let sonnet = entry(&listing, "anthropic/claude-sonnet-4.5");
+        assert!(sonnet.get("loaded").is_none(), "{sonnet}");
+        assert!(sonnet.get("last_used_at").is_none(), "{sonnet}");
+        for entry in listing["data"].as_array().unwrap() {
+            assert!(
+                entry["architecture"]["input_modalities"].is_array()
+                    && entry["architecture"]["output_modalities"].is_array(),
+                "{entry}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_model_deployed_twice_is_loaded_if_either_is_and_used_when_either_last_was() {
+        let mut served = lab_served();
+        let dsv4 = served.iter_mut().find(|model| model.id == DSV4).unwrap();
+        let mut second = dsv4.deployments[0].clone();
+        second.deployment = "dsv4f-tp2-b".into();
+        dsv4.deployments.push(second);
+        let used = BTreeMap::from([
+            (DeploymentId::from("dsv4f-tp2"), usage(false, Some(9_000))),
+            (DeploymentId::from("dsv4f-tp2-b"), usage(true, Some(4_000))),
+        ]);
+        let listing = compose(&served, &used, &openrouter(), |_| false);
+        assert_eq!(ids(&listing), [DSV4, EMBED]);
+        let dsv4 = entry(&listing, DSV4);
+        assert_eq!(dsv4["loaded"], true);
+        assert_eq!(dsv4["last_used_at"], 9);
     }
 }

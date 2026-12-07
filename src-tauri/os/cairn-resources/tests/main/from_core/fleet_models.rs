@@ -14,8 +14,9 @@ mod host {
     use super::pool;
     use cairn_core::internal::fleet::models::requests::RequestState;
     use cairn_core::internal::fleet::models::{
-        by_hand, pass, pin_inner, pin_with, preference_with, release_with, request_with,
-        status_with, store, unload_with, view_with, Host, ModelPlacement, PinTarget,
+        by_hand, deployment_use_with, pass, pin_inner, pin_with, preference_with, release_with,
+        request_with, status_with, store, unload_with, view_with, DeploymentUse, Host,
+        ModelPlacement, PinTarget,
     };
     use cairn_core::internal::fleet::pools::Pool;
     use cairn_core::internal::orchestrator::inference_control::testing::{
@@ -895,7 +896,10 @@ mod host {
     }
 
     /// A model left running is adopted on the first pass, a request for it is
-    /// ready at once, and nothing is started or stopped for it.
+    /// ready at once, and nothing is started or stopped for it. It reads as
+    /// loaded, and each answered request moves its last use, which is what the
+    /// served API's `/v1/models` reports: a served-API request is one of these
+    /// requests (`inference_route::ask`).
     #[tokio::test]
     async fn a_running_model_is_adopted_and_answers_at_once() {
         let db = sparks_db("models-host-adopt").await;
@@ -921,6 +925,17 @@ mod host {
             .iter()
             .all(|(_, _, _, op)| matches!(op, DeploymentOperation::Probe { .. })));
         assert!(matches!(phase(&db, DSV4F).await, Phase::Healthy { .. }));
+        let used = |at| DeploymentUse {
+            loaded: true,
+            last_used_at: Some(at),
+        };
+        let uses = deployment_use_with(&db, &host).await.unwrap();
+        assert_eq!(uses[&DeploymentId::from(DSV4F)], used(1_000));
+        request_with(&db, &host, DSV4F, None, "agent-2", None, 5_000)
+            .await
+            .unwrap();
+        let uses = deployment_use_with(&db, &host).await.unwrap();
+        assert_eq!(uses[&DeploymentId::from(DSV4F)], used(5_000));
     }
 
     /// The fixture's profiles state no memory and only their description

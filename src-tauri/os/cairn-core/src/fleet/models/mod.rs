@@ -1780,6 +1780,55 @@ pub async fn healthy_since(orch: &Orchestrator, deployment: &DeploymentId) -> Op
         .and_then(|resident| resident.healthy_since)
 }
 
+/// How a deployment is in use now, as the served API's model listing reports
+/// it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeploymentUse {
+    /// Placement holds it resident and its engine is healthy: a request is
+    /// answered without a load.
+    pub loaded: bool,
+    /// The last request it answered ([`rules::last_requested`]), the same
+    /// clock its idle window runs from.
+    pub last_used_at: Option<Ms>,
+}
+
+pub async fn deployment_use(
+    orch: &Orchestrator,
+) -> Result<BTreeMap<DeploymentId, DeploymentUse>, String> {
+    deployment_use_with(&orch.db.local, orch.fleet.as_ref()).await
+}
+
+/// Every deployment that is loaded or was asked for in the last week. Reads
+/// the last pass's residents, the act side's phases and the stored requests;
+/// runs no pass.
+pub async fn deployment_use_with(
+    db: &LocalDb,
+    host: &dyn Host,
+) -> Result<BTreeMap<DeploymentId, DeploymentUse>, String> {
+    let phases = deployment_phases(db).await?;
+    let requests = store::load_requests(db).await?;
+    let residents: BTreeSet<DeploymentId> = host
+        .models()
+        .book
+        .lock()
+        .await
+        .state
+        .residents
+        .keys()
+        .cloned()
+        .collect();
+    let mut uses: BTreeMap<DeploymentId, DeploymentUse> = BTreeMap::new();
+    for id in residents {
+        if matches!(phases.get(&id), Some(Phase::Healthy { .. })) {
+            uses.entry(id).or_default().loaded = true;
+        }
+    }
+    for (id, at) in rules::last_requested(&requests) {
+        uses.entry(id).or_default().last_used_at = Some(at);
+    }
+    Ok(uses)
+}
+
 /// One resident, for the pages and the Inference page.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]

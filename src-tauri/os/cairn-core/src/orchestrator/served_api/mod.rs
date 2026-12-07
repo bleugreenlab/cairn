@@ -32,8 +32,8 @@ use cairn_models::interface::{ModelScope, Models};
 use crate::orchestrator::Orchestrator;
 use crate::storage::run_db_blocking;
 
-/// The `/v1/models` body `client` sees. Blocking: it measures deployments and
-/// reads the client's grants.
+/// The `/v1/models` body `client` sees. Blocking: it measures deployments,
+/// reads placement's residents and requests, and reads the client's grants.
 pub fn listing_blocking(
     orch: &Orchestrator,
     client: &ServedApiClient,
@@ -42,6 +42,11 @@ pub fn listing_blocking(
         .unwrap_or_else(|error| {
             log::warn!("served API: listing without local deployments: {error}");
             Vec::new()
+        });
+    let used =
+        run_db_blocking(|| crate::fleet::models::deployment_use(orch)).unwrap_or_else(|error| {
+            log::warn!("served API: listing without placement's residency: {error}");
+            Default::default()
         });
     let catalog = orch.catalog(&ModelScope::workspace())?;
     let db = orch.db.local.clone();
@@ -56,7 +61,7 @@ pub fn listing_blocking(
                 _ => None,
             })
             .collect();
-    Ok(listing::compose(&served, &catalog, |provider| {
+    Ok(listing::compose(&served, &used, &catalog, |provider| {
         granted.contains(provider)
     }))
 }

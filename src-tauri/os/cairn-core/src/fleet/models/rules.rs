@@ -755,6 +755,22 @@ impl Pass<'_> {
     }
 }
 
+/// When each deployment last answered a request: the clock its idle window
+/// runs from, and its last use as the served API lists it. Only an answered
+/// request counts; a waiting one holds its resident instead. Answered requests
+/// are kept a week ([`super::store::ANSWERED_KEPT_MS`]), so a deployment
+/// nothing asked for since has no entry.
+pub fn last_requested(requests: &[Request]) -> BTreeMap<DeploymentId, Ms> {
+    let mut last: BTreeMap<DeploymentId, Ms> = BTreeMap::new();
+    for request in requests {
+        if let RequestState::Ready { at } = request.state {
+            let entry = last.entry(request.deployment.clone()).or_default();
+            *entry = (*entry).max(at.max(request.at));
+        }
+    }
+    last
+}
+
 fn overlapping(
     residents: &BTreeMap<DeploymentId, Resident>,
     machines: &BTreeSet<String>,
@@ -1016,16 +1032,10 @@ pub fn plan(state: &State, input: Input<'_>) -> Plan {
     let mut pass = Pass {
         input,
         wanted: BTreeMap::new(),
-        demand: BTreeMap::new(),
+        demand: last_requested(input.requests),
     };
     for request in &waiting {
         *pass.wanted.entry(request.deployment.clone()).or_default() += 1;
-    }
-    for request in input.requests {
-        if let RequestState::Ready { at } = request.state {
-            let last = pass.demand.entry(request.deployment.clone()).or_default();
-            *last = (*last).max(at.max(request.at));
-        }
     }
 
     // Pins: a standing lease is acquired at once and displaces what it does
