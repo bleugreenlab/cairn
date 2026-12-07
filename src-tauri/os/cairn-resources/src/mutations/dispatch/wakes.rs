@@ -1001,6 +1001,7 @@ async fn resolve_measure(
         issue_uri.as_deref(),
         cairn_core::internal::orchestrator::wakes::current_boot(),
         &cairn_core::internal::orchestrator::wakes::StoreContainment::new(orch),
+        &measures::StoreMergePatch::new(orch),
     )
     .await
     .map_err(fail)?;

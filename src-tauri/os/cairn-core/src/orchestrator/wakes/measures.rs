@@ -12,9 +12,12 @@
 //!
 //! A change that adds a table or column merges before it is deployed, so its
 //! own measurement names schema the running build lacks. When that is the only
-//! reason the statement does not prepare, and the measure's `issue` is merged
-//! but not contained in the running build (the rebuild wake's store-ancestry
-//! test), the filing is accepted with its validation pending. The boot pass
+//! reason the statement does not prepare, the measure's `issue` is merged but
+//! not contained in the running build (the rebuild wake's store-ancestry
+//! test), and the issue's merge commit adds the missing name (a line its diff
+//! adds declares it), the filing is accepted with its validation pending. A
+//! missing name the merge does not add is a typo, refused now with the nearest
+//! existing names. The boot pass
 //! ([`validate_pending_measures`]) prepares it at the first boot whose build
 //! contains the issue: silently recorded `validated`, or `failed` with one wake
 //! to the thread so it can re-file long before the due time. A due time that
@@ -24,11 +27,14 @@ use super::rebuild::{current_boot, issue_merge_commit, Containment, RunnerBoot, 
 use crate::mcp::types::McpCallbackRequest;
 use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;
+use crate::resource_support::sql_schema::{quote_identifier, CATALOG_TABLE_PREDICATE};
 use crate::storage::{AdHocRead, DbError, LocalDb, RowExt};
+use cairn_common::adjustment::edit_distance;
 use cairn_common::query::QueryParam;
 use cairn_common::read::{NaturalUnit, ReadSegment, SegmentKind, SegmentMeta};
 use cairn_db::turso::params;
 use cairn_uri::CairnResource;
+use futures_util::future::BoxFuture;
 
 /// The furthest ahead a measurement may be filed.
 pub const MAX_MEASURE_DELAY_SECS: i64 = 180 * 24 * 60 * 60;
@@ -205,7 +211,42 @@ pub struct MeasureSqlError {
     pub message: String,
     /// The table or column the statement names but the schema lacks, when
     /// that is why it does not prepare; `None` for every other refusal.
-    pub missing: Option<String>,
+    pub missing: Option<MissingSchema>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchemaKind {
+    Table,
+    Column,
+}
+
+impl SchemaKind {
+    fn noun(self) -> &'static str {
+        match self {
+            Self::Table => "table",
+            Self::Column => "column",
+        }
+    }
+}
+
+/// A table or column a statement names but the schema lacks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingSchema {
+    pub kind: SchemaKind,
+    /// As the engine reports it, so a column may be qualified (`s.done_at`).
+    pub name: String,
+}
+
+impl MissingSchema {
+    /// The name without its qualifier: what a migration would declare.
+    pub fn bare(&self) -> &str {
+        self.name.rsplit('.').next().unwrap_or(&self.name)
+    }
+
+    /// A column's qualifier, a table name or an alias.
+    fn qualifier(&self) -> Option<&str> {
+        self.name.rsplit_once('.').map(|(qualifier, _)| qualifier)
+    }
 }
 
 impl std::fmt::Display for MeasureSqlError {
@@ -215,18 +256,24 @@ impl std::fmt::Display for MeasureSqlError {
 }
 
 /// The name in a prepare error's `no such column: X` or `no such table: X`.
-fn missing_schema_name(error: &str) -> Option<String> {
-    ["no such column: ", "no such table: "]
-        .iter()
-        .find_map(|marker| {
-            let at = error.find(marker)? + marker.len();
-            let name: String = error[at..]
-                .chars()
-                .take_while(|c| !c.is_whitespace() && !matches!(c, ',' | ';' | ')'))
-                .collect();
-            let name = name.trim_matches(|c| matches!(c, '"' | '\'' | '`'));
-            (!name.is_empty()).then(|| name.to_string())
+fn missing_schema(error: &str) -> Option<MissingSchema> {
+    [
+        ("no such column: ", SchemaKind::Column),
+        ("no such table: ", SchemaKind::Table),
+    ]
+    .into_iter()
+    .find_map(|(marker, kind)| {
+        let at = error.find(marker)? + marker.len();
+        let name: String = error[at..]
+            .chars()
+            .take_while(|c| !c.is_whitespace() && !matches!(c, ',' | ';' | ')'))
+            .collect();
+        let name = name.trim_matches(|c| matches!(c, '"' | '\'' | '`'));
+        (!name.is_empty()).then(|| MissingSchema {
+            kind,
+            name: name.to_string(),
         })
+    })
 }
 
 /// Refuse now what would fail at the due time: the read-only policy
@@ -265,7 +312,7 @@ pub async fn validate_measure_sql(
         .map_err(|error| {
             let message = format!("SQL does not prepare against cairn://db: {error}");
             MeasureSqlError {
-                missing: missing_schema_name(&message),
+                missing: missing_schema(&message),
                 message,
             }
         })
@@ -287,8 +334,12 @@ fn issue_label(issue_uri: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IssueDeployment {
     Deployed,
-    /// Merged, and the running build does not contain the merge commit.
-    Undeployed,
+    /// Merged as `merge` in `project`'s store, and the running build does not
+    /// contain that commit.
+    Undeployed {
+        project: String,
+        merge: String,
+    },
     /// Neither can be established; why.
     Unknown(String),
 }
@@ -320,7 +371,7 @@ pub async fn issue_deployment(
     Ok(
         match containment.contains(&project, &merge, boot_commit).await {
             Ok(true) => IssueDeployment::Deployed,
-            Ok(false) => IssueDeployment::Undeployed,
+            Ok(false) => IssueDeployment::Undeployed { project, merge },
             Err(error) => IssueDeployment::Unknown(format!(
                 "the store could not answer whether the running build contains {label}'s merge ({error})"
             )),
@@ -333,24 +384,77 @@ pub async fn issue_deployment(
 pub struct DeferredValidation {
     pub missing: String,
     pub issue_uri: String,
+    /// The file the issue's merge adds the missing name in.
+    pub added_in: String,
 }
 
 impl DeferredValidation {
     pub fn describe(&self) -> String {
         let label = issue_label(&self.issue_uri);
         format!(
-            "Its query names `{}`, which the running build lacks because it predates {label}'s merge, so the query is validated at the first boot whose build contains {label}.",
-            self.missing
+            "Its query names `{}`, which the running build lacks because it predates {label}'s merge; that merge adds it in `{}`, so the query is validated at the first boot whose build contains {label}.",
+            self.missing, self.added_in
         )
     }
 }
 
 const DEFER_HINT: &str = "naming in issue the merged issue that adds it lets the measure be accepted while the running build predates that merge, validated at the first boot whose build contains it";
 
+/// The change a merge commit made, as a unified patch against its first
+/// parent. Production reads the project's object database
+/// ([`StoreMergePatch`], the patch `vcs/diff?commit=` renders); a test
+/// answers with a fixed patch.
+pub trait MergePatch: Send + Sync {
+    fn patch<'a>(
+        &'a self,
+        project: &'a str,
+        commit: &'a str,
+    ) -> BoxFuture<'a, Result<String, String>>;
+}
+
+pub struct StoreMergePatch<'a> {
+    orch: &'a Orchestrator,
+}
+
+impl<'a> StoreMergePatch<'a> {
+    pub fn new(orch: &'a Orchestrator) -> Self {
+        Self { orch }
+    }
+}
+
+impl MergePatch for StoreMergePatch<'_> {
+    fn patch<'a>(
+        &'a self,
+        project: &'a str,
+        commit: &'a str,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            let db = self.orch.db.for_project(project).await;
+            let project_id =
+                crate::mcp::handlers::run_context::project_id_by_key(&db, project).await?;
+            let objects = crate::mcp::handlers::branch::resolve_for_project_read(
+                self.orch,
+                &project_id,
+                "main",
+            )
+            .await?
+            .object_repository_path;
+            let commit = commit.to_string();
+            tokio::task::spawn_blocking(move || {
+                let store = cairn_codec::objects::ObjectStore::new(&objects, None)?;
+                cairn_codec::diff::render_commit_diff(&store, &commit)
+            })
+            .await
+            .map_err(|error| format!("rendering the merge's diff failed: {error}"))?
+        })
+    }
+}
+
 /// Validate a filing's statement: `Ok(None)` when it prepares,
 /// `Ok(Some(..))` when it is accepted with validation pending because the
-/// one thing it lacks is schema its undeployed `issue` adds, and otherwise
-/// the refusal.
+/// one thing it lacks is schema its undeployed `issue`'s merge adds, and
+/// otherwise the refusal. The merge's diff is read only on that last path,
+/// once the issue is known merged and undeployed.
 pub async fn validate_measure_filing(
     orch: &Orchestrator,
     source: &str,
@@ -358,6 +462,7 @@ pub async fn validate_measure_filing(
     issue_uri: Option<&str>,
     boot: Option<&RunnerBoot>,
     containment: &dyn Containment,
+    merges: &dyn MergePatch,
 ) -> Result<Option<DeferredValidation>, String> {
     let error = match validate_measure_sql(orch, source, sql).await {
         Ok(()) => return Ok(None),
@@ -368,24 +473,250 @@ pub async fn validate_measure_filing(
     let Some(missing) = error.missing.clone() else {
         return Err(refused(String::new()));
     };
+    let name = &missing.name;
     let Some(issue) = issue_uri else {
         return Err(refused(format!(
-            ". If `{missing}` comes from a change that is merged but not yet deployed, {DEFER_HINT}"
+            ". If `{name}` comes from a change that is merged but not yet deployed, {DEFER_HINT}"
         )));
     };
     let label = issue_label(issue);
-    match issue_deployment(orch, issue, boot, containment).await? {
-        IssueDeployment::Undeployed => Ok(Some(DeferredValidation {
-            missing,
+    let (project, merge) = match issue_deployment(orch, issue, boot, containment).await? {
+        IssueDeployment::Undeployed { project, merge } => (project, merge),
+        IssueDeployment::Deployed => {
+            return Err(refused(format!(
+                ". The running build already contains {label}, so its schema is what the query runs against; if `{name}` comes from another change that is merged but not yet deployed, {DEFER_HINT}"
+            )))
+        }
+        IssueDeployment::Unknown(why) => {
+            return Err(refused(format!(
+                ". It cannot be accepted pending deployment of {label} because {why}; {DEFER_HINT}"
+            )))
+        }
+    };
+    let bare = missing.bare();
+    let patch = merges.patch(&project, &merge).await.map_err(|why| {
+        refused(format!(
+            ". {label} is merged and not yet deployed, but its merge could not be read from the store to confirm it adds `{bare}` ({why}), so the measure cannot be accepted pending that deployment; file it again once a build contains {label}"
+        ))
+    })?;
+    if let Some(added_in) = schema_added_in(&patch, &missing) {
+        return Ok(Some(DeferredValidation {
+            missing: missing.name.clone(),
             issue_uri: issue.to_string(),
-        })),
-        IssueDeployment::Deployed => Err(refused(format!(
-            ". The running build already contains {label}, so its schema is what the query runs against; if `{missing}` comes from another change that is merged but not yet deployed, {DEFER_HINT}"
-        ))),
-        IssueDeployment::Unknown(why) => Err(refused(format!(
-            ". It cannot be accepted pending deployment of {label} because {why}; {DEFER_HINT}"
-        ))),
+            added_in,
+        }));
     }
+    let nearest = nearest_existing(orch, sql, &missing).await;
+    Err(refused(format!(
+        ". {label} is merged and not yet deployed, but its merge does not add `{bare}`: no line its diff adds declares that {noun}, so the query would not prepare on a build containing {label} either.{nearest} The query is not rewritten, since a close name can still be the wrong one; correct it and file again.",
+        noun = missing.kind.noun(),
+    )))
+}
+
+/// The file in which `patch` adds `missing`: an added line that declares it
+/// (`CREATE TABLE`/`CREATE VIEW` for a table, `ADD [COLUMN]` for a column),
+/// anywhere; failing that, an added line of a migration that names it as a
+/// word, which covers a column declared in a new table's body. Names compare
+/// case-insensitively, as SQLite's do.
+fn schema_added_in(patch: &str, missing: &MissingSchema) -> Option<String> {
+    let name = missing.bare();
+    let mut mentioned = None;
+    for (path, line) in added_lines(patch) {
+        let words = identifiers(line);
+        if declares(&words, missing.kind, name) {
+            return Some(path.to_string());
+        }
+        if mentioned.is_none()
+            && path.contains("migrations/")
+            && words.iter().any(|word| word.eq_ignore_ascii_case(name))
+        {
+            mentioned = Some(path.to_string());
+        }
+    }
+    mentioned
+}
+
+/// Each line a unified patch adds, beside the path of the file it adds it to.
+fn added_lines(patch: &str) -> impl Iterator<Item = (&str, &str)> {
+    let mut path = "";
+    patch.lines().filter_map(move |line| {
+        if line.starts_with("diff --git ") {
+            path = "";
+            return None;
+        }
+        if let Some(target) = line.strip_prefix("+++ ") {
+            path = target.strip_prefix("b/").unwrap_or(target);
+            return None;
+        }
+        let added = line.strip_prefix('+')?;
+        (!path.is_empty()).then_some((path, added))
+    })
+}
+
+/// The SQL words of `text`: runs of letters, digits and underscores, so a
+/// quoted identifier reads as its bare name.
+fn identifiers(text: &str) -> Vec<&str> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
+/// Whether `words` declare `name`: `CREATE [TEMP] TABLE|VIEW [IF NOT EXISTS]
+/// name` for a table, `ADD [COLUMN] name` for a column.
+fn declares(words: &[&str], kind: SchemaKind, name: &str) -> bool {
+    let is = |at: usize, word: &str| {
+        words
+            .get(at)
+            .is_some_and(|found| found.eq_ignore_ascii_case(word))
+    };
+    (0..words.len()).any(|at| match kind {
+        SchemaKind::Table => {
+            (is(at, "table") || is(at, "view")) && (0..at).any(|before| is(before, "create")) && {
+                let guarded = is(at + 1, "if") && is(at + 2, "not") && is(at + 3, "exists");
+                is(if guarded { at + 4 } else { at + 1 }, name)
+            }
+        }
+        SchemaKind::Column => {
+            is(at, "add") && is(if is(at + 1, "column") { at + 2 } else { at + 1 }, name)
+        }
+    })
+}
+
+/// How many existing names a refusal offers.
+const NEAREST_SHOWN: usize = 3;
+
+/// The existing names a refused statement may have meant, as a sentence to
+/// append to the refusal; empty when the schema offers none or cannot be read.
+async fn nearest_existing(orch: &Orchestrator, sql: &str, missing: &MissingSchema) -> String {
+    match nearest_existing_names(orch, sql, missing).await {
+        Ok(sentence) => sentence,
+        Err(error) => {
+            log::debug!("no schema suggestion for `{}`: {error}", missing.name);
+            String::new()
+        }
+    }
+}
+
+async fn nearest_existing_names(
+    orch: &Orchestrator,
+    sql: &str,
+    missing: &MissingSchema,
+) -> Result<String, String> {
+    let db = &orch.db.local;
+    let relations: Vec<String> = db
+        .query_all(
+            format!(
+                "SELECT name FROM sqlite_schema \
+                 WHERE ({CATALOG_TABLE_PREDICATE}) OR type = 'view' ORDER BY name"
+            ),
+            (),
+            |row| row.text(0),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    let wanted = missing.bare();
+    let listed = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if missing.kind == SchemaKind::Table {
+        let near = nearest(
+            wanted,
+            relations.iter().map(|name| (name.as_str(), name.as_str())),
+        );
+        return Ok(if near.is_empty() {
+            String::new()
+        } else {
+            format!(" Nearest existing tables: {}.", listed(&near))
+        });
+    }
+    let referenced = referenced_relations(sql, missing.qualifier(), &relations);
+    let mut columns: Vec<(String, String)> = Vec::new();
+    for table in &referenced {
+        let names = db
+            .query_all(
+                format!("PRAGMA table_info({})", quote_identifier(table)),
+                (),
+                |row| row.text(1),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        columns.extend(names.into_iter().map(|column| (table.clone(), column)));
+    }
+    let labelled: Vec<(String, &str)> = columns
+        .iter()
+        .map(|(table, column)| (format!("{table}.{column}"), column.as_str()))
+        .collect();
+    let near = nearest(
+        wanted,
+        labelled
+            .iter()
+            .map(|(label, column)| (label.as_str(), *column)),
+    );
+    if !near.is_empty() {
+        return Ok(format!(" Nearest existing columns: {}.", listed(&near)));
+    }
+    Ok(referenced
+        .iter()
+        .map(|table| {
+            let names: Vec<&str> = columns
+                .iter()
+                .filter(|(owner, _)| owner == table)
+                .map(|(_, column)| column.as_str())
+                .collect();
+            format!(" `{table}` has columns {}.", names.join(", "))
+        })
+        .collect())
+}
+
+/// The existing tables and views a statement reads, to look a missing column
+/// up in: the one its qualifier names when that is a table, otherwise every
+/// one the statement names as a word (an alias names none, so the aliased
+/// table is found by its own name in the `FROM`).
+fn referenced_relations(sql: &str, qualifier: Option<&str>, relations: &[String]) -> Vec<String> {
+    if let Some(table) = qualifier.and_then(|qualifier| {
+        relations
+            .iter()
+            .find(|relation| relation.eq_ignore_ascii_case(qualifier))
+    }) {
+        return vec![table.clone()];
+    }
+    let words = identifiers(sql);
+    relations
+        .iter()
+        .filter(|relation| words.iter().any(|word| word.eq_ignore_ascii_case(relation)))
+        .cloned()
+        .collect()
+}
+
+/// The candidates `wanted` most plausibly misspells, nearest first: those
+/// sharing its words (`check_result_observations` for `check_observations`)
+/// ahead of those only a few edits away. Each candidate is `(shown,
+/// compared)`. These are offered, never applied: two can be plausible, and a
+/// measurement that runs on the wrong table is worse than a refusal.
+fn nearest<'a>(wanted: &str, candidates: impl Iterator<Item = (&'a str, &'a str)>) -> Vec<&'a str> {
+    let wanted = wanted.to_ascii_lowercase();
+    let words: Vec<&str> = wanted.split('_').filter(|word| word.len() >= 3).collect();
+    let mut close: Vec<(usize, usize, &'a str)> = candidates
+        .filter_map(|(shown, compared)| {
+            let compared = compared.to_ascii_lowercase();
+            let theirs: Vec<&str> = compared.split('_').collect();
+            let shared = words.iter().filter(|word| theirs.contains(word)).count();
+            let distance = edit_distance(&wanted, &compared);
+            let near = distance <= (wanted.len() / 4).max(2);
+            let kin = shared > 0 && shared * 2 >= words.len().max(2);
+            (near || kin).then_some((words.len() - shared, distance, shown))
+        })
+        .collect();
+    close.sort();
+    close
+        .into_iter()
+        .take(NEAREST_SHOWN)
+        .map(|(_, _, shown)| shown)
+        .collect()
 }
 
 /// The canonical issue `raw` names, refused unless it exists.
@@ -820,7 +1151,7 @@ pub async fn validate_pending_measures(
         };
         match issue_deployment(orch, issue, Some(boot), containment).await? {
             IssueDeployment::Deployed => {}
-            IssueDeployment::Undeployed => {
+            IssueDeployment::Undeployed { .. } => {
                 pass.waiting += 1;
                 continue;
             }
@@ -1202,12 +1533,18 @@ mod tests {
             }
         };
         assert_eq!(
-            missing("SELECT * FROM no_such_table").await.as_deref(),
-            Some("no_such_table")
+            missing("SELECT * FROM no_such_table").await,
+            Some(MissingSchema {
+                kind: SchemaKind::Table,
+                name: "no_such_table".to_string()
+            })
         );
         assert_eq!(
-            missing("SELECT s.done_at FROM samples s").await.as_deref(),
-            Some("s.done_at")
+            missing("SELECT s.done_at FROM samples s").await,
+            Some(MissingSchema {
+                kind: SchemaKind::Column,
+                name: "s.done_at".to_string()
+            })
         );
         assert_eq!(missing("SELECT label FROM samples WHERE").await, None);
         assert_eq!(missing("DELETE FROM samples").await, None);
@@ -1247,6 +1584,30 @@ mod tests {
         }
     }
 
+    /// What issue 7's merge changed: a migration adding `samples.done_at`.
+    const DONE_AT_PATCH: &str = "diff --git a/src-tauri/turso_migrations/0999_done_at.sql b/src-tauri/turso_migrations/0999_done_at.sql
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/src-tauri/turso_migrations/0999_done_at.sql
+@@ -0,0 +1 @@
++ALTER TABLE samples ADD COLUMN done_at INTEGER;
+";
+
+    /// Every merge's diff is `self.0`.
+    struct Patch(&'static str);
+
+    impl MergePatch for Patch {
+        fn patch<'a>(
+            &'a self,
+            _project: &'a str,
+            commit: &'a str,
+        ) -> BoxFuture<'a, Result<String, String>> {
+            assert_eq!(commit, MERGED, "only the issue's merge commit is read");
+            Box::pin(async move { Ok(self.0.to_string()) })
+        }
+    }
+
     fn boot(source_commit: &str) -> RunnerBoot {
         RunnerBoot {
             booted_at: 1_800_000_000,
@@ -1283,13 +1644,19 @@ mod tests {
             Some("cairn://p/p/7"),
             Some(&boot(OLDER)),
             &Graph,
+            &Patch(DONE_AT_PATCH),
         )
         .await
         .unwrap()
         .expect("accepted pending validation");
         assert_eq!(deferred.missing, "s.done_at");
         let reply = deferred.describe();
-        for expected in ["`s.done_at`", "predates p/7's merge", "first boot"] {
+        for expected in [
+            "`s.done_at`",
+            "predates p/7's merge",
+            "adds it in `src-tauri/turso_migrations/0999_done_at.sql`",
+            "first boot",
+        ] {
             assert!(reply.contains(expected), "{expected:?} in {reply}");
         }
         create_wake_measure(
@@ -1402,9 +1769,17 @@ mod tests {
         let refusal = |sql: &'static str, issue: Option<&'static str>, at: &'static str| {
             let orch = &orch;
             async move {
-                validate_measure_filing(orch, APP_DB_SOURCE, sql, issue, Some(&boot(at)), &Graph)
-                    .await
-                    .unwrap_err()
+                validate_measure_filing(
+                    orch,
+                    APP_DB_SOURCE,
+                    sql,
+                    issue,
+                    Some(&boot(at)),
+                    &Graph,
+                    &Patch(DONE_AT_PATCH),
+                )
+                .await
+                .unwrap_err()
             }
         };
         let hint = "naming in issue the merged issue that adds it";
@@ -1428,6 +1803,102 @@ mod tests {
             );
             assert!(!error.contains(hint), "{sql}: {error}");
         }
+    }
+
+    /// A missing name the merged, undeployed issue's diff does not add is a
+    /// typo: refused at filing with the nearest existing names, not accepted
+    /// pending a deployment that will not supply it.
+    #[tokio::test]
+    async fn a_name_the_merged_issue_does_not_add_is_refused_with_the_nearest_existing() {
+        // The migrated schema is the real one, so the table suggestion is
+        // ranked against every `check_*` table the application has.
+        let (orch, _) = merged_fixture("measure-not-added.db").await;
+        let refusal = |sql: &'static str| {
+            let orch = &orch;
+            async move {
+                validate_measure_filing(
+                    orch,
+                    APP_DB_SOURCE,
+                    sql,
+                    Some("cairn://p/p/7"),
+                    Some(&boot(OLDER)),
+                    &Graph,
+                    &Patch(DONE_AT_PATCH),
+                )
+                .await
+                .unwrap_err()
+            }
+        };
+        let not_rewritten = "The query is not rewritten";
+
+        let table = refusal("SELECT count(*) FROM check_observations o").await;
+        for expected in [
+            "no such table",
+            "p/7 is merged and not yet deployed",
+            "does not add `check_observations`",
+            "Nearest existing tables: `check_result_observations`",
+            not_rewritten,
+        ] {
+            assert!(table.contains(expected), "{expected:?} in {table}");
+        }
+
+        let column = refusal("SELECT s.labels FROM samples s").await;
+        for expected in [
+            "no such column",
+            "does not add `labels`",
+            "Nearest existing columns: `samples.label`",
+        ] {
+            assert!(column.contains(expected), "{expected:?} in {column}");
+        }
+
+        let unlike = refusal("SELECT s.zzz FROM samples s").await;
+        assert!(
+            unlike.contains("`samples` has columns id, label."),
+            "{unlike}"
+        );
+    }
+
+    #[test]
+    fn a_merge_adds_a_name_only_on_an_added_line_that_declares_it_or_a_migration_naming_it() {
+        let table = |name: &str| MissingSchema {
+            kind: SchemaKind::Table,
+            name: name.to_string(),
+        };
+        let column = |name: &str| MissingSchema {
+            kind: SchemaKind::Column,
+            name: name.to_string(),
+        };
+        let patch = "diff --git a/src/store.rs b/src/store.rs
+--- a/src/store.rs
++++ b/src/store.rs
+@@ -1,3 +1,3 @@
+-    conn.execute(\"CREATE TABLE gone(id)\")
+     // reads lane_notes
++    conn.execute(\"CREATE TABLE IF NOT EXISTS \\\"Lane_Runs\\\"(id INTEGER)\")
++    // writes lane_notes and lane_owner
+diff --git a/src-tauri/turso_migrations/1000_lanes.sql b/src-tauri/turso_migrations/1000_lanes.sql
+--- /dev/null
++++ b/src-tauri/turso_migrations/1000_lanes.sql
+@@ -0,0 +3 @@
++CREATE TABLE lane_notes (
++  lane_owner TEXT NOT NULL
++);
+";
+        let rust = Some("src/store.rs".to_string());
+        let migration = Some("src-tauri/turso_migrations/1000_lanes.sql".to_string());
+        assert_eq!(schema_added_in(patch, &table("lane_runs")), rust);
+        assert_eq!(schema_added_in(patch, &table("lane_notes")), migration);
+        assert_eq!(schema_added_in(patch, &column("l.lane_owner")), migration);
+        assert_eq!(
+            schema_added_in(patch, &table("gone")),
+            None,
+            "a removed line adds nothing"
+        );
+        assert_eq!(
+            schema_added_in(patch, &column("x.lane_status")),
+            None,
+            "a name no added line carries"
+        );
     }
 
     #[test]

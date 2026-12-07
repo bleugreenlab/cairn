@@ -228,7 +228,8 @@ fn collisions_in(map: &Map<String, Value>) -> Vec<(String, String)> {
         .collect()
 }
 
-fn edit_distance(left: &str, right: &str) -> usize {
+/// Levenshtein distance between `left` and `right`, by characters.
+pub fn edit_distance(left: &str, right: &str) -> usize {
     let right: Vec<char> = right.chars().collect();
     let mut previous: Vec<usize> = (0..=right.len()).collect();
     for (i, l) in left.chars().enumerate() {
