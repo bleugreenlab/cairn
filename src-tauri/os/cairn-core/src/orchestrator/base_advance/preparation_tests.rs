@@ -1075,6 +1075,7 @@ async fn conflict_episode_notifies_status_transitions_not_repeated_polls() {
         h.orch.config_dir.clone(),
         crate::resource_support::testing::port(),
     )
+    .fixture_compute_budgets()
     .jj_binary_path(&h.orch.jj_binary_path)
     .build();
     let notices = || {

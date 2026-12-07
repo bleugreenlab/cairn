@@ -332,6 +332,7 @@ mod pass {
             config_dir.clone(),
             crate::resource_support::testing::port(),
         )
+        .fixture_compute_budgets()
         .jj_binary_path(bin.clone())
         .build();
 

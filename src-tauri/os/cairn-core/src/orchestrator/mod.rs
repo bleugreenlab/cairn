@@ -199,7 +199,7 @@ pub struct OrchestratorBuilder {
     context_token_snapshots: Arc<RwLock<HashMap<String, ContextTokenState>>>,
     recent_turn_end_check_requests: Arc<Mutex<HashMap<String, HashMap<String, String>>>>,
     artifact_revision_quiet: std::time::Duration,
-    landing_preparation_budget: std::time::Duration,
+    automatic_compute_budget: std::time::Duration,
     boot_at: i64,
     startup_readiness: startup_readiness::StartupReadiness,
     library: crate::library::LibraryContext,
@@ -260,6 +260,11 @@ const NOT_CANCELLED: u8 = u8::MAX;
 fn runner_gone() -> String {
     "the runner is shutting down".to_string()
 }
+
+/// The automatic compute budget of a fixture that drives real jj, set by
+/// [`OrchestratorBuilder::fixture_compute_budgets`].
+#[cfg(any(test, feature = "test-utils"))]
+pub(crate) const FIXTURE_COMPUTE_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
 
 fn default_jj_binary_path() -> String {
     #[cfg(any(test, feature = "test-utils"))]
@@ -432,8 +437,7 @@ impl OrchestratorBuilder {
             context_token_snapshots: Arc::new(RwLock::new(HashMap::new())),
             recent_turn_end_check_requests,
             artifact_revision_quiet: crate::execution::artifact_revisions::DEFAULT_QUIET_PERIOD,
-            landing_preparation_budget:
-                crate::orchestrator::base_advance::preparation::DEFAULT_COMPUTE_BUDGET,
+            automatic_compute_budget: crate::jj::BACKGROUND_RECONCILE_BUDGET,
             boot_at: chrono::Utc::now().timestamp(),
             startup_readiness: startup_readiness::StartupReadiness::ready(),
             library: crate::library::LibraryContext::configured(),
@@ -458,12 +462,17 @@ impl OrchestratorBuilder {
         self
     }
 
-    /// Override the compute budget a landing's preparation of its source gets.
-    /// Without it a landing keeps the automatic preparation bound; fixtures that
-    /// drive real jj on a shared host widen it so host load slows them rather
-    /// than failing them.
-    pub fn landing_preparation_budget(mut self, budget: std::time::Duration) -> Self {
-        self.landing_preparation_budget = budget;
+    /// Run every automatic jj computation (preparation that does not size its
+    /// own budget, and each reconcile phase under the store lock) under
+    /// [`FIXTURE_COMPUTE_BUDGET`] instead of the production bound. For fixtures
+    /// that drive real jj: their subject is what is installed and carried, and
+    /// a loaded shared host slows a tiny repository past 10 s. A fixture that
+    /// tests a timeout injects it (`ReplayBudget::expire_at`) rather than
+    /// relying on the bound, and an orchestrator that never calls this keeps
+    /// production's.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn fixture_compute_budgets(mut self) -> Self {
+        self.automatic_compute_budget = FIXTURE_COMPUTE_BUDGET;
         self
     }
 
@@ -821,7 +830,7 @@ impl OrchestratorBuilder {
             mcp_binary_path: self.mcp_binary_path,
             jj_binary_path: self.jj_binary_path,
             config_dir: self.config_dir,
-            landing_preparation_budget: self.landing_preparation_budget,
+            automatic_compute_budget: self.automatic_compute_budget,
             schema_dir: self.schema_dir,
             mcp_callback_port: self.mcp_callback_port,
             boot_at: self.boot_at,
@@ -1628,10 +1637,12 @@ pub struct Orchestrator {
     pub jj_binary_path: String,
     /// Directory for writing MCP config files
     pub config_dir: PathBuf,
-    /// The compute budget every landing's preparation request carries
-    /// (`store_merge::prepare_landing_source`); the automatic preparation
-    /// bound unless the builder overrode it.
-    pub(crate) landing_preparation_budget: std::time::Duration,
+    /// The bound of every automatic jj computation: a preparation whose request
+    /// sizes no budget of its own (a commit, check, run or landing), and each
+    /// reconcile phase under the store lock (a default-branch advance's import
+    /// and bookmark reconcile, an origin fast-forward, the startup catch-up).
+    /// Always `BACKGROUND_RECONCILE_BUDGET` outside tests.
+    pub(crate) automatic_compute_budget: std::time::Duration,
     /// Job ids with an in-flight turn-end (`when:idle`/`when:review`) check run,
     /// each mapped to its cancellation handle. Single-flight guard so a rapid
     /// re-idle does not stack suites; the signal the PR-node / `/checks` render

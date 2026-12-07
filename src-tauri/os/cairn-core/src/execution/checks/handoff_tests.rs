@@ -253,6 +253,7 @@ async fn fixture(bin: &str) -> Fixture {
         config_dir,
         crate::resource_support::testing::port(),
     )
+    .fixture_compute_budgets()
     .jj_binary_path(bin.to_string())
     .build();
     let fixture = Fixture {

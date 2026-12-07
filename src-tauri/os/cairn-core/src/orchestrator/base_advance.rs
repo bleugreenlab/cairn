@@ -2714,7 +2714,7 @@ async fn reconcile_store_default_bookmark(
         repo_path,
         branch,
         ctx,
-        crate::jj::BACKGROUND_RECONCILE_BUDGET.into(),
+        orch.automatic_compute_budget.into(),
     )
     .await
 }
@@ -2824,7 +2824,7 @@ pub(crate) async fn reconcile_default_advance(
         orch,
         project_id,
         default_branch,
-        crate::jj::BACKGROUND_RECONCILE_BUDGET.into(),
+        orch.automatic_compute_budget.into(),
     )
     .await
 }
@@ -3113,7 +3113,7 @@ async fn take_origin_copy(
             format!("origin fast-forward of {branch}"),
         )
         .await;
-    let jj = jj.with_operation_budget(crate::jj::BACKGROUND_RECONCILE_BUDGET);
+    let jj = jj.with_operation_budget(orch.automatic_compute_budget);
     let _phase = guard.phase("fast-forward from origin");
     let preserved = crate::orchestrator::branch_recovery::preserved_import_bookmarks(
         orch,
@@ -3480,7 +3480,7 @@ async fn reconcile_startup_remote_default_advance(
                 ),
             )
             .await;
-        let jj = jj.with_operation_budget(crate::jj::BACKGROUND_RECONCILE_BUDGET);
+        let jj = jj.with_operation_budget(orch.automatic_compute_budget);
         // The store import may move any bookmark; owed branches are bracketed.
         let (import_jj, import_store, import_repo) =
             (jj.clone(), store.clone(), repo_path.to_path_buf());
@@ -4884,6 +4884,7 @@ mod tests {
             root.clone(),
             crate::resource_support::testing::port(),
         )
+        .fixture_compute_budgets()
         .jj_binary_path(bin.clone())
         .build();
         let jj = crate::jj::environment(&bin, &root);
@@ -6387,6 +6388,7 @@ mod tests {
             root.clone(),
             crate::resource_support::testing::port(),
         )
+        .fixture_compute_budgets()
         .jj_binary_path(bin.clone())
         .build();
         let jj = crate::jj::environment(&bin, &root);

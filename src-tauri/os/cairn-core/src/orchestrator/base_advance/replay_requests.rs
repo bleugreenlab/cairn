@@ -663,7 +663,7 @@ async fn replay_attempt(
             PreparationPurpose::OwnerCommit,
         );
         request.explicit_replay = true;
-        request.compute_budget = compute_budget;
+        request.compute_budget = Some(compute_budget);
         request.lock_wait = compute_budget;
         request.deadline = Some(budget.deadline);
         request.explicit_cost = Some(super::replay_cost::ExplicitCost {

@@ -3531,6 +3531,7 @@ pub mod slot_publication_testing {
             config_dir,
             crate::resource_support::testing::port(),
         )
+        .fixture_compute_budgets()
         .jj_binary_path(&fx.jj_bin)
         .build()
     }

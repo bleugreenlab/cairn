@@ -80,6 +80,7 @@ fn a_queued_manual_check_stays_on_its_capture_while_branch_base_and_contract_mov
             config_dir.clone(),
             crate::resource_support::testing::port(),
         )
+        .fixture_compute_budgets()
         .jj_binary_path(bin.clone())
         .build();
 

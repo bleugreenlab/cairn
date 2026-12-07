@@ -102,9 +102,6 @@ use crate::storage::{LocalDb, RowExt};
 /// branch or base that keeps moving is reported instead of chased.
 pub(crate) const PREPARATION_ATTEMPTS: u32 = 3;
 
-/// The detached replay's budget, the same bound the background reconcile uses.
-pub(crate) const DEFAULT_COMPUTE_BUDGET: Duration = crate::jj::BACKGROUND_RECONCILE_BUDGET;
-
 /// How long one phase waits for the store writer lock before refusing as busy.
 pub(crate) const DEFAULT_LOCK_WAIT: Duration = crate::mcp::vcs::STORE_LOCK_TIMEOUT;
 
@@ -192,7 +189,10 @@ pub(crate) struct PreparationRequest {
     /// batch still does.
     pub(crate) sealed: Option<crate::mcp::handlers::run::SealedPublication>,
     pub(crate) purpose: PreparationPurpose,
-    pub(crate) compute_budget: Duration,
+    /// The compute bound this preparation sizes for itself (an explicit
+    /// replay's). `None` keeps the orchestrator's automatic bound
+    /// ([`Orchestrator::automatic_compute_budget`]).
+    pub(crate) compute_budget: Option<Duration>,
     pub(crate) lock_wait: Duration,
     /// An already-authorized resolution carry for the captured head. This
     /// module never computes one.
@@ -269,7 +269,7 @@ impl PreparationRequest {
             target_override: None,
             sealed: None,
             purpose,
-            compute_budget: DEFAULT_COMPUTE_BUDGET,
+            compute_budget: None,
             lock_wait: DEFAULT_LOCK_WAIT,
             carry: None,
             capturing_review_of: None,
@@ -1105,6 +1105,9 @@ async fn prepare_branch_unobserved(
         store,
         repo_path,
         request: &request,
+        compute_budget: request
+            .compute_budget
+            .unwrap_or(orch.automatic_compute_budget),
         owned: std::sync::Mutex::new(request.reservation.clone()),
         pinned: std::sync::Mutex::new(None),
         recorded: std::sync::atomic::AtomicBool::new(false),
@@ -2166,6 +2169,8 @@ struct Context<'a> {
     store: PathBuf,
     repo_path: String,
     request: &'a PreparationRequest,
+    /// The request's own compute budget, or the orchestrator's automatic one.
+    compute_budget: Duration,
     /// The reservation this preparation holds: inherited, or taken by
     /// [`Context::ensure_reserved`]. Released when preparation returns.
     owned: std::sync::Mutex<Option<Arc<crate::orchestrator::BranchReservation>>>,
@@ -2278,7 +2283,7 @@ impl Context<'_> {
         self.request
             .explicit_cost
             .as_ref()
-            .map_or(self.request.compute_budget, |cost| cost.budget)
+            .map_or(self.compute_budget, |cost| cost.budget)
     }
 
     /// Record that an explicit replay's detached computation exhausted the
@@ -2631,7 +2636,7 @@ impl Context<'_> {
         // the captured index under this same guard, before any repair,
         // cooldown, session or compute work.
         let (guard, (snapshot, prepared)) = {
-            let budget = self.compute_allowance(request.compute_budget);
+            let budget = self.compute_allowance(self.compute_budget);
             under_guard(guard, "check already prepared", move || {
                 let prepared = snapshot.already_prepared(budget);
                 (snapshot, prepared)
@@ -2984,7 +2989,7 @@ impl Context<'_> {
         // above, so they still take precedence.
         if request.explicit_replay {
             let key = self.timeout_key(&coordinate, merge_mode);
-            let allowance = within_deadline(request, request.compute_budget);
+            let allowance = within_deadline(request, self.compute_budget);
             #[cfg(test)]
             let allowance = tests::replay_allowance(&self.store, allowance, false);
             if let Some(blocker) = super::replay_cost::matching_blocker(self.db, &key, allowance)
@@ -3033,7 +3038,7 @@ impl Context<'_> {
         // to completion; its deadline is cooperative and it publishes nothing.
         let jj = self.jj.clone();
         let carry = request.carry.clone();
-        let budget = self.compute_allowance(request.compute_budget);
+        let budget = self.compute_allowance(self.compute_budget);
         #[cfg(test)]
         let budget = match budget {
             crate::jj::ComputeBudget::Finite(allowance) => {
@@ -4200,10 +4205,7 @@ impl Context<'_> {
         // under its larger budget; its detached computation holds no lock. The
         // hold line names the explicit replay and the budget it ran under.
         let purpose = if self.request.explicit_replay {
-            format!(
-                "explicit replay, budget={}s",
-                self.request.compute_budget.as_secs()
-            )
+            format!("explicit replay, budget={}s", self.compute_budget.as_secs())
         } else {
             self.request.purpose.label().to_string()
         };
@@ -5038,7 +5040,7 @@ impl Context<'_> {
         if let Some(raced) = self.moved_since(relationship, coordinate).await? {
             return Ok(Attempt::Raced(raced));
         }
-        let budget = self.request.compute_budget;
+        let budget = self.compute_budget;
         let error = format!(
             "{}: detached preparation exceeded its {}s budget in {}",
             crate::jj::RECONCILE_TIMEOUT,
@@ -5177,7 +5179,7 @@ impl Context<'_> {
         &self,
         coordinate: &crate::jj::AdvanceCoordinate,
     ) -> Option<crate::orchestrator::landing::RegenerateRules> {
-        let budget = self.compute_allowance(self.request.compute_budget);
+        let budget = self.compute_allowance(self.compute_budget);
         let jj = budget.scope(&self.jj.at_operation(&coordinate.operation));
         let (store, base) = (self.store.clone(), coordinate.base.clone());
         let read = tokio::task::spawn_blocking(move || {
@@ -5243,7 +5245,7 @@ impl Context<'_> {
         // divergent operation heads outside the store guard.
         let planned = bounded_store_assessment(
             &self.jj.at_operation(&coordinate.operation),
-            self.compute_allowance(self.request.compute_budget),
+            self.compute_allowance(self.compute_budget),
             AssessmentScope {
                 phase: "declared merge plan",
                 branch: &self.request.branch,
@@ -5338,7 +5340,7 @@ impl Context<'_> {
         reopened.base = diagnostic.base.clone();
         let assessed = bounded_store_assessment(
             &self.jj.at_operation(&coordinate.operation),
-            self.compute_allowance(self.request.compute_budget),
+            self.compute_allowance(self.compute_budget),
             AssessmentScope {
                 phase: "conflict session basis",
                 branch: &self.request.branch,
@@ -6667,6 +6669,7 @@ pub mod testing {
             home.path().to_path_buf(),
             crate::resource_support::testing::port(),
         )
+        .fixture_compute_budgets()
         .jj_binary_path(bin)
         .build();
         Harness {

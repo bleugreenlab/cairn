@@ -2260,6 +2260,7 @@ mod tests {
             home.path().to_path_buf(),
             crate::resource_support::testing::port(),
         )
+        .fixture_compute_budgets()
         .jj_binary_path(bin.clone())
         .build();
 
@@ -2377,6 +2378,7 @@ mod tests {
             home.path().to_path_buf(),
             crate::resource_support::testing::port(),
         )
+        .fixture_compute_budgets()
         .jj_binary_path(bin.clone())
         .build();
         let repo = project.path().to_str().unwrap().to_string();

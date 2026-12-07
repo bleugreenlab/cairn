@@ -64,7 +64,7 @@ pub(super) async fn prepare_landing_source(
             crate::jj::REQUEST_BRANCH_PREFIX
         )));
     }
-    let mut request = landing_preparation_request(orch, owner_id, merge_context);
+    let mut request = landing_preparation_request(owner_id, merge_context);
     request.reservation = Some(reservation.clone());
     request.landing_issue = merge_context.issue_id.clone();
     prepare_branch(orch, request).await.map_err(|refusal| {
@@ -126,12 +126,8 @@ async fn exact_landing_source(
 }
 
 /// The owner's-merge preparation of a landing's source onto the target it
-/// lands on, under the orchestrator's landing preparation budget.
-fn landing_preparation_request(
-    orch: &Orchestrator,
-    job_id: &str,
-    merge_context: &LandingSubject,
-) -> PreparationRequest {
+/// lands on, under the automatic preparation bound.
+fn landing_preparation_request(job_id: &str, merge_context: &LandingSubject) -> PreparationRequest {
     let mut request = PreparationRequest::new(
         merge_context.project_id.clone(),
         merge_context.source_branch.clone(),
@@ -139,7 +135,6 @@ fn landing_preparation_request(
         PreparationPurpose::OwnerMerge,
     );
     request.target_override = Some(merge_context.target_branch.clone());
-    request.compute_budget = orch.landing_preparation_budget;
     request
 }
 

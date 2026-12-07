@@ -248,6 +248,7 @@ async fn each_missed_suite_is_its_own_request_recorded_as_it_settles_and_deliver
         config_dir.clone(),
         crate::resource_support::testing::port(),
     )
+    .fixture_compute_budgets()
     .jj_binary_path(bin.clone())
     .build();
 

@@ -354,6 +354,7 @@ async fn assert_superseded_summary_restart(orch: &Orchestrator, config_dir: &Pat
         config_dir.to_path_buf(),
         crate::resource_support::testing::port(),
     )
+    .fixture_compute_budgets()
     .jj_binary_path(bin.to_string())
     .build();
     let old = Arc::new(first.late_write_checks.open(JOB, "summary-old"));
@@ -387,6 +388,7 @@ async fn assert_superseded_summary_restart(orch: &Orchestrator, config_dir: &Pat
         config_dir.to_path_buf(),
         crate::resource_support::testing::port(),
     )
+    .fixture_compute_budgets()
     .jj_binary_path(bin.to_string())
     .build();
     write_wave::rearm_at_boot(&second).await;
@@ -439,6 +441,7 @@ async fn assert_superseded_summary_restart(orch: &Orchestrator, config_dir: &Pat
         config_dir.to_path_buf(),
         crate::resource_support::testing::port(),
     )
+    .fixture_compute_budgets()
     .jj_binary_path(bin.to_string())
     .build();
     write_wave::rearm_at_boot(&third).await;
@@ -605,6 +608,7 @@ async fn project(bin: &str, job: &str, contract: &str) -> Project {
         config_dir.clone(),
         crate::resource_support::testing::port(),
     )
+    .fixture_compute_budgets()
     .jj_binary_path(bin.to_string())
     .build();
     let run_context = RunContext {
@@ -763,6 +767,7 @@ async fn fixers_chain_as_requests_and_each_verdict_is_its_own_request_recorded_a
         config_dir.clone(),
         crate::resource_support::testing::port(),
     )
+    .fixture_compute_budgets()
     .jj_binary_path(bin.clone())
     .build();
     machine = connect_machine(&orch, &repo, grants_tx.clone(), release_held.clone());
@@ -808,6 +813,7 @@ async fn fixers_chain_as_requests_and_each_verdict_is_its_own_request_recorded_a
         config_dir.clone(),
         crate::resource_support::testing::port(),
     )
+    .fixture_compute_budgets()
     .jj_binary_path(bin.clone())
     .build();
     machine = connect_machine(&orch, &repo, grants_tx.clone(), release_held.clone());
@@ -856,6 +862,7 @@ async fn fixers_chain_as_requests_and_each_verdict_is_its_own_request_recorded_a
         config_dir.clone(),
         crate::resource_support::testing::port(),
     )
+    .fixture_compute_budgets()
     .jj_binary_path(bin.clone())
     .build();
     machine = connect_machine(&orch, &repo, grants_tx, release_held.clone());

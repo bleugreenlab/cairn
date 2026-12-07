@@ -678,6 +678,7 @@ async fn store_lacks_origin(
             }
         };
     let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let budget = orch.automatic_compute_budget;
     let (store, branch, local, remote) = (
         store.to_path_buf(),
         branch.to_string(),
@@ -686,13 +687,7 @@ async fn store_lacks_origin(
     );
     let superseded = tokio::task::spawn_blocking(move || {
         crate::jj::origin_copy_is_superseded_with_accepted(
-            &jj,
-            &store,
-            &branch,
-            &local,
-            &remote,
-            &accepted,
-            crate::jj::BACKGROUND_RECONCILE_BUDGET,
+            &jj, &store, &branch, &local, &remote, &accepted, budget,
         )
         .map_err(|error| error.to_string())
     })

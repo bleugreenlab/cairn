@@ -2173,6 +2173,7 @@ mod tests {
             config,
             crate::resource_support::testing::port(),
         )
+        .fixture_compute_budgets()
         .jj_binary_path(jj_binary)
         .build();
         assert_eq!(

@@ -90,6 +90,7 @@ async fn branch_fixture_with(
         config_dir,
         crate::resource_support::testing::port(),
     )
+    .fixture_compute_budgets()
     .jj_binary_path(bin.to_string())
     .build();
     let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
@@ -792,6 +793,7 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer)
                 config_dir.clone(),
                 crate::resource_support::testing::port(),
             )
+            .fixture_compute_budgets()
             .jj_binary_path(bin.clone())
             .build()
         };
@@ -1656,6 +1658,7 @@ fn request_against_recorded(recorded: Recorded) {
             config_dir.clone(),
             crate::resource_support::testing::port(),
         )
+        .fixture_compute_budgets()
         .jj_binary_path(bin.clone())
         .build();
         let (sender, mut machine) = tokio::sync::mpsc::unbounded_channel();

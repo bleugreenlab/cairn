@@ -103,11 +103,6 @@ async fn seed_branch_jobs(
         .unwrap();
 }
 
-/// The preparation compute budget every fixture landing and direct preparation
-/// carries. These tests drive real jj, which a loaded shared host can slow
-/// several times over.
-const FIXTURE_PREPARATION_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
-
 /// A project with a bare origin, an integration branch published there, and a
 /// child cut from `main` that edits `shared.rs`, wired so landings run end to
 /// end: an Orchestrator whose `config_dir` keys the store, the jobs and the
@@ -173,8 +168,8 @@ async fn setup_clean_merge_seeded(
             config_dir.clone(),
             crate::resource_support::testing::port(),
         )
+        .fixture_compute_budgets()
         .jj_binary_path(bin.to_string())
-        .landing_preparation_budget(FIXTURE_PREPARATION_BUDGET)
         .build()
     };
     let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
@@ -263,12 +258,11 @@ async fn reserve_landing(fx: &MergeFixture) -> crate::orchestrator::BranchReserv
 
 // ── Landing preparation: the exact source and target a landing binds ────────────────
 
-/// A landing whose orchestrator sets no budget of its own prepares under the
-/// automatic preparation bound, so widening the fixture's budget can never
-/// widen production's silently.
+/// A landing sizes no budget of its own, and an orchestrator that never opts
+/// into the fixture budget keeps the production bound, so widening the
+/// fixtures' budget can never widen production's silently.
 #[tokio::test]
 async fn a_landing_without_an_override_prepares_under_the_production_budget() {
-    use crate::orchestrator::base_advance::preparation::DEFAULT_COMPUTE_BUDGET;
     let home = tempfile::tempdir().unwrap();
     let config_dir = home.path().join("config");
     std::fs::create_dir_all(&config_dir).unwrap();
@@ -305,10 +299,10 @@ async fn a_landing_without_an_override_prepares_under_the_production_budget() {
         is_workspace: false,
     };
 
-    let request = landing_preparation_request(&orch, "job-src", &LandingSubject::from(&ctx));
-    assert_eq!(request.compute_budget, DEFAULT_COMPUTE_BUDGET);
+    let request = landing_preparation_request("job-src", &LandingSubject::from(&ctx));
+    assert_eq!(request.compute_budget, None);
     assert_eq!(
-        request.compute_budget,
+        orch.automatic_compute_budget,
         crate::jj::BACKGROUND_RECONCILE_BUDGET
     );
     assert_eq!(request.purpose, PreparationPurpose::OwnerMerge);
@@ -317,7 +311,8 @@ async fn a_landing_without_an_override_prepares_under_the_production_budget() {
         Some(ctx.target_branch.as_str())
     );
     assert_ne!(
-        FIXTURE_PREPARATION_BUDGET, DEFAULT_COMPUTE_BUDGET,
+        crate::orchestrator::FIXTURE_COMPUTE_BUDGET,
+        crate::jj::BACKGROUND_RECONCILE_BUDGET,
         "the fixture's budget is an override, not the production bound"
     );
 }

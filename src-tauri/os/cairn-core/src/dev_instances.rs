@@ -1738,6 +1738,7 @@ mod tests {
             config.path().to_path_buf(),
             crate::resource_support::testing::port(),
         )
+        .fixture_compute_budgets()
         .jj_binary_path(jj_binary)
         .build();
         (orch, config)

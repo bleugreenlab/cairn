@@ -5595,6 +5595,7 @@ mod terminal_finalize_tests {
             config_dir,
             crate::resource_support::testing::port(),
         )
+        .fixture_compute_budgets()
         .jj_binary_path(test_jj_binary_path())
         .build()
     }
@@ -5686,6 +5687,7 @@ mod terminal_finalize_tests {
                 config_dir,
                 crate::resource_support::testing::port(),
             )
+            .fixture_compute_budgets()
             .jj_binary_path(test_jj_binary_path())
             .build(),
             emitter,

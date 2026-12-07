@@ -82,6 +82,7 @@ pub(super) async fn boot(home: &Path, local: Arc<LocalDb>) -> Orchestrator {
         home.to_path_buf(),
         crate::resource_support::testing::port(),
     )
+    .fixture_compute_budgets()
     .jj_binary_path(crate::jj::tests::jj_bin().unwrap_or_else(|| "jj".into()))
     .build();
     orch.fleet.await_restart_adoptions_loaded().await;
@@ -2855,6 +2856,7 @@ async fn write_delta_returned_before_checkpoint_survives_a_fresh_runner_without_
         home.path().to_path_buf(),
         crate::resource_support::testing::port(),
     )
+    .fixture_compute_budgets()
     .jj_binary_path(crate::jj::tests::jj_bin().unwrap_or_else(|| "jj".into()))
     .build();
     second.fleet.await_restart_adoptions_loaded().await;
