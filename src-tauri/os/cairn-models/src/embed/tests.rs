@@ -238,37 +238,42 @@ fn qwen3_instructs_only_its_queries() {
     );
 }
 
-/// The prefixes cairn/8235's benchmark applied by hand to measure it
-/// (`bench/embeddings/models.json`), so production embeds it as measured.
+/// The prefixes cairn/8235 and 8504's benchmark applied by hand to measure
+/// the 8B and the 1B (`bench/embeddings/models.json`), so production embeds
+/// them as measured.
 #[test]
 fn nemotron_prefixes_queries_and_passages_as_it_was_benchmarked() {
-    let capabilities = families::capabilities(
-        "nvidia/Nemotron-3-Embed-8B-BF16",
-        None,
-        true,
-        BatchLimits::default(),
-    );
-    assert_eq!(capabilities.native_dims, Some(4096));
-    assert_eq!(
-        capabilities.widths,
-        EmbeddingWidths::NativeOnly,
-        "its shorter widths are truncations"
-    );
-    for (purpose, expected) in [
-        (Purpose::Document, "passage: what is cairn"),
-        (Purpose::Query, "query: what is cairn"),
+    for (model, native) in [
+        ("nvidia/Nemotron-3-Embed-8B-BF16", 4096),
+        ("nvidia/Nemotron-3-Embed-1B-BF16", 2048),
     ] {
-        let complete = Scripted::answering(vec![Ok(in_order(1, 4096))]);
-        run(
-            &complete,
-            &hub(),
-            "nvidia/Nemotron-3-Embed-8B-BF16",
-            &capabilities,
-            &request(&["what is cairn"], purpose, None),
-        )
-        .unwrap();
-        assert_eq!(sent_texts(&complete.requests()[0].1, "input"), [expected]);
+        let capabilities = families::capabilities(model, None, true, BatchLimits::default());
+        assert_eq!(capabilities.native_dims, Some(native), "{model}");
+        assert_eq!(
+            capabilities.widths,
+            EmbeddingWidths::NativeOnly,
+            "{model}: its shorter widths are truncations"
+        );
+        for (purpose, expected) in [
+            (Purpose::Document, "passage: what is cairn"),
+            (Purpose::Query, "query: what is cairn"),
+        ] {
+            let complete = Scripted::answering(vec![Ok(in_order(1, native as usize))]);
+            run(
+                &complete,
+                &hub(),
+                model,
+                &capabilities,
+                &request(&["what is cairn"], purpose, None),
+            )
+            .unwrap();
+            assert_eq!(sent_texts(&complete.requests()[0].1, "input"), [expected]);
+        }
     }
+    assert!(
+        families::family("nvidia/Nemotron-3.5-Embed-1B-BF16").is_none(),
+        "3.5 is a different family"
+    );
 }
 
 #[test]
@@ -1225,6 +1230,11 @@ fn the_family_table_matches_every_id_form_and_knows_nothing_else() {
         width("mradermacher/Nemotron-3-Embed-8B-BF16-GGUF"),
         Some(4096)
     );
+    assert_eq!(width("nvidia/Nemotron-3-Embed-1B-BF16"), Some(2048));
+    assert_eq!(
+        width("mradermacher/Nemotron-3-Embed-1B-BF16-GGUF"),
+        Some(2048)
+    );
     // Prefix families whose width varies by size.
     assert!(families::family("intfloat/e5-large-v2").is_some());
     assert!(families::family("intfloat/multilingual-e5-large").is_some());
@@ -1236,7 +1246,7 @@ fn the_family_table_matches_every_id_form_and_knows_nothing_else() {
         "qwen3-embedding",
         "voyageai/voyage-4",
         "mxbai-embed-large",
-        "nvidia/Nemotron-3-Embed-1B-BF16",
+        "nvidia/Nemotron-3.5-Embed-1B-BF16",
     ] {
         assert_eq!(families::family(unknown), None, "{unknown}");
     }
