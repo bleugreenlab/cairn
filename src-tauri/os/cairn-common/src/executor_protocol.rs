@@ -10875,6 +10875,16 @@ pub struct LearnedResourceEstimate {
 /// evidence retain their existing wire shapes and meanings. A runner talking
 /// to an older executor sees the same capacity and inventory observations,
 /// with the older executor's stricter inventory timeout, and misdecodes nothing.
+/// cairn/8353 does not move the number. The executor's storage guard now
+/// dates each capacity sample by its own probe's start rather than its volume
+/// batch's dispatch, and excuses an alias queued behind its volume's worker
+/// while that worker keeps completing probes and another alias of the volume
+/// was read within the freshness window (up to 30 s without revalidation).
+/// `StorageGuardReport` and `GuardedVolume` keep their fields and meanings,
+/// `freshness_ms` is still the per-sample bound, and a runtime stop carries
+/// the same reasons; only the detail text of an `AccountingUnavailable` stop
+/// may now name the volume probe in flight. An older runner reads all of it
+/// as before.
 ///
 /// cairn/8470 does not move the number. Executor-local reclamation removes a
 /// Windows directory symlink or NTFS junction it meets inside a condemned
