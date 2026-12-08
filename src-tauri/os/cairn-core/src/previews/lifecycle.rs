@@ -557,7 +557,7 @@ fn spawn_keepalive(
     log: LogTail,
 ) -> tokio::task::JoinHandle<()> {
     let orch = orch.clone();
-    tokio::spawn(async move {
+    cairn_common::task::spawn(async move {
         let mut renew = tokio::time::interval(RENEW_INTERVAL);
         renew.tick().await;
         loop {
@@ -733,7 +733,7 @@ pub async fn ensure(
                 };
                 let task_orch = orch.clone();
                 let task_id = id.clone();
-                preview.launch = Some(tokio::spawn(async move {
+                preview.launch = Some(cairn_common::task::spawn(async move {
                     run_launch(&task_orch, &task_id).await;
                 }));
                 live.insert(id, preview);
@@ -1014,7 +1014,7 @@ pub(crate) fn note_branch_merged(orch: &Orchestrator, project_id: &str, branch: 
         return;
     }
     let (orch, project_id, branch) = (orch.clone(), project_id.to_string(), branch.to_string());
-    tokio::spawn(async move {
+    cairn_common::task::spawn(async move {
         if let Err(error) = stop(&orch, &project_id, &branch, "branch merged").await {
             tracing::warn!(%branch, %error, "could not stop a merged branch's preview");
         }
@@ -1033,7 +1033,7 @@ pub(crate) fn note_branch_head(orch: &Orchestrator, project_id: &str, branch: &s
         branch.to_string(),
         new_tip.to_string(),
     );
-    tokio::spawn(async move {
+    cairn_common::task::spawn(async move {
         follow_branch_head(&orch, &project_id, &branch, &new_tip).await;
     });
 }
@@ -1189,7 +1189,7 @@ pub fn spawn_idle_sweep(orch: Orchestrator) {
     if is_preview_runner() {
         return;
     }
-    tokio::spawn(async move {
+    cairn_common::task::spawn(async move {
         let mut interval = tokio::time::interval(IDLE_SWEEP_INTERVAL);
         loop {
             interval.tick().await;
