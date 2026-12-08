@@ -436,6 +436,29 @@ pub struct CheckCommand {
     /// on. See docs/checks.md, "Checks that need no tree".
     #[serde(default, skip_serializing_if = "CheckTree::is_full")]
     pub tree: CheckTree,
+
+    /// Splits this check's learned resource profile in two. A related run whose
+    /// test build provably reaches none of the named crates is placed, and
+    /// learned, as `<check>:narrow`; every other run keeps the check's own
+    /// profile. Not part of the check's resource key, so declaring it leaves
+    /// the profile the check has already learned in place. See docs/checks.md,
+    /// "A learned resource profile".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub narrow_memory_class: Option<NarrowMemoryClass>,
+}
+
+/// A check's `narrowMemoryClass:` declaration.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NarrowMemoryClass {
+    /// Workspace crates whose presence anywhere in a run's test build makes
+    /// the run the heavy class: the ones that dominate its peak memory.
+    pub excludes_crates: Vec<String>,
+    /// Workspace crates that make a run heavy when the run selects them,
+    /// without making their dependents heavy: crates whose own tests need
+    /// what a heavy build prepares (Cairn's app prerequisites).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excludes_selected: Vec<String>,
 }
 
 /// A check's `tree:` declaration.

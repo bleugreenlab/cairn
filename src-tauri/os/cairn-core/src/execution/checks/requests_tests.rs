@@ -832,6 +832,7 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer)
                 &contract.configured_check,
                 &contract.placement,
                 contract.plan.resource_class,
+                contract.plan.memory_class,
                 contract.timeout_ms,
                 crate::execution::cache::InfraScopes::head_only(
                     SUBJECT_JOB,

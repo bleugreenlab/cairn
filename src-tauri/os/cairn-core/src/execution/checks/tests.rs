@@ -2901,6 +2901,7 @@ fn main_health_full_tree_planning_uses_explicit_full_command() {
         verdict_runtime: Vec::new(),
         verdict_executor_ids: None,
         config_error: None,
+        memory_class: Default::default(),
     };
 
     let plans = resolve_full_tree_plans(vec![planned], &checks);
@@ -3058,6 +3059,7 @@ fn check(command: &str, impact: Option<&[&str]>, when: CheckWhen) -> CheckComman
         base_relative: false,
         main_cadence: None,
         tree: Default::default(),
+        narrow_memory_class: None,
     }
 }
 
@@ -6646,6 +6648,7 @@ fn plan(name: &str, command: &str) -> CheckPlan {
             &configured,
             test_expected_toolchain(),
         ),
+        memory_class: Default::default(),
     }
 }
 

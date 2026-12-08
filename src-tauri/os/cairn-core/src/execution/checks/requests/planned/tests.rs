@@ -12,6 +12,7 @@ fn request() -> PlannedCheckRequest {
         verdict_runtime: Vec::new(),
         verdict_executor_ids: None,
         config_error: None,
+        memory_class: Default::default(),
     };
     let producer = CheckProducer::new(CheckConsumer::Write, "wave");
     let coordinate =

@@ -2557,6 +2557,7 @@ async fn run_turn_end_checks_inner(
                             .get(&plan.name)
                             .expect("planned check must retain its configured definition")
                             .clone(),
+                        memory_class: plan.memory_class,
                     },
                     command: plan.command.clone(),
                     stream_id: crate::mcp::handlers::run::check_stream_id(&checks_tool_id, index),
@@ -6897,6 +6898,7 @@ pinBumps:
                 config_error: None,
                 verdict_platforms: Vec::new(),
                 verdict_runtime: Vec::new(),
+                memory_class: Default::default(),
             },
             format!("input-{name}"),
         )

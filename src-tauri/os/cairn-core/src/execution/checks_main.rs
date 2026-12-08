@@ -8545,6 +8545,7 @@ mod tests {
             config_error: None,
             verdict_platforms: vec!["linux".into()],
             verdict_runtime: vec![],
+            memory_class: Default::default(),
         };
         let coordinate = crate::execution::cache::SealedCheckCoordinate::new(
             &claim.commit_sha,

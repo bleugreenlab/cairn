@@ -3850,6 +3850,7 @@ pub(super) async fn run_prospective_tree_checks(
             CheckResourceIdentityInput::Configured {
                 name: plan.name.clone(),
                 check: executed,
+                memory_class: plan.memory_class,
             }
         })
         .collect();

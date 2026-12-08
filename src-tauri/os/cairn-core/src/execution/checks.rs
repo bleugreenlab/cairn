@@ -225,6 +225,7 @@ fn resolve_full_tree_plans(
                 Ok(command) => {
                     plan.command = command;
                     plan.scope = CheckScope::Full;
+                    plan.memory_class = crate::execution::selection::MemoryClass::Heavy;
                 }
                 Err(error) => {
                     plan.config_error = Some(format!(

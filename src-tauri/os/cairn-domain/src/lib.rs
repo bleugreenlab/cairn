@@ -56,8 +56,8 @@ pub use project::{
     read_declared_check, CheckCommand, CheckPolicy, CheckResourceClass, CheckScopeSelector,
     CheckTree, CheckVocabulary, CheckWhen, CreateProject, DeclaredCheck, HumanBaseMergePolicy,
     HumanBaseMergePolicyError, HumanBaseMergePolicyReadState, HumanBaseMergePolicyState,
-    MainCadence, PopulateConfig, Project, ProjectRemoteStatus, RuntimeInstrument, TerminalCommand,
-    UnsupportedCheck, UpdateProject, VERDICT_PLATFORMS,
+    MainCadence, NarrowMemoryClass, PopulateConfig, Project, ProjectRemoteStatus,
+    RuntimeInstrument, TerminalCommand, UnsupportedCheck, UpdateProject, VERDICT_PLATFORMS,
 };
 
 // Context token snapshot types

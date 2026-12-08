@@ -143,6 +143,27 @@ impl RequestedSelection {
     }
 }
 
+/// Which of a check's two learned resource profiles a run is placed by
+/// (`narrowMemoryClass` in docs/checks.md). Heavy is the check's own profile
+/// and every run's default; narrow is proven per run
+/// ([`crate::execution::inputs::ResolvedInputs::memory_class`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MemoryClass {
+    #[default]
+    Heavy,
+    Narrow,
+}
+
+impl MemoryClass {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            MemoryClass::Heavy => "heavy",
+            MemoryClass::Narrow => "narrow",
+        }
+    }
+}
+
 /// The decision for a single check: whether it applies to this change set and,
 /// if so, the concrete command to run and whether that run is full or partial.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -195,6 +216,10 @@ pub struct CheckPlan {
     /// with this diagnostic.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) config_error: Option<String>,
+    /// The resource profile this run is placed by. Narrow only for a selective
+    /// `{changedFiles}` run its check's `narrowMemoryClass` proves small.
+    #[serde(default)]
+    pub(crate) memory_class: MemoryClass,
 }
 
 /// Plan every check against a change set.
@@ -224,7 +249,7 @@ pub(crate) fn plan_checks(
             plan_one(
                 name,
                 check,
-                inputs.for_check(name),
+                inputs,
                 changed_files,
                 repo_root,
                 &expected_toolchain,
@@ -273,6 +298,7 @@ fn unexpandable_plan(
         ),
         verdict_executor_ids: None,
         config_error: Some(error),
+        memory_class: MemoryClass::Heavy,
     }
 }
 
@@ -280,11 +306,12 @@ fn unexpandable_plan(
 fn plan_one(
     name: &str,
     check: &CheckCommand,
-    selector: &InputSelector,
+    inputs: &ResolvedInputs,
     changed_files: &[GraphFileChange],
     repo_root: &Path,
     expected_toolchain: &str,
 ) -> CheckPlan {
+    let selector = inputs.for_check(name);
     let verdict_runtime =
         || crate::execution::check_identity::expected_verdict_runtime(check, expected_toolchain);
     // An un-narrowed plan never carries a raw selector template: a placeholder
@@ -321,6 +348,7 @@ fn plan_one(
             verdict_runtime: verdict_runtime(),
             verdict_executor_ids: None,
             config_error,
+            memory_class: MemoryClass::Heavy,
         }
     };
 
@@ -383,6 +411,7 @@ fn plan_one(
             verdict_runtime: verdict_runtime(),
             verdict_executor_ids: None,
             config_error: None,
+            memory_class: inputs.memory_class(check, &matched),
         }
     } else if check.command.contains(TARGETS_PLACEHOLDER) {
         if !placeholder_is_expandable(&check.command, TARGETS_PLACEHOLDER) {
@@ -415,6 +444,7 @@ fn plan_one(
                     verdict_runtime: verdict_runtime(),
                     verdict_executor_ids: None,
                     config_error: None,
+                    memory_class: MemoryClass::Heavy,
                 }
             }
             _ => {
@@ -433,6 +463,7 @@ fn plan_one(
                     verdict_runtime: verdict_runtime(),
                     verdict_executor_ids: None,
                     config_error: None,
+                    memory_class: MemoryClass::Heavy,
                 }
             }
         }
@@ -771,6 +802,7 @@ mod tests {
             base_relative: false,
             main_cadence: None,
             tree: Default::default(),
+            narrow_memory_class: None,
         }
     }
 

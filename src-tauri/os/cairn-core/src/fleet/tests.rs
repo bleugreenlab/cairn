@@ -8207,6 +8207,82 @@ async fn a_process_larger_than_a_machine_is_placed_elsewhere_or_refused() {
     );
 }
 
+/// cairn/8518: rust-tests learns a heavy and a narrow profile. On machines too
+/// small for the heavy suite's 10 GiB rustc, a narrow lane whose suite has
+/// measured nothing stands on the project's class prior, so it is deferred,
+/// not refused; once its suite has measured a small rustc it is placed there,
+/// where the heavy lane is still refused.
+#[tokio::test]
+async fn a_narrow_lane_is_placed_where_the_heavy_suite_cannot_be() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let select = |pool: Fleet, db, request: CellRequest| async move {
+        announce_posted_rooms(&pool);
+        let plan = Arc::new(ReservationPlan::new(db, &request, None));
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            place_through_dispatcher(&pool, &request, Some(plan)),
+        )
+        .await
+    };
+    let narrowed = |mut request: CellRequest| {
+        request.command_resource_identity = request
+            .command_resource_identity
+            .as_ref()
+            .map(narrow_identity);
+        request
+    };
+
+    let (pool, db, request) = process_fit_fleet("narrow-heavy.db", 14 * GIB, false).await;
+    select(pool, db, request)
+        .await
+        .expect("refused at once")
+        .expect_err("the heavy suite fits no machine");
+
+    let (pool, db, request) = process_fit_fleet("narrow-cold.db", 14 * GIB, false).await;
+    if let Ok(Err(refusal)) = select(pool, db, narrowed(request)).await {
+        panic!("a cold narrow lane is deferred on the class prior, not refused: {refusal:?}");
+    }
+
+    let (pool, db, request) = process_fit_fleet("narrow-measured.db", 14 * GIB, false).await;
+    let request = narrowed(request);
+    let context = {
+        let connections = pool.lock_connections();
+        let entry = connections.get("bgsrv-ub").unwrap();
+        ReservationPlan::context_for(
+            &entry.identity.device_id,
+            &entry.identity.executor_id,
+            &entry.advertisement.capabilities,
+        )
+    };
+    resource_profiles::observe_suite(
+        db.clone(),
+        resource_profiles::suite_key(
+            &request.project_id,
+            request.command_resource_identity.as_ref(),
+            request.command_class,
+        )
+        .as_deref(),
+        CellCommandClass::CargoTest,
+        &context,
+        &CellExecutionMeta {
+            stop: None,
+            peak_process: Some(cairn_common::executor_protocol::PeakProcess {
+                bytes: 3 * GIB,
+                name: Some("rustc".into()),
+            }),
+            ..resource_profiles::oom_killed_for_test(GIB, None, 0, 1)
+        },
+        resource_profiles::CompletionKind::Succeeded,
+        resource_profiles::MachineAdmission::default(),
+        resource_profiles::CompletedSource::default(),
+    )
+    .await;
+    select(pool, db, request)
+        .await
+        .expect("assigned at once")
+        .expect("a small machine holds the narrow lane");
+}
+
 /// The room a machine of `total_bytes` announces with `free_cores` of its
 /// 64 cores not given out and all but 3 GiB of its memory available.
 fn sized_room(total_bytes: u64, free_cores: u64) -> cairn_common::executor_protocol::AnnouncedRoom {
@@ -17579,6 +17655,173 @@ async fn an_identity_free_batch_teaches_each_items_suite_and_counts_its_kills() 
     let kills = demand.kills_here.expect("the machine's kills are retained");
     assert_eq!(kills.alone, 0);
     assert_eq!(kills.crowded.unwrap().count, 2);
+}
+
+/// cairn/8518: a configured check's item teaches the memory class its runner
+/// declared compiling, through the real completion path. A lane placed narrow
+/// that widened to the workspace raises the heavy suite and leaves the narrow
+/// one untouched; a lane placed heavy whose runner kept its build narrow
+/// teaches the narrow suite.
+#[tokio::test]
+async fn a_check_item_teaches_the_memory_class_its_runner_declared() {
+    use cairn_common::executor_protocol::ProcessBatchItemOutcome;
+    const GIB: u64 = 1 << 30;
+    let temp = tempfile::tempdir().unwrap();
+    let orch = test_orchestrator(temp.path()).await;
+    let (sender, mut executor) = mpsc::unbounded_channel();
+    let generation = orch.fleet.attach_announced_executor(sender);
+    let heavy = CommandResourceIdentity {
+        version: 1,
+        key: "rust-tests-key".into(),
+        suite: Some("rust-tests".into()),
+    };
+    let items = [narrow_identity(&heavy), heavy.clone()]
+        .into_iter()
+        .enumerate()
+        .map(|(index, identity)| ProcessBatchItem {
+            header: format!("rust-tests-{index}"),
+            stream_id: format!("stream:{index}"),
+            args: vec!["bun run test:rust src-tauri/os/cairn-common/src/paths.rs".into()],
+            command_resource_identity: Some(identity),
+            ..cache_batch_item(Vec::new())
+        })
+        .collect::<Vec<_>>();
+    let fleet = orch.fleet.clone();
+    let machine = cairn_common::task::spawn(async move {
+        let Some(ExecutorMessage::Offer { entry_id, .. }) = next_work_frame(&mut executor).await
+        else {
+            panic!("the batch is offered");
+        };
+        fleet.handle_executor_message(
+            COLOCATED_EXECUTOR_ID,
+            generation,
+            ExecutorMessage::Claim { entry_id },
+        );
+        let Some(ExecutorMessage::Granted { request, .. }) = next_work_frame(&mut executor).await
+        else {
+            panic!("granted");
+        };
+        let item = |header: &str, class: &str, peak: u64| {
+            ProcessBatchItemOutcome {
+            header: header.into(),
+            body: format!(
+                "{}{{\"schemaVersion\":1,\"parser\":\"nextest\",\"selection\":\"filtered\",\"memoryClass\":\"{class}\"}}",
+                crate::execution::check_parsers::RESULT_ARTIFACT_JSON_MARKER
+            ),
+            succeeded: true,
+            suspended: false,
+            images: Vec::new(),
+            exit_code: Some(0),
+            timed_out: false,
+            started_at_unix_ms: 1,
+            finished_at_unix_ms: 2,
+            duration_ms: 1,
+            peak_rss_bytes: Some(peak),
+            peak_process: Some(cairn_common::executor_protocol::PeakProcess {
+                bytes: peak,
+                name: Some("rustc".into()),
+            }),
+            cpu: None,
+            granted_units: None,
+            disk_delta_bytes: None,
+            sandbox_denials: Vec::new(),
+            tracked_modifications: None,
+            environment_fingerprint: String::new(),
+            verdict_platform: None,
+            verdict_arch: None,
+            toolchain_fingerprint: None,
+            verdict_environment_hash: None,
+            stop: None,
+            build_jobs: None,
+            unrecorded_cache_checkpoint: None,
+            profile_refusal: None,
+            build_job_processes: None,
+            operator_environment: None,
+        }
+        };
+        let outcomes = vec![
+            // Placed narrow, widened to the workspace.
+            item("rust-tests-0", "heavy", 17 * GIB),
+            // Placed heavy, compiled only a leaf crate.
+            item("rust-tests-1", "narrow", 3 * GIB),
+        ];
+        let mut outcome = completed_for(&request, COLOCATED_EXECUTOR_ID, generation);
+        if let CellOutcome::Completed { output, .. } = &mut outcome {
+            *output = serde_json::to_string(&outcomes).unwrap();
+        }
+        fleet.handle_executor_message(
+            COLOCATED_EXECUTOR_ID,
+            generation,
+            ExecutorMessage::Result {
+                request_id: request.request_id.clone(),
+                attempt_id: request.attempt_id.clone(),
+                outcome,
+            },
+        );
+    });
+    let mut request = provenance_request();
+    request.repository = RepositoryLocator::ScratchOnly {
+        owner_id: request.project_id.clone(),
+    };
+    request.command_resource_identity = None;
+    let batch = ProcessBatch {
+        preview: None,
+        files: Vec::new(),
+        runtime_packages: Vec::new(),
+        sequential: true,
+        stop_on_error: false,
+        sandbox_mode: ProcessSandboxMode::Unconfined,
+        timeout_bases: Vec::new(),
+        items,
+        runner_context_id: None,
+        execution_residency: None,
+        containment: None,
+        node_scratch: None,
+    };
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        orch.fleet.submit_execution(&orch, request, Some(batch)),
+    )
+    .await
+    .expect("the batch settles");
+    machine.await.unwrap();
+    assert!(
+        matches!(outcome, CellOutcome::Completed { .. }),
+        "{outcome:?}"
+    );
+    let rows = orch
+        .db
+        .local
+        .read(|conn| {
+            Box::pin(async move {
+                let mut rows = conn
+                    .query(
+                        "SELECT suite_key, upper_process_peak_bytes FROM suite_memory_evidence ORDER BY suite_key",
+                        (),
+                    )
+                    .await?;
+                let mut found = Vec::new();
+                while let Some(row) = rows.next().await? {
+                    found.push((row.get::<String>(0)?, row.get::<i64>(1)? as u64));
+                }
+                Ok(found)
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows[0].0.ends_with("/rust-tests"), "{rows:?}");
+    assert_eq!(
+        rows[0].1,
+        17 * GIB,
+        "the widened lane raised the heavy suite"
+    );
+    assert!(rows[1].0.ends_with("/rust-tests:narrow"), "{rows:?}");
+    assert_eq!(
+        rows[1].1,
+        3 * GIB,
+        "the narrow suite holds only the narrow lane"
+    );
 }
 
 fn held_by(pid: u32) -> cairn_common::executor_protocol::ColocatedGenerationHold {

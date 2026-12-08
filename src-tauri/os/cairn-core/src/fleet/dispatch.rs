@@ -4098,6 +4098,8 @@ impl Fleet {
                     )
                     .await;
                 }
+                // A kill leaves no result to read, so it stays on the
+                // identity the run was placed under.
                 resource_profiles::observe_memory_kill(
                     db.clone(),
                     profile_identity.as_ref(),
@@ -4109,9 +4111,16 @@ impl Fleet {
                     *exit_code == Some(0) && !*timed_out,
                     output,
                 );
+                let (learned_identity, learned_suite) = resource_profiles::learned_as(
+                    &admission_request.project_id,
+                    profile_identity.as_ref(),
+                    request_suite.as_deref(),
+                    admission_request.command_class,
+                    output,
+                );
                 resource_profiles::observe_suite(
                     db.clone(),
-                    request_suite.as_deref(),
+                    learned_suite.as_deref(),
                     admission_request.command_class,
                     &profile_context,
                     metadata,
@@ -4122,7 +4131,7 @@ impl Fleet {
                 .await;
                 resource_profiles::observe_completed(
                     db,
-                    profile_identity.as_ref(),
+                    learned_identity.as_ref(),
                     &profile_context,
                     metadata,
                     kind,
@@ -4171,13 +4180,28 @@ impl Fleet {
                 // began on the cell its warmth describes; any other began on
                 // what the items before or beside it built.
                 let began_on_the_cell = |index: usize| index == 0 && !batch_items_share_the_machine;
+                // Each item teaches the class its runner declared compiling,
+                // which may not be the class it was placed under.
+                let learned: Vec<_> = items
+                    .iter()
+                    .enumerate()
+                    .map(|(index, item)| {
+                        resource_profiles::learned_as(
+                            &admission_request.project_id,
+                            batch_profile_identities.get(index).and_then(Option::as_ref),
+                            batch_suites.get(index).and_then(|suite| suite.as_deref()),
+                            batch_classes[index],
+                            &item.body,
+                        )
+                    })
+                    .collect();
                 for (index, item) in items.iter().enumerate() {
                     if item.suspended {
                         continue;
                     }
                     resource_profiles::observe_suite(
                         db.clone(),
-                        batch_suites.get(index).and_then(|suite| suite.as_deref()),
+                        learned[index].1.as_deref(),
                         batch_classes[index],
                         &profile_context,
                         &metadata.for_batch_item(item),
@@ -4233,7 +4257,7 @@ impl Fleet {
                     .await;
                     resource_profiles::observe_completed(
                         db.clone(),
-                        Some(identity),
+                        learned[index].0.as_ref(),
                         &profile_context,
                         &item_meta,
                         kind,

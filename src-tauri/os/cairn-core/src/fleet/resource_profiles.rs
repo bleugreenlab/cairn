@@ -1,5 +1,6 @@
 use super::profile_reads::{Lookup, Writing};
 use super::{ResourceReservation, ResourceReservationSource};
+use crate::execution::selection::MemoryClass;
 use crate::storage::LocalDb;
 #[cfg(test)]
 use cairn_common::executor_protocol::BuildJobProcesses;
@@ -905,6 +906,80 @@ pub(super) fn ad_hoc_identity(
         ),
         suite: None,
     })
+}
+
+/// What marks the narrow half of a configured check's split profile, on both
+/// its identity key and its suite.
+const NARROW_CLASS_SUFFIX: &str = ":narrow";
+
+/// The narrow identity of a configured check (`narrowMemoryClass` in
+/// docs/checks.md): its own key and suite, marked. Keyed on the class, never on
+/// what a run selects, so every narrow run of the check shares one profile.
+pub(crate) fn narrow_identity(identity: &CommandResourceIdentity) -> CommandResourceIdentity {
+    let heavy = heavy_identity(identity);
+    CommandResourceIdentity {
+        key: format!("{}{NARROW_CLASS_SUFFIX}", heavy.key),
+        suite: heavy
+            .suite
+            .map(|suite| format!("{suite}{NARROW_CLASS_SUFFIX}")),
+        ..heavy
+    }
+}
+
+/// The check's own identity, which its heavy runs are placed and learned by.
+fn heavy_identity(identity: &CommandResourceIdentity) -> CommandResourceIdentity {
+    let unmarked = |value: &str| {
+        value
+            .strip_suffix(NARROW_CLASS_SUFFIX)
+            .unwrap_or(value)
+            .to_string()
+    };
+    CommandResourceIdentity {
+        key: unmarked(&identity.key),
+        suite: identity.suite.as_deref().map(unmarked),
+        ..identity.clone()
+    }
+}
+
+/// The identity a configured check's completed run teaches: the class its
+/// runner declared compiling, whichever class placement chose. A run placed
+/// narrow that widened teaches the heavy profile, so the narrow one is never
+/// raised by a whole-workspace compile, and a heavy-placed run the runner kept
+/// narrow teaches the narrow one. A run that declares nothing is heavy. An
+/// identity with no suite is an agent's ad-hoc command and is never remapped.
+pub(super) fn learning_identity(
+    placed: &CommandResourceIdentity,
+    declared: Option<MemoryClass>,
+) -> CommandResourceIdentity {
+    if placed.suite.is_none() {
+        return placed.clone();
+    }
+    match declared {
+        Some(MemoryClass::Narrow) => narrow_identity(placed),
+        Some(MemoryClass::Heavy) | None => heavy_identity(placed),
+    }
+}
+
+/// The identity and suite a completed item teaches, from the ones it was
+/// placed under and the result `output` it returned.
+pub(super) fn learned_as(
+    project_id: &str,
+    placed: Option<&CommandResourceIdentity>,
+    placed_suite: Option<&str>,
+    class: CellCommandClass,
+    output: &str,
+) -> (Option<CommandResourceIdentity>, Option<String>) {
+    match placed {
+        Some(placed) if placed.suite.is_some() => {
+            let identity = learning_identity(
+                placed,
+                crate::execution::check_parsers::declared_memory_class(output),
+            );
+            let suite = suite_key(project_id, Some(&identity), class);
+            (Some(identity), suite)
+        }
+        _ => (placed.cloned(), placed_suite.map(str::to_owned)),
+    }
 }
 
 /// What marks a suite keyed by command class rather than by a check's name.
@@ -5759,6 +5834,64 @@ mod process_peak_tests {
         .demand
         .unwrap();
         assert_eq!(demand.peak_bytes, 10 * GIB);
+    }
+}
+
+#[cfg(test)]
+mod memory_class_tests {
+    use super::*;
+
+    fn heavy() -> CommandResourceIdentity {
+        CommandResourceIdentity {
+            version: 1,
+            key: "abc123".into(),
+            suite: Some("rust-tests".into()),
+        }
+    }
+
+    #[test]
+    fn a_run_teaches_the_class_its_runner_declared_not_the_one_it_was_placed_by() {
+        let narrow = narrow_identity(&heavy());
+        assert_eq!(narrow.key, "abc123:narrow");
+        assert_eq!(narrow.suite.as_deref(), Some("rust-tests:narrow"));
+        assert_eq!(narrow_identity(&narrow), narrow, "marking is idempotent");
+        assert_eq!(heavy_identity(&narrow), heavy());
+
+        for placed in [heavy(), narrow.clone()] {
+            assert_eq!(
+                learning_identity(&placed, Some(MemoryClass::Narrow)),
+                narrow
+            );
+            // A narrow-placed run that widened, and a run that declares
+            // nothing, teach the heavy profile.
+            assert_eq!(
+                learning_identity(&placed, Some(MemoryClass::Heavy)),
+                heavy()
+            );
+            assert_eq!(learning_identity(&placed, None), heavy());
+        }
+
+        // An agent's ad-hoc command has no suite and is never remapped.
+        let ad_hoc = CommandResourceIdentity {
+            suite: None,
+            ..heavy()
+        };
+        assert_eq!(
+            learning_identity(&ad_hoc, Some(MemoryClass::Narrow)),
+            ad_hoc
+        );
+
+        let output = "CAIRN_CHECK_RESULT_JSON={\"schemaVersion\":1,\"memoryClass\":\"narrow\"}";
+        assert_eq!(
+            learned_as(
+                "p",
+                Some(&heavy()),
+                Some("p/rust-tests"),
+                CellCommandClass::CargoTest,
+                output
+            ),
+            (Some(narrow), Some("p/rust-tests:narrow".to_string()))
+        );
     }
 }
 

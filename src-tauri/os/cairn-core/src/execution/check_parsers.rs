@@ -956,6 +956,20 @@ pub(crate) fn declared_empty_selection(output: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// The memory class the runner declared it compiled (`memoryClass` in its
+/// result file), which decides the profile a configured check's run teaches.
+/// `None` when the result is missing, malformed, or makes no declaration.
+pub(crate) fn declared_memory_class(
+    output: &str,
+) -> Option<crate::execution::selection::MemoryClass> {
+    use crate::execution::selection::MemoryClass;
+    match structured_artifact(output)?.get("memoryClass")?.as_str()? {
+        "narrow" => Some(MemoryClass::Narrow),
+        "heavy" => Some(MemoryClass::Heavy),
+        _ => None,
+    }
+}
+
 /// Parse the result file. Only parsers this core understands are accepted: a
 /// per-test result from any [`TEST_RUNNER_PARSERS`] runner, or a
 /// [`LINT_PARSERS`] verdict. Anything else (an unknown parser, malformed JSON)
@@ -3127,6 +3141,37 @@ test result: FAILED. 2 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; 
         assert!(!declared_empty_selection(&format!(
             "{RESULT_ARTIFACT_JSON_MARKER}{{\"selection\":\"empty\""
         )));
+    }
+
+    #[test]
+    fn the_trailing_result_declares_the_memory_class() {
+        use crate::execution::selection::MemoryClass;
+        let result = |class: &str| {
+            format!(r#"{RESULT_ARTIFACT_JSON_MARKER}{{"schemaVersion":1,"memoryClass":"{class}"}}"#)
+        };
+        assert_eq!(
+            declared_memory_class(&result("narrow")),
+            Some(MemoryClass::Narrow)
+        );
+        // The executor's trailing marker speaks for the run.
+        assert_eq!(
+            declared_memory_class(&format!("{}\n{}", result("narrow"), result("heavy"))),
+            Some(MemoryClass::Heavy)
+        );
+        assert_eq!(declared_memory_class(&result("medium")), None);
+        assert_eq!(
+            declared_memory_class(&format!(
+                r#"{RESULT_ARTIFACT_JSON_MARKER}{{"schemaVersion":1,"selection":"full"}}"#
+            )),
+            None
+        );
+        assert_eq!(
+            declared_memory_class(&format!(
+                r#"{RESULT_ARTIFACT_JSON_MARKER}{{"schemaVersion":2,"memoryClass":"narrow"}}"#
+            )),
+            None
+        );
+        assert_eq!(declared_memory_class("no result\n"), None);
     }
 
     /// The executor appends its marker after the child exits, so a command that

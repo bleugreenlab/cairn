@@ -3373,6 +3373,7 @@ mod tests {
                     base_relative: false,
                     main_cadence: None,
                     tree: Default::default(),
+                    narrow_memory_class: None,
                 },
             ),
             (
@@ -3394,6 +3395,7 @@ mod tests {
                     base_relative: false,
                     main_cadence: None,
                     tree: Default::default(),
+                    narrow_memory_class: None,
                 },
             ),
         ]);

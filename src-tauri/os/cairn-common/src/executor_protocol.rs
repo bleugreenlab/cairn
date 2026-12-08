@@ -11030,6 +11030,14 @@ pub struct LearnedResourceEstimate {
 /// machine's builds read as present only from its Hugging Face cache, and its
 /// starts reuse nothing.
 /// Older executors: gated by [`PeerFeature::LocalWeightReuse`].
+///
+/// cairn/8518 does not move the number. A configured check that declares
+/// `narrowMemoryClass` may now be placed under a second command resource
+/// identity (`<key>:narrow`, suite `<check>:narrow`) and carries a
+/// `CAIRN_CHECK_MEMORY_CLASS` entry in its item's existing `env`. Both are
+/// runner-side values in fields an executor already passes through without
+/// reading, and the runner learns the class from the check's own result file,
+/// so an older executor runs and reports the item exactly as before.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 195;
 
 /// The version `build.rs` derived from the paragraphs above

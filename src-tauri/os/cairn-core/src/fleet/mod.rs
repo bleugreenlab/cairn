@@ -39,6 +39,7 @@ pub mod repair;
 pub mod residency;
 pub mod resident_relay;
 mod resource_profiles;
+pub(crate) use resource_profiles::narrow_identity;
 pub mod seat;
 pub use cairn_common::executor_protocol::memory_reservation_cap;
 pub mod rollout;

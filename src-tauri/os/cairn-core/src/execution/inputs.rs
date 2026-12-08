@@ -256,6 +256,9 @@ impl std::fmt::Debug for InputSelector {
 pub(crate) struct ResolvedInputs {
     selectors: HashMap<String, InputSelector>,
     extra_inputs: HashMap<String, Vec<String>>,
+    /// The tree's Rust graph, derived only when a check declares
+    /// `narrowMemoryClass`, which asks it what a run's test build compiles.
+    rust_graph: Option<Arc<DomainGraph>>,
 }
 
 static EVERYTHING: OnceLock<InputSelector> = OnceLock::new();
@@ -268,11 +271,18 @@ impl ResolvedInputs {
         extra_inputs: &HashMap<String, Vec<String>>,
         tree: &TreeSnapshot<'_>,
     ) -> Self {
-        let graph = if checks.values().any(|check| check.scope.is_some()) {
+        let graph = if checks
+            .values()
+            .any(|check| check.scope.is_some() || check.narrow_memory_class.is_some())
+        {
             project_graph(tree)
         } else {
             None
         };
+        let rust_graph = graph
+            .as_ref()
+            .and_then(|graph| graph.domain(Domain::Rust))
+            .cloned();
         let selectors = checks
             .iter()
             .map(|(name, check)| {
@@ -285,6 +295,94 @@ impl ResolvedInputs {
         Self {
             selectors,
             extra_inputs: extra_inputs.clone(),
+            rust_graph,
+        }
+    }
+
+    /// The memory class of a related run of `check` over `matched`.
+    ///
+    /// Narrow only when it is provable from this tree alone: the check declares
+    /// `narrowMemoryClass`, its every excluded crate is a workspace member, each
+    /// matched path is a `.rs` file under a member's `src/` or `tests/` that no
+    /// crate declares as an extra input, no such member is excluded as
+    /// selected, and the test build of those members reaches no excluded
+    /// crate. Every other run is heavy, which only ever costs a small machine a
+    /// lane it could have held.
+    ///
+    /// The runner plans from the same paths with more knowledge (reverse
+    /// references, source scans, a widened pass), and states the class it
+    /// actually compiled in its result. scripts/lib/rust-related.test.ts holds
+    /// that a path this calls narrow is planned narrow there too.
+    pub(crate) fn memory_class(
+        &self,
+        check: &CheckCommand,
+        matched: &[String],
+    ) -> crate::execution::selection::MemoryClass {
+        use crate::execution::selection::MemoryClass;
+        let Some(declaration) = check.narrow_memory_class.as_ref() else {
+            return MemoryClass::Heavy;
+        };
+        let Some(graph) = self.rust_graph.as_ref() else {
+            return MemoryClass::Heavy;
+        };
+        if matched.is_empty()
+            || declaration.excludes_crates.is_empty()
+            || declaration
+                .excludes_crates
+                .iter()
+                .chain(&declaration.excludes_selected)
+                .any(|name| !graph.nodes.contains_key(name))
+        {
+            return MemoryClass::Heavy;
+        }
+        let extra_globs: Vec<String> = self.extra_inputs.values().flatten().cloned().collect();
+        let extra = if extra_globs.is_empty() {
+            None
+        } else {
+            match build_glob_set(&extra_globs) {
+                Ok(set) => Some(set),
+                Err(_) => return MemoryClass::Heavy,
+            }
+        };
+        let mut owners = BTreeSet::new();
+        for path in matched {
+            if graph.globals.contains(path) || extra.as_ref().is_some_and(|set| set.is_match(path))
+            {
+                return MemoryClass::Heavy;
+            }
+            let Some(owner) = graph.owner(path) else {
+                return MemoryClass::Heavy;
+            };
+            let node = &graph.nodes[owner];
+            let within = node
+                .roots
+                .iter()
+                .filter_map(|root| path.strip_prefix(root.as_str()))
+                .max_by_key(|rest| std::cmp::Reverse(rest.len()));
+            let crate_source = within.is_some_and(|rel| {
+                rel.ends_with(".rs") && (rel.starts_with("src/") || rel.starts_with("tests/"))
+            });
+            if node.roots_unknown
+                || owner == RUST_WORKSPACE_HACK
+                || !crate_source
+                || declaration
+                    .excludes_selected
+                    .iter()
+                    .any(|name| name == owner)
+            {
+                return MemoryClass::Heavy;
+            }
+            owners.insert(owner.to_string());
+        }
+        let built = graph.test_build_closure(&owners);
+        if declaration
+            .excludes_crates
+            .iter()
+            .any(|name| built.contains(name))
+        {
+            MemoryClass::Heavy
+        } else {
+            MemoryClass::Narrow
         }
     }
 
@@ -570,6 +668,9 @@ struct DomainNode {
     roots_unknown: bool,
     /// Names of nodes in the same domain this one depends on, directly.
     deps: BTreeSet<String>,
+    /// The subset of `deps` a dependent's build compiles too: a Rust node's
+    /// normal and build dependencies, without the ones only its own tests use.
+    built_deps: BTreeSet<String>,
 }
 
 #[derive(Debug, Default)]
@@ -607,6 +708,30 @@ impl DomainGraph {
                         stack.push(dep.clone());
                     }
                 }
+            }
+        }
+        out
+    }
+
+    /// The nodes a test build of `roots` compiles: the roots, every dependency
+    /// of theirs (their tests are what is built, so dev-dependencies count),
+    /// and the normal and build dependencies of everything reached. A
+    /// dependency's own dev-dependencies are never built for a dependent.
+    /// `testBuildClosure` in scripts/lib/rust-related.ts is the runner's
+    /// answer to the same question, over `cargo metadata`.
+    fn test_build_closure(&self, roots: &BTreeSet<String>) -> BTreeSet<String> {
+        let mut out: BTreeSet<String> = roots.clone();
+        let mut stack: Vec<String> = roots
+            .iter()
+            .filter_map(|root| self.nodes.get(root))
+            .flat_map(|node| node.deps.iter().cloned())
+            .collect();
+        while let Some(name) = stack.pop() {
+            if !out.insert(name.clone()) {
+                continue;
+            }
+            if let Some(node) = self.nodes.get(&name) {
+                stack.extend(node.built_deps.iter().cloned());
             }
         }
         out
@@ -766,6 +891,9 @@ const RUST_GLOBALS: &[&str] = &[
 ];
 
 const RUST_WORKSPACE_MANIFEST: &str = "src-tauri/Cargo.toml";
+/// The generated crate that sets every scoped build's features (tenet 1503).
+/// An edit to it changes what every related build compiles.
+const RUST_WORKSPACE_HACK: &str = "cairn-workspace-hack";
 const RUST_WORKSPACE_ROOT: &str = "src-tauri";
 
 /// The Rust domain, or `None` if any part of the member list could not be read.
@@ -829,21 +957,28 @@ fn derive_rust_graph(sources: &BTreeMap<&str, &str>) -> Option<DomainGraph> {
     }
 
     let member_names: BTreeSet<&str> = parsed.iter().map(|(name, _, _)| name.as_str()).collect();
+    let inherited = workspace
+        .get("workspace")
+        .and_then(|ws| ws.get("dependencies"))
+        .and_then(|deps| deps.as_table());
 
     // Pass two: internal edges, now that every member name is known.
     for (name, dir, doc) in &parsed {
-        let mut declared = BTreeSet::new();
-        collect_cargo_deps(doc, &mut declared);
-        let deps = declared
-            .into_iter()
-            .filter(|dep| dep != name && member_names.contains(dep.as_str()))
-            .collect();
+        let internal = |tables: &[&str]| -> BTreeSet<String> {
+            let mut declared = BTreeSet::new();
+            collect_cargo_deps(doc, tables, inherited, &mut declared);
+            declared
+                .into_iter()
+                .filter(|dep| dep != name && member_names.contains(dep.as_str()))
+                .collect()
+        };
         graph.nodes.insert(
             name.clone(),
             DomainNode {
                 roots: vec![format!("{dir}/")],
                 roots_unknown: false,
-                deps,
+                deps: internal(CARGO_DEPENDENCY_TABLES),
+                built_deps: internal(CARGO_BUILT_DEPENDENCY_TABLES),
             },
         );
     }
@@ -855,33 +990,66 @@ fn derive_rust_graph(sources: &BTreeMap<&str, &str>) -> Option<DomainGraph> {
 /// crate's own tests compile against it), a `[build-dependencies]` edge is real
 /// (its build script does), and a `[target.'cfg(unix)'.dependencies]` edge is
 /// real on the platforms the check runs on.
-fn collect_cargo_deps(doc: &toml::Value, out: &mut BTreeSet<String>) {
-    const TABLES: &[&str] = &["dependencies", "dev-dependencies", "build-dependencies"];
-    for table in TABLES {
+const CARGO_DEPENDENCY_TABLES: &[&str] =
+    &["dependencies", "dev-dependencies", "build-dependencies"];
+
+/// The tables whose edges a dependent's build compiles as well.
+const CARGO_BUILT_DEPENDENCY_TABLES: &[&str] = &["dependencies", "build-dependencies"];
+
+/// Every name in `tables`, at the top level and under each `[target.*]`.
+/// `inherited` is the workspace's `[workspace.dependencies]`.
+fn collect_cargo_deps(
+    doc: &toml::Value,
+    tables: &[&str],
+    inherited: Option<&toml::Table>,
+    out: &mut BTreeSet<String>,
+) {
+    for table in tables {
         if let Some(table) = doc.get(table).and_then(|value| value.as_table()) {
-            push_cargo_deps(table, out);
+            push_cargo_deps(table, inherited, out);
         }
     }
     if let Some(targets) = doc.get("target").and_then(|value| value.as_table()) {
         for cfg in targets.values() {
-            for table in TABLES {
+            for table in tables {
                 if let Some(table) = cfg.get(table).and_then(|value| value.as_table()) {
-                    push_cargo_deps(table, out);
+                    push_cargo_deps(table, inherited, out);
                 }
             }
         }
     }
 }
 
-fn push_cargo_deps(table: &toml::Table, out: &mut BTreeSet<String>) {
-    for (key, value) in table {
-        // `renamed = { package = "real-name", ... }` depends on `real-name`.
-        let name = value
+fn push_cargo_deps(
+    table: &toml::Table,
+    inherited: Option<&toml::Table>,
+    out: &mut BTreeSet<String>,
+) {
+    let package = |value: &toml::Value| {
+        value
             .as_table()
             .and_then(|detail| detail.get("package"))
             .and_then(|package| package.as_str())
-            .unwrap_or(key.as_str());
-        out.insert(name.to_string());
+            .map(str::to_owned)
+    };
+    for (key, value) in table {
+        // `renamed = { package = "real-name", ... }` depends on `real-name`,
+        // and `renamed = { workspace = true }` on whatever package the
+        // workspace's own `renamed` entry names. Dropping the rename would
+        // read an edge into a member as one to an outside crate, and lose it.
+        let inherits = value
+            .as_table()
+            .and_then(|detail| detail.get("workspace"))
+            .and_then(|flag| flag.as_bool())
+            == Some(true);
+        let name = package(value)
+            .or_else(|| {
+                inherits
+                    .then(|| inherited.and_then(|deps| deps.get(key)).and_then(package))
+                    .flatten()
+            })
+            .unwrap_or_else(|| key.clone());
+        out.insert(name);
     }
 }
 
@@ -989,7 +1157,7 @@ fn derive_ts_graph(sources: &BTreeMap<&str, &str>) -> Option<DomainGraph> {
         DomainNode {
             roots: root_roots,
             roots_unknown: root_roots_unknown,
-            deps: BTreeSet::new(),
+            ..Default::default()
         },
     );
     for (name, dir, _) in &packages {
@@ -998,7 +1166,7 @@ fn derive_ts_graph(sources: &BTreeMap<&str, &str>) -> Option<DomainGraph> {
             DomainNode {
                 roots: vec![format!("{dir}/")],
                 roots_unknown: false,
-                deps: BTreeSet::new(),
+                ..Default::default()
             },
         );
     }
@@ -1013,6 +1181,7 @@ fn derive_ts_graph(sources: &BTreeMap<&str, &str>) -> Option<DomainGraph> {
                 roots: vec!["scripts/".to_string()],
                 roots_unknown: false,
                 deps: BTreeSet::from([root_name.to_string()]),
+                ..Default::default()
             },
         );
     }
@@ -1378,6 +1547,7 @@ mod tests {
             base_relative: false,
             main_cadence: None,
             tree: Default::default(),
+            narrow_memory_class: None,
         }
     }
 
@@ -2117,5 +2287,193 @@ mid = { path = "os/mid", package = "cairn-mid" }
             None,
             Some(&["rust:cairn-core"])
         )]));
+    }
+
+    // --- the memory class of a related run -----------------------------------
+
+    /// rust-tests as `.cairn/config.yaml` declares it.
+    fn split_check() -> CheckCommand {
+        CheckCommand {
+            narrow_memory_class: Some(crate::config::project_settings::NarrowMemoryClass {
+                excludes_crates: vec!["cairn-core".into(), "cairn".into()],
+                excludes_selected: vec!["cairn-sandbox".into(), "cairn-vcs".into()],
+            }),
+            ..check(
+                "bun run test:rust {changedFiles}",
+                Some(&["src-tauri/**"]),
+                None,
+            )
+        }
+    }
+
+    fn memory_class_of(
+        check: &CheckCommand,
+        extra_inputs: &HashMap<String, Vec<String>>,
+        paths: &[&str],
+    ) -> crate::execution::selection::MemoryClass {
+        let fixture = real_workspace();
+        let entries = fixture.entries();
+        let snapshot = TreeSnapshot::new(Some(&entries), &fixture);
+        let checks = HashMap::from([("rust-tests".to_string(), check.clone())]);
+        let matched: Vec<String> = paths.iter().map(|path| path.to_string()).collect();
+        ResolvedInputs::resolve(&checks, extra_inputs, &snapshot).memory_class(check, &matched)
+    }
+
+    #[test]
+    fn a_test_build_closure_counts_dev_dependencies_of_its_roots_only() {
+        let fixture = TreeFixture::new()
+            .file(
+                "src-tauri/Cargo.toml",
+                "[workspace]\nmembers = [\"a\", \"b\", \"c\", \"d\"]\n",
+            )
+            .file(
+                "src-tauri/a/Cargo.toml",
+                "[package]\nname = \"a\"\n[dev-dependencies]\nb = { path = \"../b\" }\n",
+            )
+            .file(
+                "src-tauri/b/Cargo.toml",
+                "[package]\nname = \"b\"\n[dependencies]\nd = { path = \"../d\" }\n\
+                 [dev-dependencies]\nc = { path = \"../c\" }\n",
+            )
+            .file("src-tauri/c/Cargo.toml", "[package]\nname = \"c\"\n")
+            .file("src-tauri/d/Cargo.toml", "[package]\nname = \"d\"\n");
+        let rust = domain_of(&fixture, Domain::Rust);
+        assert_eq!(names(&rust.test_build_closure(&seed("a"))), ["a", "b", "d"]);
+        // A scope's input closure still follows every edge: b's own tests
+        // compile c, so c's files are inputs of a check scoped to a.
+        assert!(rust.forward_closure(&seed("a")).contains("c"));
+
+        // An edge renamed in `[workspace.dependencies]` and inherited with
+        // `workspace = true`, in each table, is an edge to the package it names.
+        for table in ["dependencies", "build-dependencies", "dev-dependencies"] {
+            let fixture = TreeFixture::new()
+                .file(
+                    "src-tauri/Cargo.toml",
+                    "[workspace]\nmembers = [\"leaf\", \"core\"]\n\
+                     [workspace.dependencies]\n\
+                     core_alias = { package = \"core\", path = \"core\" }\n",
+                )
+                .file(
+                    "src-tauri/leaf/Cargo.toml",
+                    &format!(
+                        "[package]\nname = \"leaf\"\n[{table}]\ncore_alias = {{ workspace = true }}\n"
+                    ),
+                )
+                .file("src-tauri/core/Cargo.toml", "[package]\nname = \"core\"\n");
+            let rust = domain_of(&fixture, Domain::Rust);
+            assert!(
+                rust.test_build_closure(&seed("leaf")).contains("core"),
+                "{table}"
+            );
+        }
+
+        let real = domain_of(&real_workspace(), Domain::Rust);
+        for (root, builds_core) in [
+            ("cairn-common", false),
+            ("cairn-models", false),
+            // cairn-exec's dev-dependency cairn-transport builds cairn-core.
+            ("cairn-exec", true),
+            ("cairn-orch", true),
+        ] {
+            assert_eq!(
+                real.test_build_closure(&seed(root)).contains("cairn-core"),
+                builds_core,
+                "{root}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_related_run_is_narrow_only_when_its_test_build_avoids_the_heavy_crates() {
+        use crate::execution::selection::MemoryClass;
+        let check = split_check();
+        let none = HashMap::new();
+        for narrow in [
+            &["src-tauri/os/cairn-common/src/paths.rs"][..],
+            &["src-tauri/os/cairn-uri/src/lib.rs"],
+            &["src-tauri/os/cairn-models/tests/pin.rs"],
+            // cairn-db's test build compiles cairn-sandbox, but does not run its tests.
+            &["src-tauri/os/cairn-db/src/storage/mod.rs"],
+            &[
+                "src-tauri/os/cairn-common/src/paths.rs",
+                "src-tauri/os/cairn-uri/src/lib.rs",
+            ],
+        ] {
+            assert_eq!(
+                memory_class_of(&check, &none, narrow),
+                MemoryClass::Narrow,
+                "{narrow:?}"
+            );
+        }
+        for heavy in [
+            &["src-tauri/os/cairn-core/src/lib.rs"][..],
+            &["src-tauri/cairn-orch/src/main.rs"],
+            &["src-tauri/os/cairn-resources/src/lib.rs"],
+            &["src-tauri/cairn-exec/src/lib.rs"],
+            &["src-tauri/src/lib.rs"],
+            // Their own tests need the app's prerequisites.
+            &["src-tauri/os/cairn-vcs/src/lib.rs"],
+            &["src-tauri/os/cairn-sandbox/src/lib.rs"],
+            // A narrow file beside a heavy one.
+            &[
+                "src-tauri/os/cairn-common/src/paths.rs",
+                "src-tauri/os/cairn-core/src/lib.rs",
+            ],
+            // Anything but a crate's own source.
+            &["src-tauri/os/cairn-common/Cargo.toml"],
+            &["src-tauri/os/cairn-common/build.rs"],
+            &["src-tauri/os/cairn-common/benches/fanout.rs"],
+            &["src-tauri/Cargo.lock"],
+            &["src-tauri/tauri.conf.json"],
+            &["src-tauri/os/cairn-workspace-hack/src/lib.rs"],
+            &["docs/checks.md"],
+            &[],
+        ] {
+            assert_eq!(
+                memory_class_of(&check, &none, heavy),
+                MemoryClass::Heavy,
+                "{heavy:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_extra_input_or_an_unprovable_declaration_keeps_a_run_heavy() {
+        use crate::execution::selection::MemoryClass;
+        let file = ["src-tauri/os/cairn-common/src/paths.rs"];
+        let none = HashMap::new();
+        // Another crate reads the file, so the runner selects that crate too.
+        let read_elsewhere = extra(&[("rust:cairn-core", &["src-tauri/os/cairn-common/src/**"])]);
+        assert_eq!(
+            memory_class_of(&split_check(), &read_elsewhere, &file),
+            MemoryClass::Heavy
+        );
+        // No split declared.
+        let undeclared = check(
+            "bun run test:rust {changedFiles}",
+            Some(&["src-tauri/**"]),
+            None,
+        );
+        assert_eq!(
+            memory_class_of(&undeclared, &none, &file),
+            MemoryClass::Heavy
+        );
+        // An excluded crate the workspace does not have: the declaration and the
+        // graph disagree, so nothing is proven.
+        let mut renamed = split_check();
+        renamed
+            .narrow_memory_class
+            .as_mut()
+            .unwrap()
+            .excludes_crates
+            .push("cairn-kernel".into());
+        assert_eq!(memory_class_of(&renamed, &none, &file), MemoryClass::Heavy);
+        // No tree, no graph.
+        let checks = HashMap::from([("rust-tests".to_string(), split_check())]);
+        let treeless = ResolvedInputs::resolve(&checks, &none, &TreeSnapshot::empty());
+        assert_eq!(
+            treeless.memory_class(&split_check(), &[file[0].to_string()]),
+            MemoryClass::Heavy
+        );
     }
 }

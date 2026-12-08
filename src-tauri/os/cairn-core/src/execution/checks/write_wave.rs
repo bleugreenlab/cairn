@@ -2399,6 +2399,7 @@ impl WriteWaveRequests {
                 resource_identity: CheckResourceIdentityInput::Configured {
                     name: plan.name.clone(),
                     check: configured.clone(),
+                    memory_class: plan.memory_class,
                 },
                 command,
                 stream_id,

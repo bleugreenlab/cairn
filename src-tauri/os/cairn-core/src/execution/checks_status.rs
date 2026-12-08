@@ -5078,6 +5078,7 @@ pub(crate) mod complete_input_projection_tests {
                         verdict_runtime: crate::execution::check_identity::expected_verdict_runtime(
                             configured, TOOLS,
                         ),
+                        memory_class: Default::default(),
                     },
                     "input".to_string(),
                 )

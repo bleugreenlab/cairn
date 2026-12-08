@@ -89,6 +89,7 @@ fn manual_check_wire(
             )
             .unwrap(),
             CheckResourceClass::Shared,
+            crate::execution::selection::MemoryClass::Heavy,
             0,
             InfraScopes::head_only("job", "commit"),
             transport,

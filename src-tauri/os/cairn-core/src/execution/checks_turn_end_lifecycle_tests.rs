@@ -655,6 +655,7 @@ fn plan(member: &str, head: &str) -> (CheckPlan, String) {
                 &configured,
                 crate::execution::checks::check_toolchain_identity(),
             ),
+            memory_class: Default::default(),
         },
         input_hash(member, head),
     )
