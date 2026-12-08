@@ -94,7 +94,7 @@ use serde_json::{json, Map, Value as Json};
 use futures_util::future::BoxFuture;
 
 use super::migrate::{
-    delete_only, direct, owned, owner, OwnerSet, TableCopySpec, CHANNEL_KEY_ADDRESSED, COPY_ORDER,
+    delete_only, owned, owner, OwnerSet, TableCopySpec, CHANNEL_KEY_ADDRESSED, COPY_ORDER,
 };
 use crate::models::Event;
 use crate::storage::content_store::content_hash;
@@ -139,49 +139,19 @@ const EXPORT_LABELS: TableCopySpec = export_only(
 const EXPORT_ONLY: &[TableCopySpec] = &[
     // Subquerying the owning table directly.
     export_only("execution_gates", "execution_id IN (SELECT id FROM executions WHERE project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1))"),
-    export_only("execution_supersessions", "issue_id IN (SELECT id FROM issues WHERE project_id = ?1)"),
     export_only("ask_conditions", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
     export_only("placement_defaults", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1) OR thread_id IN (SELECT id FROM threads WHERE project_id = ?1)"),
-    export_only("job_file_activity", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
-    export_only("job_presence", "project_id = ?1 OR job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
     export_only("pr_resolution_attributions", "merge_request_id IN (SELECT id FROM merge_requests WHERE project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1) OR job_id IN (SELECT id FROM jobs WHERE project_id = ?1))"),
-    export_only("tool_analytics_hourly", "project_id = ?1 OR run_id IN (SELECT id FROM runs WHERE project_id = ?1)"),
-    export_only("run_activity_minutes", "run_id IN (SELECT id FROM runs WHERE project_id = ?1)"),
-    export_only("run_batch_requests", "project_id = ?1"),
     export_only("write_check_waves", "project_id = ?1"),
     export_only("branch_conflict_episodes", "project_id = ?1"),
-    export_only("token_forecast_labels", "issue_id IN (SELECT id FROM issues WHERE project_id = ?1)"),
-    // Naming the project directly.
-    export_only("resource_notices", "project_id = ?1"),
-    export_only("config_disables", "project_id = ?1"),
-    export_only("execution_queue", "project_id = ?1"),
-    export_only("executor_preparation_refusals", "project_id = ?1"),
-    export_only("held_publications", "project_id = ?1"),
-    export_only("ingress_endpoints", "project_id = ?1"),
-    export_only("ingress_events", "project_id = ?1"),
-    export_only("project_learned_requirements", "project_id = ?1"),
-    export_only("ref_store_maintenance", "project_id = ?1"),
-    export_only("ref_store_samples", "project_id = ?1"),
-    export_only("route_firings", "project_id = ?1"),
     // Reached through an owner's ids.
     owned("authorization_events", &[owner(OwnerSet::Runs, "run_id IN {ids}")]),
-    owned("fact_log", &[direct("project_id = ?1"), owner(OwnerSet::Jobs, "actor_job_id IN {ids}")]),
-    owned("fact_log_wakes", &[direct("project_id = ?1"), owner(OwnerSet::Jobs, "job_id IN {ids}")]),
-    owned("pending_injections", &[owner(OwnerSet::Sessions, "session_id IN {ids}")]),
-    owned("prepared_ordinary_launches", &[owner(OwnerSet::Jobs, "job_id IN {ids}"), owner(OwnerSet::Runs, "run_id IN {ids}")]),
-    owned("prepared_runtime_calls", &[owner(OwnerSet::Runs, "run_id IN {ids}")]),
-    owned("response_invocations", &[direct("project_id = ?1"), owner(OwnerSet::Runs, "caller_run_id IN {ids}")]),
     owned("runtime_admission_requests", &[owner(OwnerSet::Jobs, "request_id IN (SELECT request_id FROM prepared_ordinary_launches WHERE job_id IN {ids})"), owner(OwnerSet::Runs, "request_id IN (SELECT request_id FROM prepared_runtime_calls WHERE run_id IN {ids})")]),
-    owned("session_positions", &[owner(OwnerSet::Sessions, "session_id IN {ids}")]),
     owned("thread_compaction_entries", &[owner(OwnerSet::Jobs, "job_id IN {ids}")]),
     owned("thread_compaction_marks", &[owner(OwnerSet::Jobs, "job_id IN {ids}")]),
     owned("thread_compactions", &[owner(OwnerSet::Jobs, "job_id IN {ids}")]),
     owned("thread_era_children", &[owner(OwnerSet::Jobs, "job_id IN {ids}")]),
     owned("thread_eras", &[owner(OwnerSet::Jobs, "job_id IN {ids}")]),
-    owned("turn_embeddings", &[direct("project_id = ?1"), owner(OwnerSet::Jobs, "job_id IN {ids}")]),
-    owned("workflow_call", &[owner(OwnerSet::Runs, "run_id IN {ids}"), owner(OwnerSet::Runs, "workflow_run_id IN {ids}")]),
-    owned("workflow_journal", &[owner(OwnerSet::Runs, "run_id IN {ids}")]),
-    owned("workflow_run", &[direct("project_id = ?1"), owner(OwnerSet::Jobs, "job_id IN {ids}"), owner(OwnerSet::Runs, "run_id IN {ids}")]),
     owned("write_replay_ledger", &[owner(OwnerSet::Runs, "run_id IN {ids}")]),
 ];
 
@@ -1026,9 +996,9 @@ fn page_select(table: &str, columns: &[Column]) -> (String, usize) {
 /// One page's statement for one term: the page's rowids, re-checked against
 /// the term that selected them.
 ///
-/// The rowid list must be the access path. Whenever the term has an index of
-/// its own, the pinned Turso plans `rowid IN (<list>) AND (<term>)` from that
-/// index and checks the list per row, whether the list is literals or a
+/// The rowid list must be the access path. When the term has an index of its
+/// own (on the pinned Turso, a unique one), Turso plans
+/// `rowid IN (<list>) AND (<term>)` from that index and checks the list per row, whether the list is literals or a
 /// `VALUES` subquery, so every page walked all of the project's rows in the
 /// table (about a second a page at 100k project events, growing with the
 /// project, which makes the export quadratic). So the page's rows are fetched
@@ -1693,9 +1663,106 @@ mod tests {
     use std::collections::{BTreeSet, HashSet};
 
     use super::*;
+    use crate::projects::migrate::tests::{project_owned_tables, schema_tables};
 
     fn no_op_hook() -> impl FnMut() -> PageHookFuture + Send {
         || -> PageHookFuture { Box::pin(async {}) }
+    }
+
+    /// One EXPLAIN QUERY PLAN node: its id, its parent's id, and its detail.
+    type PlanNode = (i64, i64, String);
+
+    async fn query_plan(db: &LocalDb, sql: &str, binds: Vec<Value>) -> Vec<PlanNode> {
+        let sql = format!("EXPLAIN QUERY PLAN {sql}");
+        db.read(move |conn| {
+            Box::pin(async move {
+                let mut rows = conn.query(&sql, binds).await?;
+                let mut plan = Vec::new();
+                while let Some(row) = rows.next().await? {
+                    plan.push((row.i64(0)?, row.i64(1)?, row.text(3)?));
+                }
+                Ok(plan)
+            })
+        })
+        .await
+        .unwrap()
+    }
+
+    fn render_plan(plan: &[PlanNode]) -> String {
+        plan.iter()
+            .map(|(id, parent, detail)| format!("{id} <- {parent}: {detail}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Whether one page's plan fetches its rows of `table` by rowid and never
+    /// walks the table. The page's derived table carries the table's name, so
+    /// its walk over the fetched rows reads `SCAN <table>` too; that walk is
+    /// the parent of the rowid seek, where a walk of the table itself has no
+    /// seek beneath it.
+    fn seeks_the_rowid(plan: &[PlanNode], table: &str) -> bool {
+        let seek = format!("SEARCH {table} USING INTEGER PRIMARY KEY");
+        let scan = format!("SCAN {table}");
+        let seeks: Vec<i64> = plan
+            .iter()
+            .filter(|(_, _, detail)| detail.starts_with(&seek))
+            .map(|(_, parent, _)| *parent)
+            .collect();
+        !seeks.is_empty()
+            && plan
+                .iter()
+                .filter(|(_, _, detail)| *detail == scan || detail.starts_with(&format!("{scan} ")))
+                .all(|(id, _, _)| seeks.contains(id))
+    }
+
+    /// Every page statement the export can issue seeks its rows on the rowid
+    /// primary key, for every planned table and every term.
+    ///
+    /// Behavior cannot catch the regression this guards (cairn/5382): a page
+    /// planned from the term's index returns the same rows, only by walking
+    /// every project row in the table each page. The plan is the only witness,
+    /// and the plan needs no rows.
+    #[tokio::test]
+    async fn every_page_statement_seeks_the_rowid_primary_key() {
+        let db = crate::storage::migrated_test_db("export-page-plans.db").await;
+        let mut checked = 0;
+        let mut failures = Vec::new();
+        for planned in export_plan().unwrap() {
+            let columns = read_columns(&db, planned.table).await.unwrap();
+            let (select_list, _) = page_select(planned.table, &columns);
+            let predicates = table_predicates(&planned, "project-p", "prj").unwrap();
+            for (term, params) in query_terms(&predicates) {
+                let sql = page_sql(planned.table, &select_list, &term, &[1, 2, 3]);
+                let plan = query_plan(&db, &sql, params).await;
+                checked += 1;
+                if !seeks_the_rowid(&plan, planned.table) {
+                    failures.push(format!("{}: {term}\n{}", planned.table, render_plan(&plan)));
+                }
+            }
+        }
+        assert!(checked > 50, "only {checked} page statements were checked");
+        assert!(
+            failures.is_empty(),
+            "{} page statements do not seek the rowid:\n\n{}",
+            failures.len(),
+            failures.join("\n\n")
+        );
+
+        // Negative controls: the page as it was before cairn/5382, the rowid
+        // list beside a term a unique index serves, plans from that index; and
+        // a term no index serves walks the whole table.
+        let project = || vec![Value::Text("project-p".into())];
+        let naive =
+            "SELECT rowid FROM main_incidents WHERE rowid IN (1, 2, 3) AND (project_id = ?1)";
+        let plan = query_plan(&db, naive, project()).await;
+        assert!(
+            !seeks_the_rowid(&plan, "main_incidents"),
+            "{}",
+            render_plan(&plan)
+        );
+        let walk = "SELECT rowid FROM issues WHERE title = ?1";
+        let plan = query_plan(&db, walk, project()).await;
+        assert!(!seeks_the_rowid(&plan, "issues"), "{}", render_plan(&plan));
     }
 
     /// An `events` row is encoded by one function, so a pack's row is the
@@ -2097,74 +2164,6 @@ mod tests {
         let issues = read_jsonl(&out.path().join("issues.jsonl"));
         assert_eq!(issues.len(), 1);
         assert_eq!(issues[0]["id"], "issue-delete");
-    }
-
-    /// Columns that name an owner by id. A table carrying one is project-owned
-    /// whether or not a foreign key says so: the admission and launch ledgers
-    /// key on job and run ids with no constraint at all.
-    const OWNER_COLUMNS: &[&str] = &[
-        "project_id",
-        "project_key",
-        "issue_id",
-        "thread_id",
-        "execution_id",
-        "job_id",
-        "run_id",
-        "session_id",
-    ];
-
-    async fn names(db: &LocalDb, sql: String) -> Vec<String> {
-        db.query_all(sql, (), |row| row.text(0)).await.unwrap()
-    }
-
-    async fn schema_tables(db: &LocalDb) -> Vec<String> {
-        names(
-            db,
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' \
-             AND name NOT LIKE '__turso%'"
-                .to_string(),
-        )
-        .await
-    }
-
-    /// Every table in `db` that names an owner by an owner-id column, or that a
-    /// foreign-key chain ties to `projects` or to such a table: a child of a
-    /// project-owned row is the project's too.
-    async fn project_owned_tables(db: &LocalDb) -> BTreeSet<String> {
-        let tables = schema_tables(db).await;
-        let mut edges = Vec::new();
-        let mut owned = BTreeSet::new();
-        for table in &tables {
-            for parent in names(
-                db,
-                format!("SELECT \"table\" FROM pragma_foreign_key_list('{table}')"),
-            )
-            .await
-            {
-                edges.push((table.clone(), parent));
-            }
-            let columns = names(db, format!("SELECT name FROM pragma_table_info('{table}')")).await;
-            if columns
-                .iter()
-                .any(|column| OWNER_COLUMNS.contains(&column.as_str()))
-            {
-                owned.insert(table.clone());
-            }
-        }
-        let mut reachable = owned.clone();
-        reachable.insert("projects".to_string());
-        loop {
-            let discovered: Vec<String> = edges
-                .iter()
-                .filter(|(child, parent)| reachable.contains(parent) && !reachable.contains(child))
-                .map(|(child, _)| child.clone())
-                .collect();
-            if discovered.is_empty() {
-                break;
-            }
-            reachable.extend(discovered);
-        }
-        reachable
     }
 
     /// The project-owned tables the export neither plans nor excludes.
