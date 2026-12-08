@@ -551,7 +551,7 @@ pub(crate) async fn sync_once(orch: &Orchestrator, relay_url: &str) -> Result<()
     let sealing_keys = channel.sealing_keyset();
     let downgrade_after = channel
         .is_hybrid()
-        .then(|| channel.sealing_boundary.as_deref());
+        .then_some(channel.sealing_boundary.as_deref());
     let app_slug = crate::github::credentials::get_github_credentials(&orch.db.local)
         .await?
         .app_slug;
