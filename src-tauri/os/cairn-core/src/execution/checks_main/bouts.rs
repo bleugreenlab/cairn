@@ -20,6 +20,13 @@
 //! passively. Incident filing is not batched: its note posts as the lane
 //! reports, and that lane's row is then listed without waking the thread again.
 //!
+//! The heartbeat is a pass like any other, so it is a bout too. A lane it finds
+//! answered by a row older than [`super::HEARTBEAT`] is recorded as
+//! [`Outcome::Quiet`]: counted on one line with its covering row, never news.
+//! A heartbeat whose every lane is quiet is therefore one passive message, the
+//! cadence saying it is alive. A lane the heartbeat cannot run while main holds
+//! landings no complete row covers is an overdue non-verdict, which is news.
+//!
 //! A fact about the tree alone ([`Fact::of_the_tree`]: a removed test, a newly
 //! green one, a first-observed green) is one fact however many hosts see it. It
 //! is remembered with the merges its row covered, and a later bout's row whose
@@ -143,6 +150,10 @@ pub(super) enum Outcome {
     /// An attempt without a verdict, as one line, and whether it is news
     /// (`false` when it repeats the non-verdict the lane already announced).
     Unobserved { line: String, news: bool },
+    /// A heartbeat found the lane answered by its covering row (the report's
+    /// observation), which is older than the heartbeat, and no merge since has
+    /// changed its inputs. Never news.
+    Quiet,
 }
 
 /// One lane report as its bout holds it.
@@ -342,6 +353,7 @@ fn is_news(row: &BoutRow) -> bool {
                 ..
             } => movement.moved() || *recovered,
             Outcome::Unobserved { news, .. } => *news,
+            Outcome::Quiet => false,
         }
 }
 
@@ -456,6 +468,7 @@ fn render(thread: &str, tips: &[String], rows: &[BoutRow], outstanding: &[LaneKe
                 parts
             }
             Outcome::Unobserved { line, .. } => vec![line.clone()],
+            Outcome::Quiet => vec!["quiet".to_string()],
         };
         parts.extend(row.notes.iter().cloned());
         let mut line = format!("- {}", lane_label(&row.lane));
@@ -514,17 +527,33 @@ fn render(thread: &str, tips: &[String], rows: &[BoutRow], outstanding: &[LaneKe
         }
     }
 
-    // A lane none of whose rows changed is counted by its newest row.
+    // A lane none of whose rows changed is counted by its newest row, a quiet
+    // one apart from the rest: nothing ran for it.
     let mut newest: BTreeMap<&LaneKey, &BoutRow> = BTreeMap::new();
     for row in rows.iter().filter(|row| !changed.contains(&row.lane)) {
         newest.insert(&row.lane, row);
     }
+    let (quiet, newest): (BTreeMap<&LaneKey, &BoutRow>, BTreeMap<&LaneKey, &BoutRow>) = newest
+        .into_iter()
+        .partition(|(_, row)| row.outcome == Outcome::Quiet);
+    let cited = |rows: &BTreeMap<&LaneKey, &BoutRow>| -> Option<String> {
+        let cited: Vec<String> = rows
+            .iter()
+            .filter_map(|(lane, row)| {
+                row.observation
+                    .as_ref()
+                    .map(|observation| format!("{} {observation}", lane_label(lane)))
+            })
+            .collect();
+        (!cited.is_empty()).then(|| format!("Their rows: {}.\n", cited.join(" · ")))
+    };
     let (mut green, mut red, mut unobserved) = (0, 0, 0);
     for row in newest.values() {
         match &row.outcome {
             Outcome::Row { green: true, .. } => green += 1,
             Outcome::Row { green: false, .. } => red += 1,
             Outcome::Unobserved { .. } => unobserved += 1,
+            Outcome::Quiet => unreachable!("quiet lanes were partitioned out"),
         }
     }
     let mut counts = Vec::new();
@@ -539,17 +568,20 @@ fn render(thread: &str, tips: &[String], rows: &[BoutRow], outstanding: &[LaneKe
     }
     if !counts.is_empty() {
         out.push_str(&format!("\nUnchanged: {}.\n", counts.join(" · ")));
-        let cited: Vec<String> = newest
-            .iter()
-            .filter_map(|(lane, row)| {
-                row.observation
-                    .as_ref()
-                    .map(|observation| format!("{} {observation}", lane_label(lane)))
-            })
-            .collect();
-        if !cited.is_empty() {
-            out.push_str(&format!("Their rows: {}.\n", cited.join(" · ")));
-        }
+        out.push_str(&cited(&newest).unwrap_or_default());
+    }
+    if !quiet.is_empty() {
+        let (its, it_is) = if quiet.len() == 1 {
+            ("its", "it is")
+        } else {
+            ("their", "they are")
+        };
+        out.push_str(&format!(
+            "\nQuiet: {} lane{}, no merge has changed {its} inputs since {its} last row, so {it_is} owed no new verdict.\n",
+            quiet.len(),
+            plural(quiet.len()),
+        ));
+        out.push_str(&cited(&quiet).unwrap_or_default());
     }
     if !outstanding.is_empty() {
         out.push_str(&format!(
@@ -632,6 +664,134 @@ mod tests {
             bouts.released("p", &lane);
         }
         bouts.due("p", false, at)
+    }
+
+    /// A heartbeat's row for a lane its covering row still answers.
+    fn quiet(lane: &LaneKey, host: &str) -> BoutRow {
+        BoutRow {
+            outcome: Outcome::Quiet,
+            ..row(lane, host, &[], true, &[])
+        }
+    }
+
+    fn heartbeat_lanes() -> [LaneKey; 5] {
+        [
+            lane("typecheck-chat-stream", "linux"),
+            lane("typecheck-sdk", "linux"),
+            lane("uri-wasm", "linux"),
+            lane("typecheck-harness", "linux"),
+            lane("macos-tests", "macos"),
+        ]
+    }
+
+    /// Acceptance (cairn/8568): a heartbeat over five lanes, all covered by
+    /// rows older than the heartbeat, is one passive telling that counts the
+    /// five quiet lanes and links their rows.
+    #[test]
+    fn a_heartbeat_of_quiet_lanes_is_one_passive_telling() {
+        let mut bouts = Bouts::default();
+        let lanes = heartbeat_lanes();
+        let rows = lanes.iter().map(|lane| quiet(lane, "bbs")).collect();
+        let told = bout(&mut bouts, "tip0000000000", rows, 0);
+        assert_eq!(told.len(), 1, "{told:#?}");
+        let told = &told[0];
+        assert!(!told.wakes, "{}", told.content);
+        assert!(
+            told.content.starts_with(
+                "**Main cadence · bout at `tip000000000`** — 5 lanes on 1 host: nothing changed."
+            ),
+            "{}",
+            told.content
+        );
+        assert!(told.content.contains(
+            "Quiet: 5 lanes, no merge has changed their inputs since their last row, so they are owed no new verdict."
+        ), "{}", told.content);
+        for (check, platform) in &lanes {
+            assert!(
+                told.content.contains(&format!(
+                    "{check} · {platform} cairn://p/cairn/check-observations/{check}-{platform}-bbs"
+                )),
+                "{}",
+                told.content
+            );
+        }
+        assert!(!told.content.contains("Unchanged"), "{}", told.content);
+        assert!(!told.content.contains("**Changed**"), "{}", told.content);
+    }
+
+    /// Acceptance (cairn/8568): the same heartbeat with one lane newly red is
+    /// one waking telling that lists the red lane and counts the four quiet.
+    #[test]
+    fn a_heartbeat_with_one_newly_red_lane_wakes_and_counts_the_quiet_rest() {
+        let mut bouts = Bouts::default();
+        let lanes = heartbeat_lanes();
+        let mut rows: Vec<BoutRow> = lanes[1..].iter().map(|lane| quiet(lane, "bbs")).collect();
+        rows.insert(
+            0,
+            row(
+                &lanes[0],
+                "bbs",
+                &["m1"],
+                false,
+                &[(Fact::NewlyRed, "a::b")],
+            ),
+        );
+        let told = bout(&mut bouts, "tip0000000000", rows, 0);
+        assert_eq!(told.len(), 1, "{told:#?}");
+        let told = &told[0];
+        assert!(told.wakes);
+        assert!(
+            told.content.contains("5 lanes on 1 host: 1 changed."),
+            "{}",
+            told.content
+        );
+        assert!(
+            told.content.contains(
+                "- typecheck-chat-stream · linux on `bbs` · `tip000000000`: red; 1 newly red"
+            ),
+            "{}",
+            told.content
+        );
+        assert!(
+            told.content
+                .contains("Quiet: 4 lanes, no merge has changed their inputs"),
+            "{}",
+            told.content
+        );
+        assert!(
+            !told.content.contains("typecheck-sdk · linux on"),
+            "quiet lanes are counted, not listed"
+        );
+    }
+
+    /// Acceptance (cairn/8568): a lane the heartbeat had to defer while main
+    /// held landings no complete row covers is an overdue line, which wakes
+    /// the heartbeat's bout beside its quiet lanes.
+    #[test]
+    fn an_overdue_lane_wakes_the_heartbeat_bout() {
+        let mut bouts = Bouts::default();
+        let lanes = heartbeat_lanes();
+        let mut rows: Vec<BoutRow> = lanes[1..].iter().map(|lane| quiet(lane, "bbs")).collect();
+        let overdue = "overdue — 3 merges since its last complete row (`c00000000000`), the oldest landed 2h ago; deferred, every machine that could run it drained by the operator; last attempt: passed at `c00000000000`, 9h ago";
+        rows.push(BoutRow {
+            host: None,
+            outcome: Outcome::Unobserved {
+                line: overdue.to_string(),
+                news: true,
+            },
+            ..row(&lanes[0], "bbs", &[], true, &[])
+        });
+        let told = bout(&mut bouts, "tip0000000000", rows, 0);
+        assert_eq!(told.len(), 1);
+        assert!(told[0].wakes, "{}", told[0].content);
+        assert!(
+            told[0].content.contains(&format!(
+                "- typecheck-chat-stream · linux · `tip000000000`: {overdue}"
+            )),
+            "{}",
+            told[0].content
+        );
+        assert!(told[0].content.contains("Quiet: 4 lanes"));
     }
 
     /// Acceptance: three hosts and five lanes for one tip are one wake at

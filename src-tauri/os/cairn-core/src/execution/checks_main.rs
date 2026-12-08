@@ -23,8 +23,10 @@
 //! lane parked for hours on one platform does not hold back another platform's
 //! next row, and a lane's own re-arm runs only that lane. The runner arms every
 //! project at boot ([`arm_at_boot`]), and a heartbeat re-arms every project on
-//! a fixed interval, so a tip that never got a complete row is retried and a
-//! lane that has gone quiet says so.
+//! a fixed interval, so a tip that never got a complete row is retried. The
+//! heartbeat's pass is a bout like any other: a lane that has gone quiet is
+//! counted in it passively, and a lane the heartbeat cannot run while main has
+//! held uncovered landings for over [`OVERDUE_MS`] is news in it.
 //!
 //! Remote main-cadence lanes survive a restart through durable grant claims.
 //! Boot reserves each old lane before arming its single successor, rebuilds the
@@ -115,6 +117,21 @@ pub(crate) const HEARTBEAT: Duration = Duration::from_secs(6 * 60 * 60);
 /// How often a standing hold re-announces itself as still held, and the least
 /// time between two extra filing notices for a project.
 const SILENCE_BOUND_MS: i64 = 60 * 60 * 1000;
+/// How long main may have held a landing that a lane's newest complete row does
+/// not cover before a heartbeat that cannot run the lane calls it overdue.
+///
+/// Only a heartbeat asks, and only of a lane it deferred (every machine that
+/// could run it drained by the operator), because that is the one way a lane
+/// stays uncovered without its bout hearing of it: a run that yields still
+/// runs, and a death or no-verdict rides its bout as news. A routine lane
+/// covers a landing within its run plus its yield (the slowest, a whole-suite
+/// Linux `rust-tests` run of about 27 minutes, after up to
+/// [`MAIN_CADENCE_YIELD_MS`]), and its bout is told by
+/// [`bouts::BOUT_CAP_MS`]. An hour is past all of that, so a landing older than
+/// it is one the lane has missed, not one it is on its way to; a drain shorter
+/// than an hour at the tick is not news. [`HEARTBEAT`] is the ceiling: a lane
+/// uncovered for a whole interval is told at the next tick whatever the bound.
+const OVERDUE_MS: i64 = 60 * 60 * 1000;
 /// The name cadence messages are sent under.
 const SENDER: &str = crate::messages::reporters::MAIN_CADENCE.name;
 const REPORTER_URI: &str = crate::messages::reporters::MAIN_CADENCE.uri;
@@ -153,7 +170,8 @@ fn now_ms() -> i64 {
 /// strongest reason any of the requests it absorbed carried.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Trigger {
-    /// The fixed-interval re-arm. Only this trigger announces a quiet lane.
+    /// The fixed-interval re-arm. Only this trigger tells a quiet lane or an
+    /// overdue one into its bout.
     Heartbeat,
     /// The launch-time repair edge.
     Startup,
@@ -2144,6 +2162,9 @@ async fn run_resolved_lane(
 ) {
     let attempt = attempt_lane(orch, db.clone(), context, lane, contract).await;
     if matches!(attempt, LaneAttempt::Deferred) {
+        if context.trigger == Trigger::Heartbeat {
+            tell_overdue_lane(orch, &db, context, lane).await;
+        }
         return;
     }
     match attempt {
@@ -2180,7 +2201,7 @@ async fn run_resolved_lane(
             )
             .await;
             if context.trigger == Trigger::Heartbeat {
-                announce_quiet_lane(orch, &db, context, lane, &row).await;
+                tell_quiet_lane(orch, &db, context, lane, &row).await;
             }
         }
         LaneAttempt::Verdict(verdict, attempted) => {
@@ -2492,17 +2513,17 @@ async fn lane_standing_from(
         }
     };
     let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-    let uncovered_since =
-        oldest_landing_since(&jj, context.repository, &newest.commit, context.commit)
-            .unwrap_or_else(|error| {
-                log::warn!(
+    let uncovered_since = landings_since(&jj, context.repository, &newest.commit, context.commit)
+        .map(|landings| landings.into_iter().min())
+        .unwrap_or_else(|error| {
+            log::warn!(
             "main cadence {} on {}: landing times since {} unreadable, counting from now: {error}",
             lane.check,
             lane.platform,
             short_commit(&newest.commit)
         );
-                None
-            });
+            None
+        });
     standing_from(
         uncovered_since,
         u64::try_from(newest.ran_at_ms).ok(),
@@ -2510,20 +2531,20 @@ async fn lane_standing_from(
     )
 }
 
-/// The committer time, in unix milliseconds, of the oldest landing on main
-/// after `covered`: the first tip advance a row at `covered` does not
-/// observe. `None` when there is none.
+/// The committer time, in unix milliseconds, of each landing on main after
+/// `covered` up to `tip`: the tip advances a row at `covered` does not
+/// observe, newest first.
 ///
 /// Only main's first-parent chain counts, the trees main actually held (as
 /// [`first_parent_ancestry`] reads them). A merge's second-parent commits
 /// were written on a branch, often long before they landed, so counting
 /// them would stand a lane the moment such a merge lands.
-fn oldest_landing_since(
+fn landings_since(
     jj: &crate::jj::JjEnv,
     repository: &Path,
     covered: &str,
     tip: &str,
-) -> Result<Option<u64>, String> {
+) -> Result<Vec<u64>, String> {
     let jj = jj.pin_immutable_read(repository, &[covered, tip])?;
     let output = jj.run(
         repository,
@@ -2538,7 +2559,7 @@ fn oldest_landing_since(
         ],
         "jj log (main cadence landing times)",
     )?;
-    Ok(landing_times(&output).min())
+    Ok(landing_times(&output).collect())
 }
 
 /// Committer times in unix seconds, one per line, as unix milliseconds.
@@ -3131,15 +3152,7 @@ async fn try_report_lane(
         }
         notes.extend(cleared_line);
         let row = bout_row(lane, &report, movement, wake, notes, filing_news);
-        let opened =
-            orch.main_cadence
-                .lock()
-                .unwrap()
-                .bouts
-                .record(project_id, &lane.notify, row, now);
-        if opened {
-            watch_bout_cap(orch, project_id);
-        }
+        record_into_bout(orch, project_id, lane, row, now);
     }
     if let Some(interruption) = &rearmed {
         let count = !verdict.is_complete();
@@ -3566,7 +3579,10 @@ fn row_movement(kind: LaneVerdict, row: &CadenceRow, comparison: &Comparison) ->
     movement
 }
 
-async fn announce_quiet_lane(
+/// A heartbeat found `lane` answered by `covered`: it joins the heartbeat's
+/// bout as a quiet lane, unless any row of the lane is newer than
+/// [`HEARTBEAT`].
+async fn tell_quiet_lane(
     orch: &Orchestrator,
     db: &LocalDb,
     context: &PassContext<'_>,
@@ -3590,18 +3606,198 @@ async fn announce_quiet_lane(
         .flatten()
         .unwrap_or(covered.ran_at_ms);
     let now = now_ms();
-    if now - latest < HEARTBEAT.as_millis() as i64 {
+    if let Some(row) = quiet_lane_row(lane, covered, latest, now) {
+        record_heartbeat_row(orch, context.project_id, lane, row, now);
+    }
+}
+
+/// `lane`'s row in a heartbeat bout when `covered` answers its inputs: none
+/// when the lane's newest row of any kind, at `latest_ms`, is newer than
+/// [`HEARTBEAT`], since a lane heard from within the interval has nothing to
+/// say.
+fn quiet_lane_row(
+    lane: &CadenceLane,
+    covered: &CadenceRow,
+    latest_ms: i64,
+    now: i64,
+) -> Option<bouts::BoutRow> {
+    if now - latest_ms < HEARTBEAT.as_millis() as i64 {
+        return None;
+    }
+    Some(bouts::BoutRow {
+        lane: lane.key(),
+        host: Some(host(covered).to_string()),
+        commit: Some(covered.commit.clone()),
+        observation: Some(covered.reference.clone()),
+        merges: Vec::new(),
+        outcome: bouts::Outcome::Quiet,
+        notes: Vec::new(),
+        announced: false,
+    })
+}
+
+/// A heartbeat deferred `lane`: when main has held landings its newest
+/// complete row does not cover for over [`OVERDUE_MS`], the lane is overdue,
+/// and its bout says so as news.
+async fn tell_overdue_lane(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    context: &PassContext<'_>,
+    lane: &CadenceLane,
+) {
+    let names = |executor: &str| orch.fleet.executor_name_for_text(executor);
+    let adopted = accepted_cadence_observations(orch, context.project_id, lane)
+        .await
+        .unwrap_or_default();
+    let unreadable = |what: &str, error: String| {
+        log::warn!(
+            "main cadence {} on {}: deferred by the heartbeat, and its {what} is unreadable, so whether it is overdue is unknown: {error}",
+            lane.check,
+            lane.platform
+        );
+    };
+    let chain = match main_chain(orch, context.repository, context.commit) {
+        Ok(chain) => chain,
+        Err(error) => return unreadable("first-parent chain", error),
+    };
+    let newest = match latest_complete_row(
+        db,
+        context.project_id,
+        context.project_key,
+        lane,
+        RowFilter {
+            main_chain: Some(&chain),
+            adopted_observations: Some(&adopted),
+            ..RowFilter::default()
+        },
+        &names,
+    )
+    .await
+    {
+        Ok(newest) => newest,
+        Err(error) => return unreadable("newest complete row", error),
+    };
+    let landings = match &newest {
+        Some(row) => {
+            let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+            match landings_since(&jj, context.repository, &row.commit, context.commit) {
+                Ok(landings) => landings,
+                Err(error) => return unreadable("landings since its newest row", error),
+            }
+        }
+        None => Vec::new(),
+    };
+    let last = orch
+        .main_cadence
+        .lock()
+        .unwrap()
+        .outcomes
+        .get(&(context.project_id.to_string(), lane.key()))
+        .cloned();
+    let now = now_ms();
+    let Some(line) = overdue_line(newest.as_ref(), &landings, last.as_ref(), now) else {
+        return;
+    };
+    let row = bouts::BoutRow {
+        lane: lane.key(),
+        host: None,
+        commit: Some(context.commit.to_string()),
+        observation: newest.map(|row| row.reference),
+        merges: Vec::new(),
+        outcome: bouts::Outcome::Unobserved { line, news: true },
+        notes: Vec::new(),
+        announced: false,
+    };
+    record_heartbeat_row(orch, context.project_id, lane, row, now);
+}
+
+/// A deferred lane's overdue line, or none while it is not overdue: its newest
+/// complete row covers every landing older than [`OVERDUE_MS`]. `landings` are
+/// the committer times of main's landings since `newest`; a lane with no
+/// complete row on main's recent chain is overdue outright.
+fn overdue_line(
+    newest: Option<&CadenceRow>,
+    landings: &[u64],
+    last: Option<&LaneOutcome>,
+    now: i64,
+) -> Option<String> {
+    let uncovered = match newest {
+        Some(row) => {
+            let oldest = i64::try_from(*landings.iter().min()?).unwrap_or(i64::MAX);
+            if now - oldest < OVERDUE_MS {
+                return None;
+            }
+            format!(
+                "overdue — {} merge{} since its last complete row (`{}`), the oldest landed {} ago",
+                landings.len(),
+                plural(landings.len()),
+                short_commit(&row.commit),
+                age(now, oldest)
+            )
+        }
+        None => format!("overdue — no complete row on main's last {BRACKET_SCAN} landings"),
+    };
+    let last = match last {
+        Some(outcome) => format!(
+            "last attempt: {} at {}, {} ago",
+            outcome.summary,
+            outcome.tip.as_deref().map_or_else(
+                || "an unresolved tip".to_string(),
+                |tip| format!("`{}`", short_commit(tip))
+            ),
+            age(now, outcome.at_unix_ms)
+        ),
+        None => "no attempt reported since the runner started".to_string(),
+    };
+    Some(format!(
+        "{uncovered}; deferred, every machine that could run it drained by the operator; {last}"
+    ))
+}
+
+/// Record a heartbeat's own row for `lane` into the bout the heartbeat's pass
+/// armed it into. A heartbeat run always is: its lanes come only from an
+/// offer, which arms them.
+fn record_heartbeat_row(
+    orch: &Orchestrator,
+    project_id: &str,
+    lane: &CadenceLane,
+    row: bouts::BoutRow,
+    now: i64,
+) {
+    let armed =
+        orch.main_cadence
+            .lock()
+            .unwrap()
+            .bouts
+            .is_armed(project_id, &lane.notify, &lane.key());
+    if !armed {
+        log::warn!(
+            "main cadence {} on {}: a heartbeat row for a lane no bout armed is not told",
+            lane.check,
+            lane.platform
+        );
         return;
     }
-    let content = render_heartbeat(
-        &lane.check,
-        &lane.platform,
-        lane.verdict,
-        context.commit,
-        covered,
-        now,
-    );
-    deliver(orch, db, context.project_id, &lane.notify, &content).await;
+    record_into_bout(orch, project_id, lane, row, now);
+}
+
+/// Record `row` into `lane`'s bout, starting the bout's cap on its first row.
+fn record_into_bout(
+    orch: &Orchestrator,
+    project_id: &str,
+    lane: &CadenceLane,
+    row: bouts::BoutRow,
+    now: i64,
+) {
+    let opened = orch
+        .main_cadence
+        .lock()
+        .unwrap()
+        .bouts
+        .record(project_id, &lane.notify, row, now);
+    if opened {
+        watch_bout_cap(orch, project_id);
+    }
 }
 
 /// A lane run that ended without reaching its report (it panicked) still owes
@@ -7321,26 +7517,6 @@ fn render_still_held(report: &CadenceReport<'_>, since_ms: i64) -> String {
         since = stamp(since_ms),
         cause = truncate(cause, MAX_CAUSE_CHARS),
         bound = age(SILENCE_BOUND_MS, 0),
-    )
-}
-
-/// The heartbeat's note for a lane whose current inputs a complete row already
-/// answers but which has posted nothing for a whole heartbeat interval.
-pub(crate) fn render_heartbeat(
-    check: &str,
-    platform: &str,
-    kind: LaneVerdict,
-    tip: &str,
-    covered: &CadenceRow,
-    now_ms: i64,
-) -> String {
-    format!(
-        "**Main cadence heartbeat · {check} · {platform}** — the cadence is alive. Main is at `{}`, and no merge since {} (commit `{}`, ran {} ago: {}) has changed this suite's inputs, so no new verdict is owed.\n",
-        short_commit(tip),
-        covered.reference,
-        short_commit(&covered.commit),
-        age(now_ms, covered.ran_at_ms),
-        totals(covered, kind)
     )
 }
 
@@ -11978,6 +12154,78 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert!(restart_streak_lines(&orch, "q").is_empty());
     }
+
+    /// A covered lane is quiet at a heartbeat only when none of its rows is
+    /// newer than the heartbeat: a lane heard from within the interval adds
+    /// no row to the heartbeat's bout.
+    #[test]
+    fn a_lane_heard_within_the_heartbeat_adds_nothing_to_its_bout() {
+        let lane = typecheck_lane();
+        let covered = tsc_row("c1", "c-1", 0, 0);
+        let interval = HEARTBEAT.as_millis() as i64;
+        assert!(quiet_lane_row(&lane, &covered, MINUTE, interval).is_none());
+        let quiet = quiet_lane_row(&lane, &covered, 0, interval).expect("a whole interval old");
+        assert_eq!(quiet.outcome, bouts::Outcome::Quiet);
+        assert_eq!(
+            quiet.observation.as_deref(),
+            Some("cairn://p/cairn/check-observations/c1")
+        );
+    }
+
+    /// Acceptance (cairn/8568): a lane the heartbeat defers is overdue once
+    /// main has held a landing its newest complete row does not cover for
+    /// [`OVERDUE_MS`], and its line names the merges, the oldest's age, and the
+    /// last attempt.
+    #[test]
+    fn a_deferred_lane_is_overdue_once_its_oldest_uncovered_landing_passes_the_bound() {
+        let now = 10 * HOUR;
+        let newest = tsc_row("c1", "c0000000000001", 2 * HOUR, 0);
+        let last = LaneOutcome {
+            check: "typecheck".into(),
+            platform: "linux".into(),
+            tip: Some("t0000000000009".into()),
+            summary: "did not complete (death)".into(),
+            row: None,
+            at_unix_ms: 7 * HOUR,
+        };
+        let at = |ms: i64| u64::try_from(ms).unwrap();
+        assert_eq!(
+            overdue_line(
+                Some(&newest),
+                &[at(now - OVERDUE_MS + MINUTE)],
+                Some(&last),
+                now
+            ),
+            None,
+            "a landing younger than the bound is not overdue"
+        );
+        assert_eq!(
+            overdue_line(Some(&newest), &[], Some(&last), now),
+            None,
+            "no landing since the newest row"
+        );
+        let line = overdue_line(
+            Some(&newest),
+            &[at(now - MINUTE), at(now - OVERDUE_MS)],
+            Some(&last),
+            now,
+        )
+        .expect("the oldest landing reached the bound");
+        assert!(
+            line.starts_with("overdue — 2 merges since its last complete row (`c00000000000`), the oldest landed "),
+            "{line}"
+        );
+        assert!(
+            line.contains("; deferred, every machine that could run it drained by the operator; last attempt: did not complete (death) at `t00000000000`, "),
+            "{line}"
+        );
+        let never = overdue_line(None, &[], None, now).expect("no complete row at all");
+        assert!(
+            never.starts_with("overdue — no complete row on main's last ")
+                && never.ends_with("no attempt reported since the runner started"),
+            "{never}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -12036,15 +12284,18 @@ mod pinned_check_read_tests {
         let jj = crate::jj::environment(&bin, home.path());
         let store = crate::jj::coordinate_repository(&jj, home.path(), repo).unwrap();
         assert_eq!(
-            oldest_landing_since(&jj, &store, &covered, &tip).unwrap(),
-            Some((base_at + 2 * DAY) * 1_000),
-            "the merge's landing, not its second parent's authoring"
+            landings_since(&jj, &store, &covered, &tip).unwrap(),
+            [
+                (base_at + 2 * DAY + 60) * 1_000,
+                (base_at + 2 * DAY) * 1_000
+            ],
+            "each landing once, the merge's at its landing, not its second parent's authoring"
         );
         assert_eq!(
-            oldest_landing_since(&jj, &store, &merged, &tip).unwrap(),
-            Some((base_at + 2 * DAY + 60) * 1_000)
+            landings_since(&jj, &store, &merged, &tip).unwrap(),
+            [(base_at + 2 * DAY + 60) * 1_000]
         );
-        assert_eq!(oldest_landing_since(&jj, &store, &tip, &tip).unwrap(), None);
+        assert!(landings_since(&jj, &store, &tip, &tip).unwrap().is_empty());
     }
 
     #[test]
