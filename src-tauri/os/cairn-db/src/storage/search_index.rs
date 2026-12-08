@@ -55,6 +55,15 @@ const TITLE_BOOST: tantivy::Score = 2.0;
 /// gathering their documents cost seconds.
 const DISTINCTIVE_SHARE: f64 = 0.001;
 
+/// The fewest documents a word may be held by and still be distinctive,
+/// whatever the share: below 15,000 documents `DISTINCTIVE_SHARE` alone admits
+/// almost nothing (under 1,000 it is less than one document, so no word could
+/// count and ranking fell back to BM25 alone). Measured on subsamples of
+/// `bench/search-ranking` from 300 to 10,000 documents: 15 recovered the
+/// accuracy those sizes lost, a larger floor began to lose top-ten hits, and
+/// filler held by most documents never came near it.
+const DISTINCTIVE_FLOOR: f64 = 15.0;
+
 /// Bodies longer than this are excerpted from a window around their first
 /// query word rather than tokenized whole: an excerpt of a multi-megabyte
 /// document otherwise costs most of a search.
@@ -172,8 +181,9 @@ pub struct QueryTerm {
     /// Documents holding the word itself, in title or body (the larger of the
     /// two fields' counts).
     pub doc_freq: u64,
-    /// Held by some document but by fewer than `DISTINCTIVE_SHARE` of them:
-    /// a word that carries the query's topic, which coverage counts.
+    /// Held by some document but by fewer than `DISTINCTIVE_SHARE` of them
+    /// (or `DISTINCTIVE_FLOOR`, in a small corpus): a word that carries the
+    /// query's topic, which coverage counts.
     pub distinctive: bool,
 }
 
@@ -1247,11 +1257,11 @@ impl SearchIndex {
             }
         }
         let num_docs = searcher.num_docs();
+        let threshold = (DISTINCTIVE_SHARE * num_docs as f64).max(DISTINCTIVE_FLOOR);
         for term in &mut terms {
             term.doc_freq = self.doc_freq(searcher, term, fields)?;
             term.in_corpus = term.doc_freq > 0 || self.prefix_in_corpus(searcher, term, fields)?;
-            term.distinctive =
-                term.doc_freq > 0 && (term.doc_freq as f64) < DISTINCTIVE_SHARE * num_docs as f64;
+            term.distinctive = term.doc_freq > 0 && (term.doc_freq as f64) < threshold;
         }
         Ok(QueryTerms { terms, num_docs })
     }
@@ -1483,7 +1493,7 @@ impl SearchIndex {
     ///
     /// Ranking, not exclusion, does the filtering, and it weighs coverage before
     /// relevance: a document holding more of the query's distinctive words
-    /// (`DISTINCTIVE_SHARE`) ranks above one holding fewer, however often the
+    /// (`DISTINCTIVE_SHARE`, `DISTINCTIVE_FLOOR`) ranks above one holding fewer, however often the
     /// fewer repeat, and BM25 orders documents that hold as many. Each
     /// distinctive word's exact-term clause is returned as [`Coverage`] for the
     /// collector to count. Consumers that group event hits into conversation

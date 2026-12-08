@@ -512,8 +512,10 @@ async fn the_evaluation_set_keeps_its_top_three_accuracy() {
 /// `yardstick` eight times, one saying `Antigravity` eight times, three
 /// release reviews and a licensing tenet about Antigravity. `autooptimization`
 /// is the searcher's own spelling and no document holds it.
-#[tokio::test]
-async fn the_note_holding_both_words_outranks_repetition_of_either() {
+async fn specimen_index(
+    background: usize,
+    background_body: &str,
+) -> (tempfile::TempDir, SearchIndex) {
     let dir = tempfile::tempdir().expect("tempdir");
     let index = SearchIndex::open_or_create(dir.path().join("index")).expect("index opens");
     let doc = |key: &str, kind: &str, uri: &str, title: &str, body: String| {
@@ -579,14 +581,19 @@ async fn the_note_holding_both_words_outranks_repetition_of_either() {
             format!("Review Antigravity release 1.{release} for breaking changes."),
         ));
     }
-    // A large corpus beside them, so the two words are as rare as they are live.
     index
-        .load_fixture(fixture, 10_000, &vec![FILLER; 50].join(" "))
+        .load_fixture(fixture, background, background_body)
         .await
         .expect("fixture loads");
+    (dir, index)
+}
+
+/// The specimen query puts the note first and says why.
+async fn assert_the_note_ranks_first(index: &SearchIndex) {
+    let note = "cairn://p/cairn/hillclimbing/db/journal/50";
     let names = Names::default();
     let ranked = lexical(
-        &index,
+        index,
         &names,
         "antigravity autooptimization yardstick",
         SearchFilters {
@@ -604,4 +611,26 @@ async fn the_note_holding_both_words_outranks_repetition_of_either() {
         ranked.rule().as_deref(),
         Some("all of antigravity, yardstick first · no document contains: autooptimization")
     );
+}
+
+#[tokio::test]
+async fn the_note_holding_both_words_outranks_repetition_of_either() {
+    // A large corpus beside them, so the two words are as rare as they are live.
+    let (_dir, index) = specimen_index(10_000, &vec![FILLER; 50].join(" ")).await;
+    assert_the_note_ranks_first(&index).await;
+}
+
+/// A new install's corpus: a few hundred documents, where one in a thousand
+/// is under one document and only the absolute floor makes a word count.
+/// Filler every document holds still does not count.
+#[tokio::test]
+async fn a_corpus_of_a_few_hundred_documents_counts_its_rare_words_and_not_its_filler() {
+    let filler = "when the run is done we read what of it was kept and the rest is not";
+    let (_dir, index) = specimen_index(300, filler).await;
+    assert_the_note_ranks_first(&index).await;
+    let terms = index
+        .query_terms("when the yardstick of antigravity", false)
+        .expect("terms");
+    assert!(terms.num_docs < 1000, "{}", terms.num_docs);
+    assert_eq!(terms.counted(), ["yardstick", "antigravity"]);
 }
