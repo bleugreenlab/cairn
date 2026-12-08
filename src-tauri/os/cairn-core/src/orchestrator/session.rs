@@ -2000,6 +2000,10 @@ async fn injected_channels_for_job(
 /// past the cursor costs its whole history, which is that channel's size, never
 /// the workspace's. The own-job exclusion is a correlated primary-key probe,
 /// because an `IN (SELECT ...)` list under `OR` is rebuilt for every row.
+///
+/// A channel message already handed to this job as a direct copy (see
+/// [`ISSUE_CHANNEL_COPY_PREFIX`]) is skipped too, by a probe of the copy's
+/// recipient rows on their primary key, so the issue's agent reads it once.
 const CHANNEL_MESSAGES_SQL: &str = "SELECT rowid, sender_name, content, created_at
      FROM messages INDEXED BY idx_messages_channel_seq
      WHERE channel_type = ?1 AND channel_id = ?2
@@ -2007,8 +2011,16 @@ const CHANNEL_MESSAGES_SQL: &str = "SELECT rowid, sender_name, content, created_
        AND (?4 = 1 OR sender_name != 'system')
        AND NOT EXISTS (SELECT 1 FROM runs r
                         WHERE r.id = messages.sender_run_id AND r.job_id = ?5)
+       AND NOT EXISTS (SELECT 1 FROM message_recipients mr
+                        WHERE mr.message_id = 'issue-channel:' || messages.id
+                          AND mr.recipient_job_id = ?5)
      ORDER BY rowid DESC
      LIMIT ?6";
+
+/// The id prefix of the direct copy of an issue-channel message delivered to
+/// the issue's agent: the copy of channel message `X` is `issue-channel:X`.
+/// [`CHANNEL_MESSAGES_SQL`] spells the same prefix.
+pub(crate) const ISSUE_CHANNEL_COPY_PREFIX: &str = "issue-channel:";
 
 /// The newest `limit` messages across `channels`, oldest first, excluding every
 /// run of `exclude_job_id` (a recipient never hears its own posts) and, unless
@@ -5535,6 +5547,45 @@ mod tests {
             "a sorter materializes the whole channel instead of stopping at the limit:\n{plan}"
         );
         assert!(!plan.contains("SCAN messages"), "{plan}");
+    }
+
+    /// An issue-channel message delivered to the issue's agent as a direct copy
+    /// is not injected into that agent's catch-up a second time; every other
+    /// agent of the issue still hears it on the channel.
+    #[tokio::test]
+    async fn a_channel_message_delivered_as_a_direct_copy_is_not_injected_again() {
+        let db = migrated_db().await;
+        seed_session(&db).await;
+        insert_msg(
+            &db, "m1", "issue", "proj/1", None, "operator", "rebase", 1000,
+        )
+        .await;
+        let copy = format!("{ISSUE_CHANNEL_COPY_PREFIX}m1");
+        db.execute(
+            "INSERT INTO messages(id, channel_type, channel_id, sender_name, content, created_at)
+               VALUES(?1, 'direct', NULL, 'operator', 'rebase', 1000);
+             ",
+            params![copy.as_str()],
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "INSERT INTO message_recipients(message_id, position, recipient_job_id, created_at, wake)
+               VALUES(?1, 0, 'j', 1000, 'wake')",
+            params![copy.as_str()],
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            fetch_recent(&db, "proj/1", Some("j"), None)
+                .await
+                .is_empty(),
+            "the agent handed the copy must not read the channel row again"
+        );
+        let other = fetch_recent(&db, "proj/1", Some("another-job"), None).await;
+        assert_eq!(other.len(), 1, "every other agent still hears the channel");
+        assert_eq!(other[0].content, "rebase");
     }
 
     /// Both channels a run reads arrive as one oldest-first window of the newest

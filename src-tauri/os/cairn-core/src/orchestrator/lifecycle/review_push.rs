@@ -614,7 +614,7 @@ const REVIEW_ARTIFACTS: &str = "artifacts a INDEXED BY idx_artifacts_job_review"
 /// issue-scoped (no branch given): the pr-action node writes no reviewable
 /// artifact, so the artifact/worktree ordering excludes it. `None` when the issue
 /// has no reviewable output at all.
-pub(super) async fn resolve_producing_job_for_issue(
+pub(crate) async fn resolve_producing_job_for_issue(
     db: &crate::storage::LocalDb,
     issue_id: &str,
 ) -> Result<Option<String>, String> {

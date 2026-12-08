@@ -67,7 +67,8 @@ pub use process_lifetime::{
     RetireGrounds,
 };
 pub(crate) use review_push::{
-    arm_turn_end_successor, arm_turn_end_successor_now, spawn_review_wave_unless_in_flight,
+    arm_turn_end_successor, arm_turn_end_successor_now, resolve_producing_job_for_issue,
+    spawn_review_wave_unless_in_flight,
 };
 pub use review_push::{
     create_review_push_for_pr_open, evaluate_review_readiness, rearm_one_bounded_failed_review,
