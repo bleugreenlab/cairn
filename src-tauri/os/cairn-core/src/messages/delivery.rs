@@ -2087,6 +2087,14 @@ pub fn steer_park_for_waiting_escalation(orch: &Orchestrator, run_id: &str) {
     }
 }
 
+/// A recipient's (`?1`) undelivered escalated directs, oldest first. The
+/// pending predicate is spelled as `idx_attention_pushes_supersede` spells its
+/// own, so the read seeks the recipient's live backlog and never its history.
+const WAITING_ESCALATION_SQL: &str = "SELECT key FROM attention_pushes
+     WHERE recipient = ?1 AND wake = 'interrupt' AND key LIKE 'direct:%'
+       AND delivered_event_id IS NULL AND retired_at IS NULL
+     ORDER BY created_at, rowid";
+
 /// The oldest escalated direct message still undelivered to `job_id`, as the
 /// wait it ends names it: its sender's home when the sender is an agent, else
 /// the sender's name.
@@ -2100,13 +2108,7 @@ async fn waiting_escalation(
             let job_id = job_id.clone();
             Box::pin(async move {
                 let mut rows = conn
-                    .query(
-                        "SELECT key FROM attention_pushes
-                         WHERE recipient = ?1 AND wake = 'interrupt' AND key LIKE 'direct:%'
-                           AND delivered_event_id IS NULL AND retired_at IS NULL
-                         ORDER BY created_at, rowid",
-                        params![job_id.as_str()],
-                    )
+                    .query(WAITING_ESCALATION_SQL, params![job_id.as_str()])
                     .await?;
                 let mut keys = Vec::new();
                 while let Some(row) = rows.next().await? {
@@ -2176,6 +2178,31 @@ mod tests {
 
     async fn migrated_db() -> LocalDb {
         crate::storage::migrated_test_db("delivery-flush.db").await
+    }
+
+    /// Every parked job's resume asks this, so it must cost the recipient's
+    /// live backlog, not every push it was ever sent: a seek of the partial
+    /// index over active pending rows. Its order is not that index's, so it
+    /// sorts that small set.
+    #[tokio::test]
+    async fn waiting_escalation_seeks_only_the_live_backlog() {
+        let db = migrated_db().await;
+        let plan = crate::storage::query_plan(
+            &db,
+            WAITING_ESCALATION_SQL,
+            vec![cairn_db::turso::Value::Text("r".into())],
+        )
+        .await;
+        assert!(
+            plan.contains(
+                "SEARCH attention_pushes USING INDEX idx_attention_pushes_supersede (recipient=?"
+            ),
+            "waiting_escalation must seek the partial index over active pending rows:\n{plan}"
+        );
+        assert!(
+            !plan.lines().any(|step| step.starts_with("SCAN ")),
+            "waiting_escalation must never walk attention_pushes:\n{plan}"
+        );
     }
 
     /// Delivering to a thread rouses its session, so the orchestrator needs a

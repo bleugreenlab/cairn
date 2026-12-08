@@ -211,6 +211,30 @@ async fn the_classifier_names_each_way_a_wide_row_is_reached() {
     .await;
 }
 
+/// `indexes` names what a statement reads through and not what a write only
+/// maintains, so an index no sighting names has no reader.
+#[tokio::test]
+async fn the_classifier_names_the_indexes_a_statement_reads_through() {
+    let (_temp, db) = toy_db().await;
+    let cases: &[(&str, &[&str])] = &[
+        ("SELECT id FROM toy_wide WHERE name = ?", &["toy_wide_name"]),
+        (
+            "SELECT name FROM toy_wide ORDER BY name",
+            &["toy_wide_name"],
+        ),
+        ("SELECT late FROM toy_wide WHERE tag = ?", &["toy_wide_tag"]),
+        ("SELECT late FROM toy_wide WHERE id = ?", &[]),
+        // Rewrites both indexes' entries and seeks neither.
+        ("UPDATE toy_wide SET name = ?, tag = ? WHERE id = ?", &[]),
+        ("INSERT INTO toy_wide (name, tag) VALUES (?, ?)", &[]),
+    ];
+    for (sql, expected) in cases {
+        let (listing, classified) = audit(&db, sql, TOY).await;
+        let indexes: Vec<&str> = classified.indexes.iter().map(String::as_str).collect();
+        assert_eq!(&indexes, expected, "{sql}\n{}", listing.render());
+    }
+}
+
 // --- 2. The statements 5866, 5894, 5864 and 5876 fixed, before and after. ---
 
 /// `due_wait_ids` after #4666: schedule columns and a partial index. Gating

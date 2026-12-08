@@ -394,7 +394,8 @@ fn report(sighting: &Sighting, classified: &Classified, candidates: &[Candidate]
 /// The JSON lines one sighting adds to the test log: a `seen` line naming
 /// every table the statement opens, which is what lets the runner call an
 /// allowlist entry stale only when its statement was explained and came back
-/// clean, then one `finding` line per finding and one `candidate` line per
+/// clean, and every index it reads through, which is what tells an index with
+/// a reader from dead schema; then one `finding` line per finding and one `candidate` line per
 /// [`Candidate`].
 fn sighting_lines(
     sighting: &Sighting,
@@ -409,6 +410,7 @@ fn sighting_lines(
         "line": line,
         "statement": statement,
         "tables": classified.tables,
+        "indexes": classified.indexes,
     })
     .to_string();
     lines.push('\n');

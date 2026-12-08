@@ -872,8 +872,8 @@ const PENDING_DRAIN_ORDER: &str = "ORDER BY CASE
 /// and only those at boundary `?2` when `at_boundary`.
 ///
 /// `delivered_event_id IS NULL AND retired_at IS NULL` is spelled term for
-/// term as the partial indexes over active pending rows spell their predicate
-/// (migration 0196): Turso substitutes a partial index only when the query's
+/// term as `idx_attention_pushes_supersede`, the partial index over active
+/// pending rows, spells its predicate (migration 0196): Turso substitutes a partial index only when the query's
 /// terms imply it, and without one the drain walks every push the recipient
 /// ever received.
 fn pending_drain_sql(at_boundary: bool) -> String {
@@ -3138,10 +3138,9 @@ mod tests {
 
     /// Both drains run on every MCP tool call, so their cost must follow the
     /// recipient's live backlog, never the push history retirement exists to
-    /// leave behind. That holds only while they seek one of the two partial
-    /// indexes over active pending rows (`idx_attention_pushes_pending` or
-    /// `idx_attention_pushes_supersede`, migration 0196): either leads with the
-    /// recipient and contains only those rows, and the planner may pick either.
+    /// leave behind. That holds only while they seek the partial index over
+    /// active pending rows, `idx_attention_pushes_supersede` (migration 0196),
+    /// which leads with the recipient and contains only those rows.
     /// The sort is expected: [`PENDING_DRAIN_ORDER`] leads with a steer
     /// priority no index can supply, so the drain sorts that small set.
     #[tokio::test]
@@ -3161,10 +3160,7 @@ mod tests {
         ] {
             let plan = query_plan(&db, &sql, binds).await;
             assert!(
-                plan.contains("SEARCH p USING INDEX idx_attention_pushes_pending (recipient=?")
-                    || plan.contains(
-                        "SEARCH p USING INDEX idx_attention_pushes_supersede (recipient=?"
-                    ),
+                plan.contains("SEARCH p USING INDEX idx_attention_pushes_supersede (recipient=?"),
                 "{name} must seek a partial index over active pending rows:\n{plan}"
             );
             assert!(
