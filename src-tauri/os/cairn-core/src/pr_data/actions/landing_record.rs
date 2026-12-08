@@ -1680,7 +1680,8 @@ mod tests {
 
     // ── A GitHub the test can still read after handing it over ──
 
-    type Fut<'a> = Pin<Box<dyn Future<Output = Result<HttpResponse, String>> + Send + 'a>>;
+    type Fut<'a> =
+        Pin<Box<dyn Future<Output = Result<HttpResponse, crate::services::HttpError>> + Send + 'a>>;
 
     #[derive(Clone)]
     struct Shared(Arc<MockHttpClient>);

@@ -31,6 +31,23 @@ fn is_retryable_error(error: &reqwest::Error) -> bool {
     error.is_timeout() || error.is_connect() || error.is_request()
 }
 
+/// An error and every cause beneath it, joined. reqwest's own text stops at
+/// "error sending request"; the cause that says why ("Network is unreachable",
+/// a DNS failure) is only in the source chain.
+fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let cause_text = cause.to_string();
+        if !text.contains(&cause_text) {
+            text.push_str(": ");
+            text.push_str(&cause_text);
+        }
+        source = cause.source();
+    }
+    text
+}
+
 /// Check if response status is retryable.
 fn is_retryable_status(status: u16) -> bool {
     status == 429 || (500..600).contains(&status)
@@ -102,7 +119,104 @@ pub struct HttpResponse {
     pub location: Option<RedirectTarget>,
 }
 
-type HttpResultFuture<'a> = Pin<Box<dyn Future<Output = Result<HttpResponse, String>> + Send + 'a>>;
+type HttpResultFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<HttpResponse, HttpError>> + Send + 'a>>;
+
+/// What kind of transport failure left a request without a response.
+///
+/// The first five are the network failing to carry the request (the host
+/// could not be reached); a caller may wait them out. `Other` is everything
+/// else that ends a request with no response, a TLS certificate failure, a
+/// proxy's refusal, a protocol error: no wait fixes those, and they stay
+/// ordinary errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportKind {
+    Connect,
+    Resolve,
+    NoRoute,
+    Timeout,
+    Reset,
+    Other,
+}
+
+/// A request that got no response. `detail` is the raw error chain: it can
+/// carry a URL, so it is for logs and for callers that already rendered
+/// transport errors, never for a reply built from `kind`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpError {
+    pub kind: TransportKind,
+    pub detail: String,
+}
+
+impl HttpError {
+    pub fn new(kind: TransportKind, detail: impl Into<String>) -> Self {
+        Self {
+            kind,
+            detail: detail.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for HttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+impl From<HttpError> for String {
+    fn from(error: HttpError) -> Self {
+        error.detail
+    }
+}
+
+/// The kind of a transport failure, read from the error's own types: the
+/// client's timeout flag and the `io::ErrorKind`s in its source chain. The one
+/// exception is name resolution, whose error hyper-util does not expose as a
+/// type; its `Display` ("dns error") is the only handle on it. A TLS or proxy
+/// failure carries none of these and is `Other`.
+pub fn transport_kind(
+    is_timeout: bool,
+    error: &(dyn std::error::Error + 'static),
+) -> TransportKind {
+    if is_timeout {
+        return TransportKind::Timeout;
+    }
+    let mut node = Some(error);
+    while let Some(error) = node {
+        if error.to_string().starts_with("dns error") {
+            return TransportKind::Resolve;
+        }
+        if let Some(io) = error.downcast_ref::<std::io::Error>() {
+            use std::io::ErrorKind;
+            match io.kind() {
+                ErrorKind::TimedOut => return TransportKind::Timeout,
+                ErrorKind::ConnectionRefused
+                | ErrorKind::NotConnected
+                | ErrorKind::AddrNotAvailable => return TransportKind::Connect,
+                ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable => {
+                    return TransportKind::NoRoute
+                }
+                ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe => return TransportKind::Reset,
+                _ => {}
+            }
+        }
+        node = error.source();
+    }
+    TransportKind::Other
+}
+
+fn reqwest_error(context: &str, error: reqwest::Error) -> HttpError {
+    let kind = transport_kind(error.is_timeout(), &error);
+    // A reqwest error renders the request URL, and after a redirect that URL
+    // can be a capability carrying a signed query. `without_url` is reqwest's
+    // own affordance for exactly this.
+    HttpError::new(
+        kind,
+        format!("{context}: {}", error_chain(&error.without_url())),
+    )
+}
 
 impl HttpResponse {
     /// A response carrying no `Location`.
@@ -255,7 +369,7 @@ impl RealHttpClient {
         }
     }
 
-    async fn to_response(resp: reqwest::Response) -> Result<HttpResponse, String> {
+    async fn to_response(resp: reqwest::Response) -> Result<HttpResponse, HttpError> {
         let status = resp.status().as_u16();
         let location = resp
             .headers()
@@ -265,7 +379,7 @@ impl RealHttpClient {
         let body = resp
             .bytes()
             .await
-            .map_err(|e| format!("Failed to read response: {}", e))?
+            .map_err(|e| reqwest_error("Failed to read response", e))?
             .to_vec();
         Ok(HttpResponse {
             status,
@@ -275,7 +389,10 @@ impl RealHttpClient {
     }
 
     /// Execute request with retry logic.
-    async fn with_retry<F, Fut>(config: &HttpConfig, operation: F) -> Result<HttpResponse, String>
+    async fn with_retry<F, Fut>(
+        config: &HttpConfig,
+        operation: F,
+    ) -> Result<HttpResponse, HttpError>
     where
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = Result<reqwest::Response, reqwest::Error>>,
@@ -301,11 +418,7 @@ impl RealHttpClient {
                         tokio::time::sleep(backoff).await;
                         continue;
                     }
-                    // A reqwest error renders the request URL, and after a
-                    // redirect that URL can be a capability carrying a signed
-                    // query. `without_url` is reqwest's own affordance for
-                    // exactly this, and the failure is still legible without it.
-                    return Err(format!("Request failed: {}", e.without_url()));
+                    return Err(reqwest_error("Request failed", e));
                 }
             }
         }
@@ -334,7 +447,10 @@ impl RealHttpClient {
                 request.send()
             })
             .await
-            .map_err(|e| format!("{} request failed: {}", method.label(), e))
+            .map_err(|e| HttpError {
+                detail: format!("{} request failed: {}", method.label(), e.detail),
+                ..e
+            })
         })
     }
 }
@@ -382,6 +498,9 @@ pub struct MockHttpClient {
     sequences: std::sync::Mutex<Vec<(String, std::collections::VecDeque<HttpResponse>)>>,
     /// Every request this mock was handed, in order.
     requests: std::sync::Mutex<Vec<RecordedRequest>>,
+    /// URL patterns whose requests fail in transport with the error given.
+    /// Checked before any response.
+    failures: std::sync::Mutex<Vec<(String, HttpError)>>,
 }
 
 /// One request a [`MockHttpClient`] received, headers included.
@@ -423,7 +542,18 @@ impl MockHttpClient {
             responses: std::sync::Mutex::new(Vec::new()),
             sequences: std::sync::Mutex::new(Vec::new()),
             requests: std::sync::Mutex::new(Vec::new()),
+            failures: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    /// Fail every request to URLs containing the pattern in transport: no
+    /// response arrives at all.
+    pub fn fail_to(self, url_contains: &str, kind: TransportKind, detail: &str) -> Self {
+        self.failures
+            .lock()
+            .unwrap()
+            .push((url_contains.to_string(), HttpError::new(kind, detail)));
+        self
     }
 
     /// Every request received so far, in order.
@@ -454,7 +584,16 @@ impl MockHttpClient {
         self
     }
 
-    fn find_response(&self, url: &str) -> Result<HttpResponse, String> {
+    fn find_response(&self, url: &str) -> Result<HttpResponse, HttpError> {
+        if let Some((_, error)) = self
+            .failures
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(pattern, _)| url.contains(pattern.as_str()))
+        {
+            return Err(error.clone());
+        }
         // Fixed responses win over sequences so a specific pattern resolves
         // ahead of a broader sequenced one matching the same URL.
         {
@@ -476,7 +615,10 @@ impl MockHttpClient {
                 }
             }
         }
-        Err(format!("No mock response configured for URL: {}", url))
+        Err(HttpError::new(
+            TransportKind::Other,
+            format!("No mock response configured for URL: {}", url),
+        ))
     }
 
     fn response_future(
@@ -562,6 +704,90 @@ mod tests {
     // =========================================================================
     // Retry logic tests
     // =========================================================================
+
+    #[derive(Debug)]
+    struct Wrapped(
+        &'static str,
+        Box<dyn std::error::Error + Send + Sync + 'static>,
+    );
+    impl std::fmt::Display for Wrapped {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+    impl std::error::Error for Wrapped {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&*self.1)
+        }
+    }
+
+    fn io(kind: std::io::ErrorKind, text: &'static str) -> Wrapped {
+        Wrapped(
+            "error sending request",
+            Box::new(Wrapped(
+                "client error (Connect)",
+                Box::new(std::io::Error::new(kind, text)),
+            )),
+        )
+    }
+
+    /// The kind comes from the chain's types; a certificate failure or a
+    /// proxy's refusal is not the network failing.
+    #[test]
+    fn transport_kinds_are_read_from_the_error_chain() {
+        use std::io::ErrorKind;
+        for (error, kind) in [
+            (
+                io(ErrorKind::ConnectionRefused, "refused"),
+                TransportKind::Connect,
+            ),
+            (
+                io(ErrorKind::NetworkUnreachable, "down"),
+                TransportKind::NoRoute,
+            ),
+            (
+                io(ErrorKind::HostUnreachable, "down"),
+                TransportKind::NoRoute,
+            ),
+            (io(ErrorKind::TimedOut, "slow"), TransportKind::Timeout),
+            (
+                io(ErrorKind::ConnectionReset, "reset"),
+                TransportKind::Reset,
+            ),
+            (
+                Wrapped(
+                    "error sending request",
+                    Box::new(Wrapped(
+                        "dns error",
+                        Box::new(std::io::Error::other("failed to lookup address")),
+                    )),
+                ),
+                TransportKind::Resolve,
+            ),
+            (
+                io(
+                    ErrorKind::InvalidData,
+                    "invalid peer certificate: UnknownIssuer",
+                ),
+                TransportKind::Other,
+            ),
+            (
+                Wrapped(
+                    "error sending request",
+                    Box::new(std::io::Error::other(
+                        "unsuccessful tunnel: 407 Proxy Authentication Required",
+                    )),
+                ),
+                TransportKind::Other,
+            ),
+        ] {
+            assert_eq!(transport_kind(false, &error), kind, "{error:?}");
+        }
+        assert_eq!(
+            transport_kind(true, &io(ErrorKind::InvalidData, "x")),
+            TransportKind::Timeout
+        );
+    }
 
     #[test]
     fn is_retryable_status_429() {

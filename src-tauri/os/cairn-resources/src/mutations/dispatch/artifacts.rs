@@ -361,6 +361,37 @@ pub(super) async fn dispatch(
                 // PR action-run completion resolves through parent_job_id. Shadow
                 // to keep the arms below.
                 let job_id = mr_context.job_id;
+                // A refusal because GitHub could not be reached stays a
+                // refusal; it opens with the typed sentence, and the calling
+                // node is told once when GitHub next answers.
+                let forge_refusal = |error: String| {
+                    let job_id = job_id.clone();
+                    async move {
+                        let caller = if request
+                            .payload
+                            .get("_cairn_origin")
+                            .and_then(|v| v.as_str())
+                            == Some("cli")
+                        {
+                            None
+                        } else {
+                            cairn_core::internal::mcp::handlers::run_context::lookup_run_routed(
+                                &orch.db, request,
+                            )
+                            .await
+                            .ok()
+                            .map(|(run, _)| run.job_id)
+                        };
+                        cairn_core::pr_data::actions::forge_wait::refused_for_unreachable_forge(
+                            orch,
+                            &job_id,
+                            caller.as_deref(),
+                            action,
+                            error,
+                        )
+                        .await
+                    }
+                };
                 let action_failure = |error: String| {
                     let error = match waited.as_deref() {
                         Some(note) => format!("{note}\n{error}"),
@@ -382,7 +413,7 @@ pub(super) async fn dispatch(
                                 .unwrap_or_default();
                             format!("Would merge PR for {node_id}/{artifact_label}{suffix}{gate}")
                         } else {
-                            cairn_core::pr_data::actions::merge_pr_for_job_preserving_run(
+                            match cairn_core::pr_data::actions::merge_pr_for_job_preserving_run(
                                 orch,
                                 &job_id,
                                 method,
@@ -391,7 +422,12 @@ pub(super) async fn dispatch(
                                 request.run_id.as_deref(),
                             )
                             .await
-                            .map_err(action_failure)?
+                            {
+                                Ok(reply) => reply,
+                                Err(error) => {
+                                    return Err(action_failure(forge_refusal(error).await))
+                                }
+                            }
                         }
                     }
                     "close" => {
@@ -419,10 +455,18 @@ pub(super) async fn dispatch(
                                     orch, &job_id,
                                 )
                                 .await;
-                            let cache =
-                                cairn_core::pr_data::actions::refresh_pr_for_job(orch, &job_id)
-                                    .await
-                                    .map_err(|error| action_failure(barrier.prefix(error)))?;
+                            let cache = match cairn_core::pr_data::actions::refresh_pr_for_job(
+                                orch, &job_id,
+                            )
+                            .await
+                            {
+                                Ok(cache) => cache,
+                                Err(error) => {
+                                    return Err(action_failure(
+                                        barrier.prefix(forge_refusal(error).await),
+                                    ))
+                                }
+                            };
                             barrier.prefix(format!(
                                 "Refreshed {} for {node_id}/{artifact_label}",
                                 cairn_core::pr_data::publication::refreshed_summary(&cache)
@@ -433,9 +477,16 @@ pub(super) async fn dispatch(
                         if dry_run {
                             format!("Would publish the PR branch for {node_id}/{artifact_label}")
                         } else {
-                            cairn_core::pr_data::actions::publish_pr_branch_for_job(orch, &job_id)
-                                .await
-                                .map_err(action_failure)?
+                            match cairn_core::pr_data::actions::publish_pr_branch_for_job(
+                                orch, &job_id,
+                            )
+                            .await
+                            {
+                                Ok(reply) => reply,
+                                Err(error) => {
+                                    return Err(action_failure(forge_refusal(error).await))
+                                }
+                            }
                         }
                     }
                     other => {
@@ -603,6 +654,7 @@ pub(super) async fn dispatch(
                 // `write_artifact_change` checks the recorded state there and
                 // the deferred sync reads GitHub after the lock is released.
                 let gated_live = artifact_label == "create-pr" && held_store.is_none();
+                let mut gate = None;
                 let barrier = if gated_live {
                     match cairn_core::internal::resource_support::node_owner::resolve_node_or_task_job_id(
                         &orch.db.local,
@@ -615,14 +667,16 @@ pub(super) async fn dispatch(
                     .await
                     {
                         Ok(job_id) => {
-                            cairn_core::pr_data::actions::ensure_pr_artifact_writable(
-                                orch,
-                                &job_id,
-                                true,
-                                cairn_core::pr_data::actions::GatedAct::NewVersion,
-                            )
-                            .await
-                            .map_err(|error| build_failure(index, item, error))?;
+                            gate = Some(
+                                cairn_core::pr_data::actions::ensure_pr_artifact_writable(
+                                    orch,
+                                    &job_id,
+                                    true,
+                                    cairn_core::pr_data::actions::GatedAct::NewVersion,
+                                )
+                                .await
+                                .map_err(|error| build_failure(index, item, error))?,
+                            );
                             Some(
                                 cairn_core::internal::mcp::handlers::run::held::job_commit_barrier(orch, &job_id)
                                     .await,
@@ -645,7 +699,7 @@ pub(super) async fn dispatch(
                     payload,
                     matches!(mode, ChangeMode::Patch),
                     held_store.is_some(),
-                    gated_live,
+                    gate.as_ref(),
                 )
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
@@ -715,7 +769,7 @@ pub(super) async fn dispatch(
                     payload,
                     matches!(mode, ChangeMode::Patch),
                     held_store.is_some(),
-                    false,
+                    None,
                 )
                 .await
                 .map_err(|error| build_failure(index, item, error))?;

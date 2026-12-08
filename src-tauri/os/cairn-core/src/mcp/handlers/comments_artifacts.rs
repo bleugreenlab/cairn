@@ -554,13 +554,14 @@ pub struct ArtifactWritten {
 /// not run here: the stored version comes back as a [`DeferredPrSync`] for the
 /// write to complete after it releases the lock.
 ///
-/// `pr_gate_read_live` says the caller already read GitHub live through
-/// [`crate::pr_data::actions::ensure_pr_artifact_writable`] for this write
-/// (the `write` dispatch does, before its commit barrier, for a write addressed
-/// to `create-pr`). Otherwise a create-pr write outside the store lock reads
-/// GitHub here, so a write that only resolves to create-pr (the generic
-/// `/artifact` alias) is held to the same live read before its prose is
-/// synced.
+/// `pr_gate` is what the caller's own live read through
+/// [`crate::pr_data::actions::ensure_pr_artifact_writable`] established for
+/// this write (the `write` dispatch reads it, before its commit barrier, for a
+/// write addressed to `create-pr`). Without it a create-pr write outside the
+/// store lock reads GitHub here, so a write that only resolves to create-pr
+/// (the generic `/artifact` alias) is held to the same live read before its
+/// prose is synced. When GitHub could not be reached the version is stored and
+/// its publication held ([`crate::pr_data::actions::forge_wait`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn write_artifact_change(
     orch: &Orchestrator,
@@ -574,7 +575,7 @@ pub async fn write_artifact_change(
     payload: &serde_json::Value,
     is_patch: bool,
     defer_pr_sync: bool,
-    pr_gate_read_live: bool,
+    pr_gate: Option<&crate::pr_data::actions::PrGate>,
 ) -> Result<ArtifactWritten, String> {
     let services = &orch.services;
     refuse_thread_session_artifact(number, exec_seq, node_name, task_name, artifact_name)?;
@@ -681,18 +682,24 @@ pub async fn write_artifact_change(
     // terminal never triggers it. The reserved `action:` merge/close/refresh paths
     // return earlier and never reach here.
     let is_create_pr_write = is_create_pr_identity(artifact_name, &output_name, &artifact_type);
+    let mut forge_unreachable = None;
     if is_create_pr_write {
         // GitHub is read once per write: here, unless the caller already read
         // it or the write holds the store lock (where no network call may run,
         // and the deferred sync reads it after the lock is released). The
         // recorded seal is checked either way, at no network cost.
-        crate::pr_data::actions::ensure_pr_artifact_writable(
+        let gate = crate::pr_data::actions::ensure_pr_artifact_writable(
             orch,
             &job_id,
-            !defer_pr_sync && !pr_gate_read_live,
+            !defer_pr_sync && pr_gate.is_none(),
             crate::pr_data::actions::GatedAct::NewVersion,
         )
         .await?;
+        if let Some(crate::pr_data::actions::PrGate::Unreachable(unreachable)) =
+            pr_gate.cloned().or(Some(gate))
+        {
+            forge_unreachable = Some(unreachable);
+        }
         let job = crate::jobs::queries::get_job(&db, &job_id)
             .await
             .map_err(|e| {
@@ -754,13 +761,26 @@ pub async fn write_artifact_change(
     }
 
     let mut deferred_pr_sync = None;
+    let mut held_publication = None;
     let synced_pr_metadata = if let Some((title, body)) = create_pr_artifact_details(
         &effective_payload,
         artifact_name,
         stored.output_name.as_deref(),
         &stored.artifact_type,
     ) {
-        if defer_pr_sync {
+        if let Some(unreachable) = &forge_unreachable {
+            held_publication = Some(
+                crate::pr_data::actions::forge_wait::hold_prose_for_job(
+                    orch,
+                    &job_id,
+                    &stored.artifact_id,
+                    stored.version,
+                    unreachable,
+                )
+                .await?,
+            );
+            false
+        } else if defer_pr_sync {
             deferred_pr_sync = Some(crate::pr_data::actions::DeferredPrSync {
                 job_id: job_id.clone(),
                 output_name: stored
@@ -772,13 +792,50 @@ pub async fn write_artifact_change(
             });
             false
         } else {
-            crate::pr_data::actions::sync_create_pr_artifact_for_job(
+            match crate::pr_data::actions::sync_create_pr_artifact_for_job(
                 orch,
                 &job_id,
                 &title,
                 body.as_deref(),
             )
-            .await?
+            .await
+            {
+                Ok(synced) => {
+                    // This version reached GitHub: an older held one is moot.
+                    if synced {
+                        crate::pr_data::actions::forge_wait::clear_prose_hold_through(
+                            orch,
+                            &job_id,
+                            stored.version,
+                        )
+                        .await;
+                    }
+                    synced
+                }
+                // GitHub answered the gate but not the push or the edit: the
+                // version is stored either way, so it is held like one written
+                // while GitHub was unreachable from the start.
+                Err(error) => {
+                    match crate::github::reachability::ForgeUnreachable::from_command_failure(
+                        &error,
+                    ) {
+                        Some(unreachable) => {
+                            held_publication = Some(
+                                crate::pr_data::actions::forge_wait::hold_prose_for_job(
+                                    orch,
+                                    &job_id,
+                                    &stored.artifact_id,
+                                    stored.version,
+                                    &unreachable,
+                                )
+                                .await?,
+                            );
+                            false
+                        }
+                        None => return Err(error),
+                    }
+                }
+            }
         }
     } else {
         false
@@ -970,6 +1027,8 @@ pub async fn write_artifact_change(
         },
         if deferred_pr_sync.is_some() {
             format!(" — {}", crate::pr_data::actions::DEFERRED_PR_SYNC_PENDING)
+        } else if let Some(held) = &held_publication {
+            format!("\n{held}")
         } else {
             String::new()
         },

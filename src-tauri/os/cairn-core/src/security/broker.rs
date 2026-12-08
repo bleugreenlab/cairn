@@ -985,12 +985,42 @@ pub mod github {
                 base_headers()
             };
             let url = current.as_str();
-            let response = match method {
-                HttpMethod::Get => http.get(url, headers).await?,
-                HttpMethod::Post => http.post(url, body.clone(), headers).await?,
-                HttpMethod::Put => http.put(url, body.clone(), headers).await?,
-                HttpMethod::Patch => http.patch(url, body.clone(), headers).await?,
-                HttpMethod::Delete => http.delete(url, headers).await?,
+            let sent = match method {
+                HttpMethod::Get => http.get(url, headers).await,
+                HttpMethod::Post => http.post(url, body.clone(), headers).await,
+                HttpMethod::Put => http.put(url, body.clone(), headers).await,
+                HttpMethod::Patch => http.patch(url, body.clone(), headers).await,
+                HttpMethod::Delete => http.delete(url, headers).await,
+            };
+            // The one place GitHub API calls are made, so the one place an
+            // unreachable forge is told apart from an answer. Any response,
+            // whatever its status, is GitHub answering. A transport failure is
+            // the forge being unreachable only for the network's own kinds; a
+            // TLS or proxy failure stays the error it is, for a person.
+            let response = match sent {
+                Ok(response) => {
+                    if credentialed {
+                        crate::github::reachability::note_answered();
+                    }
+                    response
+                }
+                Err(error) => {
+                    let unreachable = credentialed
+                        .then(|| {
+                            crate::github::reachability::ForgeUnreachable::from_kind(error.kind)
+                        })
+                        .flatten();
+                    return Err(match unreachable {
+                        Some(unreachable) => {
+                            // The raw chain can hold a URL; it is logged,
+                            // never put in a reply.
+                            log::warn!("GitHub request failed in transport: {}", error.detail);
+                            crate::github::reachability::note_unreachable(&unreachable);
+                            unreachable.sentence()
+                        }
+                        None => error.detail,
+                    });
+                }
             };
 
             let target = response.redirect_target().cloned();

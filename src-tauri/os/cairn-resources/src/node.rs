@@ -3372,7 +3372,11 @@ async fn render_pr_publish_history(
             .max_by_key(|attempt| (attempt.cycle, attempt.attempt));
         let last_revision = last.and_then(|attempt| attempt.input_revision.as_deref());
         let count = last.map_or(0, |attempt| attempt.attempt);
-        let reason = if attempts.is_empty() {
+        let forge_retry = cairn_core::pr_data::actions::forge_wait::forge_retry_for(&attempts)
+            .map(|retry| retry.line());
+        let reason = if let Some(line) = forge_retry.as_deref() {
+            line
+        } else if attempts.is_empty() {
             "Automatic retry has no attempt history from before publication journaling. Use action:\"retry\" once to establish a baseline."
         } else if count >= PR_PUBLISH_MAX_ATTEMPTS {
             "The automatic retry limit has been reached."
@@ -4290,6 +4294,15 @@ pub(super) async fn read_node_artifact(
         Some(state) => with_review_line(&body, &state.line()),
         None => body,
     };
+    // A create-pr version saved while GitHub could not be reached says that
+    // the pull request does not show it yet, and since when.
+    if resolved_name == Some("create-pr") {
+        if let Some(line) =
+            cairn_core::pr_data::actions::forge_wait::prose_hold_line(orch, &job.id).await
+        {
+            output = with_review_line(&output, &line);
+        }
+    }
 
     // If this artifact's job owns a PR (merge_requests row), append the live PR
     // section: body/state/review/mergeable/CI + per-file stats, plus a

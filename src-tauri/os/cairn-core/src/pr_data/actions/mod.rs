@@ -16,6 +16,7 @@ pub(crate) mod conflict_probe;
 mod context;
 pub mod create_pr;
 mod default_landing;
+pub mod forge_wait;
 mod human_approval;
 mod landing_record;
 mod merge;
@@ -45,7 +46,7 @@ pub use context::{
 pub use create_pr::prose_edit_seam;
 pub use create_pr::{
     complete_deferred_pr_sync, ensure_pr_artifact_writable, publish_pr_branch_for_job,
-    sync_create_pr_artifact_for_job, DeferredPrSync, DeferredPrSyncOutcome, GatedAct,
+    sync_create_pr_artifact_for_job, DeferredPrSync, DeferredPrSyncOutcome, GatedAct, PrGate,
     DEFERRED_PR_SYNC_PENDING,
 };
 pub use default_landing::reconcile_approved_merges;

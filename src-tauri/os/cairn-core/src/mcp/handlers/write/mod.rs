@@ -3079,6 +3079,9 @@ async fn handle_write_attempt(
                             &format!("pull request sync left to the newer version {by_version}"),
                         )
                     }
+                    Ok(DeferredPrSyncOutcome::Held { reply }) => {
+                        settle_deferred_pr_sync(&mut applied, *index, &reply)
+                    }
                     Err(error) => {
                         settle_deferred_pr_sync(&mut applied, *index, "pull request not synced");
                         failures.push(ChangeFailure {

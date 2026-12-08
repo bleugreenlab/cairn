@@ -153,6 +153,8 @@ pub const AUDITED_TRIGGERS: &[AuditedTrigger] = &[
     trigger("check_requests_number", "check_requests", ADDRESS_NUMBER),
     trigger("check_result_observations_number", "check_result_observations", ADDRESS_NUMBER),
     trigger("messages_number", "messages", ADDRESS_NUMBER),
+    trigger("merge_requests_prose_hold_resolved", "merge_requests",
+        "updates the resolved row itself by its id primary key; reads no table"),
     trigger("run_batch_requests_number", "run_batch_requests", ADDRESS_NUMBER),
     trigger("operator_messages_number", "operator_messages", ADDRESS_NUMBER),
     trigger("requests_number", "requests", ADDRESS_NUMBER),

@@ -1144,7 +1144,7 @@ async fn edit_plan_as(orch: &Orchestrator, editor: PlanEditor) {
         &serde_json::json!({"content": "Do it, and keep the merge gated on the base."}),
         true,
         false,
-        false,
+        None,
     )
     .await
     .expect("the plan patch is stored");
@@ -3175,7 +3175,7 @@ async fn write_declared_review_output(orch: &Orchestrator, name: &str, task: Opt
         },
         false,
         false,
-        false,
+        None,
     )
     .await
     .expect("declared output is written through the real artifact door");

@@ -3822,6 +3822,10 @@ impl Orchestrator {
     /// being driven in this process is left to its own call.
     pub fn spawn_approved_merge_reconcile(&self) {
         const RECONCILE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(600);
+        // What waits on GitHub settles beside what waits on a landing: held
+        // create-pr versions, nodes told when GitHub answers, and `pr` nodes
+        // whose publication could not reach it.
+        crate::pr_data::actions::forge_wait::spawn_forge_settlement(self.clone());
         let orch = self.clone();
         cairn_common::task::spawn(async move {
             let mut interval = tokio::time::interval(RECONCILE_INTERVAL);

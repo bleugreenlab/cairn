@@ -338,7 +338,7 @@ impl<'a> ApprovalsClient<'a> {
             Some(body) => self.http.post(&url, body, self.headers()).await,
             None => self.http.get(&url, self.headers()).await,
         }
-        .map_err(ApprovalsError::Unreachable)?;
+        .map_err(|error| ApprovalsError::Unreachable(error.detail))?;
         if response.status >= 500 || response.status < 200 || (300..400).contains(&response.status)
         {
             return Err(ApprovalsError::Unreachable(format!(
@@ -533,7 +533,7 @@ impl<'a> ApprovalsClient<'a> {
             .http
             .get(&self.api.jwks_url(), HeaderMap::new())
             .await
-            .map_err(ApprovalsError::Unreachable)?;
+            .map_err(|error| ApprovalsError::Unreachable(error.detail))?;
         if response.status != 200 {
             return Err(ApprovalsError::Unreachable(format!(
                 "the key set answered {}",

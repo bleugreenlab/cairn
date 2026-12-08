@@ -175,7 +175,17 @@ pub async fn execute_action_node(
     // ActionConfig lookup. It opens the PR and holds the DAG open (the action_run
     // is set to `Blocked` by `complete_action_run`). See CAIRN-1220.
     if node.node_type == crate::models::RecipeNodeType::Pr {
-        let pr_url = handle_pr_node(orch, &action_run, inputs).await?;
+        let pr_url = handle_pr_node(orch, &action_run, inputs)
+            .await
+            .inspect_err(|error| {
+                // A publication that could not reach GitHub retries by itself;
+                // the forge settlement starts its backoff.
+                if crate::github::reachability::ForgeUnreachable::from_command_failure(error)
+                    .is_some()
+                {
+                    crate::pr_data::actions::forge_wait::arm();
+                }
+            })?;
         return Ok(Some(serde_json::json!({ "pr_url": pr_url })));
     }
 
