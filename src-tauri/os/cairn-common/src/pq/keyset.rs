@@ -455,7 +455,13 @@ pub(crate) mod tests {
         let (stranger, _) = test_key("r-pq-next", SigAlg::MlDsa65, Purpose::Release);
         let keys = [trusted];
         let unknown = sign(&stranger, "r-pq-next", Purpose::Release, &subject()).unwrap();
-        let refusal = verify(&keys, Purpose::Release, &subject(), &[unknown.clone()]).unwrap_err();
+        let refusal = verify(
+            &keys,
+            Purpose::Release,
+            &subject(),
+            std::slice::from_ref(&unknown),
+        )
+        .unwrap_err();
         assert!(
             matches!(&refusal, Refusal::Missing { unknown, .. } if unknown == &["r-pq-next"]),
             "{refusal:?}"
