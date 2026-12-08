@@ -282,6 +282,11 @@ pub enum RouteSink {
         target: Bindable<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body: Option<String>,
+        /// How a delivery to a thread reaches it. Absent is `queue`, and a
+        /// `queue` sink writes no key, so a route that never sets it re-saves
+        /// unchanged.
+        #[serde(default, skip_serializing_if = "SinkUrgency::is_queue")]
+        urgency: SinkUrgency,
     },
     Issue {
         #[serde(default)]
@@ -293,6 +298,44 @@ pub enum RouteSink {
         issue: ArgumentBinding,
         labels: Vec<String>,
     },
+}
+
+/// How a message sink's delivery reaches a thread: `queue` wakes an idle thread
+/// for a turn of its own, and `passive` wakes nobody and rides along with the
+/// thread's next wake. A route speaks from facts, not as a person, so it never
+/// steers or interrupts a turn; those values are refused when a route is read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SinkUrgency {
+    Passive,
+    #[default]
+    Queue,
+}
+
+impl SinkUrgency {
+    fn is_queue(&self) -> bool {
+        *self == Self::Queue
+    }
+
+    pub fn delivery(self) -> crate::models::DeliveryUrgency {
+        match self {
+            Self::Passive => crate::models::DeliveryUrgency::Passive,
+            Self::Queue => crate::models::DeliveryUrgency::Queue,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SinkUrgency {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        match value.as_str() {
+            "passive" => Ok(Self::Passive),
+            "queue" => Ok(Self::Queue),
+            other => Err(serde::de::Error::custom(format!(
+                "a message sink's urgency is `passive` or `queue`, not `{other}`: a route's delivery never pre-empts a turn"
+            ))),
+        }
+    }
 }
 
 /// A dedupe window that reads and writes as the same compact string (`10m`).
@@ -1281,7 +1324,7 @@ mod tests {
             })
         );
 
-        let RouteSink::Message { target, body } = sink_of(&parsed, "deliver") else {
+        let RouteSink::Message { target, body, .. } = sink_of(&parsed, "deliver") else {
             panic!("message delivery");
         };
         assert!(
@@ -1724,6 +1767,43 @@ mod tests {
         {
             RouteNodeConfig::Sink { sink } => sink.clone(),
             other => panic!("expected a sink node, got {}", other.type_name()),
+        }
+    }
+
+    #[test]
+    fn a_message_sink_urgency_is_passive_or_queue_and_defaults_to_queue() {
+        let urgency = |sink: &str| match sink_of(&parse(&graph_route(sink, "")).unwrap(), "sink-1")
+        {
+            RouteSink::Message { urgency, .. } => urgency,
+            other => panic!("a message sink: {other:?}"),
+        };
+        let thread = "kind: message, target: 'cairn://p/cairn/devops'";
+        assert_eq!(urgency(&format!("{{ {thread} }}")), SinkUrgency::Queue);
+        assert_eq!(
+            urgency(&format!("{{ {thread}, urgency: queue }}")),
+            SinkUrgency::Queue
+        );
+        assert_eq!(
+            urgency(&format!("{{ {thread}, urgency: passive }}")),
+            SinkUrgency::Passive
+        );
+
+        // `queue` is the absent key, and `passive` survives a save.
+        let emitted =
+            |sink: String| serde_yaml::to_string(&parse(&graph_route(&sink, "")).unwrap()).unwrap();
+        assert!(!emitted(format!("{{ {thread}, urgency: queue }}")).contains("urgency"));
+        assert!(emitted(format!("{{ {thread}, urgency: passive }}")).contains("urgency: passive"));
+
+        for refused in ["steer", "interrupt", "pasive"] {
+            let error = parse(&graph_route(
+                &format!("{{ {thread}, urgency: {refused} }}"),
+                "",
+            ))
+            .unwrap_err();
+            assert!(
+                error.contains("`passive` or `queue`") && error.contains(&format!("`{refused}`")),
+                "{refused}: {error}"
+            );
         }
     }
 

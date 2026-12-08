@@ -7,7 +7,7 @@ use cairn_uri::{parse_uri, CairnResource};
 use serde_json::{Map, Value};
 
 use super::decision::{self as decisions, DecisionRun};
-use super::definition::Bindable;
+use super::definition::{Bindable, SinkUrgency};
 use super::{
     explain_clause, matches, ArgumentBinding, ChannelDestination, Fact, GraphEdge, Presence,
     RouteFact, RouteGraph, RouteNode, RouteNodeConfig, RouteSink,
@@ -116,15 +116,19 @@ fn route_uri(route: &crate::config::routes::FileRoute, fact: &RouteFact) -> Stri
 }
 
 /// Append a route's message to `target`, authored as the route. A thread
-/// hears it as the route's judgment, queued for its next turn rather than
-/// steering the one in progress: a route raises a delivery, never the
-/// operator's voice and never an interruption.
+/// hears it as the route's judgment at the sink's `urgency`: `queue` waits for
+/// the thread's next turn, waking it if idle, and `passive` wakes nobody and
+/// rides along with that next turn. Neither steers the turn in progress: a
+/// route raises a delivery, never the operator's voice and never an
+/// interruption. A project or issue stream has its own delivery, which the
+/// urgency does not change.
 async fn deliver_message(
     orch: &Orchestrator,
     route_id: &str,
     route_uri: &str,
     target: &MessageTarget,
     text: &str,
+    urgency: SinkUrgency,
 ) -> Result<(), String> {
     match target {
         MessageTarget::Stream { project, number } => {
@@ -168,7 +172,7 @@ async fn deliver_message(
                     uri: route_uri,
                 },
                 text,
-                crate::messages::queued::DeliveryUrgency::Queue,
+                urgency.delivery(),
             )
             .await
             .map(|_| ())
@@ -987,7 +991,9 @@ async fn sink_preview(
             }
             preview
         }
-        RouteSink::Message { target, .. } => {
+        RouteSink::Message {
+            target, urgency, ..
+        } => {
             let plans = message_targets_for_fact(orch, bindings, target, fact).await;
             let targets: Vec<Value> = plans
                 .iter()
@@ -1002,7 +1008,7 @@ async fn sink_preview(
                 TargetPlan::Deliver { canonical, .. } => Some(canonical.clone()),
                 TargetPlan::SinkDrop(_) => None,
             });
-            serde_json::json!({"nodeId":node_id,"kind":"message","target":first,"targets":targets,"text":prepared.text})
+            serde_json::json!({"nodeId":node_id,"kind":"message","target":first,"targets":targets,"urgency":urgency,"text":prepared.text})
         }
         RouteSink::Label { issue, labels } => match bindings.string(issue) {
             Ok(issue) => {
@@ -1496,7 +1502,9 @@ async fn dispatch_into(
                         fact_log_id,
                     });
                 }
-                RouteSink::Message { target, .. } => {
+                RouteSink::Message {
+                    target, urgency, ..
+                } => {
                     // A bound list fans out here, one delivery and one journal
                     // row per address, so a decision asked once can reach
                     // several targets while every other sink still fires once.
@@ -1506,7 +1514,14 @@ async fn dispatch_into(
                             TargetPlan::Deliver { target, canonical } => {
                                 let delivered = super::with_provenance(
                                     route.id.clone(),
-                                    deliver_message(orch, &route.id, &uri, &target, &prepared.text),
+                                    deliver_message(
+                                        orch,
+                                        &route.id,
+                                        &uri,
+                                        &target,
+                                        &prepared.text,
+                                        *urgency,
+                                    ),
                                 )
                                 .await
                                 .map(|()| canonical);
@@ -2929,6 +2944,7 @@ mod tests {
             let sink = RouteSink::Message {
                 target: Bindable::Fixed("cairn://p/cairn/42".into()),
                 body: Some(template.into()),
+                urgency: SinkUrgency::Queue,
             };
             prepare_sink_text(&sink, &fields).map(|text| text.text)
         };
