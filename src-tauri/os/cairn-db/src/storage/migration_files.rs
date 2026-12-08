@@ -2,9 +2,8 @@
 //!
 //! Up to [`CUTOVER`] the lineage is composed by hand in `storage/migrations.rs`
 //! and pinned by its tests. That history is frozen. Every migration after it is
-//! a file and nothing else: the file's stem gives its identity, its header says
-//! whether the lineage takes it, and `build.rs` derives the tail the lineage
-//! appends from the directory listing. A branch that adds a migration
+//! a file and nothing else: the file's stem gives its identity, and `build.rs`
+//! derives the whole tail from the directory listing. A branch that adds a migration
 //! adds a file and touches no shared line, so two branches adding migrations
 //! never meet in a registry.
 //!
@@ -36,28 +35,6 @@ pub const VERSION_DIGITS: usize = 4;
 
 /// The prefix a provisional stem opens with.
 pub const PROVISIONAL_PREFIX: &str = "NEXT";
-
-/// The value of a post-cutover migration's `-- lineage:` header.
-///
-/// `TURSO_MIGRATIONS` applies `Shared` and `Private` files alike; nothing
-/// applies a `Team` file (see [`FileLineage::reaches_private`], the filter
-/// `build.rs` derives the tail through).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FileLineage {
-    Shared,
-    Private,
-    Team,
-}
-
-impl FileLineage {
-    pub fn reaches_private(self) -> bool {
-        matches!(self, Self::Shared | Self::Private)
-    }
-
-    pub fn reaches_team(self) -> bool {
-        matches!(self, Self::Shared | Self::Team)
-    }
-}
 
 /// One `RebuildCheck` a `-- rebuild-fk-off:` header declares.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,19 +123,20 @@ pub fn apply_order_key(stem: &str, kind: &StemKind) -> (u8, u32, String) {
     }
 }
 
-/// A migration's headers: its lineage, and the rebuild checks a table-rebuilding
+/// A migration's headers: the rebuild checks a table-rebuilding
 /// migration declares (`None` for a migration applied in the ordinary
 /// transaction).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Headers {
-    pub lineage: FileLineage,
     pub rebuild_fk_off: Option<Vec<RebuildSpec>>,
 }
 
 /// Read the header lines a post-cutover migration opens with.
 ///
 /// The headers are the file's leading lines of the form `-- key: value` with a
-/// lowercase key. The first must be `-- lineage: shared|private|team`. The only
+/// lowercase key. There is one lineage: new migrations open with `-- lineage: private`.
+/// The first line also accepts `shared` as frozen history; it selects nothing.
+/// The only
 /// other key is `-- rebuild-fk-off:`, which declares a table rebuild run with
 /// foreign keys off and the checks it must pass: `none`, or a comma-separated
 /// list of `Conserved(table)` and `Reshaped(table)`. Anything else in the header
@@ -173,16 +151,14 @@ pub fn parse_headers(file: &str, sql: &str) -> Result<Headers, String> {
         };
         match (index, key) {
             (0, "lineage") => {
-                lineage = Some(match value {
-                    "shared" => FileLineage::Shared,
-                    "private" => FileLineage::Private,
-                    "team" => FileLineage::Team,
+                match value {
+                    "shared" | "private" => lineage = Some(()),
                     other => {
                         return Err(format!(
-                            "{file}: `-- lineage: {other}` names no lineage; write shared, private, or team"
+                            "{file}: `-- lineage: {other}` names no lineage; write shared or private"
                         ))
                     }
-                })
+                }
             }
             (_, "lineage") => {
                 return Err(format!(
@@ -202,13 +178,12 @@ pub fn parse_headers(file: &str, sql: &str) -> Result<Headers, String> {
             }
         }
     }
-    let Some(lineage) = lineage else {
+    let Some(()) = lineage else {
         return Err(format!(
-            "{file}: a migration after {CUTOVER:04} opens with `-- lineage: shared|private|team`"
+            "{file}: a migration after {CUTOVER:04} opens with `-- lineage: shared|private`"
         ));
     };
     Ok(Headers {
-        lineage,
         rebuild_fk_off: rebuild,
     })
 }
@@ -362,21 +337,17 @@ mod tests {
     }
 
     #[test]
-    fn headers_name_the_lineage_and_the_rebuild_checks() {
-        assert_eq!(
-            parse_headers("f.sql", "-- lineage: team\n-- why this exists\nSELECT 1;"),
-            Ok(Headers {
-                lineage: FileLineage::Team,
-                rebuild_fk_off: None
-            })
-        );
+    fn headers_refuse_team_and_declare_rebuild_checks() {
+        let error =
+            parse_headers("f.sql", &format!("-- lineage: {}\nSELECT 1;", "team")).unwrap_err();
+        assert!(error.contains("shared"), "{error}");
+        assert!(error.contains("private"), "{error}");
         assert_eq!(
             parse_headers(
                 "f.sql",
                 "-- lineage: private\n-- rebuild-fk-off: Conserved(jobs), Reshaped(issues)\nSELECT 1;"
             ),
             Ok(Headers {
-                lineage: FileLineage::Private,
                 rebuild_fk_off: Some(vec![
                     RebuildSpec::Conserved("jobs".into()),
                     RebuildSpec::Reshaped("issues".into())

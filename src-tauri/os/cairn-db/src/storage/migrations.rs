@@ -1962,7 +1962,7 @@ mod tests {
     /// correct order from one somebody quietly changed. Versions are the opposite
     /// — wholly derivable, and already checked twice over: `migration!` splits
     /// each one out of its filename at compile time, and `check:migrations` proves
-    /// the files are contiguously numbered and each registered. Restating them
+    /// the files have unique numbers and are each registered. Restating them
     /// here would buy nothing and would mean that renumbering a migration, routine
     /// while the version is a globally contended counter, had to be retyped in
     /// every entry below.
@@ -1993,31 +1993,31 @@ mod tests {
     /// pins ambiguous about which had moved.
     #[test]
     fn each_migration_is_registered_once_per_lineage() {
-        for (lineage, registry) in [("private", TURSO_MIGRATIONS)] {
-            for (field, values) in [
-                (
-                    "version",
-                    registry.iter().map(|m| m.version).collect::<Vec<_>>(),
-                ),
-                (
-                    "name",
-                    registry.iter().map(|m| m.name()).collect::<Vec<_>>(),
-                ),
-            ] {
-                let mut sorted = values;
-                sorted.sort_unstable();
-                let mut duplicates = sorted
-                    .windows(2)
-                    .filter(|pair| pair[0] == pair[1])
-                    .map(|pair| pair[0])
-                    .collect::<Vec<_>>();
-                duplicates.dedup();
+        let lineage = "private";
+        let registry = TURSO_MIGRATIONS;
+        for (field, values) in [
+            (
+                "version",
+                registry.iter().map(|m| m.version).collect::<Vec<_>>(),
+            ),
+            (
+                "name",
+                registry.iter().map(|m| m.name()).collect::<Vec<_>>(),
+            ),
+        ] {
+            let mut sorted = values;
+            sorted.sort_unstable();
+            let mut duplicates = sorted
+                .windows(2)
+                .filter(|pair| pair[0] == pair[1])
+                .map(|pair| pair[0])
+                .collect::<Vec<_>>();
+            duplicates.dedup();
 
-                assert!(
-                    duplicates.is_empty(),
-                    "the {lineage} lineage registers {field} more than once: {duplicates:?}"
-                );
-            }
+            assert!(
+                duplicates.is_empty(),
+                "the {lineage} lineage registers {field} more than once: {duplicates:?}"
+            );
         }
     }
 
@@ -2041,7 +2041,6 @@ mod tests {
         crate::storage::migration_files::derive_tail(&files)
             .unwrap()
             .into_iter()
-            .filter(|migration| migration.headers.lineage.reaches_private())
             .map(|migration| migration.stem)
             .collect()
     }
@@ -2051,7 +2050,7 @@ mod tests {
     ///
     /// The pin is history: every migration up to the cutover, in the order the
     /// lineage composes them. Nothing is added to it again. Every migration after
-    /// it is a file whose header names its lineage, appended in number order
+    /// it is a file appended in number order
     /// (provisional `NEXT` stems last); the tail is asserted against the
     /// directory rather than written down here, which is what lets two branches
     /// add migrations without touching one shared line.
@@ -4441,20 +4440,19 @@ mod tests {
         let private = migrated_db().await.unwrap();
         let mut uncovered = Vec::new();
         let mut pending_seen = std::collections::BTreeSet::new();
-        for (lineage, db) in [("private", &private)] {
-            for key in uncovered_foreign_keys(db).await {
-                let pending = PENDING_FOREIGN_KEY_INDEXES.iter().position(
-                    |(pending_lineage, table, column, _)| {
-                        *pending_lineage == lineage
-                            && key.starts_with(&format!("{table}({column}) ->"))
-                    },
-                );
-                match pending {
-                    Some(index) => {
-                        pending_seen.insert(index);
-                    }
-                    None => uncovered.push(format!("{lineage}: {key}")),
+        let lineage = "private";
+        let db = &private;
+        for key in uncovered_foreign_keys(db).await {
+            let pending = PENDING_FOREIGN_KEY_INDEXES.iter().position(
+                |(pending_lineage, table, column, _)| {
+                    *pending_lineage == lineage && key.starts_with(&format!("{table}({column}) ->"))
+                },
+            );
+            match pending {
+                Some(index) => {
+                    pending_seen.insert(index);
                 }
+                None => uncovered.push(format!("{lineage}: {key}")),
             }
         }
         let stale: Vec<String> = PENDING_FOREIGN_KEY_INDEXES
@@ -4644,27 +4642,26 @@ mod tests {
         let private = migrated_db().await.unwrap();
         assert_index_only(&private, "private").await;
 
-        for (lineage, migrations) in [("private", TURSO_MIGRATIONS.to_vec())] {
-            let temp = tempdir().unwrap();
-            let db = LocalDb::open_unsynced_for_test(
-                temp.path().join("artifact-embedding-scan.turso.db"),
-            )
-            .await
-            .unwrap();
-            let before = migrations
-                .iter()
-                .take_while(|migration| migration.name() != MIGRATION)
-                .copied()
-                .collect::<Vec<_>>();
-            assert!(
-                before.len() < migrations.len(),
-                "{lineage} carries {MIGRATION}"
-            );
-            MigrationRunner::new(before).run(&db).await.unwrap();
-            assert_eq!(index_sql(&db, INDEX).await, None, "{lineage}");
-            MigrationRunner::new(migrations).run(&db).await.unwrap();
-            assert_index_only(&db, &format!("{lineage} upgraded")).await;
-        }
+        let lineage = "private";
+        let migrations = TURSO_MIGRATIONS.to_vec();
+        let temp = tempdir().unwrap();
+        let db =
+            LocalDb::open_unsynced_for_test(temp.path().join("artifact-embedding-scan.turso.db"))
+                .await
+                .unwrap();
+        let before = migrations
+            .iter()
+            .take_while(|migration| migration.name() != MIGRATION)
+            .copied()
+            .collect::<Vec<_>>();
+        assert!(
+            before.len() < migrations.len(),
+            "{lineage} carries {MIGRATION}"
+        );
+        MigrationRunner::new(before).run(&db).await.unwrap();
+        assert_eq!(index_sql(&db, INDEX).await, None, "{lineage}");
+        MigrationRunner::new(migrations).run(&db).await.unwrap();
+        assert_index_only(&db, &format!("{lineage} upgraded")).await;
     }
 
     /// Deleting an event runs the `message_streams.final_event_id` foreign-key
