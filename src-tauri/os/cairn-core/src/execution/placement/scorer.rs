@@ -52,7 +52,19 @@ pub enum Comparison {
     Before,
     After,
     Tie,
+    /// The provider could not answer: an error, its own timeout, a refusal or
+    /// a malformed distribution.
     Unavailable,
+    /// The caller's own deadline (a placement slice or the filing budget) cut
+    /// the comparison off. Not a provider outcome; the row is kept because it
+    /// carries the accounting of requests already sent.
+    SliceExpired,
+}
+impl Comparison {
+    /// An answer that orders the pair and may be reused.
+    pub fn answered(self) -> bool {
+        matches!(self, Self::Before | Self::After | Self::Tie)
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ComparisonEvidence {
@@ -176,13 +188,21 @@ impl PairwiseScorer {
                 input,
                 vec![question()],
             );
-            self.orch.decide_named_bounded(
+            let call = self.orch.decide_named_bounded(
                 Some(&self.project_id),
                 request,
                 DecisionBudget::new(deadline.clone(), "pairwise", accounting.clone()),
-            )
+            );
+            let deadline = deadline.clone();
+            async move {
+                let outcome = call.await;
+                // Judged as the call returns: a failure at or past the
+                // caller's deadline was cut off by it, whatever its text says.
+                let cut_off = outcome.is_err() && deadline.expired();
+                (outcome, cut_off)
+            }
         };
-        let (forward, reverse) =
+        let ((forward, forward_cut), (reverse, reverse_cut)) =
             tokio::join!(ask(forward_input.clone()), ask(reverse_input.clone()));
         let mut evidence = ComparisonEvidence {
             scorer: SCORER.into(),
@@ -225,6 +245,10 @@ impl PairwiseScorer {
         let (r, rp) = parse(reverse);
         evidence.forward = f;
         evidence.reverse = r;
+        // A leg the provider failed on its own outranks one the deadline cut.
+        let expired = (forward_cut || reverse_cut)
+            && (fp.is_ok() || forward_cut)
+            && (rp.is_ok() || reverse_cut);
         match (fp, rp) {
             (Ok(f), Ok(r)) => {
                 let (outcome, sums, margin, reason) = combine(f, r);
@@ -233,7 +257,12 @@ impl PairwiseScorer {
                 evidence.margin = Some(margin);
                 evidence.reason = reason.into();
             }
-            (Err(e), _) | (_, Err(e)) => evidence.reason = e,
+            (Err(e), _) | (_, Err(e)) => {
+                if expired {
+                    evidence.outcome = Comparison::SliceExpired;
+                }
+                evidence.reason = e;
+            }
         }
         evidence
     }

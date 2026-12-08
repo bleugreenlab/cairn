@@ -1188,6 +1188,18 @@ struct Inverted {
     calls: AtomicUsize,
     started: tokio::sync::Notify,
     on_call: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// The provider answers every placement prompt with an error.
+    failing: std::sync::atomic::AtomicBool,
+}
+
+/// Unblocks the scripted provider when dropped, so a failing test cannot
+/// leave its calls parked.
+struct ReleaseProvider(Arc<Inverted>);
+impl Drop for ReleaseProvider {
+    fn drop(&mut self) {
+        *self.0.blocked.lock().unwrap() = false;
+        self.0.released.notify_all();
+    }
 }
 
 impl Inverted {
@@ -1202,6 +1214,7 @@ impl Inverted {
             calls: AtomicUsize::new(0),
             started: tokio::sync::Notify::new(),
             on_call: std::sync::Mutex::new(None),
+            failing: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -1242,6 +1255,9 @@ impl Complete for Inverted {
         }
         self.calls.fetch_add(1, SeqCst);
         self.started.notify_one();
+        if self.failing.load(SeqCst) {
+            return Err(CompletionError::Upstream("the provider is down".into()));
+        }
         let blocked = self.blocked.lock().unwrap();
         drop(
             self.released
@@ -1374,14 +1390,13 @@ where
     }
 }
 
-async fn eventually_listed(db: &LocalDb, expected: &[&str]) {
-    for _ in 0..200 {
-        if listed(db).await == expected {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+/// One gate sweep with every job it dispatches run to the end. Each job's
+/// slice is `unexpiring()`: dispatch and the throttle are under test, and a
+/// wall-clock slice on a loaded machine would defer the job instead.
+async fn sweep_to_completion(orch: &Orchestrator) {
+    for worker in super::jobs::sweep_within(orch, unexpiring).await.unwrap() {
+        worker.await.unwrap();
     }
-    assert_eq!(listed(db).await, expected);
 }
 
 /// The production scorer over an inverted transport: the filing lands first
@@ -1489,16 +1504,10 @@ async fn an_inverted_scorer_places_a_filing_and_a_rescore_moves_all_but_the_pin(
     assert!(open_rescores().await.unwrap().is_empty());
     // An actual later approved tenet triggers the first ranking around the pin.
     approve_direction(&orch, "Rank by value within factual equals.").await;
-    super::jobs::sweep(&orch).await.unwrap();
-    eventually_listed(&db, &["seat", "new", "a1", "a3", "a2"]).await;
-    for _ in 0..200 {
-        if open_rescores().await.unwrap().is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    sweep_to_completion(&orch).await;
+    assert_eq!(listed(&db).await, ["seat", "new", "a1", "a3", "a2"]);
     assert!(open_rescores().await.unwrap().is_empty());
-    super::jobs::sweep(&orch).await.unwrap();
+    sweep_to_completion(&orch).await;
     assert!(
         open_rescores().await.unwrap().is_empty(),
         "an unchanged context schedules no rescore"
@@ -1528,7 +1537,7 @@ async fn an_inverted_scorer_places_a_filing_and_a_rescore_moves_all_but_the_pin(
     // thirty-minute bound.
     let now = orch.services.clock.now();
     approve_direction(&orch, "Newer work matters more.").await;
-    super::jobs::sweep(&orch).await.unwrap();
+    sweep_to_completion(&orch).await;
     let rescore = format!("rescore:{}", owner("p").key());
     let (state, next) = db
         .query_opt(
@@ -1549,8 +1558,8 @@ async fn an_inverted_scorer_places_a_filing_and_a_rescore_moves_all_but_the_pin(
     )
     .await
     .unwrap();
-    super::jobs::sweep(&orch).await.unwrap();
-    eventually_listed(&db, &["seat", "new", "a3", "a1", "a2"]).await;
+    sweep_to_completion(&orch).await;
+    assert_eq!(listed(&db).await, ["seat", "new", "a3", "a1", "a2"]);
     for subject in ["seat", "a1", "new", "a3", "a2"] {
         let reason = db.query_opt(
             "SELECT reason FROM queue_placements WHERE job_id=?1 AND execution_id=?2 ORDER BY sequence DESC LIMIT 1",
@@ -1642,13 +1651,6 @@ async fn an_inverted_scorer_places_a_filing_and_a_rescore_moves_all_but_the_pin(
 async fn a_slow_scorer_falls_back_at_the_deadline_and_completes_once_later() {
     let scorer = Inverted::new(&[("a1", 2), ("a2", 3), ("new", 4)]);
     *scorer.blocked.lock().unwrap() = true;
-    struct ReleaseProvider(Arc<Inverted>);
-    impl Drop for ReleaseProvider {
-        fn drop(&mut self) {
-            *self.0.blocked.lock().unwrap() = false;
-            self.0.released.notify_all();
-        }
-    }
     let release = ReleaseProvider(scorer.clone());
     let orch = transport_fixture(scorer.clone()).await;
     let db = orch.db.local.clone();
@@ -1718,8 +1720,24 @@ async fn a_slow_scorer_falls_back_at_the_deadline_and_completes_once_later() {
     let job = insertion_job(&db, "new").await;
     assert_eq!(job_state(&db, &job).await.as_deref(), Some("pending"));
 
-    // The cancelled decision records unavailable evidence before its blocked
-    // transport returns; provider completion may update usage, never that answer.
+    // The cancelled decision records its evidence before its blocked transport
+    // returns; provider completion may update usage, never that answer. The
+    // deadline cut it off, so the record says so rather than blaming the
+    // provider, and the job is due again at the next sweep rather than after
+    // the provider backoff.
+    let next = db
+        .query_one(
+            "SELECT next_attempt_at FROM queue_placement_jobs WHERE id=?1",
+            params![job.as_str()],
+            |r| r.i64(0),
+        )
+        .await
+        .unwrap();
+    assert!(
+        next <= orch.services.clock.now() + 1,
+        "a slice expiry retries at the next sweep, not after {} s",
+        next - orch.services.clock.now()
+    );
     let (rows, job_id) = (&db, job.as_str());
     let unavailable = settles(
         "the cancelled comparison's evidence",
@@ -1737,7 +1755,7 @@ async fn a_slow_scorer_falls_back_at_the_deadline_and_completes_once_later() {
     .await;
     for payload in unavailable {
         let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
-        assert_eq!(payload["outcome"], "unavailable");
+        assert_eq!(payload["outcome"], "slice_expired");
         for order in ["forward", "reverse"] {
             assert!(payload[order]["unavailable"]
                 .as_str()
@@ -1745,7 +1763,7 @@ async fn a_slow_scorer_falls_back_at_the_deadline_and_completes_once_later() {
                 .contains("deadline"));
         }
     }
-    // Past its backoff, with a prompt provider.
+    // At the next sweep, with a prompt provider.
     drop(release);
     db.execute(
         "UPDATE queue_placement_jobs SET next_attempt_at = 0 WHERE id = ?1",
@@ -2032,7 +2050,7 @@ async fn a_rescore_value_ranks_every_demand_band_on_its_own() {
     // The approved tenet changes the owner's context, which requests the
     // rescore. Run that one job directly: a sweep shares its two permits with
     // the filings' other due work and cuts each job into wall-clock slices,
-    // and a slice that expires mid-comparison can defer the job a full minute.
+    // and a slice that expires mid-comparison defers the job to a later sweep.
     super::jobs::reconcile_contexts(&orch).await.unwrap();
     let rescore = format!("rescore:{}", owner("p").key());
     assert_eq!(job_state(&db, &rescore).await.as_deref(), Some("pending"));
@@ -2068,4 +2086,114 @@ async fn a_rescore_value_ranks_every_demand_band_on_its_own() {
         pairs.iter().all(|(_, _, a, b)| band(a) == band(b)),
         "no comparison crosses a demand band: {pairs:?}"
     );
+}
+
+/// The job's retry time, its run of slice expiries, and its backoff reason.
+async fn retry_record(db: &LocalDb, job: &str) -> (i64, Option<i64>, Option<String>) {
+    db.query_one(
+        "SELECT next_attempt_at, json_extract(payload,'$.slice_expiries'), json_extract(payload,'$.backoff_reason')
+           FROM queue_placement_jobs WHERE id=?1",
+        params![job],
+        |r| Ok((r.i64(0)?, r.opt_i64(1)?, r.opt_text(2)?)),
+    )
+    .await
+    .unwrap()
+}
+
+/// A provider that fails keeps `unavailable` evidence and the provider
+/// backoff. A slice its own deadline cuts off mid-comparison is retried at the
+/// next sweep, until enough slices in a row land no answer; then the job backs
+/// off under a reason that names its slow comparisons, not the provider. A
+/// slice that lands an answer ends the run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(placement_permits)]
+async fn only_a_provider_failure_or_repeated_slice_expiries_back_a_job_off() {
+    use super::jobs::{run_job, SLICE_EXPIRY_LIMIT, SLOW_COMPARISONS};
+    let scorer = Inverted::new(&[("a1", 2), ("a2", 3), ("new", 4)]);
+    let orch = transport_fixture(scorer.clone()).await;
+    let db = orch.db.local.clone();
+    lane(&orch, &[("a1", 2), ("a2", 3)], ("new", 4)).await;
+    let job = insertion_job(&db, "new").await;
+    let due_now = || {
+        db.execute(
+            "UPDATE queue_placement_jobs SET next_attempt_at=0 WHERE id=?1",
+            params![job.as_str()],
+        )
+    };
+
+    scorer.failing.store(true, SeqCst);
+    let now = orch.services.clock.now();
+    run_job(&orch, &job, unexpiring()).await.unwrap();
+    scorer.failing.store(false, SeqCst);
+    let (next, expiries, reason) = retry_record(&db, &job).await;
+    assert!(next >= now + 60, "a provider failure keeps its backoff");
+    assert_eq!((expiries, reason), (None, None));
+
+    // Each slice's comparison is cut off with both orders at the provider.
+    // Blocked calls hold decision permits (eight process-wide) until released.
+    *scorer.blocked.lock().unwrap() = true;
+    let release = ReleaseProvider(scorer.clone());
+    for expiry in 1..=SLICE_EXPIRY_LIMIT {
+        due_now().await.unwrap();
+        let (deadline, expire) = crate::deadline::Deadline::injected(
+            Instant::now() + super::filing::BUDGET,
+            super::filing::BUDGET,
+        );
+        let calls = scorer.calls.load(SeqCst);
+        let slice = run_job(&orch, &job, deadline);
+        tokio::pin!(slice);
+        tokio::select! {
+            biased;
+            _ = async {
+                while scorer.calls.load(SeqCst) < calls + 2 {
+                    scorer.started.notified().await;
+                }
+            } => {},
+            result = &mut slice => panic!("slice {expiry} ended before its comparison reached the provider: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_secs(30)) => panic!("slice {expiry}'s comparison never reached the provider"),
+        }
+        let now = orch.services.clock.now();
+        expire.fire();
+        slice.await.unwrap();
+        let (next, expiries, reason) = retry_record(&db, &job).await;
+        assert_eq!(expiries, Some(expiry));
+        if expiry < SLICE_EXPIRY_LIMIT {
+            assert!(
+                next <= orch.services.clock.now() + 1,
+                "expiry {expiry} retries at the next sweep"
+            );
+            assert_eq!(reason, None);
+        } else {
+            assert!(next >= now + 60, "expiry {expiry} backs the job off");
+            assert_eq!(reason.as_deref(), Some(SLOW_COMPARISONS));
+        }
+    }
+    // A cut-off comparison may record after its slice has returned.
+    let (rows, job_id) = (&db, job.as_str());
+    let mut outcomes = settles(
+        "every comparison's evidence",
+        move || async move {
+            rows.query_all(
+                "SELECT json_extract(payload,'$.outcome') FROM queue_comparisons WHERE job_id=?1",
+                params![job_id],
+                |r| r.text(0),
+            )
+            .await
+            .unwrap()
+        },
+        |outcomes: &Vec<String>| outcomes.len() as i64 == 1 + SLICE_EXPIRY_LIMIT,
+    )
+    .await;
+    outcomes.sort();
+    let mut expected = vec!["slice_expired"; SLICE_EXPIRY_LIMIT as usize];
+    expected.push("unavailable");
+    assert_eq!(outcomes, expected);
+
+    drop(release);
+    due_now().await.unwrap();
+    run_job(&orch, &job, unexpiring()).await.unwrap();
+    assert_eq!(job_state(&db, &job).await.as_deref(), Some("completed"));
+    assert_eq!(listed(&db).await, ["seat", "new", "a1", "a2"]);
+    let (_, expiries, reason) = retry_record(&db, &job).await;
+    assert_eq!((expiries, reason), (None, None));
 }

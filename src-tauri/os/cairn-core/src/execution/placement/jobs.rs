@@ -20,6 +20,29 @@ use std::{
 
 const SLICE: Duration = Duration::from_secs(5);
 pub(super) const MAX_COMPARISONS: usize = 32;
+/// The retry delay, in seconds, after a provider could not answer, and after
+/// `SLICE_EXPIRY_LIMIT` slices in a row lost to their own deadline.
+const BACKOFF_SECS: i64 = 60;
+/// Slices in a row a job may lose to its own deadline mid-comparison, landing
+/// no answer, before it backs off: a comparison that always outlives the slice
+/// would otherwise retry at every sweep.
+pub(super) const SLICE_EXPIRY_LIMIT: i64 = 3;
+/// The job record's `backoff_reason` for that backoff, so it never reads as
+/// provider trouble.
+pub(super) const SLOW_COMPARISONS: &str = "its comparisons take longer than the placement slice";
+
+/// How a slice that ended without finishing its job is retried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Retry {
+    /// At the next sweep: the slice used its comparison allowance, landed an
+    /// answer before its deadline, or the job released itself.
+    Prompt,
+    /// After `BACKOFF_SECS`: the provider could not answer.
+    ProviderBackoff,
+    /// The job's own deadline cut a comparison off before the slice landed
+    /// any answer. Retried at the next sweep until `SLICE_EXPIRY_LIMIT`.
+    SliceExpired,
+}
 pub(super) fn permits() -> &'static Arc<tokio::sync::Semaphore> {
     static PERMITS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
     PERMITS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
@@ -109,11 +132,11 @@ impl Progress {
     }
     fn accept(&mut self, outcome: Comparison) {
         let mid = self.lo + (self.hi - self.lo) / 2;
-        self.compared |= outcome != Comparison::Unavailable;
+        self.compared |= outcome.answered();
         match outcome {
             Comparison::Before => self.hi = mid,
             Comparison::After | Comparison::Tie => self.lo = mid + 1,
-            Comparison::Unavailable => {}
+            Comparison::Unavailable | Comparison::SliceExpired => {}
         }
     }
 }
@@ -204,17 +227,28 @@ pub(super) async fn run_job(
                     params![lease.id.as_str(),lease.holder.as_str(),lease.lease_generation,lease.generation],
                 ).await.map_err(|e|e.to_string())?;
             }
-            Ok((false, progress, overlap))
+            // The slice ran out while the job worked, most often while a
+            // spawned comparison was settling; that comparison records its own
+            // outcome. A ranking that checkpointed an answer this slice
+            // advanced. An overlap check decides all its candidates at once,
+            // so its slice running out means one outlived it.
+            let retry = if !overlap && progress != lease.progress {
+                Retry::Prompt
+            } else {
+                Retry::SliceExpired
+            };
+            Ok((false, progress, retry))
         }
     };
     match result {
-        Ok((complete, progress, unavailable)) => {
+        Ok((complete, progress, retry)) => {
+            let delay = settle_slice(&orch.db.local, &lease, retry).await?;
             if !complete {
                 store::release(
                     &orch.db.local,
                     &lease,
                     orch.services.clock.now(),
-                    if unavailable { 60 } else { 1 },
+                    delay,
                     &progress,
                 )
                 .await
@@ -227,7 +261,7 @@ pub(super) async fn run_job(
                 &orch.db.local,
                 &lease,
                 orch.services.clock.now(),
-                60,
+                BACKOFF_SECS,
                 &lease.progress,
             )
             .await
@@ -236,6 +270,51 @@ pub(super) async fn run_job(
         }
     }
 }
+/// Counts a slice lost to its own deadline mid-comparison and returns the
+/// retry delay; any other slice ending breaks the run and clears the count.
+async fn settle_slice(db: &LocalDb, lease: &Lease, retry: Retry) -> Result<i64, String> {
+    let lease = lease.clone();
+    db.write(move |conn| {
+        let lease = lease.clone();
+        Box::pin(async move {
+            if retry != Retry::SliceExpired {
+                conn.execute(
+                    "UPDATE queue_placement_jobs SET payload=json_remove(payload,'$.slice_expiries','$.backoff_reason')
+                     WHERE id=?1 AND generation=?2 AND json_extract(payload,'$.slice_expiries') IS NOT NULL",
+                    params![lease.id.as_str(), lease.generation],
+                )
+                .await?;
+                return Ok(if retry == Retry::ProviderBackoff { BACKOFF_SECS } else { 1 });
+            }
+            let mut rows = conn
+                .query(
+                    "UPDATE queue_placement_jobs
+                     SET payload=json_set(payload,'$.slice_expiries',COALESCE(json_extract(payload,'$.slice_expiries'),0)+1)
+                     WHERE id=?1 AND lease_owner=?2 AND lease_generation=?3 AND generation=?4
+                     RETURNING json_extract(payload,'$.slice_expiries')",
+                    params![lease.id.as_str(), lease.holder.as_str(), lease.lease_generation, lease.generation],
+                )
+                .await?;
+            // A fenced-out holder's release is fenced out too.
+            let Some(row) = rows.next().await? else {
+                return Ok(1);
+            };
+            let expiries = row.i64(0)?;
+            drop(rows);
+            if expiries < SLICE_EXPIRY_LIMIT {
+                return Ok(1);
+            }
+            conn.execute(
+                "UPDATE queue_placement_jobs SET payload=json_set(payload,'$.backoff_reason',?2) WHERE id=?1 AND generation=?3",
+                params![lease.id.as_str(), SLOW_COMPARISONS, lease.generation],
+            )
+            .await?;
+            Ok(BACKOFF_SECS)
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
 const CACHED_COMPARISON_SQL: &str =
     "SELECT payload FROM queue_comparisons WHERE issue_a=?1 AND issue_b=?2 AND context_version=?3 AND text_hash_a=?4 AND text_hash_b=?5 AND scorer='pairwise' AND scorer_version=1 AND json_extract(payload,'$.outcome') IN ('before','after','tie') ORDER BY id DESC LIMIT 1";
 
@@ -243,7 +322,7 @@ async fn work(
     orch: &Orchestrator,
     lease: &Lease,
     deadline: Deadline,
-) -> Result<(bool, String, bool), String> {
+) -> Result<(bool, String, Retry), String> {
     let owner: Owner = serde_json::from_str(&lease.owner_key).map_err(|e| e.to_string())?;
     let snapshot = match deadline
         .timeout(queue::placement_job_snapshot(orch, &owner, lease))
@@ -251,9 +330,9 @@ async fn work(
     {
         Ok(result) => match result? {
             Some(snapshot) => snapshot,
-            None => return Ok((true, "{}".into(), false)),
+            None => return Ok((true, "{}".into(), Retry::Prompt)),
         },
-        Err(_) => return Ok((false, lease.progress.clone(), false)),
+        Err(_) => return Ok((false, lease.progress.clone(), Retry::Prompt)),
     };
     let key = snapshot_key(&snapshot);
     // An insertion ranks within its subject's fact tier; an owner-wide
@@ -285,7 +364,7 @@ async fn work(
     // A subject outside the movable set cannot be automatically moved.
     if lease.kind == "insertion" && !ids.iter().any(|id| Some(id) == lease.execution_id.as_ref()) {
         let applied = queue::apply_placement(orch, &snapshot, lease, &ids, "").await?;
-        return Ok((applied, "{}".into(), false));
+        return Ok((applied, "{}".into(), Retry::Prompt));
     }
     let mut progress = Progress::restore(
         &lease.progress,
@@ -299,7 +378,8 @@ async fn work(
         tiers,
     );
 
-    let mut unavailable = false;
+    let mut retry = Retry::Prompt;
+    let mut landed = false;
     let mut count = 0;
     while !deadline.expired() && count < MAX_COMPARISONS {
         let Some((a, b)) = progress.next() else {
@@ -317,7 +397,7 @@ async fn work(
                 } else {
                     "{}".into()
                 },
-                false,
+                Retry::Prompt,
             ));
         };
         let mut evidence_lease = lease.clone();
@@ -356,7 +436,7 @@ async fn work(
             .map_err(|e| e.to_string())?;
         let cached = cached
             .and_then(|v| serde_json::from_str::<ComparisonEvidence>(&v).ok())
-            .filter(|e| e.outcome != Comparison::Unavailable);
+            .filter(|e| e.outcome.answered());
         let evidence = if let Some(e) = cached {
             e
         } else {
@@ -411,9 +491,18 @@ async fn work(
             .map_err(|e| e.to_string())??
         };
         count += 1;
-        if evidence.outcome == Comparison::Unavailable {
-            unavailable = true;
-            break;
+        match evidence.outcome {
+            Comparison::Unavailable => {
+                retry = Retry::ProviderBackoff;
+                break;
+            }
+            Comparison::SliceExpired => {
+                if !landed {
+                    retry = Retry::SliceExpired;
+                }
+                break;
+            }
+            Comparison::Before | Comparison::After | Comparison::Tie => {}
         }
         // Evidence that arrives after the slice deadline is retained, but only
         // a later lease may reuse it after revalidating the full snapshot.
@@ -421,6 +510,7 @@ async fn work(
             break;
         }
         progress.accept(evidence.outcome);
+        landed = true;
         let (checkpoint, l) = (serde_json::to_string(&progress).unwrap(), lease.clone());
         orch.db.local.write(move |conn| {
             let (checkpoint,l)=(checkpoint.clone(),l.clone());
@@ -431,11 +521,7 @@ async fn work(
             })
         }).await.map_err(|e|e.to_string())?;
     }
-    Ok((
-        false,
-        serde_json::to_string(&progress).unwrap(),
-        unavailable,
-    ))
+    Ok((false, serde_json::to_string(&progress).unwrap(), retry))
 }
 async fn persist_evidence(
     db: &LocalDb,
@@ -629,6 +715,18 @@ pub(super) async fn reconcile_contexts(orch: &Orchestrator) -> Result<(), String
 
 /// The gate loop invokes this after settle, at startup and every cadence.
 pub async fn sweep(orch: &Orchestrator) -> Result<(), String> {
+    sweep_within(orch, || (Instant::now() + SLICE).into())
+        .await
+        .map(drop)
+}
+
+/// The sweep, with each dispatched job's slice deadline taken from `slice`.
+/// Returns the dispatched workers; production detaches them, while a test
+/// awaits them under a deadline it controls instead of the wall clock.
+pub(super) async fn sweep_within(
+    orch: &Orchestrator,
+    slice: impl Fn() -> Deadline,
+) -> Result<Vec<tokio::task::JoinHandle<()>>, String> {
     if let Err(error) = super::overlap::catch_up_premises(orch).await {
         log::warn!("merge premise catch-up deferred: {error}");
     }
@@ -637,6 +735,7 @@ pub async fn sweep(orch: &Orchestrator) -> Result<(), String> {
     }
     super::passive::publish_pending_summaries(orch).await?;
     reconcile_contexts(orch).await?;
+    let mut workers = Vec::new();
     for id in store::due(&orch.db.local, orch.services.clock.now(), 8)
         .await
         .map_err(|e| e.to_string())?
@@ -644,15 +743,15 @@ pub async fn sweep(orch: &Orchestrator) -> Result<(), String> {
         let Ok(permit) = permits().clone().try_acquire_owned() else {
             break;
         };
-        let orch = orch.clone();
-        cairn_common::task::spawn(async move {
+        let (orch, deadline) = (orch.clone(), slice());
+        workers.push(cairn_common::task::spawn(async move {
             let _permit = permit;
-            if let Err(e) = run_job(&orch, &id, (Instant::now() + SLICE).into()).await {
+            if let Err(e) = run_job(&orch, &id, deadline).await {
                 log::warn!("queue placement worker: {e}")
             }
-        });
+        }));
     }
-    Ok(())
+    Ok(workers)
 }
 #[cfg(test)]
 mod tests {

@@ -792,14 +792,14 @@ async fn skip(
     orch: &Orchestrator,
     lease: &Lease,
     reason: &str,
-) -> Result<(bool, String, bool), String> {
+) -> Result<(bool, String, jobs::Retry), String> {
     let mut patch = json!({"skipped":true,"skip_reason":reason});
     if reason == "merge_without_issue" {
         patch["skipped_no_issue"] = json!(true);
     }
     payload_patch(orch, lease, patch).await?;
     complete(orch, lease).await?;
-    Ok((true, "{}".into(), false))
+    Ok((true, "{}".into(), jobs::Retry::Prompt))
 }
 async fn complete(orch: &Orchestrator, lease: &Lease) -> Result<(), String> {
     orch.db.local.execute(
@@ -813,7 +813,7 @@ async fn defer(
     lease: &Lease,
     reason: &str,
     delay: i64,
-) -> Result<(bool, String, bool), String> {
+) -> Result<(bool, String, jobs::Retry), String> {
     payload_patch(orch, lease, json!({"incomplete_reason":reason})).await?;
     store::release(
         &orch.db.local,
@@ -825,7 +825,7 @@ async fn defer(
     .await
     .map_err(|e| e.to_string())?;
     // This job has already released its lease with the continuation backoff.
-    Ok((true, lease.progress.clone(), true))
+    Ok((true, lease.progress.clone(), jobs::Retry::Prompt))
 }
 fn pair<'a>(a: &'a IssueText, b: &'a IssueText) -> (&'a IssueText, &'a IssueText) {
     if a.issue_id <= b.issue_id {
@@ -914,7 +914,7 @@ async fn decide(
             .decide_named_bounded(
                 Some(&lease.project_id),
                 request,
-                DecisionBudget::new(deadline, "overlap", accounting.clone()),
+                DecisionBudget::new(deadline.clone(), "overlap", accounting.clone()),
             )
             .await
         {
@@ -942,7 +942,13 @@ async fn decide(
                     Err(e) => evidence["reason"] = json!(e),
                 }
             }
-            Err(e) => evidence["reason"] = json!(e.to_string()),
+            Err(e) => {
+                // The job's own deadline cut it off: not a provider outcome.
+                if deadline.expired() {
+                    evidence["result"] = json!("slice_expired");
+                }
+                evidence["reason"] = json!(e.to_string());
+            }
         }
     }
     evidence["latency_ms"] = json!(started.elapsed().as_millis() as u64);
@@ -1099,7 +1105,7 @@ pub async fn work(
     orch: &Orchestrator,
     lease: &Lease,
     deadline: Deadline,
-) -> Result<(bool, String, bool), String> {
+) -> Result<(bool, String, jobs::Retry), String> {
     work_in_space(
         orch,
         lease,
@@ -1113,7 +1119,7 @@ async fn work_in_space(
     lease: &Lease,
     deadline: Deadline,
     space: Option<VectorKey>,
-) -> Result<(bool, String, bool), String> {
+) -> Result<(bool, String, jobs::Retry), String> {
     let source = routing::owning_db_for_project(&orch.db, &lease.project_id)
         .await
         .map_err(|e| e.to_string())?;
@@ -1317,27 +1323,23 @@ async fn work_in_space(
         let evidence = task.await.map_err(|e| e.to_string())??;
         if evidence["result"] == "unavailable" {
             unavailable = true;
-        } else {
+        } else if evidence["result"] != "slice_expired" {
             decided += 1;
             remember(orch, lease, &subject, candidate, &evidence).await?;
         }
         payload_patch(orch, lease, json!({"candidates_decided":decided})).await?;
     }
-    if unavailable || deadline.expired() {
-        return defer(
-            orch,
-            lease,
-            if deadline.expired() {
-                "deadline"
-            } else {
-                "decision_unavailable"
-            },
-            60,
-        )
-        .await;
+    if unavailable {
+        return defer(orch, lease, "decision_unavailable", 60).await;
+    }
+    if deadline.expired() {
+        // Decided candidates are reused by the next lease; the worker counts
+        // the expiry and releases this one.
+        payload_patch(orch, lease, json!({"incomplete_reason":"deadline"})).await?;
+        return Ok((false, lease.progress.clone(), jobs::Retry::SliceExpired));
     }
     complete(orch, lease).await?;
-    Ok((true, "{}".into(), false))
+    Ok((true, "{}".into(), jobs::Retry::Prompt))
 }
 
 const NOTES_DUE_SQL: &str = "SELECT execution_id FROM queue_placement_jobs WHERE kind='overlap' AND json_extract(payload,'$.notes_pending')=1 AND COALESCE(json_extract(payload,'$.next_notes_attempt_at'),0)<=?1 AND (COALESCE(json_extract(payload,'$.foreground_process'),'')<>?2 OR json_extract(payload,'$.foreground_finished')=1) ORDER BY created_at,id LIMIT 32";
@@ -2587,7 +2589,23 @@ mod tests {
         fake.3.notified().await;
         trigger.fire();
         let outcome = task.await.unwrap().unwrap();
-        assert!(outcome.2);
+        assert_eq!((outcome.0, outcome.2), (false, jobs::Retry::SliceExpired));
+        // What the worker does with that outcome.
+        store::release(db, &lease, orch.services.clock.now(), 1, &outcome.1)
+            .await
+            .unwrap();
+        let recorded: Vec<String> = db
+            .query_all(
+                "SELECT json_extract(payload,'$.result') FROM queue_comparisons WHERE job_id='overlap:e1'",
+                (),
+                |r| r.text(0),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !recorded.is_empty() && recorded.iter().all(|r| r == "slice_expired"),
+            "a decision cut off by the job's deadline is not provider unavailability: {recorded:?}"
+        );
         assert!(snapshot(&orch, "e1").await.unwrap().1);
         let mut reply = super::super::filing::capture(&orch, "e1", "p", None)
             .await

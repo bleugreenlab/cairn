@@ -290,7 +290,7 @@ fn contradicts_move(
     let preferred_a = match evidence.outcome {
         Comparison::Before => true,
         Comparison::After => false,
-        Comparison::Tie | Comparison::Unavailable => return false,
+        Comparison::Tie | Comparison::Unavailable | Comparison::SliceExpired => return false,
     };
     let old = relative_order(before, &evidence.a, &evidence.b);
     let new = relative_order(after, &evidence.a, &evidence.b);
