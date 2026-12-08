@@ -1180,6 +1180,19 @@ checks:
       platforms:
       - linux
       notify: testing
+    # A related run whose test build reaches neither cairn-core nor the app
+    # crate peaks near 5 GiB against ~27 GiB, so it is placed and learned as
+    # rust-tests:narrow (docs/checks.md, "A learned resource profile").
+    # cairn-sandbox and cairn-vcs are light, but their own tests read the jj
+    # and bun that ensure-sidecar.ts stages, so selecting one is heavy.
+    # scripts/lib/rust-related.test.ts holds both lists to the runner's.
+    narrowMemoryClass:
+      excludesCrates:
+      - cairn-core
+      - cairn
+      excludesSelected:
+      - cairn-sandbox
+      - cairn-vcs
   frontend-tests:
     command: bun run test:frontend:scoped
     # What the main cadence and manual runs execute. The scoped form selects
