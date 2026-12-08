@@ -1149,6 +1149,7 @@ checks:
     - .cairn/services/judge/**
     - fixtures/approvals/phone-contract-v1.json
     - fixtures/approvals/runner-routes-v1.json
+    - fixtures/pq/**
     - fixtures/executor-protocol-ledger-cases.json
     - fixtures/executor-protocol-peers/**
     - fixtures/executor-wire-vocabulary-frames.json
@@ -1480,6 +1481,8 @@ extraInputs:
   - fixtures/executor-protocol-peers/**
   - fixtures/executor-wire-vocabulary-frames.json
   - fixtures/substrate-health-snapshot.json
+  # pq::sig's FIPS 204 known-answer tests.
+  - fixtures/pq/**
   rust:cairn-db:
   # The fleet plan audit reads the production query literals.
   - src-tauri/os/cairn-core/src/fleet/runner_events.rs

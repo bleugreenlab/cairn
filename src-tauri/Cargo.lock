@@ -1042,6 +1042,7 @@ dependencies = [
 name = "cairn-common"
 version = "0.14.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.22.1",
  "cairn-cell",
  "cairn-procmem",

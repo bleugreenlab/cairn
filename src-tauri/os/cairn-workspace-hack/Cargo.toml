@@ -9,7 +9,7 @@
 #
 # A Cargo.lock or member-manifest change makes this file stale, and the
 # workspace-hack check then fails until it is regenerated.
-# inputs-fingerprint: acfd6a755bcd646853a0e265b6f347e4de15748e906c8c4c252e057e2484589d
+# inputs-fingerprint: 954e365176446a0571c20a27d821e27fd3c7fa2ba52d7a5306ccdf85c9f0cc6a
 
 [package]
 name = "cairn-workspace-hack"
@@ -28,7 +28,7 @@ bench = false
 ws-cairn-attention = ["dep:cairn-attention", "cairn-attention/test-utils"]
 ws-cairn-checkenv = ["dep:cairn-checkenv", "cairn-checkenv/test-utils"]
 ws-cairn-codec = ["dep:cairn-codec", "cairn-codec/test-utils"]
-ws-cairn-common = ["dep:cairn-common", "cairn-common/test-utils"]
+ws-cairn-common = ["dep:cairn-common", "cairn-common/pq-sig", "cairn-common/test-utils"]
 ws-cairn-config = ["dep:cairn-config", "cairn-config/test-utils"]
 ws-cairn-core = ["dep:cairn-core", "cairn-core/internal-api", "cairn-core/test-utils"]
 ws-cairn-db = ["dep:cairn-db", "cairn-db/test-utils"]

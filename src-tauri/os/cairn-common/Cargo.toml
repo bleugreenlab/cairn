@@ -52,6 +52,10 @@ flate2 = "1"
 # `archive::unpack_zip`: a machine service's published zip (Axon's .app and its
 # Windows build), under the same entry rules as the tar.gz extractor.
 zip = "4.2"
+# `pq::sig`: ML-DSA-65 and Ed25519 (docs/security/post-quantum.md), behind
+# `pq-sig` so only the crates that verify release signatures link it.
+# prebuilt-nasm: Windows builds need no NASM, as for rustls's aws-lc-rs.
+aws-lc-rs = { version = "1.18.1", optional = true, default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 # Post-quantum key agreement (`pq::xwing_hpke`): X-Wing draft-06 for the KEM,
 # and HPKE built from HKDF-SHA256 and ChaCha20-Poly1305 around it.
 x-wing = { version = "0.1.1", features = ["zeroize"] }
@@ -76,6 +80,9 @@ windows-sys = { version = "0.59", features = [
 # Test helpers other crates' tests share (`token_meter::assert_meter_contract`,
 # and `test_seal`, which every test binary runs before `main`).
 test-utils = []
+# The release-signature keyset and its ML-DSA-65/Ed25519 verifier (`pq::sig`,
+# `pq::keyset`, `pq::release_keys`).
+pq-sig = ["dep:aws-lc-rs"]
 
 [dev-dependencies]
 tempfile = "3"
@@ -85,3 +92,6 @@ base64 = "0.22"
 serde_json = "1.0"
 sha2 = "0.10"
 tokio = { version = "1", features = ["macros", "net", "rt", "sync"] }
+# `cargo test -p cairn-common` builds without `pq-sig`, and the pq modules
+# compile under cfg(test) too so their tests always run.
+aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
