@@ -23,7 +23,7 @@ use turso::{
     Builder, Connection, Row,
 };
 
-use super::commit_watch::{watch_commit, CommitWatchBounds};
+use super::commit_watch::{watch_commit, CommitWatchBounds, ReturnedOn};
 use super::migration::{is_provisional_version, Migration};
 use super::plan_audit::{self, PlanAudit};
 
@@ -1808,8 +1808,17 @@ impl LocalDb {
                 }
                 #[cfg(any(test, feature = "test-utils"))]
                 self.gate.count_read_statement();
+                let watch = may_commit(sql);
                 let mut rows = query_with(&conn.conn, sql, params).await?;
-                while let Some(row) = rows.next().await? {
+                loop {
+                    let next = if watch {
+                        watched_commit(rows.next(), &conn.slot).await?
+                    } else {
+                        rows.next().await?
+                    };
+                    let Some(row) = next else {
+                        break;
+                    };
                     on_row(&row)?;
                     if wanted == RowsWanted::First {
                         break;
@@ -1968,6 +1977,7 @@ impl LocalDb {
         let holder = Holder::new(caller, Some(&sql));
         DbCall::new(holder.clone(), move || async move {
             let params = params?;
+            let watch = may_commit(&sql);
             let mut body = TxValue::new(move |conn: &TrackedConnection| {
                 let sql = sql.clone();
                 let params = params.clone();
@@ -1980,7 +1990,13 @@ impl LocalDb {
                         .gate
                         .statement_count
                         .fetch_add(1, Ordering::Relaxed);
-                    Ok(conn.conn.execute(&sql, params).await?)
+                    let running = conn.conn.execute(&sql, params);
+                    let changed = if watch {
+                        watched_commit(running, &conn.slot).await?
+                    } else {
+                        running.await?
+                    };
+                    Ok(changed)
                 })
             });
             self.write_transaction(caller, &holder, WriteMode::Concurrent, &mut body)
@@ -2014,7 +2030,7 @@ impl LocalDb {
                         .gate
                         .statement_count
                         .fetch_add(1, Ordering::Relaxed);
-                    conn.conn.execute_batch(&sql).await?;
+                    watched_commit(conn.conn.execute_batch(&sql), &conn.slot).await?;
                     Ok(())
                 })
             });
@@ -2107,7 +2123,7 @@ impl LocalDb {
                 .await?;
             #[cfg(any(test, feature = "test-utils"))]
             self.gate.statement_count.fetch_add(1, Ordering::Relaxed);
-            let result = conn.conn.execute_batch(sql).await;
+            let result = watched_commit(conn.conn.execute_batch(sql), &conn.slot).await;
             if result.is_ok() {
                 self.release(conn);
                 self.record_mutation();
@@ -2133,7 +2149,7 @@ impl LocalDb {
             if let Some(audit) = conn.plan_audit(caller, sql) {
                 audit.await;
             }
-            let result = consume_on(&conn.conn, sql).await;
+            let result = consume_on_tracked(&conn, sql).await;
             if result.is_ok() {
                 self.release(conn);
             }
@@ -3119,6 +3135,10 @@ impl TrackedConnection {
         self.slot.holder.set_statement(at, sql);
         let audit = self.plan_audit(at, sql);
         let in_flight = self.slot.holder.start_statement();
+        let watch = may_commit(sql).then(|| RowCommitWatch {
+            gate: Arc::clone(&self.slot.gate),
+            holder: self.slot.holder.clone(),
+        });
         let sql = sql.to_owned();
         async move {
             if let Some(audit) = audit {
@@ -3128,6 +3148,7 @@ impl TrackedConnection {
             Ok(TrackedRows {
                 rows,
                 _in_flight: in_flight,
+                watch,
             })
         }
     }
@@ -3157,14 +3178,14 @@ impl TrackedConnection {
         self.slot.holder.set_statement(at, sql);
         let audit = self.plan_audit(at, sql);
         let in_flight = self.slot.holder.start_statement();
-        let commit = is_commit(sql);
+        let watch = may_commit(sql);
         let sql = sql.to_owned();
         async move {
             if let Some(audit) = audit {
                 audit.await;
             }
             let running = execute_with(&self.conn, &sql, params);
-            let changed = if commit {
+            let changed = if watch {
                 watched_commit(running, &self.slot).await
             } else {
                 running.await
@@ -3230,7 +3251,7 @@ impl TrackedConnection {
         let in_flight = self.slot.holder.start_statement();
         let sql = sql.to_owned();
         async move {
-            let ran = self.conn.execute_batch(&sql).await;
+            let ran = watched_commit(self.conn.execute_batch(&sql), &self.slot).await;
             drop(in_flight);
             if schema_change && ran.is_ok() {
                 self.slot.gate.plan_audit.schema_changed();
@@ -3285,6 +3306,11 @@ impl Deref for TrackedConnection {
     }
 }
 
+struct RowCommitWatch {
+    gate: Arc<ConnectionGate>,
+    holder: Holder,
+}
+
 /// [`turso::Rows`] from a [`TrackedConnection::query`], counting as a running
 /// statement on its connection until dropped. That mirrors the engine, which
 /// keeps a query's root statement active until its rows are reset, so a
@@ -3292,6 +3318,22 @@ impl Deref for TrackedConnection {
 pub struct TrackedRows {
     rows: turso::Rows,
     _in_flight: InFlight,
+    watch: Option<RowCommitWatch>,
+}
+
+impl TrackedRows {
+    /// Fetch the next row. Statements that can drive an engine-internal MVCC
+    /// commit (such as `INSERT ... RETURNING` on an `AUTOINCREMENT` table or
+    /// `SELECT nextval(...)`) run under [`watch_commit`] so a lost wakeup on
+    /// `CommitCoordinator::park` is contained to one tick; plain `SELECT`s
+    /// step directly with no extra allocation.
+    pub async fn next(&mut self) -> turso::Result<Option<Row>> {
+        if let Some(watch) = &self.watch {
+            watched_commit_parts(self.rows.next(), &watch.holder, &watch.gate).await
+        } else {
+            self.rows.next().await
+        }
+    }
 }
 
 impl Deref for TrackedRows {
@@ -3443,6 +3485,22 @@ impl std::fmt::Display for DrainReport {
 async fn consume_on(conn: &Connection, sql: &str) -> DbResult<()> {
     let mut rows = conn.query(sql, ()).await?;
     while rows.next().await?.is_some() {}
+    Ok(())
+}
+
+async fn consume_on_tracked(conn: &TrackedConnection, sql: &str) -> DbResult<()> {
+    let watch = may_commit(sql);
+    let mut rows = conn.conn.query(sql, ()).await?;
+    loop {
+        let next = if watch {
+            watched_commit(rows.next(), &conn.slot).await?
+        } else {
+            rows.next().await?
+        };
+        if next.is_none() {
+            break;
+        }
+    }
     Ok(())
 }
 
@@ -4113,10 +4171,6 @@ async fn end_tx(conn: &TrackedConnection, sql: &'static str) -> DbResult<()> {
 }
 
 /// Whether `sql` ends a transaction by committing it.
-///
-/// The commit watch sees a COMMIT only where this is asked: [`end_tx`] and
-/// [`TrackedConnection::execute`]. A COMMIT run through `prepare` and stepped
-/// by hand would go unwatched, so every commit goes through one of those two.
 fn is_commit(sql: &str) -> bool {
     let sql = sql.trim().trim_end_matches(';').trim_end();
     sql.eq_ignore_ascii_case("COMMIT")
@@ -4125,9 +4179,79 @@ fn is_commit(sql: &str) -> bool {
         || sql.eq_ignore_ascii_case("END TRANSACTION")
 }
 
-/// A COMMIT run under [`watch_commit`], so a commit the engine leaves pending
-/// with nothing to wake it is polled again rather than parked for good, and a
-/// slow one says so.
+fn strip_leading_sql_noise(mut sql: &str) -> &str {
+    loop {
+        sql = sql.trim_start();
+        if let Some(rest) = sql.strip_prefix("--") {
+            sql = match rest.find('\n') {
+                Some(idx) => &rest[idx + 1..],
+                None => "",
+            };
+        } else if let Some(rest) = sql.strip_prefix("/*") {
+            sql = match rest.find("*/") {
+                Some(idx) => &rest[idx + 2..],
+                None => "",
+            };
+        } else {
+            return sql;
+        }
+    }
+}
+
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    let haystack = haystack.as_bytes();
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+/// Whether `sql` can drive an engine-internal MVCC `CommitStateMachine`.
+///
+/// Explicit `COMMIT`/`END` statements are not the only ones that enter
+/// `CommitStateMachine` and park on `CommitCoordinator::park`: under Turso MVCC,
+/// every `INSERT` into an `AUTOINCREMENT` table (and every `nextval`/`setval`)
+/// runs an autonomous inner transaction (`op_sequence_commit_inner_tx`) that
+/// updates both its sequence backing table and `sqlite_sequence` before the
+/// outer statement finishes, and any autocommit write commits inline via
+/// `op_auto_commit`. Leaving those statements unwatched allows a single lost
+/// wakeup on `sqlite_sequence` to stall every subsequent `AUTOINCREMENT` insert
+/// in `WaitForDependencies` at 100% CPU across all worker cores.
+///
+/// Plain `SELECT`/`VALUES` queries (without `nextval`/`setval`) and
+/// non-committing transaction control (`BEGIN`, `ROLLBACK`, `SAVEPOINT`,
+/// `RELEASE`, `EXPLAIN`) skip the watch so read hot paths pay no overhead.
+fn may_commit(sql: &str) -> bool {
+    let trimmed = strip_leading_sql_noise(sql);
+    let first_word_end = trimmed
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .unwrap_or(trimmed.len());
+    let first = &trimmed[..first_word_end];
+    if first.is_empty() {
+        return false;
+    }
+    if first.eq_ignore_ascii_case("BEGIN")
+        || first.eq_ignore_ascii_case("ROLLBACK")
+        || first.eq_ignore_ascii_case("SAVEPOINT")
+        || first.eq_ignore_ascii_case("RELEASE")
+        || first.eq_ignore_ascii_case("EXPLAIN")
+    {
+        return false;
+    }
+    if first.eq_ignore_ascii_case("SELECT") || first.eq_ignore_ascii_case("VALUES") {
+        return contains_ascii_ignore_case(trimmed, "nextval")
+            || contains_ascii_ignore_case(trimmed, "setval");
+    }
+    true
+}
+
+/// A committing statement run under [`watch_commit`], so a commit (or an
+/// `op_sequence_commit_inner_tx` inside an `AUTOINCREMENT` `INSERT`) that the
+/// engine leaves pending with nothing to wake it is polled again rather than
+/// parked for good, and a slow or re-polled one says so.
 ///
 /// A commit is never cancelled and never given a deadline that returns an
 /// error. Once the engine has appended the commit's log record, a dropped
@@ -4137,32 +4261,40 @@ fn is_commit(sql: &str) -> bool {
 /// Both lines start with `slow commit:` so they can be counted. The first
 /// prints once the commit has been pending [`CommitWatchBounds::slow_after`],
 /// with what the gate can see of the database at that instant; the second
-/// prints when it returns, naming the poll it returned on. A commit that
-/// returned on a re-poll the engine never asked for was a lost wakeup that the
-/// re-poll contained; one that returned on an engine wake was a real wait
-/// that the re-poll only observed.
-async fn watched_commit(
-    commit: impl Future<Output = turso::Result<u64>>,
+/// prints when it returns (or whenever it returned on a re-poll tick), naming
+/// the poll it returned on. A commit that returned on a re-poll the engine
+/// never asked for was a lost wakeup that the re-poll contained; one that
+/// returned on an engine wake was a real wait that the re-poll only observed.
+async fn watched_commit<T>(
+    commit: impl Future<Output = turso::Result<T>>,
     slot: &ConnectionSlot,
-) -> turso::Result<u64> {
+) -> turso::Result<T> {
+    watched_commit_parts(commit, &slot.holder, &slot.gate).await
+}
+
+async fn watched_commit_parts<T>(
+    commit: impl Future<Output = turso::Result<T>>,
+    holder: &Holder,
+    gate: &ConnectionGate,
+) -> turso::Result<T> {
     let bounds = CommitWatchBounds::PRODUCTION;
     let (result, watch) = watch_commit(commit, bounds, |pending, repolls| {
         log::info!(
             "slow commit: {} pending {} ms, re-polled {repolls} times; {}",
-            slot.holder.statement(),
+            holder.statement(),
             pending.as_millis(),
-            slot.gate.neighbourhood(),
+            gate.neighbourhood(),
         );
     })
     .await;
-    if watch.elapsed >= bounds.slow_after {
+    if watch.elapsed >= bounds.slow_after || watch.returned_on == ReturnedOn::Repoll {
         let outcome = match &result {
             Ok(_) => "committed".to_owned(),
             Err(error) => format!("failed: {error}"),
         };
         log::info!(
             "slow commit: {} returned after {} ms, re-polled {} times, returned on {}; {outcome}",
-            slot.holder.statement(),
+            holder.statement(),
             watch.elapsed.as_millis(),
             watch.repolls,
             watch.returned_on,
@@ -7043,5 +7175,179 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(lifecycle_events(&db).len(), stopped);
+    }
+
+    #[test]
+    fn may_commit_classifies_committing_and_read_only_statements() {
+        for sql in [
+            "COMMIT",
+            "END TRANSACTION;",
+            "INSERT INTO fact_log (body) VALUES (?1) RETURNING id",
+            "INSERT OR IGNORE INTO queue_placements (id) VALUES (?1)",
+            "  -- comment\n  /* block */ INSERT INTO t VALUES (1)",
+            "REPLACE INTO t VALUES (1)",
+            "UPDATE t SET x = 1",
+            "DELETE FROM t WHERE id = 1 RETURNING id",
+            "WITH cte AS (SELECT 1) INSERT INTO t SELECT * FROM cte",
+            "SELECT nextval('my_seq')",
+            "SELECT SETVAL('__turso_internal_autoincrement_t', 10)",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT)",
+            "PRAGMA wal_checkpoint(TRUNCATE)",
+        ] {
+            assert!(may_commit(sql), "expected may_commit=true for `{sql}`");
+        }
+
+        for sql in [
+            "",
+            "   -- only a comment",
+            "SELECT id, name FROM issues WHERE id = ?1",
+            "  /* hint */ SELECT COUNT(*) FROM fact_log",
+            "VALUES (1, 2)",
+            "BEGIN",
+            "BEGIN CONCURRENT",
+            "ROLLBACK",
+            "SAVEPOINT sp1",
+            "RELEASE sp1",
+            "EXPLAIN QUERY PLAN INSERT INTO t VALUES (1)",
+        ] {
+            assert!(!may_commit(sql), "expected may_commit=false for `{sql}`");
+        }
+    }
+
+    #[tokio::test]
+    async fn tracked_rows_watches_returning_writes_and_skips_plain_selects() {
+        let db = test_db().await.unwrap();
+        db.execute(
+            "CREATE TABLE watched_auto (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL)",
+            (),
+        )
+        .await
+        .unwrap();
+
+        let (select_watched, insert_watched, inserted_id) = db
+            .write(|conn| {
+                Box::pin(async move {
+                    let mut select_rows = conn.query("SELECT id FROM watched_auto", ()).await?;
+                    let select_watched = select_rows.watch.is_some();
+                    assert!(select_rows.next().await?.is_none());
+                    drop(select_rows);
+
+                    let mut insert_rows = conn
+                        .query(
+                            "INSERT INTO watched_auto (body) VALUES (?1) RETURNING id",
+                            ["hello"],
+                        )
+                        .await?;
+                    let insert_watched = insert_rows.watch.is_some();
+                    let row = insert_rows.next().await?.expect("RETURNING id row");
+                    let id = row.i64(0)?;
+                    Ok((select_watched, insert_watched, id))
+                })
+            })
+            .await
+            .unwrap();
+
+        assert!(!select_watched);
+        assert!(insert_watched);
+        assert_eq!(inserted_id, 1);
+    }
+
+    /// Concurrent `INSERT`s across multiple `AUTOINCREMENT` tables share
+    /// `sqlite_sequence` inside `op_sequence_commit_inner_tx`. Mixing
+    /// `TrackedConnection::execute`, `TrackedConnection::query` (`RETURNING id`),
+    /// and `LocalDb::execute` under multi-thread contention must all complete
+    /// promptly without stalling or losing rows.
+    #[test]
+    fn concurrent_autoincrement_inserts_across_tables_complete_under_commit_watch() {
+        let runtime = crate::storage::race_runtime();
+        let db = Arc::new(runtime.block_on(test_db()).unwrap());
+        runtime
+            .block_on(db.execute_batch(
+                "CREATE TABLE auto_a (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL);
+                 CREATE TABLE auto_b (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL);
+                 CREATE TABLE auto_c (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL);",
+            ))
+            .unwrap();
+
+        let workers: Vec<_> = (0..6)
+            .map(|worker| {
+                let db = Arc::clone(&db);
+                let handle = runtime.handle().clone();
+                std::thread::spawn(move || {
+                    handle.block_on(async move {
+                        for iter in 0..25 {
+                            match worker % 3 {
+                                0 => {
+                                    db.write(move |conn| {
+                                        Box::pin(async move {
+                                            conn.execute(
+                                                "INSERT OR IGNORE INTO auto_a (body) VALUES (?1)",
+                                                [format!("a-{worker}-{iter}")],
+                                            )
+                                            .await?;
+                                            Ok(())
+                                        })
+                                    })
+                                    .await
+                                    .unwrap();
+                                }
+                                1 => {
+                                    let id = db
+                                        .write(move |conn| {
+                                            Box::pin(async move {
+                                                let mut rows = conn
+                                                    .query(
+                                                        "INSERT INTO auto_b (body) VALUES (?1) RETURNING id",
+                                                        [format!("b-{worker}-{iter}")],
+                                                    )
+                                                    .await?;
+                                                let row = rows
+                                                    .next()
+                                                    .await?
+                                                    .expect("RETURNING id row");
+                                                row.i64(0)
+                                            })
+                                        })
+                                        .await
+                                        .unwrap();
+                                    assert!(id > 0);
+                                }
+                                _ => {
+                                    db.execute(
+                                        "INSERT INTO auto_c (body) VALUES (?1)",
+                                        [format!("c-{worker}-{iter}")],
+                                    )
+                                    .await
+                                    .unwrap();
+                                }
+                            }
+                        }
+                    });
+                })
+            })
+            .collect();
+
+        for worker in workers {
+            worker.join().unwrap();
+        }
+
+        let counts: (i64, i64, i64) = runtime
+            .block_on(async {
+                let a = db
+                    .query_opt_i64("SELECT COUNT(*) FROM auto_a", ())
+                    .await?
+                    .unwrap();
+                let b = db
+                    .query_opt_i64("SELECT COUNT(*) FROM auto_b", ())
+                    .await?
+                    .unwrap();
+                let c = db
+                    .query_opt_i64("SELECT COUNT(*) FROM auto_c", ())
+                    .await?
+                    .unwrap();
+                Ok::<_, DbError>((a, b, c))
+            })
+            .unwrap();
+        assert_eq!(counts, (50, 50, 50));
     }
 }

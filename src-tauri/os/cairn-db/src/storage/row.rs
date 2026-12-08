@@ -129,6 +129,17 @@ pub enum QueryRows {
     Tracked(TrackedRows),
 }
 
+impl QueryRows {
+    /// Fetch the next row, preserving [`TrackedRows::next`]'s commit watch on
+    /// tracked connections.
+    pub async fn next(&mut self) -> turso::Result<Option<Row>> {
+        match self {
+            Self::Raw(rows) => rows.next().await,
+            Self::Tracked(rows) => rows.next().await,
+        }
+    }
+}
+
 impl Deref for QueryRows {
     type Target = Rows;
 
