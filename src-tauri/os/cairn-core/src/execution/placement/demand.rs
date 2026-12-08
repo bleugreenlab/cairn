@@ -21,6 +21,7 @@ use cairn_db::sql::{placeholders, IN_LIST_CHUNK};
 use cairn_db::turso::{params, Value};
 use serde::Serialize;
 
+use super::endorsement::{self, Endorser, Support};
 use super::projection::Owner;
 use crate::execution::queue::{self, demand::DemandStep, ExecutionFact, QueueState, StoredRow};
 use crate::orchestrator::Orchestrator;
@@ -369,10 +370,42 @@ pub struct Receipt {
     pub to_rank: i64,
 }
 
+/// Exact endorsement evidence, separate from demand's measurement contract.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EndorsementReceipt {
+    pub execution_id: String,
+    pub from_support: Support,
+    pub support: Support,
+    pub threads: Vec<EndorsementShare>,
+    pub seated: bool,
+    pub seated_after: bool,
+    pub from_rank: i64,
+    pub to_rank: i64,
+    #[serde(skip)]
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EndorsementShare {
+    pub id: String,
+    pub share: Support,
+}
+
+fn endorsement_phrase(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [name] => format!("endorsed by {name}"),
+        [a, b] => format!("endorsed by {a}, {b}"),
+        _ => format!("endorsed by {}", names.len()),
+    }
+}
+
 /// What one demand step owes the private store, written beside the list.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Effects {
     pub receipts: Vec<Receipt>,
+    pub endorsements: Vec<EndorsementReceipt>,
+    pub endorsement_reinsertions: Vec<String>,
     /// Passive notes to blockers' owners whose count rose above zero.
     pub notes: Vec<(Owner, String)>,
     /// Owners of entries the step passed: their existing summary republishes.
@@ -385,6 +418,8 @@ pub struct Effects {
 impl Effects {
     pub fn is_empty(&self) -> bool {
         self.receipts.is_empty()
+            && self.endorsements.is_empty()
+            && self.endorsement_reinsertions.is_empty()
             && self.notes.is_empty()
             && self.passed.is_empty()
             && self.reinsertions.is_empty()
@@ -401,11 +436,13 @@ fn owner_of(fact: &ExecutionFact) -> Owner {
 /// The effects of one step: `pre` is the list before it, `rows` after,
 /// `before` the stored list (whose counts are the last recorded), `state` the
 /// decision on `rows`.
+#[allow(clippy::too_many_arguments)]
 pub fn effects(
     pre: &[StoredRow],
     rows: &[StoredRow],
     before: &[StoredRow],
     read: &Read,
+    endorsers: &HashMap<String, Vec<Endorser>>,
     step: &DemandStep,
     state: &QueueState,
     facts: &HashMap<String, ExecutionFact>,
@@ -417,6 +454,10 @@ pub fn effects(
     let ranks: HashMap<&str, i64> = pre
         .iter()
         .map(|row| (row.execution_id.as_str(), row.rank))
+        .collect();
+    let old: HashMap<&str, &StoredRow> = before
+        .iter()
+        .map(|row| (row.execution_id.as_str(), row))
         .collect();
     let mut out = Effects::default();
     let mut passed = HashSet::new();
@@ -432,27 +473,99 @@ pub fn effects(
             .get(row.execution_id.as_str())
             .copied()
             .unwrap_or(row.rank);
-        if was == row.demand && from_rank == row.rank {
-            continue;
+        let previous = old.get(row.execution_id.as_str());
+        let from_support = previous.map(|row| row.support.clone()).unwrap_or_default();
+        let demand_changed = was != row.demand;
+        let support_changed = from_support != row.support;
+        let rank_changed = from_rank != row.rank;
+        // Attribute a merely passed entry by actual relative-order flips, not
+        // by whether some unrelated demand happened to change in this pass.
+        let passed_by_demand = rank_changed
+            && rows.iter().any(|other| {
+                if other.execution_id == row.execution_id {
+                    return false;
+                }
+                let other_from = ranks
+                    .get(other.execution_id.as_str())
+                    .copied()
+                    .unwrap_or(other.rank);
+                let flipped = (other_from < from_rank) != (other.rank < row.rank);
+                flipped
+                    && recorded
+                        .get(other.execution_id.as_str())
+                        .copied()
+                        .unwrap_or(0)
+                        != other.demand
+            });
+        let only_passed = !demand_changed && !support_changed && rank_changed;
+        let endorsement = endorsers.get(&row.issue_id);
+        let names: Vec<String> = endorsement
+            .into_iter()
+            .flatten()
+            .map(|e| e.thread_name.clone())
+            .collect();
+        let reason = if row.demand > 0 {
+            phrase(row.demand)
+        } else {
+            endorsement_phrase(&names)
+        };
+        if support_changed || (only_passed && !passed_by_demand) {
+            out.endorsements.push(EndorsementReceipt {
+                execution_id: row.execution_id.clone(),
+                from_support,
+                support: row.support.clone(),
+                threads: endorsement
+                    .into_iter()
+                    .flatten()
+                    .map(|e| EndorsementShare {
+                        id: e.thread_id.clone(),
+                        share: e.share.clone(),
+                    })
+                    .collect(),
+                seated: step.seated_before.contains(&row.execution_id),
+                seated_after: state.runs(&row.execution_id),
+                from_rank,
+                to_rank: row.rank,
+                reason,
+            });
+        }
+        let gained: Vec<String> = endorsement
+            .into_iter()
+            .flatten()
+            .filter(|e| previous.is_none_or(|old| !old.endorsed_by.contains(&e.thread_id)))
+            .map(|e| e.thread_name.clone())
+            .collect();
+        if !gained.is_empty() {
+            let label = read
+                .labels
+                .get(&row.execution_id)
+                .cloned()
+                .unwrap_or_else(|| row.issue_id.clone());
+            out.notes.push((
+                owner_of(fact),
+                format!("{label}: {}", endorsement_phrase(&gained)),
+            ));
         }
         let demand = read.demand.get(&row.execution_id);
         let seated = step.seated_before.contains(&row.execution_id);
         let seated_after = state.runs(&row.execution_id);
-        out.receipts.push(Receipt {
-            execution_id: row.execution_id.clone(),
-            from_count: was,
-            count: row.demand,
-            threads: demand
-                .map(|demand| demand.threads.keys().cloned().collect())
-                .unwrap_or_default(),
-            edges: demand
-                .map(|demand| demand.edges.clone())
-                .unwrap_or_default(),
-            seated,
-            seated_after,
-            from_rank,
-            to_rank: row.rank,
-        });
+        if demand_changed || (only_passed && passed_by_demand) {
+            out.receipts.push(Receipt {
+                execution_id: row.execution_id.clone(),
+                from_count: was,
+                count: row.demand,
+                threads: demand
+                    .map(|demand| demand.threads.keys().cloned().collect())
+                    .unwrap_or_default(),
+                edges: demand
+                    .map(|demand| demand.edges.clone())
+                    .unwrap_or_default(),
+                seated,
+                seated_after,
+                from_rank,
+                to_rank: row.rank,
+            });
+        }
         if row.rank > from_rank && passed.insert(owner_of(fact).key()) {
             out.passed.push(owner_of(fact));
         }
@@ -478,18 +591,23 @@ pub fn effects(
                 ),
             ));
         }
-        if was != row.demand && step.movable.contains(&row.execution_id) {
+        if (demand_changed || support_changed) && step.movable.contains(&row.execution_id) {
             let owner = owner_of(fact);
             let shares_tier = rows.iter().any(|other| {
                 other.execution_id != row.execution_id
                     && other.demand == row.demand
+                    && other.support == row.support
                     && step.movable.contains(&other.execution_id)
                     && facts
                         .get(&other.execution_id)
                         .is_some_and(|fact| owner_of(fact) == owner)
             });
             if shares_tier {
-                out.reinsertions.push(row.execution_id.clone());
+                if support_changed {
+                    out.endorsement_reinsertions.push(row.execution_id.clone());
+                } else {
+                    out.reinsertions.push(row.execution_id.clone());
+                }
             }
         }
     }
@@ -521,17 +639,55 @@ pub async fn derive(
         .map_err(|error| format!("failed to read the run queue's pins: {error}"))?
         .into_iter()
         .collect();
-    let read = read(&orch.db.all_dbs().await, rows, facts, located).await?;
+    let dbs = orch.db.all_dbs().await;
+    let read = read(&dbs, rows, facts, located).await?;
+    let issues: Vec<String> = rows
+        .iter()
+        .filter(|row| facts.contains_key(&row.execution_id))
+        .map(|row| row.issue_id.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let endorsers = if issues.is_empty() {
+        HashMap::new()
+    } else {
+        endorsement::read_endorsers(&dbs, &issues).await?
+    };
+    let endorsement: HashMap<String, (Support, Vec<String>)> = rows
+        .iter()
+        .filter(|row| facts.contains_key(&row.execution_id))
+        .map(|row| {
+            let entries = endorsers.get(&row.issue_id);
+            let mut support = Support::default();
+            let mut ids = Vec::new();
+            for entry in entries.into_iter().flatten() {
+                support += entry.share.clone();
+                ids.push(entry.thread_id.clone());
+            }
+            (row.execution_id.clone(), (support, ids))
+        })
+        .collect();
     let counts: HashMap<String, u32> = read
         .demand
         .iter()
         .map(|(id, demand)| (id.clone(), demand.count()))
         .collect();
     let pre = rows.to_vec();
-    let step =
-        queue::demand::plan_demand(rows, before, facts, known, inherited, &pins, &counts, cap);
+    let step = queue::demand::plan_facts(
+        rows,
+        before,
+        facts,
+        known,
+        inherited,
+        &pins,
+        &counts,
+        &endorsement,
+        cap,
+    );
     let state = queue::decide(rows, facts, cap);
-    Ok(effects(&pre, rows, before, &read, &step, &state, facts))
+    Ok(effects(
+        &pre, rows, before, &read, &endorsers, &step, &state, facts,
+    ))
 }
 
 /// Write `effects` in the transaction that stores the list: one
@@ -585,6 +741,31 @@ pub async fn record_conn(conn: &TrackedConnection, effects: &Effects, now: i64) 
         )
         .await?;
     }
+    for receipt in &effects.endorsements {
+        let mut rows = conn.query(
+            "SELECT membership_id, project_id, owner_key FROM run_queue WHERE execution_id = ?1",
+            params![receipt.execution_id.as_str()],
+        ).await?;
+        let Some(row) = rows.next().await? else {
+            continue;
+        };
+        let (membership, project, owner_key) = (row.text(0)?, row.text(1)?, row.text(2)?);
+        drop(rows);
+        let id = format!("endorsement:{}", uuid::Uuid::new_v4());
+        let payload = serde_json::json!({
+            "from_support": receipt.from_support, "support": receipt.support,
+            "threads": receipt.threads, "seated": receipt.seated, "seated_after": receipt.seated_after,
+            "from_rank": receipt.from_rank, "to_rank": receipt.to_rank,
+        });
+        conn.execute(
+            "INSERT INTO queue_placements
+             (id, project_id, owner_key, execution_id, membership_id, job_id, status, scorer,
+              scorer_version, reason, application_key, applied_at, created_at, payload)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'endorsement', 'applied', 'endorsement', 1, ?6, ?1, ?7, ?7, ?8)",
+            params![id.as_str(), project.as_str(), owner_key.as_str(), receipt.execution_id.as_str(),
+                membership.as_str(), receipt.reason.as_str(), now, payload.to_string()],
+        ).await?;
+    }
     for (owner, note) in &effects.notes {
         super::passive::queue_note(conn, owner, note, now).await?;
     }
@@ -596,7 +777,12 @@ pub async fn record_conn(conn: &TrackedConnection, effects: &Effects, now: i64) 
         )
         .await?;
     }
-    for execution_id in &effects.reinsertions {
+    for (execution_id, cause) in effects.reinsertions.iter().map(|id| (id, "demand")).chain(
+        effects
+            .endorsement_reinsertions
+            .iter()
+            .map(|id| (id, "endorsement")),
+    ) {
         let membership = crate::storage::query_opt_text_conn(
             conn,
             "SELECT membership_id FROM run_queue WHERE execution_id = ?1",
@@ -604,7 +790,7 @@ pub async fn record_conn(conn: &TrackedConnection, effects: &Effects, now: i64) 
         )
         .await?;
         if let Some(membership) = membership {
-            super::store::request_reinsertion(conn, execution_id, &membership, "demand").await?;
+            super::store::request_reinsertion(conn, execution_id, &membership, cause).await?;
         }
     }
     Ok(())

@@ -158,11 +158,10 @@ fn fit_to_key(value: &serde_json::Value, key: &str, specs: &[&'static MutationSp
     }
 }
 
-/// A lone scalar under a key the payload does define: wrapped into a list of
-/// one when the key declares a list of that scalar and the scalar can mean
-/// only one entry, refused naming the key's type otherwise. Every other value
-/// is left to the handler, whose own types the contract describes only
-/// roughly.
+/// Fit declared scalar forms: exact string booleans become booleans, and a
+/// lone list item becomes a one-element list when it has only that meaning.
+/// Boolean and list-item mismatches are refused; other values stay with the
+/// handler, whose types the contract describes only roughly.
 fn fit_declared_scalar(
     map: &mut serde_json::Map<String, serde_json::Value>,
     key: &str,
@@ -171,6 +170,33 @@ fn fit_declared_scalar(
     adjustments: &mut Vec<Adjustment>,
 ) -> Option<String> {
     let value = map.get_mut(key)?;
+    if declared_types(key, specs)
+        .iter()
+        .any(|(ty, _)| matches!(ty, KeyType::Bool))
+    {
+        if let Some(text) = value.as_str() {
+            if text.eq_ignore_ascii_case("true") || text.eq_ignore_ascii_case("false") {
+                let boolean = text.eq_ignore_ascii_case("true");
+                adjustments.push(Adjustment::new(
+                    format!("{location}.{key}"),
+                    format!("{text:?}"),
+                    boolean.to_string(),
+                    "string boolean",
+                ));
+                *value = serde_json::Value::Bool(boolean);
+                return None;
+            }
+        }
+        if value.is_null() {
+            return None;
+        }
+        if !value.is_boolean() {
+            return Some(format!(
+                "`{key}` takes a boolean, and you sent {}",
+                describe_value(value)
+            ));
+        }
+    }
     if !(value.is_string() || value.is_number() || value.is_boolean()) {
         return None;
     }
@@ -212,7 +238,38 @@ fn normalize_into(
     adjustments: &mut Vec<Adjustment>,
 ) -> Result<(), String> {
     let specs = candidate_specs(kind, item.mode);
-    if specs.is_empty() || cairn_common::contract::payload_keys_are_schema_resolved(kind) {
+    if specs.is_empty() {
+        return Ok(());
+    }
+    if cairn_common::contract::payload_keys_are_schema_resolved(kind) {
+        // Schema-owned data keys remain untouched; declared boolean operation
+        // keys (such as artifact confirmation) share the ordinary scalar rule.
+        if let Some(map) = item
+            .payload
+            .as_mut()
+            .and_then(|value| value.as_object_mut())
+        {
+            let keys: Vec<_> = map
+                .keys()
+                .filter(|key| {
+                    declared_types(key, &specs)
+                        .iter()
+                        .any(|(ty, _)| matches!(ty, KeyType::Bool))
+                })
+                .cloned()
+                .collect();
+            for key in keys {
+                if let Some(error) = fit_declared_scalar(
+                    map,
+                    &key,
+                    &specs,
+                    &format!("changes[{index}].payload"),
+                    adjustments,
+                ) {
+                    return Err(error);
+                }
+            }
+        }
         return Ok(());
     }
     let Some(payload) = item.payload.as_mut() else {
@@ -270,13 +327,8 @@ fn normalize_into(
             continue;
         }
         if known.contains(&key.as_str()) {
-            value_errors.extend(fit_declared_scalar(
-                map,
-                &key,
-                &specs,
-                &location,
-                adjustments,
-            ));
+            let error = fit_declared_scalar(map, &key, &specs, &location, adjustments);
+            value_errors.extend(error);
             continue;
         }
         if is_message && key == "title" {
@@ -524,6 +576,42 @@ mod tests {
         };
         let outcome = normalize_payload_keys(0, &mut item, kind);
         (outcome, item.payload.unwrap())
+    }
+
+    #[test]
+    fn declared_booleans_convert_only_exact_string_booleans() {
+        for (kind, mode, key) in [
+            (ResourceKind::Issue, ChangeMode::Patch, "endorse"),
+            (ResourceKind::ProjectIssues, ChangeMode::Append, "endorse"),
+            (ResourceKind::NodeArtifact, ChangeMode::Patch, "confirmed"),
+        ] {
+            for (text, expected) in [("true", true), ("FALSE", false), ("TrUe", true)] {
+                let (outcome, payload) = normalize(kind, mode, json!({key: text}));
+                assert_eq!(payload[key], json!(expected));
+                assert_eq!(
+                    cairn_common::adjustment::render(&outcome.unwrap()),
+                    format!(
+                        "Adjusted: `changes[0].payload.{key}` {text:?} → {expected} (string boolean)."
+                    )
+                );
+            }
+            for value in [
+                json!("yes"),
+                json!(" true "),
+                json!(null),
+                json!(1),
+                json!([]),
+                json!({}),
+            ] {
+                let (outcome, _) = normalize(kind, mode, json!({key: value}));
+                if value.is_null() {
+                    assert!(outcome.unwrap().is_empty());
+                    continue;
+                }
+                let error = outcome.unwrap_err();
+                assert!(error.contains("takes a boolean"), "{error}");
+            }
+        }
     }
 
     #[test]

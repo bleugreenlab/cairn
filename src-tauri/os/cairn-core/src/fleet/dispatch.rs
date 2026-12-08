@@ -2111,7 +2111,7 @@ impl Fleet {
                 }
                 let leader = (request.request_id.clone(), request.attempt_id.clone());
                 let executed = pool
-                    .execute_prepared_accounted(&orch, request, None, prepared, None)
+                    .execute_prepared_accounted(&orch, request, None, prepared, None, None)
                     .await;
                 pool.cancelled_leaders.lock().unwrap().remove(&leader);
                 pool.coalesced_leaders.lock().unwrap().remove(&leader);
@@ -2622,23 +2622,28 @@ impl Fleet {
             self.spawn_leader(async move {
                 let mut completion_guard = completion_guard;
                 let mut request = request;
-                let (outcome, account, abandoned_grant) = match pool
-                    .prepare_execution(&orch, &mut request)
-                    .await
-                {
-                    Ok(prepared) => {
-                        if let Some(preparing) =
-                            pool.preparing_leaders.lock().unwrap().get_mut(&leader)
-                        {
-                            preparing.last_progress_unix_ms = unix_time_ms();
+                let (outcome, account, abandoned_grant) =
+                    match pool.prepare_execution(&orch, &mut request).await {
+                        Ok(prepared) => {
+                            if let Some(preparing) =
+                                pool.preparing_leaders.lock().unwrap().get_mut(&leader)
+                            {
+                                preparing.last_progress_unix_ms = unix_time_ms();
+                            }
+                            let executed = pool
+                                .execute_prepared_accounted(
+                                    &orch,
+                                    request,
+                                    Some(batch),
+                                    prepared,
+                                    None,
+                                    None,
+                                )
+                                .await;
+                            (executed.outcome, executed.account, executed.abandoned_grant)
                         }
-                        let executed = pool
-                            .execute_prepared_accounted(&orch, request, Some(batch), prepared, None)
-                            .await;
-                        (executed.outcome, executed.account, executed.abandoned_grant)
-                    }
-                    Err(outcome) => (outcome, CellAccount::default(), None),
-                };
+                        Err(outcome) => (outcome, CellAccount::default(), None),
+                    };
                 let settled = |outcome: CellOutcome| LeaderSettlement::Settled {
                     outcome,
                     account: account.clone(),
@@ -2781,6 +2786,7 @@ impl Fleet {
         mut request: CellRequest,
         batch: ResolvedRunBatch,
         stop: &PlacementStop,
+        binding: Option<GrantBinding>,
     ) -> ExecutedRequest {
         let identity = (request.request_id.clone(), request.attempt_id.clone());
         let cancelled = || CellOutcome::Cancelled {
@@ -2886,8 +2892,15 @@ impl Fleet {
         // one that keeps the account of a grant without a result.
         let executed = match stop.until(self.prepare_execution(orch, &mut request)).await {
             Some(Ok(prepared)) => {
-                self.execute_prepared_accounted(orch, request, Some(batch), prepared, Some(stop))
-                    .await
+                self.execute_prepared_accounted(
+                    orch,
+                    request,
+                    Some(batch),
+                    prepared,
+                    Some(stop),
+                    binding,
+                )
+                .await
             }
             Some(Err(outcome)) => outcome.into(),
             None => cancelled().into(),
@@ -2949,7 +2962,14 @@ impl Fleet {
         let executed = match off_frame(move || self.prepare_execution(orch, preparing)).await {
             Ok(prepared) => {
                 off_frame(|| {
-                    self.execute_prepared_accounted(orch, request, Some(batch), prepared, None)
+                    self.execute_prepared_accounted(
+                        orch,
+                        request,
+                        Some(batch),
+                        prepared,
+                        None,
+                        None,
+                    )
                 })
                 .await
             }
@@ -3397,7 +3417,7 @@ impl Fleet {
         batch: Option<ProcessBatch>,
         prepared: PreparedExecution,
     ) -> CellOutcome {
-        self.execute_prepared_accounted(orch, request, batch, prepared, None)
+        self.execute_prepared_accounted(orch, request, batch, prepared, None, None)
             .await
             .outcome
     }
@@ -3461,9 +3481,11 @@ impl Fleet {
         batch: Option<ProcessBatch>,
         prepared: PreparedExecution,
         stop: Option<&PlacementStop>,
+        binding: Option<GrantBinding>,
     ) -> ExecutedRequest {
         let key = (request.request_id.clone(), request.attempt_id.clone());
-        let mut executed = off_frame(|| self.execute_entry(request, batch, prepared, stop)).await;
+        let mut executed =
+            off_frame(|| self.execute_entry(orch, request, batch, prepared, stop, binding)).await;
         if stop.is_some() {
             self.cancelled_leaders.lock().unwrap().remove(&key);
         }
@@ -3479,6 +3501,22 @@ impl Fleet {
         executed
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) async fn submit_bound_for_test(
+        &self,
+        orch: &Orchestrator,
+        mut request: CellRequest,
+        batch: ProcessBatch,
+        binding: GrantBinding,
+    ) -> ExecutedRequest {
+        let prepared = match self.prepare_execution(orch, &mut request).await {
+            Ok(prepared) => prepared,
+            Err(outcome) => return outcome.into(),
+        };
+        self.execute_prepared_accounted(orch, request, Some(batch), prepared, None, Some(binding))
+            .await
+    }
+
     /// Queue, place, grant, and await one request. Every path that returns
     /// before the grant converts its outcome with `into()`, which states that
     /// nothing was granted.
@@ -3492,10 +3530,12 @@ impl Fleet {
     /// of the grant, because the batch may already have run.
     pub(super) async fn execute_entry(
         &self,
+        orch: &Orchestrator,
         request: CellRequest,
         batch: Option<ProcessBatch>,
         prepared: PreparedExecution,
         stop: Option<&PlacementStop>,
+        binding: Option<GrantBinding>,
     ) -> ExecutedRequest {
         let PreparedExecution {
             executor_config,
@@ -3581,6 +3621,11 @@ impl Fleet {
             entry_id: entry_id.clone(),
         };
         let mut deliveries = None;
+        if let Some(control) = binding.as_ref() {
+            control
+                .set_waiting("waiting for a machine in the fleet queue".into())
+                .await;
+        }
         // Offer, and let the machine answer from its own live facts. A decline
         // is routing information rather than a failure: the entry comes back
         // around this loop to the next candidate, having never been parked.
@@ -3703,6 +3748,64 @@ impl Fleet {
             };
             match answer {
                 OfferAnswer::Claimed => {
+                    if let Some(control) = binding.as_ref() {
+                        // A claim reserves the machine's resources, but confers no
+                        // permission to execute until the branch is bound.
+                        let horizon = std::time::Duration::from_millis(
+                            request.wait_horizon_unix_ms.saturating_sub(unix_time_ms()),
+                        );
+                        let mut binding_finished = false;
+                        let mut bind = Box::pin(control.bind_at_grant(orch, &mut attempt_request));
+                        let bound = tokio::select! {
+                            biased;
+                            stopped_at = self.runner_stop.stopped() => {
+                                Err(self.stopped_outcome(stopped_at, &key, None).into())
+                            }
+                            () = self.retired_or_stopped(&key, stop) => {
+                                Err(CellOutcome::Cancelled {
+                                    request_id: key.0.clone(),
+                                    attempt_id: key.1.clone(),
+                                }.into())
+                            }
+                            () = tokio::time::sleep(horizon) => {
+                                Err(self.refuse_at_horizon(
+                                    &request, &placement_policy, Some(&entry_id), Vec::new(),
+                                ).into())
+                            }
+                            () = control.grant_binding_budget() => {
+                                Err(grant_binding_failure(GrantBindingError::Retry(format!(
+                                    "binding the branch at grant exceeded {} seconds",
+                                    crate::mcp::handlers::run::GRANT_BINDING_BUDGET.as_secs(),
+                                ))))
+                            }
+                            result = &mut bind => {
+                                binding_finished = true;
+                                result.map_err(grant_binding_failure)
+                            },
+                        };
+                        if let Err(executed) = bound {
+                            // dispatcher_claimed already removed the placement;
+                            // this attempt must leave the queue, not be requeued.
+                            withdraw_claim(&selected, &entry_id);
+                            self.queue
+                                .take(&key, queue::TerminalState::Cancelled, unix_time_ms());
+                            guard.disarm();
+                            drop(shared_grant);
+                            // A dropped COMMIT can still commit. Release the
+                            // machine promptly, but fence that write and remove
+                            // unaccepted authority before retry or settlement.
+                            if !binding_finished {
+                                let _ = bind.await;
+                            } else {
+                                drop(bind);
+                            }
+                            if let Err(error) = control.discard_ungranted(orch).await {
+                                return grant_binding_failure(GrantBindingError::Permanent(error));
+                            }
+                            return executed;
+                        }
+                        drop(bind);
+                    }
                     break (
                         selected,
                         attempt_request,
@@ -3761,6 +3864,11 @@ impl Fleet {
             self.queue
                 .take(&key, queue::TerminalState::Cancelled, unix_time_ms());
             guard.disarm();
+            if let Some(control) = binding.as_ref() {
+                if let Err(error) = control.discard_ungranted(orch).await {
+                    return grant_binding_failure(GrantBindingError::Permanent(error));
+                }
+            }
             return CellOutcome::Unavailable {
                 reason: CellUnavailableReason::AdmissionRejected {
                     reason:
@@ -3774,10 +3882,9 @@ impl Fleet {
             ExecutorMessage::Granted { request, batch, .. } => (request, batch),
             _ => unreachable!("the preflighted grant is immutable"),
         };
-        // The claim is the binding, so it is the moment every grant is issued:
-        // the runner context and the purpose registry's record that this item
-        // has actually been dispatched. An offer conferred neither, which is
-        // what let it be declined for free.
+        // Prepare runner correlation while the machine claim is held. Durable
+        // grant authority and the purpose registry's dispatched record are
+        // accepted only after the immutable grant is successfully sent.
         if let Err(diagnostic) = self.bind_runner_context(
             batch.as_ref(),
             request,
@@ -3788,6 +3895,11 @@ impl Fleet {
                 .take(&key, queue::TerminalState::Cancelled, unix_time_ms());
             guard.disarm();
             withdraw_claim(&selected, &entry_id);
+            if let Some(control) = binding.as_ref() {
+                if let Err(error) = control.discard_ungranted(orch).await {
+                    return grant_binding_failure(GrantBindingError::Permanent(error));
+                }
+            }
             return executor_unavailable(diagnostic).into();
         }
         let project_id = request.project_id.clone();
@@ -3814,6 +3926,11 @@ impl Fleet {
                 .take(&key, queue::TerminalState::Cancelled, unix_time_ms());
             guard.disarm();
             withdraw_claim(&selected, &entry_id);
+            if let Some(control) = binding.as_ref() {
+                if let Err(error) = control.discard_ungranted(orch).await {
+                    return grant_binding_failure(GrantBindingError::Permanent(error));
+                }
+            }
             return CellOutcome::Cancelled {
                 request_id: key.0,
                 attempt_id: key.1,
@@ -3847,6 +3964,9 @@ impl Fleet {
         );
         let sent = admission.is_ok();
         if sent {
+            if let Some(control) = binding.as_ref() {
+                control.accept_grant();
+            }
             shared_grant.delivered();
             guard.granted_to = Some(selected.executor_id.clone());
             self.purposes.lock().unwrap().dispatched(
@@ -3890,6 +4010,11 @@ impl Fleet {
                 );
             }
             guard.disarm();
+            if let Some(control) = binding.as_ref() {
+                if let Err(error) = control.discard_ungranted(orch).await {
+                    return grant_binding_failure(GrantBindingError::Permanent(error));
+                }
+            }
             let outcome = if refusal.invalid_launch {
                 CellOutcome::Unavailable {
                     reason: CellUnavailableReason::AdmissionRejected {
@@ -4034,6 +4159,7 @@ impl Fleet {
             return ExecutedRequest {
                 outcome,
                 grant_without_result,
+                grant_binding_retry: None,
                 abandoned_grant,
                 above_ceiling: claimed_above_ceiling,
                 account: CellAccount {
@@ -4261,6 +4387,7 @@ impl Fleet {
         ExecutedRequest {
             outcome,
             grant_without_result,
+            grant_binding_retry: None,
             abandoned_grant,
             above_ceiling: claimed_above_ceiling,
             account: CellAccount {
@@ -5379,9 +5506,35 @@ pub(crate) struct GrantWithoutResult {
     pub(crate) connection_drops: Option<usize>,
 }
 
+/// Runner-side authority that binds a run batch's base before execution.
+pub(crate) type GrantBinding = Arc<crate::mcp::handlers::run::BatchControl>;
+
+#[derive(Debug)]
+pub(crate) enum GrantBindingError {
+    Retry(String),
+    Permanent(String),
+}
+
+fn grant_binding_failure(error: GrantBindingError) -> ExecutedRequest {
+    let (diagnostic, retry) = match error {
+        GrantBindingError::Retry(reason) => (reason, true),
+        GrantBindingError::Permanent(reason) => (reason, false),
+    };
+    let mut executed: ExecutedRequest = CellOutcome::Unavailable {
+        reason: CellUnavailableReason::Preparation,
+        diagnostic: diagnostic.clone(),
+    }
+    .into();
+    executed.grant_binding_retry = retry.then_some(diagnostic);
+    executed
+}
+
 /// A request's outcome, and whether the runner rather than the executor
 /// answered a grant it had delivered.
 pub(crate) struct ExecutedRequest {
+    /// Nothing was granted; retry placement under the original wait horizon
+    /// and seniority rather than classifying this as a machine failure.
+    pub(crate) grant_binding_retry: Option<String>,
     pub(crate) outcome: CellOutcome,
     pub(crate) grant_without_result: Option<GrantWithoutResult>,
     /// Why the runner stopped waiting on a grant it had delivered without the
@@ -5421,6 +5574,7 @@ impl From<CellOutcome> for ExecutedRequest {
         Self {
             outcome,
             grant_without_result: None,
+            grant_binding_retry: None,
             abandoned_grant: None,
             above_ceiling: None,
             account: CellAccount::default(),
@@ -5591,5 +5745,35 @@ pub(super) fn name_placement_in_object_refusal(
             diagnostic: format!("on executor {executor_id} generation {generation}: {diagnostic}"),
         },
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod grant_binding_tests {
+    use super::*;
+
+    #[test]
+    fn grant_binding_failure_retries_only_transient_failures_without_a_grant() {
+        for (error, expected_retry) in [
+            (
+                GrantBindingError::Retry("branch busy".into()),
+                Some("branch busy"),
+            ),
+            (GrantBindingError::Permanent("branch gone".into()), None),
+        ] {
+            let executed = grant_binding_failure(error);
+            assert_eq!(executed.grant_binding_retry.as_deref(), expected_retry);
+            assert!(matches!(
+                executed.outcome,
+                CellOutcome::Unavailable {
+                    reason: CellUnavailableReason::Preparation,
+                    ..
+                }
+            ));
+            assert!(executed.grant_without_result.is_none());
+            assert!(executed.abandoned_grant.is_none());
+            assert!(executed.account.placement.is_none());
+            assert!(executed.account.left_running.is_none());
+        }
     }
 }

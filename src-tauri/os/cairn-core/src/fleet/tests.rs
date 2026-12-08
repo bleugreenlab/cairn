@@ -13114,7 +13114,14 @@ async fn scratch_submission_with_stop(
     let orch = orch.clone();
     cairn_common::task::spawn(async move {
         orch.fleet
-            .execute_prepared_accounted(&orch, request, Some(batch), prepared, stop.as_deref())
+            .execute_prepared_accounted(
+                &orch,
+                request,
+                Some(batch),
+                prepared,
+                stop.as_deref(),
+                None,
+            )
             .await
     })
 }
@@ -13370,7 +13377,7 @@ async fn a_request_after_the_stop_is_refused_without_being_queued() {
         .expect("a scratch request prepares");
     let executed = orch
         .fleet
-        .execute_prepared_accounted(&orch, request, None, prepared, None)
+        .execute_prepared_accounted(&orch, request, None, prepared, None, None)
         .await;
 
     assert!(matches!(

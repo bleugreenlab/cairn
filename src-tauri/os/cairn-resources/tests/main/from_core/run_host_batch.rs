@@ -10,9 +10,9 @@ use std::time::Duration;
 /// cairn/6426 (b), the specimens' shape: a Codex nested batch with a
 /// `commit_msg` is still waiting for its job's home, which another batch
 /// occupies, when its call must answer. Its row is parked, names the batch
-/// it waits behind and the machine, and retains its captured-base hold.
-/// Admission makes it running without changing that hold, and its result
-/// settles it as usual.
+/// it waits behind and the machine, and holds no branch: only a machine grant
+/// binds an execution base (the grant itself is `run_slot_publication`'s
+/// concern). Its result settles the parked row as usual.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_committing_batch_waiting_for_its_home_detaches_parked_naming_its_predecessor() {
     let orch = env().await;
@@ -44,10 +44,7 @@ async fn a_committing_batch_waiting_for_its_home_detaches_parked_naming_its_pred
     assert!(!text.contains("still running"), "{text}");
     let (state, holds, waiting_on) = detached_row(&orch, &control.request_id).await;
     assert_eq!(state, "parked", "never `running` while no machine has it");
-    assert_eq!(
-        holds, 1,
-        "commit authority holds the captured base before admission"
-    );
+    assert_eq!(holds, 0, "no machine grant, so no branch hold");
     assert_eq!(waiting_on.as_deref(), Some(waiting.as_str()));
     let rendered = cairn_resources::testing::request_lifecycle::read_request(
         &orch,
@@ -66,11 +63,7 @@ async fn a_committing_batch_waiting_for_its_home_detaches_parked_naming_its_pred
         "{rendered}"
     );
 
-    control.admit().await;
-    let (state, holds, waiting_on) = detached_row(&orch, &control.request_id).await;
-    assert_eq!((state.as_str(), holds), ("running", 1));
-    assert_eq!(waiting_on, None);
-    deliver_and_expect_one_notice(&orch, &control.request_id, tx, "committed").await;
+    deliver_and_expect_one_notice(&orch, &control.request_id, tx, "never placed").await;
 }
 
 fn write_request(run_id: Option<&str>) -> McpCallbackRequest {

@@ -1,6 +1,6 @@
 use cairn_db::turso::Value;
 
-use crate::storage::{DbError, LocalDb};
+use crate::storage::{DbError, LocalDb, RowExt};
 
 async fn sweep_channel_surfaces(
     conn: &cairn_db::storage::TrackedConnection,
@@ -390,6 +390,8 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
 /// the sweep empties.
 #[cfg(all(test, feature = "test-utils"))]
 const SWEEP_EXCLUDED: &[(&str, &str)] = &[
+    ("issue_endorsements", "ended stamps retain endorsement history; sweep_project_with_route releases deleted targets and thread pools before sweeping their owners"),
+    ("issue_endorsement_events", "immutable endorsement audit, including the release events written before project deletion"),
     ("request_requesters", "install-local operator authorization evidence, which must not be deleted with a project"),
     ("request_waiting", "install-local operator authorization evidence, which must not be deleted with a project"),
     ("request_attempts", "install-local operator authorization evidence, which must not be deleted with a project"),
@@ -470,17 +472,63 @@ pub(crate) async fn sweep_project_with_route(
     db: &LocalDb,
     project_id: &str,
     project_key: Option<&str>,
-) -> Result<(), DbError> {
+    device_id: &str,
+) -> Result<bool, DbError> {
     let project_id = project_id.to_string();
     let project_key = project_key.map(cairn_uri::canonical_project);
+    let device_id = device_id.to_string();
+    let now = chrono::Utc::now().timestamp();
     db.write(|conn| {
         let project_id = project_id.clone();
         let project_key = project_key.clone();
+        let device_id = device_id.clone();
         Box::pin(async move {
+            // Endorsement history survives the sweep, but no active stamp may
+            // keep spending a deleted thread's unit or endorsing deleted work.
+            let mut rows = conn
+                .query(
+                    "SELECT id FROM issues WHERE project_id=?1",
+                    (project_id.as_str(),),
+                )
+                .await?;
+            let mut issues = Vec::new();
+            while let Some(row) = rows.next().await? {
+                issues.push(row.text(0)?);
+            }
+            drop(rows);
+            let mut released = 0;
+            for id in issues {
+                released += crate::issues::endorsement::release_for_issue(
+                    conn, &id, "deleted", now, &device_id,
+                )
+                .await?;
+            }
+            let mut rows = conn
+                .query(
+                    "SELECT id FROM threads WHERE project_id=?1",
+                    (project_id.as_str(),),
+                )
+                .await?;
+            let mut threads = Vec::new();
+            while let Some(row) = rows.next().await? {
+                threads.push(row.text(0)?);
+            }
+            drop(rows);
+            for id in threads {
+                released += crate::issues::endorsement::release_for_thread(
+                    conn,
+                    &id,
+                    "thread_deleted",
+                    now,
+                    &device_id,
+                )
+                .await?;
+            }
             if let Some(project_key) = project_key.as_deref() {
                 sweep_channel_surfaces(conn, project_key).await?;
             }
-            sweep_project_rows(conn, project_id.as_str()).await
+            sweep_project_rows(conn, project_id.as_str()).await?;
+            Ok(released > 0)
         })
     })
     .await
@@ -910,7 +958,7 @@ pub(super) mod tests {
         };
         assert_eq!(watermark(db.clone()).await, [(2, 1)]);
 
-        crate::projects::crud::delete_db(&db, "project-delete")
+        crate::projects::crud::delete_db(&db, "project-delete", "test-device")
             .await
             .unwrap();
 
@@ -973,7 +1021,7 @@ pub(super) mod tests {
         .await
         .unwrap();
 
-        crate::projects::crud::delete_db(&db, "project-delete")
+        crate::projects::crud::delete_db(&db, "project-delete", "test-device")
             .await
             .unwrap();
 
@@ -1382,7 +1430,7 @@ pub(super) mod tests {
             assert_eq!(count_rows(&db, table).await, 1, "{table} was not seeded");
         }
 
-        crate::projects::crud::delete_db(&db, "project-delete")
+        crate::projects::crud::delete_db(&db, "project-delete", "test-device")
             .await
             .unwrap();
 

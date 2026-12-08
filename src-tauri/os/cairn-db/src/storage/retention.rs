@@ -200,6 +200,8 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     // Skeleton: small rows that make URIs resolve.
     keep("projects", SKELETON),
     keep("issues", SKELETON),
+    keep("issue_endorsements", "authored thread endorsement stamps"),
+    keep("issue_endorsement_events", "immutable endorsement reciprocity evidence"),
     keep("jobs", SKELETON),
     keep("runs", SKELETON),
     // Inline and refused batches have no other durable lifecycle record.

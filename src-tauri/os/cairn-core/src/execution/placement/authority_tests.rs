@@ -803,6 +803,8 @@ async fn membership_and_its_obligation_commit_together_and_expired_leases_are_re
             rank: at as i64 + 1,
             parked: false,
             demand: 0,
+            support: Default::default(),
+            endorsed_by: Vec::new(),
         })
         .collect();
     let facts: HashMap<String, ExecutionFact> = rows

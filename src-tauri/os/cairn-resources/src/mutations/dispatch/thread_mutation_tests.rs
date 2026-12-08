@@ -928,6 +928,7 @@ async fn an_unknown_status_is_refused_and_changes_nothing() {
 async fn thread_overview(orch: &Orchestrator) -> String {
     crate::threads::read_thread(
         &orch.db.local,
+        &orch.db.all_dbs().await,
         "prj",
         "roadmap",
         &[],

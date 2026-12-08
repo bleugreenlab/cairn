@@ -10,6 +10,8 @@ homepage = "https://cairn.computer"
 keywords = ["agent", "orchestration", "mcp"]
 
 [dependencies]
+num-bigint = "0.4"
+num-rational = "0.4"
 cairn-attention = { path = "../cairn-attention" }
 cairn-workflow = { path = "../cairn-workflow" }
 cairn-session = { path = "../cairn-session" }

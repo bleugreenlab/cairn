@@ -328,7 +328,14 @@ pub async fn create_with_admission(
         // A thread whose pin did not land would run its first turn on the
         // provider its model's name implies, so it is not left behind.
         if let Err(error) = seated {
-            if let Err(cleanup) = delete(db, orch.services.emitter.as_ref(), &thread.id).await {
+            if let Err(cleanup) = delete(
+                db,
+                orch.services.emitter.as_ref(),
+                &thread.id,
+                &orch.anon_device_manager.device_id(),
+            )
+            .await
+            {
                 tracing::error!(thread_id = %thread.id, %cleanup, "failed to remove a thread whose model could not be seated");
             }
             return Err(CairnError::Internal(format!(
@@ -519,21 +526,34 @@ pub async fn update(db: &LocalDb, input: UpdateThread) -> Result<ThreadUpdate, C
 /// runtime ON DELETE cascades.
 ///
 /// `emitter` announces the tenets the deletion removed; the caller announces
-/// the thread itself.
+/// the thread itself. Returns whether endorsements were released; the caller
+/// settles the queue after commit.
 pub async fn delete(
     db: &LocalDb,
     emitter: &dyn crate::services::EventEmitter,
     id: &str,
-) -> Result<(), CairnError> {
+    device_id: &str,
+) -> Result<bool, CairnError> {
     let id = id.to_string();
+    let device_id = device_id.to_string();
+    let now = chrono::Utc::now().timestamp();
     let store_id = id.clone();
-    let released_tenets = db
+    let (released_tenets, released_endorsements) = db
         .write(|conn| {
             let id = id.clone();
+            let device_id = device_id.clone();
             Box::pin(async move {
                 // First, so a thread whose tenets carry verdicts is refused before
                 // anything else it owns is touched.
                 let released_tenets = crate::tenets::release_deleted_thread_conn(conn, &id).await?;
+                let released_endorsements = crate::issues::endorsement::release_for_thread(
+                    conn,
+                    &id,
+                    "thread_deleted",
+                    now,
+                    &device_id,
+                )
+                .await?;
                 conn.execute(
                     "UPDATE issues SET parent_thread_id = NULL WHERE parent_thread_id = ?1",
                     params![id.as_str()],
@@ -581,7 +601,7 @@ pub async fn delete(
                 .await?;
                 conn.execute("DELETE FROM threads WHERE id = ?1", params![id.as_str()])
                     .await?;
-                Ok(released_tenets)
+                Ok((released_tenets, released_endorsements > 0))
             })
         })
         .await
@@ -590,7 +610,7 @@ pub async fn delete(
     if let Err(error) = super::db_store::remove(&store_id).await {
         tracing::error!(thread_id = %store_id, %error, "failed to remove deleted thread database");
     }
-    Ok(())
+    Ok(released_endorsements)
 }
 
 #[cfg(test)]
@@ -788,6 +808,7 @@ mod tests {
             &db,
             &crate::services::testing::CapturingEmitter::new(),
             &deleted.id,
+            "test-device",
         )
         .await
         .unwrap();
@@ -1264,13 +1285,34 @@ mod tests {
         .await
         .unwrap();
 
-        delete(
-            &db,
-            &crate::services::testing::CapturingEmitter::new(),
-            &thread.id,
+        db.execute(
+            "INSERT INTO issue_endorsements(issue_id,principal_key,reason,since)
+             VALUES ('thread-deleted-work',?1,'remember',1)",
+            params![format!("thread:{}", thread.id)],
         )
         .await
         .unwrap();
+        assert!(delete(
+            &db,
+            &crate::services::testing::CapturingEmitter::new(),
+            &thread.id,
+            "test-device",
+        )
+        .await
+        .unwrap());
+        assert_eq!(
+            db.query_opt_text(
+                "SELECT ended_by FROM issue_endorsements WHERE issue_id='thread-deleted-work'",
+                (),
+            )
+            .await
+            .unwrap()
+            .as_deref(),
+            Some("thread_deleted")
+        );
+        assert_eq!(db.query_one(
+            "SELECT COUNT(*) FROM issue_endorsement_events WHERE issue_id='thread-deleted-work' AND action='release' AND cause='thread_deleted'", (), |row| row.i64(0),
+        ).await.unwrap(), 1);
         for table in [
             "comments",
             "messages",

@@ -430,6 +430,8 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             "human_base_merge_policy_events",
             "ingress_events",
             "integrity_sweep_state",
+            "issue_endorsements",
+            "issue_endorsement_events",
             "issue_workspaces",
             "jj_branch_recoveries",
             "jj_reconcile_incoming_files",

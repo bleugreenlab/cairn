@@ -169,18 +169,20 @@ async fn render_possibly_related_block(
 pub(super) async fn read_issue(
     db: &LocalDb,
     local: &LocalDb,
+    dbs: &[std::sync::Arc<LocalDb>],
     project_key: &str,
     number: i32,
 ) -> Result<String, String> {
     let key = project_key.to_owned();
-    let (head, authorship, tail) = match read_resource(db, move |conn| {
-        Box::pin(async move { render_issue_parts(conn, &key, number).await })
-    })
-    .await
-    {
-        Ok(parts) => parts,
-        Err(error) => return Err(error),
-    };
+    let (head, authorship, before_endorsements, tail, issue_id) =
+        match read_resource(db, move |conn| {
+            Box::pin(async move { render_issue_parts(conn, &key, number).await })
+        })
+        .await
+        {
+            Ok(parts) => parts,
+            Err(error) => return Err(error),
+        };
     // The author's display name reads the private database's alias
     // registries, so it is resolved after the issue's read has released.
     let created_by = cairn_core::identity::display::display_for(
@@ -190,7 +192,28 @@ pub(super) async fn read_issue(
     )
     .await
     .inline();
-    Ok(format!("{head}Created by: {created_by}\n{tail}"))
+    let endorsers =
+        match cairn_core::internal::execution::placement::endorsement::support_for(dbs, &issue_id)
+            .await
+        {
+            Ok(endorsers) => endorsers,
+            Err(error) => return Err(format!("Failed to read endorsements: {error}")),
+        };
+    let mut endorsements = String::new();
+    if !endorsers.is_empty() {
+        endorsements.push_str("## endorsed by\n\n");
+        for endorser in endorsers {
+            endorsements.push_str(&format!(
+                "- {} · {}\n",
+                endorser.thread_uri,
+                endorser.share.display_share()
+            ));
+        }
+        endorsements.push('\n');
+    }
+    Ok(format!(
+        "{head}Created by: {created_by}\n{before_endorsements}{endorsements}{tail}"
+    ))
 }
 
 /// The issue page around its "Created by" line: everything before it, the
@@ -204,6 +227,8 @@ async fn render_issue_parts(
     (
         String,
         Option<cairn_core::issues::crud::IssueAuthorship>,
+        String,
+        String,
         String,
     ),
     String,
@@ -386,6 +411,8 @@ async fn render_issue_parts(
         .await,
     );
 
+    let before_endorsements = std::mem::take(&mut output);
+
     // Description
     if !description.is_empty() {
         output.push_str("## Description\n\n");
@@ -462,7 +489,7 @@ async fn render_issue_parts(
 
     if executions.is_empty() {
         output.push_str("  (no executions yet)\n\n");
-        return Ok((head, authorship, output));
+        return Ok((head, authorship, before_endorsements, output, issue_id));
     }
 
     // A held execution has no nodes, so its gate census is the only thing
@@ -651,7 +678,7 @@ async fn render_issue_parts(
 
     output.push('\n');
 
-    Ok((head, authorship, output))
+    Ok((head, authorship, before_endorsements, output, issue_id))
 }
 
 /// Read an issue's executions collection. Lists each execution's seq, status,

@@ -531,7 +531,9 @@ pub(crate) fn render_outcome(request: &OperatorRequest) -> String {
         .flatten()
         .and_then(Result::ok);
     let mut text = match (fenced, evidence) {
-        (Some(fenced), _) => render_fenced_command(uri, &fenced, outcome),
+        (Some(fenced), _) => {
+            render_fenced_command(uri, &fenced, outcome, FencedCommandOutput::Window)
+        }
         (None, Some(evidence)) => format!(
             "Operator request {uri} {}. Its report:\n```json\n{}\n```",
             outcome_phrase(outcome),
@@ -587,12 +589,26 @@ const OUTPUT_WINDOW_BYTES: usize = cairn_common::delivery::SMALLEST_DECLARED_DEL
 /// The most of a refused first attempt's output shown beside the rerun's.
 const REFUSED_OUTPUT_WINDOW_BYTES: usize = 4 * 1024;
 
+/// Whether a result is a bounded waiting-call reply or a pageable member read.
+#[derive(Clone, Copy)]
+pub enum FencedCommandOutput<'a> {
+    Window,
+    /// A member may keep a refusal's distinct output in a numbered block.
+    Whole {
+        refusal_reference: Option<&'a str>,
+    },
+}
+
+pub const STORED_OUTPUT_OMISSION_NOTICE: &str =
+    "[the request kept this output's head and tail; the middle was too large to keep]";
+
 /// A run request's report as text: the one renderer the resumed write and
 /// the request's read both use.
 pub fn render_fenced_command(
     uri: &str,
     report: &FencedCommandReport,
     outcome: &RequestAttemptOutcome,
+    output_view: FencedCommandOutput<'_>,
 ) -> String {
     let headline = if !report.ran && *outcome == RequestAttemptOutcome::Inconclusive {
         "whether the command ran is unknown".to_string()
@@ -642,24 +658,56 @@ pub fn render_fenced_command(
             "Ran twice. The first attempt, under the credential floor, {ended} with `{}`{after}; Cairn ran the whole command again from the start with no sandbox, so anything before that point ran twice. The result below is the second run.",
             first.refusal.line
         ));
-        let output = first.output.trim_end_matches('\n');
+        let output = match output_view {
+            FencedCommandOutput::Window => first.output.trim_end_matches('\n'),
+            FencedCommandOutput::Whole { .. } => &first.output,
+        };
         if !output.is_empty() {
-            let shown = cairn_common::read::elide_tail_biased(output, REFUSED_OUTPUT_WINDOW_BYTES);
-            let fence = fence_for(&shown);
-            lines.push(format!(
-                "First attempt's output:\n{fence}text\n{shown}\n{fence}"
-            ));
+            if let FencedCommandOutput::Whole {
+                refusal_reference: Some(reference),
+            } = output_view
+            {
+                lines.push(format!("First attempt's output: {reference}"));
+            } else {
+                let shown = match output_view {
+                    FencedCommandOutput::Window => {
+                        cairn_common::read::elide_tail_biased(output, REFUSED_OUTPUT_WINDOW_BYTES)
+                    }
+                    FencedCommandOutput::Whole { .. } => output.to_string(),
+                };
+                let fence = fence_for(&shown);
+                let separator = if shown.ends_with('\n') { "" } else { "\n" };
+                lines.push(format!(
+                    "First attempt's output:\n{fence}text\n{shown}{separator}{fence}"
+                ));
+                if matches!(output_view, FencedCommandOutput::Whole { .. })
+                    && first
+                        .output_bytes
+                        .is_some_and(|bytes| bytes as usize > first.output.len())
+                {
+                    lines.push(STORED_OUTPUT_OMISSION_NOTICE.to_string());
+                }
+            }
         }
     }
     if let Some(detail) = report.detail.as_deref().filter(|detail| !detail.is_empty()) {
         lines.push(format!("Detail: {detail}"));
     }
-    let output = report.output.trim_end_matches('\n');
+    let output = match output_view {
+        FencedCommandOutput::Window => report.output.trim_end_matches('\n'),
+        FencedCommandOutput::Whole { .. } => &report.output,
+    };
     if !output.is_empty() {
-        let shown = cairn_common::read::elide_tail_biased(output, OUTPUT_WINDOW_BYTES);
+        let shown = match output_view {
+            FencedCommandOutput::Window => {
+                cairn_common::read::elide_tail_biased(output, OUTPUT_WINDOW_BYTES)
+            }
+            FencedCommandOutput::Whole { .. } => output.to_string(),
+        };
         let fence = fence_for(&shown);
+        let separator = if shown.ends_with('\n') { "" } else { "\n" };
         lines.push(format!(
-            "Output (stdout, then stderr after its `stderr:` line, as `run` shows it):\n{fence}text\n{shown}\n{fence}"
+            "Output (stdout, then stderr after its `stderr:` line, as `run` shows it):\n{fence}text\n{shown}{separator}{fence}"
         ));
         if shown.len() != output.len() {
             // The window keeps the output's head whole, so the lines it
@@ -673,14 +721,12 @@ pub fn render_fenced_command(
             lines.push(format!(
                 "[the middle of the output is omitted above; continue: {uri}?section=output&offset={kept}]"
             ));
-        } else if report
+        }
+        if report
             .output_bytes
             .is_some_and(|bytes| bytes as usize > report.output.len())
         {
-            lines.push(
-                "[the request kept this output's head and tail; the middle was too large to keep]"
-                    .to_string(),
-            );
+            lines.push(STORED_OUTPUT_OMISSION_NOTICE.to_string());
         }
     } else if report.ran {
         lines.push("The command printed no output.".to_string());

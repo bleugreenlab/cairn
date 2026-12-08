@@ -140,6 +140,8 @@ const EXPORT_LABELS: TableCopySpec = export_only(
 /// table directly or reaches it through an [`OwnerSet`], which reuses that
 /// table's own `COPY_ORDER` predicate.
 const EXPORT_ONLY: &[TableCopySpec] = &[
+    export_only("issue_endorsements", "issue_id IN (SELECT id FROM issues WHERE project_id = ?1)"),
+    export_only("issue_endorsement_events", "issue_id IN (SELECT id FROM issues WHERE project_id = ?1)"),
     // Subquerying the owning table directly.
     export_only("execution_gates", "execution_id IN (SELECT id FROM executions WHERE project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1))"),
     export_only("ask_conditions", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),

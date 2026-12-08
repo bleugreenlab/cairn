@@ -31,6 +31,7 @@ pub async fn create(
     mut input: CreateProject,
     projects_dir: Option<&Path>,
     store_init: Option<StoreInit<'_>>,
+    device_id: &str,
 ) -> Result<DbProject, CairnError> {
     input.key = cairn_uri::canonical_project(&input.key);
     if db
@@ -88,7 +89,7 @@ pub async fn create(
                 "project repository path does not exist: {}",
                 repo_path.display()
             ));
-            if let Err(rollback_error) = delete_db(db, &db_project.id).await {
+            if let Err(rollback_error) = delete_db(db, &db_project.id, device_id).await {
                 return Err(CairnError::Internal(format!(
                     "{error}; additionally failed to roll back project row: {rollback_error}"
                 )));
@@ -97,7 +98,7 @@ pub async fn create(
         }
 
         if let Err(error) = ensure_project_repository(repo_path) {
-            if let Err(rollback_error) = delete_db(db, &db_project.id).await {
+            if let Err(rollback_error) = delete_db(db, &db_project.id, device_id).await {
                 return Err(CairnError::Internal(format!(
                     "{error}; additionally failed to roll back project row: {rollback_error}"
                 )));
@@ -118,7 +119,7 @@ pub async fn create(
             .and_then(|result| result);
 
             if let Err(error) = store_result {
-                if let Err(rollback_error) = delete_db(db, &db_project.id).await {
+                if let Err(rollback_error) = delete_db(db, &db_project.id, device_id).await {
                     return Err(CairnError::Internal(format!(
                         "failed to initialize the Cairn-managed jj store for {}: {error}; additionally failed to roll back project row: {rollback_error}",
                         repo_path.display()
@@ -142,7 +143,7 @@ pub async fn create(
         Err(error) => Err(error),
     };
     if let Err(error) = born {
-        if let Err(rollback_error) = delete_db(db, &db_project.id).await {
+        if let Err(rollback_error) = delete_db(db, &db_project.id, device_id).await {
             return Err(CairnError::Internal(format!(
                 "failed to establish base camp for project {}: {error}; additionally failed to roll back project row: {rollback_error}",
                 db_project.key
@@ -898,7 +899,8 @@ pub async fn set_hidden_db(db: &LocalDb, id: &str, hidden: bool) -> Result<(), C
     Ok(())
 }
 
-pub async fn delete_db(db: &LocalDb, id: &str) -> Result<(), CairnError> {
+/// Returns whether endorsements were released; the caller settles after commit.
+pub async fn delete_db(db: &LocalDb, id: &str, device_id: &str) -> Result<bool, CairnError> {
     let project_key = db
         .query_opt_text("SELECT key FROM projects WHERE id = ?1", (id.to_string(),))
         .await?
@@ -906,8 +908,9 @@ pub async fn delete_db(db: &LocalDb, id: &str) -> Result<(), CairnError> {
             entity: "project",
             id: id.to_string(),
         })?;
-    crate::projects::migrate::sweep_project_with_route(db, id, Some(&project_key)).await?;
-    Ok(())
+    crate::projects::migrate::sweep_project_with_route(db, id, Some(&project_key), device_id)
+        .await
+        .map_err(CairnError::from)
 }
 
 pub async fn repo_path(db: &LocalDb, id: &str) -> Result<Option<String>, CairnError> {
@@ -978,6 +981,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn project_deletion_releases_target_and_cross_project_thread_endorsements() {
+        use crate::execution::placement::endorsement::{shares_of, support_for, Support};
+        let db = Arc::new(migrated_db().await);
+        db.execute_script(
+            "INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
+             VALUES('gone','default','Gone','gone','',1,1),('kept','default','Kept','kept','',1,1);
+             INSERT INTO threads(id,project_id,name,created_at,updated_at)
+             VALUES('gone-thread','gone','gone-thread',1,1),('kept-thread','kept','kept-thread',1,1);
+             INSERT INTO issues(id,project_id,number,title,created_at,updated_at)
+             VALUES('gone-issue','gone',1,'Gone',1,1),('kept-issue','kept',1,'Kept',1,1);
+             INSERT INTO issue_endorsements(issue_id,principal_key,reason,since)
+             VALUES('gone-issue','thread:kept-thread','target deleted',1),
+                   ('kept-issue','thread:kept-thread','survives',1),
+                   ('kept-issue','thread:gone-thread','pool deleted',1);"
+        ).await.unwrap();
+        let dbs = [db.clone()];
+        let before = shares_of(&dbs, "kept-thread").await.unwrap();
+        assert_eq!(before.len(), 2);
+        assert!(before.iter().all(|share| share.share == Support::share(2)));
+
+        // Invalid audit identity refuses the whole deletion, not just its history.
+        assert!(delete_db(&db, "gone", "").await.is_err());
+        assert!(get_db(&db, "gone").await.unwrap().is_some());
+        assert_eq!(
+            db.query_one(
+                "SELECT COUNT(*) FROM issue_endorsements WHERE ended_at IS NULL",
+                (),
+                |row| row.i64(0)
+            )
+            .await
+            .unwrap(),
+            3
+        );
+        assert!(delete_db(&db, "gone", "installation-delete").await.unwrap());
+        assert!(get_db(&db, "gone").await.unwrap().is_none());
+        assert!(shares_of(&dbs, "gone-thread").await.unwrap().is_empty());
+        let remaining = shares_of(&dbs, "kept-thread").await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].issue_id, "kept-issue");
+        assert_eq!(remaining[0].share, Support::share(1));
+        let supporters = support_for(&dbs, "kept-issue").await.unwrap();
+        assert_eq!(supporters.len(), 1);
+        assert_eq!(supporters[0].thread_id, "kept-thread");
+        assert_eq!(supporters[0].share, Support::share(1));
+        assert_eq!(db.query_one("SELECT COUNT(*) FROM issue_endorsements WHERE principal_key='thread:gone-thread' AND ended_at IS NULL", (), |row| row.i64(0)).await.unwrap(), 0);
+        let events = db.query_all(
+            "SELECT issue_id,cause,actor_json,appearance_json FROM issue_endorsement_events WHERE action='release' ORDER BY issue_id",
+            (), |row| Ok((row.text(0)?,row.text(1)?,row.text(2)?,row.text(3)?)),
+        ).await.unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!((&*events[0].0, &*events[0].1), ("gone-issue", "deleted"));
+        assert_eq!(
+            (&*events[1].0, &*events[1].1),
+            ("kept-issue", "thread_deleted")
+        );
+        for (_, _, actor, appearance) in events {
+            let authorship =
+                crate::issues::crud::decode_issue_authorship(Some(actor), Some(appearance))
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(
+                authorship.author,
+                cairn_common::identity::PrincipalRef::Machine {
+                    device_id: "installation-delete".into()
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn delete_releases_the_project_key_for_reuse() {
         let db = migrated_db().await;
         let input = |id: &str| CreateProject {
@@ -987,11 +1060,11 @@ mod tests {
             repo_path: String::new(),
         };
 
-        create(&db, &FixedClock, input("first"), None, None)
+        create(&db, &FixedClock, input("first"), None, None, "test-device")
             .await
             .unwrap();
-        delete_db(&db, "first").await.unwrap();
-        let replacement = create(&db, &FixedClock, input("second"), None, None)
+        delete_db(&db, "first", "test-device").await.unwrap();
+        let replacement = create(&db, &FixedClock, input("second"), None, None, "test-device")
             .await
             .unwrap();
 
@@ -1024,6 +1097,7 @@ mod tests {
                 jj_binary_path: &jj_binary_path,
                 config_dir: config_dir.path(),
             }),
+            "test-device",
         )
         .await
         .unwrap();
@@ -1045,6 +1119,7 @@ mod tests {
             },
             None,
             None,
+            "test-device",
         )
         .await
         .unwrap();
@@ -1079,6 +1154,7 @@ mod tests {
                 },
                 None,
                 None,
+                "test-device",
             )
             .await;
             if id == "first" {
@@ -1109,6 +1185,7 @@ mod tests {
             },
             None,
             None,
+            "test-device",
         )
         .await
         .unwrap();
@@ -1160,6 +1237,7 @@ mod tests {
             },
             None,
             None,
+            "test-device",
         )
         .await
         .unwrap();
@@ -1219,6 +1297,7 @@ mod tests {
             },
             None,
             None,
+            "test-device",
         )
         .await
         .unwrap();
@@ -1267,6 +1346,7 @@ mod tests {
             },
             None,
             None,
+            "test-device",
         )
         .await
         .unwrap();
@@ -1303,6 +1383,7 @@ mod tests {
             },
             None,
             None,
+            "test-device",
         )
         .await
         .unwrap();
@@ -1333,6 +1414,7 @@ mod tests {
             },
             None,
             None,
+            "test-device",
         )
         .await
         .unwrap_err();
@@ -1359,6 +1441,7 @@ mod tests {
             },
             None,
             None,
+            "test-device",
         )
         .await;
 
@@ -1399,6 +1482,7 @@ mod tests {
             },
             None,
             None,
+            "test-device",
         )
         .await;
 

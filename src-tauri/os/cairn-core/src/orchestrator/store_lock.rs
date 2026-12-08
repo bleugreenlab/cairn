@@ -940,7 +940,7 @@ impl Orchestrator {
     /// `store_dir`'s lock, or `within` passes. Woken by every waiter that
     /// joins a queue, so it rechecks only when the queue changed. `false`
     /// when no such waiter appeared in time.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) async fn wait_for_store_lock_waiter(
         &self,
         store_dir: &Path,

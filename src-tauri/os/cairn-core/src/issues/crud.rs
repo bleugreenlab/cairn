@@ -1223,6 +1223,8 @@ pub async fn resolve(
             // commit on, until a pass leaves nothing pending.
             crate::execution::resolution_cleanups::record_issue(conn, &id, resolution).await?;
             crate::threads::db_grants::lapse_for_issue(conn, &id, now).await?;
+            super::endorsement::release_for_issue(conn, &id, resolution.status(), now, &device_id)
+                .await?;
             let reason = SessionCloseReason::from(resolution);
 
             // Live work was stopped before this write, while the issue was
@@ -1471,11 +1473,18 @@ async fn close_sessions_for_issue_conn(
     Ok(closed)
 }
 
-pub async fn delete_db(db: &LocalDb, issue_id: &str) -> Result<(), CairnError> {
+/// Returns whether endorsements were released; the caller settles the queue after commit.
+pub async fn delete_db(db: &LocalDb, issue_id: &str, device_id: &str) -> Result<bool, CairnError> {
     let issue_id = issue_id.to_string();
+    let device_id = device_id.to_string();
+    let now = chrono::Utc::now().timestamp();
     db.write(|conn| {
         let issue_id = issue_id.clone();
+        let device_id = device_id.clone();
         Box::pin(async move {
+            let released =
+                super::endorsement::release_for_issue(conn, &issue_id, "deleted", now, &device_id)
+                    .await?;
             // Owner-specific references that are not rooted at a job.
             conn.execute(
                 "DELETE FROM execution_trigger_sources
@@ -1499,7 +1508,7 @@ pub async fn delete_db(db: &LocalDb, issue_id: &str) -> Result<(), CairnError> {
                 params![issue_id.as_str()],
             )
             .await?;
-            Ok(())
+            Ok(released > 0)
         })
     })
     .await
@@ -2410,7 +2419,9 @@ mod tests {
         .await
         .unwrap();
 
-        delete_db(&db, "issue-1").await.unwrap();
+        endorsement_lifecycle_tests::seed(&db, "issue-1").await;
+        assert!(delete_db(&db, "issue-1", "test-device").await.unwrap());
+        endorsement_lifecycle_tests::assert_released(&db, "issue-1", "deleted").await;
 
         for (table, sql) in [
             ("issues", "SELECT COUNT(*) FROM issues WHERE id = 'issue-1'"),
@@ -2475,7 +2486,9 @@ mod tests {
         .await
         .unwrap();
 
-        delete_db(&db, "issue-jobless").await.unwrap();
+        delete_db(&db, "issue-jobless", "test-device")
+            .await
+            .unwrap();
 
         for table in ["events", "runs", "issues"] {
             let count = db
@@ -2488,5 +2501,43 @@ mod tests {
                 .unwrap();
             assert_eq!(count, 0, "{table}");
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod endorsement_lifecycle_tests {
+    use crate::storage::{LocalDb, RowExt};
+    use cairn_db::turso::params;
+
+    pub(crate) async fn seed(db: &LocalDb, issue_id: &str) {
+        db.execute(
+            "INSERT INTO issue_endorsements(issue_id,principal_key,reason,since)
+             VALUES (?1,'thread:release-test','keep the reason',1),
+                    ('release-peer','thread:release-test','other work',1)",
+            params![issue_id],
+        )
+        .await
+        .unwrap();
+    }
+
+    pub(crate) async fn assert_released(db: &LocalDb, issue_id: &str, cause: &str) {
+        assert_eq!(
+            db.query_opt_text(
+                "SELECT ended_by FROM issue_endorsements WHERE issue_id=?1",
+                params![issue_id],
+            )
+            .await
+            .unwrap()
+            .as_deref(),
+            Some(cause)
+        );
+        assert_eq!(db.query_one(
+            "SELECT COUNT(*) FROM issue_endorsements WHERE principal_key='thread:release-test' AND ended_at IS NULL",
+            (), |row| row.i64(0),
+        ).await.unwrap(), 1, "the surviving endorsement regains the whole unit");
+        assert_eq!(db.query_one(
+            "SELECT COUNT(*) FROM issue_endorsement_events WHERE issue_id=?1 AND action='release' AND cause=?2 AND reason='keep the reason'",
+            params![issue_id, cause], |row| row.i64(0),
+        ).await.unwrap(), 1, "release is audited exactly once and preserves its reason");
     }
 }

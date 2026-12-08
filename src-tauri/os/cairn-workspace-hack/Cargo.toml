@@ -9,7 +9,7 @@
 #
 # A Cargo.lock or member-manifest change makes this file stale, and the
 # workspace-hack check then fails until it is regenerated.
-# inputs-fingerprint: 4a633335f21c904dff9205852b0408d75113feaf2bfa2a881b904601c36f2b30
+# inputs-fingerprint: 8af0696aa72dbcc39ef57a03b6f7287df9a3e0b6aa30712cd239ba24f1aed0a8
 
 [package]
 name = "cairn-workspace-hack"
@@ -122,6 +122,7 @@ mime_guess = { version = "=2.0.5", default-features = true, features = ["rev-map
 num-bigint = { version = "=0.4.6", default-features = true, features = ["std"] }
 num-complex = { version = "=0.4.6", default-features = true, features = ["std"] }
 num-integer = { version = "=0.1.46", default-features = true, features = ["i128", "std"] }
+num-rational = { version = "=0.4.2", default-features = true, features = ["num-bigint", "num-bigint-std", "std"] }
 num-traits = { version = "=0.2.19", default-features = true, features = ["i128", "std"] }
 once_cell = { version = "=1.21.4", default-features = true, features = ["alloc", "race", "std"] }
 parking_lot = { version = "=0.12.5", default-features = true, features = ["arc_lock", "send_guard"] }

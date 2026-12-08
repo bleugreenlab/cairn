@@ -2272,6 +2272,47 @@ mod tests {
         .build()
     }
 
+    #[tokio::test]
+    async fn recipe_close_releases_endorsements() {
+        let orch = lock_orchestrator().await;
+        let db = &orch.db.local;
+        db.execute_script(
+            "INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
+             VALUES('release-project','default','Release','release','/tmp/release',1,1);
+             INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
+             VALUES('release-issue','release-project',1,'Release','backlog',1,1);
+             INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq)
+             VALUES('release-exec','recipe','release-issue','release-project','complete',1,1);",
+        )
+        .await
+        .unwrap();
+        crate::issues::crud::endorsement_lifecycle_tests::seed(db, "release-issue").await;
+        let action = ActionRun {
+            id: "release-action".into(),
+            execution_id: "release-exec".into(),
+            recipe_node_id: "close".into(),
+            action_config_id: "builtin:close_issue".into(),
+            issue_id: Some("release-issue".into()),
+            project_id: "release-project".into(),
+            status: "running".parse().unwrap(),
+            inputs: None,
+            output: None,
+            error_message: None,
+            started_at: Some(1),
+            completed_at: None,
+            created_at: 1,
+            parent_job_id: None,
+            uri_segment: Some("close".into()),
+        };
+        handle_close_issue(&orch, &action).await.unwrap();
+        crate::issues::crud::endorsement_lifecycle_tests::assert_released(
+            db,
+            "release-issue",
+            "closed",
+        )
+        .await;
+    }
+
     fn mr_record<'a>(
         job: &'a str,
         project: &'a str,

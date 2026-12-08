@@ -22,6 +22,7 @@ pub struct QueueRow {
     /// Distinct other threads whose held work waits on this entry, as the
     /// last settle derived it; `None` when no one waits.
     pub demand_threads: Option<u32>,
+    pub endorsed_by: Vec<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -49,6 +50,7 @@ pub async fn view(orch: &Orchestrator) -> Result<QueueView, String> {
             pinned: false,
             placement_reason: None,
             demand_threads: None,
+            endorsed_by: Vec::new(),
         };
         for db in orch.db.all_dbs().await {
             let id = row.item.execution_id.clone();
@@ -171,7 +173,7 @@ pub async fn view(orch: &Orchestrator) -> Result<QueueView, String> {
             }
         }
         let id = row.item.execution_id.clone();
-        let (pinned, reason, demand) = orch.db.local.read(move |conn| {
+        let (pinned, reason, demand, endorsed_by) = orch.db.local.read(move |conn| {
             let id = id.clone();
             Box::pin(async move {
                 let mut pins = conn.query(
@@ -180,10 +182,16 @@ pub async fn view(orch: &Orchestrator) -> Result<QueueView, String> {
                 let pinned = pins.next().await?.is_some();
                 drop(pins);
                 let mut demands = conn.query(
-                    "SELECT demand FROM run_queue WHERE execution_id=?1",
+                    "SELECT demand, endorsed_by FROM run_queue WHERE execution_id=?1",
                     [id.as_str()]).await?;
-                let demand = demands.next().await?.map(|row| row.i64(0)).transpose()?
+                let stored = demands.next().await?;
+                let demand = stored.as_ref().map(|row| row.i64(0)).transpose()?
                     .and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0);
+                let endorsed_by: Vec<String> = stored.map(|row| row.text(1)).transpose()?
+                    .filter(|value| !value.is_empty())
+                    .map(|value| serde_json::from_str(&value)).transpose()
+                    .map_err(|error| cairn_core::internal::storage::DbError::Row(error.to_string()))?
+                    .unwrap_or_default();
                 drop(demands);
                 let mut pending = conn.query(
                     "SELECT 1 FROM queue_placement_jobs j JOIN run_queue q
@@ -194,21 +202,43 @@ pub async fn view(orch: &Orchestrator) -> Result<QueueView, String> {
                 let ranking_pending = pending.next().await?.is_some();
                 drop(pending);
                 if ranking_pending {
-                    return Ok((pinned, Some("ranking pending".to_string()), demand));
+                    return Ok((pinned, Some("ranking pending".to_string()), demand, endorsed_by));
                 }
                 // The value reason only: demand is a fact read from the row.
                 let mut reasons = conn.query(
                     "SELECT p.reason FROM queue_placements p WHERE p.execution_id=?1
                      AND p.membership_id=(SELECT membership_id FROM run_queue WHERE execution_id=?1)
-                     AND p.status='applied' AND p.scorer<>'demand' ORDER BY p.sequence DESC LIMIT 1",
-                    [id.as_str()]).await?;
+                     AND p.status='applied' AND p.scorer NOT IN (?2, ?3) ORDER BY p.sequence DESC LIMIT 1",
+                    [id.as_str(), queue::FACT_SCORERS[0], queue::FACT_SCORERS[1]]).await?;
                 let reason = reasons.next().await?.map(|row| row.text(0)).transpose()?.filter(|s| !s.is_empty());
-                Ok((pinned, reason, demand))
+                Ok((pinned, reason, demand, endorsed_by))
             })
         }).await.map_err(|e| e.to_string())?;
         row.pinned = pinned;
         row.placement_reason = reason;
         row.demand_threads = demand;
+        for thread_id in endorsed_by {
+            let mut label = thread_id.clone();
+            for db in orch.db.all_dbs().await {
+                let id = thread_id.clone();
+                let name = db
+                    .read(move |conn| {
+                        Box::pin(async move {
+                            let mut rows = conn
+                                .query("SELECT name FROM threads WHERE id=?1", [id.as_str()])
+                                .await?;
+                            rows.next().await?.map(|row| row.text(0)).transpose()
+                        })
+                    })
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if let Some(name) = name {
+                    label = name;
+                    break;
+                }
+            }
+            row.endorsed_by.push(label);
+        }
         items.push(row);
     }
     Ok(QueueView {
@@ -286,13 +316,30 @@ pub(super) fn render(view: &QueueView) -> String {
                 row.state,
                 execution_label(row)
             ));
-            if let Some(count) = row.demand_threads {
-                out.push_str(&format!(
-                    "  {}\n",
-                    cairn_core::internal::execution::placement::demand::phrase(count)
+            let mut facts = Vec::new();
+            if let Some(count) = row.demand_threads.filter(|count| *count > 0) {
+                facts.push(cairn_core::internal::execution::placement::demand::phrase(
+                    count,
                 ));
+            } else if !row.endorsed_by.is_empty() {
+                let names = if row.endorsed_by.len() < 3 {
+                    row.endorsed_by.join(", ")
+                } else {
+                    row.endorsed_by.len().to_string()
+                };
+                facts.push(format!("endorsed by {names}"));
             }
-            if let Some(reason) = &row.placement_reason {
+            if row.placement_reason.as_deref() == Some("ranking pending") {
+                facts.push("ranking pending".into());
+            }
+            if !facts.is_empty() {
+                out.push_str(&format!("  {}\n", facts.join("; ")));
+            }
+            if let Some(reason) = row
+                .placement_reason
+                .as_deref()
+                .filter(|reason| *reason != "ranking pending")
+            {
                 out.push_str(&format!("  {reason}\n"));
             }
             if row.pinned {
@@ -359,6 +406,7 @@ mod tests {
             pinned: false,
             placement_reason: None,
             demand_threads: None,
+            endorsed_by: Vec::new(),
         }
     }
 
@@ -428,19 +476,27 @@ mod tests {
     fn a_demanded_entry_says_how_many_threads_wait_on_it() {
         let mut seated = row("seated", 1, Some(1), true, Activity::Active);
         seated.demand_threads = Some(1);
+        seated.endorsed_by = vec!["harness".into()];
         let mut waiting = row("waiting", 2, Some(2), false, Activity::Wanting);
         waiting.demand_threads = Some(2);
         waiting.placement_reason = Some("ranking pending".into());
+        let mut endorsed = row("endorsed", 3, Some(3), false, Activity::Wanting);
+        endorsed.endorsed_by = vec!["harness".into()];
         let text = render(&QueueView {
-            items: vec![seated, waiting],
+            items: vec![seated, waiting, endorsed],
             global_cap: 1,
         });
+        assert!(
+            text.contains("/executions/3\n  endorsed by harness\n"),
+            "{text}"
+        );
+        assert_eq!(text.matches("endorsed by harness").count(), 1, "{text}");
         assert!(
             text.contains("/executions/1\n  1 thread waiting\n"),
             "{text}"
         );
         assert!(
-            text.contains("/executions/2\n  2 threads waiting\n  ranking pending\n"),
+            text.contains("/executions/2\n  2 threads waiting; ranking pending\n"),
             "{text}"
         );
     }

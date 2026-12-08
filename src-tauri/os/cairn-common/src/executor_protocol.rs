@@ -7348,6 +7348,13 @@ pub struct LearnedResourceEstimate {
 /// `None` as it always has. The number moves as a rollout trigger, as 137 and
 /// 151 did: without it no attached machine would run the corrected forecast.
 ///
+/// cairn/8578 does not move the number. The runner now resolves a committing
+/// batch's base after its machine claims the offer and before sending Granted.
+/// The offer's base remains a cache-distance hint; Granted carries the execution
+/// base in the existing base_commit field. Older executors already fetch that
+/// commit and align resident cells at batch entry, and neither the repository
+/// identity nor the claimed resource reservation changes during binding.
+///
 /// cairn/8542 does not move the number. An executor whose node scratch cannot
 /// be prepared now refuses a batch as `CellOutcome::Unavailable` with
 /// `CellUnavailableReason::Preparation`, and a resident process as a `Process`

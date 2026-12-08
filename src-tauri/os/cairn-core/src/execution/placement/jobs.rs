@@ -39,14 +39,14 @@ struct Progress {
     /// own band, so every band is value-ranked and none is compared across.
     /// Empty for an insertion, which ranks within its subject's band only.
     #[serde(default)]
-    tiers: std::collections::BTreeMap<String, i32>,
+    tiers: std::collections::BTreeMap<String, super::projection::FactTier>,
 }
 impl Progress {
     fn start(
         key: String,
         ids: Vec<String>,
         insertion: Option<&str>,
-        tiers: std::collections::BTreeMap<String, i32>,
+        tiers: std::collections::BTreeMap<String, super::projection::FactTier>,
     ) -> Self {
         if let Some(subject) = insertion {
             let sorted: Vec<_> = ids.into_iter().filter(|v| v != subject).collect();
@@ -67,8 +67,20 @@ impl Progress {
             }
         }
     }
-    fn tier(&self, id: &str) -> i32 {
-        self.tiers.get(id).copied().unwrap_or_default()
+    fn restore(
+        json: &str,
+        key: String,
+        ids: Vec<String>,
+        insertion: Option<&str>,
+        tiers: std::collections::BTreeMap<String, super::projection::FactTier>,
+    ) -> Self {
+        match serde_json::from_str::<Self>(json) {
+            Ok(progress) if progress.key == key => progress,
+            _ => Self::start(key, ids, insertion, tiers),
+        }
+    }
+    fn tier(&self, id: &str) -> super::projection::FactTier {
+        self.tiers.get(id).cloned().unwrap_or_default()
     }
     fn next(&mut self) -> Option<(String, String)> {
         loop {
@@ -265,7 +277,7 @@ async fn work(
     let tiers = if rescore {
         positions
             .iter()
-            .map(|&i| (entry(i).execution_id.clone(), entry(i).tier.0))
+            .map(|&i| (entry(i).execution_id.clone(), entry(i).tier.clone()))
             .collect()
     } else {
         Default::default()
@@ -275,19 +287,17 @@ async fn work(
         let applied = queue::apply_placement(orch, &snapshot, lease, &ids, "").await?;
         return Ok((applied, "{}".into(), false));
     }
-    let mut progress: Progress = serde_json::from_str(&lease.progress).unwrap_or_default();
-    if progress.key != key {
-        progress = Progress::start(
-            key,
-            ids,
-            if lease.kind == "insertion" {
-                lease.execution_id.as_deref()
-            } else {
-                None
-            },
-            tiers,
-        );
-    }
+    let mut progress = Progress::restore(
+        &lease.progress,
+        key,
+        ids,
+        if lease.kind == "insertion" {
+            lease.execution_id.as_deref()
+        } else {
+            None
+        },
+        tiers,
+    );
 
     let mut unavailable = false;
     let mut count = 0;
@@ -952,7 +962,15 @@ mod tests {
     fn a_rescore_compares_only_within_a_band() {
         let tiers = [("lo1", 0), ("hi1", 1), ("lo2", 0), ("hi2", 1)]
             .into_iter()
-            .map(|(id, t)| (id.to_string(), t))
+            .map(|(id, t)| {
+                (
+                    id.to_string(),
+                    crate::execution::placement::projection::FactTier {
+                        demand: t,
+                        support: Default::default(),
+                    },
+                )
+            })
             .collect();
         let mut p = Progress::start(
             "key".into(),
@@ -966,5 +984,30 @@ mod tests {
         p.accept(Comparison::Before);
         assert_eq!(p.next(), None);
         assert_eq!(p.sorted, ["hi2", "hi1", "lo2", "lo1"]);
+    }
+    #[test]
+    fn integer_tiers_restart_even_when_the_snapshot_key_matches() {
+        let legacy = r#"{"key":"same","sorted":["old"],"remaining":[],"subject":null,"lo":0,"hi":0,"tiers":{"old":1}}"#;
+        let mut progress = Progress::restore(
+            legacy,
+            "same".into(),
+            vec!["a".into(), "b".into()],
+            None,
+            Default::default(),
+        );
+        assert_eq!(progress.next(), Some(("b".into(), "a".into())));
+        let tier = crate::execution::placement::projection::FactTier {
+            demand: 1,
+            support: "1/3".parse().unwrap(),
+        };
+        progress.tiers.insert("a".into(), tier);
+        let json = serde_json::to_string(&progress).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&json).unwrap()["tiers"]["a"],
+            serde_json::json!({"demand":1,"support":"1/3"})
+        );
+        let restored = Progress::restore(&json, "same".into(), vec![], None, Default::default());
+        assert_eq!(restored.sorted, progress.sorted);
+        assert_eq!(restored.subject, progress.subject);
     }
 }

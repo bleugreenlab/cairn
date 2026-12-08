@@ -17,7 +17,7 @@
 //!
 //! A batch no machine has been handed yet is `parked`: its row names what it
 //! waits for and holds no branch, and it becomes `running` when it is
-//! admitted ([`mark_admitted`]). A parked row never claims work that exists
+//! granted a machine ([`bind_granted`]). A parked row never claims work that exists
 //! nowhere.
 //!
 //! A runner restart does not settle it. Only the batch's report, or evidence
@@ -150,7 +150,8 @@ fn from_row(row: &cairn_db::turso::Row) -> DbResult<DetachedBatch> {
         holds_branch: super::super::durable_suspend::run_batch_holds_branch(
             row.i64(5)? != 0,
             false,
-        ) && published_ms.is_none(),
+        ) && published_ms.is_none()
+            && DetachedState::parse(&row.text(7)?) == DetachedState::Running,
         state: DetachedState::parse(&row.text(7)?),
         verdict: row.opt_text(8)?,
         output: row.opt_text(9)?,
@@ -1797,6 +1798,46 @@ pub async fn for_job(db: &LocalDb, job_id: &str) -> Result<Vec<DetachedBatch>, S
     .map_err(|error| error.to_string())
 }
 
+/// Record the bound execution metadata and hold in the same durable operation.
+/// A restart must never see running authority with the provisional base.
+/// Cancel notes can be patched concurrently without the runner's record gate;
+/// their durable provenance wins over the replacement snapshot.
+pub(crate) async fn bind_granted(
+    db: &LocalDb,
+    request_id: &str,
+    holds_branch: bool,
+    settlement_json: &str,
+) -> Result<bool, String> {
+    db.execute(
+        "UPDATE run_batch_detached SET state='running',holds_branch=?2,waiting_on=NULL,settlement_json=json_set(?3,'$.cancelled',json(COALESCE(json_extract(settlement_json,'$.cancelled'),json_extract(?3,'$.cancelled'),'null')),'$.late_cancel',COALESCE(json_extract(settlement_json,'$.late_cancel'),json_extract(?3,'$.late_cancel'))) WHERE request_id=?1 AND state IN ('parked','running')",
+        (request_id.to_owned(), holds_branch as i64, settlement_json.to_owned()),
+    ).await
+        .map(|changed| changed > 0)
+        .map_err(|error| format!("bind detached run batch: {error}"))
+}
+
+/// Withdraw a candidate that never reached Granted. The completed database
+/// write is observed before this runs, so it cannot race a late COMMIT.
+pub(crate) async fn discard_granted(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    request_id: &str,
+    settlement_json: &str,
+) -> Result<(), String> {
+    let changed = db.execute(
+        "UPDATE run_batch_detached SET state='parked',holds_branch=0,waiting_on='waiting to be placed',settlement_json=json_set(?2,'$.cancelled',json(COALESCE(json_extract(settlement_json,'$.cancelled'),json_extract(?2,'$.cancelled'),'null')),'$.late_cancel',COALESCE(json_extract(settlement_json,'$.late_cancel'),json_extract(?2,'$.late_cancel'))) WHERE request_id=?1 AND state='running' AND published_ms IS NULL",
+        (request_id.to_owned(), settlement_json.to_owned()),
+    ).await.map_err(|error| format!("Could not withdraw durable grant: {error}"))?;
+    if changed > 0 {
+        if let Some(batch) = load(db, request_id).await? {
+            if batch.commits {
+                crate::orchestrator::base_advance::on_branch_hold_released(orch, &batch.job_id);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A parked batch has been submitted to the fleet. Its state changes without
 /// changing commit authority's hold. `false` when the row was not parked.
 pub(crate) async fn mark_admitted(
@@ -2003,7 +2044,7 @@ async fn finish(
     request_id: &str,
     finish: Finish<'_>,
     notify: bool,
-) -> Result<Option<DetachedBatch>, String> {
+) -> Result<Option<(DetachedBatch, bool)>, String> {
     let parked = matches!(finish, Finish::Parked { .. });
     let (state, verdict, output, commit, evidence) = match finish {
         Finish::Settled {
@@ -2047,6 +2088,18 @@ async fn finish(
             evidence.clone(),
         );
         Box::pin(async move {
+            // Terminal rows correctly derive no current hold. Remember the
+            // authority this transition discharges inside the same transaction,
+            // so its release is neither lost nor emitted for an ungranted row.
+            let mut before = c.query(
+                &format!("SELECT {SELECT_COLUMNS} FROM run_batch_detached WHERE request_id=?1"),
+                params![id.clone()],
+            ).await?;
+            let held_branch = match before.next().await? {
+                Some(row) => from_row(&row)?.holds_branch,
+                None => return Ok(None),
+            };
+            drop(before);
             let now = chrono::Utc::now().timestamp_millis();
             let changed = c
                 .execute(
@@ -2078,7 +2131,7 @@ async fn finish(
                 .await?;
                 batch.notified_ms = Some(now);
             }
-            Ok(Some(batch))
+            Ok(Some((batch, held_branch)))
         })
     })
     .await
@@ -2100,11 +2153,13 @@ async fn end(
     how: Finish<'_>,
     notify: bool,
 ) -> Result<Option<DetachedBatch>, String> {
-    let ended = finish(db, request_id, how, notify).await?;
-    if let Some(batch) = ended.as_ref().filter(|batch| batch.holds_branch) {
+    let Some((batch, held_branch)) = finish(db, request_id, how, notify).await? else {
+        return Ok(None);
+    };
+    if held_branch {
         crate::orchestrator::base_advance::on_branch_hold_released(orch, &batch.job_id);
     }
-    Ok(ended)
+    Ok(Some(batch))
 }
 
 /// Settle a running batch as lost, naming the evidence that it can no longer
@@ -2563,6 +2618,42 @@ mod tests {
                 .await
                 .unwrap();
         }
+        // A binder may have snapshotted the settlement before either cancel
+        // note landed. Both its atomic replacement and a withdrawn grant's
+        // restoration must retain the independently recorded provenance.
+        let stale = serde_json::to_string(&row.settlement).unwrap();
+        note_on_settlement(
+            db,
+            "cancel-attribution",
+            SettlementNote::LateCancel("first late cancel".into()),
+        )
+        .await
+        .unwrap();
+        assert!(bind_granted(db, "cancel-attribution", true, &stale)
+            .await
+            .unwrap());
+        let bound = load(db, "cancel-attribution").await.unwrap().unwrap();
+        assert_eq!(
+            bound.settlement.as_ref().unwrap().cancelled.as_ref(),
+            Some(&first)
+        );
+        assert_eq!(
+            bound.settlement.as_ref().unwrap().late_cancel.as_deref(),
+            Some("first late cancel")
+        );
+        discard_granted(&orch, db, "cancel-attribution", &stale)
+            .await
+            .unwrap();
+        let restored = load(db, "cancel-attribution").await.unwrap().unwrap();
+        assert_eq!(restored.state, DetachedState::Parked);
+        assert_eq!(
+            restored.settlement.as_ref().unwrap().cancelled.as_ref(),
+            Some(&first)
+        );
+        assert_eq!(
+            restored.settlement.as_ref().unwrap().late_cancel.as_deref(),
+            Some("first late cancel")
+        );
         let bare: Vec<Option<String>> = db
             .query_all(
                 "SELECT settlement_json FROM run_batch_detached WHERE request_id='captured'",
@@ -2635,7 +2726,7 @@ mod tests {
         // The row may have been inserted before comparison, or only after
         // settlement completed and the call's transport closed.
         record_snapshot(db, "req-1", &attribution).await.unwrap();
-        let settled = finish(
+        let (settled, _) = finish(
             db,
             "req-1",
             Finish::Settled {
@@ -2811,7 +2902,52 @@ mod tests {
                 let mut held = running(request);
                 held.commits = true;
                 insert(db, &held).await.unwrap();
+                assert!(load(db, request).await.unwrap().unwrap().holds_branch);
             }
+            let mut published = running("req-published");
+            published.commits = true;
+            insert(db, &published).await.unwrap();
+            db.execute(
+                "UPDATE run_batch_detached SET published_ms=1 WHERE request_id='req-published'",
+                (),
+            )
+            .await
+            .unwrap();
+            let (terminal, released) = finish(
+                db,
+                "req-published",
+                Finish::Lost {
+                    evidence: "gone after publication",
+                },
+                false,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(!released, "publication already discharged the branch hold");
+            assert!(!terminal.holds_branch);
+            assert!(finish(
+                db,
+                "req-published",
+                Finish::Lost {
+                    evidence: "repeated report"
+                },
+                false,
+            )
+            .await
+            .unwrap()
+            .is_none());
+            let mut queued = running("req-ungranted");
+            queued.commits = true;
+            queued.state = DetachedState::Parked;
+            insert(db, &queued).await.unwrap();
+            assert!(
+                !load(db, "req-ungranted")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .holds_branch
+            );
             let pending = || async {
                 crate::orchestrator::conflict_session::list_pending_replay_requests(db)
                     .await
@@ -2837,6 +2973,8 @@ mod tests {
                         .unwrap()
                         .is_some());
                     }
+                    let request = if settled { "req-settled" } else { "req-lost" };
+                    assert!(!load(db, request).await.unwrap().unwrap().holds_branch);
                 }
             };
 
@@ -3107,10 +3245,11 @@ mod tests {
     }
     /// The ending functions, enumerated from the source: a detached row leaves
     /// `parked` or `running` in exactly one production statement, inside
-    /// [`finish`]; the only other state write is [`mark_admitted`] moving a
-    /// parked row to `running`, which ends nothing;
+    /// [`finish`]. Grant binding and legacy admission move rows to `running`;
+    /// withdrawing an unsent grant restores `parked` without ending the batch;
     /// `finish` is called only by [`end`]; the branch-hold release is called
-    /// only by `end` and by [`release_published`], which ends the hold of a
+    /// by `end`, by withdrawal of an unsent grant, and by [`release_published`],
+    /// which ends the hold of a
     /// batch whose commit is published without ending the batch, and only
     /// for a row it moved to published itself; and every way a batch ends
     /// reaches `end`. No other
@@ -3144,12 +3283,18 @@ mod tests {
         }
         let own = production(include_str!("detached.rs"));
         let state_write = "UPDATE run_batch_detached SET state";
-        assert_eq!(own.matches(state_write).count(), 2);
+        assert_eq!(own.matches(state_write).count(), 4);
         assert!(body(&own, "async fn finish(").contains(state_write));
         let admission = body(&own, "pub(crate) async fn mark_admitted(");
         assert!(
             admission.contains("SET state='running',") && admission.contains("AND state='parked'"),
-            "the one state write outside `finish` only admits a parked row"
+            "legacy admission only admits a parked row"
+        );
+        let binding = body(&own, "pub(crate) async fn bind_granted(");
+        assert!(binding.contains("SET state='running',") && binding.contains("settlement_json="));
+        let rollback = body(&own, "pub(crate) async fn discard_granted(");
+        assert!(
+            rollback.contains("SET state='parked',") && rollback.contains("AND state='running'")
         );
         let release = "base_advance::on_branch_hold_released";
         assert!(body(&own, "async fn end(").contains(release));
@@ -3160,8 +3305,8 @@ mod tests {
         );
         assert_eq!(
             own.matches(&format!("{release}(")).count(),
-            2,
-            "only `end` and `release_published` release a detached batch's hold"
+            3,
+            "only ending, publication, and withdrawal release a detached batch's hold"
         );
         // The definition and the one call, in `end`.
         assert_eq!(

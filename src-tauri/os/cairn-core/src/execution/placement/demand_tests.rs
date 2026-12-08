@@ -683,15 +683,39 @@ async fn a_tier_change_requests_reinsertion_and_placement_stays_in_its_band() {
         .projection
         .entries
         .iter()
-        .map(|e| (e.execution_id.as_str(), e.tier))
+        .map(|e| (e.execution_id.as_str(), e.tier.clone()))
         .collect();
     assert_eq!(
         tiers,
         [
-            ("s", FactTier(0)),
-            ("a1", FactTier(1)),
-            ("a3", FactTier(1)),
-            ("a2", FactTier(0))
+            (
+                "s",
+                FactTier {
+                    demand: 0,
+                    support: Default::default()
+                }
+            ),
+            (
+                "a1",
+                FactTier {
+                    demand: 1,
+                    support: Default::default()
+                }
+            ),
+            (
+                "a3",
+                FactTier {
+                    demand: 1,
+                    support: Default::default()
+                }
+            ),
+            (
+                "a2",
+                FactTier {
+                    demand: 0,
+                    support: Default::default()
+                }
+            )
         ]
     );
     let band = |tier| -> Vec<&str> {
@@ -702,12 +726,37 @@ async fn a_tier_change_requests_reinsertion_and_placement_stays_in_its_band() {
             .map(|at| snapshot.projection.entries[at].execution_id.as_str())
             .collect()
     };
-    assert_eq!(band(FactTier(1)), ["a1", "a3"]);
-    assert_eq!(band(FactTier(0)), ["a2"]);
-    assert_eq!(snapshot.projection.lease_tier(Some("a3")), FactTier(1));
+    assert_eq!(
+        band(FactTier {
+            demand: 1,
+            support: Default::default()
+        }),
+        ["a1", "a3"]
+    );
+    assert_eq!(
+        band(FactTier {
+            demand: 0,
+            support: Default::default()
+        }),
+        ["a2"]
+    );
+    assert_eq!(
+        snapshot.projection.lease_tier(Some("a3")),
+        FactTier {
+            demand: 1,
+            support: Default::default()
+        }
+    );
     assert!(snapshot
         .projection
-        .permute(&owner, FactTier(1), &["a2".into(), "a1".into()])
+        .permute(
+            &owner,
+            FactTier {
+                demand: 1,
+                support: Default::default()
+            },
+            &["a2".into(), "a1".into()]
+        )
         .is_err());
 }
 
@@ -743,6 +792,8 @@ async fn a_waiter_in_another_database_counts() {
         rank: 1,
         parked: false,
         demand: 0,
+        support: Default::default(),
+        endorsed_by: Vec::new(),
     }];
     let mut fact = queue::testing::fact("i-x", Some("p-ta"), false, 1);
     fact.project_id = "p".into();
@@ -939,4 +990,302 @@ async fn the_backfill_covers_every_issue_naming_gate() {
             .unwrap();
         assert_eq!(written, backfilled, "{predicate}");
     }
+}
+
+async fn endorse_fixture(db: &LocalDb, issue: &str, thread: &str) {
+    db.execute(
+        "INSERT INTO issue_endorsements(issue_id,principal_key,since) VALUES(?1,?2,1)",
+        params![issue, format!("thread:p-{thread}")],
+    )
+    .await
+    .unwrap();
+}
+
+/// Statements copied from cairn/8507/1/builder/artifact's Measurement query.
+/// Keep these as measurements over the production receipts, not an imitation
+/// of their predicates in Rust.
+const DEMAND_MEASUREMENTS: &[(&str, usize)] = &[
+    ("SELECT COUNT(*) receipts, COUNT(DISTINCT execution_id) entries FROM queue_placements
+ WHERE scorer='demand' AND created_at >= :merge AND json_extract(payload,'$.to_rank') < json_extract(payload,'$.from_rank')", 2),
+    ("SELECT json_extract(p.payload,'$.seated') already_seated, json_extract(p.payload,'$.seated_after') seated_after, COUNT(*)
+  FROM queue_placements p
+ WHERE p.scorer='demand' AND p.created_at >= :merge AND json_extract(p.payload,'$.count') > 0
+   AND p.sequence = (SELECT MIN(f.sequence) FROM queue_placements f WHERE f.scorer='demand' AND f.execution_id=p.execution_id
+                     AND f.membership_id=p.membership_id AND json_extract(f.payload,'$.count') > 0) GROUP BY 1,2", 3),
+    ("SELECT max_count, COUNT(*) entries FROM (SELECT MAX(json_extract(payload,'$.count')) max_count FROM queue_placements
+ WHERE scorer='demand' AND created_at >= :merge GROUP BY execution_id, membership_id) GROUP BY 1", 2),
+    ("SELECT COUNT(DISTINCT o.id) FROM queue_overrides o JOIN queue_placements p ON p.execution_id=o.execution_id AND p.membership_id=o.membership_id
+ WHERE p.scorer='demand' AND o.operation='move' AND o.created_at > p.created_at AND p.created_at >= :merge", 1),
+    ("SELECT COUNT(*) FROM queue_placements WHERE scorer='demand' AND created_at >= :merge
+   AND json_extract(payload,'$.from_count') > 0 AND json_extract(payload,'$.count')=0
+   AND json_extract(payload,'$.seated_after')=0", 1),
+    ("SELECT COUNT(*) receipts, COUNT(DISTINCT execution_id) entries FROM queue_placements
+ WHERE scorer='demand' AND created_at >= :merge AND json_extract(payload,'$.from_count') = json_extract(payload,'$.count')
+   AND json_extract(payload,'$.to_rank') > json_extract(payload,'$.from_rank')", 2),
+    ("WITH RECURSIVE g AS (SELECT eg.created_at c, eg.satisfied_at s, e.issue_id wi, i.id bi FROM execution_gates eg JOIN executions e ON e.id=eg.execution_id
+  JOIN projects p ON eg.waits_on_issue LIKE 'cairn://p/'||lower(p.key)||'/%'
+  JOIN issues i ON i.project_id=p.id AND 'cairn://p/'||lower(p.key)||'/'||i.number = eg.waits_on_issue
+  WHERE eg.satisfied_at IS NOT NULL AND eg.created_at BETWEEN :merge-14*86400 AND :merge+14*86400),
+ up(start,parent,thread,depth) AS (SELECT id,parent_issue_id,parent_thread_id,0 FROM issues WHERE id IN (SELECT wi FROM g UNION SELECT bi FROM g)
+  UNION ALL SELECT up.start,x.parent_issue_id,x.parent_thread_id,up.depth+1 FROM up JOIN issues x ON x.id=up.parent WHERE up.thread IS NULL AND up.depth<16),
+ rt AS (SELECT start,thread FROM up WHERE thread IS NOT NULL)
+SELECT CASE WHEN g.c < :merge THEN 'before' ELSE 'after' END win, COUNT(*) edges, AVG((g.s-g.c)/60.0) mean_min, MAX((g.s-g.c)/60) max_min
+  FROM g JOIN rt w ON w.start=g.wi LEFT JOIN rt b ON b.start=g.bi WHERE b.thread IS NULL OR w.thread<>b.thread GROUP BY 1", 4),
+];
+
+async fn measure_demand(db: &LocalDb) -> Vec<Vec<Vec<String>>> {
+    let mut out = Vec::new();
+    for &(sql, columns) in DEMAND_MEASUREMENTS {
+        let rows = db
+            .query_all(sql, params![100_i64], move |row| {
+                (0..columns)
+                    .map(|i| Ok(format!("{:?}", row.get_value(i)?)))
+                    .collect::<crate::storage::DbResult<Vec<_>>>()
+            })
+            .await
+            .unwrap();
+        out.push(rows);
+    }
+    out
+}
+
+async fn measurement_fixture(endorsed: bool) -> Vec<Vec<Vec<String>>> {
+    // update_settings spawns a settle with its own services clone. Configure the
+    // cap directly so every pass uses the measurement clock installed below.
+    let mut orch = crate::orchestrator::models::testing::bare_orchestrator().await;
+    orch.store_settings_unchecked_for_test(crate::models::UpdateSettings {
+        max_concurrent_executions: Some(1),
+        ..Default::default()
+    });
+    seed_project(&orch.db.local, "p").await;
+    // The measurement starts at 100; the default test clock is zero.
+    let mut clock = crate::services::testing::MockClock::new();
+    clock.expect_now().return_const(200_i64);
+    clock.expect_now_u64().return_const(200_u64);
+    Arc::make_mut(&mut orch.services).clock = Arc::new(clock);
+    let db = orch.db.local.clone();
+    for (n, id) in ["s", "a", "d", "b", "e"].into_iter().enumerate() {
+        entry(&db, n + 1, id, Some("ta")).await;
+    }
+    settle(&orch).await;
+    held(&db, 10, "w", Some("tb"), None, vec![on(3)]).await;
+    if endorsed {
+        endorse_fixture(&db, "i-d", "tc").await;
+        endorse_fixture(&db, "i-e", "tc").await;
+    }
+    settle(&orch).await;
+    assert_eq!(
+        listed(&db).await,
+        if endorsed {
+            vec!["s", "d", "e", "a", "b"]
+        } else {
+            vec!["s", "d", "a", "b", "e"]
+        }
+    );
+    if endorsed {
+        let evidence = db.query_all(
+            "SELECT execution_id,scorer,payload FROM queue_placements WHERE scorer IN ('demand','endorsement') ORDER BY execution_id,scorer",
+            (), |row| Ok((row.text(0)?, row.text(1)?, serde_json::from_str::<serde_json::Value>(&row.text(2)?).unwrap()))
+        ).await.unwrap();
+        let keys: Vec<_> = evidence
+            .iter()
+            .map(|(id, scorer, _)| (id.as_str(), scorer.as_str()))
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                ("a", "demand"),
+                ("b", "endorsement"),
+                ("d", "demand"),
+                ("d", "endorsement"),
+                ("e", "endorsement")
+            ]
+        );
+        let b = &evidence
+            .iter()
+            .find(|(id, scorer, _)| id == "b" && scorer == "endorsement")
+            .unwrap()
+            .2;
+        assert_eq!(b["from_support"], b["support"]);
+        assert_eq!(b["support"], "0/1");
+        let d = &evidence
+            .iter()
+            .find(|(id, scorer, _)| id == "d" && scorer == "endorsement")
+            .unwrap()
+            .2;
+        assert_eq!(
+            d["threads"],
+            serde_json::json!([{"id":"p-tc","share":"1/2"}])
+        );
+        assert_eq!(d["support"], "1/2");
+        let demand = &evidence
+            .iter()
+            .find(|(id, scorer, _)| id == "d" && scorer == "demand")
+            .unwrap()
+            .2;
+        assert_eq!(
+            demand
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            [
+                "count",
+                "edges",
+                "from_count",
+                "from_rank",
+                "seated",
+                "seated_after",
+                "threads",
+                "to_rank"
+            ]
+        );
+        let rows = queue::stored_rows(&db).await.unwrap();
+        assert_eq!(
+            rows.iter()
+                .find(|r| r.execution_id == "e")
+                .unwrap()
+                .support
+                .to_string(),
+            "1/2"
+        );
+        assert_eq!(
+            rows.iter()
+                .find(|r| r.execution_id == "e")
+                .unwrap()
+                .endorsed_by,
+            ["p-tc"]
+        );
+        let filing = queue::filing_snapshot(&orch, "e").await.unwrap().1.unwrap();
+        assert!(!filing.id.starts_with("endorsement:") && !filing.id.starts_with("demand:"));
+        let owner = Owner {
+            project_id: "p".into(),
+            thread_id: Some("p-ta".into()),
+        };
+        let notes = db.query_opt_text(
+            "SELECT json_extract(payload,'$.queue_notes') FROM queue_placement_jobs WHERE id=?1",
+            params![format!("rescore:{}",owner.key())],
+        ).await.unwrap().unwrap();
+        let notes: Vec<String> = serde_json::from_str(&notes).unwrap();
+        assert!(
+            notes.contains(&"p/5: endorsed by gamma".into()),
+            "{notes:?}"
+        );
+        assert_eq!(
+            db.query_opt_i64("SELECT COUNT(*) FROM queued_messages", ())
+                .await
+                .unwrap(),
+            Some(0)
+        );
+    }
+    // A hand act is audited after the demand placement; the real tier goes
+    // into both sides of its protection evidence.
+    queue::move_to(&orch, "d", 2).await.unwrap();
+    db.execute(
+        "UPDATE queue_overrides SET created_at=(SELECT MAX(created_at)+1 FROM queue_placements)",
+        (),
+    )
+    .await
+    .unwrap();
+    if endorsed {
+        let fact = db.query_opt_text("SELECT json_extract(after_json,'$.fact') FROM queue_overrides WHERE execution_id='d'", ()).await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&fact).unwrap(),
+            serde_json::json!({"demand":1,"support":"1/2"})
+        );
+    }
+    write(
+        &db,
+        "UPDATE execution_gates SET satisfied_at=350,created_at=150 WHERE execution_id='w'",
+    )
+    .await;
+    settle(&orch).await;
+    let values = measure_demand(&db).await;
+    assert!(values.iter().all(|rows| !rows.is_empty()), "{values:?}");
+    values
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn endorsement_receipts_preserve_every_8507_measurement() {
+    let baseline = measurement_fixture(false).await;
+    let endorsed = measurement_fixture(true).await;
+    assert_eq!(
+        baseline[0],
+        [vec!["Integer(1)".to_string(), "Integer(1)".to_string()]]
+    );
+    assert_eq!(baseline[3], [vec!["Integer(1)".to_string()]]);
+    assert_eq!(baseline[4], [vec!["Integer(1)".to_string()]]);
+    assert_eq!(
+        baseline[5],
+        [vec!["Integer(1)".to_string(), "Integer(1)".to_string()]]
+    );
+    assert_eq!(endorsed, baseline);
+    println!("8507 measurements, baseline = mixed endorsement: {baseline:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn support_tier_change_reinserts_only_into_equal_support_bands() {
+    // Build without host workers and set the cap without update_settings's
+    // spawned settle. No sweep or run_job is started in this fixture, so the
+    // reinsertion obligations stay observable without racing a value scorer.
+    let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
+    orch.store_settings_unchecked_for_test(crate::models::UpdateSettings {
+        max_concurrent_executions: Some(1),
+        ..Default::default()
+    });
+    seed_project(&orch.db.local, "p").await;
+    let db = orch.db.local.clone();
+    entry(&db, 1, "s", Some("ta")).await;
+    for (n, id) in [(2, "a1"), (3, "a2"), (4, "a3")] {
+        entry(&db, n, id, None).await;
+    }
+    settle(&orch).await;
+    endorse_fixture(&db, "i-a1", "tc").await;
+    settle(&orch).await;
+    endorse_fixture(&db, "i-a3", "td").await;
+    settle(&orch).await;
+    assert_eq!(listed(&db).await, ["s", "a1", "a3", "a2"]);
+    assert_eq!(db.query_opt_text(
+        "SELECT json_extract(payload,'$.cause') FROM queue_placement_jobs WHERE kind='insertion' AND execution_id='a3'", ()
+    ).await.unwrap().as_deref(), Some("endorsement"));
+    let owner = Owner {
+        project_id: "p".into(),
+        thread_id: None,
+    };
+    let snapshot = queue::placement_snapshot(&orch, &owner).await.unwrap();
+    let tier = FactTier {
+        demand: 0,
+        support: "1/1".parse().unwrap(),
+    };
+    assert_eq!(
+        snapshot
+            .projection
+            .movable_positions(&owner, tier.clone())
+            .len(),
+        2
+    );
+    assert!(snapshot
+        .projection
+        .permute(&owner, tier, &["a2".into(), "a1".into()])
+        .is_err());
+    let entries = snapshot
+        .projection
+        .permute_bands(&owner, &["a2".into(), "a3".into(), "a1".into()])
+        .unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .map(|e| e.execution_id.as_str())
+            .collect::<Vec<_>>(),
+        ["s", "a3", "a1", "a2"]
+    );
+    // Withdrawal leaves a3 at the head of its new support band.
+    write(
+        &db,
+        "UPDATE issue_endorsements SET ended_at=2,ended_by='withdrawn' WHERE issue_id='i-a3'",
+    )
+    .await;
+    settle(&orch).await;
+    assert_eq!(listed(&db).await, ["s", "a1", "a3", "a2"]);
 }

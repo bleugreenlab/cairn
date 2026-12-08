@@ -484,6 +484,7 @@ struct DetachedRow {
     notified_ms: Option<i64>,
     waiting_on: Option<String>,
     holds_branch: bool,
+    granted_ms: Option<i64>,
     published_ms: Option<i64>,
     output: Option<String>,
     commit: String,
@@ -495,6 +496,10 @@ impl From<detached::DetachedBatch> for DetachedRow {
     fn from(row: detached::DetachedBatch) -> Self {
         Self {
             holds_branch: row.holds_branch,
+            granted_ms: row
+                .settlement
+                .as_ref()
+                .and_then(|settlement| settlement.granted_ms),
             published_ms: row.published_ms,
             commit: detached::commit_phrase(&row),
             snapshot: detached::snapshot_phrase(&row),
@@ -1658,6 +1663,33 @@ fn cores(value: Option<f64>) -> String {
     )
 }
 
+fn batch_commit_sentence(
+    commits: bool,
+    state: &str,
+    published_ms: Option<i64>,
+    granted_ms: Option<i64>,
+) -> String {
+    if !commits {
+        "- Commits: none; it has no commit_msg, so it cannot commit and does not hold the branch."
+            .to_string()
+    } else if let Some(published) = published_ms {
+        format!(
+            "- Commits: its commit barrier finished at {}, so it has nothing left to publish and holds no branch. Its call is waiting for the write checks its commit fired.",
+            clock(published)
+        )
+    } else if state == "parked" {
+        "- Commits: it carries a commit_msg. It holds no branch until a machine is granted it, and then it runs on the branch head as of that moment.".to_string()
+    } else if state == "running" {
+        format!(
+            "- Commits: it carries a commit_msg and holds its branch from its grant at {} until its commit is published.",
+            clock_of(granted_ms)
+        )
+    } else {
+        "- Commits: it carried a commit_msg, but this batch has ended and holds no branch."
+            .to_string()
+    }
+}
+
 fn render(lifecycle: &RequestLifecycle) -> String {
     let mut lines = vec![
         format!("# Request `{}`", lifecycle.request_id),
@@ -1901,16 +1933,12 @@ fn render(lifecycle: &RequestLifecycle) -> String {
         });
         match row.state.as_str() {
             "parked" | "running" => {
-                if !row.commits {
-                    lines.push("- Commits: none; it has no commit_msg, so it cannot commit and does not hold the branch.".to_string());
-                } else if let Some(published) = row.published_ms {
-                    lines.push(format!(
-                        "- Commits: its commit barrier finished at {}, so it has nothing left to publish and holds no branch. Its call is waiting for the write checks its commit fired.",
-                        clock(published)
-                    ));
-                } else if row.holds_branch {
-                    lines.push("- Commits: it carries a commit_msg and holds its captured base until its commit is published, including while queued.".to_string());
-                }
+                lines.push(batch_commit_sentence(
+                    row.commits,
+                    &row.state,
+                    row.published_ms,
+                    row.granted_ms,
+                ));
                 lines.push(if inline {
                     "- Its result returns on the call while it remains connected. Do not re-run it."
                         .to_string()
@@ -2074,3 +2102,31 @@ fn disambiguation(
 #[cfg(test)]
 #[path = "request_lifecycle_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod grant_text_tests {
+    use super::*;
+
+    #[test]
+    fn commit_sentences_distinguish_queued_granted_and_published() {
+        let parked = batch_commit_sentence(true, "parked", None, None);
+        assert!(parked.contains("holds no branch until a machine is granted it"));
+        assert!(parked.contains("branch head as of that moment"));
+        let running = batch_commit_sentence(true, "running", None, Some(2_000));
+        assert!(running.contains("from its grant at 1970-01-01 00:00:02Z"));
+        assert!(!running.contains("including while queued"));
+        let legacy = batch_commit_sentence(true, "running", None, None);
+        assert!(legacy.contains("an unrecorded time"));
+        let published = batch_commit_sentence(true, "running", Some(3_000), Some(2_000));
+        assert!(published.contains("finished at 1970-01-01 00:00:03Z"));
+        assert!(published.contains("holds no branch"));
+        for state in ["settled", "lost"] {
+            assert!(batch_commit_sentence(true, state, None, Some(2_000))
+                .contains("has ended and holds no branch"));
+        }
+        for state in ["parked", "running"] {
+            let commitless = batch_commit_sentence(false, state, None, None);
+            assert!(commitless.contains("cannot commit and does not hold the branch"));
+        }
+    }
+}

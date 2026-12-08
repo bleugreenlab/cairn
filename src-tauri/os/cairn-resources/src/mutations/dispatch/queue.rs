@@ -955,7 +955,12 @@ mod runtime_tests {
                 .find(|row| row.item.execution_id == "b")
                 .unwrap();
             assert_eq!(b.placement_reason, None);
-            assert!(crate::queue::render(&view).contains(a.placement_reason.as_ref().unwrap()));
+            let rendered = crate::queue::render(&view);
+            assert_eq!(rendered.contains("ranking pending"), state != "completed");
+            assert_eq!(
+                rendered.contains("Ranked by pairwise v1"),
+                state == "completed"
+            );
         }
         db.execute_script(
             "UPDATE queue_placement_jobs SET state='pending',membership_id='old-membership'

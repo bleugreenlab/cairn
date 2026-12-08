@@ -49,12 +49,14 @@
 //! and acts. The same pass runs at startup and on the gate sweep's cadence, so
 //! a restart reproduces the seats from the stored list alone.
 //!
-//! A settle pass also derives demand ([`demand`]): each entry records how many
-//! distinct other threads have held work waiting on its issue, and the waiting
-//! entries it is free to reorder go by that count, most first, before the pass
-//! decides. Seats, parks and pins never move for it.
+//! A settle pass also derives demand and exact endorsement support ([`demand`]).
+//! Each entry records both facts, and movable waiting entries go by descending
+//! (demand, support) before the pass decides. Seats, parks and pins never move for it.
 
 pub mod demand;
+
+/// Derived facts are not value-placement reasons.
+pub const FACT_SCORERS: [&str; 2] = ["demand", "endorsement"];
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
@@ -90,6 +92,8 @@ pub struct StoredRow {
     /// Distinct other threads whose held work waits on this entry's issue, as
     /// the last settle derived it: its fact tier.
     pub demand: u32,
+    pub support: super::placement::endorsement::Support,
+    pub endorsed_by: Vec<String>,
 }
 
 /// What the owning database says about one execution on this runner.
@@ -272,6 +276,8 @@ pub fn plan_membership(
             rank: 0,
             parked: false,
             demand: 0,
+            support: Default::default(),
+            endorsed_by: Vec::new(),
         };
         match kept
             .iter()
@@ -415,7 +421,7 @@ pub fn cap(orch: &Orchestrator) -> usize {
 // ---------------------------------------------------------------------------
 
 const STORED_ROWS_SQL: &str =
-    "SELECT execution_id, issue_id, rank, parked_at IS NOT NULL, project_id, owner_key, membership_id, demand FROM run_queue ORDER BY rank, execution_id";
+    "SELECT execution_id, issue_id, rank, parked_at IS NOT NULL, project_id, owner_key, membership_id, demand, support, endorsed_by FROM run_queue ORDER BY rank, execution_id";
 
 /// The live executions on this runner (`?1`) in one database that `$source`
 /// names: each one's issue, its thread, and whether it is runnable now. A held
@@ -522,6 +528,8 @@ async fn stored_state_conn(
             rank: row.i64(2)?,
             parked: row.i64(3)? != 0,
             demand: u32::try_from(row.i64(7)?).unwrap_or(0),
+            support: row.text(8)?.parse().unwrap_or_default(),
+            endorsed_by: serde_json::from_str(&row.text(9)?).unwrap_or_default(),
         });
     }
     Ok((out, memberships))
@@ -605,15 +613,17 @@ pub(super) async fn write_rows_conn(
         if previous.get(&row.execution_id) == Some(row) {
             continue;
         }
-        // A demand change bumps the version like a move: it changes the
+        // A fact change bumps the version like a move: it changes the
         // entry's tier, so an in-flight placement must retry.
         conn.execute(
-            "INSERT INTO run_queue(execution_id, issue_id, rank, parked_at, added_at, demand)
-                     VALUES (?1, ?2, ?3, CASE WHEN ?4 THEN ?5 END, ?5, ?6)
+            "INSERT INTO run_queue(execution_id, issue_id, rank, parked_at, added_at, demand, support, endorsed_by)
+                     VALUES (?1, ?2, ?3, CASE WHEN ?4 THEN ?5 END, ?5, ?6, ?7, ?8)
                      ON CONFLICT(execution_id) DO UPDATE SET
-                       version = run_queue.version + CASE WHEN run_queue.rank<>excluded.rank OR (run_queue.parked_at IS NULL)<> (?4=0) OR run_queue.demand<>excluded.demand THEN 1 ELSE 0 END,
+                       version = run_queue.version + CASE WHEN run_queue.rank<>excluded.rank OR (run_queue.parked_at IS NULL)<> (?4=0) OR run_queue.demand<>excluded.demand OR run_queue.support<>excluded.support OR run_queue.endorsed_by<>excluded.endorsed_by THEN 1 ELSE 0 END,
                        rank = excluded.rank,
                        demand = excluded.demand,
+                       support = excluded.support,
+                       endorsed_by = excluded.endorsed_by,
                        parked_at = CASE WHEN ?4 THEN COALESCE(run_queue.parked_at, ?5) END",
             params![
                 row.execution_id.as_str(),
@@ -621,7 +631,9 @@ pub(super) async fn write_rows_conn(
                 row.rank,
                 i64::from(row.parked),
                 now,
-                i64::from(row.demand)
+                i64::from(row.demand),
+                if row.support == Default::default() { String::new() } else { row.support.to_string() },
+                serde_json::to_string(&row.endorsed_by).expect("thread ids serialize")
             ],
         )
         .await?;
@@ -1327,7 +1339,10 @@ async fn placement_snapshot_locked(
             execution_id: row.execution_id.clone(),
             membership_id: membership_id.clone(),
             owner: entry_owner,
-            tier: FactTier(i32::try_from(row.demand).unwrap_or(i32::MAX)),
+            tier: FactTier {
+                demand: row.demand,
+                support: row.support.clone(),
+            },
             known: fact.is_some(),
             seated: state.runs(&row.execution_id),
             parked: row.parked,
@@ -1610,8 +1625,8 @@ pub async fn filing_snapshot(
         .query_opt(
             "SELECT p.id,p.membership_id,p.status,p.reason FROM queue_placements p
          WHERE p.execution_id=?1 AND p.membership_id=(SELECT membership_id FROM run_queue WHERE execution_id=?1)
-         AND p.scorer<>'demand' ORDER BY p.sequence DESC LIMIT 1",
-            params![execution_id],
+         AND p.scorer NOT IN (?2, ?3) ORDER BY p.sequence DESC LIMIT 1",
+            params![execution_id, FACT_SCORERS[0], FACT_SCORERS[1]],
             |r| {
                 Ok(FilingPlacement {
                     id: r.text(0)?,

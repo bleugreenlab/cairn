@@ -4,10 +4,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
 /// A fact that orders entries above value, without teaching the value scorer
-/// to infer facts from prose: an entry's derived demand (the distinct other
-/// threads waiting on it). Pairwise placement permutes only within one tier.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct FactTier(pub i32);
+/// to infer facts from prose: derived demand first, then exact endorsement
+/// support. Pairwise placement permutes only within an equal (demand, support) tier.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct FactTier {
+    pub demand: u32,
+    pub support: super::endorsement::Support,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Owner {
@@ -64,7 +67,7 @@ impl Projection {
                     && !e.parked
                     && !e.pinned
                     && &e.owner == owner
-                    && tier.is_none_or(|tier| e.tier == tier)
+                    && tier.as_ref().is_none_or(|tier| &e.tier == tier)
             })
             .map(|(at, _)| at)
             .collect()
@@ -88,7 +91,10 @@ impl Projection {
             .map(|&at| (self.entries[at].execution_id.as_str(), &self.entries[at]))
             .collect();
         let mut result = self.entries.clone();
-        let tiers: HashSet<FactTier> = positions.iter().map(|&at| self.entries[at].tier).collect();
+        let tiers: HashSet<FactTier> = positions
+            .iter()
+            .map(|&at| self.entries[at].tier.clone())
+            .collect();
         for tier in tiers {
             let slots = positions
                 .iter()
@@ -107,7 +113,7 @@ impl Projection {
     pub fn lease_tier(&self, subject: Option<&str>) -> FactTier {
         subject
             .and_then(|id| self.entries.iter().find(|e| e.execution_id == id))
-            .map(|e| e.tier)
+            .map(|e| e.tier.clone())
             .unwrap_or_default()
     }
 
@@ -181,10 +187,20 @@ mod tests {
         entries[3].pinned = true;
         entries[5].known = false;
         entries[6].parked = true;
-        entries[7].tier = FactTier(1);
+        entries[7].tier = FactTier {
+            demand: 1,
+            support: Default::default(),
+        };
         let p = Projection { entries, cap: 1 };
         let out = p
-            .permute(&a, FactTier(0), &["new".into(), "a1".into(), "a2".into()])
+            .permute(
+                &a,
+                FactTier {
+                    demand: 0,
+                    support: Default::default(),
+                },
+                &["new".into(), "a1".into(), "a2".into()],
+            )
             .unwrap();
         assert_eq!(
             out.iter()
@@ -196,7 +212,14 @@ mod tests {
             assert_eq!(out[at], p.entries[at]);
         }
         assert!(p
-            .permute(&a, FactTier(0), &["new".into(), "new".into(), "a2".into()])
+            .permute(
+                &a,
+                FactTier {
+                    demand: 0,
+                    support: Default::default()
+                },
+                &["new".into(), "new".into(), "a2".into()]
+            )
             .is_err());
     }
     #[test]
@@ -208,8 +231,14 @@ mod tests {
             entry("lo1", a.clone()),
             entry("lo2", a.clone()),
         ];
-        entries[0].tier = FactTier(1);
-        entries[1].tier = FactTier(1);
+        entries[0].tier = FactTier {
+            demand: 0,
+            support: "1/3".parse().unwrap(),
+        };
+        entries[1].tier = FactTier {
+            demand: 0,
+            support: "1/3".parse().unwrap(),
+        };
         let p = Projection { entries, cap: 0 };
         // Ranked as one list, interleaved across bands; each band keeps its slots.
         let out = p
@@ -225,8 +254,20 @@ mod tests {
             ["hi2", "hi1", "lo2", "lo1"]
         );
         assert!(p.permute_bands(&a, &["hi1".into(), "hi2".into()]).is_err());
-        assert_eq!(p.lease_tier(Some("hi1")), FactTier(1));
-        assert_eq!(p.lease_tier(None), FactTier(0));
+        assert_eq!(
+            p.lease_tier(Some("hi1")),
+            FactTier {
+                demand: 0,
+                support: "1/3".parse().unwrap()
+            }
+        );
+        assert_eq!(
+            p.lease_tier(None),
+            FactTier {
+                demand: 0,
+                support: Default::default()
+            }
+        );
     }
 
     #[test]
@@ -238,7 +279,16 @@ mod tests {
             entries: vec![entry("a", a.clone()), entry("b", b)],
             cap: 0,
         };
-        assert_eq!(p.movable_positions(&a, FactTier(0)), [0]);
+        assert_eq!(
+            p.movable_positions(
+                &a,
+                FactTier {
+                    demand: 0,
+                    support: Default::default()
+                }
+            ),
+            [0]
+        );
         let mut next = p.clone();
         next.entries[0].membership_id = "rejoined".into();
         assert_ne!(p, next);

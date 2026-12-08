@@ -136,6 +136,23 @@ async fn claim_of(
         return Ok(None);
     }
     drop(rows);
+    // A pending inline wait may still carry its filing-time snapshot. The
+    // canonical row was rebound before Granted, so it owns restart publication.
+    let mut rows = c.query(
+        "SELECT job_id,created_ms,commits,settlement_json FROM run_batch_detached WHERE request_id=?1 AND state='running'",
+        params![request_id],
+    ).await?;
+    if let Some(row) = rows.next().await? {
+        return Ok(Some(Claim {
+            job_id: row.text(0)?,
+            created_ms: row.i64(1)?,
+            commits: row.i64(2)? != 0,
+            settlement: row
+                .opt_text(3)?
+                .and_then(|json| serde_json::from_str(&json).ok()),
+        }));
+    }
+    drop(rows);
     let mut rows = c
         .query(
             "SELECT job_id,condition_json,created_at FROM agent_waits INDEXED BY idx_agent_waits_pending_run_batch WHERE state = 'pending' AND kind = 'run_batch' AND json_extract(condition_json,'$.request_id')=?1 LIMIT 1",
@@ -161,24 +178,7 @@ async fn claim_of(
             settlement,
         }));
     }
-    drop(rows);
-    let mut rows = c
-        .query(
-            "SELECT job_id,created_ms,commits,settlement_json FROM run_batch_detached WHERE request_id=?1 AND state='running'",
-            params![request_id],
-        )
-        .await?;
-    let Some(row) = rows.next().await? else {
-        return Ok(None);
-    };
-    Ok(Some(Claim {
-        job_id: row.text(0)?,
-        created_ms: row.i64(1)?,
-        commits: row.i64(2)? != 0,
-        settlement: row
-            .opt_text(3)?
-            .and_then(|json| serde_json::from_str(&json).ok()),
-    }))
+    Ok(None)
 }
 
 async fn read_claim(db: &LocalDb, request_id: &str) -> Result<Option<Claim>, String> {
@@ -1407,7 +1407,15 @@ mod parked_cancel_tests {
                 created_ms: 1,
                 settled_ms: None,
                 notified_ms: None,
-                settlement: Some(PersistedSettlement::for_test(None, None, None)),
+                settlement: Some(
+                    PersistedSettlement::for_test(None, None, None).publishing_to_for_test(
+                        "p",
+                        std::path::Path::new("/repo"),
+                        std::path::Path::new("/store"),
+                        "feature",
+                        "bound-head",
+                    ),
+                ),
                 waiting_on: None,
                 late_report: None,
                 published_ms: None,
@@ -1417,6 +1425,25 @@ mod parked_cancel_tests {
         .await
         .unwrap();
         assert!(detached::live_control(id).is_none());
+        park(
+            &db,
+            "stale-inline-snapshot",
+            id,
+            PersistedSettlement::for_test(None, None, None).publishing_to_for_test(
+                "p",
+                std::path::Path::new("/repo"),
+                std::path::Path::new("/store"),
+                "feature",
+                "provisional-head",
+            ),
+        )
+        .await;
+        let claim = read_claim(&db, id).await.unwrap().unwrap();
+        assert_eq!(
+            claim.settlement.unwrap().resolution.unwrap().commit_id,
+            "bound-head",
+            "adoption must not publish against the inline wait's filing-time snapshot"
+        );
         orch.fleet
             .observe_result_upload(id, "attempt-1", Some(1_000_000));
         let report = cancel_batch(&orch, &db, id, "first", Duration::ZERO).await;

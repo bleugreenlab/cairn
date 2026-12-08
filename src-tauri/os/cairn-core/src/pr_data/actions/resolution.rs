@@ -3343,6 +3343,7 @@ mod tests {
         for path in ["local", "observed", "recovery", "close"] {
             let db = migrated_db().await;
             seed_pr_node_merge_request_for_artifact_job(&db).await;
+            crate::issues::crud::endorsement_lifecycle_tests::seed(&db, "issue-pr-node").await;
             let orch = test_orchestrator(db, MockGitClient::new());
             match path {
                 "local" => {
@@ -3380,6 +3381,12 @@ mod tests {
                 }
                 _ => unreachable!(),
             }
+            crate::issues::crud::endorsement_lifecycle_tests::assert_released(
+                &orch.db.local,
+                "issue-pr-node",
+                if path == "close" { "closed" } else { "merged" },
+            )
+            .await;
             let expected = i64::from(path != "close");
             assert_eq!(orch.db.local.query_opt_i64("SELECT count(*) FROM queue_placement_jobs WHERE kind='premise' AND id='premise:mr-pr-node'", ()).await.unwrap(), Some(expected), "{path}");
             for _ in 0..2 {

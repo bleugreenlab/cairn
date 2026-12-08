@@ -6,26 +6,21 @@ use cairn_core::internal::mcp::handlers::run::slot_publication_testing::*;
 use cairn_core::internal::mcp::handlers::run::*;
 use cairn_core::internal::mcp::types::McpCallbackRequest;
 
-/// The exclusion is read under the barrier's guard, not only at
-/// preparation: an unrelated batch that parks after the delta was prepared
-/// still holds the landing, and the sealed delta is held exactly as sealed.
+/// A committing batch's provisional record before grace holds nothing, so an
+/// actual sibling writer lands while it waits for a machine. Its grant binds
+/// the head that writer left and from then on refuses writers. The exclusion
+/// is read under the barrier's guard, not only at preparation: a batch
+/// granted after the delta was prepared still holds the landing, and the
+/// sealed delta is held exactly as sealed.
 #[tokio::test]
 #[serial_test::serial(jj)]
-async fn a_captured_committing_batch_holds_actual_writers_before_grace() {
+async fn a_committing_batch_admits_writers_until_its_grant_then_holds_them() {
     let Some(fx) = straddle(None, &[("mine.rs", "the batch's work\n")]).await else {
         eprintln!("skipping a_batch_that_parks_after_preparation: jj not resolvable");
         return;
     };
     let orch = orchestrator(&fx).await;
     seed_publisher_agent(&orch).await;
-    let prepared =
-        prepare_slot_publication(&orch, &fx.target, &fx.request, &fx.delta, "the batch", None)
-            .await
-            .expect("the delta prepares");
-    assert!(
-        prepared.coordinate.is_ok(),
-        "nothing was in flight at preparation"
-    );
     let request = McpCallbackRequest {
         answer_bound_ms: None,
         thread_id: None,
@@ -45,16 +40,17 @@ async fn a_captured_committing_batch_holds_actual_writers_before_grace() {
     );
     let control = BatchControl::new(true);
     let _live = detached::LiveBatch::claim(&control);
-    let captured = capture_current_for_batch(&orch, &request, &control, true, deadlines)
+    let captured = resolve_provisional_for_batch(&orch, &request, &control, true, deadlines)
         .await
-        .expect("capture and durable admission");
+        .expect("provisional resolution and durable record");
     assert_eq!(captured.commit_id, fx.base);
     assert!(tokio::time::Instant::now() < deadlines.grace);
     let row = detached::load(&orch.db.local, &control.request_id)
         .await
         .unwrap()
-        .expect("authority is durable before grace");
-    assert!(row.holds_branch);
+        .expect("the record is durable before grace");
+    assert_eq!(row.state, detached::DetachedState::Parked);
+    assert!(!row.holds_branch, "no machine has granted it");
     assert_eq!(
         detached::sweep_unreported(&orch).await,
         0,
@@ -63,16 +59,16 @@ async fn a_captured_committing_batch_holds_actual_writers_before_grace() {
     assert_eq!(row.reason, detached::INLINE_CAPTURE);
     assert!(row.settlement.is_none(), "preparation has not run");
     assert_eq!(
-        capture_current_for_batch(&orch, &request, &control, true, deadlines)
+        resolve_provisional_for_batch(&orch, &request, &control, true, deadlines)
             .await
             .expect("its own provisional durable record is reused")
             .commit_id,
         captured.commit_id,
     );
     let other = BatchControl::new(true);
-    let other_capture = capture_current_for_batch(&orch, &request, &other, true, deadlines)
+    let other_capture = resolve_provisional_for_batch(&orch, &request, &other, true, deadlines)
         .await
-        .expect("another committing capture moves no bookmark");
+        .expect("another provisional resolution moves no bookmark");
     assert_eq!(other_capture.commit_id, captured.commit_id);
     assert!(other.recorded_db().is_some());
     detached::settle_answered_inline(
@@ -83,18 +79,54 @@ async fn a_captured_committing_batch_holds_actual_writers_before_grace() {
         "second capture finished",
     )
     .await;
-    let mut writer = request.clone();
-    writer.tool = "write".into();
-    writer.tool_use_id = Some("writer-blocked".into());
-    writer.payload = serde_json::json!({
-        "changes":[{"target":"file:writer.txt","mode":"create","payload":{"content":"writer"}}],
-        "commit_msg":"sibling writer"
-    });
-    cairn_core::internal::mcp::handlers::write::handle_write(&orch, &writer).await;
+    let writer = |tool_use_id: &str, file: &str| {
+        let mut writer = request.clone();
+        writer.tool = "write".into();
+        writer.tool_use_id = Some(tool_use_id.into());
+        writer.payload = serde_json::json!({
+            "changes":[{"target":format!("file:{file}"),"mode":"create","payload":{"content":file}}],
+            "commit_msg":"sibling writer"
+        });
+        writer
+    };
+    cairn_core::internal::mcp::handlers::write::handle_write(
+        &orch,
+        &writer("writer-before-grant", "before-grant.txt"),
+    )
+    .await;
+    let granted_head = fx.bookmark();
+    assert_ne!(
+        granted_head, fx.base,
+        "the actual writer lands while the batch waits for its grant"
+    );
+    assert_eq!(
+        fx.blob(&granted_head, "before-grant.txt"),
+        "before-grant.txt"
+    );
+
+    let prepared =
+        prepare_slot_publication(&orch, &fx.target, &fx.request, &fx.delta, "the batch", None)
+            .await
+            .expect("the delta prepares");
+    assert!(
+        prepared.coordinate.is_ok(),
+        "nothing was in flight at preparation"
+    );
+    let mut granted_request = fx.request.clone();
+    bind_publication_batch(&orch, &fx, &request, &control, &mut granted_request).await;
+    assert_eq!(
+        granted_request.base_commit, granted_head,
+        "the grant binds the head the sibling left"
+    );
+    cairn_core::internal::mcp::handlers::write::handle_write(
+        &orch,
+        &writer("writer-after-grant", "after-grant.txt"),
+    )
+    .await;
     assert_eq!(
         fx.bookmark(),
-        fx.base,
-        "the actual writer was refused before grace"
+        granted_head,
+        "the actual writer is refused once the batch is granted"
     );
 
     let (_, landed) = delta_barrier(
@@ -116,7 +148,7 @@ async fn a_captured_committing_batch_holds_actual_writers_before_grace() {
         ),
         fx.delta.delta_commit
     );
-    assert_eq!(fx.bookmark(), fx.base, "the branch did not move");
+    assert_eq!(fx.bookmark(), granted_head, "the branch did not move");
 
     // A synchronous preparation failure still answers through the ordinary
     // call tail, retiring the authority without a notice or a turn wake.
@@ -234,18 +266,29 @@ async fn a_captured_committing_batch_holds_actual_writers_before_grace() {
         .is_empty()
     );
 
-    // The same pause after a commitless capture grants no authority.
+    // The same pause after a commitless resolution records nothing.
     let commitless = BatchControl::new(false);
-    capture_current_for_batch(&orch, &request, &commitless, true, deadlines)
+    resolve_provisional_for_batch(&orch, &request, &commitless, true, deadlines)
         .await
-        .expect("commitless capture");
+        .expect("commitless resolution");
     assert!(commitless.recorded_db().is_none());
-    writer.tool_use_id = Some("writer-after-inline".into());
-    cairn_core::internal::mcp::handlers::write::handle_write(&orch, &writer).await;
+    cairn_core::internal::mcp::handlers::write::handle_write(
+        &orch,
+        &writer("writer-after-inline", "after-inline.txt"),
+    )
+    .await;
     let head = fx.bookmark();
     assert_ne!(
-        head, fx.base,
+        head, granted_head,
         "writer succeeds after settlement with a commitless batch paused"
     );
-    assert_eq!(fx.blob(&head, "writer.txt"), "writer");
+    assert_eq!(fx.blob(&head, "after-inline.txt"), "after-inline.txt");
+}
+
+/// Queued sibling writes, live bound publication, restart adoption, and grant timeouts
+/// cross the real resource surface on one shared repository fixture.
+#[tokio::test]
+#[serial_test::serial(jj)]
+async fn a_queued_committing_batch_binds_after_sibling_write_and_recovers_its_grant_base() {
+    verify_queued_grant_binding().await;
 }

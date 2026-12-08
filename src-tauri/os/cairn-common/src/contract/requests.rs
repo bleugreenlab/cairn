@@ -51,6 +51,7 @@ pub(crate) const REQUEST_CONTRACT: ResourceContract = ResourceContract {
     name: "Operator request",
     description: "One durable request identity, addressed by its number, with requester contributions, actor facts and attempt history. A run request (fenced_command) reads first as its command, where it runs, and its latest result. Withdrawing removes only this authenticated origin's open contribution; it cannot cancel an accepted act. No resource mutation can accept, decline, set status, or write actor facts.",
     read_projections: &[
+        ProjectionSpec { key: "format", values: "json: complete request record, including exact stored documents and output; omit for text" },
         ProjectionSpec { key: "section", values: "output: a run request's stored output alone" },
         ProjectionSpec { key: "offset", values: "lines skipped" },
         ProjectionSpec { key: "limit", values: "lines shown" },

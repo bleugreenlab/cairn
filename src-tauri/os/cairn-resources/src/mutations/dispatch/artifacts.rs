@@ -411,31 +411,9 @@ pub(super) async fn dispatch(
                 // instead of editing artifact data. `confirmed` is a column,
                 // never a real artifact schema field, so treating it as
                 // reserved can't collide with a data edit.
-                // A boolean written as the string "true" or "false" can mean
-                // only that boolean.
-                let (confirmed, read_from_text) = match payload.get("confirmed") {
-                    Some(serde_json::Value::Bool(value)) => (*value, false),
-                    Some(serde_json::Value::String(text))
-                        if matches!(text.trim().to_ascii_lowercase().as_str(), "true" | "false") =>
-                    {
-                        (text.trim().eq_ignore_ascii_case("true"), true)
-                    }
-                    _ => {
-                        return Err(build_failure(
-                            index,
-                            item,
-                            "payload.confirmed is the boolean true, which confirms the artifact: payload:{confirmed:true}",
-                        ))
-                    }
-                };
-                let confirmed_note = read_from_text.then(|| {
-                    cairn_common::adjustment::Adjustment::new(
-                        "payload.confirmed",
-                        format!("the string \"{confirmed}\""),
-                        format!("the boolean {confirmed}"),
-                        "a string spelling a boolean means that boolean",
-                    )
-                });
+                let confirmed = payload.get("confirmed").and_then(|value| value.as_bool())
+                    .ok_or_else(|| build_failure(index, item,
+                        "payload.confirmed is the boolean true, which confirms the artifact: payload:{confirmed:true}"))?;
                 if !confirmed {
                     return Err(build_failure(
                         index,
@@ -478,10 +456,7 @@ pub(super) async fn dispatch(
                     )
                     .await
                     .map_err(|error| build_failure(index, item, error.to_string()))?;
-                    cairn_common::adjustment::with_summary(
-                        format!("Would confirm artifact {node_id}/{artifact_label}"),
-                        confirmed_note.as_slice(),
-                    )
+                    format!("Would confirm artifact {node_id}/{artifact_label}")
                 } else {
                     let job_id = cairn_core::internal::resource_support::node_owner::resolve_node_or_task_job_id(
                         &orch.db.local,
@@ -518,7 +493,7 @@ pub(super) async fn dispatch(
                             "Artifact {node_id}/{artifact_label} has no confirmation gate; nothing changed"
                         ),
                     };
-                    cairn_common::adjustment::with_summary(summary, confirmed_note.as_slice())
+                    summary
                 }
             } else if dry_run {
                 comments_artifacts::preview_artifact_change(

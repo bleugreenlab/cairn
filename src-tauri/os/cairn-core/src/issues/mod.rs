@@ -3,6 +3,7 @@
 pub mod comments;
 pub mod crud;
 pub mod delete;
+pub mod endorsement;
 pub mod relations;
 pub mod status;
 

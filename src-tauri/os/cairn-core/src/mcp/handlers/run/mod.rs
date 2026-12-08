@@ -14,6 +14,8 @@ mod checks;
 mod commit_barrier;
 pub mod detached;
 mod embed;
+#[cfg(any(test, feature = "test-utils"))]
+pub(crate) mod grant_timeout_tests;
 pub mod held;
 mod hygiene;
 pub mod ledger;
@@ -3659,7 +3661,7 @@ pub mod slot_publication_testing {
             Arc::new(SearchIndex::open_or_create(config_dir.join("search-index.db")).unwrap()),
         ));
         let services = Arc::new(TestServicesBuilder::new().build());
-        Orchestrator::builder(
+        let orch = Orchestrator::builder(
             db_state,
             services,
             config_dir,
@@ -3667,7 +3669,10 @@ pub mod slot_publication_testing {
         )
         .fixture_compute_budgets()
         .jj_binary_path(&fx.jj_bin)
-        .build()
+        .build();
+        crate::fleet::initialization::load_authoritative(&orch)
+            .expect("resource-backed runner loads fleet admission settings");
+        orch
     }
 
     pub fn own_delta<'a>(
@@ -3748,6 +3753,806 @@ pub mod slot_publication_testing {
             .await
             .unwrap();
     }
+
+    /// Grant `control`, a committing batch whose provisional row is recorded,
+    /// the way the fleet does once a machine takes it: the durable bind to the
+    /// branch's current head on `fx`'s `feature` bookmark, then acceptance. It
+    /// is `running` and holds its branch afterwards.
+    pub async fn bind_publication_batch(
+        orch: &Orchestrator,
+        fx: &Straddle,
+        callback: &McpCallbackRequest,
+        control: &BatchControl,
+        request: &mut CellRequest,
+    ) {
+        let mut persisted =
+            PersistedSettlement::for_test(Some("the batch"), Some(request.clone()), None)
+                .publishing_to_for_test("project", &fx.repository, fx.store(), "feature", &fx.base);
+        persisted.request = callback.clone();
+        persisted.cwd = callback.cwd.clone();
+        control.set_persisted(persisted);
+        control
+            .bind_at_grant(orch, request)
+            .await
+            .expect("grant binds");
+        control.accept_grant();
+        assert!(control.holds_branch());
+        let row = detached::load(&orch.db.local, &control.request_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(row.holds_branch);
+        assert_eq!(row.state, detached::DetachedState::Running);
+    }
+    /// A second batch routed at the same base but opened on the first batch's
+    /// unpublished commit, as an execution home that carried that commit
+    /// forward seals it: its parent is the first delta, and its own diff is
+    /// `files`.
+    pub fn absorbing_delta(
+        fx: &Straddle,
+        files: &[(&str, &str)],
+    ) -> (CellRequest, crate::fleet::MutationDelta) {
+        // Through a side index, never the working tree: jj owns the colocated
+        // checkout's HEAD here, and a checkout would fight it.
+        let path = fx.repository.as_path();
+        let index = tempfile::tempdir().unwrap();
+        let index = index.path().join("index");
+        let plumb = |args: &[&str], input: Option<&str>| -> String {
+            use std::io::Write as _;
+            let mut child = std::process::Command::new("git")
+                .args(args)
+                .env("GIT_INDEX_FILE", &index)
+                .current_dir(path)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.unwrap_or_default().as_bytes())
+                .unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success(), "git {args:?} failed");
+            String::from_utf8(output.stdout).unwrap().trim().to_string()
+        };
+        plumb(&["read-tree", &fx.delta.delta_commit], None);
+        for (name, content) in files {
+            let blob = plumb(&["hash-object", "-w", "--stdin"], Some(content));
+            plumb(
+                &[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("100644,{blob},{name}"),
+                ],
+                None,
+            );
+        }
+        let tree = plumb(&["write-tree"], None);
+        let commit = git_stdout(
+            path,
+            &[
+                "commit-tree",
+                &tree,
+                "-p",
+                &fx.delta.delta_commit,
+                "-m",
+                "the next batch",
+            ],
+        );
+        let request = CellRequest {
+            attempt_id: "attempt-next".into(),
+            request_id: "request-next".into(),
+            ..fx.request.clone()
+        };
+        let delta = crate::fleet::MutationDelta {
+            base_commit: fx.base.clone(),
+            delta_commit: commit,
+            upload_receipt: None,
+        };
+        (request, delta)
+    }
+
+    /// A queued committing batch permits sibling writes, then binds its base
+    /// and unchanged home fence at grant. Its durable record survives restart.
+    /// Once granted, its row holds its branch until its
+    /// commit lands and the origin push an open pull request requires is done.
+    /// The landing and that push both name the batch's sealed result, so a
+    /// batch never reports itself as what blocks its own publication, while an
+    /// ordinary writer is refused by it until then. Once published it holds
+    /// nothing, though its call still waits inline for its write checks.
+    pub async fn verify_queued_grant_binding() {
+        let completed_items: Vec<cairn_common::executor_protocol::ProcessBatchItemOutcome> =
+            serde_json::from_value(serde_json::json!([{
+                "header": "true", "body": "", "succeeded": true, "suspended": false,
+                "exitCode": 0, "startedAtUnixMs": 1, "finishedAtUnixMs": 2, "durationMs": 1
+            }]))
+            .unwrap();
+        let completed_output = serde_json::to_string(&completed_items).unwrap();
+        let Some(mut fx) = straddle(None, &[("mine.rs", "the batch's work\n")]).await else {
+            eprintln!("skipping a_queued_committing_batch_binds_after_sibling_write_and_recovers_its_grant_base: jj not resolvable");
+            return;
+        };
+        let orch = orchestrator(&fx).await;
+        seed_publisher_agent(&orch).await;
+        let origin = tempfile::tempdir().unwrap();
+        git(origin.path(), &["init", "-q", "--bare", "-b", "main"]);
+        git(
+            &fx.repository,
+            &["remote", "add", "origin", &origin.path().to_string_lossy()],
+        );
+        git(&fx.repository, &["push", "-q", "origin", "main"]);
+        orch.db
+            .local
+            .execute(
+                "INSERT INTO merge_requests
+                   (id, job_id, project_id, issue_id, title, source_branch, target_branch,
+                    status, github_state, opened_at, updated_at)
+                 VALUES ('mr-feature', ?1, 'project', 'issue-1', 'PR', 'feature', 'main',
+                    'open', 'OPEN', 1, 1)",
+                (FEATURE_JOB.to_string(),),
+            )
+            .await
+            .unwrap();
+        let origin_tip = || {
+            git_stdout(
+                origin.path(),
+                &[
+                    "for-each-ref",
+                    "--format=%(objectname)",
+                    "refs/heads/feature",
+                ],
+            )
+        };
+
+        // The batch captures its base inline, under the request its routed
+        // delta is later sealed for: the durable row the specimens named.
+        let request = McpCallbackRequest {
+            answer_bound_ms: None,
+            thread_id: None,
+            cwd: fx.home().to_string_lossy().into_owned(),
+            run_id: Some("run-feature".into()),
+            tool: "run".into(),
+            tool_use_id: Some("own-call".into()),
+            payload: serde_json::json!({"commands":[{"command":"true"}],"commit_msg":"the batch"}),
+            origin: None,
+        };
+        let deadlines = CallDeadlines::new(
+            tokio::time::Instant::now(),
+            std::time::Duration::from_secs(120),
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(180),
+            None,
+        );
+        let control = BatchControl::with_request_id(&fx.request.request_id, true);
+        let _live = detached::LiveBatch::claim(&control);
+        let captured = resolve_provisional_for_batch(&orch, &request, &control, true, deadlines)
+            .await
+            .expect("capture and durable admission");
+        let row = detached::load(&orch.db.local, &control.request_id)
+            .await
+            .unwrap()
+            .expect("its authority is durable");
+        assert_eq!(row.reason, detached::INLINE_CAPTURE);
+        assert!(!row.holds_branch);
+        assert_eq!(row.state, detached::DetachedState::Parked);
+        let mut bound_request = fx.request.clone();
+        let repository_before = serde_json::to_value(&bound_request.repository).unwrap();
+        use cairn_common::executor_protocol::{ExecutorMessage, ProcessBatch, ProcessSandboxMode};
+        let mut persisted =
+            PersistedSettlement::for_test(Some("the batch"), Some(bound_request.clone()), None)
+                .publishing_to_for_test("project", &fx.repository, fx.store(), "feature", &fx.base);
+        persisted.request = request.clone();
+        persisted.cwd = request.cwd.clone();
+        control.set_persisted(persisted);
+        let fence = cairn_common::executor_protocol::ResidencyFence {
+            holder: cairn_common::executor_protocol::ResidencyHolder::Job {
+                job_id: FEATURE_JOB.into(),
+            },
+            incarnation_id: "home-incarnation".into(),
+            cell_epoch: 7,
+        };
+        let cell: cairn_common::executor_protocol::PersistentCellState =
+            serde_json::from_value(serde_json::json!({
+                "sizeBytes": 0, "classCompletions": [], "executorId": crate::fleet::COLOCATED_EXECUTOR_ID,
+                "projectId": "project", "slotId": "home", "path": "/cells/home",
+                "workspaceName": "home", "repository": "repository", "authorityPath": "/authority/home",
+                "lifecycle": "active", "cellEpoch": 7, "lastSealedCommit": fx.base,
+                "lastUsedUnixMs": 1, "occupancy": {},
+                "residency": {
+                    "holder": fence.holder, "repository": bound_request.repository,
+                    "incarnationId": fence.incarnation_id, "currentBaseCommit": fx.base,
+                    "phase": "active", "lastHeartbeatUnixMs": 1, "reclaimDeadlineUnixMs": 0,
+                    "deathPolicy": {"heartbeatTimeoutMs": 30000, "reclaimGraceMs": 10000},
+                    "footprint": {"memoryBytes": 0, "diskGrowthBytes": 0}, "stateRevision": 1, "events": []
+                }
+            })).unwrap();
+        assert!(fence.is_active_among("project", [&cell]));
+        let batch = ProcessBatch {
+            preview: None,
+            files: Vec::new(),
+            runtime_packages: Vec::new(),
+            sequential: true,
+            stop_on_error: true,
+            sandbox_mode: ProcessSandboxMode::Unconfined,
+            timeout_bases: Vec::new(),
+            items: vec![serde_json::from_value(serde_json::json!({
+                "header": "true", "streamId": "stream:0", "program": "",
+                "args": ["true"], "timeoutMs": 30000
+            }))
+            .unwrap()],
+            runner_context_id: None,
+            execution_residency: Some(fence.clone()),
+            containment: None,
+            node_scratch: None,
+        };
+        bound_request.pinned_executor_id = Some(crate::fleet::COLOCATED_EXECUTOR_ID.into());
+        bound_request.timeout_ms = 30_000;
+        let (sender, mut machine) = tokio::sync::mpsc::unbounded_channel();
+        let generation = orch.fleet.attach_announced_executor(sender);
+        assert!(orch.fleet.set_executor_snapshot(
+            crate::fleet::COLOCATED_EXECUTOR_ID,
+            generation,
+            cairn_common::executor_protocol::FleetSnapshot {
+                cells: vec![cell.clone()],
+                ..Default::default()
+            },
+            Default::default(),
+        ));
+        let submitting = cairn_common::task::spawn({
+            let (orch, routed, control) = (orch.clone(), bound_request.clone(), control.clone());
+            async move {
+                orch.fleet
+                    .submit_bound_for_test(&orch, routed, batch, control)
+                    .await
+            }
+        });
+        let entry_id = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match machine
+                    .recv()
+                    .await
+                    .expect("fake executor remains attached")
+                {
+                    ExecutorMessage::Offer { entry_id, summary } => {
+                        break (entry_id, summary.reservation)
+                    }
+                    ExecutorMessage::Granted { .. } => panic!("cannot grant before claim"),
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        let (entry_id, claimed_reservation) = match entry_id {
+            Ok(offered) => offered,
+            Err(error) => {
+                if submitting.is_finished() {
+                    let executed = submitting.await.unwrap();
+                    panic!("batch ended before offer: {:?}", executed.outcome);
+                }
+                panic!(
+                    "batch is not offered ({error}); queue: {:?}",
+                    orch.fleet.snapshot().queued_requests
+                );
+            }
+        };
+        assert!(
+            !control.holds_branch(),
+            "an offered but unclaimed batch holds nothing"
+        );
+        let sibling_write = super::super::write::handle_write(&orch, &McpCallbackRequest {
+            tool: "write".into(),
+            payload: serde_json::json!({
+                "commit_msg": "sibling while queued",
+                "changes": [{"target": "file:sibling.rs", "mode": "create", "payload": {"content": "sibling\n"}}]
+            }),
+            ..request.clone()
+        }).await;
+        let sibling_report: serde_json::Value = serde_json::from_str(&sibling_write).unwrap();
+        assert!(
+            sibling_report
+                .get("failures")
+                .is_none_or(|failures| failures.as_array().is_some_and(Vec::is_empty)),
+            "{sibling_write}"
+        );
+        let sibling_head = fx.bookmark();
+        assert_ne!(sibling_head, captured.commit_id, "{sibling_write}");
+        assert_eq!(fx.blob(&sibling_head, "sibling.rs"), "sibling");
+        fx.delta.delta_commit = sibling_head.clone();
+        assert_eq!(
+            orch.db
+                .local
+                .query_one("SELECT COUNT(*) FROM held_publications", (), |row| row
+                    .i64(0),)
+                .await
+                .unwrap(),
+            0
+        );
+
+        // The eventual executor result is a delta parented at the newer tip.
+        let (_, delta) = absorbing_delta(&fx, &[("after-grant.rs", "new work\n")]);
+        let tree = git_stdout(
+            &fx.repository,
+            &["rev-parse", &format!("{}^{{tree}}", delta.delta_commit)],
+        );
+        let child = git_stdout(
+            &fx.repository,
+            &[
+                "commit-tree",
+                &tree,
+                "-p",
+                &sibling_head,
+                "-m",
+                "bound batch",
+            ],
+        );
+        fx.delta = crate::fleet::MutationDelta {
+            base_commit: sibling_head.clone(),
+            delta_commit: child,
+            upload_receipt: None,
+        };
+        let holder = orch
+            .acquire_jj_store_lock_with_timeout(
+                fx.store(),
+                crate::orchestrator::StoreLockClass::Foreground,
+                "acceptance holder",
+                Some(std::time::Duration::from_secs(2)),
+            )
+            .await
+            .unwrap();
+        let waiter = cairn_common::task::spawn({
+            let orch = orch.clone();
+            let store = fx.store().to_path_buf();
+            async move {
+                orch.acquire_jj_store_lock_with_timeout(
+                    &store,
+                    crate::orchestrator::StoreLockClass::Foreground,
+                    "acceptance waiter",
+                    Some(std::time::Duration::from_secs(3)),
+                )
+                .await
+                .unwrap()
+            }
+        });
+        assert!(
+            orch.wait_for_store_lock_waiter(
+                fx.store(),
+                "acceptance waiter",
+                std::time::Duration::from_secs(2)
+            )
+            .await
+        );
+        orch.fleet.handle_executor_message(
+            crate::fleet::COLOCATED_EXECUTOR_ID,
+            generation,
+            ExecutorMessage::Claim { entry_id },
+        );
+        assert!(
+            orch.wait_for_store_lock_waiter(
+                fx.store(),
+                "run batch grant",
+                std::time::Duration::from_secs(2)
+            )
+            .await,
+            "the claimed bind participates in the fair queue"
+        );
+        drop(holder);
+        drop(waiter.await.unwrap());
+        bound_request = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match machine
+                    .recv()
+                    .await
+                    .expect("fake executor remains attached")
+                {
+                    ExecutorMessage::Granted { request, batch, .. } => {
+                        assert_eq!(batch.unwrap().execution_residency, Some(fence.clone()));
+                        assert_eq!(
+                            cell.residency.as_ref().unwrap().current_base_commit,
+                            captured.commit_id
+                        );
+                        assert_ne!(
+                            request.base_commit,
+                            cell.residency.as_ref().unwrap().current_base_commit
+                        );
+                        break request;
+                    }
+                    ExecutorMessage::Lost { .. } | ExecutorMessage::Offer { .. } => {
+                        panic!("bounded fair handoff must keep the original claim")
+                    }
+                    ExecutorMessage::ResidencyRequest { .. } => {
+                        panic!("head advance must not reacquire the home")
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the machine receives the bound request");
+        let ordinary = climb_landing_rungs(
+            &orch,
+            &LandingRungs {
+                project_id: "project",
+                store_dir: fx.store(),
+                branch: "feature",
+                routed: Some(RoutedLanding {
+                    job_id: FEATURE_JOB,
+                    project_id: "project",
+                    db: &orch.db.local,
+                }),
+                admission: crate::orchestrator::BatchAdmission::None,
+            },
+            &sibling_head,
+            Ok(()),
+        )
+        .await;
+        let refusal = ordinary
+            .published
+            .expect_err("a granted batch still holds ordinary publication");
+        assert!(refusal.contains("granted"), "{refusal}");
+        assert_eq!(origin_tip(), sibling_head);
+        orch.fleet.handle_executor_message(
+            crate::fleet::COLOCATED_EXECUTOR_ID,
+            generation,
+            ExecutorMessage::Result {
+                request_id: bound_request.request_id.clone(),
+                attempt_id: bound_request.attempt_id.clone(),
+                outcome: CellOutcome::Completed {
+                    request_id: bound_request.request_id.clone(),
+                    attempt_id: bound_request.attempt_id.clone(),
+                    exit_code: Some(0),
+                    output: completed_output.clone(),
+                    timed_out: false,
+                    metadata: serde_json::from_value(serde_json::json!({
+                        "slotId": "home", "cellEpoch": 7,
+                        "startedAtUnixMs": 1, "finishedAtUnixMs": 2
+                    }))
+                    .unwrap(),
+                    mutation_delta: Some(Box::new(fx.delta.clone())),
+                    sandbox_denials: Vec::new(),
+                    tracked_modifications: None,
+                    node_scratch: None,
+                },
+            },
+        );
+        let executed = submitting.await.unwrap();
+        assert!(
+            control.holds_branch(),
+            "the branch remains held until publication"
+        );
+        assert_ne!(captured.commit_id, bound_request.base_commit);
+        assert_eq!(bound_request.base_commit, sibling_head);
+        assert_eq!(
+            serde_json::to_value(&bound_request.repository).unwrap(),
+            repository_before
+        );
+        assert_eq!(bound_request.resource_reservation, claimed_reservation);
+        let recorded = orch
+            .db
+            .local
+            .query_text(
+                "SELECT settlement_json FROM run_batch_detached WHERE request_id=?1",
+                (control.request_id.clone(),),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let persisted: PersistedSettlement = serde_json::from_str(&recorded).unwrap();
+        assert!(persisted.granted_ms.is_some());
+        assert_eq!(
+            persisted.resolution.as_ref().unwrap().commit_id,
+            sibling_head
+        );
+        assert_eq!(
+            persisted.routed_request.as_ref().unwrap().base_commit,
+            sibling_head
+        );
+        let context =
+            crate::mcp::handlers::run_context::lookup_run_by_id(&orch.db.local, "run-feature")
+                .await
+                .unwrap();
+        let mut settlement = RunBatchSettlement {
+            request: request.clone(),
+            run_context: Some(context),
+            commit_msg: Some("the batch".into()),
+            verdict_only: false,
+            revision_label: None,
+            logical_resolution: Some(captured.clone()),
+            snapshot_attribution: Default::default(),
+            store_lock: Some(fx.store().to_path_buf()),
+            routed_request: Some(fx.request.clone()),
+            cwd: request.cwd.clone(),
+            tool_use_id: "own-call".into(),
+            cd_advisory: String::new(),
+            interpreter_tip: None,
+            vcs: None,
+            status_before: None,
+            marker_escape: None,
+            node_scratch: None,
+            scratch_affinity: None,
+            node_default: None,
+            default_clear_notice: None,
+            machine_notes: Vec::new(),
+            prior_publication_since_ms: None,
+            item_count: 1,
+        };
+        let settled_live = settle_bound_joined_batch(
+            &orch,
+            &mut settlement,
+            &control,
+            Ok(BatchAttempts {
+                placed: PlacedBatch::Cell(
+                    Box::new(executed.outcome),
+                    BatchResidence::Home,
+                    PlacementNotes::default(),
+                ),
+                grant_without_result: executed.grant_without_result,
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(settled_live.verdict, "succeeded", "{}", settled_live.text);
+        assert_eq!(
+            settlement.logical_resolution.as_ref().unwrap().commit_id,
+            sibling_head
+        );
+        assert_eq!(
+            settlement.routed_request.as_ref().unwrap().base_commit,
+            sibling_head
+        );
+        let live_head = fx.bookmark();
+        assert_eq!(
+            git_stdout(&fx.repository, &["rev-parse", &format!("{live_head}^")]),
+            sibling_head
+        );
+        assert_eq!(fx.blob(&live_head, "after-grant.rs"), "new work");
+        assert_eq!(fx.blob(&live_head, "sibling.rs"), "sibling");
+        assert_eq!(
+            origin_tip(),
+            live_head,
+            "live settlement publishes its own delta"
+        );
+        let target = &fx.target;
+        fx.request = bound_request;
+
+        // Its barrier is done. Settlement releases the branch before the call
+        // waits inline for its write checks, which can outlast their start
+        // bound by minutes: the call stays open, the branch does not.
+        release_branch_after_barrier(&orch, &settlement).await;
+        let row = detached::load(&orch.db.local, &control.request_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(
+                row.state,
+                detached::DetachedState::Parked | detached::DetachedState::Running
+            ),
+            "its call has not answered: {:?}",
+            row.state
+        );
+        assert!(row.published_ms.is_some());
+        assert!(!row.holds_branch, "a published batch holds no branch");
+        let live = detached::live_state(&orch, &row);
+        assert!(
+            matches!(live, detached::LiveState::Published { .. }),
+            "{live:?}"
+        );
+        assert!(
+            !live.sentence().contains("publishing"),
+            "{}",
+            live.sentence()
+        );
+        assert!(
+            crate::orchestrator::base_advance::inflight_run_batch_on_branch(
+                &orch.db.local,
+                FEATURE_JOB,
+                "feature",
+            )
+            .await
+            .unwrap()
+            .is_none(),
+            "no writer on the branch is held by a published batch"
+        );
+        let after = climb_landing_rungs(
+            &orch,
+            &LandingRungs {
+                project_id: "project",
+                store_dir: &target.store_dir,
+                branch: &target.branch,
+                routed: Some(RoutedLanding {
+                    job_id: FEATURE_JOB,
+                    project_id: "project",
+                    db: &orch.db.local,
+                }),
+                admission: crate::orchestrator::BatchAdmission::None,
+            },
+            &live_head,
+            Ok(()),
+        )
+        .await;
+        after
+            .published
+            .expect("the writer refused while the batch held the branch is now admitted");
+
+        // Its owner's one lever in this window: a cancel ends the call's wait
+        // for write checks rather than being refused as still publishing.
+        assert_eq!(
+            cancel::cancel_batch(
+                &orch,
+                &orch.db.local,
+                &control.request_id,
+                "operator",
+                std::time::Duration::ZERO,
+            )
+            .await,
+            cancel::CancelReport::CheckWaitEnded
+        );
+        let ended = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            control.check_wait_ended(),
+        )
+        .await
+        .expect("the call's check wait is told to end");
+        assert_eq!(ended, "operator");
+        assert_eq!(
+            cancel::cancel_batch(
+                &orch,
+                &orch.db.local,
+                &control.request_id,
+                "a later caller",
+                std::time::Duration::ZERO,
+            )
+            .await,
+            cancel::CancelReport::CheckWaitEnded
+        );
+        assert_eq!(
+            control.check_wait_ended().await,
+            "operator",
+            "the first principal is kept"
+        );
+        assert!(check_wait_ended_note(&ended).contains("The commit above stands"));
+
+        // The call answers later with its write-check summary; the row settles
+        // once and its already-released hold is not released twice.
+        detached::settle_answered_inline(
+            &orch,
+            &orch.db.local,
+            &control.request_id,
+            "succeeded",
+            "✓ Committed changes\n\nwhen:write checks pending after 120s",
+        )
+        .await;
+        let settled = detached::load(&orch.db.local, &control.request_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled.state, detached::DetachedState::Settled);
+        assert!(settled
+            .output
+            .as_deref()
+            .is_some_and(|output| output.contains("when:write checks pending")));
+
+        // A second runner has only the durable settlement, not BatchControl's
+        // in-memory binding. Its result must publish against the grant head.
+        let mut restarted_request = fx.request.clone();
+        restarted_request.request_id = "restart-bound".into();
+        restarted_request.attempt_id = "restart-attempt".into();
+        restarted_request.base_commit = live_head.clone();
+        let restarting = BatchControl::with_request_id(&restarted_request.request_id, true);
+        let provisional = resolve_provisional_for_batch(
+            &orch,
+            &request,
+            &restarting,
+            true,
+            CallDeadlines::for_request(tokio::time::Instant::now(), &request),
+        )
+        .await
+        .unwrap();
+        let (mut sibling_request, sibling_delta) =
+            absorbing_delta(&fx, &[("restart-sibling.rs", "sibling\n")]);
+        sibling_request.request_id = "restart-sibling".into();
+        sibling_request.attempt_id = "restart-sibling-attempt".into();
+        let sibling_publication = publish_visible_slot_delta(
+            &orch,
+            &fx.target,
+            &sibling_request,
+            &sibling_delta,
+            "restart sibling",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let SlotPublicationOutcome::Published {
+            landed: restart_sibling,
+            ..
+        } = sibling_publication.outcome
+        else {
+            panic!("restart sibling must publish while the batch is parked");
+        };
+        bind_publication_batch(&orch, &fx, &request, &restarting, &mut restarted_request).await;
+        assert_ne!(provisional.commit_id, restarted_request.base_commit);
+        assert_eq!(restarted_request.base_commit, restart_sibling.head);
+        let stored = orch
+            .db
+            .local
+            .query_text(
+                "SELECT settlement_json FROM run_batch_detached WHERE request_id=?1",
+                (restarting.request_id.clone(),),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let persisted: PersistedSettlement = serde_json::from_str(&stored).unwrap();
+        fx.delta = sibling_delta;
+        let (_, result_delta) = absorbing_delta(&fx, &[("restart-result.rs", "adopted\n")]);
+        let tree = git_stdout(
+            &fx.repository,
+            &[
+                "rev-parse",
+                &format!("{}^{{tree}}", result_delta.delta_commit),
+            ],
+        );
+        let restarted_delta = git_stdout(
+            &fx.repository,
+            &[
+                "commit-tree",
+                &tree,
+                "-p",
+                &restart_sibling.head,
+                "-m",
+                "restart result",
+            ],
+        );
+        let restarted_id = restarting.request_id.clone();
+        drop(restarting);
+        let metadata = serde_json::from_value(serde_json::json!({
+            "slotId": "home", "cellEpoch": 7, "startedAtUnixMs": 1, "finishedAtUnixMs": 2
+        }))
+        .unwrap();
+        let (text, verdict) = settle_adopted_result(
+            &orch,
+            &restarted_id,
+            &persisted,
+            0,
+            CellOutcome::Completed {
+                request_id: restarted_id.clone(),
+                attempt_id: restarted_request.attempt_id.clone(),
+                exit_code: Some(0),
+                output: completed_output.clone(),
+                timed_out: false,
+                metadata,
+                mutation_delta: Some(Box::new(crate::fleet::MutationDelta {
+                    base_commit: restart_sibling.head.clone(),
+                    delta_commit: restarted_delta,
+                    upload_receipt: None,
+                })),
+                sandbox_denials: Vec::new(),
+                tracked_modifications: None,
+                node_scratch: None,
+            },
+            "fake executor",
+        )
+        .await;
+        assert_eq!(verdict, "succeeded", "{text}");
+        let adopted_head = fx.bookmark();
+        assert_ne!(adopted_head, restart_sibling.head, "{text}");
+        assert_eq!(fx.blob(&adopted_head, "restart-result.rs"), "adopted");
+        assert_eq!(fx.blob(&adopted_head, "restart-sibling.rs"), "sibling");
+        assert_eq!(
+            git_stdout(&fx.repository, &["rev-parse", &format!("{adopted_head}^")]),
+            restart_sibling.head
+        );
+
+        // The grant-timeout cases reuse this store and runner once every batch
+        // here has answered.
+        detached::settle_answered_inline(&orch, &orch.db.local, &restarted_id, &verdict, &text)
+            .await;
+        super::grant_timeout_tests::verify_grant_timeouts(fx, orch).await;
+    }
 }
 
 #[cfg(test)]
@@ -3758,6 +4563,7 @@ pub(crate) mod slot_publication_tests {
     use crate::jj::tests::{git, git_stdout};
 
     use std::sync::Arc;
+
     /// The store's writer lock, as a commit barrier takes it.
     async fn lock(orch: &Orchestrator, fx: &Straddle) -> JjStoreGuard {
         acquire_store_lock(
@@ -4207,8 +5013,30 @@ pub(crate) mod slot_publication_tests {
             payload: serde_json::json!({"commands":[{"command":"true"}],"commit_msg":"batch"}),
             origin: None,
         };
+        // A commit message outside a managed publication coordinate must not
+        // cause grant to resolve an agent's branch or require a detached row.
+        for verdict_only in [false, true] {
+            let ambient = BatchControl::new(true);
+            let mut persisted =
+                PersistedSettlement::for_test(Some("ambient"), Some(fx.request.clone()), None);
+            persisted.request.run_id = None;
+            ambient.set_persisted(persisted);
+            ambient.set_facts(BatchFacts {
+                store_lock: verdict_only.then(|| fx.store().to_path_buf()),
+                host: false,
+                may_park: true,
+                verdict_only,
+                background: Background::Never,
+            });
+            let mut unchanged = fx.request.clone();
+            ambient.bind_at_grant(&orch, &mut unchanged).await.unwrap();
+            ambient.accept_grant();
+            assert_eq!(unchanged.base_commit, fx.request.base_commit);
+            assert!(ambient.recorded_db().is_none());
+            assert!(!ambient.holds_branch());
+        }
         let control = BatchControl::with_request_id(&fx.request.request_id, true);
-        capture_current_for_batch(
+        resolve_provisional_for_batch(
             &orch,
             &request,
             &control,
@@ -4216,7 +5044,10 @@ pub(crate) mod slot_publication_tests {
             CallDeadlines::for_request(tokio::time::Instant::now(), &request),
         )
         .await
-        .expect("a committing capture needs no resumable tool-call claim");
+        .expect("a provisional resolution needs no resumable tool-call claim");
+        assert!(!control.holds_branch());
+        let mut first_request = fx.request.clone();
+        bind_publication_batch(&orch, &fx, &request, &control, &mut first_request).await;
 
         // A distinct job sharing the branch can capture before either batch
         // publishes. Only the publication, not the immutable capture, waits.
@@ -4236,7 +5067,7 @@ pub(crate) mod slot_publication_tests {
             absorbing_delta(&fx, &[("other.rs", "second batch\n")]);
         second_request.requesting_job_id = Some(LATER_JOB.into());
         let second_control = BatchControl::with_request_id(&second_request.request_id, true);
-        let second_capture = capture_current_for_batch(
+        let second_capture = resolve_provisional_for_batch(
             &orch,
             &second_callback,
             &second_control,
@@ -4246,6 +5077,15 @@ pub(crate) mod slot_publication_tests {
         .await
         .expect("a foreign committing hold does not prevent capture");
         assert_eq!(second_capture.commit_id, fx.base);
+        assert!(!second_control.holds_branch());
+        bind_publication_batch(
+            &orch,
+            &fx,
+            &second_callback,
+            &second_control,
+            &mut second_request,
+        )
+        .await;
         assert!(
             detached::load(&orch.db.local, &second_control.request_id)
                 .await
@@ -5200,76 +6040,6 @@ pub(crate) mod slot_publication_tests {
             .unwrap()
             .expect("the hold was recorded")
     }
-    /// A second batch routed at the same base but opened on the first batch's
-    /// unpublished commit, as an execution home that carried that commit
-    /// forward seals it: its parent is the first delta, and its own diff is
-    /// `files`.
-    fn absorbing_delta(
-        fx: &Straddle,
-        files: &[(&str, &str)],
-    ) -> (CellRequest, crate::fleet::MutationDelta) {
-        // Through a side index, never the working tree: jj owns the colocated
-        // checkout's HEAD here, and a checkout would fight it.
-        let path = fx.repository.as_path();
-        let index = tempfile::tempdir().unwrap();
-        let index = index.path().join("index");
-        let plumb = |args: &[&str], input: Option<&str>| -> String {
-            use std::io::Write as _;
-            let mut child = std::process::Command::new("git")
-                .args(args)
-                .env("GIT_INDEX_FILE", &index)
-                .current_dir(path)
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .spawn()
-                .unwrap();
-            child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(input.unwrap_or_default().as_bytes())
-                .unwrap();
-            let output = child.wait_with_output().unwrap();
-            assert!(output.status.success(), "git {args:?} failed");
-            String::from_utf8(output.stdout).unwrap().trim().to_string()
-        };
-        plumb(&["read-tree", &fx.delta.delta_commit], None);
-        for (name, content) in files {
-            let blob = plumb(&["hash-object", "-w", "--stdin"], Some(content));
-            plumb(
-                &[
-                    "update-index",
-                    "--add",
-                    "--cacheinfo",
-                    &format!("100644,{blob},{name}"),
-                ],
-                None,
-            );
-        }
-        let tree = plumb(&["write-tree"], None);
-        let commit = git_stdout(
-            path,
-            &[
-                "commit-tree",
-                &tree,
-                "-p",
-                &fx.delta.delta_commit,
-                "-m",
-                "the next batch",
-            ],
-        );
-        let request = CellRequest {
-            attempt_id: "attempt-next".into(),
-            request_id: "request-next".into(),
-            ..fx.request.clone()
-        };
-        let delta = crate::fleet::MutationDelta {
-            base_commit: fx.base.clone(),
-            delta_commit: commit,
-            upload_receipt: None,
-        };
-        (request, delta)
-    }
     /// Republication lands the held commit exactly as it was sealed, under the
     /// batch's own message, and retires both the row and the ref.
     #[tokio::test]
@@ -5829,319 +6599,6 @@ pub(crate) mod slot_publication_tests {
         );
         assert_eq!(held_status(&orch, "attempt-3231").await, ("held".into(), 1));
         assert_eq!(fx.bookmark(), fx.base);
-    }
-    /// A committing batch's own inline-capture row holds its branch until its
-    /// commit lands and the origin push an open pull request requires is done.
-    /// The landing and that push both name the batch's sealed result, so a
-    /// batch never reports itself as what blocks its own publication, while an
-    /// ordinary writer is refused by it until then. Once published it holds
-    /// nothing, though its call still waits inline for its write checks.
-    #[tokio::test]
-    #[serial_test::serial(jj)]
-    async fn a_committing_batch_publishes_past_its_own_inline_capture() {
-        let Some(fx) = straddle(None, &[("mine.rs", "the batch's work\n")]).await else {
-            eprintln!("skipping a_committing_batch_publishes_past_its_own_inline_capture: jj not resolvable");
-            return;
-        };
-        let orch = orchestrator(&fx).await;
-        seed_publisher_agent(&orch).await;
-        let origin = tempfile::tempdir().unwrap();
-        git(origin.path(), &["init", "-q", "--bare", "-b", "main"]);
-        git(
-            &fx.repository,
-            &["remote", "add", "origin", &origin.path().to_string_lossy()],
-        );
-        git(&fx.repository, &["push", "-q", "origin", "main"]);
-        orch.db
-            .local
-            .execute(
-                "INSERT INTO merge_requests
-                   (id, job_id, project_id, issue_id, title, source_branch, target_branch,
-                    status, github_state, opened_at, updated_at)
-                 VALUES ('mr-feature', ?1, 'project', 'issue-1', 'PR', 'feature', 'main',
-                    'open', 'OPEN', 1, 1)",
-                (FEATURE_JOB.to_string(),),
-            )
-            .await
-            .unwrap();
-        let origin_tip = || {
-            git_stdout(
-                origin.path(),
-                &[
-                    "for-each-ref",
-                    "--format=%(objectname)",
-                    "refs/heads/feature",
-                ],
-            )
-        };
-
-        // The batch captures its base inline, under the request its routed
-        // delta is later sealed for: the durable row the specimens named.
-        let request = McpCallbackRequest {
-            answer_bound_ms: None,
-            thread_id: None,
-            cwd: fx.home().to_string_lossy().into_owned(),
-            run_id: Some("run-feature".into()),
-            tool: "run".into(),
-            tool_use_id: Some("own-call".into()),
-            payload: serde_json::json!({"commands":[{"command":"true"}],"commit_msg":"the batch"}),
-            origin: None,
-        };
-        let deadlines = CallDeadlines::new(
-            tokio::time::Instant::now(),
-            std::time::Duration::from_secs(120),
-            std::time::Duration::from_secs(5),
-            std::time::Duration::from_secs(180),
-            None,
-        );
-        let control = BatchControl::with_request_id(&fx.request.request_id, true);
-        let _live = detached::LiveBatch::claim(&control);
-        let captured = capture_current_for_batch(&orch, &request, &control, true, deadlines)
-            .await
-            .expect("capture and durable admission");
-        let row = detached::load(&orch.db.local, &control.request_id)
-            .await
-            .unwrap()
-            .expect("its authority is durable");
-        assert_eq!(row.reason, detached::INLINE_CAPTURE);
-        assert!(row.holds_branch);
-
-        let context =
-            crate::mcp::handlers::run_context::lookup_run_by_id(&orch.db.local, "run-feature")
-                .await
-                .unwrap();
-        let settlement = RunBatchSettlement {
-            request: request.clone(),
-            run_context: Some(context),
-            commit_msg: Some("the batch".into()),
-            verdict_only: false,
-            revision_label: None,
-            logical_resolution: None,
-            snapshot_attribution: Default::default(),
-            store_lock: Some(fx.store().to_path_buf()),
-            routed_request: Some(fx.request.clone()),
-            cwd: request.cwd.clone(),
-            tool_use_id: "own-call".into(),
-            cd_advisory: String::new(),
-            interpreter_tip: None,
-            vcs: None,
-            status_before: None,
-            marker_escape: None,
-            node_scratch: None,
-            scratch_affinity: None,
-            node_default: None,
-            default_clear_notice: None,
-            machine_notes: Vec::new(),
-            prior_publication_since_ms: None,
-            item_count: 1,
-        };
-        let (routed, drained, sealed) = logical_commit_barrier(
-            &orch,
-            &settlement,
-            &captured,
-            "the batch",
-            Some(&fx.delta),
-            Some(&fx.request),
-            None,
-        )
-        .await;
-        assert!(drained.is_empty(), "{drained:?}");
-        let sealed = sealed.expect("the installed delta is the batch's own sealed result");
-        let (publication, target) = routed
-            .expect("a routed delta")
-            .expect("its own row does not hold its landing");
-        let SlotPublicationOutcome::Published { landed, export, .. } = publication.outcome else {
-            panic!("expected a publication, got {:?}", publication.outcome);
-        };
-        export.as_ref().expect("the landing exported");
-        assert_eq!(fx.bookmark(), landed.head);
-        assert_eq!(
-            orch.db
-                .local
-                .query_opt_text(
-                    "SELECT head_sha FROM merge_requests WHERE id = 'mr-feature'",
-                    (),
-                )
-                .await
-                .unwrap()
-                .as_deref(),
-            Some(landed.head.as_str()),
-            "local acceptance projects the head before the origin publication ladder"
-        );
-        let state = detached::load(&orch.db.local, &control.request_id)
-            .await
-            .unwrap()
-            .unwrap()
-            .state;
-        assert!(
-            matches!(
-                state,
-                detached::DetachedState::Parked | detached::DetachedState::Running
-            ),
-            "its call has not answered, so its row still holds the branch: {state:?}"
-        );
-
-        let ordinary = climb_landing_rungs(
-            &orch,
-            &LandingRungs {
-                project_id: "project",
-                store_dir: &target.store_dir,
-                branch: &target.branch,
-                routed: Some(RoutedLanding {
-                    job_id: FEATURE_JOB,
-                    project_id: "project",
-                    db: &orch.db.local,
-                }),
-                admission: crate::orchestrator::BatchAdmission::None,
-            },
-            &landed.head,
-            Ok(()),
-        )
-        .await;
-        let refusal = ordinary
-            .published
-            .expect_err("an ordinary push is still held by the batch");
-        assert!(refusal.contains("its call is waiting inline"), "{refusal}");
-        assert_eq!(origin_tip(), "", "nothing was sent");
-
-        let own = climb_landing_rungs(
-            &orch,
-            &LandingRungs {
-                project_id: "project",
-                store_dir: &target.store_dir,
-                branch: &target.branch,
-                routed: Some(RoutedLanding {
-                    job_id: FEATURE_JOB,
-                    project_id: "project",
-                    db: &orch.db.local,
-                }),
-                admission: crate::orchestrator::BatchAdmission::of(Some(&sealed)),
-            },
-            &landed.head,
-            export,
-        )
-        .await;
-        own.published
-            .expect("the batch is not its own publication blocker");
-        assert_eq!(origin_tip(), landed.head, "its push reached origin");
-
-        // Its barrier is done. Settlement releases the branch before the call
-        // waits inline for its write checks, which can outlast their start
-        // bound by minutes: the call stays open, the branch does not.
-        release_branch_after_barrier(&orch, &settlement).await;
-        let row = detached::load(&orch.db.local, &control.request_id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(
-            matches!(
-                row.state,
-                detached::DetachedState::Parked | detached::DetachedState::Running
-            ),
-            "its call has not answered: {:?}",
-            row.state
-        );
-        assert!(row.published_ms.is_some());
-        assert!(!row.holds_branch, "a published batch holds no branch");
-        let live = detached::live_state(&orch, &row);
-        assert!(
-            matches!(live, detached::LiveState::Published { .. }),
-            "{live:?}"
-        );
-        assert!(
-            !live.sentence().contains("publishing"),
-            "{}",
-            live.sentence()
-        );
-        assert!(
-            crate::orchestrator::base_advance::inflight_run_batch_on_branch(
-                &orch.db.local,
-                FEATURE_JOB,
-                "feature",
-            )
-            .await
-            .unwrap()
-            .is_none(),
-            "no writer on the branch is held by a published batch"
-        );
-        let after = climb_landing_rungs(
-            &orch,
-            &LandingRungs {
-                project_id: "project",
-                store_dir: &target.store_dir,
-                branch: &target.branch,
-                routed: Some(RoutedLanding {
-                    job_id: FEATURE_JOB,
-                    project_id: "project",
-                    db: &orch.db.local,
-                }),
-                admission: crate::orchestrator::BatchAdmission::None,
-            },
-            &landed.head,
-            Ok(()),
-        )
-        .await;
-        after
-            .published
-            .expect("the writer refused while the batch held the branch is now admitted");
-
-        // Its owner's one lever in this window: a cancel ends the call's wait
-        // for write checks rather than being refused as still publishing.
-        assert_eq!(
-            cancel::cancel_batch(
-                &orch,
-                &orch.db.local,
-                &control.request_id,
-                "operator",
-                std::time::Duration::ZERO,
-            )
-            .await,
-            cancel::CancelReport::CheckWaitEnded
-        );
-        let ended = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            control.check_wait_ended(),
-        )
-        .await
-        .expect("the call's check wait is told to end");
-        assert_eq!(ended, "operator");
-        assert_eq!(
-            cancel::cancel_batch(
-                &orch,
-                &orch.db.local,
-                &control.request_id,
-                "a later caller",
-                std::time::Duration::ZERO,
-            )
-            .await,
-            cancel::CancelReport::CheckWaitEnded
-        );
-        assert_eq!(
-            control.check_wait_ended().await,
-            "operator",
-            "the first principal is kept"
-        );
-        assert!(check_wait_ended_note(&ended).contains("The commit above stands"));
-
-        // The call answers later with its write-check summary; the row settles
-        // once and its already-released hold is not released twice.
-        detached::settle_answered_inline(
-            &orch,
-            &orch.db.local,
-            &control.request_id,
-            "succeeded",
-            "✓ Committed changes\n\nwhen:write checks pending after 120s",
-        )
-        .await;
-        let settled = detached::load(&orch.db.local, &control.request_id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(settled.state, detached::DetachedState::Settled);
-        assert!(settled
-            .output
-            .as_deref()
-            .is_some_and(|output| output.contains("when:write checks pending")));
     }
     /// A commit barrier drains held deltas ahead of the batch's own: both held
     /// deltas land oldest first, each on the head the one before it left, and
@@ -7304,57 +7761,28 @@ impl BatchCoordinate {
     }
 }
 
-/// Capture commit authority in the same branch/store ordering as a writer.
-/// The first resolution locates the coordinate only; the immutable execution
-/// base is resolved again under the guard and is not released until durable.
-pub async fn capture_current_for_batch(
+/// Resolve a provisional placement hint without holding the branch. The grant
+/// resolves the execution base again, ordered against branch writers.
+pub async fn resolve_provisional_for_batch(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     control: &BatchControl,
     has_process: bool,
-    deadlines: CallDeadlines,
+    _deadlines: CallDeadlines,
 ) -> Result<super::branch::BranchResolution, String> {
     let location = super::branch::resolve_current_for_read(orch, request).await?;
-    if !super::durable_suspend::run_batch_holds_branch(control.commits, !has_process) {
-        return Ok(location);
+    if super::durable_suspend::run_batch_holds_branch(control.commits, !has_process) {
+        control.set_facts(BatchFacts {
+            store_lock: Some(location.repository_path.clone()),
+            host: false,
+            may_park: true,
+            verdict_only: false,
+            background: Background::Never,
+        });
+        control.begin_placement("waiting to be placed".into());
+        record_detached(orch, request, control, detached::INLINE_CAPTURE).await?;
     }
-    let budget = || {
-        deadlines
-            .work
-            .saturating_duration_since(tokio::time::Instant::now())
-    };
-    let _reservation = orch
-        .reserve_branches(
-            &location.repository_path,
-            &[&location.rev],
-            "run batch capture admission",
-            budget(),
-        )
-        .await?;
-    let _guard = acquire_store_lock(
-        orch,
-        Some(&location.repository_path),
-        crate::orchestrator::StoreLockClass::Foreground,
-        "run batch capture admission",
-        budget(),
-    )
-    .await?;
-    // Capture moves no bookmark, so concurrent committing batches may share
-    // this base. Their durable holds exclude actual writers at publication.
-    let captured = super::branch::resolve_current_for_read(orch, request).await?;
-    if captured.repository_path != location.repository_path || captured.rev != location.rev {
-        return Err("The run's branch coordinate changed during capture; nothing ran.".into());
-    }
-    control.set_facts(BatchFacts {
-        store_lock: Some(captured.repository_path.clone()),
-        host: false,
-        may_park: true,
-        verdict_only: false,
-        background: Background::Never,
-    });
-    control.begin_placement("preparing its captured base".into());
-    record_detached(orch, request, control, detached::INLINE_CAPTURE).await?;
-    Ok(captured)
+    Ok(location)
 }
 
 /// Prepare, place, run, and settle one `run` batch, returning its envelope.
@@ -7566,10 +7994,10 @@ async fn prepare_and_run_batch(
     let stop_on_error = payload.stop_on_error.unwrap_or(true);
     control.set_stops_at_first_failure(sequential && stop_on_error);
 
-    // Authenticated jobs resolve repository identity and the immutable batch base
-    // solely from their durable run coordinate. Process cwd is scratch residence.
+    // Authenticated jobs resolve repository identity and the provisional head
+    // from their durable run coordinate. Process cwd is scratch residence.
     let logical_resolution = if coordinate.own_coordinate && run_context.is_some() {
-        match capture_current_for_batch(orch, request, control, has_process, deadlines).await {
+        match resolve_provisional_for_batch(orch, request, control, has_process, deadlines).await {
             Ok(resolution) => Some(resolution),
             Err(error) => return run_envelope(error, Vec::new()),
         }
@@ -9160,6 +9588,9 @@ struct PersistedResolution {
 /// and its status before the batch), which no routed batch has.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PersistedSettlement {
+    /// Grant time, distinct from the durable row's filing time.
+    #[serde(default)]
+    pub granted_ms: Option<i64>,
     request: McpCallbackRequest,
     #[serde(default)]
     commit_msg: Option<String>,
@@ -9255,6 +9686,7 @@ impl PersistedSettlement {
                 payload: serde_json::json!({"commands": []}),
                 ..Default::default()
             },
+            granted_ms: None,
             commit_msg: commit_msg.map(str::to_string),
             verdict_only: false,
             revision_label: None,
@@ -9279,7 +9711,7 @@ impl PersistedSettlement {
     /// The same settlement, publishing to bookmark `rev` of `store`, the
     /// project store backed by `repository`, which was at `commit_id` when
     /// the batch was routed.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn publishing_to_for_test(
         mut self,
         project_id: &str,
@@ -9316,6 +9748,7 @@ impl RunBatchSettlement {
     /// The settlement's data half, for the batch's durable row.
     fn persist(&self, residence: BatchResidence) -> PersistedSettlement {
         PersistedSettlement {
+            granted_ms: None,
             request: self.request.clone(),
             commit_msg: self.commit_msg.clone(),
             verdict_only: self.verdict_only,
@@ -9817,7 +10250,7 @@ enum PlacedBatch {
     /// because a completed outcome carries the whole batch result and dwarfs
     /// the refusals beside it.
     Cell(Box<CellOutcome>, BatchResidence, PlacementNotes),
-    /// The batch's own request contradicts a live process it would strand.
+    /// A contradictory request or exhausted grant bind prevented dispatch.
     Refused(String),
     /// The job's execution home could not be acquired, for a reason no amount of
     /// waiting changes.
@@ -9971,7 +10404,7 @@ struct BatchAttempts {
 /// never ends, through the ordinary cancelled-outcome tail.
 async fn run_routed_batch(
     orch: &Orchestrator,
-    settlement: RunBatchSettlement,
+    mut settlement: RunBatchSettlement,
     placement: BatchPlacement,
     batch: ResolvedRunBatch,
     control: &std::sync::Arc<BatchControl>,
@@ -10024,15 +10457,33 @@ async fn run_routed_batch(
     {
         control.ledger.note_refusal(detail);
     }
-    let handle = control.handle();
     let mut settled =
-        off_frame(|| settle_joined_batch(orch, &handle, &settlement, joined, ceiling_detail)).await;
+        settle_bound_joined_batch(orch, &mut settlement, control, joined, ceiling_detail).await;
     if let Some(note) = control.late_cancel_note() {
         settled.text.push_str(&format!("\n\nNote: {note}."));
     }
     control.phase_done("settle");
     control.set_verdict(settled.verdict.clone());
     settled_envelope(settled)
+}
+
+/// Apply the execution authority before the live result reaches publication.
+/// Placement's provisional snapshot must never escape into the settlement tail.
+async fn settle_bound_joined_batch(
+    orch: &Orchestrator,
+    settlement: &mut RunBatchSettlement,
+    control: &BatchControl,
+    joined: Result<BatchAttempts, tokio::task::JoinError>,
+    ceiling_detail: Option<String>,
+) -> SettledRunBatch {
+    if let Some(bound) = control.bound.get() {
+        settlement.logical_resolution = Some(bound.clone());
+        if let Some(request) = settlement.routed_request.as_mut() {
+            request.base_commit = bound.commit_id.clone();
+        }
+    }
+    let handle = control.handle();
+    off_frame(|| settle_joined_batch(orch, &handle, settlement, joined, ceiling_detail)).await
 }
 
 /// The detail a routed batch's cancelled outcome settles with: the ceiling's
@@ -10101,18 +10552,31 @@ impl CapacityWait {
     /// spent queued inside an attempt, so counting only the pauses would make a
     /// declared bound mean almost nothing.
     async fn hold(&mut self, handle: &str, diagnostic: &str) -> Result<(), String> {
+        self.hold_for(handle, diagnostic, "the machine had no room to run it")
+            .await
+    }
+
+    async fn hold_binding(&mut self, handle: &str, diagnostic: &str) -> Result<(), String> {
+        self.hold_for(handle, diagnostic, "the branch could not be bound at grant")
+            .await
+    }
+
+    async fn hold_for(
+        &mut self,
+        handle: &str,
+        diagnostic: &str,
+        reason: &str,
+    ) -> Result<(), String> {
         if let Some(budget) = self.budget {
             let elapsed = self.started.elapsed();
             if elapsed >= budget {
                 return Err(format!(
-                    "the machine had no room to run it, and the {}s this batch's own item timeouts allow for waiting elapsed while it queued ({diagnostic}). Lifecycle: `{handle}`.",
+                    "{reason}, and the {}s this batch's own item timeouts allow for waiting elapsed while it queued ({diagnostic}). Lifecycle: `{handle}`.",
                     budget.as_secs(),
                 ));
             }
         }
-        log::info!(
-            "run batch {handle} has no room yet, waiting rather than refusing: {diagnostic}"
-        );
+        log::info!("run batch {handle} is waiting rather than refusing ({reason}): {diagnostic}");
         // Jittered, because everything that reaches this path was refused by the
         // same full waiting room at the same instant. Unjittered backoff makes
         // those probers converge on one schedule and re-arrive together, so the
@@ -10161,7 +10625,7 @@ async fn place_and_run_attempts(
     orch: &Orchestrator,
     mut placement: BatchPlacement,
     batch: ResolvedRunBatch,
-    control: &BatchControl,
+    control: &std::sync::Arc<BatchControl>,
     grant_without_result: &mut Option<crate::fleet::GrantWithoutResult>,
 ) -> PlacedBatch {
     let cancelled = &control.stop_placement;
@@ -10420,11 +10884,30 @@ async fn place_and_run_attempts(
         if let Err(error) = control.persist_recorded_settlement(&orch.fleet).await {
             return PlacedBatch::Refused(error);
         }
-        control.admit().await;
         let executed = orch
             .fleet
-            .submit_run_batch(orch, request, attempt, cancelled)
+            .submit_run_batch(orch, request, attempt, cancelled, Some(control.clone()))
             .await;
+        if let Some(diagnostic) = executed.grant_binding_retry.as_deref() {
+            control
+                .set_waiting(format!("waiting to bind at grant: {diagnostic}"))
+                .await;
+            #[cfg(any(test, feature = "test-utils"))]
+            if control.grant_hooks.pace_retry().await {
+                continue;
+            }
+            let wait = waiting_for_room
+                .as_mut()
+                .expect("the batch entered placement before grant");
+            match cancelled
+                .until(wait.hold_binding(&control.handle(), diagnostic))
+                .await
+            {
+                Some(Ok(())) => continue,
+                Some(Err(spent)) => return PlacedBatch::Refused(spent),
+                None => return cancelled_batch(residence),
+            }
+        }
         if let Some(grant) = executed.grant_without_result {
             *grant_without_result = Some(grant);
         }
@@ -10738,8 +11221,7 @@ struct BatchFacts {
 
 /// Where a batch stands on its way to a machine, as its detached row says.
 struct PlacementStage {
-    /// The fleet has been handed the batch. Until then its row is parked.
-    /// Placement does not decide commit authority's branch hold.
+    /// A grant has bound the batch. Before then its durable row stays parked.
     admitted: bool,
     /// What it waits for while it is not admitted, in a sentence.
     waiting: Option<String>,
@@ -10775,8 +11257,11 @@ pub struct BatchControl {
     /// What a durable record of this batch carries so a later runner process
     /// can settle it; `None` for a host batch, which cannot outlive one.
     persisted: std::sync::Mutex<Option<PersistedSettlement>>,
+    /// The execution base fixed atomically with the durable grant.
+    bound: std::sync::OnceLock<super::branch::BranchResolution>,
+    pending_grant: std::sync::Mutex<Option<PendingGrant>>,
     stage: std::sync::Mutex<PlacementStage>,
-    /// Serializes capture admission with a call recording its durable batch.
+    /// Serializes grant binding with a call recording its durable batch.
     record_gate: tokio::sync::Mutex<()>,
     /// A machine claimed one of the batch's attempts, so it may have run.
     ever_claimed: std::sync::atomic::AtomicBool,
@@ -10821,6 +11306,112 @@ pub struct BatchControl {
     steered_by: std::sync::Mutex<Option<crate::messages::delivery::DirectMessageRef>>,
     /// Fired with `steered_by`, so the call's wait answers with the handle.
     steered: tokio::sync::Notify,
+    #[cfg(any(test, feature = "test-utils"))]
+    grant_hooks: GrantTestHooks,
+}
+
+/// How long a machine that claimed a batch waits, holding its resources, for
+/// the runner to bind the batch's branch before the claim is withdrawn.
+pub(crate) const GRANT_BINDING_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Test hands on the two clocks a grant timeout races: the durable bind's
+/// database COMMIT, and the dispatcher's [`GRANT_BINDING_BUDGET`]. Each is
+/// armed once and consumed by the next bind or budget. The COMMIT gate injects
+/// a pending operation around the real write; it does not interrupt the
+/// engine's own COMMIT.
+#[cfg(any(test, feature = "test-utils"))]
+#[derive(Default)]
+pub(crate) struct GrantTestHooks {
+    commit: std::sync::Mutex<Option<CommitGate>>,
+    budget: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    retry: std::sync::Mutex<Option<RetryGate>>,
+}
+
+/// Replaces the capacity pause before a grant-binding retry: `paused` fires
+/// once the restored batch is between attempts, and it re-enters placement
+/// when `resume` is sent.
+#[cfg(any(test, feature = "test-utils"))]
+struct RetryGate {
+    paused: tokio::sync::oneshot::Sender<()>,
+    resume: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+struct CommitGate {
+    reached: tokio::sync::oneshot::Sender<()>,
+    outcome: tokio::sync::oneshot::Receiver<BindCommit>,
+    landed: LandedGate,
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+struct LandedGate {
+    landed: tokio::sync::oneshot::Sender<()>,
+    observe: tokio::sync::oneshot::Receiver<()>,
+}
+
+/// Whether a gated bind's COMMIT reaches the database.
+#[cfg(any(test, feature = "test-utils"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BindCommit {
+    Lands,
+    Fails,
+}
+
+/// The test's side of a gated bind: `reached` fires once the bind is at its
+/// COMMIT and is waiting on `outcome`; after a landed COMMIT, `landed` fires
+/// and the bind does not return to its awaiter until `observe` is sent.
+#[cfg(any(test, feature = "test-utils"))]
+pub(crate) struct BindCommitProbe {
+    pub reached: tokio::sync::oneshot::Receiver<()>,
+    pub outcome: tokio::sync::oneshot::Sender<BindCommit>,
+    pub landed: tokio::sync::oneshot::Receiver<()>,
+    pub observe: tokio::sync::oneshot::Sender<()>,
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl GrantTestHooks {
+    /// `Err` when the armed COMMIT is told not to land.
+    async fn before_commit(&self) -> Result<Option<LandedGate>, ()> {
+        let gate = self.commit.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let Some(gate) = gate else {
+            return Ok(None);
+        };
+        let _ = gate.reached.send(());
+        match gate.outcome.await {
+            Ok(BindCommit::Lands) => Ok(Some(gate.landed)),
+            _ => Err(()),
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl GrantTestHooks {
+    /// `true` when an armed gate stood in for the capacity pause.
+    async fn pace_retry(&self) -> bool {
+        let gate = self.retry.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let Some(gate) = gate else {
+            return false;
+        };
+        let _ = gate.paused.send(());
+        let _ = gate.resume.await;
+        true
+    }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl LandedGate {
+    async fn hold(self) {
+        let _ = self.landed.send(());
+        let _ = self.observe.await;
+    }
+}
+
+/// A durable bind whose dispatcher has not yet accepted the grant. A timeout
+/// withdraws the machine first, then drains the database commit and undoes this
+/// candidate before another placement can start.
+struct PendingGrant {
+    resolution: Option<super::branch::BranchResolution>,
+    settlement: PersistedSettlement,
 }
 
 /// What a batch's items are doing, as its own task and its machine report.
@@ -10872,6 +11463,8 @@ impl BatchControl {
             interrupter: std::sync::Mutex::new(None),
             phases: std::sync::Mutex::new((std::time::Instant::now(), Vec::new())),
             persisted: std::sync::Mutex::new(None),
+            bound: std::sync::OnceLock::new(),
+            pending_grant: std::sync::Mutex::new(None),
             // Admitted until a routed placement says otherwise: only that path
             // has a stage before a machine.
             stage: std::sync::Mutex::new(PlacementStage {
@@ -10894,6 +11487,8 @@ impl BatchControl {
             backgrounded: tokio::sync::Notify::new(),
             steered_by: std::sync::Mutex::new(None),
             steered: tokio::sync::Notify::new(),
+            #[cfg(any(test, feature = "test-utils"))]
+            grant_hooks: GrantTestHooks::default(),
         })
     }
 
@@ -11322,7 +11917,7 @@ impl BatchControl {
     }
 
     /// Restate what the unplaced batch waits for, on its row too.
-    async fn set_waiting(&self, waiting: String) {
+    pub(crate) async fn set_waiting(&self, waiting: String) {
         let row = {
             let mut stage = self.stage();
             if stage.admitted || stage.waiting.as_deref() == Some(waiting.as_str()) {
@@ -11345,23 +11940,6 @@ impl BatchControl {
             .as_mut()
         {
             persisted.detached = true;
-        }
-    }
-
-    /// The fleet has the batch now. A row written while it waited becomes
-    /// `running`; its captured-base commit authority is unchanged.
-    pub async fn admit(&self) {
-        let row = {
-            let mut stage = self.stage();
-            if stage.admitted {
-                return;
-            }
-            stage.admitted = true;
-            stage.waiting = None;
-            stage.row.clone()
-        };
-        if let Some(db) = row {
-            self.mark_row_admitted(&db).await;
         }
     }
 
@@ -11388,14 +11966,265 @@ impl BatchControl {
         self.stage().row.clone()
     }
 
-    /// Commit authority holds from base capture, not fleet placement.
-    fn holds_branch(&self) -> bool {
-        super::durable_suspend::run_batch_holds_branch(self.commits, self.facts().host)
+    /// Bind before the executor receives any authority to run. The short outer
+    /// dispatch budget covers resolution and recording; fair lock queues share
+    /// a shorter deadline so cleanup retains time within the provisioning ticket.
+    pub(crate) async fn bind_at_grant(
+        &self,
+        orch: &Orchestrator,
+        request: &mut CellRequest,
+    ) -> Result<(), crate::fleet::GrantBindingError> {
+        use crate::fleet::GrantBindingError::{Permanent, Retry};
+        // Leave time for durable cleanup inside the outer claiming-machine budget.
+        // Both fair queues share this deadline, including pre-lock lookup time.
+        let queue_deadline = tokio::time::Instant::now()
+            + GRANT_BINDING_BUDGET.saturating_sub(std::time::Duration::from_secs(1));
+        let remaining = || queue_deadline.saturating_duration_since(tokio::time::Instant::now());
+        let _record = self.record_gate.lock().await;
+        let mut persisted = self
+            .persisted_for_record(&orch.fleet)
+            .ok_or_else(|| Permanent("The batch has no settlement to bind.".into()))?;
+        let facts = self.facts();
+        // Ambient and explicit/service-branch runs keep their prepared input.
+        // A commit_msg alone does not give them a managed publication coordinate.
+        let commits = super::durable_suspend::run_batch_holds_branch(self.commits, facts.host)
+            && facts.store_lock.is_some()
+            && !facts.verdict_only;
+        let location = if commits {
+            Some(
+                super::branch::resolve_current_for_read(orch, &persisted.request)
+                    .await
+                    .map_err(Permanent)?,
+            )
+        } else {
+            None
+        };
+        let _reservation = match location.as_ref() {
+            Some(location) => Some(
+                orch.reserve_branches(
+                    &location.repository_path,
+                    &[&location.rev],
+                    "run batch grant",
+                    remaining(),
+                )
+                .await
+                .map_err(Retry)?,
+            ),
+            None => None,
+        };
+        let _guard = match location.as_ref() {
+            Some(location) => Some(
+                orch.acquire_jj_store_lock_with_timeout(
+                    &location.repository_path,
+                    crate::orchestrator::StoreLockClass::Foreground,
+                    "run batch grant",
+                    Some(remaining()),
+                )
+                .await
+                .map_err(|()| Retry("The project's store is busy at grant.".into()))?,
+            ),
+            None => None,
+        };
+        let bound = match location {
+            Some(location) => {
+                let bound = match self.bound.get() {
+                    Some(bound) => bound.clone(),
+                    None => super::branch::resolve_current_for_read(orch, &persisted.request)
+                        .await
+                        .map_err(Permanent)?,
+                };
+                if bound.repository_path != location.repository_path || bound.rev != location.rev {
+                    return Err(Permanent(
+                        "The run's branch coordinate changed before grant; nothing ran.".into(),
+                    ));
+                }
+                persisted.resolution = Some(PersistedResolution {
+                    project_id: bound.project_id.clone(),
+                    repository_path: bound.repository_path.clone(),
+                    object_repository_path: bound.object_repository_path.clone(),
+                    rev: bound.rev.clone(),
+                    commit_id: bound.commit_id.clone(),
+                    default_commit_id: bound.default_commit_id.clone(),
+                    default_branch: bound.default_branch.clone(),
+                });
+                if let Some(routed) = persisted.routed_request.as_mut() {
+                    routed.base_commit = bound.commit_id.clone();
+                }
+                Some(bound)
+            }
+            None => None,
+        };
+        persisted
+            .granted_ms
+            .get_or_insert_with(|| chrono::Utc::now().timestamp_millis());
+        *self.pending_grant.lock().unwrap_or_else(|p| p.into_inner()) = Some(PendingGrant {
+            resolution: bound.clone(),
+            settlement: persisted.clone(),
+        });
+        if let Some(db) = self.recorded_db() {
+            let json = serde_json::to_string(&persisted)
+                .map_err(|error| Permanent(format!("Could not serialize grant: {error}")))?;
+            #[cfg(any(test, feature = "test-utils"))]
+            let landed = self
+                .grant_hooks
+                .before_commit()
+                .await
+                .map_err(|()| Retry("the grant's database commit did not land".into()))?;
+            if !detached::bind_granted(&db, &self.request_id, commits, &json)
+                .await
+                .map_err(Retry)?
+            {
+                return Err(Permanent(
+                    "The batch was retired before grant; nothing ran.".into(),
+                ));
+            }
+            #[cfg(any(test, feature = "test-utils"))]
+            if let Some(landed) = landed {
+                landed.hold().await;
+            }
+        } else if commits {
+            return Err(Permanent(
+                "The committing batch has no durable row at grant.".into(),
+            ));
+        }
+        if let Some(bound) = bound {
+            request.base_commit = bound.commit_id;
+        }
+        Ok(())
     }
 
-    /// Capture precedes preparation and placement. Before an attempt can run,
-    /// enrich its existing authority with the settlement and residence needed
-    /// to adopt a result after a restart; never dispatch without that write.
+    /// Resolves when the claiming machine has waited [`GRANT_BINDING_BUDGET`]
+    /// for this batch's bind; dispatch then withdraws the claim.
+    pub(crate) async fn grant_binding_budget(&self) {
+        #[cfg(any(test, feature = "test-utils"))]
+        {
+            let held = self
+                .grant_hooks
+                .budget
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
+            if let Some(expire) = held {
+                if expire.await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+                return;
+            }
+        }
+        tokio::time::sleep(GRANT_BINDING_BUDGET).await;
+    }
+
+    /// Gate this batch's next durable bind at its COMMIT.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn gate_bind_commit_for_test(&self) -> BindCommitProbe {
+        let (reached_tx, reached) = tokio::sync::oneshot::channel();
+        let (outcome, outcome_rx) = tokio::sync::oneshot::channel();
+        let (landed_tx, landed) = tokio::sync::oneshot::channel();
+        let (observe, observe_rx) = tokio::sync::oneshot::channel();
+        *self
+            .grant_hooks
+            .commit
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(CommitGate {
+            reached: reached_tx,
+            outcome: outcome_rx,
+            landed: LandedGate {
+                landed: landed_tx,
+                observe: observe_rx,
+            },
+        });
+        BindCommitProbe {
+            reached,
+            outcome,
+            landed,
+            observe,
+        }
+    }
+
+    /// Hold the next grant-binding retry between attempts: the returned
+    /// receiver fires once it is paused, and the sender lets it re-enter
+    /// placement.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn hold_grant_retry_for_test(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (paused_tx, paused) = tokio::sync::oneshot::channel();
+        let (resume, resume_rx) = tokio::sync::oneshot::channel();
+        *self
+            .grant_hooks
+            .retry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(RetryGate {
+            paused: paused_tx,
+            resume: resume_rx,
+        });
+        (paused, resume)
+    }
+
+    /// Replace the next binding budget with one that expires when the
+    /// returned sender fires (and never, if it is dropped).
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn hold_grant_budget_for_test(&self) -> tokio::sync::oneshot::Sender<()> {
+        let (expire, held) = tokio::sync::oneshot::channel();
+        *self
+            .grant_hooks
+            .budget
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(held);
+        expire
+    }
+
+    /// Accept in the same poll that observed the completed bind, before Granted.
+    pub(crate) fn accept_grant(&self) {
+        let pending = self
+            .pending_grant
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+            .expect("only a completed durable bind can be accepted");
+        if let Some(bound) = pending.resolution {
+            let _ = self.bound.set(bound);
+        }
+        self.set_persisted(pending.settlement);
+        let mut stage = self.stage();
+        stage.admitted = true;
+        stage.waiting = None;
+        drop(stage);
+        self.note_claimed();
+    }
+
+    /// A dropped database COMMIT can still commit. Dispatch therefore drains
+    /// its bind after withdrawing the machine and restores this ungranted row
+    /// before retrying. A previous real grant keeps its original authority.
+    pub(crate) async fn discard_ungranted(&self, orch: &Orchestrator) -> Result<(), String> {
+        let _record = self.record_gate.lock().await;
+        let pending = self
+            .pending_grant
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if pending.is_none() || self.bound.get().is_some() {
+            return Ok(());
+        }
+        if let Some(db) = self.recorded_db() {
+            let json = serde_json::to_string(&self.persisted())
+                .map_err(|error| format!("Could not serialize ungranted settlement: {error}"))?;
+            detached::discard_granted(orch, &db, &self.request_id, &json).await?;
+        }
+        Ok(())
+    }
+
+    /// Only a granted committing batch holds its execution base.
+    fn holds_branch(&self) -> bool {
+        super::durable_suspend::run_batch_holds_branch(self.commits, self.facts().host)
+            && self.bound.get().is_some()
+    }
+
+    /// Enrich the parked record before placement. Grant rewrites this snapshot
+    /// with the bound execution base atomically with its running authority.
     async fn persist_recorded_settlement(&self, fleet: &crate::fleet::Fleet) -> Result<(), String> {
         let Some(db) = self.recorded_db() else {
             return Ok(());
@@ -15301,6 +16130,15 @@ mod tests {
         let mut wait = CapacityWait::new(Some(std::time::Duration::ZERO));
         let text = wait.hold("cairn:~/batches/5", "full").await.unwrap_err();
         assert!(text.contains("`cairn:~/batches/5`"), "{text}");
+        let text = wait
+            .hold_binding("cairn:~/batches/5", "store busy")
+            .await
+            .unwrap_err();
+        assert!(
+            text.contains("branch could not be bound at grant"),
+            "{text}"
+        );
+        assert!(!text.contains("machine had no room"), "{text}");
     }
     #[test]
     fn a_declared_budget_counts_from_when_the_batch_starts_waiting_for_room() {
@@ -16383,17 +17221,19 @@ pub mod host_batch_testing {
         .await
     }
 
-    /// Settle a detached batch and wait for its notice: the row settles with
-    /// the batch's output, and exactly one notice reaches the job.
+    /// Settle a detached batch and wait for its notice: the still-open row
+    /// (parked without a grant, or running) settles with the batch's output,
+    /// and exactly one notice reaches the job.
     pub async fn deliver_and_expect_one_notice(
         orch: &Orchestrator,
         request_id: &str,
         tx: tokio::sync::oneshot::Sender<BatchAnswer>,
         output: &str,
     ) {
-        assert_eq!(
-            detached_state(orch, request_id).await.as_deref(),
-            Some("running")
+        let open = detached_state(orch, request_id).await;
+        assert!(
+            matches!(open.as_deref(), Some("parked" | "running")),
+            "{open:?}"
         );
         let _ = tx.send(batch_answer(output));
         eventually(Duration::from_secs(10), || async {
@@ -17508,11 +18348,10 @@ pub(crate) mod host_batch_tests {
             "the batch's result does not ride the sibling's resume"
         );
     }
-    /// The control: the same committing batch with nothing ahead of it is
-    /// admitted before its call must answer, so its row is running and holds
-    /// its branch from the start.
+    /// Home occupancy alone is not a machine grant. Even a vacant home leaves
+    /// a committing batch parked and unheld until the fleet binds it.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_committing_batch_with_a_vacant_home_is_admitted_at_once() {
+    async fn a_committing_batch_with_a_vacant_home_waits_for_grant() {
         let orch = env().await;
         let mut request = call_request(declared_payload());
         request.tool_use_id = None;
@@ -17534,16 +18373,21 @@ pub(crate) mod host_batch_tests {
             occupancy::HomeClaim::Tenant(tenancy) => tenancy,
             other => panic!("a vacant home is taken at once: {other:?}"),
         };
-        control.admit().await;
         let (tx, rx) = tokio::sync::oneshot::channel();
         let text =
             envelope_text(&answer_call(&orch, &request, deadlines, control.clone(), rx).await);
         assert_eq!(
             text,
-            detached::detach_answer_text(&control.handle(), NO_RESUMABLE_CALL)
+            detached::detach_answer_parked_text(
+                &control.handle(),
+                NO_RESUMABLE_CALL,
+                "waiting to be placed"
+            )
         );
-        let (state, holds, _) = detached_row(&orch, &control.request_id).await;
-        assert_eq!((state.as_str(), holds), ("running", 1));
+        let (state, holds, waiting) = detached_row(&orch, &control.request_id).await;
+        assert_eq!(waiting.as_deref(), Some("waiting to be placed"));
+        assert_eq!((state.as_str(), holds), ("parked", 0));
+        assert!(!control.holds_branch());
         deliver_and_expect_one_notice(&orch, &control.request_id, tx, "committed").await;
         drop(tenancy);
     }
@@ -17555,11 +18399,9 @@ pub(crate) mod host_batch_tests {
         control.begin_placement("waiting to be placed".into());
         assert!(!control.holds_branch(), "nothing is held before admission");
         control.leave_home();
-        control.admit().await;
         assert!(!control.holds_branch());
         let home = BatchControl::new(false);
         home.begin_placement("waiting to be placed".into());
-        home.admit().await;
         assert!(
             !home.holds_branch(),
             "a commitless batch in the home never holds it"
@@ -17917,7 +18759,7 @@ pub(crate) mod host_batch_tests {
             cancel::CANCEL_SETTLE_WAIT,
         )
         .await;
-        assert_eq!(report, cancel::CancelReport::Stopped { settled: true });
+        assert_eq!(report, cancel::CancelReport::CancelledBeforeGrant);
         tokio::time::timeout(ms(1_000), task)
             .await
             .unwrap()
@@ -18130,7 +18972,17 @@ pub(crate) mod host_batch_tests {
         };
         placement.template.executor = Some(named("exec-a"));
         placement.template.wait_horizon_unix_ms = u64::MAX;
-        let (_settlement, batch) = real_placement_batch(&orch).await;
+        let (settlement, batch) = real_placement_batch(&orch).await;
+        // What `run_routed_batch` installs before placement, so the grant has
+        // a settlement to bind.
+        control.set_facts(BatchFacts {
+            store_lock: settlement.store_lock.clone(),
+            host: false,
+            may_park: true,
+            verdict_only: settlement.verdict_only,
+            background: Background::Never,
+        });
+        control.set_persisted(settlement.persist(placement.residence));
         let task = {
             let orch = orch.clone();
             let control = control.clone();
@@ -18538,7 +19390,7 @@ pub(crate) mod host_batch_tests {
             cancel::CANCEL_SETTLE_WAIT,
         )
         .await;
-        assert_eq!(report, cancel::CancelReport::Stopped { settled: true });
+        assert_eq!(report, cancel::CancelReport::CancelledBeforeGrant);
         let (verdict, output) = settled_verdict_and_output(&orch, &control.request_id).await;
         assert!(verdict.starts_with("it was never placed"), "{verdict}");
         assert!(output.contains("cancelled by operator"), "{output}");
@@ -19358,7 +20210,6 @@ pub(crate) mod host_batch_tests {
             assert_eq!(control.unplaced().as_deref(), Some(waiting));
             assert_eq!(successor_turns(&orch).await, 0, "nothing resumes the turn");
 
-            control.admit().await;
             assert!(control.begin_settling(), "the batch was not cancelled");
             deliver_and_expect_one_notice(&orch, &control.request_id, tx, "the suite passed").await;
             assert_eq!(tool_results_for_the_call(&orch).await, 0);
@@ -19452,11 +20303,23 @@ pub(crate) mod host_batch_tests {
         );
         assert!(control.begin_settling(), "the batch was not cancelled");
 
-        control.admit().await;
         assert_eq!(
             detached_state(&orch, &control.request_id).await.as_deref(),
-            Some("running"),
-            "its placement admitted the row it was steered into"
+            Some("parked"),
+            "submission alone cannot admit the row it was steered into"
+        );
+        let persisted = PersistedSettlement::for_test(None, None, None);
+        assert!(detached::bind_granted(
+            &orch.db.local,
+            &control.request_id,
+            false,
+            &serde_json::to_string(&persisted).unwrap(),
+        )
+        .await
+        .unwrap());
+        assert_eq!(
+            detached_state(&orch, &control.request_id).await.as_deref(),
+            Some("running")
         );
         detached::settle_after_park(
             &orch,

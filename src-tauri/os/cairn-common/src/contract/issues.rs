@@ -22,6 +22,8 @@ pub(crate) const ISSUE_CONTRACT: ResourceContract =
                 required: &[],
                 optional: &[
                     TITLE,
+                    KeySpec::new("endorse", KeyType::Bool, "true spends a share of your thread's one unit on this issue; false withdraws it"),
+                    KeySpec::new("reason", KeyType::Str, "why, kept with the endorsement"),
                     DESCRIPTION,
                     LABELS,
                     KeySpec::new(

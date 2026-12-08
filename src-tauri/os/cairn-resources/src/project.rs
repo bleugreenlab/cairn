@@ -2292,7 +2292,7 @@ mod project_issues_query_tests {
                 "{}",
                 page.body
             );
-            let issue = crate::issue::read_issue(&db, &db, "lbl", number)
+            let issue = crate::issue::read_issue(&db, &db, &[], "lbl", number)
                 .await
                 .unwrap();
             assert!(issue.contains(&format!("Status: {status} |")), "{issue}");

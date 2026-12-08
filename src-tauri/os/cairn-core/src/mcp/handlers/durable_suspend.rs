@@ -851,9 +851,10 @@ pub(crate) async fn await_inner_wait_release(db: &LocalDb, record: &Record) {
     }
 }
 
-/// A committing batch holds from capture of its immutable base through
-/// settlement, including while queued. A commitless batch never holds the
-/// branch: its checkout is aligned at entry and guarded by the executor's
+/// Whether a batch has branch commit authority. The durable hold begins only
+/// when a machine grants it, not while it queues; readers also check the
+/// batch's bound/running state. A commitless batch never holds the branch:
+/// its checkout is aligned at entry and guarded by the executor's
 /// residency operation lock through all commands. Logical writes do not edit
 /// that checkout, and terminal refresh is deferred while its home is occupied.
 pub(crate) fn run_batch_holds_branch(commits: bool, host: bool) -> bool {
@@ -4987,12 +4988,10 @@ mod tests {
     enum AbandonmentExit {
         StartupRedrive,
     }
-    /// Abandoning a run batch's wait moves its branch hold onto a `running`
-    /// detached row, whose ending releases it. When the batch settles while
-    /// the abandonment is still unfinished, that release finds the abandoned
-    /// wait still holding and serves nothing, so the wait's own cancellation
-    /// is the last hold to end, and it must release the branch. Each exit that
-    /// finishes an abandonment serves the deferred replay, without a restart.
+    /// Startup redrives an interrupted abandonment even when its batch already
+    /// settled. The canonical terminal row suppresses the stale wait's hold;
+    /// finishing the abandonment also retries any replay left queued when the
+    /// host stopped before the batch's release callback ran.
     async fn finishing_an_abandonment_serves_the_deferred_replay(exit: AbandonmentExit) {
         let (orch, base, _) = durable_env().await;
         let db = &orch.db.local;
@@ -5005,8 +5004,19 @@ mod tests {
             AbandonmentExit::StartupRedrive => AbandonCause::OperatorCompact,
         };
         assert!(mark_abandoned(db, &held.id, first).await.unwrap());
-        // Its batch then settled. Its detached row's release ran while the
-        // abandoned wait still held the branch, so it served nothing.
+        assert!(
+            crate::orchestrator::base_advance::inflight_run_batch_on_branch(
+                db,
+                "job-1",
+                "agent/held",
+            )
+            .await
+            .unwrap()
+            .is_some(),
+            "the running batch holds while abandonment is unfinished"
+        );
+        // Its batch settled durably, but the host stopped before its release
+        // callback could serve the queued replay.
         db.execute(
             "UPDATE run_batch_detached SET state='settled', settled_ms=1 WHERE request_id='request-1' AND state='running'",
             (),
@@ -5023,8 +5033,8 @@ mod tests {
             .unwrap()
         };
         assert!(
-            holder().await.is_some(),
-            "the abandoned wait is the one hold left"
+            holder().await.is_none(),
+            "the canonical settled batch suppresses its stale abandoned wait"
         );
         assert_eq!(deferred_replays(db).await, 1);
 

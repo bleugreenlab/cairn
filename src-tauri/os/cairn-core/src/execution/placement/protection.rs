@@ -119,7 +119,12 @@ struct Position {
     fact: super::projection::FactTier,
 }
 
-fn position(state: &QueueState, id: &str, facts: &HashMap<String, ExecutionFact>) -> String {
+fn position(
+    state: &QueueState,
+    id: &str,
+    facts: &HashMap<String, ExecutionFact>,
+    tier: &super::projection::FactTier,
+) -> String {
     let item = state.item(id);
     let subject = facts.get(id);
     let owner_entries: Vec<_> = state
@@ -149,7 +154,7 @@ fn position(state: &QueueState, id: &str, facts: &HashMap<String, ExecutionFact>
             .map(|at| at + 1),
         owner_size: owner_entries.len(),
         parked: item.is_some_and(|item| item.parked),
-        fact: super::projection::FactTier::default(),
+        fact: tier.clone(),
     })
     .expect("position is serializable")
 }
@@ -168,7 +173,7 @@ pub async fn record_conn(
     for id in mutation.ids() {
         let mut rows = conn
             .query(
-                "SELECT membership_id, project_id, owner_key FROM run_queue WHERE execution_id=?1",
+                "SELECT membership_id, project_id, owner_key, demand, support FROM run_queue WHERE execution_id=?1",
                 params![id],
             )
             .await?;
@@ -179,6 +184,10 @@ pub async fn record_conn(
         let membership: String = row.text(0)?;
         let project: String = row.text(1)?;
         let owner: String = row.text(2)?;
+        let tier = super::projection::FactTier {
+            demand: u32::try_from(row.i64(3)?).unwrap_or_default(),
+            support: row.text(4)?.parse().unwrap_or_default(),
+        };
         drop(rows);
         let mut locks = conn
             .query(
@@ -249,7 +258,7 @@ pub async fn record_conn(
             "INSERT INTO queue_overrides(id,execution_id,membership_id,project_id,owner_key,actor_json,operation,before_json,after_json,protection_before,protection_after,comparison_ids_json,created_at)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
             params![uuid::Uuid::new_v4().to_string(),id,membership,project,owner,actor_json,mutation.operation(),
-                position(before,id,facts),position(after,id,facts),i64::from(was_pinned),i64::from(pinned),
+                position(before,id,facts,&tier),position(after,id,facts,&tier),i64::from(was_pinned),i64::from(pinned),
                 serde_json::to_string(&comparison_ids).expect("ids serialize"),now],
         ).await?;
     }

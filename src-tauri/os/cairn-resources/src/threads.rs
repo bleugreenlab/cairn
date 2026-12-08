@@ -155,6 +155,7 @@ fn thread_delivery_semantics(status: &str) -> &'static str {
 ///
 pub(super) async fn read_thread(
     db: &LocalDb,
+    dbs: &[std::sync::Arc<LocalDb>],
     project_key: &str,
     name: &str,
     path: &[String],
@@ -265,6 +266,25 @@ pub(super) async fn read_thread(
     .await
     .and_then(|header| header);
     let (mut out, id, canonical) = header?;
+    let shares =
+        cairn_core::internal::execution::placement::endorsement::shares_of(dbs, &id).await?;
+    if !shares.is_empty() {
+        out.push_str("\n## endorses\n\n");
+        for share in shares {
+            let issue = cairn_uri::build_issue_uri(&share.project_key, share.issue_number);
+            out.push_str(&format!(
+                "- {issue} · {} · {} · {}",
+                share.title,
+                share.share.display_share(),
+                cairn_core::internal::clock::age(share.since)
+            ));
+            if !share.reason.is_empty() {
+                out.push_str(&format!(" · {}", share.reason));
+            }
+            out.push('\n');
+        }
+        out.push('\n');
+    }
     out.push_str(
         &render_root_children(
             db,
@@ -299,6 +319,170 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn endorsement_reply_reads_and_queue_agree_as_shares_change() {
+        use cairn_core::internal::db::DbState;
+        use cairn_core::internal::mcp::types::McpCallbackRequest;
+        use cairn_core::internal::orchestrator::{Orchestrator, OrchestratorBuilder};
+        use cairn_core::internal::services::testing::TestServicesBuilder;
+        use cairn_core::internal::storage::SearchIndex;
+        use std::sync::Arc;
+
+        async fn endorse(orch: &Orchestrator, id: &str, value: bool, reason: &str) -> String {
+            let issue = cairn_core::issues::crud::get(&orch.db.local, id)
+                .await
+                .unwrap()
+                .unwrap();
+            cairn_core::issues::endorsement::set(
+                orch,
+                &McpCallbackRequest {
+                    run_id: Some("r-support".into()),
+                    ..Default::default()
+                },
+                &issue,
+                Some(value),
+                Some(reason),
+            )
+            .await
+            .unwrap()
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let db = Arc::new(fixture().await);
+        db.execute_script(
+            "INSERT INTO issues (id, project_id, number, title, status, created_at, updated_at)
+             VALUES ('i-other', 'p-threads', 13, 'Other issue', 'active', 4, 4),
+                    ('i-third', 'p-threads', 14, 'Third issue', 'active', 4, 4);
+             INSERT INTO threads (id, project_id, name, created_at, updated_at)
+             VALUES ('t-support', 'p-threads', 'supporter', 1, 1);
+             INSERT INTO jobs (id, thread_id, project_id, node_name, agent_config_id, status, created_at, updated_at, uri_segment)
+             VALUES ('j-support', 't-support', 'p-threads', 'thread', 'thread', 'running', 1, 1, 'thread');
+             INSERT INTO runs (id, project_id, job_id, status, created_at, updated_at)
+             VALUES ('r-support', 'p-threads', 'j-support', 'live', 1, 1);
+             INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq)
+             VALUES ('e-child', 'recipe-default', 'i-child', 'p-threads', 'running', 1, 1);",
+        ).await.unwrap();
+        let search = Arc::new(SearchIndex::open_or_create(temp.path().join("search")).unwrap());
+        let orch = OrchestratorBuilder::new(
+            Arc::new(DbState::new(db.clone(), search)),
+            Arc::new(TestServicesBuilder::new().build()),
+            temp.path().join("config"),
+            Arc::new(crate::ResourcesHost),
+        )
+        .build();
+        let dbs = orch.db.all_dbs().await;
+        endorse(&orch, "i-child", true, "unblocks storage").await;
+        for (id, value, reason, share, active, name) in [
+            ("i-child", true, "unblocks storage", "1", 1, "supporter"),
+            ("i-other", true, "shared foundation", "1/2", 2, "supporter"),
+            ("i-third", true, "third reason", "1/3", 3, "supporter"),
+            ("i-third", false, "", "1/2", 2, "renamed"),
+        ] {
+            if name == "renamed" {
+                db.execute_script("UPDATE threads SET name='renamed' WHERE id='t-support'")
+                    .await
+                    .unwrap();
+            }
+            let reply = endorse(&orch, id, value, reason).await;
+            assert!(reply.contains(share) && reply.contains(name), "{reply}");
+            let thread = read_thread(
+                &db,
+                &dbs,
+                "thr",
+                name,
+                &[],
+                ChildSelection::Live,
+                &WorkObserver::nothing(),
+            )
+            .await
+            .unwrap();
+            let endorses = thread
+                .split("## endorses\n\n")
+                .nth(1)
+                .expect(&thread)
+                .split("\n\n")
+                .next()
+                .unwrap();
+            assert_eq!(endorses.lines().count(), active, "{thread}");
+            for (number, title, reason) in [
+                (12, "Child issue", "unblocks storage"),
+                (13, "Other issue", "shared foundation"),
+            ] {
+                let issue = crate::issue::read_issue(&db, &db, &dbs, "thr", number)
+                    .await
+                    .unwrap();
+                if active == 1 && number == 13 {
+                    assert!(!issue.contains("## endorsed by"), "{issue}");
+                    continue;
+                }
+                assert!(
+                    issue.contains(&format!(
+                        "## endorsed by\n\n- cairn://p/thr/{name} · {share}\n"
+                    )),
+                    "{issue}"
+                );
+                let since = db.query_one(
+                    "SELECT since FROM issue_endorsements WHERE issue_id=(SELECT id FROM issues WHERE number=?1)",
+                    (number,), |row| row.i64(0),
+                ).await.unwrap();
+                let since = cairn_core::internal::clock::age(since);
+                assert!(
+                    endorses.contains(&format!(
+                        "- cairn://p/thr/{number} · {title} · {share} · {since} · {reason}"
+                    )),
+                    "{thread}"
+                );
+                if number == 12 {
+                    assert!(
+                        issue.find("## family").unwrap() < issue.find("## endorsed by").unwrap()
+                    );
+                }
+            }
+            assert_eq!(endorses.matches(&format!(" · {share} · ")).count(), active);
+            let third = crate::issue::read_issue(&db, &db, &dbs, "thr", 14)
+                .await
+                .unwrap();
+            assert_eq!(third.contains("## endorsed by"), active == 3, "{third}");
+            let stored = db
+                .query_one(
+                    "SELECT support FROM run_queue WHERE execution_id='e-child'",
+                    (),
+                    |row| row.text(0),
+                )
+                .await
+                .unwrap();
+            assert_eq!(stored, if share == "1" { "1/1" } else { share });
+            let queue = crate::queue::view(&orch).await.unwrap();
+            let row = queue
+                .items
+                .iter()
+                .find(|row| row.item.execution_id == "e-child")
+                .expect("queued execution");
+            assert_eq!(row.endorsed_by, vec![name.to_string()]);
+            assert!(crate::queue::render(&queue).contains(&format!("endorsed by {name}")));
+        }
+        endorse(&orch, "i-child", false, "").await;
+        endorse(&orch, "i-other", false, "").await;
+        let issue = crate::issue::read_issue(&db, &db, &dbs, "thr", 12)
+            .await
+            .unwrap();
+        let thread = read_thread(
+            &db,
+            &dbs,
+            "thr",
+            "renamed",
+            &[],
+            ChildSelection::Live,
+            &WorkObserver::nothing(),
+        )
+        .await
+        .unwrap();
+        assert!(!issue.contains("## endorsed by"), "{issue}");
+        assert!(!thread.contains("## endorses"), "{thread}");
+        let queue = crate::queue::view(&orch).await.unwrap();
+        assert!(queue.items.iter().all(|row| row.endorsed_by.is_empty()));
+    }
+
+    #[tokio::test]
     async fn collection_and_overview_render_first_class_thread_fields() {
         let db = fixture().await;
         let collection = read_project_threads(&db, "thr").await.unwrap();
@@ -330,6 +514,7 @@ mod tests {
 
         let overview = read_thread(
             &db,
+            &[],
             "thr",
             "retired-topic",
             &[],
@@ -399,6 +584,7 @@ mod tests {
         let name = path.rsplit('/').next().unwrap();
         read_thread(
             db,
+            &[],
             "thr",
             name,
             &[],

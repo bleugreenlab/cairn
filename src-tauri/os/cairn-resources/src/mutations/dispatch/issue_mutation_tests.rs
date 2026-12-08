@@ -501,9 +501,15 @@ async fn creating_an_issue_with_an_unknown_label_creates_the_label() {
         vec!["execution-fabric"]
     );
 
-    let rendered = crate::issue::read_issue(&orch.db.local, &orch.db.local, "cairn", 2)
-        .await
-        .unwrap();
+    let rendered = crate::issue::read_issue(
+        &orch.db.local,
+        &orch.db.local,
+        &orch.db.all_dbs().await,
+        "cairn",
+        2,
+    )
+    .await
+    .unwrap();
     assert!(rendered.contains("execution-fabric"), "in: {rendered}");
 }
 
@@ -574,9 +580,15 @@ async fn patching_labels_whose_names_share_a_long_slug_prefix_attaches_each() {
     vocabulary_names.sort();
     assert_eq!(vocabulary_names, names.to_vec());
 
-    let rendered = crate::issue::read_issue(&orch.db.local, &orch.db.local, "cairn", number)
-        .await
-        .unwrap();
+    let rendered = crate::issue::read_issue(
+        &orch.db.local,
+        &orch.db.local,
+        &orch.db.all_dbs().await,
+        "cairn",
+        number,
+    )
+    .await
+    .unwrap();
     for name in &names {
         assert!(rendered.contains(name.as_str()), "{name} in: {rendered}");
     }

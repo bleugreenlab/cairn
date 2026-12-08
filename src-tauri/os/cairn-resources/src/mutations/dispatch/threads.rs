@@ -1190,13 +1190,21 @@ pub(super) async fn dispatch(
                     if dry_run {
                         format!("Would delete thread {project}/{name}")
                     } else {
-                        cairn_core::threads::crud::delete(
+                        let released = cairn_core::threads::crud::delete(
                             &db,
                             orch.services.emitter.as_ref(),
                             &thread.id,
+                            &orch.anon_device_manager.device_id(),
                         )
                         .await
                         .map_err(|e| build_failure(index, item, e.to_string()))?;
+                        if released {
+                            if let Err(error) = cairn_core::execution::queue::settle(orch).await {
+                                log::warn!(
+                                    "Queue settlement after thread deletion failed: {error}"
+                                );
+                            }
+                        }
                         let _ = orch.services.emitter.emit(
                             "db-change",
                             cairn_core::internal::notify::thread_db_change(&thread, "delete"),

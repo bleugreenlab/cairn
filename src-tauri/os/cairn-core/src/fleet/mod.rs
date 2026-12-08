@@ -155,7 +155,7 @@ use dispatch::{
     LeaderPreparation, RunnerStop,
 };
 pub(crate) use dispatch::{
-    BatchPace, ExecutedRequest, GrantWithoutResult, PlacementStop, RequestReport,
+    BatchPace, ExecutedRequest, GrantBindingError, GrantWithoutResult, PlacementStop, RequestReport,
 };
 pub use health::{evidence_context, SnapshotReceipt};
 #[cfg(test)]
@@ -2664,6 +2664,70 @@ impl Fleet {
         let generation = self.attach_executor(sender);
         self.announce_room_for_test(COLOCATED_EXECUTOR_ID, generation);
         generation
+    }
+
+    /// Attach the remote machine `id`, serving `project`, through the Hello
+    /// path a real link takes, and report its first account empty: a machine
+    /// that holds no work. Hands back every frame this runner sends it.
+    pub fn attach_reported_remote_for_test(
+        &self,
+        id: &str,
+        project: &str,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<cairn_common::executor_protocol::ExecutorMessage>
+    {
+        use cairn_common::executor_protocol::{
+            ExecutorAdvertisement, ExecutorCapabilities, ExecutorIdentity,
+        };
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let advertisement = ExecutorAdvertisement {
+            identity: ExecutorIdentity {
+                device_id: format!("device-{id}"),
+                executor_id: id.into(),
+                display_name: id.into(),
+            },
+            capabilities: ExecutorCapabilities {
+                os: std::env::consts::OS.into(),
+                arch: std::env::consts::ARCH.into(),
+                logical_cores: 8,
+                concurrency_capacity: None,
+                toolchains: Vec::new(),
+                projects_served: vec![project.into()],
+                fence_unavailable: None,
+                disk_budget_bytes: None,
+                memory_budget_bytes: None,
+                sandbox: None,
+                toolchain_detection: None,
+                build_prerequisites: None,
+                containment: None,
+                page_call_programs: None,
+                github_credential: None,
+                publish_isolation: None,
+                machine_services: Vec::new(),
+                credential_floor_service_residents: false,
+                resident_output_end: false,
+                service_bounds: None,
+            },
+            current_load: 0,
+            node_scratches: Vec::new(),
+            observed_at_unix_ms: unix_time_ms(),
+            liveness_observed_at_unix_ms: None,
+            facts_stale_refresh_blocked: None,
+            last_refresh: None,
+        };
+        let generation = self
+            .attach_advertised_executor(
+                listener::ExecutorHello::current(advertisement),
+                sender,
+                false,
+            )
+            .expect("a test machine attaches");
+        self.set_executor_snapshot(id, generation, Default::default(), Default::default());
+        assert_eq!(
+            self.lock_connections().get(id).unwrap().snapshots_received,
+            1
+        );
+        self.announce_room_for_test(id, generation);
+        receiver
     }
 
     /// [`Self::announce_room_for_test`], with the memory room `memory`

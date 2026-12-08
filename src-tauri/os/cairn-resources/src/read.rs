@@ -1542,6 +1542,7 @@ pub async fn produce_cairn_resource(
             | CairnResource::ThreadService { .. }
             | CairnResource::ProjectCheckRequest { .. }
             | CairnResource::ProjectRequest { .. }
+            | CairnResource::Request { .. }
     ) && find_query_value(&split.params, "format") == Some("json");
     // A raw artifact read returns the stored JSON and nothing else, so a caller
     // can parse the read result directly: guidance belongs in the Markdown
@@ -3181,7 +3182,7 @@ async fn render_resource_body(
                 {
                     Ok(observer) => {
                         super::threads::read_thread(
-                            db, &project, &name, &path, selection, &observer,
+                            db, &orch.db.all_dbs().await, &project, &name, &path, selection, &observer,
                         )
                         .await?
                     }
@@ -3293,8 +3294,9 @@ async fn render_resource_body(
             if let Some(error) = reject_query_params("issue", &params) {
                 Err(error)
             } else {
+                let dbs = orch.db.all_dbs().await;
                 let mut overview =
-                    off_frame(|| read_issue(db, &orch.db.local, &project, number)).await?;
+                    off_frame(|| read_issue(db, &orch.db.local, &dbs, &project, number)).await?;
                 overview.push_str(
                     &super::vcs::branch_summaries(
                         orch,

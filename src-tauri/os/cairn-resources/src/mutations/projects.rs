@@ -295,9 +295,16 @@ pub(super) async fn apply_projects_create(
             jj_binary_path: &orch.jj_binary_path,
             config_dir: &orch.config_dir,
         }),
+        &orch.anon_device_manager.device_id(),
     )
-    .await
-    .map_err(|error| error.to_string())?;
+    .await;
+    if project.is_err() {
+        // A failed creation can have deleted a project visible to other writers.
+        if let Err(error) = cairn_core::execution::queue::settle(orch).await {
+            log::warn!("Queue settlement after project creation rollback failed: {error}");
+        }
+    }
+    let project = project.map_err(|error| error.to_string())?;
 
     // The project was created by this call, so no job can reference its
     // default yet and no installer can be reading it.

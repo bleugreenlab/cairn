@@ -1443,6 +1443,40 @@ mod tests {
         .build()
     }
 
+    #[tokio::test]
+    async fn status_resolutions_release_endorsements_without_revival() {
+        use crate::issues::crud::endorsement_lifecycle_tests::{assert_released, seed};
+        for status in ["merged", "closed", "done"] {
+            let orch = orch_with_queued_job().await;
+            let db = &orch.db.local;
+            seed(db, "issue-1").await;
+            db.execute("UPDATE issues SET status='failed' WHERE id='issue-1'", ())
+                .await
+                .unwrap();
+            assert_eq!(
+                db.query_one(
+                    "SELECT COUNT(*) FROM issue_endorsements WHERE ended_at IS NULL",
+                    (),
+                    |row| row.i64(0)
+                )
+                .await
+                .unwrap(),
+                2
+            );
+            update_status(&orch, "issue-1", status, ResolutionActor::User)
+                .await
+                .unwrap();
+            assert_released(db, "issue-1", status).await;
+            update_status(&orch, "issue-1", status, ResolutionActor::User)
+                .await
+                .unwrap();
+            crud::unresolve(db, &*orch.services.clock, "issue-1")
+                .await
+                .unwrap();
+            assert_released(db, "issue-1", status).await;
+        }
+    }
+
     /// A failed project lookup is not evidence that there is no store: it is
     /// retried, and only a lookup that keeps failing refuses, before anything is
     /// recorded. A lookup that fails once and then succeeds takes the hold.

@@ -1,25 +1,25 @@
-//! Derived demand's reorder: the one place the settle pass changes the order
+//! Derived facts' reorder: the one place the settle pass changes the order
 //! of waiting entries by fact rather than by hand or by value.
 //!
-//! An entry's demand is the number of distinct other threads whose held work
-//! waits on its issue (read by [`crate::execution::placement::demand`]). It is
-//! recorded on every known entry, seated and parked ones included, so a
-//! reader always sees who is waiting. Only movable slots are reordered:
+//! Demand counts distinct other threads whose held work waits on an issue;
+//! support is the exact sum of its endorsers' shares. Both are recorded on
+//! every known entry, including seated and parked ones. Only movable slots are reordered:
 //! entries that are known, were not seated before this pass, are not parked
-//! and are not pinned. Those entries are stable-sorted by demand, descending,
+//! and are not pinned. Those entries are stable-sorted by demand then exact
+//! support, both descending,
 //! back into the same slots; every other index keeps its entry. Seated work is
 //! never displaced and the fleet cap never bypassed, and because the pass
-//! decides after this step, a seat freed this pass goes to the highest-demand
+//! decides after this step, a seat freed this pass goes to the highest (demand, support)
 //! waiting entry.
 
 use std::collections::{HashMap, HashSet};
 
 use super::{ExecutionFact, StoredRow};
 
-/// What one demand step did to the list.
+/// What one facts step did to the list.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DemandStep {
-    /// A count or a position changed, so the list must be stored.
+    /// A stored fact or a position changed, so the list must be stored.
     pub changed: bool,
     /// The entries whose slots the step was free to reorder.
     pub movable: HashSet<String>,
@@ -61,12 +61,12 @@ pub fn previously_seated(
     seated
 }
 
-/// Record each live entry's demand (`demand`, absent meaning zero) and
-/// stable-sort the movable slots by it, descending. `rows` are this pass's
+/// Record each live entry's demand and exact support (absent means zero),
+/// then stable-sort movable slots by (demand, support), descending. `rows` are this pass's
 /// rows after membership; `before` the stored rows it started from; `pins`
 /// the entries an explicit move protects.
 #[allow(clippy::too_many_arguments)]
-pub fn plan_demand(
+pub fn plan_facts(
     rows: &mut [StoredRow],
     before: &[StoredRow],
     facts: &HashMap<String, ExecutionFact>,
@@ -74,13 +74,29 @@ pub fn plan_demand(
     inherited: &HashMap<String, String>,
     pins: &HashSet<String>,
     demand: &HashMap<String, u32>,
+    endorsement: &HashMap<
+        String,
+        (
+            crate::execution::placement::endorsement::Support,
+            Vec<String>,
+        ),
+    >,
     cap: usize,
 ) -> DemandStep {
     let mut step = DemandStep::default();
-    // An entry no open database can read keeps the count it last had.
+    // An entry no open database can read keeps its last recorded facts.
     for row in rows.iter_mut() {
         if facts.contains_key(&row.execution_id) {
             let count = demand.get(&row.execution_id).copied().unwrap_or(0);
+            let (support, endorsed_by) = endorsement
+                .get(&row.execution_id)
+                .cloned()
+                .unwrap_or_default();
+            if row.support != support || row.endorsed_by != endorsed_by {
+                row.support = support;
+                row.endorsed_by = endorsed_by;
+                step.changed = true;
+            }
             if row.demand != count {
                 row.demand = count;
                 step.changed = true;
@@ -100,7 +116,12 @@ pub fn plan_demand(
         .map(|(at, _)| at)
         .collect();
     let mut movers: Vec<StoredRow> = slots.iter().map(|&at| rows[at].clone()).collect();
-    movers.sort_by_key(|row| std::cmp::Reverse(row.demand));
+    movers.sort_by_key(|row| {
+        (
+            std::cmp::Reverse(row.demand),
+            std::cmp::Reverse(row.support.clone()),
+        )
+    });
     for (&at, mut row) in slots.iter().zip(movers) {
         step.movable.insert(row.execution_id.clone());
         if rows[at].execution_id != row.execution_id {
@@ -128,6 +149,8 @@ mod tests {
                 rank: at as i64 + 1,
                 parked: false,
                 demand: 0,
+                support: Default::default(),
+                endorsed_by: Vec::new(),
             })
             .collect()
     }
@@ -156,7 +179,7 @@ mod tests {
         let facts = live(list);
         let mut rows = before.clone();
         let pins = pins.iter().map(|id| (*id).to_string()).collect();
-        let step = plan_demand(
+        let step = plan_facts(
             &mut rows,
             &before,
             &facts,
@@ -164,6 +187,7 @@ mod tests {
             &HashMap::new(),
             &pins,
             &counts(demand),
+            &HashMap::new(),
             cap,
         );
         Run { rows, step }
@@ -191,7 +215,7 @@ mod tests {
         };
         let facts = live(&["seated", "a", "parked"]);
         let mut rows = before.clone();
-        let step = plan_demand(
+        let step = plan_facts(
             &mut rows,
             &before,
             &facts,
@@ -199,6 +223,7 @@ mod tests {
             &HashMap::new(),
             &HashSet::new(),
             &counts(&[("seated", 1), ("parked", 2)]),
+            &HashMap::new(),
             1,
         );
         assert_eq!(order(&rows), ["seated", "a", "parked"]);
@@ -247,7 +272,7 @@ mod tests {
         before[3].demand = 1;
         let facts = live(&["was", "a", "b", "still"]);
         let mut rows = before.clone();
-        plan_demand(
+        plan_facts(
             &mut rows,
             &before,
             &facts,
@@ -255,6 +280,7 @@ mod tests {
             &HashMap::new(),
             &HashSet::new(),
             &counts(&[("still", 1)]),
+            &HashMap::new(),
             0,
         );
         assert_eq!(order(&rows), ["still", "was", "a", "b"]);
@@ -274,7 +300,7 @@ mod tests {
         let known: HashSet<String> = list.iter().map(|id| (*id).to_string()).collect();
         let mut rows = plan_membership(before.clone(), &facts, &known).rows;
         assert_eq!(rows.len(), 31);
-        plan_demand(
+        plan_facts(
             &mut rows,
             &before,
             &facts,
@@ -282,6 +308,7 @@ mod tests {
             &HashMap::new(),
             &HashSet::new(),
             &counts(&[("b", 1)]),
+            &HashMap::new(),
             30,
         );
         let state = super::super::decide(&rows, &facts, 30);
@@ -307,7 +334,7 @@ mod tests {
             .map(|id| (*id).to_string())
             .collect();
         let mut rows = plan_membership(before.clone(), &facts, &known).rows;
-        plan_demand(
+        plan_facts(
             &mut rows,
             &before,
             &facts,
@@ -315,6 +342,7 @@ mod tests {
             &HashMap::new(),
             &HashSet::new(),
             &counts(&[("low", 1), ("high", 2)]),
+            &HashMap::new(),
             1,
         );
         assert!(super::super::decide(&rows, &facts, 1).runs("high"));
@@ -340,7 +368,7 @@ mod tests {
             Some("old")
         );
         let mut rows = membership.rows;
-        let step = plan_demand(
+        let step = plan_facts(
             &mut rows,
             &before,
             &facts,
@@ -348,9 +376,113 @@ mod tests {
             &membership.inherited,
             &HashSet::new(),
             &counts(&[("a", 1)]),
+            &HashMap::new(),
             1,
         );
         assert!(!step.movable.contains("new"));
         assert_eq!(order(&rows), ["old", "new", "a"]);
+    }
+    fn supported(
+        spec: &[(&str, &str)],
+    ) -> HashMap<
+        String,
+        (
+            crate::execution::placement::endorsement::Support,
+            Vec<String>,
+        ),
+    > {
+        spec.iter()
+            .map(|(id, support)| {
+                (
+                    (*id).into(),
+                    (support.parse().unwrap(), vec!["endorser".into()]),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn support_breaks_only_equal_demand_ties_stably_across_and_within_owners() {
+        let before = rows(&["seat", "a1", "b1", "a2", "b2", "d"]);
+        let mut facts = live(&["seat", "a1", "b1", "a2", "b2", "d"]);
+        facts.get_mut("b1").unwrap().thread_id = Some("other".into());
+        facts.get_mut("b2").unwrap().thread_id = Some("other".into());
+        let mut rows = before.clone();
+        plan_facts(
+            &mut rows,
+            &before,
+            &facts,
+            &known(&facts),
+            &HashMap::new(),
+            &HashSet::new(),
+            &counts(&[("d", 1)]),
+            &supported(&[("a2", "5/1"), ("b2", "5/1"), ("seat", "9/1")]),
+            1,
+        );
+        assert_eq!(order(&rows), ["seat", "d", "a2", "b2", "a1", "b1"]);
+        assert_eq!(
+            rows[0].support.to_string(),
+            "9/1",
+            "seats carry the current fact"
+        );
+        let before = rows.clone();
+        // Losing support retains the prior pairwise order at the head of the new band.
+        plan_facts(
+            &mut rows,
+            &before,
+            &facts,
+            &known(&facts),
+            &HashMap::new(),
+            &HashSet::new(),
+            &counts(&[("d", 1)]),
+            &supported(&[("b2", "5/1")]),
+            1,
+        );
+        assert_eq!(order(&rows), ["seat", "d", "b2", "a2", "a1", "b1"]);
+    }
+
+    #[test]
+    fn support_respects_pins_parks_unknowns_and_previous_seats_and_takes_a_freed_seat() {
+        let mut before = rows(&["seat", "a", "pin", "unknown", "park", "b"]);
+        before[4].parked = true;
+        let mut facts = live(&["seat", "a", "pin", "park", "b"]);
+        let mut rows = before.clone();
+        let all = known(&facts);
+        plan_facts(
+            &mut rows,
+            &before,
+            &facts,
+            &all,
+            &HashMap::new(),
+            &HashSet::from(["pin".into()]),
+            &HashMap::new(),
+            &supported(&[("b", "1/1"), ("park", "4/1")]),
+            1,
+        );
+        assert_eq!(order(&rows), ["seat", "b", "pin", "unknown", "park", "a"]);
+        assert_eq!(rows[4].support.to_string(), "4/1");
+        let mut ids: Vec<String> = (1..=30).map(|n| format!("s{n}")).collect();
+        ids.extend(["a".into(), "b".into()]);
+        let list: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let before = self::rows(&list);
+        facts = live(&list);
+        facts.remove("s10");
+        let all = list.iter().map(|id| (*id).to_string()).collect();
+        let mut next = plan_membership(before.clone(), &facts, &all).rows;
+        let step = plan_facts(
+            &mut next,
+            &before,
+            &facts,
+            &all,
+            &HashMap::new(),
+            &HashSet::new(),
+            &HashMap::new(),
+            &supported(&[("b", "1/1")]),
+            30,
+        );
+        assert!(super::super::decide(&next, &facts, 30).runs("b"));
+        assert!(!super::super::decide(&next, &facts, 30).runs("a"));
+        assert_eq!(step.seated_before.len(), 29);
+        assert_eq!(order(&next)[29], "b");
     }
 }

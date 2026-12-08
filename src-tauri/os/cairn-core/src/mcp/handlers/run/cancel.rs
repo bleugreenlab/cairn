@@ -71,6 +71,8 @@ pub enum CancelReport {
     /// No task in this runner and no fleet binding held it, so its durable
     /// record was settled as lost, which releases its branch.
     SettledUnheld,
+    /// It settled before any machine grant and never held a branch.
+    CancelledBeforeGrant,
     /// Whether its result had already arrived could not be read, so nothing
     /// was touched.
     Unread { error: String },
@@ -84,6 +86,7 @@ impl CancelReport {
     pub fn sentence(&self, request_id: &str) -> String {
         let lifecycle = detached::handle_uri(request_id);
         let sentence = match self {
+            Self::CancelledBeforeGrant => before_grant_cancel_sentence(request_id),
             Self::Stopped { settled: true } => format!(
                 "Cancelled run batch `{request_id}`: it settled as cancelled and committed nothing, and its machine work has ended, so it no longer holds its branch. A call waiting on it resumes once with that result; a detached batch's result reaches its job as a notice."
             ),
@@ -266,6 +269,14 @@ pub async fn cancel_batch(
         Some(verdict) if settled && !cancelled_verdict(&verdict) => {
             CancelReport::FinishedFirst { verdict }
         }
+        _ if settled
+            && !control.facts().host
+            && !control
+                .ever_claimed
+                .load(std::sync::atomic::Ordering::SeqCst) =>
+        {
+            CancelReport::CancelledBeforeGrant
+        }
         _ => CancelReport::Stopped { settled },
     }
 }
@@ -350,6 +361,9 @@ async fn cancel_unheld(
         orch.fleet.settle_request_publication(request_id);
         return CancelReport::NotLive;
     }
+    let before_grant = row
+        .as_ref()
+        .is_some_and(|batch| batch.state == detached::DetachedState::Parked);
     match detached::cancel_unheld(orch, db, request_id, by).await {
         Ok(Some(_)) => {}
         // Something settled it first, or its result was adopted.
@@ -378,13 +392,25 @@ async fn cancel_unheld(
             db,
             &record,
             request_id,
-            &unheld_cancel_text(&detached::handle_for(orch, request_id).await, by, commits),
+            &if before_grant {
+                let handle = detached::handle_for(orch, request_id).await;
+                format!(
+                    "{} Cancelled by {by}.\n\nLifecycle: `{handle}`.",
+                    before_grant_cancel_sentence(&handle)
+                )
+            } else {
+                unheld_cancel_text(&detached::handle_for(orch, request_id).await, by, commits)
+            },
         )
         .await;
     }
     orch.fleet.settle_request_publication(request_id);
     log::info!("run batch {request_id}, held by nothing, settled as lost on {by}'s cancel");
-    CancelReport::SettledUnheld
+    if before_grant {
+        CancelReport::CancelledBeforeGrant
+    } else {
+        CancelReport::SettledUnheld
+    }
 }
 
 /// Record a parked call's batch as a detached row, in one write that first
@@ -423,6 +449,12 @@ async fn convert_wait(
     })
     .await
     .map_err(|error| format!("record the cancelled wait's batch: {error}"))
+}
+
+fn before_grant_cancel_sentence(batch: &str) -> String {
+    format!(
+        "Cancelled run batch `{batch}` before a machine was granted it: it held no branch and committed nothing. A result that arrives later is reported to the job and not published."
+    )
 }
 
 /// What a parked call waiting on a batch nothing held is told when the batch
@@ -520,9 +552,9 @@ pub(crate) async fn settle_owned_batches(
             cancel_batch(orch, db, &id, by, std::time::Duration::ZERO).await
         };
         let outcome = match report {
-            CancelReport::Stopped { settled: true } | CancelReport::SettledUnheld => {
-                SettlementOutcome::Cancelled
-            }
+            CancelReport::Stopped { settled: true }
+            | CancelReport::SettledUnheld
+            | CancelReport::CancelledBeforeGrant => SettlementOutcome::Cancelled,
             CancelReport::FinishedFirst { .. } | CancelReport::NotLive => {
                 SettlementOutcome::AlreadySettled
             }
@@ -569,6 +601,7 @@ mod lifecycle_link_tests {
             CancelReport::CheckWaitEnded,
             CancelReport::Retracted,
             CancelReport::SettledUnheld,
+            CancelReport::CancelledBeforeGrant,
             CancelReport::Unread {
                 error: "unreadable".into(),
             },
@@ -581,6 +614,9 @@ mod lifecycle_link_tests {
                 "{report:?}: {text}"
             );
         }
+        let parked = CancelReport::CancelledBeforeGrant.sentence("cancel-link");
+        assert!(parked.contains("it held no branch and committed nothing"));
+        assert!(!parked.contains("no longer holds"));
         let progress = detached::BatchProgress::Placed {
             on: "preparing-machine".into(),
         };

@@ -1459,7 +1459,7 @@ impl InflightRunBatch {
         let parked = crate::clock::stamp_millis(self.parked_at_ms)
             .map(|stamp| match self.detached_because.as_deref() {
                 Some(crate::mcp::handlers::run::detached::INLINE_CAPTURE) => {
-                    format!(", captured since {stamp}; its call is waiting inline")
+                    format!(", granted a machine at {stamp}; its call is waiting inline")
                 }
                 Some(reason) => format!(
                     ", running detached since {stamp} because {reason}, so no call is waiting for it"
@@ -1610,10 +1610,11 @@ pub async fn inflight_run_batch_on_branch(
 /// continues, so a child task or a second batch still prevents admission. `prefer_job`'s batch is reported first when
 /// several are open, since that is the one its reader can end itself.
 ///
-/// A committing batch holds from capture until its commit barrier finishes
-/// or every durable row settles, whichever is first: an open run-batch wait
-/// (`pending` or `resolving`), or a detached row still `parked` or `running`,
-/// holds until that request's detached row records `published_ms`. Past that
+/// A committing batch holds from its machine grant until its commit barrier
+/// finishes or every durable row settles, whichever is first. A detached row
+/// holds only while `running`; a `parked` row also suppresses its open
+/// run-batch wait (`pending` or `resolving`). A legacy wait with no detached
+/// row fails closed. Neither holds after the row records `published_ms`. Past that
 /// its call may still wait inline for write checks, which moves nothing on
 /// the branch. Commitless batches hold nothing, including legacy
 /// detached rows whose cached hold bit says otherwise. A wait
@@ -1650,7 +1651,13 @@ pub(crate) async fn inflight_run_batch_for_landing(
     let (project_id, branch) = (project_id.to_string(), branch.to_string());
     let prefer_job = prefer_job.unwrap_or_default().to_string();
     let sql = format!(
-        "SELECT w.job_id, w.condition_json, w.created_at
+        "SELECT w.job_id, w.condition_json,
+                COALESCE((SELECT json_extract(p.settlement_json, '$.granted_ms')
+                            FROM run_batch_detached p
+                           WHERE p.request_id = json_extract(w.condition_json, '$.request_id')),
+                         w.created_at),
+                (SELECT p.reason FROM run_batch_detached p
+                  WHERE p.request_id = json_extract(w.condition_json, '$.request_id'))
            FROM agent_waits w
            JOIN jobs j ON j.id = w.job_id
           WHERE j.project_id = ?1
@@ -1661,17 +1668,23 @@ pub(crate) async fn inflight_run_batch_for_landing(
                 SELECT 1 FROM run_batch_detached p
                  WHERE p.request_id = json_extract(w.condition_json, '$.request_id')
                    AND p.published_ms IS NOT NULL)
+            AND NOT EXISTS (
+                SELECT 1 FROM run_batch_detached p
+                 WHERE p.request_id = json_extract(w.condition_json, '$.request_id')
+                   AND p.state <> 'running')
             AND {LIVE_JOB_PREDICATE}
           ORDER BY (w.job_id = ?3) DESC, w.created_at"
     );
     let detached_sql = format!(
-        "SELECT d.job_id, d.request_id, d.label, d.created_ms, d.reason, d.commits
+        "SELECT d.job_id, d.request_id, d.label,
+                COALESCE(json_extract(d.settlement_json, '$.granted_ms'), d.created_ms),
+                d.reason, d.commits
            FROM run_batch_detached d
            JOIN jobs j ON j.id = d.job_id
           WHERE j.project_id = ?1
             AND j.branch = ?2
             AND (?4 IS NULL OR j.issue_id IS NULL OR j.issue_id != ?4)
-            AND d.state IN ('parked', 'running')
+            AND d.state = 'running'
             AND d.published_ms IS NULL
             AND {LIVE_JOB_PREDICATE}
           ORDER BY (d.job_id = ?3) DESC, d.created_ms"
@@ -1705,9 +1718,10 @@ pub(crate) async fn inflight_run_batch_for_landing(
                     )
                     .await?;
                 while let Some(row) = rows.next().await? {
-                    if let Some(batch) =
+                    if let Some(mut batch) =
                         run_batch_from_wait(row.text(0)?, &row.text(1)?, row.get::<i64>(2)?)
                     {
+                        batch.detached_because = row.opt_text(3)?;
                         if is_exempt(&batch) {
                             continue;
                         }
@@ -4986,6 +5000,8 @@ mod tests {
         let mut inline = held().unwrap().unwrap();
         inline.detached_because = Some(crate::mcp::handlers::run::detached::INLINE_CAPTURE.into());
         let inline = inline.describe_at(started);
+        assert!(inline.contains("granted a machine at"), "{inline}");
+        assert!(!inline.contains("captured since"), "{inline}");
         assert!(inline.contains("its call is waiting inline"), "{inline}");
         assert!(!inline.contains("detached"), "{inline}");
 
@@ -5052,7 +5068,7 @@ mod tests {
             );
         }
         db.execute(
-            "INSERT INTO run_batch_detached(request_id,job_id,run_id,label,commits,holds_branch,state,reason,created_ms) VALUES ('captured-commit','job-overlap','run-job-overlap','generate source',1,0,'parked','waiting for home',4)",
+            "INSERT INTO run_batch_detached(request_id,job_id,run_id,label,commits,holds_branch,state,reason,created_ms) VALUES ('captured-commit','job-overlap','run-job-overlap','generate source',1,0,'running','granted a machine',4)",
             (),
         )
         .await
@@ -5060,7 +5076,7 @@ mod tests {
         let committing = inflight_run_batch_on_branch(&db, "job-overlap", "agent/overlap")
             .await
             .unwrap()
-            .expect("a parked committing batch already captured its base and holds it");
+            .expect("a granted committing batch holds regardless of its cached hold bit");
         assert_eq!(committing.request_id, "captured-commit");
         db.execute(
             "UPDATE run_batch_detached SET state='settled' WHERE request_id='captured-commit'",
@@ -5093,11 +5109,63 @@ mod tests {
         ] {
             db.execute(sql, ()).await.unwrap();
         }
+        for batch_state in ["parked", "lost", "settled"] {
+            db.execute(
+                "UPDATE run_batch_detached SET state=?1, holds_branch=1 WHERE request_id='committing'",
+                (batch_state.to_string(),),
+            ).await.unwrap();
+            for wait_state in ["pending", "resolving"] {
+                db.execute(
+                    "UPDATE agent_waits SET state=?1 WHERE id='committing-wait'",
+                    (wait_state.to_string(),),
+                )
+                .await
+                .unwrap();
+                assert!(
+                    inflight_run_batch_on_branch(&db, "job-overlap", "agent/overlap")
+                        .await.unwrap().is_none(),
+                    "a {batch_state} canonical batch suppresses its {wait_state} wait despite a cached hold"
+                );
+            }
+        }
+        db.execute(
+            "UPDATE run_batch_detached SET state='running', holds_branch=0, settlement_json='{ \"granted_ms\": 2000 }' WHERE request_id='committing'",
+            (),
+        )
+        .await
+        .unwrap();
         let held = inflight_run_batch_on_branch(&db, "job-overlap", "agent/overlap")
             .await
             .unwrap()
             .expect("an unpublished committing batch holds its branch");
+        assert_eq!(
+            held.parked_at_ms, 2000,
+            "the wait reports grant time, not filing time"
+        );
+        let clause = held.describe_at(3000);
+        assert!(clause.contains("granted a machine at"), "{clause}");
+        assert!(!clause.contains("captured since"), "{clause}");
         assert_eq!(held.request_id, "committing");
+        db.execute(
+            "UPDATE agent_waits SET state='resolved' WHERE id='committing-wait'",
+            (),
+        )
+        .await
+        .unwrap();
+        let detached = inflight_run_batch_on_branch(&db, "job-overlap", "agent/overlap")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            detached.parked_at_ms, 2000,
+            "the detached row also reports grant time"
+        );
+        db.execute(
+            "UPDATE agent_waits SET state='pending' WHERE id='committing-wait'",
+            (),
+        )
+        .await
+        .unwrap();
 
         db.execute(
             "UPDATE run_batch_detached SET published_ms=3, holds_branch=0 WHERE request_id='committing'",
@@ -5111,6 +5179,19 @@ mod tests {
                 .unwrap()
                 .is_none(),
             "its open wait and unsettled row no longer hold the branch"
+        );
+        db.execute(
+            "DELETE FROM run_batch_detached WHERE request_id='committing'",
+            (),
+        )
+        .await
+        .unwrap();
+        assert!(
+            inflight_run_batch_on_branch(&db, "job-overlap", "agent/overlap")
+                .await
+                .unwrap()
+                .is_some(),
+            "a legacy committing wait with no detached row still fails closed"
         );
     }
 
