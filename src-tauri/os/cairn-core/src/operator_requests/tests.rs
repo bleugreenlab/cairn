@@ -388,15 +388,25 @@ async fn production_unavailable_refuses_filing_and_acceptance_without_authorizin
         .is_empty());
 }
 
+/// The home of the run's node, task or thread: where its outcome wakes it.
+async fn home(orch: &Orchestrator, run: &str) -> String {
+    crate::mcp::handlers::run_context::lookup_home_uri_by_run_id(&orch.db.local, run)
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
-async fn origins_are_authenticated_and_delegation_wakes_the_owning_thread() {
+async fn origins_are_authenticated_and_the_outcome_wakes_the_filer_while_its_owner_is_told() {
     let orch = fixture().await;
     register(&orch, RequestKind::Rebuild);
     for run in ["run", "child-run"] {
         let card = file_rebuild(&orch, run, run).await;
         let contribution = card.requesters.iter().find(|r| r.run_id == run).unwrap();
         assert_eq!(contribution.origin_uri, "cairn://p/project/1");
-        assert_eq!(contribution.wake_destination, "cairn://p/project/devops");
+        assert_eq!(contribution.wake_destination, home(&orch, run).await);
+        assert_ne!(contribution.wake_destination, contribution.origin_uri);
+        assert_eq!(contribution.owner_uri, "cairn://p/project/devops");
+        assert!(!contribution.answered_by_call);
         assert!(
             matches!(&contribution.principal, PrincipalRef::Agent { run_id: Some(id), .. } if id == run)
         );
@@ -409,6 +419,7 @@ async fn origins_are_authenticated_and_delegation_wakes_the_owning_thread() {
         .unwrap();
     assert_eq!(contribution.origin_uri, "cairn://p/project/devops");
     assert_eq!(contribution.wake_destination, contribution.origin_uri);
+    assert_eq!(contribution.owner_uri, contribution.origin_uri);
     sql(
         &orch,
         "UPDATE issues SET parent_thread_id=NULL WHERE id='issue'",
@@ -420,7 +431,8 @@ async fn origins_are_authenticated_and_delegation_wakes_the_owning_thread() {
         .iter()
         .find(|r| r.rationale == "parentless origin")
         .unwrap();
-    assert_eq!(contribution.wake_destination, "cairn://p/project/1");
+    assert_eq!(contribution.wake_destination, home(&orch, "run").await);
+    assert_eq!(contribution.owner_uri, "cairn://p/project/1");
     assert!(origin(&orch, &CallbackRequest::default()).await.is_err());
     assert!(origin(&orch, &callback("missing-run")).await.is_err());
     assert!(origin(&orch, &callback("service-run")).await.is_err());
@@ -445,7 +457,10 @@ async fn a_joined_filing_says_it_joined_and_who_else_is_waiting() {
         "{text}"
     );
     assert!(
-        text.contains("Its outcome wakes cairn://p/project/devops when it settles"),
+        text.contains(&format!(
+            "Its outcome wakes {} when it settles",
+            home(&orch, "run").await
+        )),
         "{text}"
     );
     assert_eq!(data["joined"], false);
@@ -2314,8 +2329,8 @@ mod production_lift_drain {
                 (envelope.cohort_id.clone(), original.acceptance.cohort_id.clone()),
             ).await.unwrap();
             orch.db.local.execute(
-                "INSERT INTO request_requesters(id,request_id,origin_uri,run_id,principal_json,wake_destination,rationale,requirements_json,minimum_target,normalized_target_json,filing_key,active,satisfied_by_attempt,created_at) \
-                 SELECT id || ?1,?2,origin_uri,run_id,principal_json,wake_destination,rationale,requirements_json,minimum_target,normalized_target_json,filing_key,active,satisfied_by_attempt,created_at FROM request_requesters WHERE request_id=?3",
+                "INSERT INTO request_requesters(id,request_id,origin_uri,run_id,principal_json,wake_destination,owner_uri,answered_by_call,rationale,requirements_json,minimum_target,normalized_target_json,filing_key,active,satisfied_by_attempt,created_at) \
+                 SELECT id || ?1,?2,origin_uri,run_id,principal_json,wake_destination,owner_uri,answered_by_call,rationale,requirements_json,minimum_target,normalized_target_json,filing_key,active,satisfied_by_attempt,created_at FROM request_requesters WHERE request_id=?3",
                 (suffix.clone(), request_id.clone(), card.id.clone()),
             ).await.unwrap();
             orch.db.local.execute(
@@ -2675,8 +2690,13 @@ mod fenced_command_acceptance {
             scratch_head: None,
         });
         let encoded = fenced_command::encode_act(&act).unwrap();
-        let (origin_uri, wake_destination, run_id, principal) =
-            origin(orch, &callback("run")).await.unwrap();
+        let Origin {
+            uri: origin_uri,
+            home: wake_destination,
+            owner: owner_uri,
+            run_id,
+            principal,
+        } = origin(orch, &callback("run")).await.unwrap();
         let filed = store::file_request(
             &orch.db.local,
             &store::NormalizedRequest {
@@ -2692,6 +2712,8 @@ mod fenced_command_acceptance {
                     run_id,
                     principal,
                     wake_destination,
+                    owner_uri,
+                    answered_by_call: false,
                     rationale: "probe".into(),
                     waiting: vec!["cairn://p/project/1".into()],
                     requirements: Default::default(),
@@ -2721,19 +2743,20 @@ mod fenced_command_acceptance {
         let (mut request, _) = filed_with(&orch, act()).await;
         // The production card names the executor; the test consumer's does not.
         request.facts.as_mut().unwrap().document = json!({"executor": {"name": "studio"}});
-        let (origin_uri, wake_destination, _, _) = origin(&orch, &callback("run")).await.unwrap();
+        let filer = origin(&orch, &callback("run")).await.unwrap();
         let filed = FiledOperatorRequest {
             request,
             created: true,
-            origin_uri,
-            wake_destination,
+            origin_uri: filer.uri,
+            wake_destination: filer.home.clone(),
         };
         let (text, data) = wait::filed_reply(&filed, &[]);
         let uri = &filed.request.uri;
         assert_eq!(
             text,
             format!(
-                "Filed {uri} (fenced_command, open): waiting for the operator to accept it on studio. Its outcome wakes cairn://p/project/devops when it settles; read {uri} for its state, or withdraw it with patch {{withdraw:true}}."
+                "Filed {uri} (fenced_command, open): waiting for the operator to accept it on studio. Its outcome wakes {} when it settles; read {uri} for its state, or withdraw it with patch {{withdraw:true}}.",
+                filer.home
             )
         );
         let serialized = json!({"summary": text, "data": data}).to_string();
@@ -4295,6 +4318,479 @@ mod secret_slot_supply {
                     );
                 }
             }
+        }
+    }
+}
+
+/// A request's outcome reaches the run that filed it, once, and only when it
+/// settles; its owning thread is told passively, and is woken only when the
+/// filer is gone by then.
+mod outcome_delivery {
+    use super::*;
+
+    /// What each job was sent about requests, oldest first: (recipient job,
+    /// urgency, content).
+    async fn notices(orch: &Orchestrator) -> Vec<(String, String, String)> {
+        orch.db
+            .local
+            .query_all(
+                "SELECT r.recipient_job_id, m.urgency, m.content FROM messages m
+                 JOIN message_recipients r ON r.message_id = m.id
+                 WHERE m.id LIKE 'reconcile:operator-request:%' ORDER BY m.created_at, m.id"
+                    .to_string(),
+                (),
+                |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?)),
+            )
+            .await
+            .unwrap()
+    }
+
+    /// The outcome intents written so far: (kind, destination), wakes and
+    /// settlement lines only.
+    async fn told(orch: &Orchestrator) -> Vec<(String, String)> {
+        orch.db
+            .local
+            .query_all(
+                "SELECT kind, destination FROM request_outbox
+                 WHERE kind = 'wake' OR json_extract(payload_json, '$.phase') = 'settled'
+                 ORDER BY created_at, id"
+                    .to_string(),
+                (),
+                |row| Ok((row.text(0)?, row.text(1)?)),
+            )
+            .await
+            .unwrap()
+    }
+
+    const THREAD: &str = "cairn://p/project/devops";
+
+    fn ask(rationale: &str) -> FileOperatorRequest {
+        input(RequestKind::Rebuild, None, rationale)
+    }
+
+    /// Accepts the request, then reports `outcome` for its one attempt,
+    /// returning what is told between the two.
+    async fn accept_then_report(
+        orch: &Orchestrator,
+        consumer: &TestConsumer,
+        id: &str,
+        before_report: impl std::future::Future<Output = ()>,
+    ) -> Vec<(String, String)> {
+        let card = get(orch, id).await.unwrap().unwrap();
+        let accepted = accept_card(orch, &card).await.unwrap();
+        dispatch_accepted(orch, &accepted.attempts[0].authorization_event_id)
+            .await
+            .unwrap();
+        delivery::drain_once(orch).await.ok();
+        let at_acceptance = told(orch).await;
+        before_report.await;
+        consumer
+            .context()
+            .report(
+                orch,
+                "outcome",
+                report(RequestAttemptOutcome::Done, true, true),
+            )
+            .await
+            .unwrap();
+        delivery::drain_once(orch).await.ok();
+        at_acceptance
+    }
+
+    #[tokio::test]
+    async fn a_builder_that_does_not_wait_is_woken_once_with_the_outcome_and_its_thread_is_told() {
+        let orch = fixture().await;
+        let consumer = register(&orch, RequestKind::Rebuild);
+        let builder = home(&orch, "run").await;
+        let filed = file(&orch, &callback("run"), ask("ship it")).await.unwrap();
+        assert_eq!(filed.wake_destination, builder);
+        let (reply, _) = wait::filed_reply(&filed, &[]);
+        assert!(
+            reply.contains(&format!("Its outcome wakes {builder} when it settles")),
+            "{reply}"
+        );
+
+        let at_acceptance = accept_then_report(&orch, &consumer, &filed.request.id, async {}).await;
+        assert!(
+            at_acceptance.is_empty(),
+            "acceptance tells nobody: {at_acceptance:?}"
+        );
+
+        let mut settled = told(&orch).await;
+        settled.sort();
+        assert_eq!(
+            settled,
+            [
+                ("reference".to_string(), THREAD.to_string()),
+                ("wake".to_string(), builder.clone())
+            ]
+        );
+        let sent = notices(&orch).await;
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        let (job, urgency, content) = &sent.iter().find(|n| n.0 == "job").unwrap();
+        assert_eq!((job.as_str(), urgency.as_str()), ("job", "steer"));
+        assert!(
+            content.contains(&format!("Operator request {} is done", filed.request.uri)),
+            "{content}"
+        );
+        let (_, urgency, line) = &sent.iter().find(|n| n.0 == "thread-job").unwrap();
+        assert_eq!(urgency, "passive", "the thread is told without a turn");
+        assert!(
+            line.contains(&filed.request.uri) && line.contains(&builder),
+            "{line}"
+        );
+        assert!(line.contains(": done"), "{line}");
+    }
+
+    #[tokio::test]
+    async fn a_builder_whose_call_holds_the_outcome_gets_no_wake_and_its_thread_is_told() {
+        let orch = fixture().await;
+        let consumer = register(&orch, RequestKind::Rebuild);
+        let filed = file_for(&orch, &callback("run"), ask("ship it"), true)
+            .await
+            .unwrap();
+        assert!(filed.request.requesters[0].answered_by_call);
+
+        accept_then_report(&orch, &consumer, &filed.request.id, async {}).await;
+        assert_eq!(
+            told(&orch).await,
+            [("reference".to_string(), THREAD.to_string())],
+            "no wake row is written for a filer its call answers"
+        );
+        // What the parked call resumes with.
+        let resumed = wait::trigger(&orch, &filed.request.id, &[]).await;
+        assert!(resumed.contains("is done"), "{resumed}");
+        let sent = notices(&orch).await;
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(
+            (sent[0].0.as_str(), sent[0].1.as_str()),
+            ("thread-job", "passive")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_thread_that_files_its_own_request_is_woken_once_at_settlement() {
+        let orch = fixture().await;
+        let consumer = register(&orch, RequestKind::Rebuild);
+        let filed = file(&orch, &callback("thread-run"), ask("mine"))
+            .await
+            .unwrap();
+        assert_eq!(filed.wake_destination, THREAD);
+
+        let at_acceptance = accept_then_report(&orch, &consumer, &filed.request.id, async {}).await;
+        assert!(at_acceptance.is_empty(), "{at_acceptance:?}");
+        assert_eq!(
+            told(&orch).await,
+            [("wake".to_string(), THREAD.to_string())]
+        );
+        let sent = notices(&orch).await;
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(
+            (sent[0].0.as_str(), sent[0].1.as_str()),
+            ("thread-job", "steer")
+        );
+        assert!(sent[0].2.contains("is done"), "{}", sent[0].2);
+    }
+
+    #[tokio::test]
+    async fn a_gone_filers_outcome_wakes_its_thread_and_says_the_filer_is_gone() {
+        let orch = fixture().await;
+        let consumer = register(&orch, RequestKind::Rebuild);
+        let builder = home(&orch, "run").await;
+        let filed = file(&orch, &callback("run"), ask("ship it")).await.unwrap();
+        accept_then_report(&orch, &consumer, &filed.request.id, async {
+            sql(&orch, "UPDATE jobs SET status='complete' WHERE id='job'").await;
+        })
+        .await;
+
+        let sent = notices(&orch).await;
+        assert_eq!(sent.len(), 1, "only the thread is told: {sent:?}");
+        let (job, urgency, content) = &sent[0];
+        assert_eq!((job.as_str(), urgency.as_str()), ("thread-job", "steer"));
+        assert!(
+            content.contains(&format!("Its filer {builder} is gone (its node completed)")),
+            "{content}"
+        );
+        assert!(
+            content.contains("is done"),
+            "the thread gets the outcome: {content}"
+        );
+    }
+
+    use crate::mcp::handlers::durable_suspend::{self, AbandonCause, Condition};
+
+    /// A parked waiting call of `run` on `request`, as `wait::park` writes it.
+    async fn park(orch: &Orchestrator, request: &str, state: &str) {
+        for statement in [
+            "INSERT INTO sessions(id,job_id,status,backend_id,created_at,updated_at) VALUES('session','job','open','handle',1,1)",
+            "INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,updated_at) VALUES('turn','session','run','job',1,'running','initial',1,1)",
+        ] {
+            sql(orch, statement).await;
+        }
+        let record = durable_suspend::Record {
+            id: "request-wait".into(),
+            job_id: "job".into(),
+            run_id: "run".into(),
+            session_id: "session".into(),
+            turn_id: "turn".into(),
+            tool_use_id: "tool".into(),
+            condition: Condition::OperatorRequest {
+                request_id: request.into(),
+                settled_attempts: vec![],
+            },
+            deadline: None,
+            created: 1,
+        };
+        assert!(durable_suspend::park_for_test(&orch.db.local, &record)
+            .await
+            .unwrap());
+        if state != "pending" {
+            orch.db
+                .local
+                .execute(
+                    "UPDATE agent_waits SET state=?1 WHERE id='request-wait'",
+                    (state.to_string(),),
+                )
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn abandon(orch: &Orchestrator, cause: AbandonCause) -> usize {
+        durable_suspend::abandon_job_waits_for_test(orch, &orch.db.local, "job", cause)
+            .await
+            .unwrap()
+    }
+
+    fn sorted(mut told: Vec<(String, String)>) -> Vec<(String, String)> {
+        told.sort();
+        told
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_waiting_call_hands_its_outcome_back_to_a_wake() {
+        for cause in [AbandonCause::OperatorCompact, AbandonCause::Superseded] {
+            let orch = fixture().await;
+            let consumer = register(&orch, RequestKind::Rebuild);
+            let builder = home(&orch, "run").await;
+            let filed = file_for(&orch, &callback("run"), ask("ship it"), true)
+                .await
+                .unwrap();
+            park(&orch, &filed.request.id, "pending").await;
+            assert_eq!(abandon(&orch, cause).await, 1, "{cause:?}");
+            let card = get(&orch, &filed.request.id).await.unwrap().unwrap();
+            assert!(!card.requesters[0].answered_by_call, "{cause:?}");
+
+            accept_then_report(&orch, &consumer, &filed.request.id, async {}).await;
+            assert_eq!(
+                sorted(told(&orch).await),
+                [
+                    ("reference".to_string(), THREAD.to_string()),
+                    ("wake".to_string(), builder.clone())
+                ],
+                "{cause:?}"
+            );
+            let sent = notices(&orch).await;
+            assert_eq!(sent.len(), 2, "{cause:?}: {sent:?}");
+            let to_builder = sent.iter().find(|n| n.0 == "job").unwrap();
+            assert_eq!(to_builder.1, "steer");
+            assert!(to_builder.2.contains("is done"), "{}", to_builder.2);
+            let line = sent.iter().find(|n| n.0 == "thread-job").unwrap();
+            assert_eq!(line.1, "passive", "{cause:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stopped_waiting_call_hands_its_outcome_back_to_a_wake() {
+        let orch = fixture().await;
+        let consumer = register(&orch, RequestKind::Rebuild);
+        let builder = home(&orch, "run").await;
+        let filed = file_for(&orch, &callback("run"), ask("ship it"), true)
+            .await
+            .unwrap();
+        park(&orch, &filed.request.id, "pending").await;
+        durable_suspend::cancel_run_waits_for_stop(&orch.db.local, "run")
+            .await
+            .unwrap();
+        let card = get(&orch, &filed.request.id).await.unwrap().unwrap();
+        assert!(!card.requesters[0].answered_by_call);
+
+        accept_then_report(&orch, &consumer, &filed.request.id, async {}).await;
+        assert_eq!(
+            sorted(told(&orch).await),
+            [
+                ("reference".to_string(), THREAD.to_string()),
+                ("wake".to_string(), builder)
+            ]
+        );
+        let sent = notices(&orch).await;
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        let to_builder = sent.iter().find(|n| n.0 == "job").unwrap();
+        assert_eq!(to_builder.1, "steer");
+        assert!(to_builder.2.contains("is done"), "{}", to_builder.2);
+        assert_eq!(
+            sent.iter().find(|n| n.0 == "thread-job").unwrap().1,
+            "passive"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_call_abandoned_after_its_outcome_landed_is_woken_once_now() {
+        let orch = fixture().await;
+        let consumer = register(&orch, RequestKind::Rebuild);
+        let builder = home(&orch, "run").await;
+        let filed = file_for(&orch, &callback("run"), ask("ship it"), true)
+            .await
+            .unwrap();
+        park(&orch, &filed.request.id, "pending").await;
+        accept_then_report(&orch, &consumer, &filed.request.id, async {}).await;
+        assert_eq!(
+            told(&orch).await,
+            [("reference".to_string(), THREAD.to_string())]
+        );
+
+        // The outcome landed but the call never resumed with it.
+        assert_eq!(abandon(&orch, AbandonCause::OperatorCompact).await, 1);
+        // A restart re-finishing the abandonment hands back nothing more.
+        wait::hand_back(&orch, "run", &filed.request.id, &[])
+            .await
+            .unwrap();
+        delivery::drain_once(&orch).await.ok();
+        assert_eq!(
+            sorted(told(&orch).await),
+            [
+                ("reference".to_string(), THREAD.to_string()),
+                ("wake".to_string(), builder)
+            ]
+        );
+        let to_builder: Vec<_> = notices(&orch)
+            .await
+            .into_iter()
+            .filter(|n| n.0 == "job")
+            .collect();
+        assert_eq!(to_builder.len(), 1, "{to_builder:?}");
+        assert!(to_builder[0].2.contains("is done"), "{}", to_builder[0].2);
+    }
+
+    #[tokio::test]
+    async fn a_call_that_resumed_with_its_outcome_is_not_woken_again() {
+        let orch = fixture().await;
+        let consumer = register(&orch, RequestKind::Rebuild);
+        let filed = file_for(&orch, &callback("run"), ask("ship it"), true)
+            .await
+            .unwrap();
+        accept_then_report(&orch, &consumer, &filed.request.id, async {}).await;
+        assert!(wait::trigger(&orch, &filed.request.id, &[])
+            .await
+            .contains("is done"));
+        // Its wait row is resolved, so nothing later abandons it.
+        park(&orch, &filed.request.id, "resolved").await;
+        assert_eq!(abandon(&orch, AbandonCause::OperatorCompact).await, 0);
+        delivery::drain_once(&orch).await.ok();
+        assert_eq!(
+            told(&orch).await,
+            [("reference".to_string(), THREAD.to_string())]
+        );
+        assert!(notices(&orch).await.iter().all(|n| n.0 != "job"));
+    }
+
+    #[tokio::test]
+    async fn each_home_that_files_the_same_request_is_its_own_filer() {
+        let orch = fixture().await;
+        let consumer = register(&orch, RequestKind::Rebuild);
+        let (first, second) = (home(&orch, "run").await, home(&orch, "child-run").await);
+        let waiting = file_for(&orch, &callback("run"), ask("same"), true)
+            .await
+            .unwrap();
+        let woken = file(&orch, &callback("child-run"), ask("same"))
+            .await
+            .unwrap();
+        assert_eq!(woken.request.id, waiting.request.id);
+        assert_eq!(woken.wake_destination, second);
+        let (reply, _) = wait::filed_reply(&woken, &[]);
+        assert!(
+            reply.contains(&format!("Its outcome wakes {second} ")),
+            "{reply}"
+        );
+        let card = get(&orch, &woken.request.id).await.unwrap().unwrap();
+        let by_home = |home: &str| {
+            card.requesters
+                .iter()
+                .find(|c| c.wake_destination == home)
+                .unwrap()
+                .answered_by_call
+        };
+        assert_eq!(card.requesters.len(), 2);
+        assert!(by_home(&first) && !by_home(&second));
+
+        accept_then_report(&orch, &consumer, &waiting.request.id, async {}).await;
+        assert!(wait::trigger(&orch, &waiting.request.id, &[])
+            .await
+            .contains("is done"));
+        assert_eq!(
+            sorted(told(&orch).await),
+            [
+                ("reference".to_string(), THREAD.to_string()),
+                ("wake".to_string(), second.clone())
+            ]
+        );
+        let sent = notices(&orch).await;
+        let line = &sent.iter().find(|n| n.0 == "thread-job").unwrap().2;
+        assert!(line.contains(&first) && line.contains(&second), "{line}");
+        assert!(line.contains("Its filers have the outcome"), "{line}");
+        let mut recipients: Vec<&str> = sent.iter().map(|n| n.0.as_str()).collect();
+        recipients.sort();
+        assert_eq!(recipients, ["child", "thread-job"]);
+    }
+
+    #[tokio::test]
+    async fn coalesced_builders_are_each_told_once_and_their_thread_once() {
+        let orch = fixture().await;
+        for statement in [
+            "INSERT INTO issues(id,project_id,number,title,status,parent_thread_id,created_at,updated_at) VALUES('issue-2','project',2,'Other','active','thread',1,1)",
+            "INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq) VALUES('execution-2','recipe','issue-2','project','running',1,1)",
+            "INSERT INTO jobs(id,execution_id,issue_id,project_id,node_name,status,created_at,updated_at,uri_segment) VALUES('job-2','execution-2','issue-2','project','Builder','running',1,1,'builder')",
+            "INSERT INTO runs(id,project_id,issue_id,job_id,status,created_at,updated_at,start_mode) VALUES('run-2','project','issue-2','job-2','live',1,1,'resume')",
+        ] {
+            sql(&orch, statement).await;
+        }
+        let consumer = register(&orch, RequestKind::Rebuild);
+        let mut id = None;
+        for run in ["run", "child-run", "run-2"] {
+            let filed = file(&orch, &callback(run), ask(run)).await.unwrap();
+            assert_eq!(
+                *id.get_or_insert(filed.request.id.clone()),
+                filed.request.id
+            );
+        }
+        accept_then_report(&orch, &consumer, &id.unwrap(), async {}).await;
+
+        let mut homes = vec![
+            home(&orch, "run").await,
+            home(&orch, "child-run").await,
+            home(&orch, "run-2").await,
+        ];
+        homes.sort();
+        let told = told(&orch).await;
+        let mut woken: Vec<String> = told
+            .iter()
+            .filter(|(kind, _)| kind == "wake")
+            .map(|(_, destination)| destination.clone())
+            .collect();
+        woken.sort();
+        assert_eq!(woken, homes, "each builder once");
+        assert_eq!(
+            told.iter().filter(|(kind, _)| kind == "reference").count(),
+            1,
+            "the thread once: {told:?}"
+        );
+        let sent = notices(&orch).await;
+        let mut recipients: Vec<&str> = sent.iter().map(|n| n.0.as_str()).collect();
+        recipients.sort();
+        assert_eq!(recipients, ["child", "job", "job-2", "thread-job"]);
+        let line = &sent.iter().find(|n| n.0 == "thread-job").unwrap().2;
+        for builder in &homes {
+            assert!(line.contains(builder.as_str()), "{line}");
         }
     }
 }

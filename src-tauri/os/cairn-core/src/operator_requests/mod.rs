@@ -221,13 +221,25 @@ async fn consumer(
     Ok(adapter)
 }
 
+/// Who files a request, resolved from a live run and its structural owners.
+pub(crate) struct Origin {
+    /// The filing issue, or the thread for a thread's own session: what
+    /// attribution, coalescing and withdrawal key on.
+    pub(crate) uri: String,
+    /// The filing run's own home (node, task or thread), where its outcome
+    /// wakes it.
+    pub(crate) home: String,
+    /// The owning thread, or the issue when it has none: told passively, and
+    /// woken when the filer is gone.
+    pub(crate) owner: String,
+    pub(crate) run_id: String,
+    pub(crate) principal: PrincipalRef,
+}
+
 /// Attribution is always resolved from a live run and its structural owners.
-/// An issue's owning thread receives attention; a parentless issue remains an
-/// explicit issue destination instead of disappearing.
-async fn origin(
-    orch: &Orchestrator,
-    request: &CallbackRequest,
-) -> Result<(String, String, String, PrincipalRef), String> {
+/// The outcome belongs to the run that asked; the owning thread is told, and a
+/// parentless issue stands in as the owner instead of disappearing.
+async fn origin(orch: &Orchestrator, request: &CallbackRequest) -> Result<Origin, String> {
     if request.row_write_origin().is_some() {
         return Err("Operator requests must be filed by an authenticated issue or thread run, not a page or service".into());
     }
@@ -278,14 +290,20 @@ async fn origin(
         })
     }).await.map_err(|error| error.to_string())?;
     let (issue, thread): (Option<String>, Option<String>) = owners;
-    let origin = issue.clone().or_else(|| thread.clone()).ok_or_else(|| {
+    let uri = issue.clone().or_else(|| thread.clone()).ok_or_else(|| {
         "Only an authenticated issue or thread run can file an operator request".to_string()
     })?;
-    let destination = thread
+    let owner = thread
         .or(issue)
-        .expect("origin above proves a destination exists");
+        .expect("the origin above proves an owner exists");
     let (principal, _) = agent.appearance(now().saturating_mul(1000))?;
-    Ok((origin, destination, agent.run_id, principal))
+    Ok(Origin {
+        uri,
+        home: agent.home,
+        owner,
+        run_id: agent.run_id,
+        principal,
+    })
 }
 
 fn waiting_uris(waiting: Vec<String>) -> Result<Vec<String>, String> {
@@ -334,10 +352,12 @@ fn required_text<'a>(value: &'a Option<String>, name: &str) -> Result<&'a str, S
         .ok_or_else(|| format!("Actor facts are unavailable: missing {name}"))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn identical_open_filing(
     orch: &Orchestrator,
     kind: RequestKind,
     origin: &str,
+    home: &str,
     install: &str,
     rationale: &str,
     filing: &Value,
@@ -367,6 +387,7 @@ async fn identical_open_filing(
             for contribution in card.requesters {
                 if contribution.active
                     && contribution.origin_uri == origin
+                    && contribution.wake_destination == home
                     && card.member_request_ids.contains(&contribution.request_id)
                     && contribution.rationale == rationale
                     && contribution.waiting.as_slice() == waiting
@@ -399,13 +420,32 @@ fn text_target(kind: RequestKind, target: Option<Value>) -> Result<Option<String
     }
 }
 
+/// Files (or joins) a request for the calling run, whose outcome wakes it.
 pub async fn file(
     orch: &Orchestrator,
     request: &CallbackRequest,
     input: FileOperatorRequest,
 ) -> Result<FiledOperatorRequest, String> {
+    file_for(orch, request, input, false).await
+}
+
+/// [`file`], where `answered_by_call` says the filing call holds for the
+/// outcome, which then reaches the filer as that call's result instead of a
+/// wake.
+pub(crate) async fn file_for(
+    orch: &Orchestrator,
+    request: &CallbackRequest,
+    input: FileOperatorRequest,
+    answered_by_call: bool,
+) -> Result<FiledOperatorRequest, String> {
     let adapter = consumer(orch, input.kind).await?;
-    let (origin_uri, wake_destination, run_id, principal) = origin(orch, request).await?;
+    let Origin {
+        uri: origin_uri,
+        home: wake_destination,
+        owner: owner_uri,
+        run_id,
+        principal,
+    } = origin(orch, request).await?;
     if input.rationale.trim().is_empty() || input.rationale.len() > 65_536 {
         return Err(
             "An operator request requires a nonblank rationale of at most 65536 bytes".into(),
@@ -464,6 +504,7 @@ pub async fn file(
             orch,
             input.kind,
             &origin_uri,
+            &wake_destination,
             &install,
             &rationale,
             &filing,
@@ -585,6 +626,8 @@ pub async fn file(
         run_id,
         principal,
         wake_destination,
+        owner_uri,
+        answered_by_call,
         rationale,
         waiting,
         requirements,
@@ -619,8 +662,8 @@ pub async fn withdraw(
     request: &CallbackRequest,
     id: &str,
 ) -> Result<OperatorRequest, String> {
-    let (origin, _, _, _) = origin(orch, request).await?;
-    store::withdraw_request(&orch.db.local, id, &origin, now())
+    let origin = origin(orch, request).await?;
+    store::withdraw_request(&orch.db.local, id, &origin.uri, &origin.home, now())
         .await
         .map_err(|error| error.to_string())?;
     require_request(orch, id).await

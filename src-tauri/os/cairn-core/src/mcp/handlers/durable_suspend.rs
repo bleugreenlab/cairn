@@ -1886,6 +1886,24 @@ pub(crate) async fn abandon_job_waits_for_operator_compact(
     Ok(abandoned)
 }
 
+/// Abandon every active suspension of `job_id` for `cause`, as supersession and
+/// operator compaction do, reporting how many this call abandoned.
+#[cfg(test)]
+pub(crate) async fn abandon_job_waits_for_test(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    job_id: &str,
+    cause: AbandonCause,
+) -> Result<usize, String> {
+    let mut abandoned = 0;
+    for wait in active_waits_for_job(db, job_id).await? {
+        if abandon(orch, db, &wait, cause).await? {
+            abandoned += 1;
+        }
+    }
+    Ok(abandoned)
+}
+
 /// Abandon one suspension: record the decision, answer its call, close the row.
 ///
 /// The order is the crash contract, and each step covers a different way a host
@@ -1942,7 +1960,25 @@ async fn finish_abandonment(
     call: &SuspendedCall,
     cause: AbandonCause,
 ) -> Result<(), String> {
-    deliver_abandonment(orch, db, call, cause).await;
+    // A request wait's call will never carry the outcome now, so the outcome
+    // goes back to waking the node, before the call is told it does. Under
+    // every cause alike: no detached row carries a request's outcome later.
+    let request = match &call.condition {
+        Some(Condition::OperatorRequest {
+            request_id,
+            settled_attempts,
+        }) => Some(
+            crate::operator_requests::wait::hand_back(
+                orch,
+                &call.run_id,
+                request_id,
+                settled_attempts,
+            )
+            .await?,
+        ),
+        _ => None,
+    };
+    deliver_abandonment(orch, db, call, cause, request).await;
     let cancelled = cancel_abandoned(db, &call.id, cause).await;
     if matches!(
         call.condition,
@@ -2081,6 +2117,8 @@ async fn deliver_abandonment(
     db: &LocalDb,
     call: &SuspendedCall,
     cause: AbandonCause,
+    // A request wait's address, once its outcome was handed back to a wake.
+    request: Option<Option<String>>,
 ) {
     match claim_result_delivery(db, &call.id).await {
         Ok(true) => {}
@@ -2101,6 +2139,17 @@ async fn deliver_abandonment(
             "error": format!(
                 "This call's wait ended before its batch finished, but the batch keeps running. Cairn delivers its result to this job as a notice, and `{}` shows it now. Do not re-run it.",
                 super::run::detached::handle_for(orch, request_id).await
+            ),
+        })
+        .to_string(),
+        _ if request.is_some() => serde_json::json!({
+            "outcome": ABANDONED_OUTCOME,
+            "error": crate::operator_requests::wait::abandoned_text(
+                request.as_ref().and_then(Option::as_deref),
+                match cause {
+                    AbandonCause::Superseded => "This call's turn was replaced before the request settled, so its wait was abandoned.",
+                    AbandonCause::OperatorCompact => "The operator compacted this session before the request settled, so its wait was abandoned.",
+                },
             ),
         })
         .to_string(),
@@ -2265,20 +2314,41 @@ pub async fn cancel_run_waits_conn(
         )
         .await?;
     let mut batches = Vec::new();
+    let mut requests = Vec::new();
     let mut open = Vec::new();
     while let Some(row) = rows.next().await? {
         let (id, job_id) = (row.text(0)?, row.text(1)?);
         open.push((job_id.clone(), row.text(3)?, row.opt_text(4)?));
-        if let Ok(condition) = serde_json::from_str::<Condition>(&row.text(2)?) {
-            if condition.is_tree_run_batch() {
+        match serde_json::from_str::<Condition>(&row.text(2)?) {
+            Ok(condition) if condition.is_tree_run_batch() => {
                 batches.push((id, job_id, condition));
             }
+            Ok(Condition::OperatorRequest {
+                request_id,
+                settled_attempts,
+            }) => requests.push((job_id, request_id, settled_attempts)),
+            _ => {}
         }
     }
     drop(rows);
     for (id, job_id, condition) in &batches {
         super::run::detached::insert_converted(c, id, job_id, run_id, condition, reason, now)
             .await?;
+    }
+    // A cancelled request wait's call will never carry the outcome, so it goes
+    // back to waking the node, in the same write that ends the call. Requests
+    // are install-local and live in this same database.
+    for (job_id, request_id, settled_attempts) in &requests {
+        if let Some(home) = crate::jobs::queries::home_uri_for_job_conn(c, job_id).await? {
+            cairn_db::storage::requests::hand_back_to_wake_conn(
+                c,
+                request_id,
+                &home,
+                settled_attempts,
+                now / 1000,
+            )
+            .await?;
+        }
     }
     c.execute(
         "UPDATE agent_waits SET state='cancelled', resolved_at=?2 WHERE run_id=?1 AND state IN ('pending','resolving')",
@@ -9977,7 +10047,7 @@ mod tests {
                             .await
                             .unwrap()),
                         2 | 3 => {
-                            deliver_abandonment(&orch, &orch.db.local, &call, cause).await;
+                            deliver_abandonment(&orch, &orch.db.local, &call, cause, None).await;
                             if boundary == 3 {
                                 cancel_abandoned(&orch.db.local, &record.id, cause)
                                     .await

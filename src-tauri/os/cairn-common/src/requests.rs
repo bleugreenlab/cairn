@@ -125,7 +125,18 @@ pub struct RequestContribution {
     pub origin_uri: String,
     pub run_id: String,
     pub principal: PrincipalRef,
+    /// The filing run's own home (its node, task, or thread): where this
+    /// contribution's outcome wakes the filer.
     pub wake_destination: String,
+    /// The owning thread, or the issue when it has none. Told passively when
+    /// the request is filed and when it settles, and woken in the filer's
+    /// place when the filer is gone by then.
+    #[serde(default)]
+    pub owner_uri: String,
+    /// The filer's call holds for the outcome (a waiting filing), so the
+    /// outcome reaches it as that call's result and never as a separate wake.
+    #[serde(default)]
+    pub answered_by_call: bool,
     pub rationale: String,
     pub waiting: Vec<String>,
     pub requirements: RequestRequirements,

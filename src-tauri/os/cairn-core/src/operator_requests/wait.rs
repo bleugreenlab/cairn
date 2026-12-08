@@ -248,7 +248,7 @@ pub async fn file_and_wait(
     payload: &Value,
 ) -> Result<(FiledOperatorRequest, String, String), String> {
     let parsed = split_filing(payload)?;
-    let filed = super::file(orch, request, parsed.input).await?;
+    let filed = super::file_for(orch, request, parsed.input, true).await?;
     let summary = filed_summary(&filed, &parsed.adjustments);
     // Attempts already settled when this call joined are some earlier
     // filer's outcome; only a later one answers this wait. A fresh request has
@@ -264,8 +264,11 @@ pub async fn file_and_wait(
     .await
     {
         Ok(Some(settled)) => scrubbed_outcome(&settled),
-        Ok(None) => park(orch, request, &filed.request, baseline).await,
-        Err(error) => not_waiting(&filed.request, &error),
+        Ok(None) => match park(orch, request, &filed.request, baseline.clone()).await {
+            Ok(marker) => marker,
+            Err(why) => not_waiting(orch, &filed, &baseline, &why).await,
+        },
+        Err(error) => not_waiting(orch, &filed, &baseline, &error).await,
     };
     Ok((filed, summary, outcome))
 }
@@ -285,16 +288,43 @@ fn settled_attempts(request: &OperatorRequest) -> Vec<String> {
 /// and an inconclusive attempt leaves it `failed`, so a newly reported attempt
 /// ends the wait whatever state it left behind.
 fn reached(request: &OperatorRequest, baseline: &[String]) -> bool {
-    matches!(
-        request.state,
-        RequestState::Done
-            | RequestState::Failed
-            | RequestState::Declined
-            | RequestState::Withdrawn
-    ) || request
-        .attempts
-        .iter()
-        .any(|attempt| attempt.outcome.is_some() && !baseline.contains(&attempt.id))
+    store::outcome_reached(request, baseline)
+}
+
+/// The call of the run `run_id` that held for `request_id`'s outcome will not
+/// carry it: it could not park, or its parked wait was abandoned. The outcome
+/// goes back to waking the run's home, and is woken at once if it has already
+/// landed past `baseline`. Returns the request's address for the call's text.
+pub(crate) async fn hand_back(
+    orch: &Orchestrator,
+    run_id: &str,
+    request_id: &str,
+    baseline: &[String],
+) -> Result<Option<String>, String> {
+    let home = crate::mcp::handlers::run_context::lookup_home_uri_by_run_id(&orch.db.local, run_id)
+        .await?;
+    store::hand_back_to_wake(
+        &orch.db.local,
+        request_id,
+        &home,
+        baseline,
+        chrono::Utc::now().timestamp(),
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    Ok(store::get_request(&orch.db.local, request_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .map(|request| request.uri))
+}
+
+/// What a parked request wait's call is told when the wait is abandoned: the
+/// request stands, and its outcome now wakes the node instead.
+pub(crate) fn abandoned_text(uri: Option<&str>, why: &str) -> String {
+    let uri = uri.unwrap_or("the operator request");
+    format!(
+        "{why} The request itself stands: its outcome wakes this node when it settles (at once if it already has). Read {uri} for its state; do not file it again."
+    )
 }
 
 /// Await the request's outcome, level-triggered: the row is read first and
@@ -375,39 +405,30 @@ pub(crate) async fn resolve_parked(
 /// Park the filing call on its request's outcome. The row is written and the
 /// turn yielded before anything that can resolve it is armed (see
 /// `durable_suspend`), and the resolver re-reads the request after the park,
-/// so an outcome landing during the hand-off is still found.
+/// so an outcome landing during the hand-off is still found. Answers the
+/// hand-off marker, or why the call could not park.
 async fn park(
     orch: &Orchestrator,
     request: &CallbackRequest,
     filed: &OperatorRequest,
     baseline: Vec<String>,
-) -> String {
-    let (ctx, db) =
-        match crate::mcp::handlers::run_context::lookup_run_routed(&orch.db, request).await {
-            Ok(found) => found,
-            Err(error) => return not_waiting(filed, &error),
-        };
-    let Some(turn_id) = orch.process_state.get_current_turn_id(&ctx.run_id) else {
-        return not_waiting(filed, "the filing call has no active turn to park");
-    };
-    let session_id = match durable_suspend::run_session(&db, &ctx.run_id).await {
-        Ok(Some(session)) => session,
-        Ok(None) => return not_waiting(filed, "the filing call has no active session"),
-        Err(error) => return not_waiting(filed, &error),
-    };
+) -> Result<String, String> {
+    let (ctx, db) = crate::mcp::handlers::run_context::lookup_run_routed(&orch.db, request).await?;
+    let turn_id = orch
+        .process_state
+        .get_current_turn_id(&ctx.run_id)
+        .ok_or("the filing call has no active turn to park")?;
+    let session_id = durable_suspend::run_session(&db, &ctx.run_id)
+        .await?
+        .ok_or("the filing call has no active session")?;
     let tool_use_id = match request.tool_use_id.clone() {
         Some(id) => id,
         None => match claim_tool_use_id(&db, &ctx.run_id, &turn_id, files_a_request).await {
             Claim::One(id) => id,
-            Claim::None => {
-                return not_waiting(filed, "its write call could not be found in this turn")
-            }
-            Claim::Ambiguous(_) => {
-                return not_waiting(
-                    filed,
-                    "several identical write calls of this turn file requests, and answering one would risk answering another",
-                )
-            }
+            Claim::None => return Err("its write call could not be found in this turn".into()),
+            Claim::Ambiguous(_) => return Err(
+                "several identical write calls of this turn file requests, and answering one would risk answering another".into(),
+            ),
         },
     };
     let record = Record {
@@ -424,10 +445,7 @@ async fn park(
         deadline: None,
         created: chrono::Utc::now().timestamp_millis(),
     };
-    let handoff = match durable_suspend::suspend(orch, &db, &record).await {
-        Ok(handoff) => handoff,
-        Err(error) => return not_waiting(filed, &error),
-    };
+    let handoff = durable_suspend::suspend(orch, &db, &record).await?;
     let orch = orch.clone();
     cairn_common::task::spawn(async move {
         if !handoff.parked().await {
@@ -439,7 +457,7 @@ async fn park(
         }
         resolve_parked(orch, db, record).await;
     });
-    REQUEST_WAIT_SUSPENDED_MARKER.to_string()
+    Ok(REQUEST_WAIT_SUSPENDED_MARKER.to_string())
 }
 
 /// The `write` invocation a waiting filing came from, for a transport that
@@ -467,12 +485,30 @@ fn files_a_request(name: &str, input: &Value) -> bool {
 }
 
 /// What the filer is told when the request is filed but the call cannot wait:
-/// the request stands, and its outcome still reaches the filer as a wake.
-fn not_waiting(filed: &OperatorRequest, why: &str) -> String {
-    log::warn!("waiting filing of {} could not wait: {why}", filed.uri);
+/// the request stands, and its outcome is handed back to a wake at the filer's
+/// home, since no call will carry it.
+async fn not_waiting(
+    orch: &Orchestrator,
+    filed: &FiledOperatorRequest,
+    baseline: &[String],
+    why: &str,
+) -> String {
+    let uri = &filed.request.uri;
+    log::warn!("waiting filing of {uri} could not wait: {why}");
+    if let Err(error) = store::hand_back_to_wake(
+        &orch.db.local,
+        &filed.request.id,
+        &filed.wake_destination,
+        baseline,
+        chrono::Utc::now().timestamp(),
+    )
+    .await
+    {
+        log::warn!("{uri} could not hand its outcome back to a wake: {error}");
+    }
     super::scrub_text(format!(
-        "Operator request {} is filed and pending, but this call could not wait for it ({why}). Its outcome reaches you as a wake when it settles.",
-        filed.uri
+        "Operator request {uri} is filed and pending, but this call could not wait for it ({why}). Its outcome wakes {} when it settles.",
+        filed.wake_destination
     ))
 }
 

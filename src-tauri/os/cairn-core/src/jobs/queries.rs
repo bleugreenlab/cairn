@@ -991,8 +991,9 @@ pub async fn thread_status_indicators(
 }
 
 /// Request authority stays private even when the threads being projected live
-/// in a team replica. Contributions are routed at filing; count each open card
-/// once per destination rather than once per rationale or member identity.
+/// in a team replica. Each contribution names its owning thread at filing;
+/// count each open card once per owner rather than once per rationale or
+/// member identity.
 async fn thread_pending_request_counts(
     db: &LocalDb,
     private_db: &LocalDb,
@@ -1003,11 +1004,11 @@ async fn thread_pending_request_counts(
             Box::pin(async move {
                 let mut rows = conn
                     .query(
-                        "SELECT rr.wake_destination, COUNT(DISTINCT r.cohort_id)
+                        "SELECT rr.owner_uri, COUNT(DISTINCT r.cohort_id)
              FROM request_requesters rr JOIN requests r ON r.id=rr.request_id
              JOIN request_cohorts c ON c.id=r.cohort_id
              WHERE rr.active=1 AND r.state='open' AND c.state='open'
-             GROUP BY rr.wake_destination",
+             GROUP BY rr.owner_uri",
                         (),
                     )
                     .await?;

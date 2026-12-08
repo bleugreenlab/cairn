@@ -148,6 +148,8 @@ async fn file_child(orch: &Orchestrator, chain: &store::RequestChain) -> Result<
             run_id: String::new(),
             principal: cairn_common::identity::PrincipalRef::Machine { device_id: install },
             wake_destination: String::new(),
+            owner_uri: String::new(),
+            answered_by_call: false,
             rationale: format!(
                 "{label} landed {}; its acceptance chains into a rebuild of exactly that commit",
                 chain.commit

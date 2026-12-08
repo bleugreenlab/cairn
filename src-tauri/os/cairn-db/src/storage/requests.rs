@@ -65,7 +65,7 @@ async fn contributions(
     conn: &TrackedConnection,
     request: &str,
 ) -> DbResult<Vec<RequestContribution>> {
-    let mut rows=conn.query("SELECT id,request_id,origin_uri,run_id,principal_json,wake_destination,rationale,requirements_json,minimum_target,normalized_target_json,active,satisfied_by_attempt,created_at FROM request_requesters WHERE request_id=?1 ORDER BY created_at,id",params![request]).await?;
+    let mut rows=conn.query("SELECT id,request_id,origin_uri,run_id,principal_json,wake_destination,rationale,requirements_json,minimum_target,normalized_target_json,active,satisfied_by_attempt,created_at,owner_uri,answered_by_call FROM request_requesters WHERE request_id=?1 ORDER BY created_at,id",params![request]).await?;
     let mut out = vec![];
     while let Some(r) = rows.next().await? {
         out.push(RequestContribution {
@@ -82,6 +82,8 @@ async fn contributions(
             active: r.i64(10)? != 0,
             satisfied_by_attempt: r.opt_text(11)?,
             created_at: r.i64(12)?,
+            owner_uri: r.text(13)?,
+            answered_by_call: r.i64(14)? != 0,
             waiting: vec![],
         });
     }
@@ -276,15 +278,69 @@ async fn enqueue(
     conn.execute("INSERT INTO request_outbox(id,request_id,kind,destination,payload_json,created_at) VALUES(?1,?2,?3,?4,?5,?6)",params![id(),request,kind,destination,encode(&payload)?,now]).await?;
     Ok(())
 }
-async fn changed(conn: &TrackedConnection, request: &str, wake: bool, now: i64) -> DbResult<()> {
-    changed_many(conn, &[request.to_string()], wake, now).await
+/// Whose outcome a transition is. Only an outcome is delivered to anyone:
+/// filing, refreshed facts, an acceptance and a claim are `changed` intents
+/// alone, which a waiting call and the app read, and wake nobody.
+#[derive(Clone, Copy)]
+enum Told<'a> {
+    Nobody,
+    /// Every active contribution of the named requests reached an outcome:
+    /// done, declined, a reported attempt, a supplied slot, a settled chain.
+    Settled,
+    /// These contributions were withdrawn by the filer whose home is `by`,
+    /// which needs no word of its own withdrawal.
+    Withdrawn {
+        contributions: &'a [String],
+        by: &'a str,
+    },
+    /// These contributions' filers had a call holding the outcome, and the
+    /// call ended after the outcome landed without resuming with it: each
+    /// filer is woken now. Its owner already had its line at settlement.
+    HandedBack {
+        contributions: &'a [String],
+    },
+}
+
+/// Whether `r` has reached an outcome a call that filed with `baseline`
+/// (the attempts already reported when it filed) answers with. A settled
+/// pre-effect failure reopens the request and an inconclusive attempt leaves
+/// it failed, so any newly reported attempt counts, whatever state it left.
+pub fn outcome_reached(r: &OperatorRequest, baseline: &[String]) -> bool {
+    matches!(
+        r.state,
+        RequestState::Done
+            | RequestState::Failed
+            | RequestState::Declined
+            | RequestState::Withdrawn
+    ) || r
+        .attempts
+        .iter()
+        .any(|a| a.outcome.is_some() && !baseline.contains(&a.id))
+}
+
+/// The newest reported outcome among a request's attempts, if any.
+fn latest_outcome(r: &OperatorRequest) -> Option<&RequestAttemptOutcome> {
+    r.attempts.iter().rev().find_map(|a| a.outcome.as_ref())
+}
+
+async fn changed(
+    conn: &TrackedConnection,
+    request: &str,
+    told: Told<'_>,
+    now: i64,
+) -> DbResult<()> {
+    changed_many(conn, &[request.to_string()], told, now).await
 }
 /// One logical transition can touch several identities and cohorts. Changes
-/// remain identity-addressed, but a routed destination receives one durable wake.
+/// remain identity-addressed. An outcome is delivered once per filer home that
+/// is not answered by its own call (`wake`), and once per owner as a passive
+/// line naming the request, its filers and its outcome (`reference` with
+/// phase `settled`). An owner that is itself woken here gets no line beside
+/// its wake, and a filer that is its own owner is not named in one.
 async fn changed_many(
     conn: &TrackedConnection,
     requests: &[String],
-    wake: bool,
+    told: Told<'_>,
     now: i64,
 ) -> DbResult<()> {
     use std::collections::{BTreeMap, BTreeSet};
@@ -319,54 +375,159 @@ async fn changed_many(
         )
         .await?;
     }
-    let destinations: Vec<String> = records
+    let owners: Vec<String> = records
         .values()
         .flat_map(|r| r.requesters.iter())
-        .map(|c| c.wake_destination.clone())
+        .map(|c| c.owner_uri.clone())
         .collect();
-    announce_thread_destinations(conn, &destinations).await?;
-    if wake {
-        let mut destinations: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> =
-            BTreeMap::new();
-        for r in records.values() {
-            for c in &r.requesters {
-                let (origins, members) =
-                    destinations.entry(c.wake_destination.clone()).or_default();
-                origins.insert(c.origin_uri.clone());
-                members.insert(r.id.clone());
-            }
-        }
-        for (destination, (origins, members)) in destinations {
-            let primary = requests
+    announce_thread_destinations(conn, &owners).await?;
+    let (settled, by): (Vec<(&OperatorRequest, &RequestContribution)>, Option<&str>) = match told {
+        Told::Nobody => return Ok(()),
+        Told::Settled => (
+            requests
                 .iter()
-                .find(|id| members.contains(*id))
-                .or_else(|| members.first())
-                .ok_or_else(|| error("wake destination has no request identity"))?;
-            let r = records
-                .get(primary)
-                .ok_or_else(|| error("wake request is missing"))?;
-            let snapshots: Vec<_> = members
-                .iter()
-                .map(|id| {
-                    let member = &records[id];
-                    json!({"request_id":id,"request_uri":member.uri,"state":member.state})
+                .filter_map(|id| records.get(id))
+                .flat_map(|r| {
+                    r.requesters
+                        .iter()
+                        .filter(|c| c.active)
+                        .map(move |c| (r, c))
                 })
-                .collect();
-            let uris: Vec<_> = members.iter().map(|id| records[id].uri.clone()).collect();
-            enqueue(
-                conn,
-                &r.id,
-                "wake",
-                Some(&destination),
-                json!({
-                    "request_id":r.id,"state":r.state,"request_uri":r.uri,
-                    "request_ids":members,"request_uris":uris,"origin_uris":origins,
-                    "requests":snapshots
-                }),
-                now,
-            )
-            .await?;
+                .collect(),
+            None,
+        ),
+        Told::Withdrawn { contributions, by } => (
+            records
+                .values()
+                .flat_map(|r| {
+                    r.requesters
+                        .iter()
+                        .filter(|c| contributions.contains(&c.id))
+                        .map(move |c| (r, c))
+                })
+                .collect(),
+            Some(by),
+        ),
+        Told::HandedBack { contributions } => (
+            records
+                .values()
+                .flat_map(|r| {
+                    r.requesters
+                        .iter()
+                        .filter(|c| contributions.contains(&c.id))
+                        .map(move |c| (r, c))
+                })
+                .collect(),
+            None,
+        ),
+    };
+    let lines = !matches!(told, Told::HandedBack { .. });
+    let snapshot = |id: &String| {
+        let member = &records[id];
+        json!({
+            "request_id":id,"request_uri":member.uri,"kind":member.kind,
+            "state":member.state,"outcome":latest_outcome(member),
+        })
+    };
+    let primary = |members: &BTreeSet<String>| -> DbResult<String> {
+        requests
+            .iter()
+            .find(|id| members.contains(*id))
+            .or_else(|| members.first())
+            .cloned()
+            .ok_or_else(|| error("an outcome delivery has no request identity"))
+    };
+    #[derive(Default)]
+    struct Filer {
+        origins: BTreeSet<String>,
+        members: BTreeSet<String>,
+        run_id: String,
+        owner_uri: String,
+    }
+    let mut filers: BTreeMap<String, Filer> = BTreeMap::new();
+    for (r, c) in &settled {
+        if c.answered_by_call
+            || !nonblank(&c.wake_destination)
+            || by == Some(c.wake_destination.as_str())
+        {
+            continue;
         }
+        let filer = filers.entry(c.wake_destination.clone()).or_default();
+        filer.origins.insert(c.origin_uri.clone());
+        filer.members.insert(r.id.clone());
+        if filer.run_id.is_empty() {
+            filer.run_id = c.run_id.clone();
+            filer.owner_uri = c.owner_uri.clone();
+        }
+    }
+    #[derive(Default)]
+    struct Owner {
+        filers: BTreeMap<String, Value>,
+        members: BTreeSet<String>,
+    }
+    let mut owners: BTreeMap<String, Owner> = BTreeMap::new();
+    for (r, c) in settled.iter().filter(|_| lines) {
+        if !nonblank(&c.owner_uri)
+            || c.owner_uri == c.wake_destination
+            || filers.contains_key(&c.owner_uri)
+        {
+            continue;
+        }
+        let owner = owners.entry(c.owner_uri.clone()).or_default();
+        owner.members.insert(r.id.clone());
+        owner
+            .filers
+            .entry(c.wake_destination.clone())
+            .or_insert_with(|| {
+                json!({
+                    "home":c.wake_destination,"origin_uri":c.origin_uri,"run_id":c.run_id,
+                    "by_call":c.answered_by_call,
+                    "withdrew":by == Some(c.wake_destination.as_str()),
+                })
+            });
+    }
+    for (destination, filer) in &filers {
+        let primary = primary(&filer.members)?;
+        let r = &records[&primary];
+        let uris: Vec<_> = filer
+            .members
+            .iter()
+            .map(|id| records[id].uri.clone())
+            .collect();
+        enqueue(
+            conn,
+            &r.id,
+            "wake",
+            Some(destination),
+            json!({
+                "request_id":r.id,"state":r.state,"request_uri":r.uri,
+                "request_ids":filer.members,"request_uris":uris,"origin_uris":filer.origins,
+                "requests":filer.members.iter().map(snapshot).collect::<Vec<_>>(),
+                "run_id":filer.run_id,"owner_uri":filer.owner_uri,
+                // The owner's settlement line names this filer and carries
+                // the outcome to the owner if the filer is gone by delivery.
+                "owner_told":owners.contains_key(&filer.owner_uri),
+            }),
+            now,
+        )
+        .await?;
+    }
+    for (destination, owner) in owners {
+        let primary = primary(&owner.members)?;
+        let r = &records[&primary];
+        enqueue(
+            conn,
+            &r.id,
+            "reference",
+            Some(&destination),
+            json!({
+                "phase":"settled","request_id":r.id,"request_uri":r.uri,
+                "requests":owner.members.iter().map(snapshot).collect::<Vec<_>>(),
+                "filers":owner.filers.into_values().collect::<Vec<_>>(),
+            }),
+            now,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -481,6 +642,7 @@ pub async fn file_request(
         || !nonblank(&input.contribution.origin_uri)
         || !nonblank(&input.contribution.run_id)
         || !nonblank(&input.contribution.wake_destination)
+        || !nonblank(&input.contribution.owner_uri)
         || !nonblank(&input.contribution.rationale)
     {
         return Err(error(
@@ -532,17 +694,34 @@ async fn file_conn(
     let c = &input.contribution;
     let requirements = encode(&c.requirements)?;
     let normalized = encode(&c.normalized_target)?;
-    let filing_key = encode(&c.normalized_target.get("filing").cloned().unwrap_or_else(
-        || json!({"requirements":c.requirements,"normalized_target":c.normalized_target}),
-    ))?;
+    // What was asked, and which home asked it: each home that files gets a
+    // contribution of its own, so the one it is promised in its reply is the
+    // one the outcome wakes, with its own `answered_by_call`.
+    let filing_key = encode(&json!({
+        "filing": c.normalized_target.get("filing").cloned().unwrap_or_else(
+            || json!({"requirements":c.requirements,"normalized_target":c.normalized_target}),
+        ),
+        "home": c.wake_destination,
+    }))?;
     let duplicate=text(conn,"SELECT id FROM request_requesters WHERE request_id=?1 AND origin_uri=?2 AND rationale=?3 AND filing_key=?4",params![request.clone(),c.origin_uri.clone(),c.rationale.clone(),filing_key.clone()]).await?;
     let contribution = duplicate.clone().unwrap_or_else(id);
     let mut modified = duplicate.is_none();
     if duplicate.is_none() {
-        conn.execute("INSERT INTO request_requesters(id,request_id,origin_uri,run_id,principal_json,wake_destination,rationale,requirements_json,minimum_target,normalized_target_json,filing_key,active,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,1,?12)",
-                params![contribution.clone(),request.clone(),c.origin_uri.clone(),c.run_id.clone(),encode(&c.principal)?,c.wake_destination.clone(),c.rationale.clone(),requirements,c.minimum_target.clone(),normalized,filing_key,now]).await?;
-        enqueue(conn,&request,"reference",Some(&c.wake_destination),json!({"request_id":request,"request_uri":request_uri_conn(conn,&request).await?,"run_id":c.run_id,"origin_uri":c.origin_uri}),now).await?;
+        conn.execute("INSERT INTO request_requesters(id,request_id,origin_uri,run_id,principal_json,wake_destination,rationale,requirements_json,minimum_target,normalized_target_json,filing_key,active,created_at,owner_uri,answered_by_call) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,1,?12,?13,?14)",
+                params![contribution.clone(),request.clone(),c.origin_uri.clone(),c.run_id.clone(),encode(&c.principal)?,c.wake_destination.clone(),c.rationale.clone(),requirements,c.minimum_target.clone(),normalized,filing_key,now,c.owner_uri.clone(),i64::from(c.answered_by_call)]).await?;
+        // The owner sees what its children ask the operator for as a card,
+        // passively; the filer already holds the filing's reply.
+        enqueue(conn,&request,"reference",Some(&c.owner_uri),json!({"request_id":request,"request_uri":request_uri_conn(conn,&request).await?,"run_id":c.run_id,"origin_uri":c.origin_uri}),now).await?;
     } else {
+        // A redelivered filing whose call holds for the outcome is answered
+        // by that call; an earlier one's held call still is.
+        if c.answered_by_call {
+            conn.execute(
+                "UPDATE request_requesters SET answered_by_call=1 WHERE id=?1",
+                params![contribution.clone()],
+            )
+            .await?;
+        }
         let active = text(
             conn,
             "SELECT CAST(active AS TEXT) FROM request_requesters WHERE id=?1",
@@ -569,7 +748,7 @@ async fn file_conn(
     }
     if modified {
         recompute(conn, &cohort, now).await?;
-        changed(conn, &request, false, now).await?;
+        changed(conn, &request, Told::Nobody, now).await?;
     }
     Ok(FiledOperatorRequest {
         request: get_conn(conn, &request)
@@ -580,21 +759,28 @@ async fn file_conn(
         wake_destination: input.contribution.wake_destination.clone(),
     })
 }
+/// Withdraws every active contribution `origin` holds on `request`. `by` is
+/// the withdrawing run's home: any other filer of that origin whose
+/// contribution this withdraws is told, and `by` itself is not.
 pub async fn withdraw_request(
     db: &LocalDb,
     request: &str,
     origin: &str,
+    by: &str,
     now: i64,
 ) -> DbResult<OperatorRequest> {
     let request_owned = request.to_string();
     let origin_owned = origin.to_string();
+    let by_owned = by.to_string();
 
-    db.exclusive(move |conn| { let request=request_owned.clone(); let origin=origin_owned.clone(); Box::pin(async move {let request=request.as_str(); let origin=origin.as_str();
+    db.exclusive(move |conn| { let request=request_owned.clone(); let origin=origin_owned.clone(); let by=by_owned.clone(); Box::pin(async move {let request=request.as_str(); let origin=origin.as_str();
         let r=get_conn(conn,request).await?.ok_or_else(||error("request not found"))?;
         if r.state!=RequestState::Open {return Err(error("withdrawal cannot revoke an accepted or terminal act"));}
+        let withdrawn: Vec<String> = r.requesters.iter().filter(|c| c.active && c.origin_uri == origin).map(|c| c.id.clone()).collect();
         let n=conn.execute("UPDATE request_requesters SET active=0 WHERE request_id=?1 AND origin_uri=?2 AND active=1",params![request,origin]).await?;
         if n==0 {return Err(error("no active contribution belongs to this origin"));}
-        recompute(conn,&r.cohort_id,now).await?;changed(conn,request,true,now).await?;
+        recompute(conn,&r.cohort_id,now).await?;
+        changed(conn,request,Told::Withdrawn{contributions:&withdrawn,by:&by},now).await?;
         get_conn(conn,request).await?.ok_or_else(||error("request missing"))
     }) }).await
 }
@@ -617,7 +803,7 @@ pub async fn refresh_facts(
             let f=RequestFacts {version,schema_version,revision,observed_at:now,document};
             conn.execute("INSERT INTO request_facts(cohort_id,version,revision,schema_version,observed_at,document_json) VALUES(?1,?2,?3,?4,?5,?6)",
                 params![r.cohort_id,version,revision,i64::from(schema_version),now,encode(&f.document)?]).await?;
-            changed(conn,request,false,now).await?;
+            changed(conn,request,Told::Nobody,now).await?;
             Ok(f)
         })
     }).await
@@ -986,7 +1172,7 @@ async fn supply_conn(
         params![a.cohort_id.clone(), a.accepted_at],
     )
     .await?;
-    changed_many(conn, &a.request_ids, true, a.accepted_at).await?;
+    changed_many(conn, &a.request_ids, Told::Settled, a.accepted_at).await?;
     get_conn(conn, first)
         .await?
         .ok_or_else(|| error("supplied request missing"))
@@ -1054,7 +1240,8 @@ async fn accept_conn(conn: &TrackedConnection, a: &RequestAcceptance) -> DbResul
         a.accepted_at,
     )
     .await?;
-    changed_many(conn, &a.request_ids, true, a.accepted_at).await?;
+    // An acceptance is not an outcome: the request is merely under way.
+    changed_many(conn, &a.request_ids, Told::Nobody, a.accepted_at).await?;
     attempt_conn(conn, &event)
         .await?
         .ok_or_else(|| error("attempt missing"))
@@ -1092,7 +1279,7 @@ pub async fn decline_request(
             conn.execute("UPDATE requests SET state='declined',report_json=?2,updated_at=?3 WHERE id=?1",params![m.clone(),report.clone(),now]).await?;
         }
         conn.execute("UPDATE request_cohorts SET state='declined',updated_at=?2 WHERE id=?1",params![r.cohort_id,now]).await?;
-        changed_many(conn,&r.member_request_ids,true,now).await?;
+        changed_many(conn,&r.member_request_ids,Told::Settled,now).await?;
         get_conn(conn,request).await?.ok_or_else(||error("request missing"))
     }) }).await
 }
@@ -1219,7 +1406,7 @@ pub async fn claim_request(
         for m in &a.acceptance.request_ids {
             conn.execute("UPDATE requests SET state='acting',updated_at=?2 WHERE id=?1",params![m.clone(),now]).await?;
         }
-        changed_many(conn,&a.acceptance.request_ids,false,now).await?;
+        changed_many(conn,&a.acceptance.request_ids,Told::Nobody,now).await?;
         attempt_conn(conn,event).await?.ok_or_else(||error("missing attempt"))
     }) }).await
 }
@@ -1335,7 +1522,10 @@ pub async fn report_request(
             else {conn.execute("UPDATE request_cohorts SET state=?2,updated_at=?3 WHERE id=?1",params![a.acceptance.cohort_id.clone(),state,now]).await?;}
             if outcome==RequestAttemptOutcome::Done {record_chain(conn,&a,&report,now).await?;}
             if settled {wake_pending_chains(conn,a.acceptance.kind,now).await?;}
-            changed_many(conn,&a.acceptance.request_ids,true,now).await?;
+            // An attempt's outcome is told once: settling an unsettled
+            // failure later is the same outcome, not another.
+            let told = if a.outcome.is_some() {Told::Nobody} else {Told::Settled};
+            changed_many(conn,&a.acceptance.request_ids,told,now).await?;
             attempt_conn(conn,&event).await?.ok_or_else(||error("missing attempt"))
         })
     }).await
@@ -1370,6 +1560,68 @@ pub async fn request_gate_state(db: &LocalDb, request: &str) -> DbResult<Option<
         let mut rows=conn.query("SELECT state,EXISTS(SELECT 1 FROM request_attempt_members WHERE request_id=requests.id) FROM requests WHERE id=?1",params![request]).await?;
         rows.next().await?.map(|r|Ok(RequestGateState {state:word(&r.text(0)?)?,accepted:r.i64(1)?!=0})).transpose()
     }) }).await
+}
+/// A call that held for `request`'s outcome on behalf of `home` will not carry
+/// it: it could not park, or its wait was abandoned. Its contribution goes
+/// back to being woken. If the outcome has already landed (past `baseline`,
+/// the attempts reported when the call filed), the wake is written now, since
+/// no settlement is left to write it. Serialized with settlement, so the
+/// outcome is woken exactly once whichever commits first, and a replay finds
+/// nothing left to hand back. Returns whether anything was handed back.
+pub async fn hand_back_to_wake(
+    db: &LocalDb,
+    request: &str,
+    home: &str,
+    baseline: &[String],
+    now: i64,
+) -> DbResult<bool> {
+    let (request, home, baseline) = (request.to_string(), home.to_string(), baseline.to_vec());
+    db.exclusive(move |conn| {
+        let (request, home, baseline) = (request.clone(), home.clone(), baseline.clone());
+        Box::pin(async move { hand_back_to_wake_conn(conn, &request, &home, &baseline, now).await })
+    })
+    .await
+}
+/// [`hand_back_to_wake`] inside the caller's write transaction, for a caller
+/// that ends the holding call in the same write (a Stop cancelling its waits).
+pub async fn hand_back_to_wake_conn(
+    conn: &TrackedConnection,
+    request: &str,
+    home: &str,
+    baseline: &[String],
+    now: i64,
+) -> DbResult<bool> {
+    let Some(r) = get_conn(conn, request).await? else {
+        return Ok(false);
+    };
+    let held: Vec<String> = r
+        .requesters
+        .iter()
+        .filter(|c| c.answered_by_call && c.wake_destination == home)
+        .map(|c| c.id.clone())
+        .collect();
+    if held.is_empty() {
+        return Ok(false);
+    }
+    for id in &held {
+        conn.execute(
+            "UPDATE request_requesters SET answered_by_call=0 WHERE id=?1",
+            params![id.clone()],
+        )
+        .await?;
+    }
+    if outcome_reached(&r, baseline) {
+        changed(
+            conn,
+            request,
+            Told::HandedBack {
+                contributions: &held,
+            },
+            now,
+        )
+        .await?;
+    }
+    Ok(true)
 }
 pub async fn pending_outbox(db: &LocalDb, limit: i64) -> DbResult<Vec<RequestOutbox>> {
     db.query_all("SELECT id,request_id,kind,destination,payload_json,created_at FROM request_outbox WHERE delivered_at IS NULL ORDER BY COALESCE(last_attempt_at,0),created_at,id LIMIT ?1".to_string(),(limit.clamp(1,200),),|r|Ok(RequestOutbox {id:r.text(0)?,request_id:r.text(1)?,kind:r.text(2)?,destination:r.opt_text(3)?,payload:decode(&r.text(4)?)?,created_at:r.i64(5)?})).await
@@ -1444,7 +1696,7 @@ pub async fn fail_unclaimed_request(
             }
             reopen(conn,&a,now).await?;
             wake_pending_chains(conn,a.acceptance.kind,now).await?;
-            changed_many(conn,&a.acceptance.request_ids,true,now).await?;
+            changed_many(conn,&a.acceptance.request_ids,Told::Settled,now).await?;
             attempt_conn(conn,event).await?.ok_or_else(||error("attempt missing"))
         })
     }).await
@@ -1940,6 +2192,10 @@ pub async fn file_chained_request(
                 let c = &mut filing.contribution;
                 c.origin_uri = origin.clone();
                 c.wake_destination = destination.clone();
+                c.owner_uri = asker.owner_uri.clone();
+                // The parent's outcome answered any held call; the chained
+                // request's own outcome is news the filer is woken with.
+                c.answered_by_call = false;
                 c.run_id = asker.run_id.clone();
                 c.principal = asker.principal.clone();
                 c.waiting = vec![];
@@ -2073,7 +2329,7 @@ pub async fn settle_chain(
                 }
             }
             let woken = chain.child_request_id.clone().unwrap_or(parent_request);
-            changed(conn, &woken, true, now).await?;
+            changed(conn, &woken, Told::Settled, now).await?;
             chain_conn(conn, &parent)
                 .await?
                 .ok_or_else(|| error("the chain disappeared"))
@@ -2200,6 +2456,8 @@ mod tests {
                     run_id: Some("run".into()),
                 },
                 wake_destination: "cairn://p/cairn/devops".into(),
+                owner_uri: "cairn://p/cairn/devops".into(),
+                answered_by_call: false,
                 rationale: format!("please {origin}"),
                 waiting: vec!["cairn://p/cairn/1".into()],
                 requirements: RequestRequirements {
@@ -2759,7 +3017,9 @@ mod tests {
             .await
             .unwrap();
         let a = envelope(&db, &r.request.id).await;
-        withdraw_request(&db, &r.request.id, "a", 4).await.unwrap();
+        withdraw_request(&db, &r.request.id, "a", "cairn://p/cairn/devops", 4)
+            .await
+            .unwrap();
         let before = count(&db, "request_outbox").await;
         assert!(accept_request(&db, &a).await.is_err());
         assert_eq!(count(&db, "request_outbox").await, before);
@@ -3089,7 +3349,7 @@ mod tests {
         )
         .await
         .unwrap();
-        withdraw_request(&db, &old.request.id, "a", 7)
+        withdraw_request(&db, &old.request.id, "a", "cairn://p/cairn/devops", 7)
             .await
             .unwrap();
         let cards = list_requests(
@@ -3207,7 +3467,7 @@ mod tests {
         card
     }
     #[tokio::test]
-    async fn multi_member_lifecycle_wakes_are_deduplicated_per_transition_not_per_identity() {
+    async fn multi_member_outcomes_wake_each_filer_once_and_acceptance_wakes_nobody() {
         for transition in [
             "accepted",
             "declined",
@@ -3240,7 +3500,7 @@ mod tests {
             a.accepted_at = 10;
             let before = wake_ids(&db).await;
             let accepted = accept_request(&db, &a).await.unwrap();
-            assert_new_wakes(&db, &before, 1, &members, &["a", "b"]).await;
+            assert_new_wakes(&db, &before, 0, &members, &["a", "b"]).await;
             if transition == "accepted" {
                 continue;
             }
@@ -3330,11 +3590,23 @@ mod tests {
         let card = two_member_cohort(&db).await;
         let mut third = input(RequestKind::Rebuild, "c", None);
         third.contribution.wake_destination = "cairn://p/cairn/execution".into();
+        third.contribution.owner_uri = "cairn://p/cairn/execution".into();
         file_request(&db, &third, 7).await.unwrap();
-        let mut a = envelope(&db, &card.id).await;
-        a.accepted_at = 10;
+        let card = get_request(&db, &card.id).await.unwrap().unwrap();
         let before = wake_ids(&db).await;
-        accept_request(&db, &a).await.unwrap();
+        let (operator, appearance) = proof();
+        decline_request(
+            &db,
+            &card.id,
+            card.revision,
+            None,
+            "not now",
+            &operator,
+            &appearance,
+            10,
+        )
+        .await
+        .unwrap();
         let wakes: Vec<_> = pending_outbox(&db, 200)
             .await
             .unwrap()
@@ -4078,11 +4350,11 @@ mod tests {
             assert!(outbox
                 .iter()
                 .any(|o| o.kind == "dispatch" && o.request_id == child));
-            // The chained contribution routes the child's wakes to the
-            // parent's requester.
-            assert!(outbox.iter().any(|o| o.kind == "wake"
-                && o.request_id == child
-                && o.destination.as_deref() == Some(DESTINATION)));
+            // The chained contribution routes the child's outcome to the
+            // parent's requester, and an acceptance is not an outcome.
+            assert!(!outbox
+                .iter()
+                .any(|o| o.kind == "wake" && o.request_id == child));
             assert!(accept_chained_request(&db, &good).await.is_err(), "spent");
 
             let event = attempt.authorization_event_id.clone();
@@ -4229,9 +4501,14 @@ mod tests {
             .iter()
             .find(|m| m.name() == "drop_bump_version_requests")
             .unwrap();
+        // The store this drives reads the columns a later migration added to
+        // request_requesters; 0511 only deletes that table's rows, so they
+        // survive it.
         let prior = TURSO_MIGRATIONS
             .iter()
-            .filter(|m| m.version() < migration.version())
+            .filter(|m| {
+                m.version() < migration.version() || m.name() == "request_outcome_reaches_its_filer"
+            })
             .copied()
             .collect::<Vec<_>>();
         MigrationRunner::new(prior).run(&db).await.unwrap();

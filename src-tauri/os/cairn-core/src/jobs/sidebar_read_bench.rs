@@ -297,10 +297,10 @@ async fn seed_workspace(conn: &TrackedConnection, now: i64) -> Result<(), DbErro
             conn,
             format!(
                 "INSERT INTO request_requesters (id, request_id, origin_uri, run_id, principal_json,
-                     wake_destination, rationale, requirements_json, normalized_target_json, filing_key,
-                     active, created_at)
-                 VALUES ('rr{r}', 'r{r}', '{wake}', 'run', '{{}}', '{wake}', 'rebuild', '{{}}', '{{}}',
-                         'k{r}', {}, {now})",
+                     wake_destination, owner_uri, rationale, requirements_json, normalized_target_json,
+                     filing_key, active, created_at)
+                 VALUES ('rr{r}', 'r{r}', '{wake}', 'run', '{{}}', '{wake}', '{wake}', 'rebuild', '{{}}',
+                         '{{}}', 'k{r}', {}, {now})",
                 u8::from(open)
             ),
         )

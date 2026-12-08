@@ -539,6 +539,7 @@ mod tests {
         request.requesters = serde_json::from_value(serde_json::json!([{
             "id":"ask", "request_id":"r1", "origin_uri":"cairn://p/p/1/1/builder", "run_id":"run",
             "principal":{"kind":"agent","node":"cairn://p/p/1/1/builder","run_id":"run"}, "wake_destination":"cairn://p/p/1/1/builder",
+            "owner_uri":"cairn://p/p/ops",
             "rationale":"Inspect operator credentials", "waiting":[], "requirements":{"commits":["b".repeat(40)]},
             "minimum_target":null,"normalized_target":null,"active":true,"satisfied_by_attempt":null,"created_at":1
         }])).unwrap();
