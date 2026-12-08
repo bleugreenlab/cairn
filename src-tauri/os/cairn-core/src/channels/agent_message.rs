@@ -82,12 +82,15 @@ pub fn context_header(sender_home: &str) -> String {
     let speaker = match parse_uri(sender_home) {
         Some(CairnResource::Thread {
             project,
-            name,
+            home,
             path,
-        }) => match path.as_slice() {
-            [task, task_name] if task == "task" => format!("{project}/{name}/{task_name}"),
-            _ => format!("{project}/{name}"),
-        },
+        }) => {
+            let name = home.name();
+            match path.as_slice() {
+                [task, task_name] if task == "task" => format!("{project}/{name}/{task_name}"),
+                _ => format!("{project}/{name}"),
+            }
+        }
         Some(CairnResource::Node {
             project,
             number,

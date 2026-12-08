@@ -15,9 +15,10 @@ pub fn node_job_not_found_message(
     node_name: &str,
 ) -> String {
     match cairn_uri::NodeAddress::new(number, exec_seq, node_name) {
-        cairn_uri::NodeAddress::Thread { name } => format!(
-            "Thread '{name}' has no session yet. Read {} for the thread overview.",
-            cairn_uri::build_thread_uri(project_key, name)
+        cairn_uri::NodeAddress::Thread { home } => format!(
+            "Thread '{}' has no session yet. Read {} for the thread overview.",
+            home.name(),
+            cairn_uri::build_thread_uri(project_key, &home)
         ),
         cairn_uri::NodeAddress::Node { .. } => {
             format!("Node '{node_name}' not found for issue {project_key}/{number}")
@@ -56,8 +57,11 @@ pub async fn resolve_node_or_task_job_id_for_read(
     .map_err(|error| error.to_string())?
     .ok_or_else(|| match task_name {
         Some(task_name) => match cairn_uri::NodeAddress::new(number, exec_seq, node_name) {
-            cairn_uri::NodeAddress::Thread { name } => {
-                format!("Task '{task_name}' not found under thread '{name}'")
+            cairn_uri::NodeAddress::Thread { home } => {
+                format!(
+                    "Task '{task_name}' not found under thread '{}'",
+                    home.name()
+                )
             }
             cairn_uri::NodeAddress::Node { .. } => {
                 format!("Task '{task_name}' not found under node '{node_name}'")
@@ -86,11 +90,11 @@ pub async fn resolve_node_or_task_job_id(
     node_name: &str,
     task_name: Option<&str>,
 ) -> Result<String, String> {
-    if let (cairn_uri::NodeAddress::Thread { name }, None) = (
+    if let (cairn_uri::NodeAddress::Thread { home }, None) = (
         cairn_uri::NodeAddress::new(number, exec_seq, node_name),
         task_name,
     ) {
-        let (project_key, name) = (project_key.to_string(), name.to_string());
+        let (project_key, name) = (project_key.to_string(), home.name().to_string());
         return db
             .write(move |conn| {
                 let project_key = project_key.clone();

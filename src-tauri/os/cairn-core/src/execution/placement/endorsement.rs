@@ -229,7 +229,12 @@ where
         let n = denominators[&key];
         let (name, uri) = names
             .get(id)
-            .map(|(name, project)| (name.clone(), cairn_uri::build_thread_uri(project, name)))
+            .map(|(name, project)| {
+                (
+                    name.clone(),
+                    cairn_uri::build_thread_uri(project, &cairn_uri::ThreadHome::top(name)),
+                )
+            })
             .unwrap_or_else(|| (id.to_owned(), id.to_owned()));
         out.entry(issue).or_default().push(Endorser {
             thread_id: id.to_owned(),
@@ -481,7 +486,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             support_for(&dbs, "a").await.unwrap()[0].thread_uri,
-            cairn_uri::build_thread_uri("p", "renamed")
+            cairn_uri::build_thread_uri("p", &cairn_uri::ThreadHome::top("renamed"))
         );
         let cases=[
           (issue_sql(1),vec![Value::Text("a".into())],"sqlite_autoindex_issue_endorsements_1"),

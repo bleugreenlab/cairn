@@ -131,9 +131,10 @@ struct SenderThread {
 }
 
 async fn sender_thread(orch: &Orchestrator, home: &str) -> Result<Option<SenderThread>, String> {
-    let Some(CairnResource::Thread { project, name, .. }) = parse_uri(home) else {
+    let Some(CairnResource::Thread { project, home, .. }) = parse_uri(home) else {
         return Ok(None);
     };
+    let name = home.name().to_string();
     let project = cairn_uri::canonical_project(&project);
     let db = orch.db.for_project(&project).await;
     let row = db
@@ -183,7 +184,7 @@ async fn headline_request(
             };
             let Some(CairnResource::ThreadDbRow {
                 project,
-                name,
+                home,
                 table,
                 pk,
             }) = parse_uri(uri)
@@ -191,7 +192,7 @@ async fn headline_request(
                 return Err(refusal());
             };
             if cairn_uri::canonical_project(&project) != thread.project
-                || name != thread.name
+                || home != cairn_uri::ThreadHome::top(&thread.name)
                 || table != "headlines"
             {
                 return Err(refusal());
@@ -216,7 +217,7 @@ async fn headline_request(
             }
             Ok(HeadlineRequest::Existing(HeadlineLink {
                 uri: cairn_uri::build_db_row_uri(
-                    &format!("{}/db", cairn_uri::build_thread_uri(&thread.project, &thread.name)),
+                    &format!("{}/db", cairn_uri::build_thread_uri(&thread.project, &cairn_uri::ThreadHome::top(&thread.name))),
                     "headlines",
                     &row_id.to_string(),
                 ),

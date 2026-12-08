@@ -133,7 +133,10 @@ pub(crate) async fn evaluate(
     };
     state.scope = json!({ "store": "thread", "thread": thread_name, "tables": [badge.table] });
     let project = cairn_uri::canonical_project(subject.project_key);
-    let db_root = format!("{}/db", cairn_uri::build_thread_uri(&project, thread_name));
+    let db_root = format!(
+        "{}/db",
+        cairn_uri::build_thread_uri(&project, &cairn_uri::ThreadHome::top(thread_name))
+    );
     let table_uri = cairn_uri::build_db_table_uri(&db_root, &badge.table);
 
     // The count is a read of the owning thread's table, so it is narrowed

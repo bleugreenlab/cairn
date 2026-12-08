@@ -150,7 +150,7 @@ fn chartered_options() -> Vec<(String, String, String)> {
         .map(|(name, charter)| {
             (
                 name.to_string(),
-                build_thread_uri(PROJECT, name),
+                build_thread_uri(PROJECT, &cairn_uri::ThreadHome::top(*name)),
                 revision(charter),
             )
         })
@@ -343,7 +343,10 @@ async fn one_admitted_thread_hears_the_message_and_the_conversation_hears_where_
     assert_eq!(answers["citations"], json!([devops]));
     assert_eq!(
         answers["addresses"],
-        json!([build_thread_uri(PROJECT, "devops")])
+        json!([build_thread_uri(
+            PROJECT,
+            &cairn_uri::ThreadHome::top("devops")
+        )])
     );
     assert_eq!(answers["measuredBy"], "native");
     assert!(answers.get("reason").is_none(), "{answers}");
@@ -363,7 +366,10 @@ async fn one_admitted_thread_hears_the_message_and_the_conversation_hears_where_
         (
             "fired",
             "message",
-            Some(build_thread_uri(PROJECT, "devops")),
+            Some(build_thread_uri(
+                PROJECT,
+                &cairn_uri::ThreadHome::top("devops")
+            )),
             // The journal keeps the trimmed snapshot of what was delivered.
             cairn_core::internal::storage::firing_snapshot(&body).as_deref(),
             Some(routed.row.id),
@@ -446,8 +452,8 @@ async fn two_admitted_threads_each_hear_it_and_one_acknowledgement_cites_both_in
     assert_eq!(
         answers["addresses"],
         json!([
-            build_thread_uri(PROJECT, "devops"),
-            build_thread_uri(PROJECT, "docs")
+            build_thread_uri(PROJECT, &cairn_uri::ThreadHome::top("devops")),
+            build_thread_uri(PROJECT, &cairn_uri::ThreadHome::top("docs"))
         ])
     );
 
@@ -475,13 +481,19 @@ async fn two_admitted_threads_each_hear_it_and_one_acknowledgement_cites_both_in
             (
                 "fired".to_string(),
                 "message".to_string(),
-                Some(build_thread_uri(PROJECT, "devops")),
+                Some(build_thread_uri(
+                    PROJECT,
+                    &cairn_uri::ThreadHome::top("devops")
+                )),
                 cairn_core::internal::storage::firing_snapshot(&body)
             ),
             (
                 "fired".to_string(),
                 "message".to_string(),
-                Some(build_thread_uri(PROJECT, "docs")),
+                Some(build_thread_uri(
+                    PROJECT,
+                    &cairn_uri::ThreadHome::top("docs")
+                )),
                 cairn_core::internal::storage::firing_snapshot(&body)
             ),
         ]
@@ -503,7 +515,10 @@ async fn two_admitted_threads_each_hear_it_and_one_acknowledgement_cites_both_in
             "ambient-channel",
             "pick",
             "thread",
-            Some(&build_thread_uri(PROJECT, name)),
+            Some(&build_thread_uri(
+                PROJECT,
+                &cairn_uri::ThreadHome::top(name),
+            )),
         )
         .await
         .unwrap()

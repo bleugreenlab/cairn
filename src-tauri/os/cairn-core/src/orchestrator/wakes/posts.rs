@@ -212,7 +212,8 @@ pub async fn mint_post_created(
                 "authorIssue".into(),
                 Value::String(cairn_uri::build_issue_uri(&key, number)),
             );
-            owning_thread = thread.map(|name| cairn_uri::build_thread_uri(&key, &name));
+            owning_thread = thread
+                .map(|name| cairn_uri::build_thread_uri(&key, &cairn_uri::ThreadHome::top(&name)));
         }
     }
     fields.insert(

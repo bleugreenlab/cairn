@@ -53,9 +53,12 @@ impl BindingTarget {
         match parse_uri(uri) {
             Some(CairnResource::Thread {
                 project,
-                name,
+                home,
                 path,
-            }) if path.is_empty() => Ok(Self::Thread { project, name }),
+            }) if path.is_empty() => Ok(Self::Thread {
+                project,
+                name: home.name().to_string(),
+            }),
             Some(CairnResource::Issue { project, number }) => Ok(Self::Issue { project, number }),
             _ => Err(format!("not a thread or issue URI: {uri}")),
         }

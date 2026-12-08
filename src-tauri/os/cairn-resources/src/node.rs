@@ -1358,10 +1358,10 @@ pub(super) async fn read_node_checks(
     };
     let uri = build_node_checks_uri(project_key, number, exec_seq, node_name);
     let mut out = format!("# Checks \u{2014} {node_name}\n\n`{uri}`\n");
-    if let cairn_uri::NodeAddress::Thread { name } =
+    if let cairn_uri::NodeAddress::Thread { home } =
         cairn_uri::NodeAddress::new(number, exec_seq, node_name)
     {
-        out.push_str(&thread_checks_body(orch, project_key, name, &job.id).await);
+        out.push_str(&thread_checks_body(orch, project_key, home.name(), &job.id).await);
         return Ok(out);
     }
     match cairn_core::internal::execution::checks_turn_end::render_turn_end_checks_section(

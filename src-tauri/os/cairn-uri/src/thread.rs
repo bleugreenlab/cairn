@@ -6,7 +6,7 @@
 //! (compiled to WebAssembly) the frontend. It is pure path matching: no store
 //! is consulted, so an address means the same thing on every side.
 
-use crate::{is_reserved_node_segment, CairnResource, DEFAULT_BROWSER_SLUG};
+use crate::{is_reserved_node_segment, CairnResource, ThreadHome, DEFAULT_BROWSER_SLUG};
 
 /// The path segment under every `/db/` that never names a table. Under a thread
 /// it is the generated schema projection (`.../db/schema`); under `cairn://db`
@@ -27,8 +27,8 @@ pub fn reserved_table_segment_refusal(db_root: &str) -> String {
 /// what replaced it: a thread runs code without a turn only through a service
 /// (tenet 1313). Read, write, and `run` all reach this through
 /// [`delegate_thread_descendant`], so each says the same thing.
-fn retired_surface_refusal(project: &str, thread: &str, surface: &str) -> String {
-    let services = format!("{}/services", crate::build_thread_uri(project, thread));
+fn retired_surface_refusal(project: &str, home: &ThreadHome, surface: &str) -> String {
+    let services = format!("{}/services", crate::build_thread_uri(project, home));
     let shape = "write({changes:[{target:\"cairn:~/services/<name>\",mode:\"create\",\
          payload:{files:{\"main.ts\":\"import { serve } from '@cairn/sdk/service'; \
          serve({methods:{refresh: async (params, ctx) => { /* ctx.cairn.run([...]), \
@@ -57,7 +57,7 @@ fn retired_surface_refusal(project: &str, thread: &str, surface: &str) -> String
 pub fn retired_surface(resource: &CairnResource) -> Option<String> {
     let CairnResource::Thread {
         project,
-        name,
+        home,
         path,
     } = resource
     else {
@@ -67,7 +67,7 @@ pub fn retired_surface(resource: &CairnResource) -> Option<String> {
     match segments.as_slice() {
         [surface @ ("procedures" | "automations"), ..]
         | ["task", _, surface @ ("procedures" | "automations"), ..] => {
-            Some(retired_surface_refusal(project, name, surface))
+            Some(retired_surface_refusal(project, home, surface))
         }
         _ => None,
     }
@@ -80,13 +80,14 @@ pub fn retired_surface(resource: &CairnResource) -> Option<String> {
 /// are not merely unimplemented there — they name something that does not
 /// exist. Saying so is a better answer than the silent coercion into an
 /// artifact of that name this replaced.
-fn branchless_refusal(project: &str, name: &str, segment: &str) -> String {
+fn branchless_refusal(project: &str, home: &ThreadHome, segment: &str) -> String {
+    let name = home.name();
     format!(
         "A thread session has no branch, so '{segment}' does not apply to thread '{name}'. \
          Branch-shaped resources (diff, changed, rebase) belong to an execution node working \
          on an issue. To judge a revision from a thread, file a check request naming it: \
          append {{suite, revision}} to {}/checks.",
-        crate::build_thread_uri(project, name)
+        crate::build_thread_uri(project, home)
     )
 }
 
@@ -130,7 +131,7 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
     }
     let CairnResource::Thread {
         project,
-        name,
+        home,
         path,
     } = resource
     else {
@@ -146,7 +147,7 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
                 project: project.clone(),
                 number: 0,
                 exec_seq: 0,
-                node_id: name.clone(),
+                node_id: home.name().to_string(),
                 $($field: $value,)*
             }
         };
@@ -171,40 +172,37 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
         [] => {
             return Ok(CairnResource::Thread {
                 project,
-                name,
+                home,
                 path,
             })
         }
-        ["queue"] => CairnResource::ThreadQueue {
-            project,
-            thread: name,
-        },
+        ["queue"] => CairnResource::ThreadQueue { project, home },
 
         ["db"] | ["task", _, "db"] => {
-            return Ok(CairnResource::ThreadDb { project, name });
+            return Ok(CairnResource::ThreadDb { project, home });
         }
         // The schema projection keeps its arm ahead of the row grammar: `schema`
         // is reserved under `/db/`, so it never reaches the table arms below.
         ["db", "schema"] | ["task", _, "db", "schema"] => {
-            return Ok(CairnResource::ThreadDbSchema { project, name });
+            return Ok(CairnResource::ThreadDbSchema { project, home });
         }
         ["db", "schema", _] | ["task", _, "db", "schema", _] => {
             return Err(reserved_table_segment_refusal(&format!(
                 "{}/db",
-                crate::build_thread_uri(&project, &name)
+                crate::build_thread_uri(&project, &home)
             )));
         }
         ["db", table] | ["task", _, "db", table] => {
             return Ok(CairnResource::ThreadDbTable {
                 project,
-                name,
+                home,
                 table: decode_db_segment("table", table)?,
             });
         }
         ["db", table, pk] | ["task", _, "db", table, pk] => {
             return Ok(CairnResource::ThreadDbRow {
                 project,
-                name,
+                home,
                 table: decode_db_segment("table", table)?,
                 pk: decode_db_segment("primary key", pk)?,
             });
@@ -212,26 +210,26 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
         // A thread's services are the thread's, from its session and its tasks
         // alike, as its database is.
         ["services"] | ["task", _, "services"] => {
-            return Ok(CairnResource::ThreadServices { project, name });
+            return Ok(CairnResource::ThreadServices { project, home });
         }
         ["services", service] | ["task", _, "services", service] => {
             return Ok(CairnResource::ThreadService {
                 project,
-                name,
+                home,
                 service: (*service).to_string(),
             });
         }
         ["services", service, "status"] | ["task", _, "services", service, "status"] => {
             return Ok(CairnResource::ThreadServiceStatus {
                 project,
-                name,
+                home,
                 service: (*service).to_string(),
             });
         }
         ["services", service, "log"] | ["task", _, "services", service, "log"] => {
             return Ok(CairnResource::ThreadServiceLog {
                 project,
-                name,
+                home,
                 service: (*service).to_string(),
             });
         }
@@ -240,7 +238,7 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
         // both levels rather than silently becoming an artifact of that name.
         [segment @ ("diff" | "changed" | "rebase" | "preview")]
         | ["task", _, segment @ ("diff" | "changed" | "rebase" | "preview")] => {
-            return Err(branchless_refusal(&project, &name, segment))
+            return Err(branchless_refusal(&project, &home, segment))
         }
 
         // ---- Session level ----
@@ -401,7 +399,7 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
         // What a node's task has no form of, a thread's task has none of either,
         // for the same reasons and with the same advice.
         ["task", task, segment, rest @ ..] if crate::TASK_ABSENT_SEGMENTS.contains(segment) => {
-            let owner = crate::build_thread_uri(&project, &name);
+            let owner = crate::build_thread_uri(&project, &home);
             let task_uri = format!("{owner}/task/{task}");
             let rest: String = rest.iter().map(|part| format!("/{part}")).collect();
             return Err(
@@ -418,7 +416,7 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
         _ => {
             return Ok(CairnResource::Thread {
                 project,
-                name,
+                home,
                 path,
             })
         }

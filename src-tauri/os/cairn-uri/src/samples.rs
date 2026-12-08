@@ -13,7 +13,7 @@
 //! sample here fails to compile, naming the variant it is missing. What each
 //! sample asserts is [`RoundTrip`].
 
-use super::types::{AttachmentRef, AttachmentScopeRef, CairnResource};
+use super::types::{AttachmentRef, AttachmentScopeRef, CairnResource, ThreadHome};
 
 /// Who reads a variant's canonical URI back into the variant.
 ///
@@ -119,8 +119,8 @@ fn project() -> String {
     "cairn".to_string()
 }
 
-fn thread() -> String {
-    "design-review".to_string()
+fn thread() -> ThreadHome {
+    ThreadHome::top("design-review")
 }
 
 fn node() -> String {
@@ -202,22 +202,22 @@ resource_samples! {
     // ---- Threads ----
     // The thread itself is the parser's; everything beneath it is the thread
     // resolver's, and `Thread { path }` is the handoff both agree on.
-    Thread { project: project(), name: thread(), path: Vec::new() } => Parser,
-    ThreadQueue { project: project(), thread: thread() } => ThreadResolver,
-    ThreadDb { project: project(), name: thread() } => ThreadResolver,
-    ThreadDbSchema { project: project(), name: thread() } => ThreadResolver,
-    ThreadDbTable { project: project(), name: thread(), table: "attempt log".to_string() } => ThreadResolver,
+    Thread { project: project(), home: thread(), path: Vec::new() } => Parser,
+    ThreadQueue { project: project(), home: thread() } => ThreadResolver,
+    ThreadDb { project: project(), home: thread() } => ThreadResolver,
+    ThreadDbSchema { project: project(), home: thread() } => ThreadResolver,
+    ThreadDbTable { project: project(), home: thread(), table: "attempt log".to_string() } => ThreadResolver,
     // A pk that needs encoding: a space and a `/` must survive the trip.
     ThreadDbRow {
         project: project(),
-        name: thread(),
+        home: thread(),
         table: "attempts".to_string(),
         pk: "a b/c".to_string(),
     } => ThreadResolver,
-    ThreadServices { project: project(), name: thread() } => ThreadResolver,
-    ThreadService { project: project(), name: thread(), service: "tutor".to_string() } => ThreadResolver,
-    ThreadServiceStatus { project: project(), name: thread(), service: "tutor".to_string() } => ThreadResolver,
-    ThreadServiceLog { project: project(), name: thread(), service: "tutor".to_string() } => ThreadResolver,
+    ThreadServices { project: project(), home: thread() } => ThreadResolver,
+    ThreadService { project: project(), home: thread(), service: "tutor".to_string() } => ThreadResolver,
+    ThreadServiceStatus { project: project(), home: thread(), service: "tutor".to_string() } => ThreadResolver,
+    ThreadServiceLog { project: project(), home: thread(), service: "tutor".to_string() } => ThreadResolver,
 
     // ---- Node jobs ----
     Node { project: project(), number: 42, exec_seq: 2, node_id: node() } => Parser,

@@ -198,7 +198,7 @@ fn the_thread_coordinate_renders_as_a_thread_address() {
     // sub-resources hang off.
     assert_eq!(
         build_job_base_uri("cairn", 0, 0, "probe", Some("thread-ux")),
-        build_thread_task_uri("cairn", "thread-ux", "probe")
+        build_thread_task_uri("cairn", &ThreadHome::top("thread-ux"), "probe")
     );
     // An ordinary node coordinate is untouched.
     assert_eq!(
@@ -225,7 +225,9 @@ fn thread_coordinate_is_unspellable() {
     }
     assert_eq!(
         NodeAddress::new(0, 0, "thread-ux"),
-        NodeAddress::Thread { name: "thread-ux" }
+        NodeAddress::Thread {
+            home: ThreadHome::top("thread-ux")
+        }
     );
 }
 
@@ -415,7 +417,7 @@ fn parses_and_builds_the_home_feed() {
         parse_uri("cairn://p/cairn/design-review/feed"),
         Some(CairnResource::Thread {
             project: "cairn".into(),
-            name: "design-review".into(),
+            home: ThreadHome::top("design-review"),
             path: vec!["feed".to_string()],
         })
     );
@@ -1155,7 +1157,7 @@ fn parses_first_class_thread_resources() {
             resource,
             CairnResource::Thread {
                 project: "cairn".into(),
-                name: "design-review".into(),
+                home: ThreadHome::top("design-review"),
                 path: path.into_iter().map(str::to_string).collect(),
             }
         );
@@ -2145,7 +2147,7 @@ fn attachment_addresses_round_trip_at_every_scope() {
         CairnResource::ProjectAttachment {
             project: "cairn".into(),
             reference: AttachmentRef::Scoped {
-                scope: AttachmentScopeRef::Thread("roadmap-2".into()),
+                scope: AttachmentScopeRef::Thread(ThreadHome::top("roadmap-2")),
                 ordinal: 1,
             },
         }

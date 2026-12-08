@@ -432,7 +432,7 @@ async fn by_ref_from(
         }
         let root = format!(
             "{}/db",
-            cairn_uri::build_thread_uri(project_key, &line.thread)
+            cairn_uri::build_thread_uri(project_key, &cairn_uri::ThreadHome::top(&line.thread))
         );
         let about = HeadlineAbout {
             uri: cairn_uri::build_db_row_uri(&root, "headlines", &line.id.to_string()),

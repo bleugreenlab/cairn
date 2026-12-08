@@ -208,9 +208,10 @@ pub async fn job_id_for_node_coordinate_conn(
     let mut generations = task_name.map(cairn_uri::task_path_segments);
     let task_name = generations.as_mut().and_then(Iterator::next);
     let later: Vec<&str> = generations.into_iter().flatten().collect();
-    if let cairn_uri::NodeAddress::Thread { name } =
+    if let cairn_uri::NodeAddress::Thread { home } =
         cairn_uri::NodeAddress::new(number, exec_seq, node_id)
     {
+        let name = home.name();
         return match task_name {
             None => crate::threads::session_job_id_by_name_conn(conn, project_key, name).await,
             Some(task) => {
@@ -811,11 +812,14 @@ async fn live_agent_census_db(db: &LocalDb) -> Result<Vec<LiveAgentEntry>, Cairn
         let exec_seq = row.opt_i64(9)?.map(|n| n as i32);
         let base = if let Some(name) = thread_name.as_deref() {
             if node_segment.as_deref() == Some("thread") {
-                Some(build_thread_uri(&project_key, name))
+                Some(build_thread_uri(
+                    &project_key,
+                    &cairn_uri::ThreadHome::top(name),
+                ))
             } else {
-                node_segment
-                    .as_deref()
-                    .map(|seg| build_thread_task_uri(&project_key, name, seg))
+                node_segment.as_deref().map(|seg| {
+                    build_thread_task_uri(&project_key, &cairn_uri::ThreadHome::top(name), seg)
+                })
             }
         } else {
             match (issue_number, exec_seq, node_segment.as_deref()) {
@@ -1031,7 +1035,10 @@ async fn thread_pending_request_counts(
             ).await?;
             let mut counts = HashMap::new();
             while let Some(row) = rows.next().await? {
-                let uri = cairn_uri::build_thread_uri(&row.text(1)?, &row.text(2)?);
+                let uri = cairn_uri::build_thread_uri(
+                    &row.text(1)?,
+                    &cairn_uri::ThreadHome::top(&row.text(2)?),
+                );
                 counts.insert(row.text(0)?, pending.get(&uri).copied().unwrap_or_default());
             }
             Ok(counts)

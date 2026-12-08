@@ -208,7 +208,10 @@ fn gate_write(changes: &[Value]) -> Result<(Vec<GatedChange>, WriteThread), Vec<
             {
                 refusals.push(format!(
                     "{target}: one browser write touches one thread's rows; this batch began in {}",
-                    cairn_uri::build_thread_uri(&first.project, &first.name)
+                    cairn_uri::build_thread_uri(
+                        &first.project,
+                        &cairn_uri::ThreadHome::top(&first.name)
+                    )
                 ));
                 continue;
             }
@@ -275,7 +278,10 @@ pub async fn write_db_rows(
     let origin = RowWriteOrigin {
         instrument: RowWriteInstrument::DbBrowser,
         owner_thread_id,
-        owner: cairn_uri::build_thread_uri(&thread.project, &thread.name),
+        owner: cairn_uri::build_thread_uri(
+            &thread.project,
+            &cairn_uri::ThreadHome::top(&thread.name),
+        ),
         project_id: project_id.to_string(),
         actor: operator.actor.clone(),
         appearance: operator.appearance.clone(),

@@ -183,12 +183,12 @@ impl DeclaredService {
         match cairn_uri::delegate_thread_descendant(resource).map_err(|_| refusal())? {
             cairn_uri::CairnResource::ThreadService {
                 project,
-                name,
+                home,
                 service,
             } if crate::project_services::declaration::is_valid_service_id(&service) => {
                 Ok(Self::Thread {
                     project,
-                    thread: name,
+                    thread: home.name().to_string(),
                     service,
                 })
             }
@@ -205,7 +205,11 @@ impl DeclaredService {
                 project,
                 thread,
                 service,
-            } => cairn_uri::build_thread_service_uri(project, thread, service),
+            } => cairn_uri::build_thread_service_uri(
+                project,
+                &cairn_uri::ThreadHome::top(thread),
+                service,
+            ),
         }
     }
 }

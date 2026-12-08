@@ -901,16 +901,17 @@ pub(crate) async fn thread_id_for_uri(
 ) -> Option<String> {
     let Some(CairnResource::Thread {
         project,
-        name,
+        home,
         path,
     }) = parse_uri(uri)
     else {
         return None;
     };
+    let name = home.name();
     if !path.is_empty() || !project.eq_ignore_ascii_case(project_key) {
         return None;
     }
-    crate::threads::crud::by_name(db, project_id, &name)
+    crate::threads::crud::by_name(db, project_id, name)
         .await
         .ok()
         .map(|thread| thread.id)
@@ -998,7 +999,12 @@ async fn check_engagement(orch: &Orchestrator, now: i64) -> Result<u64, String> 
                             let by = crate::threads::crud::get(&db, thread_id)
                                 .await
                                 .map_err(|error| error.to_string())?
-                                .map(|thread| build_thread_uri(&row.project_key, &thread.name));
+                                .map(|thread| {
+                                    build_thread_uri(
+                                        &row.project_key,
+                                        &cairn_uri::ThreadHome::top(&thread.name),
+                                    )
+                                });
                             (true, by)
                         }
                         None => (false, None),
@@ -1229,7 +1235,7 @@ async fn reroute_target(
 ) -> Result<(String, String), String> {
     let Some(CairnResource::Thread {
         project,
-        name,
+        home,
         path,
     }) = parse_uri(to)
     else {
@@ -1247,13 +1253,14 @@ async fn reroute_target(
             "payload.to names a thread of project {project}, but the event belongs to project {project_key}."
         ));
     }
-    let uri = build_thread_uri(project_key, &name);
+    let uri = build_thread_uri(project_key, &home);
+    let name = home.name();
     if labeller.thread_uri() == Some(uri.as_str()) {
         return Err(format!(
             "A thread cannot re-route a message to itself; {uri} is the labelling thread."
         ));
     }
-    let thread = crate::threads::crud::by_name(db, project_id, &name)
+    let thread = crate::threads::crud::by_name(db, project_id, name)
         .await
         .map_err(|_| format!("{uri} is not a thread of project {project_key}."))?;
     if let Some(reason) = crate::routes::decision::unroutable_reason(&thread) {

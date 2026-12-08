@@ -456,7 +456,10 @@ pub(crate) async fn issue_facts(db: &LocalDb, issue_id: &str) -> Result<IssueFac
             let description = row.opt_text(1)?.filter(|text| !text.is_empty());
             let parent_issue = row.opt_text(2)?;
             let thread = match (row.opt_text(3)?, row.opt_text(4)?) {
-                (Some(key), Some(name)) => Some(cairn_uri::build_thread_uri(&key, &name)),
+                (Some(key), Some(name)) => Some(cairn_uri::build_thread_uri(
+                    &key,
+                    &cairn_uri::ThreadHome::top(&name),
+                )),
                 _ => None,
             };
             drop(rows);

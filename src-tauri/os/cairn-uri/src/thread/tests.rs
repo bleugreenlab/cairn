@@ -319,3 +319,31 @@ fn the_one_normalizer_answers_what_each_side_used_to_know_alone() {
         );
     }
 }
+
+/// A second segment under a thread is never read as a child thread yet. A bare
+/// unreserved segment stays the session-artifact fallback, and anything longer
+/// stays an undelegated path of the top-level thread.
+#[test]
+fn no_child_thread_grammar_is_enabled() {
+    let home = crate::ThreadHome::top("design-review");
+    assert!(matches!(
+        delegate("latency").unwrap(),
+        CairnResource::NodeArtifact { number: 0, exec_seq: 0, ref node_id, name: Some(ref name), .. }
+            if node_id == "design-review" && name == "latency"
+    ));
+    for (path, segments) in [
+        ("latency/chat", vec!["latency", "chat"]),
+        ("latency/task/probe", vec!["latency", "task", "probe"]),
+        ("latency/db", vec!["latency", "db"]),
+    ] {
+        assert_eq!(
+            delegate(path).unwrap(),
+            CairnResource::Thread {
+                project: "cairn".into(),
+                home: home.clone(),
+                path: segments.into_iter().map(str::to_string).collect(),
+            },
+            "{path}"
+        );
+    }
+}

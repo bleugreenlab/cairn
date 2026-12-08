@@ -318,7 +318,10 @@ pub(super) async fn run_thread_home(
         )
         .await
         .ok()?;
-    Some(cairn_uri::build_thread_uri(&project, &name))
+    Some(cairn_uri::build_thread_uri(
+        &project,
+        &cairn_uri::ThreadHome::top(&name),
+    ))
 }
 
 /// The thread a write acts for, by id and name, if it acts for one.
@@ -673,7 +676,8 @@ pub(super) async fn dispatch(
     applied_data: &mut Option<serde_json::Value>,
 ) -> ResourceMutationResult<Option<String>> {
     let summary = match (resource, item.mode) {
-        (CairnResource::ThreadDb { project, name }, ChangeMode::Patch) => {
+        (CairnResource::ThreadDb { project, home }, ChangeMode::Patch) => {
+            let name = home.name();
             let uri = format!("cairn://p/{project}/{name}/db");
             let payload = item
                 .payload
@@ -753,11 +757,12 @@ pub(super) async fn dispatch(
         (
             CairnResource::ThreadDbTable {
                 project,
-                name,
+                home,
                 table,
             },
             ChangeMode::Append,
         ) => {
+            let name = home.name();
             refuse_target_query(item, "An append")
                 .map_err(|error| build_failure(index, item, error))?;
             let payload = row_payload(item).map_err(|error| build_failure(index, item, error))?;
@@ -873,11 +878,12 @@ pub(super) async fn dispatch(
         (
             CairnResource::ThreadDbTable {
                 project,
-                name,
+                home,
                 table,
             },
             mode @ (ChangeMode::Patch | ChangeMode::Delete),
         ) => {
+            let name = home.name();
             let mode_name = if mode == ChangeMode::Patch {
                 "patch"
             } else {
@@ -987,12 +993,13 @@ pub(super) async fn dispatch(
         (
             CairnResource::ThreadDbRow {
                 project,
-                name,
+                home,
                 table,
                 pk,
             },
             mode @ (ChangeMode::Patch | ChangeMode::Delete),
         ) => {
+            let name = home.name();
             refuse_target_query(item, "A row URI")
                 .map_err(|error| build_failure(index, item, error))?;
             let mut payload =
@@ -1174,11 +1181,12 @@ pub(super) async fn dispatch(
         (
             CairnResource::Thread {
                 project,
-                name,
+                home,
                 path,
             },
             mode,
         ) if path.is_empty() => {
+            let name = home.name();
             let (db, project_id) = project_id(orch, project)
                 .await
                 .map_err(|e| build_failure(index, item, e))?;

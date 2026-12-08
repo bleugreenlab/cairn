@@ -3531,7 +3531,10 @@ fn render_working_documents(
         match coordinates.thread_name.as_deref() {
             Some(name) => out.push_str(&format!(
                 "- Thread: `{}`\n",
-                cairn_uri::build_thread_uri(&coordinates.project_key, name)
+                cairn_uri::build_thread_uri(
+                    &coordinates.project_key,
+                    &cairn_uri::ThreadHome::top(name)
+                )
             )),
             None if coordinates.number > 0 => out.push_str(&format!(
                 "- Issue: `{}`\n",

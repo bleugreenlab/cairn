@@ -437,7 +437,10 @@ fn new_tenet(
         })),
         // The thread decided; no run is recorded for a ruling.
         proposer: PrincipalRef::Agent {
-            node: cairn_uri::build_thread_uri(project_key, &candidate.thread_name),
+            node: cairn_uri::build_thread_uri(
+                project_key,
+                &cairn_uri::ThreadHome::top(&candidate.thread_name),
+            ),
             run_id: None,
         },
         now,

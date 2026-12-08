@@ -385,11 +385,11 @@ fn gate_target(
         .map(|param| param.value.clone());
     let catalog =
         || format!("a database's catalog and schema are for agents, not pages; {ROWS_ONLY}");
-    let thread = |project: String, name: String| -> Result<PageStore, String> {
+    let thread = |project: String, home: &cairn_uri::ThreadHome| -> Result<PageStore, String> {
         if canonical_project(&project) == owner_project {
             Ok(PageStore::Thread {
                 project: owner_project.to_string(),
-                name,
+                name: home.name().to_string(),
             })
         } else {
             Err(format!(
@@ -400,17 +400,17 @@ fn gate_target(
     let (store, shape) = match resource {
         CairnResource::ThreadDbTable {
             project,
-            name,
+            home,
             table,
-        } => (thread(project, name)?, PageReadShape::Rows { table }),
+        } => (thread(project, &home)?, PageReadShape::Rows { table }),
         CairnResource::ThreadDbRow {
             project,
-            name,
+            home,
             table,
             ..
-        } => (thread(project, name)?, PageReadShape::Row { table }),
-        CairnResource::ThreadDb { project, name } => match sql {
-            Some(sql) => (thread(project, name)?, PageReadShape::Sql { sql }),
+        } => (thread(project, &home)?, PageReadShape::Row { table }),
+        CairnResource::ThreadDb { project, home } => match sql {
+            Some(sql) => (thread(project, &home)?, PageReadShape::Sql { sql }),
             None => return Err(catalog()),
         },
         CairnResource::DbTable { table } => (PageStore::App, PageReadShape::Rows { table }),

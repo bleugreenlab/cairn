@@ -178,15 +178,15 @@ pub async fn parse_member(
     let name = match cairn_uri::parse_uri(value) {
         Some(cairn_uri::CairnResource::Thread {
             project: thread_project,
-            name,
+            home,
             path,
         }) if path.is_empty() && thread_project == cairn_uri::canonical_project(project_key) => {
-            name
+            home.name().to_string()
         }
         _ => {
             return Err(format!(
                 "a member is `operator` or the canonical URI of a thread of this project, like {}; got {value:?}",
-                cairn_uri::build_thread_uri(project_key, "NAME")
+                cairn_uri::build_thread_uri(project_key, &cairn_uri::ThreadHome::top("NAME"))
             ))
         }
     };

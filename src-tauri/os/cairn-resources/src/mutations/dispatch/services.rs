@@ -140,9 +140,9 @@ async fn resolve(
         CairnResource::ProjectService { project, service } => (project, None, service),
         CairnResource::ThreadService {
             project,
-            name,
+            home,
             service,
-        } => (project, Some(name), service),
+        } => (project, Some(home.name()), service),
         _ => return None,
     };
     let project_key = cairn_uri::canonical_project(project);

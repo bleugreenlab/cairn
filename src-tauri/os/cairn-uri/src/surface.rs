@@ -11,7 +11,7 @@
 //! an address to a nearby view that does not show it (a question to its node's
 //! chat), the surface is `Read` instead.
 
-use crate::{CairnResource, NodeAddress};
+use crate::{CairnResource, NodeAddress, ThreadHome};
 
 /// A view an address opens. With the `serde` feature this is the object
 /// `{"surface": <kebab-case variant>, ...fields}`.
@@ -110,17 +110,20 @@ pub enum Surface {
     },
     ThreadChat {
         project: String,
-        name: String,
+        #[cfg_attr(feature = "serde", serde(rename = "name"))]
+        home: ThreadHome,
     },
     /// A thread on its Tenets facet, where its proposals are answered.
     ThreadTenets {
         project: String,
-        name: String,
+        #[cfg_attr(feature = "serde", serde(rename = "name"))]
+        home: ThreadHome,
     },
     /// One thread-owned page, rendered as a facet of the thread.
     ThreadPage {
         project: String,
-        name: String,
+        #[cfg_attr(feature = "serde", serde(rename = "name"))]
+        home: ThreadHome,
         page: String,
     },
     /// Settings, scoped to `project` when the address names one.
@@ -407,10 +410,7 @@ impl CairnResource {
 
             // ---- Threads ----
             // A thread path the resolver leaves undelegated is the thread.
-            Self::Thread { project, name, .. } => Surface::ThreadChat {
-                project: project.clone(),
-                name: name.clone(),
-            },
+            Self::Thread { project, home, .. } => thread_chat(project, home.clone()),
             Self::ThreadQueue { .. }
             | Self::ThreadDb { .. }
             | Self::ThreadDbSchema { .. }
@@ -455,7 +455,7 @@ impl CairnResource {
                 node_id,
                 ..
             } => match NodeAddress::new(*number, *exec_seq, node_id) {
-                NodeAddress::Thread { name } => thread_chat(project, name),
+                NodeAddress::Thread { home } => thread_chat(project, home),
                 NodeAddress::Node { .. } => Surface::NodeChat {
                     project: project.clone(),
                     number: *number,
@@ -484,10 +484,10 @@ impl CairnResource {
                 node_id,
                 name,
             } => match NodeAddress::new(*number, *exec_seq, node_id) {
-                NodeAddress::Thread { name: thread } if name.as_deref() == Some(THREAD_TENETS) => {
+                NodeAddress::Thread { home } if name.as_deref() == Some(THREAD_TENETS) => {
                     Surface::ThreadTenets {
                         project: project.clone(),
-                        name: thread.to_string(),
+                        home,
                     }
                 }
                 NodeAddress::Thread { .. } => self.read(),
@@ -538,9 +538,9 @@ impl CairnResource {
                 node_id,
                 name,
             } => match NodeAddress::new(*number, *exec_seq, node_id) {
-                NodeAddress::Thread { name: thread } => Surface::ThreadPage {
+                NodeAddress::Thread { home } => Surface::ThreadPage {
                     project: project.clone(),
-                    name: thread.to_string(),
+                    home,
                     page: name.clone(),
                 },
                 // A page on an issue node is a draft with no view of its own.
@@ -594,7 +594,7 @@ impl CairnResource {
             } => match NodeAddress::new(*number, *exec_seq, node_id) {
                 // A thread's task has no chat view of its own; its thread's
                 // conversation is where it was spawned and where it returns.
-                NodeAddress::Thread { name } => thread_chat(project, name),
+                NodeAddress::Thread { home } => thread_chat(project, home),
                 NodeAddress::Node { .. } => Surface::TaskChat {
                     project: project.clone(),
                     number: *number,
@@ -650,10 +650,10 @@ impl CairnResource {
     }
 }
 
-fn thread_chat(project: &str, name: &str) -> Surface {
+fn thread_chat(project: &str, home: ThreadHome) -> Surface {
     Surface::ThreadChat {
         project: project.to_string(),
-        name: name.to_string(),
+        home,
     }
 }
 

@@ -158,10 +158,10 @@ async fn home_job_for_resource(
         }
         CairnResource::Thread {
             project,
-            name,
+            home,
             path,
         } => {
-            let (project, name) = (project.clone(), name.clone());
+            let (project, name) = (project.clone(), home.name().to_string());
             let Some(task) = thread_home_task(path) else {
                 return Ok(None);
             };

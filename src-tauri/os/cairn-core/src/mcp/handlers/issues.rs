@@ -534,10 +534,8 @@ pub fn canonicalize_parent_uri(value: &str) -> Result<String, String> {
         Some(cairn_uri::CairnResource::Issue { project, number }) => {
             Ok(cairn_uri::build_issue_uri(&project, number))
         }
-        Some(cairn_uri::CairnResource::Thread { project, name, path })
-            if path.is_empty() =>
-        {
-            Ok(cairn_uri::build_thread_uri(&project, &name))
+        Some(cairn_uri::CairnResource::Thread { project, home, path }) if path.is_empty() => {
+            Ok(cairn_uri::build_thread_uri(&project, &home))
         }
         _ => Err(format!(
             "payload.parent must be a canonical issue URI like cairn://p/CAIRN/123 or a canonical thread URI like cairn://p/CAIRN/thread-name: {trimmed}"

@@ -668,12 +668,13 @@ async fn sender_thread(
 ) -> Result<Option<(std::sync::Arc<LocalDb>, String)>, String> {
     let Some(cairn_uri::CairnResource::Thread {
         project,
-        name,
+        home,
         path,
     }) = cairn_uri::parse_uri(home)
     else {
         return Ok(None);
     };
+    let name = home.name().to_string();
     if !path.is_empty() {
         return Ok(None);
     }

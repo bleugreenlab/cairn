@@ -608,7 +608,7 @@ fn attachment_scope_label(project_key: &str, scope: &AttachmentScopeRef) -> Stri
     let project = cairn_uri::canonical_project(project_key);
     match scope {
         AttachmentScopeRef::Issue(number) => format!("{project}/{number}"),
-        AttachmentScopeRef::Thread(name) => format!("{project}/{name}"),
+        AttachmentScopeRef::Thread(home) => format!("{project}/{}", home.name()),
         AttachmentScopeRef::Project => project,
     }
 }
@@ -1063,7 +1063,7 @@ fn render_project_threads(project_key: &str, threads: &[String]) -> String {
     let links: Vec<String> = threads
         .iter()
         .map(|name| {
-            let uri = cairn_uri::build_thread_uri(project_key, name);
+            let uri = cairn_uri::build_thread_uri(project_key, &cairn_uri::ThreadHome::top(name));
             format!("[{name}]({uri})")
         })
         .collect();

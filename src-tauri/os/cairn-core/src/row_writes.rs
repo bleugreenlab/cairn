@@ -88,7 +88,10 @@ impl RowTarget {
         cairn_uri::build_db_table_uri(
             &format!(
                 "{}/db",
-                cairn_uri::build_thread_uri(&self.project, &self.thread)
+                cairn_uri::build_thread_uri(
+                    &self.project,
+                    &cairn_uri::ThreadHome::top(&self.thread)
+                )
             ),
             &self.table,
         )
@@ -121,23 +124,23 @@ pub(crate) fn row_target(resolved: &str, target: &str) -> Result<Option<RowTarge
     Ok(match resource {
         Some(CairnResource::ThreadDbTable {
             project,
-            name,
+            home,
             table,
         }) => Some(RowTarget {
             project,
-            thread: name,
+            thread: home.name().to_string(),
             table,
             row: false,
             scoped,
         }),
         Some(CairnResource::ThreadDbRow {
             project,
-            name,
+            home,
             table,
             ..
         }) => Some(RowTarget {
             project,
-            thread: name,
+            thread: home.name().to_string(),
             table,
             row: true,
             scoped,

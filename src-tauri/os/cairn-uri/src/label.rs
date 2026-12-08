@@ -25,7 +25,7 @@ use std::fmt::Display;
 use crate::percent::decode_component;
 use crate::{
     build_thread_uri, is_storage_id_segment, AttachmentRef, AttachmentScopeRef, CairnResource,
-    NodeAddress,
+    NodeAddress, ThreadHome,
 };
 
 /// Display names a caller already knows for the job an address names, used in
@@ -111,7 +111,7 @@ fn in_issue(project: &str, number: i32, leaf: impl Display) -> String {
 fn scope_base(project: &str, scope: &AttachmentScopeRef) -> String {
     match scope {
         AttachmentScopeRef::Issue(number) => issue(project, *number),
-        AttachmentScopeRef::Thread(name) => format!("{}/{name}", key(project)),
+        AttachmentScopeRef::Thread(home) => format!("{}/{}", key(project), home.name()),
         AttachmentScopeRef::Project => key(project),
     }
 }
@@ -129,11 +129,11 @@ fn attachment(project: &str, reference: &AttachmentRef, noun: &str) -> String {
 
 /// `cairn/thread`, then ` / ` and the last path segment of `uri` beneath the
 /// thread, when there is one.
-fn thread(project: &str, name: &str, uri: &str) -> String {
-    let base = format!("{}/{name}", key(project));
+fn thread(project: &str, home: &ThreadHome, uri: &str) -> String {
+    let base = format!("{}/{}", key(project), home.name());
     let path = uri.split('?').next().unwrap_or(uri);
     let below = path
-        .strip_prefix(build_thread_uri(project, name).as_str())
+        .strip_prefix(build_thread_uri(project, home).as_str())
         .unwrap_or_default();
     match below.rsplit('/').next().filter(|leaf| !leaf.is_empty()) {
         Some(leaf) => format!(
@@ -518,19 +518,16 @@ impl CairnResource {
             } => in_issue(project, *number, format!("execution {exec_seq}")),
 
             // ---- Threads ----
-            Self::Thread { project, name, .. }
-            | Self::ThreadDb { project, name }
-            | Self::ThreadDbSchema { project, name }
-            | Self::ThreadDbTable { project, name, .. }
-            | Self::ThreadDbRow { project, name, .. }
-            | Self::ThreadServices { project, name }
-            | Self::ThreadService { project, name, .. }
-            | Self::ThreadServiceStatus { project, name, .. }
-            | Self::ThreadServiceLog { project, name, .. }
-            | Self::ThreadQueue {
-                project,
-                thread: name,
-            } => thread(project, name, &self.to_uri()),
+            Self::Thread { project, home, .. }
+            | Self::ThreadDb { project, home }
+            | Self::ThreadDbSchema { project, home }
+            | Self::ThreadDbTable { project, home, .. }
+            | Self::ThreadDbRow { project, home, .. }
+            | Self::ThreadServices { project, home }
+            | Self::ThreadService { project, home, .. }
+            | Self::ThreadServiceStatus { project, home, .. }
+            | Self::ThreadServiceLog { project, home, .. }
+            | Self::ThreadQueue { project, home } => thread(project, home, &self.to_uri()),
 
             // ---- Node and task jobs ----
             // A job's chat names no leaf: the job is what a reader recognizes.
@@ -1044,7 +1041,7 @@ impl CairnResource {
     /// coordinate is a thread's, the thread and the address's last segment.
     fn job(&self, ctx: &LabelContext, job: Job<'_>, leaf: Option<String>) -> String {
         match NodeAddress::new(job.number, job.exec_seq, job.node_id) {
-            NodeAddress::Thread { name } => thread(job.project, name, &self.to_uri()),
+            NodeAddress::Thread { home } => thread(job.project, &home, &self.to_uri()),
             NodeAddress::Node {
                 number, node_id, ..
             } => {

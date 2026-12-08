@@ -2429,7 +2429,7 @@ mod tests {
     fn table_resource(table: &str) -> CairnResource {
         CairnResource::ThreadDbTable {
             project: "cairn".to_string(),
-            name: "t".to_string(),
+            home: cairn_uri::ThreadHome::top("t"),
             table: table.to_string(),
         }
     }

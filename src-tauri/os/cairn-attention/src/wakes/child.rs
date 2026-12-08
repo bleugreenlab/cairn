@@ -311,7 +311,10 @@ async fn thread_uri(
         )
         .await?;
     match rows.next().await? {
-        Some(row) => Ok(cairn_uri::build_thread_uri(&row.text(0)?, &row.text(1)?)),
+        Some(row) => Ok(cairn_uri::build_thread_uri(
+            &row.text(0)?,
+            &cairn_uri::ThreadHome::top(&row.text(1)?),
+        )),
         None => Ok(format!("thread:{thread_id}")),
     }
 }

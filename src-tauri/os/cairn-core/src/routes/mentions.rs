@@ -51,13 +51,13 @@ pub(crate) async fn structural_mentions(db: &LocalDb, text: &str) -> Vec<String>
 }
 
 async fn thread_exists(db: &LocalDb, thread: &CairnResource) -> bool {
-    let CairnResource::Thread { project, name, .. } = thread else {
+    let CairnResource::Thread { project, home, .. } = thread else {
         return false;
     };
     db.query_opt_i64(
         "SELECT 1 FROM threads t JOIN projects p ON p.id = t.project_id
           WHERE p.key = ?1 AND t.name = ?2 LIMIT 1",
-        (project.clone(), name.clone()),
+        (project.clone(), home.name().to_string()),
     )
     .await
     .ok()

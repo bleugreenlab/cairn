@@ -193,7 +193,7 @@ impl Names {
     fn thread_uri(&self, thread_id: &str) -> Option<String> {
         self.threads
             .get(thread_id)
-            .map(|name| build_thread_uri(&self.project_key, name))
+            .map(|name| build_thread_uri(&self.project_key, &cairn_uri::ThreadHome::top(name)))
     }
 
     /// How a member reads: a thread by its current name, the operator as such.
@@ -202,7 +202,7 @@ impl Names {
             CampSubject::Thread { thread_id } => match self.threads.get(thread_id) {
                 Some(name) => PrincipalDisplay {
                     label: name.clone(),
-                    detail: build_thread_uri(&self.project_key, name),
+                    detail: build_thread_uri(&self.project_key, &cairn_uri::ThreadHome::top(name)),
                 },
                 None => PrincipalDisplay {
                     label: format!("thread {thread_id} (no longer exists)"),

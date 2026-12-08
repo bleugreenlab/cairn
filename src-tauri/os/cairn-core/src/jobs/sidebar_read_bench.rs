@@ -276,7 +276,10 @@ async fn seed_workspace(conn: &TrackedConnection, now: i64) -> Result<(), DbErro
     for r in 0..43usize {
         let open = r < 3;
         let state = if open { "open" } else { "done" };
-        let wake = cairn_uri::build_thread_uri(CAIRN.key, &format!("thread-{}", r % 3));
+        let wake = cairn_uri::build_thread_uri(
+            CAIRN.key,
+            &cairn_uri::ThreadHome::top(format!("thread-{}", r % 3)),
+        );
         exec(
             conn,
             format!(

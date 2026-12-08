@@ -66,7 +66,7 @@ fn thread_link(view: &TenetView) -> String {
         Some(name) => format!(
             "[{}]({})",
             view.proposing_thread,
-            build_thread_uri(&view.project_key, name)
+            build_thread_uri(&view.project_key, &cairn_uri::ThreadHome::top(name))
         ),
         None => format!("{} (thread no longer exists)", view.proposing_thread),
     }

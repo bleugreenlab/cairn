@@ -581,7 +581,7 @@ async fn thread_uri_conn(conn: &TrackedConnection, thread_id: &str) -> DbResult<
     match rows.next().await? {
         Some(row) => Ok(Some(cairn_uri::build_thread_uri(
             &row.text(0)?,
-            &row.text(1)?,
+            &cairn_uri::ThreadHome::top(&row.text(1)?),
         ))),
         None => Ok(None),
     }

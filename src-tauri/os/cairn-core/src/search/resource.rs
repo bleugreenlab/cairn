@@ -150,7 +150,7 @@ impl Names {
                 let thread = self.threads.get(row.thread_id.as_ref()?)?;
                 Some(format!(
                     "{}{}",
-                    build_thread_uri(project, thread),
+                    build_thread_uri(project, &cairn_uri::ThreadHome::top(thread)),
                     row.uri_tail
                 ))
             }
@@ -395,7 +395,8 @@ async fn resolve_scope(
         } => {
             let (id, key) = project_by_key(db, project).await?;
             match NodeAddress::new(*number, *exec_seq, node_id) {
-                NodeAddress::Thread { name } => {
+                NodeAddress::Thread { home } => {
+                    let name = home.name();
                     let thread_id = thread_by_name(db, &id, &key, name).await?;
                     Ok(Scope {
                         label: format!("thread {key}/{name}"),
@@ -581,13 +582,13 @@ async fn resolve_issue_ref(db: &LocalDb, scope: &Scope, raw: &str) -> Result<Str
 /// `thread=` as a name in the scope's project, or as a thread URI.
 async fn resolve_thread_ref(db: &LocalDb, scope: &Scope, raw: &str) -> Result<String, String> {
     if raw.starts_with("cairn:") {
-        let Some(CairnResource::Thread { project, name, .. }) = parse_uri(raw) else {
+        let Some(CairnResource::Thread { project, home, .. }) = parse_uri(raw) else {
             return Err(format!(
                 "thread='{raw}' is not a thread URI (cairn://p/PROJECT/NAME)"
             ));
         };
         let (id, key) = project_by_key(db, &project).await?;
-        return thread_by_name(db, &id, &key, &name).await;
+        return thread_by_name(db, &id, &key, home.name()).await;
     }
     let Some((project_id, key)) = &scope.project else {
         return Err(format!(

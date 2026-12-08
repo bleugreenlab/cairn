@@ -3,7 +3,7 @@
 use super::build::{canonical_project, decode_path_segment};
 use super::types::{
     fold_task_path, is_reserved_node_segment, AttachmentRef, AttachmentScopeRef, CairnResource,
-    DEFAULT_BROWSER_SLUG, PROJECT_SCOPE,
+    ThreadHome, DEFAULT_BROWSER_SLUG, PROJECT_SCOPE,
 };
 use crate::thread_name::validate_thread_name;
 
@@ -718,7 +718,7 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
         [PROJECT_SCOPE, project, name, "attachments"] if validate_thread_name(name).is_ok() => {
             Some(CairnResource::ProjectAttachments {
                 project: canonical_project(project),
-                scope: AttachmentScopeRef::Thread((*name).to_string()),
+                scope: AttachmentScopeRef::Thread(ThreadHome::top(*name)),
             })
         }
         [PROJECT_SCOPE, project, name, "attachments", ordinal]
@@ -727,7 +727,7 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
             Some(CairnResource::ProjectAttachment {
                 project: canonical_project(project),
                 reference: AttachmentRef::Scoped {
-                    scope: AttachmentScopeRef::Thread((*name).to_string()),
+                    scope: AttachmentScopeRef::Thread(ThreadHome::top(*name)),
                     ordinal: parse_positive_i32(ordinal)?,
                 },
             })
@@ -735,14 +735,14 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
         [PROJECT_SCOPE, project, name, "images"] if validate_thread_name(name).is_ok() => {
             Some(CairnResource::ProjectImages {
                 project: canonical_project(project),
-                scope: AttachmentScopeRef::Thread((*name).to_string()),
+                scope: AttachmentScopeRef::Thread(ThreadHome::top(*name)),
             })
         }
         [PROJECT_SCOPE, project, name, "images", ordinal] if validate_thread_name(name).is_ok() => {
             Some(CairnResource::ProjectImage {
                 project: canonical_project(project),
                 reference: AttachmentRef::Scoped {
-                    scope: AttachmentScopeRef::Thread((*name).to_string()),
+                    scope: AttachmentScopeRef::Thread(ThreadHome::top(*name)),
                     ordinal: parse_positive_i32(ordinal)?,
                 },
             })
@@ -767,7 +767,7 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
         [PROJECT_SCOPE, project, name, rest @ ..] if validate_thread_name(name).is_ok() => {
             Some(CairnResource::Thread {
                 project: canonical_project(project),
-                name: (*name).to_string(),
+                home: ThreadHome::top(*name),
                 path: rest.iter().map(|segment| (*segment).to_string()).collect(),
             })
         }

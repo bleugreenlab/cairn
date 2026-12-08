@@ -860,9 +860,10 @@ async fn produce_db_rows_resource(
 ) -> RenderedResource {
     use super::db_rows::{produce, Store};
     match resource {
-        CairnResource::ThreadDbTable { project, name, .. }
-        | CairnResource::ThreadDbRow { project, name, .. } => {
-            let root = format!("{}/db", cairn_uri::build_thread_uri(project, name));
+        CairnResource::ThreadDbTable { project, home, .. }
+        | CairnResource::ThreadDbRow { project, home, .. } => {
+            let root = format!("{}/db", cairn_uri::build_thread_uri(project, home));
+            let name = home.name();
             let db = match open_thread_store(orch, project, name).await {
                 Ok(Some(db)) => db,
                 Ok(None) => {
@@ -1879,13 +1880,20 @@ pub async fn produce_cairn_resource(
         return produce_db_sql_resource(orch, request, &split.params, affordance).await;
     }
 
-    if let CairnResource::ThreadDb { project, name } = &resource {
-        return produce_thread_db_resource(orch, request, project, name, &split.params, affordance)
-            .await;
+    if let CairnResource::ThreadDb { project, home } = &resource {
+        return produce_thread_db_resource(
+            orch,
+            request,
+            project,
+            home.name(),
+            &split.params,
+            affordance,
+        )
+        .await;
     }
 
-    if let CairnResource::ThreadDbSchema { project, name } = &resource {
-        return produce_thread_db_schema_resource(orch, project, name, affordance).await;
+    if let CairnResource::ThreadDbSchema { project, home } = &resource {
+        return produce_thread_db_schema_resource(orch, project, home.name(), affordance).await;
     }
 
     match &resource {
@@ -2330,9 +2338,12 @@ async fn produce_record_page(
         }
         CairnResource::ThreadServiceLog {
             project,
-            name,
+            home,
             service,
-        } => super::services::log_page(orch, project, Some(name), service, params, limits).await,
+        } => {
+            super::services::log_page(orch, project, Some(home.name()), service, params, limits)
+                .await
+        }
         CairnResource::ProjectEventFeedback { project } => {
             super::events::feedback_page(orch, project, params, limits).await
         }
@@ -2696,13 +2707,13 @@ async fn render_resource_body(
                 .await
                 .into_body()
         }).await?,
-        CairnResource::ThreadDb { project, name } => off_frame(|| async move {
-            produce_thread_db_resource(orch, request, &project, &name, &params, None)
+        CairnResource::ThreadDb { project, home } => off_frame(|| async move {
+            produce_thread_db_resource(orch, request, &project, home.name(), &params, None)
                 .await
                 .into_body()
         }).await?,
-        CairnResource::ThreadDbSchema { project, name } => off_frame(|| async move {
-            produce_thread_db_schema_resource(orch, &project, &name, None)
+        CairnResource::ThreadDbSchema { project, home } => off_frame(|| async move {
+            produce_thread_db_schema_resource(orch, &project, home.name(), None)
                 .await
                 .into_body()
         }).await?,
@@ -3167,9 +3178,10 @@ async fn render_resource_body(
         }).await?,
         CairnResource::Thread {
             project,
-            name,
+            home,
             path,
         } => off_frame(|| async move {
+            let name = home.name().to_string();
             let selection = match super::thread_seed::ChildSelection::from_query(
                 find_query_value(&params, "children"),
             ) {
@@ -3201,11 +3213,11 @@ async fn render_resource_body(
             }
             Ok(overview)
         }).await?,
-        CairnResource::ThreadQueue { project, thread } => off_frame(|| async move {
+        CairnResource::ThreadQueue { project, home } => off_frame(|| async move {
             if let Some(error) = reject_query_params("thread queue", &params) {
                 Err(error)
             } else {
-                super::threads::read_thread_queue(orch, db, &project, &thread).await
+                super::threads::read_thread_queue(orch, db, &project, home.name()).await
             }
         }).await?,
         CairnResource::ProjectCheckResults { project, revision } => off_frame(|| async move {
@@ -4342,38 +4354,38 @@ async fn render_resource_body(
             )
             .await
         }).await?,
-        CairnResource::ThreadServices { project, name } => off_frame(|| async move {
+        CairnResource::ThreadServices { project, home } => off_frame(|| async move {
             if let Some(error) = reject_query_params("thread services", &params) {
                 Err(error)
             } else {
-                super::services::read_thread_index(orch, &project, &name).await
+                super::services::read_thread_index(orch, &project, home.name()).await
             }
         }).await?,
         CairnResource::ThreadService {
             project,
-            name,
+            home,
             service,
-        } => off_frame(|| async move {super::services::read_thread_service(orch, &project, &name, &service, &params).await}).await?,
+        } => off_frame(|| async move {super::services::read_thread_service(orch, &project, home.name(), &service, &params).await}).await?,
         CairnResource::ThreadServiceStatus {
             project,
-            name,
+            home,
             service,
         } => off_frame(|| async move {
             if let Some(error) = reject_query_params("service status", &params) {
                 Err(error)
             } else {
-                super::services::read_status(orch, &project, Some(&name), &service).await
+                super::services::read_status(orch, &project, Some(home.name()), &service).await
             }
         }).await?,
         CairnResource::ThreadServiceLog {
             project,
-            name,
+            home,
             service,
         } => off_frame(|| async move {
             super::services::read_log(
                 orch,
                 &project,
-                Some(&name),
+                Some(home.name()),
                 &service,
                 &params,
                 ReadLimits::for_request(request),

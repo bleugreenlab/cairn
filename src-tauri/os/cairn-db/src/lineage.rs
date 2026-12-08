@@ -149,9 +149,11 @@ pub async fn home_uri_for_job_conn(
         return Ok(match row.opt_text(8)? {
             None => segment.map(|service| cairn_uri::build_project_service_uri(&key, &service)),
             Some(_) => match (row.opt_text(9)?, segment) {
-                (Some(thread), Some(service)) => {
-                    Some(cairn_uri::build_thread_service_uri(&key, &thread, &service))
-                }
+                (Some(thread), Some(service)) => Some(cairn_uri::build_thread_service_uri(
+                    &key,
+                    &cairn_uri::ThreadHome::top(&thread),
+                    &service,
+                )),
                 _ => None,
             },
         });
@@ -175,7 +177,10 @@ pub async fn home_uri_for_job_conn(
     drop(rows);
     let Some(segment) = segment else {
         return Ok(match (thread_name, is_session) {
-            (Some(name), true) => Some(cairn_uri::build_thread_uri(&key, &name)),
+            (Some(name), true) => Some(cairn_uri::build_thread_uri(
+                &key,
+                &cairn_uri::ThreadHome::top(&name),
+            )),
             _ => None,
         });
     };
@@ -200,9 +205,9 @@ pub async fn home_uri_for_job_conn(
     };
     if let Some(name) = thread_name {
         return Ok(Some(if is_session {
-            cairn_uri::build_thread_uri(&key, &name)
+            cairn_uri::build_thread_uri(&key, &cairn_uri::ThreadHome::top(&name))
         } else {
-            cairn_uri::build_thread_task_uri(&key, &name, &task_path)
+            cairn_uri::build_thread_task_uri(&key, &cairn_uri::ThreadHome::top(&name), &task_path)
         }));
     }
     let Some(number) = issue_number else {

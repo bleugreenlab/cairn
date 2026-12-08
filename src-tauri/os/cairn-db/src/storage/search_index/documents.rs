@@ -637,7 +637,7 @@ impl Locator {
                 let project = self.project_keys.get(&document.project_id)?;
                 let name = self.thread_name(document.thread_id.as_ref()?)?;
                 let (_, table, pk) = split_thread_row_id(&document.source_id)?;
-                let prefix = build_thread_uri(project, name);
+                let prefix = build_thread_uri(project, &cairn_uri::ThreadHome::top(name));
                 let uri = build_db_row_uri(&format!("{prefix}/db"), table, pk);
                 ("thread", strip(&uri, &prefix)?)
             }
@@ -664,7 +664,13 @@ impl Locator {
                     ) => {
                         let uri = node_uri(&content_type, project, 0, name, 0, nav, turn32);
                         document.thread_id = Some(thread_id.clone());
-                        ("thread", strip(&uri, &build_thread_uri(project, name))?)
+                        (
+                            "thread",
+                            strip(
+                                &uri,
+                                &build_thread_uri(project, &cairn_uri::ThreadHome::top(name)),
+                            )?,
+                        )
                     }
                     (
                         content_type @ (SearchContentType::Event | SearchContentType::Artifact),
@@ -759,7 +765,7 @@ impl Locator {
                 (Some(project), Some(number), _) => Some(build_issue_uri(project, number as i32)),
                 (Some(project), None, Some(thread_id)) => self
                     .thread_name(thread_id)
-                    .map(|name| build_thread_uri(project, name)),
+                    .map(|name| build_thread_uri(project, &cairn_uri::ThreadHome::top(name))),
                 (Some(project), None, None) => Some(build_project_uri(project)),
                 (None, _, _) => None,
             };
@@ -785,7 +791,10 @@ impl Locator {
         let home = match &nav.thread_id {
             Some(thread_id) => {
                 let (name, project_id) = self.threads.get(thread_id)?;
-                build_thread_uri(self.project_keys.get(project_id)?, name)
+                build_thread_uri(
+                    self.project_keys.get(project_id)?,
+                    &cairn_uri::ThreadHome::top(name),
+                )
             }
             None => {
                 let (number, project_id) = self.issues.get(nav.issue_id.as_ref()?)?;

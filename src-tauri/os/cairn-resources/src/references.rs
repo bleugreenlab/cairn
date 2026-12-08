@@ -109,9 +109,9 @@ pub async fn resolve_reference(orch: &Orchestrator, uri: &str) -> Option<Referen
         }
         CairnResource::Thread {
             project,
-            name,
+            home,
             path,
-        } if path.is_empty() => thread_preview(orch, &cite, &project, &name).await,
+        } if path.is_empty() => thread_preview(orch, &cite, &project, home.name()).await,
         CairnResource::Node {
             project,
             number,

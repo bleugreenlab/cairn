@@ -43,7 +43,8 @@ pub async fn resolve_feed_home(
     let project_id =
         cairn_core::internal::mcp::handlers::run_context::project_id_by_key(local, project).await?;
     let (kind, id) = match (NodeAddress::new(number, exec_seq, node_id), task_name) {
-        (NodeAddress::Thread { name }, None) => {
+        (NodeAddress::Thread { home }, None) => {
+            let name = home.name();
             let thread_id = cairn_core::threads::thread_id_by_name(routed, project, name)
                 .await
                 .map_err(|error| format!("Failed to resolve thread '{name}': {error}"))?

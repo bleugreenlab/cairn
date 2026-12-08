@@ -79,7 +79,7 @@ impl PageAddress {
 
     pub(crate) fn thread_name(&self) -> Option<&str> {
         match NodeAddress::new(self.number, self.exec_seq, &self.node_id) {
-            NodeAddress::Thread { name } => Some(name),
+            NodeAddress::Thread { .. } => Some(&self.node_id),
             NodeAddress::Node { .. } => None,
         }
     }

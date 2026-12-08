@@ -689,9 +689,9 @@ impl DirectAddress {
             )),
             CairnResource::Thread {
                 project,
-                name,
+                home,
                 path,
-            } if path.is_empty() => Some(Self::new(project, 0, 0, name, None)),
+            } if path.is_empty() => Some(Self::new(project, 0, 0, home.name(), None)),
             _ => None,
         }
     }
@@ -725,7 +725,11 @@ impl DirectAddress {
         if self.is_thread() {
             match self.task.as_deref() {
                 Some(task) => (
-                    cairn_uri::build_thread_task_uri(project, node, task),
+                    cairn_uri::build_thread_task_uri(
+                        project,
+                        &cairn_uri::ThreadHome::top(node),
+                        task,
+                    ),
                     format!("no task '{task}' under thread '{node}'"),
                 ),
                 None => (

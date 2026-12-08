@@ -147,8 +147,12 @@ async fn lookup_job_context_async(
                     home,
                 )
             } else if let (Some(thread_name), Some(thread_id)) = (thread_name, thread_id) {
-                let uri =
-                    home.or_else(|| Some(cairn_uri::build_thread_uri(&project_key, &thread_name)));
+                let uri = home.or_else(|| {
+                    Some(cairn_uri::build_thread_uri(
+                        &project_key,
+                        &cairn_uri::ThreadHome::top(&thread_name),
+                    ))
+                });
                 (ChannelType::Thread, thread_id, uri)
             } else {
                 return Ok(None);

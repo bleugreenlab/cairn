@@ -358,7 +358,8 @@ pub async fn ensure_discord_thread_surface(
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("Project not found after thread creation: {project_id}"))?;
-    let target = cairn_uri::build_thread_uri(&project.key, thread_name);
+    let target =
+        cairn_uri::build_thread_uri(&project.key, &cairn_uri::ThreadHome::top(thread_name));
     let now = chrono::Utc::now().timestamp();
     discord_surfaces::ensure_thread_surface(db, guild_id, &project.key, &target, now).await?;
     discord_surfaces::ensure_ambient_surface(db, guild_id, &project.key, now).await?;

@@ -90,9 +90,11 @@ fn status_uri(target: &ServiceRef) -> String {
         ServiceOwner::Project => {
             build_project_service_status_uri(&target.project_key, &target.service)
         }
-        ServiceOwner::Thread { name, .. } => {
-            build_thread_service_status_uri(&target.project_key, name, &target.service)
-        }
+        ServiceOwner::Thread { name, .. } => build_thread_service_status_uri(
+            &target.project_key,
+            &cairn_uri::ThreadHome::top(name),
+            &target.service,
+        ),
         // A machine service has no service URI; its status is its machine's.
         ServiceOwner::Pack { machine, .. } => format!("cairn://executors/{machine}"),
     }
@@ -103,9 +105,11 @@ fn log_uri(target: &ServiceRef) -> String {
         ServiceOwner::Project => {
             build_project_service_log_uri(&target.project_key, &target.service)
         }
-        ServiceOwner::Thread { name, .. } => {
-            build_thread_service_log_uri(&target.project_key, name, &target.service)
-        }
+        ServiceOwner::Thread { name, .. } => build_thread_service_log_uri(
+            &target.project_key,
+            &cairn_uri::ThreadHome::top(name),
+            &target.service,
+        ),
         ServiceOwner::Pack { machine, .. } => format!("cairn://executors/{machine}"),
     }
 }
@@ -184,9 +188,9 @@ pub(crate) async fn read_thread_index(
     let mut out = format!(
         "# Services — {}\n\n{} service(s) this thread has written. Write one at `{}/<name>`: a page is \
          the interface, a service is the process behind it, and the thread database is the state.\n\n",
-        cairn_uri::build_thread_uri(&project_key, thread),
+        cairn_uri::build_thread_uri(&project_key, &cairn_uri::ThreadHome::top(thread)),
         rows.len(),
-        build_thread_services_uri(&project_key, thread)
+        build_thread_services_uri(&project_key, &cairn_uri::ThreadHome::top(thread))
     );
     if rows.is_empty() {
         out.push_str("No services yet.\n");

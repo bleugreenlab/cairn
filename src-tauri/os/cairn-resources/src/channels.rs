@@ -274,11 +274,16 @@ impl ChannelReader {
     pub fn from_home(home: &str, job_id: &str) -> Result<Self, String> {
         let canonical = |project: &str| cairn_uri::canonical_project(project);
         match parse_uri(home) {
-            Some(CairnResource::Thread { project, name, .. }) => Ok(Self::Thread {
+            Some(CairnResource::Thread {
+                project,
+                home: thread_home,
+                ..
+            }) => Ok(Self::Thread {
                 home: home.to_string(),
                 job_id: job_id.to_string(),
                 thread: cairn_uri::canonicalize_uri_identity(&cairn_uri::build_thread_uri(
-                    &project, &name,
+                    &project,
+                    &thread_home,
                 )),
                 project: canonical(&project),
             }),

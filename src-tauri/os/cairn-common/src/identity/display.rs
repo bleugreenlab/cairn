@@ -198,10 +198,10 @@ fn agent_label(node: &str) -> Option<String> {
         // A thread has exactly one identifier: its name.
         CairnResource::Thread {
             project,
-            name,
+            home,
             path,
         } => {
-            let thread = format!("{}/{name}", project.to_lowercase());
+            let thread = format!("{}/{}", project.to_lowercase(), home.name());
             match path.as_slice() {
                 [task, task_name] if task == "task" => Some(format!("{thread} / {task_name}")),
                 _ => Some(thread),

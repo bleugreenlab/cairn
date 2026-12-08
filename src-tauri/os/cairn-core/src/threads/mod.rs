@@ -43,9 +43,9 @@ pub async fn resolve_parent_thread_uri_conn(
     let (project, name, migrated_number) = match parse_uri(uri) {
         Some(CairnResource::Thread {
             project,
-            name,
+            home,
             path,
-        }) if path.is_empty() => (project, Some(name), None),
+        }) if path.is_empty() => (project, Some(home.name().to_string()), None),
         Some(CairnResource::Issue { project, number }) => (project, None, Some(number)),
         _ => return Ok(None),
     };

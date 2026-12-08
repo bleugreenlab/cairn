@@ -60,9 +60,9 @@ fn target_parts(target: &str) -> Option<(String, Option<String>)> {
         CairnResource::Project { project } => Some((project, None)),
         CairnResource::Thread {
             project,
-            name,
+            home,
             path,
-        } if path.is_empty() => Some((project, Some(name))),
+        } if path.is_empty() => Some((project, Some(home.name().to_string()))),
         CairnResource::Issue { project, number } => Some((project, Some(number.to_string()))),
         _ => None,
     }
@@ -210,7 +210,7 @@ pub async fn resolve_conversation_uri(
                     let project = cairn_uri::canonical_project(project);
                     let target = match segment.parse::<i32>() {
                         Ok(number) => format!("{}/{number}", cairn_uri::build_project_uri(&project)),
-                        Err(_) => cairn_uri::build_thread_uri(&project, segment),
+                        Err(_) => cairn_uri::build_thread_uri(&project, &cairn_uri::ThreadHome::top(segment)),
                     };
                     (target, BindingKind::Structural)
                 }

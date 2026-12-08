@@ -135,7 +135,10 @@ impl WriteScope {
     pub fn db_root(&self) -> String {
         format!(
             "{}/db",
-            cairn_uri::build_thread_uri(&self.project, &self.thread_name)
+            cairn_uri::build_thread_uri(
+                &self.project,
+                &cairn_uri::ThreadHome::top(&self.thread_name)
+            )
         )
     }
 }

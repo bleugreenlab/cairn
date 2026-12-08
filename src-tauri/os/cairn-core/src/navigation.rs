@@ -113,7 +113,9 @@ pub async fn search_navigation_metadata(
                     let thread_name = row.opt_text(6)?;
                     let uri = match (issue_number, thread_name.as_deref()) {
                         (Some(number), _) => build_issue_uri(&project_key, number),
-                        (_, Some(name)) => build_thread_uri(&project_key, name),
+                        (_, Some(name)) => {
+                            build_thread_uri(&project_key, &cairn_uri::ThreadHome::top(name))
+                        }
                         _ => return Err(DbError::Row("Navigation row has no address".into())),
                     };
                     Ok(NavigationMetadataResult {

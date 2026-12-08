@@ -121,7 +121,10 @@ pub async fn thread_principal_conn(
         return Ok(None);
     };
     let principal = PrincipalRef::Agent {
-        node: cairn_uri::build_thread_uri(&row.text(1)?, &row.text(2)?),
+        node: cairn_uri::build_thread_uri(
+            &row.text(1)?,
+            &cairn_uri::ThreadHome::top(&row.text(2)?),
+        ),
         run_id: None,
     };
     principal

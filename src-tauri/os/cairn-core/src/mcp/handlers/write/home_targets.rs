@@ -145,12 +145,13 @@ fn renamed_home(home_uri: &str, item: &ChangeItem) -> Option<RenamedHome> {
     // URI's own text, because parsing canonicalizes the project segment's case
     // while the home URI carries the project key as the database spells it — and
     // an uppercase-keyed project would otherwise never match its own thread.
-    let CairnResource::Thread { name, .. } = parse_uri(home_uri)? else {
+    let CairnResource::Thread { home, .. } = parse_uri(home_uri)? else {
         return None;
     };
+    let name = home.name();
     let (key, rest) = home_uri.strip_prefix("cairn://p/")?.split_once('/')?;
     // Whatever hung beneath the thread in the home URI still hangs beneath it.
-    let beneath = rest.strip_prefix(name.as_str())?;
+    let beneath = rest.strip_prefix(name)?;
     let thread_uri = format!("cairn://p/{key}/{name}");
     if canonicalize_uri_identity(&item.target) != canonicalize_uri_identity(&thread_uri) {
         return None;

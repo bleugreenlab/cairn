@@ -82,7 +82,9 @@ impl ServiceOwner {
     pub(crate) fn acting_home(&self, project_key: &str) -> String {
         match self {
             ServiceOwner::Project => cairn_uri::build_project_uri(project_key),
-            ServiceOwner::Thread { name, .. } => cairn_uri::build_thread_uri(project_key, name),
+            ServiceOwner::Thread { name, .. } => {
+                cairn_uri::build_thread_uri(project_key, &cairn_uri::ThreadHome::top(name))
+            }
             ServiceOwner::Pack { machine, .. } => executor_uri(machine),
         }
     }
@@ -91,9 +93,11 @@ impl ServiceOwner {
     pub fn home(&self, project_key: &str, service: &str) -> String {
         match self {
             ServiceOwner::Project => cairn_uri::build_project_service_uri(project_key, service),
-            ServiceOwner::Thread { name, .. } => {
-                cairn_uri::build_thread_service_uri(project_key, name, service)
-            }
+            ServiceOwner::Thread { name, .. } => cairn_uri::build_thread_service_uri(
+                project_key,
+                &cairn_uri::ThreadHome::top(name),
+                service,
+            ),
             ServiceOwner::Pack { machine, .. } => executor_uri(machine),
         }
     }

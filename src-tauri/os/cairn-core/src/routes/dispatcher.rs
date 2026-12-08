@@ -92,10 +92,11 @@ fn resolve_message_target(target: &str) -> Result<(MessageTarget, String), Strin
         }
         Some(CairnResource::Thread {
             project,
-            name,
+            home,
             path,
         }) if path.is_empty() => {
-            let canonical = cairn_uri::build_thread_uri(&project, &name);
+            let canonical = cairn_uri::build_thread_uri(&project, &home);
+            let name = home.name().to_string();
             Ok((MessageTarget::Thread { project, name }, canonical))
         }
         _ => Err(format!(
@@ -160,7 +161,7 @@ async fn deliver_message(
                 .ok_or_else(|| {
                     format!(
                         "Thread not found: {}",
-                        cairn_uri::build_thread_uri(project, name)
+                        cairn_uri::build_thread_uri(project, &cairn_uri::ThreadHome::top(name))
                     )
                 })?;
             crate::messages::delivery::append_thread_message(

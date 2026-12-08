@@ -105,10 +105,14 @@ impl JobPlace {
             );
         }
         match (&self.thread_name, &self.parent_segment, &self.segment) {
-            (Some(thread), Some(_), Some(segment)) => {
-                uri::build_thread_task_uri(project_key, thread, segment)
+            (Some(thread), Some(_), Some(segment)) => uri::build_thread_task_uri(
+                project_key,
+                &cairn_uri::ThreadHome::top(thread),
+                segment,
+            ),
+            (Some(thread), _, _) => {
+                uri::build_thread_uri(project_key, &cairn_uri::ThreadHome::top(thread))
             }
-            (Some(thread), _, _) => uri::build_thread_uri(project_key, thread),
             _ => uri::build_project_uri(project_key),
         }
     }

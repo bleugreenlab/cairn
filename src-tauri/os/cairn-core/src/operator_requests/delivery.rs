@@ -375,10 +375,10 @@ async fn notify_owner(
     match parse_uri(owner) {
         Some(CairnResource::Thread {
             project,
-            name,
+            home,
             path,
         }) if path.is_empty() => {
-            let (db, thread_id) = thread_target(orch, &project, &name).await?;
+            let (db, thread_id) = thread_target(orch, &project, home.name()).await?;
             let (job_id, run_id) = thread_run(&db, &thread_id).await?;
             push_to_job(orch, &db, &job_id, &run_id, &intent.id, content, urgency).await
         }
@@ -604,10 +604,10 @@ async fn deliver_reference(orch: &Orchestrator, intent: &RequestOutbox) -> Resul
     let (db, run_id) = match parse_uri(destination) {
         Some(CairnResource::Thread {
             project,
-            name,
+            home,
             path,
         }) if path.is_empty() => {
-            let (db, thread_id) = thread_target(orch, &project, &name).await?;
+            let (db, thread_id) = thread_target(orch, &project, home.name()).await?;
             let event_id = format!("operator-request-reference:{}", intent.id);
             let existing=db.read({
                 let thread_id=thread_id.clone();

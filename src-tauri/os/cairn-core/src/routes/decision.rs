@@ -536,7 +536,10 @@ pub fn chartered_options(
             Some(DecisionOption {
                 value: thread.name.clone(),
                 description: Some(charter.to_string()),
-                address: Some(cairn_uri::build_thread_uri(project_key, &thread.name)),
+                address: Some(cairn_uri::build_thread_uri(
+                    project_key,
+                    &cairn_uri::ThreadHome::top(&thread.name),
+                )),
                 revision: Some(revision(charter)),
             })
         })

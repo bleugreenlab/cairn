@@ -219,7 +219,7 @@ pub(super) async fn read_thread(
                 return Err(format!(
                     "Unknown thread session resource '{}'. Read {} for the thread overview.",
                     path.join("/"),
-                    cairn_uri::build_thread_uri(&project.project_key, name)
+                    cairn_uri::build_thread_uri(&project.project_key, &cairn_uri::ThreadHome::top(name))
                 ));
             }
             let canonical = format!("cairn://p/{}/{}", project.project_key, name);

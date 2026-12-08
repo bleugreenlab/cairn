@@ -368,8 +368,8 @@ fn is_answerable_ask(record: &ledger::OutboundRecord) -> bool {
 fn routed_gate_target(uri: &str) -> Option<String> {
     let resource = parse_uri(uri)?;
     match resource {
-        CairnResource::Thread { project, name, .. } => {
-            Some(cairn_uri::build_thread_uri(&project, &name))
+        CairnResource::Thread { project, home, .. } => {
+            Some(cairn_uri::build_thread_uri(&project, &home))
         }
         resource => Some(format!(
             "cairn://p/{}/{}",
@@ -934,9 +934,10 @@ struct HeldRoute {
 fn route_subject(fact: &RouteFact) -> Option<BindingTarget> {
     let uri = fact.fields.get("detailUri")?.as_str()?;
     match parse_uri(uri)? {
-        CairnResource::Thread { project, name, .. } => {
-            Some(BindingTarget::Thread { project, name })
-        }
+        CairnResource::Thread { project, home, .. } => Some(BindingTarget::Thread {
+            project,
+            name: home.name().to_string(),
+        }),
         resource => Some(BindingTarget::Issue {
             project: resource.project()?.to_string(),
             number: resource.issue_number()?,
@@ -2595,7 +2596,10 @@ impl ChannelRouter {
                     .map_err(|error| error.to_string())?;
                 match name {
                     Some(name) => self
-                        .resolve_target(&cairn_uri::build_thread_uri(&project, &name))
+                        .resolve_target(&cairn_uri::build_thread_uri(
+                            &project,
+                            &cairn_uri::ThreadHome::top(&name),
+                        ))
                         .await
                         .map(Some),
                     None => Ok(None),
@@ -3680,9 +3684,10 @@ impl ChannelRouter {
             }
             Some(CairnResource::Thread {
                 project,
-                name,
+                home,
                 path,
             }) if path.is_empty() => {
+                let name = home.name().to_string();
                 let guild_id = self.discord_guild()?;
                 let active = db
                     .query_opt_i64(

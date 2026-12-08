@@ -73,7 +73,10 @@ async fn an_unaddressed_post_reaches_the_thread_it_concerns_as_the_route_queued(
         (
             "fired",
             "message",
-            Some(build_thread_uri(PROJECT, "devops")),
+            Some(build_thread_uri(
+                PROJECT,
+                &cairn_uri::ThreadHome::top("devops")
+            )),
             Some(published.row.id),
         )
     );

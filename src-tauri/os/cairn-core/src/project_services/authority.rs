@@ -103,12 +103,12 @@ fn acting_thread_of(home: &str) -> Option<(String, String)> {
     match cairn_uri::parse_uri(home)? {
         CairnResource::Thread {
             project,
-            name,
+            home,
             path,
         } if path.is_empty()
             || matches!(path.as_slice(), [task, task_name] if task == "task" && !task_name.is_empty()) =>
         {
-            Some((project, name))
+            Some((project, home.name().to_string()))
         }
         _ => None,
     }
@@ -135,7 +135,7 @@ pub(crate) fn admit_caller(
         _ => Err(format!(
             "a thread's service serves only its own thread: {}, its tasks, and its pages. \
              This call acts for {}",
-            cairn_uri::build_thread_uri(project_key, owner),
+            cairn_uri::build_thread_uri(project_key, &cairn_uri::ThreadHome::top(owner)),
             caller.acting_for
         )),
     }
@@ -634,8 +634,9 @@ impl ServiceRun {
 /// Whether `resource` is `thread`'s database or something under it.
 fn in_thread_db<'a>(resource: &'a CairnResource, thread: &str) -> Option<&'a [String]> {
     match resource {
-        CairnResource::Thread { name, path, .. }
-            if name == thread && path.first().map(String::as_str) == Some("db") =>
+        CairnResource::Thread { home, path, .. }
+            if *home == cairn_uri::ThreadHome::top(thread)
+                && path.first().map(String::as_str) == Some("db") =>
         {
             Some(&path[1..])
         }
@@ -668,7 +669,7 @@ fn classify_page_call(
 ) -> Result<(), String> {
     let root = format!(
         "{}/db",
-        cairn_uri::build_thread_uri(&run.project_key, thread)
+        cairn_uri::build_thread_uri(&run.project_key, &cairn_uri::ThreadHome::top(thread))
     );
     let refused = |what: String| {
         format!(

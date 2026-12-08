@@ -27,6 +27,7 @@ use base64::Engine;
 use cairn_db::storage::RowExt;
 use cairn_uri::{
     build_project_attachment_uri, build_project_image_uri, AttachmentRef, AttachmentScopeRef,
+    ThreadHome,
 };
 
 /// The ceiling on one durable ingest, matching what the web composer already
@@ -124,7 +125,7 @@ impl AttachmentAnchor {
     pub fn as_scope_ref(&self) -> AttachmentScopeRef {
         match self {
             Self::Issue(number) => AttachmentScopeRef::Issue(*number),
-            Self::Thread { name, .. } => AttachmentScopeRef::Thread(name.clone()),
+            Self::Thread { name, .. } => AttachmentScopeRef::Thread(ThreadHome::top(name)),
             Self::Project => AttachmentScopeRef::Project,
         }
     }
@@ -516,10 +517,10 @@ async fn scope_key_of(
     Ok(match scope {
         AttachmentScopeRef::Issue(number) => Some(("issue", number.to_string())),
         AttachmentScopeRef::Project => Some(("project", PROJECT_SCOPE_KEY.to_string())),
-        AttachmentScopeRef::Thread(name) => db
+        AttachmentScopeRef::Thread(home) => db
             .query_text(
                 "SELECT id FROM threads WHERE project_id = ?1 AND name = ?2 LIMIT 1",
-                (project_id.to_string(), name.clone()),
+                (project_id.to_string(), home.name().to_string()),
             )
             .await
             .map_err(|error| AttachmentError::Reference {
@@ -1120,10 +1121,10 @@ async fn references_to(db: &LocalDb, hash: &str) -> Result<Vec<HashReference>, A
         |row| {
             let scope = match row.text(1)?.as_str() {
                 "issue" => AttachmentScopeRef::Issue(row.opt_i64(5)?.unwrap_or_default() as i32),
-                "thread" => AttachmentScopeRef::Thread(match row.opt_text(6)? {
+                "thread" => AttachmentScopeRef::Thread(ThreadHome::top(match row.opt_text(6)? {
                     Some(name) => name,
                     None => row.text(2)?,
-                }),
+                })),
                 _ => AttachmentScopeRef::Project,
             };
             let ordinal = row.i64(3)? as i32;
@@ -1626,7 +1627,7 @@ mod tests {
                 &db,
                 "p",
                 "cairn",
-                &AttachmentScopeRef::Thread("absent".into()),
+                &AttachmentScopeRef::Thread(ThreadHome::top("absent")),
                 1
             )
             .await,
@@ -1716,7 +1717,10 @@ mod tests {
             "an issue's attachments enumerate densely from 1, in order"
         );
         for (scope, expected) in [
-            (AttachmentScopeRef::Thread("harness".into()), vec![1]),
+            (
+                AttachmentScopeRef::Thread(ThreadHome::top("harness")),
+                vec![1],
+            ),
             (AttachmentScopeRef::Project, vec![1]),
         ] {
             let rows = list_attachments(&db, "p", &scope).await.unwrap();
@@ -1978,12 +1982,14 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(
-            list_attachments(&db, "p", &AttachmentScopeRef::Thread("harness".into()))
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        assert!(list_attachments(
+            &db,
+            "p",
+            &AttachmentScopeRef::Thread(ThreadHome::top("harness"))
+        )
+        .await
+        .unwrap()
+        .is_empty());
         for scope in [AttachmentScopeRef::Issue(3), AttachmentScopeRef::Project] {
             assert_eq!(
                 list_attachments(&db, "p", &scope).await.unwrap().len(),

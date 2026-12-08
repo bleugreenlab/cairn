@@ -1,6 +1,6 @@
 use super::Surface;
 use crate::samples::every_resource_variant;
-use crate::{delegate_thread_descendant, parse_uri};
+use crate::{delegate_thread_descendant, parse_uri, ThreadHome};
 
 fn surface(uri: &str) -> Surface {
     parse_uri(uri)
@@ -31,7 +31,7 @@ fn each_address_opens_the_view_the_app_has_for_it() {
     let p = || "cairn".to_string();
     let thread = |name: &str| Surface::ThreadChat {
         project: p(),
-        name: name.into(),
+        home: ThreadHome::top(name),
     };
     for (uri, expected) in [
         ("cairn://p/cairn", Surface::ProjectIssues { project: p() }),
@@ -174,14 +174,14 @@ fn each_address_opens_the_view_the_app_has_for_it() {
             "cairn://p/cairn/general/tenets",
             Surface::ThreadTenets {
                 project: p(),
-                name: "general".into(),
+                home: ThreadHome::top("general"),
             },
         ),
         (
             "cairn://p/cairn/general/pages/board",
             Surface::ThreadPage {
                 project: p(),
-                name: "general".into(),
+                home: ThreadHome::top("general"),
                 page: "board".into(),
             },
         ),

@@ -43,7 +43,7 @@ async fn thread_uri_for_id(
     let row = rows.next().await.ok()??;
     Some(cairn_uri::build_thread_uri(
         &row.text(0).ok()?,
-        &row.text(1).ok()?,
+        &cairn_uri::ThreadHome::top(&row.text(1).ok()?),
     ))
 }
 

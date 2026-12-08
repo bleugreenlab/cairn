@@ -171,8 +171,76 @@ pub enum AttachmentScopeRef {
     Issue(i32),
     /// The thread's stable name, which is what its URI carries; the record
     /// stores the thread id behind it.
-    Thread(String),
+    Thread(ThreadHome),
     Project,
+}
+
+/// Where a thread lives in the address space: the home its URI, its
+/// attachments, and every resource it owns hang beneath.
+///
+/// A home is carried as this typed value, never as a slash-joined string, so
+/// every constructor of a thread-scoped address states which thread it means.
+/// Today every home is a top-level thread's: there is no constructor that sets
+/// `child`, and nothing renders or parses one. With the `serde` feature a home
+/// is its name, the string every thread-scoped field carried before the type.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ThreadHome {
+    name: String,
+    child: Option<String>,
+}
+
+impl ThreadHome {
+    /// The home of the top-level thread `name`.
+    ///
+    /// `name` is a thread's stored or parsed name and is not validated again
+    /// here: the parser admits a segment only through
+    /// [`crate::thread_name::validate_thread_name`], and thread creation
+    /// refuses a name that fails it.
+    pub fn top(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            child: None,
+        }
+    }
+
+    /// The top-level thread's name: the first segment after the project.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The child thread beneath [`Self::name`], when the home is a child's.
+    pub fn child(&self) -> Option<&str> {
+        self.child.as_deref()
+    }
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for ThreadHome {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.name)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for ThreadHome {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(Self::top)
+    }
+}
+
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for ThreadHome {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        String::schema_name()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        String::json_schema(generator)
+    }
 }
 
 /// With the `serde` feature, a resource is the object
@@ -345,37 +413,43 @@ pub enum CairnResource {
     /// A first-class thread and an optional session-relative sub-resource path.
     Thread {
         project: String,
-        name: String,
+        #[cfg_attr(feature = "serde", serde(rename = "name"))]
+        home: ThreadHome,
         path: Vec<String>,
     },
     /// The thread's slice of the run queue: its children's entries, in queue
     /// order.
     ThreadQueue {
         project: String,
-        thread: String,
+        #[cfg_attr(feature = "serde", serde(rename = "thread"))]
+        home: ThreadHome,
     },
     /// Durable SQL state owned by a thread, not by one of its ephemeral sessions.
     ThreadDb {
         project: String,
-        name: String,
+        #[cfg_attr(feature = "serde", serde(rename = "name"))]
+        home: ThreadHome,
     },
     /// Generated SQL source for every object in a thread database.
     ThreadDbSchema {
         project: String,
-        name: String,
+        #[cfg_attr(feature = "serde", serde(rename = "name"))]
+        home: ThreadHome,
     },
     /// The rows of one table in a thread database. `table` is the decoded
     /// path segment; `schema` is reserved and never names a table here.
     ThreadDbTable {
         project: String,
-        name: String,
+        #[cfg_attr(feature = "serde", serde(rename = "name"))]
+        home: ThreadHome,
         table: String,
     },
     /// One row of a thread database table, addressed by its single-column
     /// primary key. `pk` is the decoded text of the path segment.
     ThreadDbRow {
         project: String,
-        name: String,
+        #[cfg_attr(feature = "serde", serde(rename = "name"))]
+        home: ThreadHome,
         table: String,
         pk: String,
     },
@@ -383,24 +457,28 @@ pub enum CairnResource {
     /// packages the thread wrote, rather than from the repository.
     ThreadServices {
         project: String,
-        name: String,
+        #[cfg_attr(feature = "serde", serde(rename = "name"))]
+        home: ThreadHome,
     },
     /// One thread-owned service, which is also the acting home of its runs.
     ThreadService {
         project: String,
-        name: String,
+        #[cfg_attr(feature = "serde", serde(rename = "name"))]
+        home: ThreadHome,
         service: String,
     },
     /// A thread-owned service's compact live status.
     ThreadServiceStatus {
         project: String,
-        name: String,
+        #[cfg_attr(feature = "serde", serde(rename = "name"))]
+        home: ThreadHome,
         service: String,
     },
     /// A thread-owned service's lifecycle, stderr, and call log.
     ThreadServiceLog {
         project: String,
-        name: String,
+        #[cfg_attr(feature = "serde", serde(rename = "name"))]
+        home: ThreadHome,
         service: String,
     },
     Node {

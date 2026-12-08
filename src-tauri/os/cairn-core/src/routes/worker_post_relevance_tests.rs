@@ -375,12 +375,18 @@ async fn the_authors_own_thread_is_dropped_as_actor_and_the_other_pick_delivered
                 (
                     "dropped".to_string(),
                     Some("actor".to_string()),
-                    Some(build_thread_uri(PROJECT, "devops"))
+                    Some(build_thread_uri(
+                        PROJECT,
+                        &cairn_uri::ThreadHome::top("devops")
+                    ))
                 ),
                 (
                     "fired".to_string(),
                     None,
-                    Some(build_thread_uri(PROJECT, "docs"))
+                    Some(build_thread_uri(
+                        PROJECT,
+                        &cairn_uri::ThreadHome::top("docs")
+                    ))
                 ),
             ],
             "{author}"
@@ -417,9 +423,9 @@ async fn the_authors_own_thread_is_dropped_as_actor_and_the_other_pick_delivered
         assert_eq!(
             preview.sink_previews[0]["targets"],
             json!([
-                {"address": build_thread_uri(PROJECT, "devops"), "dropped": "actor",
-                 "error": format!("{} wrote this fact, and a route never delivers a fact to its own actor", build_thread_uri(PROJECT, "devops"))},
-                {"address": build_thread_uri(PROJECT, "docs")},
+                {"address": build_thread_uri(PROJECT, &cairn_uri::ThreadHome::top("devops")), "dropped": "actor",
+                 "error": format!("{} wrote this fact, and a route never delivers a fact to its own actor", build_thread_uri(PROJECT, &cairn_uri::ThreadHome::top("devops")))},
+                {"address": build_thread_uri(PROJECT, &cairn_uri::ThreadHome::top("docs"))},
             ]),
             "{author}: the Playground shows the drop as a drop"
         );
