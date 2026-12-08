@@ -130,9 +130,11 @@ fn branch_shaped_segments_are_refused_with_a_reason() {
         "diff",
         "changed",
         "rebase",
+        "preview",
         "task/probe/diff",
         "task/probe/changed",
         "task/probe/rebase",
+        "task/probe/preview",
     ] {
         let error = delegate(path).expect_err("branch-shaped segments are refused");
         assert!(error.contains("no branch"), "{path}: {error}");
@@ -188,13 +190,13 @@ fn a_thread_addresses_every_resource_a_node_does() {
             "cairn://p/cairn/1/1/builder",
             "cairn://p/cairn/design-review",
             "node",
-            &["diff", "changed", "rebase"][..],
+            &["diff", "changed", "rebase", "preview"][..],
         ),
         (
             "cairn://p/cairn/1/1/builder/task/probe",
             "cairn://p/cairn/design-review/task/probe",
             "task",
-            &["diff", "changed", "rebase"][..],
+            &["diff", "changed", "rebase", "preview"][..],
         ),
     ] {
         let mut checked = 0;

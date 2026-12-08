@@ -98,6 +98,9 @@ impl CairnResource {
             | IssueExecution { project, .. }
             | NodeDiff { project, .. }
             | NodeRebase { project, .. }
+            | NodePreview { project, .. }
+            | IssuePreview { project, .. }
+            | ProjectPreviews { project }
             | ProjectTerminal { project, .. }
             | ProjectBrowser { project, .. }
             | ProjectSkills { project, .. }
@@ -240,6 +243,9 @@ impl CairnResource {
             | Self::IssueExecution { project, .. }
             | Self::NodeDiff { project, .. }
             | Self::NodeRebase { project, .. }
+            | Self::NodePreview { project, .. }
+            | Self::IssuePreview { project, .. }
+            | Self::ProjectPreviews { project }
             | Self::ProjectTerminal { project, .. }
             | Self::ProjectBrowser { project, .. }
             | Self::ProjectBrowserNetworkRequest { project, .. }
@@ -438,6 +444,8 @@ impl CairnResource {
             | Self::IssueExecution { number, .. }
             | Self::NodeDiff { number, .. }
             | Self::NodeRebase { number, .. }
+            | Self::NodePreview { number, .. }
+            | Self::IssuePreview { number, .. }
             | Self::NodeEras { number, .. }
             | Self::NodeEra { number, .. }
             | Self::NodePages { number, .. }
@@ -484,6 +492,7 @@ impl CairnResource {
             | Self::ProjectTerminal { .. }
             | Self::ProjectBrowser { .. }
             | Self::ProjectBrowserNetworkRequest { .. }
+            | Self::ProjectPreviews { .. }
             | Self::Packs
             | Self::Pack { .. }
             | Self::PackItem { .. }
@@ -660,6 +669,7 @@ impl CairnResource {
             | Self::TaskMessages { node_id, .. }
             | Self::NodeDiff { node_id, .. }
             | Self::NodeRebase { node_id, .. }
+            | Self::NodePreview { node_id, .. }
             | Self::NodeEras { node_id, .. }
             | Self::NodeEra { node_id, .. }
             | Self::NodePages { node_id, .. }

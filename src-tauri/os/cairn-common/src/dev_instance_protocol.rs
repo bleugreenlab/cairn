@@ -33,8 +33,6 @@ pub struct DevInstanceLaunchRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_terminal_session_id: Option<String>,
     pub seed: String,
-    #[serde(default)]
-    pub force_copy: bool,
     /// Environment overrides the caller names for this launch. The runner starts
     /// the runtime with its own environment, not the caller's shell, so these
     /// are the only caller variables that reach the instance. The runner
@@ -290,14 +288,10 @@ mod tests {
             checkout: None,
             source_terminal_session_id: None,
             seed: "empty".into(),
-            force_copy: true,
             env: BTreeMap::new(),
         })
         .unwrap();
-        assert_eq!(
-            request,
-            serde_json::json!({"projectId":"p","seed":"empty","forceCopy":true})
-        );
+        assert_eq!(request, serde_json::json!({"projectId":"p","seed":"empty"}));
 
         let resolved = serde_json::to_value(DevInstanceLaunchEvent::Resolved {
             selector: "main".into(),
@@ -318,7 +312,6 @@ mod tests {
             checkout: None,
             source_terminal_session_id: None,
             seed: "empty".into(),
-            force_copy: false,
             env: BTreeMap::from([(name.to_string(), value.to_string())]),
         };
         assert!(with("CAIRN_API_URL", "http://10.255.255.1:1")

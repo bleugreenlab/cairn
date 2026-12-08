@@ -42,11 +42,27 @@ pub(crate) async fn release_issue_dev_instances(
             .or_default()
             .push(target.branch);
     }
-    for (project_id, branches) in dev_targets {
-        crate::dev_instances::release_issue_instances(orch, &project_id, &job_ids, &branches)
-            .await?;
+    for (project_id, branches) in &dev_targets {
+        crate::dev_instances::release_issue_instances(orch, project_id, &job_ids, branches).await?;
     }
-    Ok(())
+    stop_issue_previews(orch, issue_id, &dev_targets).await
+}
+
+/// Stop the branch previews of a resolving issue, beside its dev instances.
+async fn stop_issue_previews(
+    orch: &Orchestrator,
+    issue_id: &str,
+    targets: &BTreeMap<String, Vec<String>>,
+) -> Result<(), String> {
+    let branches: Vec<(String, String)> = targets
+        .iter()
+        .flat_map(|(project_id, branches)| {
+            branches
+                .iter()
+                .map(move |branch| (project_id.clone(), branch.clone()))
+        })
+        .collect();
+    crate::previews::lifecycle::stop_issue_previews(orch, issue_id, &branches).await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -884,10 +900,10 @@ pub(crate) async fn cleanup_issue_jobs(
             .or_default()
             .push(target.branch.clone());
     }
-    for (project_id, branches) in dev_targets {
-        crate::dev_instances::release_issue_instances(orch, &project_id, &job_ids, &branches)
-            .await?;
+    for (project_id, branches) in &dev_targets {
+        crate::dev_instances::release_issue_instances(orch, project_id, &job_ids, branches).await?;
     }
+    stop_issue_previews(orch, &issue_id, &dev_targets).await?;
     // Retained terminal output is independent of scratch, but an unconfirmed
     // exit or an in-flight batch may still own capture state or a recoverable delta.
     let has_terminals = match orch

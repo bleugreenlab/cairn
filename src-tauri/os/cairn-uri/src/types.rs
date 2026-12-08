@@ -48,6 +48,7 @@ pub const RESERVED_NODE_SEGMENTS: &[&str] = &[
     "symbols",
     "search",
     "rebase",
+    "preview",
     "db",
     // Retired surfaces (tenet 1313): reserved so an address under them is
     // refused with the service shape that replaced them, never read as an
@@ -853,6 +854,23 @@ pub enum CairnResource {
         exec_seq: i32,
         node_id: String,
     },
+    /// The live preview of this node's branch (`cairn:~/preview`). A preview
+    /// belongs to the branch, so a task's `cairn:~/preview` is its node's.
+    NodePreview {
+        project: String,
+        number: i32,
+        exec_seq: i32,
+        node_id: String,
+    },
+    /// The live preview of an issue's current branch.
+    IssuePreview {
+        project: String,
+        number: i32,
+    },
+    /// Every preview a project has, live or as it last stood.
+    ProjectPreviews {
+        project: String,
+    },
     ProjectTerminal {
         project: String,
         slug: String,
@@ -1445,6 +1463,9 @@ impl CairnResource {
             Self::ProjectTerminal { .. } => ResourceKind::ProjectTerminal,
             Self::ProjectBrowser { .. } => ResourceKind::ProjectBrowser,
             Self::ProjectBrowserNetworkRequest { .. } => ResourceKind::ProjectBrowserNetworkRequest,
+            Self::ProjectPreviews { .. } => ResourceKind::ProjectPreviews,
+            Self::IssuePreview { .. } => ResourceKind::IssuePreview,
+            Self::NodePreview { .. } => ResourceKind::NodePreview,
             Self::Issue { .. } => ResourceKind::Issue,
             Self::ProjectThreads { .. } => ResourceKind::ProjectThreads,
             Self::Thread { .. } => ResourceKind::Thread,

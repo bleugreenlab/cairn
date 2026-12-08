@@ -238,8 +238,8 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
 
         // Branch-shaped, and a thread has no branch. Refused with the reason at
         // both levels rather than silently becoming an artifact of that name.
-        [segment @ ("diff" | "changed" | "rebase")]
-        | ["task", _, segment @ ("diff" | "changed" | "rebase")] => {
+        [segment @ ("diff" | "changed" | "rebase" | "preview")]
+        | ["task", _, segment @ ("diff" | "changed" | "rebase" | "preview")] => {
             return Err(branchless_refusal(&project, &name, segment))
         }
 

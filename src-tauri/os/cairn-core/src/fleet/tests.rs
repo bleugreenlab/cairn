@@ -1899,7 +1899,7 @@ async fn a_result_read_off_the_replaced_link_settles_the_rebound_claim() {
 #[tokio::test]
 async fn a_result_records_the_protocol_its_work_was_placed_at_across_a_redial() {
     use cairn_common::executor_protocol::{PeerFeature, PeerProtocol};
-    let older = PeerProtocol::accept(PeerFeature::HealthOnlyUpdate.since() - 1).unwrap();
+    let older = PeerProtocol::accept(PeerFeature::OperatorLoginShell.since() - 1).unwrap();
     let pool = Fleet::default();
     let (_, connection) = fleet_entry("fedora", "linux", 0, &[]);
     let first = pool
@@ -22121,9 +22121,7 @@ async fn health_only_reconciles_new_runner_holds_without_advancing_progress() {
 fn health_only_records_process_telemetry_and_legacy_snapshots_still_refresh_health() {
     let fleet = Fleet::default();
     fleet.declare_enrolled_remote("health-remote", "health-remote", "linux", "x86_64");
-    use cairn_common::executor_protocol::{PeerFeature, PeerProtocol};
-    let (id, mut remote) = fleet_entry("health-remote", "linux", 0, &[]);
-    remote.peer_protocol = PeerProtocol::accept(PeerFeature::HealthOnlyUpdate.since() - 1).unwrap();
+    let (id, remote) = fleet_entry("health-remote", "linux", 0, &[]);
     fleet.lock_connections().insert(id, remote);
     for bytes in [100, 200] {
         let mut health = ExecutorSubstrateReport::default();
@@ -22145,7 +22143,6 @@ fn health_only_records_process_telemetry_and_legacy_snapshots_still_refresh_heal
             Some(200)
         );
         assert_eq!(entry.snapshots_received, 2);
-        entry.peer_protocol = PeerProtocol::CURRENT;
     }
     let mut health = ExecutorSubstrateReport::default();
     health.machine.process.resident_bytes = Measurement::measured(300, 300);

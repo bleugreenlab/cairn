@@ -1,0 +1,492 @@
+use super::*;
+use crate::db::DbState;
+use crate::jj::tests::{git, init_project, jj_bin};
+use crate::services::testing::TestServicesBuilder;
+use crate::services::RealGitClient;
+use crate::storage::{LocalDb, SearchIndex};
+
+fn origin(kind: RunnerKind, port: u16) -> LiveOrigin {
+    LiveOrigin {
+        kind,
+        origin: format!("http://localhost:{port}"),
+    }
+}
+
+/// The shared runner admits exactly the live UI-only Vite origins; an origin
+/// leaves with its preview; a branch runner admits only its own Vite; and the
+/// operator's live runner is never given a preview's origin.
+#[test]
+fn each_runner_admits_only_the_origins_it_serves() {
+    let mut live = vec![
+        origin(RunnerKind::Shared, 47_101),
+        origin(RunnerKind::Shared, 47_102),
+        origin(RunnerKind::Branch, 47_103),
+    ];
+    assert_eq!(
+        allowlist(&AllowlistFor::Shared, &live),
+        BTreeSet::from([
+            "http://localhost:47101".to_string(),
+            "http://localhost:47102".to_string(),
+        ])
+    );
+    live.remove(0);
+    assert_eq!(
+        allowlist(&AllowlistFor::Shared, &live),
+        BTreeSet::from(["http://localhost:47102".to_string()]),
+        "a stopped preview's origin leaves the shared runner"
+    );
+    assert_eq!(
+        allowlist(
+            &AllowlistFor::Branch {
+                origin: "http://localhost:47103".into()
+            },
+            &live
+        ),
+        BTreeSet::from(["http://localhost:47103".to_string()])
+    );
+    assert!(
+        allowlist(&AllowlistFor::Live, &live).is_empty(),
+        "no preview origin is ever on the live runner's list"
+    );
+    assert!(allowlist(&AllowlistFor::Shared, &[]).is_empty());
+}
+
+#[test]
+fn a_full_kind_evicts_its_least_recently_touched_preview() {
+    let candidate = |id: &str, kind, touched_at| CapCandidate {
+        id: id.into(),
+        kind,
+        touched_at,
+    };
+    let mut live = vec![
+        candidate("ui-a", RunnerKind::Shared, 30),
+        candidate("ui-b", RunnerKind::Shared, 10),
+        candidate("ui-c", RunnerKind::Shared, 20),
+        candidate("rs-a", RunnerKind::Branch, 5),
+        candidate("rs-b", RunnerKind::Branch, 50),
+    ];
+    assert_eq!(eviction_victim(&live, RunnerKind::Shared), None);
+    assert_eq!(eviction_victim(&live, RunnerKind::Branch), None);
+    live.push(candidate("ui-d", RunnerKind::Shared, 40));
+    assert_eq!(
+        eviction_victim(&live, RunnerKind::Shared).as_deref(),
+        Some("ui-b"),
+        "UI-only previews cap at 4"
+    );
+    live.push(candidate("rs-c", RunnerKind::Branch, 1));
+    assert_eq!(
+        eviction_victim(&live, RunnerKind::Branch).as_deref(),
+        Some("rs-c"),
+        "Rust-touching previews cap at 3, and only their own kind is evicted"
+    );
+    live.push(candidate("rs-0", RunnerKind::Branch, 1));
+    assert_eq!(
+        eviction_victim(&live, RunnerKind::Branch).as_deref(),
+        Some("rs-0"),
+        "a tie goes the same way every time"
+    );
+}
+
+#[test]
+fn a_preview_is_idle_thirty_minutes_after_its_last_touch() {
+    let touched = 1_000_000;
+    let deadline = idle_deadline(touched);
+    assert_eq!(deadline, touched + 30 * 60 * 1000);
+    assert!(!is_idle(touched, deadline - 1));
+    assert!(is_idle(touched, deadline));
+}
+
+#[test]
+fn ports_are_stable_per_key_and_skip_held_or_answering_ports() {
+    let none = HashSet::new();
+    let first = allocate_port("preview:p:agent/x:vite", &none, |_| false).unwrap();
+    assert!(PORT_RANGE.contains(&first));
+    assert_eq!(
+        allocate_port("preview:p:agent/x:vite", &none, |_| false),
+        Some(first)
+    );
+    let held = HashSet::from([first]);
+    let second = allocate_port("preview:p:agent/x:vite", &held, |_| false).unwrap();
+    assert_ne!(second, first);
+    let answering = allocate_port("preview:p:agent/x:vite", &none, |port| port == first).unwrap();
+    assert_ne!(answering, first);
+    assert_eq!(
+        allocate_port("preview:p:agent/x:vite", &none, |_| true),
+        None
+    );
+}
+
+#[test]
+fn previews_live_beneath_a_declared_build_root_off_every_home() {
+    let cairn_home = Path::new("/Users/op/.cairn");
+    let operator_home = Some(Path::new("/Users/op"));
+    assert_eq!(
+        previews_root_for(
+            Some(Path::new("/Volumes/Builds/cairn-executor")),
+            cairn_home,
+            operator_home
+        )
+        .unwrap(),
+        Path::new("/Volumes/Builds/cairn-executor/previews")
+    );
+    assert!(previews_root_for(None, cairn_home, operator_home).is_err());
+    assert!(previews_root_for(Some(cairn_home), cairn_home, operator_home).is_err());
+    assert!(previews_root_for(
+        Some(Path::new("/Users/op/builds")),
+        cairn_home,
+        operator_home
+    )
+    .is_err());
+}
+
+#[test]
+fn the_newest_finished_seed_is_the_one_a_preview_runs_over() {
+    let temp = tempfile::tempdir().unwrap();
+    let seeds = temp.path().join("seeds");
+    let seed = |name: &str, built_at: Option<u64>, with_db: bool| {
+        let dir = seeds.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        if with_db {
+            std::fs::write(dir.join(SEED_DB), b"db").unwrap();
+        }
+        if let Some(built_at) = built_at {
+            let manifest = serde_json::json!({
+                "built_at_unix_ms": built_at, "source": "clone", "tables": [],
+                "rows": 0, "bytes": 0, "dest_bytes": 0, "copy_ms": 0, "peak_resident_bytes": 0
+            });
+            std::fs::write(dir.join(SEED_MANIFEST), manifest.to_string()).unwrap();
+        }
+    };
+    assert!(newest_seed(temp.path()).is_none());
+    seed("older", Some(100), true);
+    seed("newer", Some(200), true);
+    seed("unfinished", None, true);
+    seed("no-db", Some(300), false);
+    let (dir, manifest) = newest_seed(temp.path()).unwrap();
+    assert_eq!(dir, seeds.join("newer"));
+    assert_eq!(manifest.built_at_unix_ms, 200);
+}
+
+#[test]
+fn dependency_manifests_are_the_package_files_and_the_lock() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    for (path, body) in [
+        ("package.json", "{}"),
+        ("bun.lock", "lock"),
+        ("packages/ui/package.json", "{\"name\":\"ui\"}"),
+        ("node_modules/react/package.json", "{}"),
+        ("src/App.tsx", "x"),
+    ] {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+    let manifests = dependency_manifests(root);
+    assert_eq!(
+        manifests.keys().cloned().collect::<Vec<_>>(),
+        vec!["bun.lock", "package.json", "packages/ui/package.json"]
+    );
+    assert_eq!(node_modules_dirs(root), vec![PathBuf::from("node_modules")]);
+}
+
+fn test_orchestrator(db: LocalDb, jj: Option<String>) -> (Orchestrator, tempfile::TempDir) {
+    let config = tempfile::tempdir().unwrap();
+    let index = SearchIndex::open_or_create(config.path().join("search-index.db")).unwrap();
+    let db_state = Arc::new(DbState::new(Arc::new(db), Arc::new(index)));
+    let services = Arc::new(TestServicesBuilder::new().with_git(RealGitClient).build());
+    let mut builder = Orchestrator::builder(
+        db_state,
+        services,
+        config.path().to_path_buf(),
+        crate::resource_support::testing::port(),
+    )
+    .fixture_compute_budgets();
+    if let Some(jj) = jj {
+        builder = builder.jj_binary_path(jj);
+    }
+    (builder.build(), config)
+}
+
+async fn project(db: &LocalDb, repo: &Path) {
+    db.execute(
+        "INSERT INTO projects (id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at) \
+         VALUES ('proj-1', 'default', 'Project', 'proj', ?1, 'main', 1, 1)",
+        (repo.to_string_lossy().into_owned(),),
+    )
+    .await
+    .unwrap();
+}
+
+fn record(id: &str, branch: &str, state: &str) -> PreviewRecord {
+    PreviewRecord {
+        id: id.into(),
+        project_id: "proj-1".into(),
+        branch: branch.into(),
+        issue_id: Some("issue-1".into()),
+        job_id: None,
+        commit_id: Some("c0ffee".into()),
+        runner_kind: "shared".into(),
+        runner_commit: None,
+        backend_key: None,
+        state: state.into(),
+        failure_attribution: None,
+        failure: None,
+        routes: vec![Route {
+            path: "/p/proj/i/1".into(),
+            label: "issue".into(),
+        }],
+        vite_port: None,
+        runner_port: None,
+        url: None,
+        seed_built_at: Some(7),
+        started_at: 1_000,
+        ready_at: None,
+        stopped_at: None,
+        stop_reason: None,
+        touched_at: 1_000,
+    }
+}
+
+/// One row per project and branch, rewritten by every transition, with an
+/// instrument event for each; a stop through the service leaves the row
+/// stopped with its reason, and the view reads back what was written.
+#[tokio::test]
+async fn every_transition_rewrites_the_row_and_records_its_event() {
+    let db = crate::storage::migrated_test_db("preview-transitions.db").await;
+    project(&db, Path::new("/repo")).await;
+    let (orch, _config) = test_orchestrator(db, None);
+
+    let building = record("preview-1", "agent/ui", "building");
+    store::save(&orch.db.local, &building).await.unwrap();
+    record_event(
+        &orch,
+        &building,
+        EventKind::Started,
+        PreviewSource::Agent,
+        Some("cairn://p/proj/1/1/builder".into()),
+        None,
+    )
+    .await;
+    let ready = transition(&orch, "preview-1", |record| {
+        record.state = "ready".into();
+        record.ready_at = Some(2_000);
+        record.url = Some("http://localhost:47101".into());
+    })
+    .await
+    .unwrap();
+    let timings = PreviewTimings {
+        install_ms: Some(1),
+        vite_ready_ms: Some(2),
+        runner_ready_ms: Some(3),
+        ..PreviewTimings::default()
+    };
+    record_event(
+        &orch,
+        &ready,
+        EventKind::Ready,
+        PreviewSource::Agent,
+        None,
+        Some(serde_json::json!({ "runnerKind": "shared", "timings": timings })),
+    )
+    .await;
+
+    let view = get(&orch, "proj-1", "agent/ui").await.unwrap().unwrap();
+    assert_eq!(view.state, "ready");
+    assert_eq!(view.url.as_deref(), Some("http://localhost:47101"));
+    assert_eq!(view.idle_deadline_unix_ms, Some(idle_deadline(1_000)));
+    assert_eq!(view.timings, timings, "timings survive in the ready event");
+
+    // A second save for the same branch replaces the row rather than adding one.
+    store::save(&orch.db.local, &ready).await.unwrap();
+    assert_eq!(list(&orch, "proj-1").await.unwrap().len(), 1);
+
+    let stopped = stop(&orch, "proj-1", "agent/ui", "issue resolved")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stopped.state, "stopped");
+    assert_eq!(stopped.stop_reason.as_deref(), Some("issue resolved"));
+    assert_eq!(stopped.idle_deadline_unix_ms, None);
+    assert_eq!(
+        store::event_kinds(&orch.db.local, "proj-1", "agent/ui")
+            .await
+            .unwrap(),
+        vec!["started", "ready", "stopped"]
+    );
+    // Stopping a stopped preview records nothing more.
+    stop(&orch, "proj-1", "agent/ui", "again").await.unwrap();
+    assert_eq!(
+        store::event_kinds(&orch.db.local, "proj-1", "agent/ui")
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+    assert!(stop(&orch, "proj-1", "agent/none", "x")
+        .await
+        .unwrap()
+        .is_none());
+
+    // A touch moves the idle clock forward and never back.
+    store::save(&orch.db.local, &record("preview-2", "agent/two", "ready"))
+        .await
+        .unwrap();
+    touch(&orch, "proj-1", "agent/two").await.unwrap();
+    let touched = store::load(&orch.db.local, "proj-1", "agent/two")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(touched.touched_at > 1_000);
+    store::touch(&orch.db.local, "proj-1", "agent/two", 5)
+        .await
+        .unwrap();
+    assert_eq!(
+        store::load(&orch.db.local, "proj-1", "agent/two")
+            .await
+            .unwrap()
+            .unwrap()
+            .touched_at,
+        touched.touched_at
+    );
+}
+
+/// The runner's startup sweep: no preview outlives the process that started
+/// it, so every row not yet stopped is marked stopped with a stop event.
+#[tokio::test]
+async fn the_startup_sweep_stops_every_preview_a_previous_runner_left() {
+    let db = crate::storage::migrated_test_db("preview-startup-sweep.db").await;
+    project(&db, Path::new("/repo")).await;
+    let (orch, _config) = test_orchestrator(db, None);
+    for (id, branch, state) in [
+        ("a", "agent/building", "building"),
+        ("b", "agent/starting", "starting"),
+        ("c", "agent/ready", "ready"),
+        ("d", "agent/failed", "failed"),
+        ("e", "agent/stopped", "stopped"),
+    ] {
+        store::save(&orch.db.local, &record(id, branch, state))
+            .await
+            .unwrap();
+    }
+    assert_eq!(sweep_startup(&orch).await.unwrap(), 4);
+    for preview in list(&orch, "proj-1").await.unwrap() {
+        assert_eq!(preview.state, "stopped", "{}", preview.branch);
+    }
+    assert_eq!(
+        store::event_kinds(&orch.db.local, "proj-1", "agent/ready")
+            .await
+            .unwrap(),
+        vec!["stopped"]
+    );
+    assert!(
+        store::event_kinds(&orch.db.local, "proj-1", "agent/stopped")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(sweep_startup(&orch).await.unwrap(), 0);
+}
+
+/// An issue's previews stop when it resolves: the ones its own nodes started
+/// and the ones on the branches it owns, and nobody else's.
+#[tokio::test]
+async fn resolving_an_issue_stops_its_previews_only() {
+    let db = crate::storage::migrated_test_db("preview-issue-stop.db").await;
+    project(&db, Path::new("/repo")).await;
+    let (orch, _config) = test_orchestrator(db, None);
+    let mut started_by_issue = record("a", "agent/started-here", "ready");
+    started_by_issue.issue_id = Some("issue-9".into());
+    let mut owned_branch = record("b", "agent/owned", "ready");
+    owned_branch.issue_id = None;
+    let mut other = record("c", "agent/other", "ready");
+    other.issue_id = Some("issue-2".into());
+    for preview in [&started_by_issue, &owned_branch, &other] {
+        store::save(&orch.db.local, preview).await.unwrap();
+    }
+    stop_issue_previews(
+        &orch,
+        "issue-9",
+        &[("proj-1".to_string(), "agent/owned".to_string())],
+    )
+    .await
+    .unwrap();
+    let state = |branch: &'static str| {
+        let orch = orch.clone();
+        async move {
+            store::load(&orch.db.local, "proj-1", branch)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    let started = state("agent/started-here").await;
+    assert_eq!(started.state, "stopped");
+    assert_eq!(started.stop_reason.as_deref(), Some("issue resolved"));
+    assert_eq!(state("agent/owned").await.state, "stopped");
+    assert_eq!(state("agent/other").await.state, "ready");
+}
+
+/// Selection reads the branch's own diff against its merge-base with main:
+/// a frontend-only branch shares main's runner, and one that edits the
+/// frontend action manifest cairn-core's build script compiles gets its own.
+#[tokio::test]
+#[serial_test::serial(jj)]
+async fn a_branch_is_selected_by_what_it_changed_since_main() {
+    let Some(bin) = jj_bin() else {
+        eprintln!("skipping a_branch_is_selected_by_what_it_changed_since_main: jj not resolvable");
+        return;
+    };
+    let repo = tempfile::TempDir::new().unwrap();
+    init_project(repo.path());
+    let commit = |path: &str, body: &str| {
+        let file = repo.path().join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, body).unwrap();
+        git(repo.path(), &["add", "-A"]);
+        git(repo.path(), &["commit", "-q", "-m", path]);
+    };
+    commit(
+        "packages/ui/src/actions/definitions.ts",
+        "export const a = 1;\n",
+    );
+    git(repo.path(), &["checkout", "-q", "-b", "agent/ui"]);
+    commit("src/App.tsx", "export default 1;\n");
+    git(repo.path(), &["checkout", "-q", "main"]);
+    git(repo.path(), &["checkout", "-q", "-b", "agent/actions"]);
+    commit(
+        "packages/ui/src/actions/definitions.ts",
+        "export const a = 2;\n",
+    );
+    git(repo.path(), &["checkout", "-q", "main"]);
+    // Main moves on after both were cut; that is not the branches' change.
+    commit("src-tauri/Cargo.toml", "[workspace]\n");
+
+    let db = crate::storage::migrated_test_db("preview-selection.db").await;
+    project(&db, repo.path()).await;
+    let (orch, _config) = test_orchestrator(db, Some(bin));
+    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let store = crate::jj::project_store_dir(&orch.config_dir, repo.path());
+    crate::jj::ensure_project_store(&jj, &store, repo.path()).unwrap();
+
+    let (_, ui) = branch_changes(&orch, repo.path(), "agent/ui", "main")
+        .await
+        .unwrap();
+    assert_eq!(ui, vec!["src/App.tsx"]);
+    assert_eq!(
+        select::select_runner(ui.iter().map(String::as_str)),
+        RunnerChoice::Shared
+    );
+
+    let (_, actions) = branch_changes(&orch, repo.path(), "agent/actions", "main")
+        .await
+        .unwrap();
+    assert_eq!(actions, vec!["packages/ui/src/actions/definitions.ts"]);
+    assert_eq!(
+        RunnerKind::of(&select::select_runner(actions.iter().map(String::as_str))),
+        RunnerKind::Branch
+    );
+    let resolved = resolve(&orch, "proj-1", "agent/actions").await.unwrap();
+    assert_eq!(RunnerKind::of(&resolved.choice), RunnerKind::Branch);
+    assert_ne!(resolved.head, resolved.main_head);
+}

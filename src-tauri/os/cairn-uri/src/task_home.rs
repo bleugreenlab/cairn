@@ -18,7 +18,7 @@ use crate::types::{fold_task_path, PROJECT_SCOPE, TASK_PATH_SEPARATOR};
 
 /// The node sub-resources a sub-agent task deliberately has no form of.
 pub const TASK_ABSENT_SEGMENTS: &[&str] = &[
-    "wakes", "calls", "progress", "eras", "pages", "repl", "symbols", "diff", "rebase",
+    "wakes", "calls", "progress", "eras", "pages", "repl", "symbols", "diff", "rebase", "preview",
 ];
 
 /// Why a task has no `segment`, and what to do instead. `owner` is the node or
@@ -62,7 +62,7 @@ pub fn task_absent_refusal(owner: &str, task: &str, segment: &str, rest: &str) -
             .to_string(),
         // Properties of the branch, which the node owns and the task edits;
         // `cairn:~/<segment>` from a task already resolves to the node.
-        "symbols" | "diff" | "rebase" => format!(
+        "symbols" | "diff" | "rebase" | "preview" => format!(
             "`{segment}` describes the branch, which belongs to the node that owns this task, \
              not to the task: read {owner}/{segment}{rest} (cairn:~/{segment} from a task \
              already resolves there)."

@@ -1,7 +1,0 @@
-{
-  "description": "the Claim a v188 executor reports when it takes an offer. Derived from the v184 recording (serialized by cairn-common at 1e8cbe6ce0d6e3af7547e7e613be5d52e7383216) when the minimum rose to v188 (cairn/8549): none of v185 (cairn/8084), v186 (cairn/8099, a field the runner sends), v187 (cairn/8039, storage-stop evidence carried only by a stopped command's outcome and a resident process's events) or v188 (cairn/8162, defaulted fleet-snapshot fields) changed this frame, so only the version number and the v184-named identifiers moved to v188. The current decoder must read it (cairn/8149). Re-record it from the binding commit of the new minimum whenever the minimum rises.",
-  "frame": {
-    "type": "claim",
-    "entry_id": "entry-v188"
-  }
-}

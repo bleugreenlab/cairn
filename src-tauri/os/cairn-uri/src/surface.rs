@@ -350,6 +350,7 @@ impl CairnResource {
             | Self::ProjectVcsLog { .. }
             | Self::ProjectVcsBlame { .. }
             | Self::ProjectBrowserNetworkRequest { .. }
+            | Self::ProjectPreviews { .. }
             | Self::ProjectSymbols { .. }
             | Self::ProjectSearch { .. }
             | Self::ProjectReferences { .. }
@@ -401,7 +402,8 @@ impl CairnResource {
             Self::IssueComments { .. }
             | Self::IssueComment { .. }
             | Self::IssueExecutions { .. }
-            | Self::IssueExecution { .. } => self.read(),
+            | Self::IssueExecution { .. }
+            | Self::IssuePreview { .. } => self.read(),
 
             // ---- Threads ----
             // A thread path the resolver leaves undelegated is the thread.
@@ -615,6 +617,7 @@ impl CairnResource {
             | Self::NodeRepl { .. }
             | Self::NodeBrowserNetworkRequest { .. }
             | Self::NodeRebase { .. }
+            | Self::NodePreview { .. }
             | Self::NodeTasks { .. }
             | Self::NodeCalls { .. }
             | Self::NodeWakes { .. }

@@ -3908,6 +3908,17 @@ async fn render_resource_body(
             )
             .await
         }).await?,
+        CairnResource::NodePreview { .. } | CairnResource::IssuePreview { .. } => {
+            let resource = resource.clone();
+            off_frame(|| async move {
+                super::previews::read_preview(orch, &resource, &params).await
+            })
+            .await?
+        }
+        CairnResource::ProjectPreviews { project } => off_frame(|| async move {
+            super::previews::read_project_previews(orch, &project, &params).await
+        })
+        .await?,
         CairnResource::NodeRebase {
             project,
             number,

@@ -51,6 +51,9 @@ pub(crate) async fn sync_live_branch_instances(
     branch: &str,
     new_tip: &str,
 ) -> Vec<String> {
+    // Every producer of a new branch head reaches this, so a live branch
+    // preview follows the same head from here.
+    crate::previews::lifecycle::note_branch_head(orch, project_id, branch, new_tip);
     let fences = live_branch_instance_fences(orch.fleet.snapshot(), project_id, branch);
 
     let mut failures = Vec::new();
@@ -1481,9 +1484,6 @@ fn runtime_args(selector: &str, request: &DevInstanceLaunchRequest) -> Vec<Strin
         "--seed".into(),
         request.seed.clone(),
     ];
-    if request.force_copy {
-        args.push("--force-copy".into());
-    }
     for (name, value) in &request.env {
         args.push("--env".into());
         args.push(format!("{name}={value}"));
@@ -1784,7 +1784,6 @@ mod tests {
             checkout: checkout.map(|path| path.to_string_lossy().into_owned()),
             source_terminal_session_id: None,
             seed: "empty".into(),
-            force_copy: false,
             env: Default::default(),
         }
     }
@@ -1803,7 +1802,6 @@ mod tests {
             ],
             "a launch without overrides keeps its command line"
         );
-        request.force_copy = true;
         request.env = std::collections::BTreeMap::from([
             ("CAIRN_API_URL".into(), "http://10.255.255.1:1".into()),
             ("RUST_LOG".into(), "cairn=debug,a=b".into()),
@@ -1811,7 +1809,6 @@ mod tests {
         assert_eq!(
             runtime_args("feature/drill", &request)[5..],
             [
-                "--force-copy",
                 "--env",
                 "CAIRN_API_URL=http://10.255.255.1:1",
                 "--env",

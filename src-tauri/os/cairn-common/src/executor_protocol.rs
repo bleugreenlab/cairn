@@ -10782,7 +10782,10 @@ pub struct LearnedResourceEstimate {
 /// refuses its Ready. A newer runner accepts older executors' full snapshot
 /// publications unchanged; no placement gate is needed. Roll out the runner
 /// first, then executors.
-/// Older executors: gated by [`PeerFeature::HealthOnlyUpdate`].
+/// Older executors: raises the minimum to this version, because every attached
+/// executor runs v192 (`cairn://executors`, 12-07) and cairn/8544's version
+/// would otherwise widen the supported range past
+/// [`MAX_SUPPORTED_EXECUTOR_PROTOCOL_SPAN`].
 ///
 /// cairn/8206 does not move the number. Storage guard freshness excludes idle
 /// periods and admission waits for fresh inventory and root probes. This is
@@ -11122,7 +11125,22 @@ pub struct LearnedResourceEstimate {
 /// (which aligns the checkout first) rather than having the tree moved under a
 /// compile. The older executor therefore never meets the field or owes the
 /// variant.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 196;
+///
+/// Version 197 (cairn/8544) adds branch previews' residencies:
+/// [`ResidencyHolder::BranchPreview`], [`ResidentProcessKind::BranchPreview`]
+/// and its [`PreviewProcessRole`], and charges a branch preview's Vite the zero
+/// concurrency units it declares ([`charged_concurrency_units`]). A cell held
+/// by a branch preview, and any [`ProcessSandboxMode::Preview`] batch or
+/// resident, skips the project's setup commands at preparation, since they
+/// would run the checkout's install scripts outside the preview policy. No
+/// other frame, field or charge changes. What a runner gets wrong talking to an older
+/// executor: that executor cannot decode the new variants, so a preview's
+/// residency acquisition or resident spawn would fail with a decode error
+/// rather than a stated refusal, and it would charge Vite a full unit. Preview
+/// work is placed on the colocated executor alone, and there only when that
+/// peer supports the gate. An older runner never sends the variants.
+/// Older executors: gated by [`PeerFeature::BranchPreviewResidency`].
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 197;
 
 /// The version `build.rs` derived from the paragraphs above
 /// [`EXECUTOR_PROTOCOL_VERSION`].
@@ -11228,9 +11246,6 @@ impl std::fmt::Display for PeerProtocol {
 /// version, the variant and its gate line are deleted together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PeerFeature {
-    /// Health-only publications reuse the session's last delivered snapshot.
-    /// Older executors keep publishing full snapshots and need no placement gate.
-    HealthOnlyUpdate,
     /// A [`ProcessBatchItem`] may run in the operator's login-shell
     /// environment. An older peer drops the field and runs an operator act
     /// without it, so such a batch is not placed there.
@@ -11259,11 +11274,14 @@ pub enum PeerFeature {
     /// older peer still holds one behind a lane running alone, so the runner
     /// judges an acquisition there as that peer will.
     ResidencyBesideAlone,
+    /// [`ResidencyHolder::BranchPreview`] and
+    /// [`ResidentProcessKind::BranchPreview`]. An older peer cannot decode
+    /// them, so no branch preview is held or spawned there.
+    BranchPreviewResidency,
 }
 
 impl PeerFeature {
     pub const ALL: [Self; 8] = [
-        Self::HealthOnlyUpdate,
         Self::OperatorLoginShell,
         Self::BlobPeerTransfer,
         Self::OperatorUnsandboxed,
@@ -11271,6 +11289,7 @@ impl PeerFeature {
         Self::ResidencySupersededRefusal,
         Self::LocalWeightReuse,
         Self::ResidencyBesideAlone,
+        Self::BranchPreviewResidency,
     ];
 
     /// The ledger's version, including the number assigned to NEXT at landing.
@@ -11281,7 +11300,6 @@ impl PeerFeature {
     /// The variant's name, as a ledger gate line spells it.
     pub const fn name(self) -> &'static str {
         match self {
-            Self::HealthOnlyUpdate => "HealthOnlyUpdate",
             Self::OperatorLoginShell => "OperatorLoginShell",
             Self::BlobPeerTransfer => "BlobPeerTransfer",
             Self::OperatorUnsandboxed => "OperatorUnsandboxed",
@@ -11289,13 +11307,13 @@ impl PeerFeature {
             Self::ResidencySupersededRefusal => "ResidencySupersededRefusal",
             Self::LocalWeightReuse => "LocalWeightReuse",
             Self::ResidencyBesideAlone => "ResidencyBesideAlone",
+            Self::BranchPreviewResidency => "BranchPreviewResidency",
         }
     }
 
     /// What it is, in the words a placement wait reason uses.
     pub const fn describe(self) -> &'static str {
         match self {
-            Self::HealthOnlyUpdate => "health updates without resending unchanged snapshots",
             Self::OperatorLoginShell => "an operator act in the operator's login-shell environment",
             Self::BlobPeerTransfer => "weight files pulled from a LAN peer",
             Self::OperatorUnsandboxed => "an accepted operator act run with no sandbox",
@@ -11305,6 +11323,7 @@ impl PeerFeature {
             }
             Self::LocalWeightReuse => "weight files reused from elsewhere on the machine",
             Self::ResidencyBesideAlone => "a residency acquired beside a lane running alone",
+            Self::BranchPreviewResidency => "a branch preview's residency and processes",
         }
     }
 }
@@ -11416,8 +11435,8 @@ mod peer_protocol_tests {
         }
     }
 
-    /// The frames a deployed v188 executor sends, as v188's serializer writes
-    /// them (its wire shape is v184's recording with v188's number), read by
+    /// The frames a deployed v189 executor sends, as v189's serializer writes
+    /// them (its wire shape is v184's recording with v189's number), read by
     /// today's decoder. A field this build added to a frame
     /// an executor sends must default, or the oldest accepted executor stops
     /// decoding; re-recorded from the binding commit whenever the minimum rises.
@@ -11428,32 +11447,32 @@ mod peer_protocol_tests {
             document["frame"].to_string()
         }
         let hello = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v188/hello.json"
+            "../../../../fixtures/executor-protocol-peers/v189/hello.json"
         ));
         let claim = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v188/claim_report.json"
+            "../../../../fixtures/executor-protocol-peers/v189/claim_report.json"
         ));
         let result = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v188/process_batch_result.json"
+            "../../../../fixtures/executor-protocol-peers/v189/process_batch_result.json"
         ));
         let ExecutorMessage::Hello {
             protocol_version, ..
         } = decode_executor_message(&hello).unwrap()
         else {
-            panic!("a v188 Hello decodes as a Hello");
+            panic!("a v189 Hello decodes as a Hello");
         };
         assert_eq!(protocol_version, MIN_SUPPORTED_EXECUTOR_PROTOCOL);
         assert!(PeerProtocol::accept(protocol_version).is_some());
         assert!(matches!(
             decode_executor_message(&claim).unwrap(),
-            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v188"
+            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v189"
         ));
         let ExecutorMessage::Result {
             outcome: CellOutcome::Completed { output, .. },
             ..
         } = decode_executor_message(&result).unwrap()
         else {
-            panic!("a v188 batch Result decodes as a completed outcome");
+            panic!("a v189 batch Result decodes as a completed outcome");
         };
         let items: Vec<ProcessBatchItemOutcome> = serde_json::from_str(&output).unwrap();
         assert_eq!(items.len(), 1);
@@ -18355,6 +18374,9 @@ pub enum ResidencyHolder {
     DevInstance { instance_id: String },
     ProjectTerminals { project_id: String },
     Workflow { run_id: String },
+    // A branch preview (`docs/previews.md`): its Vite and, for a branch that
+    // changes the backend, its own runner. Held on the colocated executor alone.
+    BranchPreview { preview_id: String },
 }
 
 impl ResidencyHolder {
@@ -18367,7 +18389,8 @@ impl ResidencyHolder {
             Self::Service { .. }
             | Self::Job { .. }
             | Self::DevInstance { .. }
-            | Self::ProjectTerminals { .. } => true,
+            | Self::ProjectTerminals { .. }
+            | Self::BranchPreview { .. } => true,
             Self::Workflow { .. } => false,
         }
     }
@@ -18381,6 +18404,7 @@ impl ResidencyHolder {
             Self::DevInstance { instance_id } => format!("devInstance:{instance_id}"),
             Self::ProjectTerminals { project_id } => format!("projectTerminals:{project_id}"),
             Self::Workflow { run_id } => format!("workflow:{run_id}"),
+            Self::BranchPreview { preview_id } => format!("branchPreview:{preview_id}"),
         }
     }
 
@@ -18404,6 +18428,9 @@ impl ResidencyHolder {
             },
             "workflow" => Self::Workflow {
                 run_id: id.to_string(),
+            },
+            "branchPreview" => Self::BranchPreview {
+                preview_id: id.to_string(),
             },
             _ => return None,
         })
@@ -18770,6 +18797,24 @@ pub enum ResidentProcessKind {
         /// package happens to live on disk.
         workflow: String,
     },
+    /// A process of a branch preview, named by the branch it shows.
+    BranchPreview {
+        branch: String,
+        role: PreviewProcessRole,
+    },
+}
+
+/// What a branch preview's resident process is.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum PreviewProcessRole {
+    /// The branch's Vite. An idle dev server holds no sustained CPU (under 1%
+    /// of a core, measured, `docs/measurements/preview-timings-2026-12.md`),
+    /// so it is the one resident whose declared zero concurrency units stand;
+    /// its memory is still charged.
+    Vite,
+    /// A preview runner: the shared one built from main, or a branch's own.
+    Runner,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -18979,9 +19024,26 @@ impl CellOccupancy {
                 .saturating_add(reservation.disk_growth_bytes);
             total.concurrency_units = total
                 .concurrency_units
-                .saturating_add(reservation.concurrency_units.max(1));
+                .saturating_add(charged_concurrency_units(&process.kind, reservation));
         }
         total
+    }
+}
+
+/// The concurrency units a live resident is charged: what it declared, but at
+/// least one, except a branch preview's Vite, whose declared zero stands. The
+/// exception is keyed on the process kind main's preview service assigns, so
+/// no other resident can declare its way to a free slot.
+pub fn charged_concurrency_units(
+    kind: &ResidentProcessKind,
+    reservation: &ResourceReservation,
+) -> u32 {
+    match kind {
+        ResidentProcessKind::BranchPreview {
+            role: PreviewProcessRole::Vite,
+            ..
+        } => reservation.concurrency_units,
+        _ => reservation.concurrency_units.max(1),
     }
 }
 
@@ -29531,6 +29593,13 @@ impl ProcessBatch {
         if self.sandbox_mode == ProcessSandboxMode::Preview {
             features.push(PeerFeature::PreviewSandbox);
         }
+        if self
+            .execution_residency
+            .as_ref()
+            .is_some_and(|fence| matches!(fence.holder, ResidencyHolder::BranchPreview { .. }))
+        {
+            features.push(PeerFeature::BranchPreviewResidency);
+        }
         features
     }
 
@@ -33534,6 +33603,9 @@ mod tests {
             ResidencyHolder::Workflow {
                 run_id: "run".into(),
             },
+            ResidencyHolder::BranchPreview {
+                preview_id: "preview".into(),
+            },
         ] {
             assert_eq!(
                 ResidencyHolder::parse_storage_key(&holder.storage_key()),
@@ -33614,6 +33686,64 @@ mod tests {
             0
         );
         assert_eq!(occupancy.resident_reservation(|_, _| 64).memory_bytes, 0);
+    }
+
+    /// A preview's Vite stands on no concurrency unit while it is charged its
+    /// memory; every other resident declaring zero is still charged one, so
+    /// the zero cannot be claimed by declaring it.
+    #[test]
+    fn only_a_preview_vite_is_charged_the_zero_units_it_declares() {
+        let zero = ResourceReservation {
+            memory_bytes: 2_048,
+            disk_growth_bytes: 0,
+            concurrency_units: 0,
+            source: ResourceReservationSource::Declared,
+            measured_peak_bytes: None,
+            test_phase: None,
+        };
+        let preview = |role| ResidentProcessKind::BranchPreview {
+            branch: "agent/ui".into(),
+            role,
+        };
+        assert_eq!(
+            charged_concurrency_units(&preview(PreviewProcessRole::Vite), &zero),
+            0
+        );
+        assert_eq!(
+            charged_concurrency_units(&preview(PreviewProcessRole::Runner), &zero),
+            1
+        );
+        assert_eq!(
+            charged_concurrency_units(&ResidentProcessKind::Terminal { slug: "dev".into() }, &zero),
+            1
+        );
+        let running = ResidentProcessStatus::Running {
+            started_at_unix_ms: 1,
+            process_group_id: None,
+            ownership: None,
+        };
+        let occupancy = CellOccupancy {
+            command: None,
+            command_ownership: None,
+            draining: None,
+            processes: std::collections::BTreeMap::from([(
+                "vite".to_string(),
+                ResidentProcess {
+                    recorded_descendants: Vec::new(),
+                    generation: 1,
+                    kind: preview(PreviewProcessRole::Vite),
+                    spec: None,
+                    status: running,
+                    reservation: Some(zero.clone()),
+                    live_usage: None,
+                    charge: None,
+                },
+            )]),
+            clone_source: None,
+        };
+        let charged = occupancy.resident_reservation(|_, _| 2_048);
+        assert_eq!(charged.concurrency_units, 0);
+        assert_eq!(charged.memory_bytes, 2_048);
     }
 
     /// The requester's wait horizon and the instant its wait began are what a

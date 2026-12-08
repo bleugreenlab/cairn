@@ -414,6 +414,9 @@ pub(super) fn resident_process_label(
         ResidentProcessKind::Service { .. } => "a service process".into(),
         ResidentProcessKind::DevInstance { .. } => "a dev instance".into(),
         ResidentProcessKind::WorkflowRuntime { workflow } => format!("workflow `{workflow}`"),
+        ResidentProcessKind::BranchPreview { branch, .. } => {
+            format!("the preview of `{branch}`")
+        }
     }
 }
 
@@ -827,7 +830,8 @@ impl Fleet {
                     ResidencyHolder::ProjectTerminals { .. } => 1,
                     ResidencyHolder::Workflow { .. } => 2,
                     ResidencyHolder::DevInstance { .. } => 3,
-                    ResidencyHolder::Service { .. } => 4,
+                    ResidencyHolder::BranchPreview { .. } => 4,
+                    ResidencyHolder::Service { .. } => 5,
                 };
                 let owner_ref_matches = residency.owner_ref.as_ref().is_some_and(|owner| {
                     owner.project_id == project_id && owner.job_id.as_deref() == Some(job_id)
@@ -838,6 +842,7 @@ impl Fleet {
                     ResidencyHolder::ProjectTerminals { project_id } => project_id.clone(),
                     ResidencyHolder::Workflow { run_id } => run_id.clone(),
                     ResidencyHolder::Service { service_id } => service_id.clone(),
+                    ResidencyHolder::BranchPreview { preview_id } => preview_id.clone(),
                 };
                 let holder_id_matches =
                     residency.owner_ref.is_none() && (holder_id == job_id || holder_id == run_id);
@@ -3783,7 +3788,9 @@ pub(super) fn residency_placement_request(acquisition: &ResidencyAcquireRequest)
         command_class: cairn_common::executor_protocol::CellCommandClass::Other,
         placement_work_class: match acquisition.holder {
             ResidencyHolder::Service { .. } => PlacementWorkClass::Services,
-            ResidencyHolder::DevInstance { .. } => PlacementWorkClass::DevInstances,
+            ResidencyHolder::DevInstance { .. } | ResidencyHolder::BranchPreview { .. } => {
+                PlacementWorkClass::DevInstances
+            }
             ResidencyHolder::Job { .. }
             | ResidencyHolder::ProjectTerminals { .. }
             | ResidencyHolder::Workflow { .. } => PlacementWorkClass::AgentSessions,

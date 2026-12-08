@@ -31,6 +31,7 @@ pub mod placement;
 pub mod placement_default;
 pub mod pools;
 pub(crate) mod preparation;
+mod preview_batch;
 mod profile_reads;
 pub mod publishers;
 pub mod purpose;

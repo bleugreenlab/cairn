@@ -168,6 +168,8 @@ const EXPORT_KEYED: &[(&str, &str)] = &[];
 /// A manifest entry named here is dropped from the plan, so the sweep keeps it
 /// while the export does not.
 const EXPORT_EXCLUDED: &[(&str, &str)] = &[
+    ("previews", "this runner's branch previews: processes, ports and paths on its own colocated executor, stopped at its next boot"),
+    ("preview_events", "the transition history of this runner's branch previews, which do not travel"),
     ("run_queue", "runner-local membership and rank keys, not portable queue authority"),
     ("queue_placement_jobs", "runner-local leases and throttle state; durable results are in placements"),
     ("queue_position_locks", "runner-local membership protection, not portable ordering authority"),

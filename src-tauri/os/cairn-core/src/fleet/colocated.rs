@@ -405,6 +405,17 @@ impl Fleet {
             .map(|entry| pipe_health_assessment(entry, unix_time_ms()))
     }
 
+    /// The colocated executor's id and the protocol it negotiated, while it is
+    /// connected.
+    pub fn colocated_executor_protocol(
+        &self,
+    ) -> Option<(String, cairn_common::executor_protocol::PeerProtocol)> {
+        self.lock_connections()
+            .iter()
+            .find(|(_, entry)| entry.colocated && !entry.sender.is_closed())
+            .map(|(id, entry)| (id.clone(), entry.peer_protocol))
+    }
+
     pub fn executor_generation(&self) -> Option<u64> {
         self.lock_connections()
             .values()

@@ -175,6 +175,7 @@ resource_samples! {
         slug: "default".to_string(),
         request_id: "req-1".to_string(),
     } => Parser,
+    ProjectPreviews { project: project() } => Parser,
     ProjectSymbols { project: project(), symbol: Some("build_widget".to_string()) } => Parser,
     ProjectReferences { project: project() } => Parser,
     ProjectReference { project: project(), name: "ast-grep".to_string() } => Parser,
@@ -196,6 +197,7 @@ resource_samples! {
     IssueExecutions { project: project(), number: 42 } => Parser,
     IssueExecution { project: project(), number: 42, exec_seq: 2 } => Parser,
     Changed { project: project(), number: 42 } => Parser,
+    IssuePreview { project: project(), number: 42 } => Parser,
 
     // ---- Threads ----
     // The thread itself is the parser's; everything beneath it is the thread
@@ -245,6 +247,7 @@ resource_samples! {
     } => Parser,
     NodeDiff { project: project(), number: 42, exec_seq: 2, node_id: node() } => Parser,
     NodeRebase { project: project(), number: 42, exec_seq: 2, node_id: node() } => Parser,
+    NodePreview { project: project(), number: 42, exec_seq: 2, node_id: node() } => Parser,
     NodeMessages { project: project(), number: 42, exec_seq: 2, node_id: node() } => Parser,
     NodeProgress { project: project(), number: 42, exec_seq: 2, node_id: node() } => Parser,
     NodeTasks {

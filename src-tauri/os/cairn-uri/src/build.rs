@@ -383,6 +383,14 @@ fn build_issue_changed_uri(project: &str, number: i32) -> String {
     format!("{}/changed", build_issue_uri(project, number))
 }
 
+pub fn build_issue_preview_uri(project: &str, number: i32) -> String {
+    format!("{}/preview", build_issue_uri(project, number))
+}
+
+pub fn build_project_previews_uri(project: &str) -> String {
+    format!("{}/previews", build_project_uri(project))
+}
+
 pub fn build_issue_executions_uri(project: &str, number: i32) -> String {
     format!("{}/executions", build_issue_uri(project, number))
 }
@@ -572,6 +580,10 @@ pub fn build_node_artifact_uri_named(
 
 fn build_node_diff_uri(project: &str, number: i32, exec_seq: i32, node_id: &str) -> String {
     build_node_subresource_uri(project, number, exec_seq, node_id, "diff")
+}
+
+pub fn build_node_preview_uri(project: &str, number: i32, exec_seq: i32, node_id: &str) -> String {
+    build_node_subresource_uri(project, number, exec_seq, node_id, "preview")
 }
 
 pub fn build_node_terminal_uri(
@@ -1839,6 +1851,14 @@ impl CairnResource {
                 exec_seq,
                 node_id,
             } => build_node_subresource_uri(project, *number, *exec_seq, node_id, "rebase"),
+            Self::NodePreview {
+                project,
+                number,
+                exec_seq,
+                node_id,
+            } => build_node_preview_uri(project, *number, *exec_seq, node_id),
+            Self::IssuePreview { project, number } => build_issue_preview_uri(project, *number),
+            Self::ProjectPreviews { project } => build_project_previews_uri(project),
             Self::ProjectTerminal { project, slug } => build_project_terminal_uri(project, slug),
             Self::ProjectBrowser { project, slug } => build_project_browser_uri(project, slug),
             Self::ProjectBrowserNetworkRequest {

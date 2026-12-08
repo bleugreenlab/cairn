@@ -400,6 +400,7 @@ impl CairnResource {
                 slug,
                 request_id,
             } => in_project(project, format!("browser {slug} / request {request_id}")),
+            Self::ProjectPreviews { project } => in_project(project, "previews"),
             Self::ProjectSymbols { project, symbol } => in_project(project, symbol_leaf(symbol)),
             Self::ProjectSearch { project } => in_project(project, "search"),
             Self::ProjectReferences { project } => in_project(project, "references"),
@@ -509,6 +510,7 @@ impl CairnResource {
                 comment_seq,
             } => in_issue(project, *number, format!("comment {comment_seq}")),
             Self::IssueExecutions { project, number } => in_issue(project, *number, "executions"),
+            Self::IssuePreview { project, number } => in_issue(project, *number, "preview"),
             Self::IssueExecution {
                 project,
                 number,
@@ -644,6 +646,12 @@ impl CairnResource {
                 exec_seq,
                 node_id,
             } => self.node_leaf(ctx, project, *number, *exec_seq, node_id, "rebase"),
+            Self::NodePreview {
+                project,
+                number,
+                exec_seq,
+                node_id,
+            } => self.node_leaf(ctx, project, *number, *exec_seq, node_id, "preview"),
             Self::NodeTasks {
                 project,
                 number,

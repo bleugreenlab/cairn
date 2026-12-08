@@ -443,6 +443,7 @@ checks:
     - src-tauri/os/cairn-core/src/fleet/health.rs
     - src-tauri/os/cairn-core/src/fleet/requirements.rs
     - src-tauri/os/cairn-core/src/fleet/operator_act.rs
+    - src-tauri/os/cairn-core/src/fleet/preview_batch.rs
     - src-tauri/os/cairn-core/src/fleet/check_adoptions.rs
     - src-tauri/os/cairn-core/src/fleet/drain_projection.rs
     - src-tauri/os/cairn-core/src/fleet/inference.rs

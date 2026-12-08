@@ -197,6 +197,9 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("main_incident_budget", "projects"),
     owned("main_incidents", "projects"),
     owned("main_incident_evidence", "projects"),
+    // One row per previewed branch, and the preview instrument's events.
+    owned("previews", "projects"),
+    owned("preview_events", "projects"),
     // Skeleton: small rows that make URIs resolve.
     keep("projects", SKELETON),
     keep("issues", SKELETON),

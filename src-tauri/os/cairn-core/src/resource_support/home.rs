@@ -77,9 +77,9 @@ pub async fn resolve_home_relative_resource_uri(
 /// Each is a property of the branch, not of the agent reading it: a task edits
 /// its owning node's worktree, so the workspace diff and the symbols parsed
 /// from it are the node's, and a conflict resolution session belongs to the
-/// branch the node owns. A task has none of its own, and leaving these
-/// task-scoped would produce a URI that names nothing.
-pub const BRANCH_SCOPED_HOME_SUFFIXES: &[&str] = &["diff", "rebase", "symbols"];
+/// branch the node owns, as is the branch's preview. A task has none of its
+/// own, and leaving these task-scoped would produce a URI that names nothing.
+pub const BRANCH_SCOPED_HOME_SUFFIXES: &[&str] = &["diff", "rebase", "symbols", "preview"];
 
 /// Home-relative suffixes that belong to the CONVERSATION a home sits in rather
 /// than to the home itself.

@@ -121,6 +121,7 @@ pub(crate) mod operator;
 mod pack_items;
 pub mod packs;
 pub(crate) mod posts;
+mod previews;
 mod progress;
 mod project;
 mod project_map;

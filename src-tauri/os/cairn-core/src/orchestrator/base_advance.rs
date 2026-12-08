@@ -3074,6 +3074,7 @@ pub(crate) async fn follow_base_advance(
     if let Some(merged_branch) =
         merged_branch.filter(|branch| !branch.is_empty() && *branch != base_branch)
     {
+        crate::previews::lifecycle::note_branch_merged(orch, project_id, merged_branch);
         let store = crate::jj::project_store_dir(&orch.config_dir, Path::new(repo_path));
         let _reservation = orch
             .reserve_branches(

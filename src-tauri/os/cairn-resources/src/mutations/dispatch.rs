@@ -40,6 +40,7 @@ mod operator;
 mod packs;
 mod pages;
 mod posts;
+mod previews;
 mod progress;
 mod projects;
 mod prompts;
@@ -591,6 +592,10 @@ pub async fn dispatch_resource_change_under_store(
         summary
     } else if let Some(summary) =
         off_frame(|| browsers::dispatch(orch, request, index, item, dry_run, &resource)).await?
+    {
+        summary
+    } else if let Some(summary) =
+        off_frame(|| previews::dispatch(orch, request, index, item, dry_run, &resource)).await?
     {
         summary
     } else if let Some(summary) =

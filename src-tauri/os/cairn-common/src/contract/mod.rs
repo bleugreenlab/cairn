@@ -24,6 +24,7 @@ mod nodes;
 mod operator;
 mod pages;
 mod posts;
+mod previews;
 mod projects;
 mod publish;
 mod registry;
@@ -190,6 +191,9 @@ pub const RESOURCE_CONTRACTS: &[ResourceContract] = &[
     projects::PROJECT_TERMINAL_CONTRACT,
     projects::PROJECT_BROWSER_CONTRACT,
     projects::PROJECT_BROWSER_NETWORK_REQUEST_CONTRACT,
+    previews::PROJECT_PREVIEWS_CONTRACT,
+    previews::ISSUE_PREVIEW_CONTRACT,
+    previews::NODE_PREVIEW_CONTRACT,
     issues::ISSUE_CONTRACT,
     issues::PROJECT_THREADS_CONTRACT,
     issues::THREAD_CONTRACT,
