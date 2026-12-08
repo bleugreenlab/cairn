@@ -130,28 +130,52 @@ fn quoted_excerpt(text: &str) -> String {
     }
 }
 
-/// Refuse a value a JSON column cannot hold. A plain string is never split or
-/// wrapped into JSON: `"a b"` could be one element or two, so the writer says
-/// which.
-fn check_json_value(
+/// Refuse a value a JSON column cannot hold, or return its unambiguous mapping.
+/// Non-JSON plain strings consisting entirely of whitespace-separated addresses
+/// become arrays when the shape admits them, shedding one trailing comma or
+/// semicolon per token. Other plain strings are ambiguous and stay refused;
+/// already-JSON text is checked as written, never split or wrapped.
+fn check_json_value<'a>(
     shape: &TableShape,
     column: &Column,
-    value: &serde_json::Value,
-) -> Result<(), String> {
+    value: &'a serde_json::Value,
+) -> Result<std::borrow::Cow<'a, serde_json::Value>, String> {
+    use std::borrow::Cow;
+
     let Some(json) = column.json else {
-        return Ok(());
+        return Ok(Cow::Borrowed(value));
     };
     let got = match value {
-        serde_json::Value::Null => return Ok(()),
+        serde_json::Value::Null => return Ok(Cow::Borrowed(value)),
         serde_json::Value::String(text) => match serde_json::from_str::<serde_json::Value>(text) {
-            Err(_) => format!(
-                "the plain string {}, which is not JSON",
-                quoted_excerpt(text)
-            ),
-            Ok(parsed) if json.admits(&parsed) => return Ok(()),
+            Err(_) => {
+                if json.admits(&serde_json::json!([])) {
+                    let addresses: Vec<&str> = text
+                        .split_whitespace()
+                        .map(|token| token.strip_suffix([',', ';']).unwrap_or(token))
+                        .collect();
+                    if !addresses.is_empty()
+                        && addresses.iter().all(|token| {
+                            url::Url::parse(token).is_ok_and(|uri| {
+                                uri.scheme() == "file"
+                                    || token
+                                        .split_once(':')
+                                        .is_some_and(|(_, tail)| tail.starts_with("//"))
+                            })
+                        })
+                    {
+                        return Ok(Cow::Owned(serde_json::json!(addresses)));
+                    }
+                }
+                format!(
+                    "the plain string {}, which is not JSON",
+                    quoted_excerpt(text)
+                )
+            }
+            Ok(parsed) if json.admits(&parsed) => return Ok(Cow::Borrowed(value)),
             Ok(_) => format!("the string {}", quoted_excerpt(text)),
         },
-        other if json.admits(other) => return Ok(()),
+        other if json.admits(other) => return Ok(Cow::Borrowed(value)),
         other => other.to_string(),
     };
     Err(format!(
@@ -402,8 +426,16 @@ pub(crate) fn payload_columns(
                 column.name
             ));
         }
-        check_json_value(shape, column, value)?;
-        let value = sql_param(value).map_err(|error| format!("payload.{key}: {error}"))?;
+        let value = check_json_value(shape, column, value)?;
+        if let std::borrow::Cow::Owned(serde_json::Value::Array(addresses)) = &value {
+            mapped.push(Adjustment::new(
+                format!("{location}.{}", column.name),
+                format!("one string of {} addresses", addresses.len()),
+                format!("a JSON array of {}", addresses.len()),
+                "every whitespace-separated token is an address",
+            ));
+        }
+        let value = sql_param(value.as_ref()).map_err(|error| format!("payload.{key}: {error}"))?;
         columns.push((column.name.clone(), value));
     }
     adjustments.extend(mapped);

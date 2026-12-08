@@ -639,16 +639,41 @@ async fn a_refused_journal_write_names_the_column_and_the_shape_that_would_work(
             &fixture,
             &journal,
             "append",
-            Some(json!({ "kind": "event", "note": "x", "refs": "cairn://p/a/1 cairn://p/a/2" })),
+            Some(json!({ "kind": "event", "note": "x", "refs": "see cairn://p/a/1" })),
         )
         .await,
     );
     assert!(
         plain.contains(
-            "`journal.refs` holds a JSON array; got the plain string \"cairn://p/a/1 cairn://p/a/2\", which is not JSON; send `refs: ["
+            "`journal.refs` holds a JSON array; got the plain string \"see cairn://p/a/1\", which is not JSON; send `refs: ["
         ),
         "{plain}"
     );
+
+    for input in ["a b", "cairn://p/a/1 and more", "", "\"cairn://p/a/1\""] {
+        let result = refusal(
+            write(
+                &fixture,
+                &journal,
+                "append",
+                Some(json!({
+                    "kind": "event", "note": "x", "refs": input
+                })),
+            )
+            .await,
+        );
+        assert!(
+            result.contains("`journal.refs` holds a JSON array; got"),
+            "{result}"
+        );
+        if input != "\"cairn://p/a/1\"" {
+            assert!(result.contains("the plain string"), "{result}");
+            assert!(
+                result.contains("which is not JSON; send `refs: ["),
+                "{result}"
+            );
+        }
+    }
 
     let unknown = refusal(
         sql(
@@ -697,6 +722,22 @@ async fn a_refused_journal_write_names_the_column_and_the_shape_that_would_work(
     assert!(
         scalar.contains("`notes.meta` holds a JSON object; got the plain string \"x\""),
         "{scalar}"
+    );
+
+    let object_address = refusal(
+        write(
+            &fixture,
+            &notes,
+            "append",
+            Some(json!({
+                "meta": "cairn://p/a/1"
+            })),
+        )
+        .await,
+    );
+    assert!(
+        object_address.contains("`notes.meta` holds a JSON object; got the plain string"),
+        "{object_address}"
     );
 
     let written = write(
@@ -1236,5 +1277,90 @@ async fn retire_true_sets_until_to_now_and_a_future_until_says_the_row_is_still_
             headlines()
         )),
         "{extended}"
+    );
+}
+
+#[tokio::test]
+async fn address_strings_become_json_arrays_on_insert_upsert_and_patch() {
+    let fixture = fixture().await;
+    let journal = format!("{}/journal", root());
+    let specimens = [
+        ("cairn://p/a/1 cairn://p/a/2", vec!["cairn://p/a/1", "cairn://p/a/2"]),
+        ("cairn://p/cairn/8576, cairn://p/cairn/check-observations/291319, cairn://p/cairn/check-observations/291485, cairn://p/cairn/8604, cairn://p/cairn/8608", vec!["cairn://p/cairn/8576", "cairn://p/cairn/check-observations/291319", "cairn://p/cairn/check-observations/291485", "cairn://p/cairn/8604", "cairn://p/cairn/8608"]),
+        ("cairn://p/a/1", vec!["cairn://p/a/1"]),
+        ("cairn://search?kind=issue,comment", vec!["cairn://search?kind=issue,comment"]),
+        ("https://example.com/a;\tfile:src/lib.rs", vec!["https://example.com/a", "file:src/lib.rs"]),
+    ];
+    for (index, (input, expected)) in specimens.iter().enumerate() {
+        let id = index + 1;
+        let result = write(
+            &fixture,
+            &journal,
+            "append",
+            Some(json!({"kind":"event", "note":"addresses", "refs":input})),
+        )
+        .await;
+        assert!(
+            result.contains(&format!(
+                "one string of {} addresses → a JSON array of {}",
+                expected.len(),
+                expected.len()
+            )),
+            "{result}"
+        );
+        assert_eq!(result.matches("Adjusted:").count(), 1, "{result}");
+        assert!(result.contains(".refs` one string of"), "{result}");
+        let document = json_document(
+            &common::read_resource(&fixture.orch, format!("{journal}/{id}?format=json")).await,
+        );
+        assert_eq!(
+            document["row"]["refs"],
+            serde_json::to_string(expected).unwrap(),
+            "{document}"
+        );
+    }
+    for (mode, target, payload, expected) in [
+        (
+            "append",
+            journal.clone(),
+            json!({"id":1, "kind":"event", "note":"upserted", "refs":"cairn://p/a/3", "upsert":true}),
+            r#"["cairn://p/a/3"]"#,
+        ),
+        (
+            "patch",
+            format!("{journal}/1"),
+            json!({"refs":"cairn://p/a/4"}),
+            r#"["cairn://p/a/4"]"#,
+        ),
+    ] {
+        let result = write(&fixture, &target, mode, Some(payload)).await;
+        assert_eq!(result.matches("Adjusted:").count(), 1, "{result}");
+        assert!(result.contains(".refs` one string of"), "{result}");
+        let document = json_document(
+            &common::read_resource(&fixture.orch, format!("{journal}/1?format=json")).await,
+        );
+        assert_eq!(document["row"]["refs"], expected, "{document}");
+    }
+
+    sql(
+        &fixture,
+        "CREATE TABLE links(id INTEGER PRIMARY KEY, refs TEXT CHECK(json_valid(refs)))",
+    )
+    .await;
+    let links = format!("{}/links", root());
+    let result = write(
+        &fixture,
+        &links,
+        "append",
+        Some(json!({"refs": "cairn://p/a/1"})),
+    )
+    .await;
+    assert_eq!(result.matches("Adjusted:").count(), 1, "{result}");
+    let document = json_document(
+        &common::read_resource(&fixture.orch, format!("{links}/1?format=json")).await,
+    );
+    assert_eq!(
+        document["row"]["refs"], r#"["cairn://p/a/1"]"#,
+        "{document}"
     );
 }
