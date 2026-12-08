@@ -11085,6 +11085,16 @@ pub struct LearnedResourceEstimate {
 /// that executor omits the field, is read as able to fence, and is offered
 /// fenced work as before, which it refuses at spawn as before. An older
 /// runner ignores the field.
+///
+/// cairn/8609 does not move the number. An executor's storage guard now keeps
+/// its writable set sampled while idle, and a standing guard stop (a volume
+/// under its floor or inode line, its recovery latch, or capacity accounting
+/// that failed or went overdue) is announced as an existing [`RoomClosure`]
+/// of scope [`RoomScope::Everything`] and reason [`DeclineReason::Disk`],
+/// which `fits` already reads. No frame, field or variant changes. What a
+/// runner gets wrong talking to an older executor: nothing new; that executor
+/// omits the closure, is offered work while its guard is stopped, and declines
+/// the offer at claim as before.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 196;
 
 /// The version `build.rs` derived from the paragraphs above
