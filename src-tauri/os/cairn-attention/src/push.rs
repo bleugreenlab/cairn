@@ -1066,7 +1066,7 @@ pub async fn retire_resolved(
 /// resolved issue is deliberately `Suspended`, because reopening restores it.
 ///
 /// The reason is `review_resolved`. Naming the resolution itself would widen
-/// 0196's CHECK, which needs a rebuild of a table both lineages carry; the issue
+/// 0196's CHECK, which needs a rebuild of `attention_pushes`; the issue
 /// row already records which resolution it was.
 pub async fn retire_reviews_of_resolved_issue_conn(
     conn: &cairn_db::storage::TrackedConnection,

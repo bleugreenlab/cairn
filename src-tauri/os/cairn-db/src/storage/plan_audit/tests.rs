@@ -1,5 +1,5 @@
 //! The classifier against real bytecode from the pinned engine, the two
-//! registries against both lineages, and every trigger body.
+//! registries against the migrated schema, and every trigger body.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -602,7 +602,7 @@ async fn trigger_scans(db: &LocalDb, on: Option<&str>) -> Vec<Scan> {
     scans
 }
 
-/// Every trigger in both lineages, explained through a statement that fires it
+/// Every trigger in the migrated schema, explained through a statement that fires it
 /// with its body inlined, walks no table. This covers 5907's class whether or
 /// not any test runs the statement that fires the trigger. The foreign-key
 /// cascades those statements fire are held to the same rule:
@@ -667,7 +667,7 @@ fn a_trigger_event_is_read_past_a_name_that_spells_one() {
     }
 }
 
-// --- 4. The registries against both lineages. ---
+// --- 4. The registries against the migrated schema. ---
 
 /// Every table the schema creates, with its columns.
 async fn both_lineages() -> BTreeMap<String, BTreeSet<String>> {
@@ -794,7 +794,7 @@ async fn every_trigger_is_declared_and_every_declaration_exists() {
     assert_eq!(
         trigger_audit(AUDITED_TRIGGERS, &triggers),
         TriggerAudit::default(),
-        "every trigger either lineage creates needs one AUDITED_TRIGGERS entry \
+        "every trigger the migrations create needs one AUDITED_TRIGGERS entry \
          (storage/plan_audit/registry.rs) saying why its body seeks, and every entry must exist"
     );
 }

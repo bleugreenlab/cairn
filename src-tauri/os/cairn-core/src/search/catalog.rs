@@ -2,7 +2,7 @@
 //!
 //! Search is meant to be the comprehensive first stop, so what it does not
 //! cover has to be a decision someone made, not an accident nobody noticed.
-//! [`SEARCH_CATALOG`] classifies every table either lineage creates as indexed
+//! [`SEARCH_CATALOG`] classifies every table the migrations create as indexed
 //! (and as which kind), deferred to a named follow-up, or never indexed and
 //! why. Each group names the row of `docs/search.md` ("What search covers")
 //! that describes it for a reader deciding where to look. The tests below

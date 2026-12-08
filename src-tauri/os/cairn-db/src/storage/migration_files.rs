@@ -1,10 +1,10 @@
 //! The migrations that follow the cutover, read from their directory.
 //!
-//! Up to [`CUTOVER`] the two lineages are composed by hand in
-//! `storage/migrations.rs` and pinned by its tests. That history is frozen. Every
-//! migration after it is a file and nothing else: the file's stem gives its
-//! identity, its header gives its lineage, and `build.rs` derives the tail both
-//! lineages append from the directory listing. A branch that adds a migration
+//! Up to [`CUTOVER`] the lineage is composed by hand in `storage/migrations.rs`
+//! and pinned by its tests. That history is frozen. Every migration after it is
+//! a file and nothing else: the file's stem gives its identity, its header says
+//! whether the lineage takes it, and `build.rs` derives the tail the lineage
+//! appends from the directory listing. A branch that adds a migration
 //! adds a file and touches no shared line, so two branches adding migrations
 //! never meet in a registry.
 //!
@@ -37,16 +37,15 @@ pub const VERSION_DIGITS: usize = 4;
 /// The prefix a provisional stem opens with.
 pub const PROVISIONAL_PREFIX: &str = "NEXT";
 
-/// Which lineages a post-cutover migration reaches, from its `-- lineage:`
-/// header.
+/// The value of a post-cutover migration's `-- lineage:` header.
+///
+/// `TURSO_MIGRATIONS` applies `Shared` and `Private` files alike; nothing
+/// applies a `Team` file (see [`FileLineage::reaches_private`], the filter
+/// `build.rs` derives the tail through).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileLineage {
-    /// Both lineages: a change to a table the private and team databases share.
     Shared,
-    /// The private (per-install) lineage only.
     Private,
-    /// The team lineage only. Team-only migrations after the cutover live beside
-    /// the private ones and share their number space.
     Team,
 }
 

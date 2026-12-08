@@ -1,6 +1,6 @@
 //! The two lists the plan audit is held to: the tables whose rows carry a blob
-//! large enough that walking them is a defect, and every trigger either lineage
-//! creates.
+//! large enough that walking them is a defect, and every trigger the migrations
+//! create.
 //!
 //! Both are audited against `sqlite_master` the way `TABLE_RETENTION` is
 //! (`plan_audit::tests`): an entry naming nothing fails, and so does a trigger
@@ -116,7 +116,7 @@ pub fn wide_row_table(table: &str) -> Option<&'static WideRowTable> {
     WIDE_ROW_TABLES.iter().find(|entry| entry.table == table)
 }
 
-/// A trigger either lineage creates, and why its body is keyed to the row that
+/// A trigger the migrations create, and why its body is keyed to the row that
 /// fired it. The trigger sweep (`every_trigger_body_seeks`) is what holds the
 /// reason true.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,7 +146,7 @@ const DISJOINT: &str =
     "probes the sibling table by its (observation_id, test_id) key, which a unique index serves";
 const TOOL_ANALYTICS: &str = "upserts the invocation's hour bucket by its id and reads runs and jobs by primary key; the zero-count delete is scoped to that bucket (cairn/5907)";
 
-/// Every trigger in either lineage, private and team alike.
+/// Every trigger the migrations create.
 pub const AUDITED_TRIGGERS: &[AuditedTrigger] = &[
     trigger("branch_conflict_episode_consumed", "attention_pushes",
         "updates the consumed or reverted conflict episode by its unique message_key index"),

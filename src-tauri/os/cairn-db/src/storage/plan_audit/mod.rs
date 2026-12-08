@@ -11,7 +11,7 @@
 //! foreign-key subprograms included, against [`WIDE_ROW_TABLES`], and returns
 //! one [`Finding`] per flagged shape under three rules: `wide-scan` and
 //! `trigger-scan`, which gate, and `range-past-blob`, which is report-only.
-//! [`AUDITED_TRIGGERS`] declares every trigger either lineage creates, and
+//! [`AUDITED_TRIGGERS`] declares every trigger the migrations create, and
 //! `every_trigger_body_seeks` explains a statement that fires each one.
 //!
 //! # The hook
@@ -32,7 +32,7 @@
 //! only the file differs.
 //!
 //! A database is audited only once its migration ledger has reached the head of
-//! the private or team chain. A test that builds a toy `events` table without
+//! `TURSO_MIGRATIONS`. A test that builds a toy `events` table without
 //! the real indexes would otherwise report shapes production never plans, and
 //! every production database is migrated, so the check costs it nothing.
 //!

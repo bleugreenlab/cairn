@@ -471,9 +471,8 @@ pub async fn get_event_vibes_for_events_async(
 
 // ===== session_positions (live semantic position) =====
 //
-// `sessions.current_pos` held these before the model became a setting. That
-// column is in the team lineage, where it cannot be dropped, so it stays
-// dormant: nothing reads or writes it.
+// `sessions.current_pos` held these before the model became a setting. The
+// column is still in the schema but dormant: nothing reads or writes it.
 
 /// Persist a session's live position vector (little-endian f32 bytes),
 /// folded in `model` at `dims`.

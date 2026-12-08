@@ -1,21 +1,26 @@
-//! The two Turso migration lineages and everything derived from them.
+//! The Turso migration lineage, `TURSO_MIGRATIONS`, and everything derived
+//! from it.
 //!
 //! A migration's identity is written exactly once, as the name of its SQL file.
-//! `migration!` and `team_migration!` below turn that one filename stem into the
-//! registered version, the registered name, and the `include_str!` path, so the
-//! three can never disagree.
+//! `migration!` below turns that one filename stem into the registered version,
+//! the registered name, and the `include_str!` path, so the three can never
+//! disagree.
 //!
 //! Everything composed in this file is frozen history, up to and including
 //! migration [`CUTOVER`](super::migration_files::CUTOVER). Every later migration
 //! is a file in `turso_migrations/` and nothing else: `build.rs` derives the tail
-//! each lineage appends from the directory and the file's `-- lineage:` header
-//! (see `storage/migration_files.rs`). Nobody edits the composers, the per-
-//! migration macros, or the lineage pins below again; a new migration is
-//! authored as `NEXT_name.sql` and numbered by the landing.
+//! from the directory and each file's `-- lineage:` header (see
+//! `storage/migration_files.rs`). Nobody edits the composer, the per-migration
+//! macros, or the lineage pin below again; a new migration is authored as
+//! `NEXT_name.sql` and numbered by the landing.
+//!
+//! The per-migration macros carry a `shared_tail_` or `private_` prefix, and many
+//! carry a note on why. Both record which database the migration was written
+//! for when it was composed, not a distinction this build still draws: the one
+//! lineage applies every one of them, in the order `private_lineage!` lists.
 
-// The derived tail: `with_private_tail!` and `with_team_tail!`, which close each
-// lineage's array, and the stems they append (`DERIVED_PRIVATE_TAIL`,
-// `DERIVED_TEAM_TAIL`).
+// The derived tail: `with_private_tail!`, which closes the lineage's array, and
+// the stems it appends (`DERIVED_PRIVATE_TAIL`).
 include!(concat!(env!("OUT_DIR"), "/migration_tail.rs"));
 
 /// Registers a private-lineage migration (`turso_migrations/`) from its SQL
@@ -765,8 +770,7 @@ macro_rules! shared_tail_attention_push_retirement {
 }
 
 /// CAIRN-4182: the one-time retirement backfill's keyset cursor. Runner-transient
-/// per-install progress, like `analytics_rollup_backfill_state`, so it is absent
-/// from the team lineage.
+/// per-install progress, like `analytics_rollup_backfill_state`.
 macro_rules! private_attention_push_retirement_backfill {
     () => {
         migration!("0197_attention_push_retirement_backfill")
@@ -954,28 +958,15 @@ macro_rules! shared_tail_check_result_cache_row_family {
     };
 }
 
-/// Composes a migration lineage from its head migrations plus the shared tail.
+/// The first migration `private_lineage!` appends after the head (0001..0083).
 ///
-/// The private (`TURSO_MIGRATIONS`) and team (`TEAM_MIGRATIONS`) lineages diverge
-/// only at their heads — the private head is the frozen 0001.. history rooted at
-/// `workspaces`; the team head is a one-time snapshot of the same shared tables
-/// re-rooted at `teams`. Shipped private history can never be rewritten, so that
-/// one-time divergence is unavoidable. From here forward, every FUTURE
-/// shared-table change is written ONCE as its own `shared_tail*!` macro below and
-/// both lineages compose them IN ORDER — the single source of truth that the
-/// schema-equivalence test enforces. Each shared migration is a separate
-/// single-expression macro because a `macro_rules!` invocation in array-element
-/// position must expand to exactly one expression, not a multi-item list.
+/// Each frozen migration after the head is its own single-expression macro
+/// because a `macro_rules!` invocation in array-element position must expand to
+/// exactly one expression, not a multi-item list.
 macro_rules! shared_tail {
     () => {
-        // ── SHARED_TAIL ─────────────────────────────────────────────────
-        // CAIRN-2188 is the FIRST shared-tail migration: `execution_history.
-        // pack_hash` is a pointer to the per-execution range pack in the shared
-        // per-team content store. It is a shared-table change (both the private
-        // and team `execution_history` gain the column identically), so it is
-        // written once here. The SQL file lives in `turso_migrations/`; it is
-        // numbered 0084 to follow the private head (0082 + the 0083 cas_cache
-        // private head), and the team lineage records it after its 0002 head.
+        // CAIRN-2188: `execution_history.pack_hash` points at the
+        // per-execution range pack in the content store.
         migration!("0084_archival_pack_hash")
     };
 }
@@ -1154,9 +1145,7 @@ macro_rules! shared_tail_agent_waits {
     };
 }
 
-/// Canonical, synced pack metadata and durable references. This is deliberately
-/// shared between lineages: the team replica is the authority consumed by the
-/// API-owned mark-and-sweep, while local projects retain the same data model.
+/// Canonical pack metadata and durable references.
 macro_rules! shared_tail_pack_catalog {
     () => {
         migration!("0112_pack_catalog")
@@ -1178,12 +1167,10 @@ macro_rules! shared_tail_jj_reconcile_intents {
 }
 
 /// CAIRN-2270: re-grain token_rollup from the UTC-day floor to the UTC-hour floor
-/// (the `day` column becomes `bucket_start`). token_rollup is a project-scoped
-/// SHARED table — present in both lineages, with `team_schema_matches_private`
-/// enforcing identical schema — so the drop-and-recreate is written once here and
-/// reaches both. The private-only backfill-marker reset that forces the
-/// historical fold to re-derive every run lives in the sibling private migration
-/// 0088_reopen_analytics_backfill.
+/// (the `day` column becomes `bucket_start`) by dropping and recreating it. The
+/// backfill-marker reset that forces the historical fold to re-derive every run
+/// into the recreated table is the separate migration
+/// 0088_reopen_analytics_backfill, which applies after it.
 macro_rules! shared_tail_token_rollup_hourly {
     () => {
         migration!("0087_token_rollup_hourly")
@@ -1383,8 +1370,7 @@ macro_rules! shared_tail_repl_exchanges {
 }
 
 /// CAIRN-3112: a terminal is a process inside an execution environment, so its
-/// durable fence becomes (holder, incarnation, cell epoch). `job_terminals` is
-/// carried by the synced team lineage, so this reaches both.
+/// durable fence becomes (holder, incarnation, cell epoch).
 macro_rules! shared_tail_rebind_terminals_to_residencies {
     () => {
         migration!("0125_rebind_terminals_to_residencies")
@@ -1554,8 +1540,8 @@ macro_rules! private_lineage {
             shared_tail!(),
             shared_tail_token_rollup_hourly!(),
             // ── PRIVATE_TAIL ────────────────────────────────────────────────
-            // Private-only migrations that must apply after the shared tail go
-            // here. They are intentionally absent from `TEAM_MIGRATIONS`.
+            // From here on, `private_*` and `shared_tail_*` entries interleave
+            // in the order they were written, which is the order they apply.
             //
             // CAIRN-2223: per-machine repository clone path for team projects.
             // The synced `projects.repo_path` is the creator's path and cannot be
@@ -1600,16 +1586,13 @@ macro_rules! private_lineage {
             shared_tail_executions_runner_device_id!(),
             shared_tail_clear_invalid_job_worktree_paths!(),
             // CAIRN-2487: durable journal for the workflow harness's agent()
-            // calls. A per-machine runner-transient replay cache (never synced),
-            // so it lives ONLY in the private lineage's tail -- absent from
-            // TEAM_MIGRATIONS.
+            // calls. A per-machine runner-transient replay cache.
             migration!("0099_workflow_journal"),
             // CAIRN-2498: workflow restart durability. workflow_run records the
             // durable spawn params for startup re-dispatch; workflow_call links
             // an in-flight ephemeral call back to its journal key. Both are
-            // per-machine runner-transient replay state (never synced), so they
-            // live ONLY in the private lineage's tail -- absent from
-            // TEAM_MIGRATIONS, like workflow_journal above.
+            // per-machine runner-transient replay state, like workflow_journal
+            // above.
             migration!("0100_workflow_restart_durability"),
             shared_tail_add_turn_end_reason!(),
             shared_tail_index_hot_gui_status_queries!(),
@@ -1692,10 +1675,9 @@ macro_rules! private_lineage {
             // Must follow `private_thread_compaction!()`: they alter that table.
             migration!("0140_thread_compaction_seed_bytes"),
             migration!("0141_thread_compaction_capacity_trigger"),
-            // Data-only clear of a derived cache. The table is shared with the
-            // team lineage, but nothing here is schema, and a team replica's
-            // stale rows self-heal: an unparseable row is a cache miss that
-            // rebuilds in the compact shape.
+            // Data-only clear of a derived cache. Nothing here is schema, and a
+            // stale row would self-heal anyway: an unparseable row is a cache
+            // miss that rebuilds in the compact shape.
             migration!("0161_clear_skyline_cache_for_compact_bars"),
             // CAIRN-3810: per-turn semantic vectors backing the search lane.
             // Private-only for the same reason `resource_embeddings` is.
@@ -1956,12 +1938,9 @@ pub const TURSO_MIGRATIONS: &[Migration] = private_lineage![
     migration!("0080_token_rollup"),
     migration!("0081_drop_runs_backend"),
     migration!("0082_team_routing"),
-    // PRIVATE-ONLY (CAIRN-2188): the local read-through cache for content-store
-    // objects (team-run packs/blobs fetched by hash). Fetched bytes must never
-    // land on the synced team replica, so this is a private head entry, not a
-    // SHARED_TAIL change. Classified `Private(PrivateReason::RebuildableCache)` in
-    // `TABLE_SCOPES`; the `team_schema_matches_private` projection test proves it
-    // stays out of the team lineage.
+    // CAIRN-2188: the local read-through cache for content-store objects
+    // (packs and blobs fetched by hash). A rebuildable cache: its rows can be
+    // dropped and refetched.
     migration!("0083_cas_cache"),
 ];
 
@@ -1974,7 +1953,7 @@ mod tests {
 
     /// The name half of every `version_name` entry `MigrationRunner::run` reports.
     ///
-    /// The two lineage pins below list names rather than full stems on purpose.
+    /// The lineage pin below lists names rather than full stems on purpose.
     /// What they exist to catch is a silent change in apply ORDER or MEMBERSHIP,
     /// and neither is derivable from the registry: order here is authored, not
     /// ascending. The private tail interleaves shared-tail migrations with
@@ -4454,7 +4433,7 @@ mod tests {
     const PENDING_FOREIGN_KEY_INDEXES: &[(&str, &str, &str, &str)] = &[];
 
     /// `docs/database.md` ("Deleting Rows With Dependents"): every foreign-key
-    /// child column needs a full index, in both lineages. See
+    /// child column needs a full index. See
     /// `uncovered_foreign_keys` for what covers a key and the one exemption,
     /// and `PENDING_FOREIGN_KEY_INDEXES` for the indexes an issue owes.
     #[tokio::test]
@@ -4495,7 +4474,7 @@ mod tests {
             uncovered.is_empty(),
             "{} foreign key(s) lead no full index, so each parent delete walks the \
              whole child table. Add a full index (no WHERE) leading with the child \
-             column(s) in a migration, shared when both lineages carry the table:\n  {}",
+             column(s) in a migration:\n  {}",
             uncovered.len(),
             uncovered.join("\n  ")
         );
@@ -4614,8 +4593,8 @@ mod tests {
     }
 
     /// The resource-embedding sweep's artifact walk reads only
-    /// `idx_artifacts_embedding_scan`, on both lineages and on a database
-    /// upgraded to it. The statement is byte-for-byte
+    /// `idx_artifacts_embedding_scan`, on a freshly migrated database and on
+    /// one upgraded to it. The statement is byte-for-byte
     /// `embeddings::resources::ARTIFACT_VERSIONS_SQL`. A plan line saying
     /// `COVERING INDEX` is not enough on its own: the bytecode must open no
     /// cursor on `artifacts` and never seek from an index entry into the table.

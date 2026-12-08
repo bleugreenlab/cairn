@@ -1,4 +1,5 @@
-//! Derives the migration tail both lineages append after the frozen cutover.
+//! Derives the migration tail `TURSO_MIGRATIONS` appends after the frozen
+//! cutover.
 //!
 //! See `src/storage/migration_files.rs` for the grammar, which this script
 //! compiles in by path so the build and the tests read the directory one way.

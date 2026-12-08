@@ -2,10 +2,10 @@
 //! enforces the rules that delete.
 //!
 //! The live database is bounded by rules, not by the project's age (tenet
-//! 1303). [`TABLE_RETENTION`] names a rule for every table either lineage
-//! creates, the way `TABLE_SCOPES` names a scope, and
-//! `every_table_has_a_retention_rule` fails the build when a migration adds a
-//! table without one. A rule says what bounds the table:
+//! 1303). [`TABLE_RETENTION`] names a rule for every table the migrations
+//! create. `check:migrations` refuses a commit whose new migration leaves a
+//! table without one, and `every_table_has_a_retention_rule` proves the same
+//! against a migrated database. A rule says what bounds the table:
 //!
 //! - [`Retention::Keep`]: kept for good, because it is small, authored, or the
 //!   long-term record.
@@ -186,7 +186,7 @@ const AUTHORED: &str = "authored content, deleted only by its author or with its
 const ROLLUP: &str = "rollup: the long-term record history rolls up into";
 const SECURITY: &str = "security record, kept for audit";
 
-/// Every table either lineage creates, with its rule. Proven exhaustive and
+/// Every table the migrations create, with its rule. Proven exhaustive and
 /// free of stale entries by `every_table_has_a_retention_rule`.
 pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("branch_conflict_clock", "projects"),
@@ -827,7 +827,7 @@ pub struct RetentionAudit {
     pub duplicated: Vec<&'static str>,
 }
 
-/// Audit the registry against `tables`. Over the tables both lineages create,
+/// Audit the registry against `tables`. Over the tables the migrations create,
 /// a clean audit is the registry's invariant (`every_table_has_a_retention_rule`).
 pub fn audit(tables: &BTreeSet<String>) -> RetentionAudit {
     let mut seen = BTreeSet::new();

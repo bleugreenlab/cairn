@@ -4,8 +4,7 @@
 //! # What "owns" means
 //!
 //! The table list is the project ownership manifest in [`super::migrate`] — the
-//! same `COPY_ORDER` entries project deletion sweeps and move-to-team copies —
-//! read as SELECTs instead of DELETEs. Deletion can leave tables to `ON DELETE
+//! same `COPY_ORDER` entries project deletion sweeps — read as SELECTs instead of DELETEs. Deletion can leave tables to `ON DELETE
 //! CASCADE` and to foreign-key-free ledgers that die with the runner; an export
 //! cannot, so [`EXPORT_ONLY`] names the project-owned tables the sweep does not
 //! need, [`CHANNEL_KEY_ADDRESSED`] and [`EXPORT_KEYED`] the ones addressed by
@@ -134,11 +133,11 @@ const EXPORT_LABELS: TableCopySpec = export_only(
 /// Project-owned tables the ownership manifest does not list, because deletion
 /// reaches them through `ON DELETE CASCADE` or does not need them (runner-local
 /// ledgers keyed by job, run, or session id with no foreign key). Same
-/// predicate grammar as the manifest, and the same lineage resolution through
-/// `TABLE_SCOPES`: a private entry that reaches a shared id goes through an
-/// [`OwnerSet`] so it is correct for a team project too.
+/// predicate grammar as the manifest: an entry either subqueries its owning
+/// table directly or reaches it through an [`OwnerSet`], which reuses that
+/// table's own `COPY_ORDER` predicate.
 const EXPORT_ONLY: &[TableCopySpec] = &[
-    // Shared lineage: predicates may subquery the shared tables directly.
+    // Subquerying the owning table directly.
     export_only("execution_gates", "execution_id IN (SELECT id FROM executions WHERE project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1))"),
     export_only("execution_supersessions", "issue_id IN (SELECT id FROM issues WHERE project_id = ?1)"),
     export_only("ask_conditions", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
@@ -152,7 +151,7 @@ const EXPORT_ONLY: &[TableCopySpec] = &[
     export_only("write_check_waves", "project_id = ?1"),
     export_only("branch_conflict_episodes", "project_id = ?1"),
     export_only("token_forecast_labels", "issue_id IN (SELECT id FROM issues WHERE project_id = ?1)"),
-    // Private lineage, naming the project directly.
+    // Naming the project directly.
     export_only("resource_notices", "project_id = ?1"),
     export_only("config_disables", "project_id = ?1"),
     export_only("execution_queue", "project_id = ?1"),
@@ -164,7 +163,7 @@ const EXPORT_ONLY: &[TableCopySpec] = &[
     export_only("ref_store_maintenance", "project_id = ?1"),
     export_only("ref_store_samples", "project_id = ?1"),
     export_only("route_firings", "project_id = ?1"),
-    // Private lineage, reached through shared ids.
+    // Reached through an owner's ids.
     owned("authorization_events", &[owner(OwnerSet::Runs, "run_id IN {ids}")]),
     owned("fact_log", &[direct("project_id = ?1"), owner(OwnerSet::Jobs, "actor_job_id IN {ids}")]),
     owned("fact_log_wakes", &[direct("project_id = ?1"), owner(OwnerSet::Jobs, "job_id IN {ids}")]),

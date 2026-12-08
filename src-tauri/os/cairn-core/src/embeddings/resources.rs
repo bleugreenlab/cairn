@@ -399,8 +399,8 @@ impl Walk {
 /// Every job-bound artifact version, read wholly from the covering index
 /// `idx_artifacts_embedding_scan` (named, so a plan that reads the wide table
 /// rows cannot return silently). `storage::migrations` pins this text's plan
-/// and bytecode on both lineages, and the `latest_artifacts_*` tests here pin
-/// it on the private one.
+/// and bytecode on a fresh and an upgraded database, and the
+/// `latest_artifacts_*` tests here pin it too.
 const ARTIFACT_VERSIONS_SQL: &str =
     "SELECT id, job_id, COALESCE(output_name, artifact_type), version, created_at, rowid
        FROM artifacts INDEXED BY idx_artifacts_embedding_scan
