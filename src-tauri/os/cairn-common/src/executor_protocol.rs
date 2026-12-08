@@ -7366,6 +7366,12 @@ pub struct LearnedResourceEstimate {
 /// from the same code against the same library; no frame, field or variant
 /// changes, and an older peer sees the same executor.
 ///
+/// cairn/8545 does not move the number. A managed repository's alternate to
+/// its fetched objects is written as an absolute path again, so a local clone
+/// of a build slot reaches them. The file is the executor's own on-disk
+/// state; no frame, field or variant changes, and an older peer sees the same
+/// checkouts.
+///
 /// cairn/8489 does not move the number. The blob server's LAN address
 /// enumeration moved into `cairn_common::net` unchanged so the served API
 /// can name the same address; no frame, field or variant changes, and an
