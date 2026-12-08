@@ -18121,7 +18121,9 @@ pub(crate) mod host_batch_tests {
         let task = {
             let orch = orch.clone();
             let control = control.clone();
-            tokio::spawn(async move { place_and_run_batch(&orch, placement, batch, control).await })
+            cairn_common::task::spawn(async move {
+                place_and_run_batch(&orch, placement, batch, control).await
+            })
         };
         let mut incarnation = "incarnation-1";
         let mut repository = None;
