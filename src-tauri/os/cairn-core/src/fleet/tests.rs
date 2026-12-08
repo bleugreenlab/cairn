@@ -2297,6 +2297,39 @@ fn a_placed_batch_hands_its_env_to_every_command_and_exempts_only_declared_check
 /// minimum rose to v186 every accepted executor honours the mode, so the batch
 /// asks for no peer feature and places on the oldest one; a batch whose
 /// feature an executor does predate still waits for it, saying why.
+/// A machine whose kernel cannot fence is never offered fenced work: a batch
+/// that names it, or cannot leave it, is refused at once with the reason, and
+/// the same work unfenced still places there.
+#[test]
+fn fenced_work_is_never_offered_to_a_machine_that_cannot_fence() {
+    let (id, mut entry) = fleet_entry("bgcar", "linux", 0, &[]);
+    Arc::make_mut(&mut entry.advertisement)
+        .capabilities
+        .fence_unavailable = Some("its kernel has no Landlock (ABI none)".into());
+    let connections = HashMap::from([(id.clone(), entry)]);
+
+    let mut fenced = targeted_request("linux");
+    fenced.fenced_spawn = true;
+    let refusal = place(&connections, &fenced).expect_err("refused at once, never offered");
+    assert!(
+        refusal.contains("can't run fenced batches: its kernel has no Landlock (ABI none)"),
+        "{refusal}"
+    );
+
+    let mut pinned = fenced.clone();
+    pinned.executor = None;
+    pinned.pinned_executor_id = Some(id.clone());
+    let refusal = place(&connections, &pinned).expect_err("a home that cannot fence refuses");
+    assert!(
+        refusal.contains("(bgcar) cannot take this batch")
+            && refusal.contains("can't run fenced batches: its kernel has no Landlock"),
+        "{refusal}"
+    );
+
+    let unfenced = targeted_request("linux");
+    assert!(place(&connections, &unfenced).unwrap().selected.is_some());
+}
+
 #[test]
 fn a_fenced_batch_with_a_declared_check_places_on_the_oldest_accepted_executor() {
     use cairn_common::executor_protocol::{
@@ -2344,6 +2377,9 @@ fn a_fenced_batch_with_a_declared_check_places_on_the_oldest_accepted_executor()
 
     let batch = serialize(ProcessSandboxMode::Confined);
     assert!(batch.items.iter().any(|item| item.sandbox_mode.is_some()));
+    // Its one item runs as the check cadences run it, so it needs no fence of
+    // the machine whatever the batch's mode says.
+    assert!(!batch.spawns_fenced());
     let mut fenced = targeted_request("linux");
     fenced.required_peer_features = batch.required_peer_features();
     assert!(fenced.required_peer_features.is_empty());
@@ -3056,6 +3092,7 @@ fn capabilities_with_cores(logical_cores: usize) -> ExecutorCapabilities {
         credential_floor_service_residents: false,
         resident_output_end: false,
         service_bounds: None,
+        fence_unavailable: None,
     }
 }
 
@@ -3189,6 +3226,7 @@ fn containment_capabilities(
         credential_floor_service_residents: false,
         resident_output_end: false,
         service_bounds: None,
+        fence_unavailable: None,
     }
 }
 
@@ -5037,6 +5075,7 @@ fn provenance_request() -> CellRequest {
         home_affinity: None,
         publication: None,
         required_peer_features: Vec::new(),
+        fenced_spawn: false,
     }
 }
 
@@ -6093,6 +6132,7 @@ async fn malformed_live_setup_config_prevents_executor_submission() {
         home_affinity: None,
         publication: None,
         required_peer_features: Vec::new(),
+        fenced_spawn: false,
     };
 
     let outcome = pool.submit_execution(&orch, request, None).await;
@@ -6173,6 +6213,7 @@ async fn a_request_waits_out_an_attaching_supervisor_within_its_horizon() {
         home_affinity: None,
         publication: None,
         required_peer_features: Vec::new(),
+        fenced_spawn: false,
     };
     let config = ExecutorConfig {
         project_id: "p".into(),
@@ -6827,6 +6868,7 @@ async fn absent_executor_fails_fast_with_typed_unavailable() {
         home_affinity: None,
         publication: None,
         required_peer_features: Vec::new(),
+        fenced_spawn: false,
     };
     let outcome = place_through_dispatcher(&pool, &request, None)
         .await
@@ -7291,6 +7333,7 @@ pub(super) fn fleet_entry_at(
                     credential_floor_service_residents: false,
                     resident_output_end: false,
                     service_bounds: None,
+                    fence_unavailable: None,
                 },
                 current_load: load,
                 observed_at_unix_ms,
@@ -11733,6 +11776,7 @@ fn forecast_scope<'a>(
         pipe_floor: PipeFloorWork::Process,
         publication: None,
         required_peer_features: &[],
+        fenced_spawn: false,
     }
 }
 
@@ -14584,6 +14628,7 @@ pub(super) fn targeted_request(os: &str) -> CellRequest {
         home_affinity: None,
         publication: None,
         required_peer_features: Vec::new(),
+        fenced_spawn: false,
     }
 }
 
@@ -19120,6 +19165,7 @@ async fn scratch_holder_acquisition_prefers_room_without_overriding_a_declared_s
                     ..Default::default()
                 }),
                 required_peer_features: Vec::new(),
+                fenced_spawn: false,
             };
             let expected = if full || declared {
                 "a-other"
@@ -19187,6 +19233,7 @@ async fn a_scratch_affinity_guess_never_pins_a_home() {
                 uncovered_ms: 60_000,
             }),
             required_peer_features: Vec::new(),
+            fenced_spawn: false,
         };
         let (placed, ()) = tokio::join!(
             orch.fleet
@@ -21365,6 +21412,7 @@ async fn a_thread_home_lands_off_platform_when_nothing_else_can_take_it() {
             home_affinity: Some(orch.fleet.thread_home_affinity(&request.holder)),
             scratch_sync: None,
             required_peer_features: Vec::new(),
+            fenced_spawn: false,
         };
         let (placed, ()) = tokio::join!(
             orch.fleet
@@ -21431,6 +21479,7 @@ async fn a_thread_home_prefers_the_runners_platform_over_a_fresh_machine() {
             home_affinity: Some(orch.fleet.thread_home_affinity(&request.holder)),
             scratch_sync: None,
             required_peer_features: Vec::new(),
+            fenced_spawn: false,
         };
         let (placed, ()) = tokio::join!(
             orch.fleet

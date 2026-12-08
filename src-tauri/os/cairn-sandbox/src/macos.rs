@@ -112,8 +112,10 @@ pub(crate) fn probe_nested_sandbox_write_under(outer: &Confinement) -> NestedSan
         let (program, args) = outer.wrap_argv(&inner_program, &inner_args);
         let mut command = Command::new(&program);
         command.args(&args).current_dir(&root).stdin(Stdio::null());
-        outer.install_pre_exec(&mut command);
-        match command.output() {
+        match outer
+            .install_pre_exec(&mut command)
+            .and_then(|()| command.output())
+        {
             Ok(output) if output.status.success() && probe.exists() => NestedSandboxWriteProbe {
                 available: true,
                 apply_refused: false,
@@ -1494,9 +1496,9 @@ mod tests {
             .env("TMPDIR", &policy.worktree)
             .envs(cairn_common::executor_paths::spawn_cache_env(&cache))
             .stdin(Stdio::null());
-        confinement.install_pre_exec(&mut command);
-        let output = command
-            .output()
+        let output = confinement
+            .install_pre_exec(&mut command)
+            .and_then(|()| command.output())
             .expect("UNMEASURED: fixture could not launch");
         eprintln!(
             "fixture exit={:?}\nstdout={}\nstderr={}",
@@ -1647,9 +1649,9 @@ print("Swift GPU output correct")
             );
             let mut command = Command::new(program);
             command.args(args).current_dir(&root).stdin(Stdio::null());
-            Confinement::Fenced(stand_in_policy.clone()).install_pre_exec(&mut command);
-            command
-                .output()
+            Confinement::Fenced(stand_in_policy.clone())
+                .install_pre_exec(&mut command)
+                .and_then(|()| command.output())
                 .expect("UNMEASURED: stand-in profile did not launch")
         };
         assert!(

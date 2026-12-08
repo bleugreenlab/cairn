@@ -2879,6 +2879,7 @@ impl Fleet {
             }
         };
         batch.node_scratch = node_scratch;
+        request.fenced_spawn = batch.spawns_fenced();
         request.required_peer_features = batch.required_peer_features();
         // An agent's batch is the one submission whose requester reads the
         // outcome as a statement about whether its commands ran, so it is the

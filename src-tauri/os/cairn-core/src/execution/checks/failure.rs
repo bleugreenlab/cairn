@@ -540,6 +540,7 @@ pub(super) fn transient_placement_refusal(
         | Reason::GithubCredentialMissing { .. }
         | Reason::PreparationRefused { .. }
         | Reason::BuildPrerequisitesMissing { .. }
+        | Reason::FenceUnavailable { .. }
         | Reason::AbsenceExpired { .. } => false,
     }
 }

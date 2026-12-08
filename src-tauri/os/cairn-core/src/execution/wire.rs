@@ -237,6 +237,7 @@ pub(crate) fn build_check_batch_wire(
         // A cadence check's items run in the batch's own mode and carry no
         // per-item override, so they need nothing an older executor lacks.
         required_peer_features: Vec::new(),
+        fenced_spawn: false,
     });
     let items = batch
         .items
@@ -335,6 +336,7 @@ pub(crate) fn build_review_check_request(input: ReviewCheckWireInput) -> CellReq
         home_affinity: None,
         publication: None,
         required_peer_features: Vec::new(),
+        fenced_spawn: false,
     })
 }
 

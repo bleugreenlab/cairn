@@ -3594,6 +3594,7 @@ pub mod slot_publication_testing {
             home_affinity: None,
             publication: None,
             required_peer_features: Vec::new(),
+            fenced_spawn: false,
         };
         let target = RunnerPublicationTarget {
             project_id: "project".into(),
@@ -7894,6 +7895,15 @@ async fn prepare_and_run_batch(
             if page_call {
                 payload.executor = Some(page_call_selector(&resolved));
             }
+            // Whether the job's work spawns fenced, for the home acquired for
+            // it: the agent's fence dial, as dispatch reads it for the batch.
+            // Dispatch restamps the batch's own request from its items.
+            let fenced_spawn = page_call
+                || matches!(
+                    crate::mcp::handlers::fence::resolve_run_fence(orch, request).await,
+                    crate::mcp::handlers::fence::RunFenceResolution::Resolved(_, fence)
+                        if crate::services::sandbox::sandbox_applies(fence)
+                );
             let mut template = CellRequest {
                 // Minted when the call arrived, so the call's durable record
                 // and its cancellation name the request before placement.
@@ -7994,6 +8004,7 @@ async fn prepare_and_run_batch(
                 publication: None,
                 // Dispatch sets what the batch's items ask of their executor.
                 required_peer_features: Vec::new(),
+                fenced_spawn,
             };
             // Where the scratch is warm is placement affinity: each candidate
             // is priced by how long bringing it current there would take.
@@ -10286,6 +10297,7 @@ async fn place_and_run_attempts(
                     placement.home_selector.as_ref(),
                     placement.template.scratch_sync.clone(),
                     &placement.template.required_peer_features,
+                    placement.template.fenced_spawn,
                 ))
                 .await
             {
@@ -14672,6 +14684,7 @@ pub mod testing {
             home_affinity: None,
             publication: None,
             required_peer_features: Vec::new(),
+            fenced_spawn: false,
         }
     }
 

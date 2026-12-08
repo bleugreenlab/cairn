@@ -11054,6 +11054,20 @@ pub struct LearnedResourceEstimate {
 /// did: the executor's own `fits` decides the offer, so without it no attached
 /// machine would admit the acquisition.
 /// Older executors: gated by [`PeerFeature::ResidencyBesideAlone`].
+///
+/// cairn/8563 does not move the number. [`ExecutorCapabilities`] gains a
+/// defaulted `fence_unavailable`, why a machine cannot apply a fence profile
+/// (a Linux kernel without Landlock at the write floor), and placement stops
+/// offering such a machine work that spawns fenced, refusing it with the
+/// runner-only [`PlacementRejectionReason::FenceUnavailable`] (no executor
+/// decodes a placement rejection) on the runner-only
+/// [`CellRequest::fenced_spawn`], which is never serialized. The executor
+/// also refuses a fenced spawn in its own process with the sandbox's reason
+/// instead of an errno; the refusal travels in the existing spawn-error
+/// text. What a runner gets wrong talking to an older executor: nothing new;
+/// that executor omits the field, is read as able to fence, and is offered
+/// fenced work as before, which it refuses at spawn as before. An older
+/// runner ignores the field.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 196;
 
 /// The version `build.rs` derived from the paragraphs above
@@ -12995,6 +13009,18 @@ pub struct ExecutorCapabilities {
     /// whose only bound is its admission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_bounds: Option<ServiceBounds>,
+    /// Why this machine cannot apply a fence profile to a spawn
+    /// (`cairn_sandbox::fence_unavailable`): on Linux, a kernel without
+    /// Landlock at the write floor. Read once at attach, since a kernel's
+    /// Landlock support is fixed at boot. Placement offers such a machine no
+    /// work that spawns fenced ([`PlacementRejectionReason::FenceUnavailable`]);
+    /// work its fence dial leaves unfenced stays placeable.
+    ///
+    /// Absent when the machine can fence, and from an executor that predates
+    /// the field, which placement reads as able: such an executor still
+    /// refuses a fenced spawn at the spawn seam, fail-closed, as it always did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fence_unavailable: Option<String>,
 }
 
 /// What the executor's GitHub credential probe measured: whether git, run as
@@ -14302,6 +14328,13 @@ pub struct CellRequest {
     /// reason as [`Self::scratch_sync`].
     #[serde(skip)]
     pub required_peer_features: Vec<PeerFeature>,
+    /// Whether this work spawns under a fence profile, stamped from the work
+    /// itself (a process batch's [`ProcessBatch::spawns_fenced`]). Placement
+    /// does not offer it to a machine that cannot fence
+    /// ([`ExecutorCapabilities::fence_unavailable`]). Runner-side only for the
+    /// same reason as [`Self::scratch_sync`].
+    #[serde(skip)]
+    pub fenced_spawn: bool,
 }
 
 /// What placement must know about a publication leg (cairn/7074): it is one,
@@ -28333,6 +28366,12 @@ pub enum PlacementRejectionReason {
         script: String,
         detail: String,
     },
+    /// This work spawns under a fence profile and the machine reported that
+    /// it cannot apply one ([`ExecutorCapabilities::fence_unavailable`]),
+    /// with its reason. A fact about the machine's kernel, so it binds a pin
+    /// and an explicit name too: offered, the work would only fail at spawn.
+    /// Only a re-attach that changes the report lifts it.
+    FenceUnavailable { reason: String },
 }
 
 /// How long ago an instant was, coarse enough to read at a glance.
@@ -28610,6 +28649,9 @@ impl PlacementRejectionReason {
             } => format!(
                 "Rust work for {project_id} (a rust selector or setup, a cargo build, test or lint, or an agent's execution environment, whose shells build it) needs the build prerequisites in {script}; this machine reads MISSING as of its last attach: {}",
                 detail.trim()
+            ),
+            Self::FenceUnavailable { reason } => format!(
+                "can't run fenced batches: {reason}; it takes only work its fence dial leaves unfenced"
             ),
         }
     }
@@ -29398,6 +29440,21 @@ impl ProcessBatch {
             features.push(PeerFeature::PreviewSandbox);
         }
         features
+    }
+
+    /// Whether any item of this batch spawns under a fence profile, read from
+    /// the mode each item actually runs in (its own, else the batch's).
+    /// Placement offers such a batch only to a machine that can fence
+    /// ([`ExecutorCapabilities::fence_unavailable`]).
+    pub fn spawns_fenced(&self) -> bool {
+        if self.items.is_empty() {
+            return self.sandbox_mode.applies_fence();
+        }
+        self.items.iter().any(|item| {
+            item.sandbox_mode
+                .unwrap_or(self.sandbox_mode)
+                .applies_fence()
+        })
     }
 }
 
@@ -33873,6 +33930,7 @@ mod tests {
             home_affinity: None,
             publication: None,
             required_peer_features: Vec::new(),
+            fenced_spawn: false,
         }
     }
 
@@ -33941,6 +33999,7 @@ mod tests {
                 credential_floor_service_residents: false,
                 resident_output_end: false,
                 service_bounds: None,
+                fence_unavailable: None,
             },
             current_load: 1,
             observed_at_unix_ms: 4,

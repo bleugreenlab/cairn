@@ -127,7 +127,7 @@ fn fenced<const N: usize>(
         None
     };
     if let Some(policy) = policy {
-        crate::install_pre_exec(&mut command, policy);
+        crate::install_pre_exec(&mut command, policy).expect("install the fence");
     }
     let report = report_write.as_raw_fd();
     // SAFETY: the attempt makes only async-signal-safe calls.
@@ -153,7 +153,7 @@ fn fenced_server(policy: &SandboxPolicy, at: &Path) -> Child {
     let address = pathname(at);
     let mut command = Command::new("sleep");
     command.arg("30").stdin(Stdio::null());
-    crate::install_pre_exec(&mut command, policy);
+    crate::install_pre_exec(&mut command, policy).expect("install the fence");
     // SAFETY: async-signal-safe socket calls on captured stack data. The
     // listener is deliberately not close-on-exec, so it outlives the exec.
     unsafe {
@@ -260,7 +260,7 @@ fn another_process_environment_is_refused_but_a_descendant_is_readable() {
     );
     let mut command = Command::new("/bin/sh");
     command.args(["-c", &script]).stdin(Stdio::null());
-    crate::install_pre_exec(&mut command, &job.policy());
+    crate::install_pre_exec(&mut command, &job.policy()).expect("install the fence");
     let output = command.output().unwrap();
     let _ = sibling.kill();
     let _ = sibling.wait();

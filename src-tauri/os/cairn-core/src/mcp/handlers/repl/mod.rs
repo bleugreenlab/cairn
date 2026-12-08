@@ -911,6 +911,7 @@ pub async fn spawn_session(
                 selector,
                 None,
                 &[],
+                false,
             )
             .await
             .map_err(|refusal| {

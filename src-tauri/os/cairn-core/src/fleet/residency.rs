@@ -244,6 +244,7 @@ pub(crate) async fn acquire_job_residency(
     selector: Option<&ExecutorSelector>,
     scratch_sync: Option<ScratchSyncEstimate>,
     required_peer_features: &[PeerFeature],
+    fenced_spawn: bool,
 ) -> Result<ResidencyFence, PlacementRefusal> {
     let mut request = job_residency_request(
         db,
@@ -257,6 +258,7 @@ pub(crate) async fn acquire_job_residency(
     request.executor = selector.cloned();
     let mut prices = job_home_prices(orch, db, &request.holder, job_id, scratch_sync).await;
     prices.required_peer_features = required_peer_features.to_vec();
+    prices.fenced_spawn = fenced_spawn;
     let fence = acquire_with_logging(orch, request, true, prices).await?;
     let _ = renew(orch, &fence).await;
     Ok(fence)
@@ -278,6 +280,7 @@ async fn job_home_prices(
         home_affinity,
         scratch_sync,
         required_peer_features: Vec::new(),
+        fenced_spawn: false,
     }
 }
 
@@ -1185,6 +1188,7 @@ mod resident_callback_tests {
                         credential_floor_service_residents: false,
                         resident_output_end: false,
                         service_bounds: None,
+                        fence_unavailable: None,
                     },
                     current_load: 0,
                     observed_at_unix_ms: chrono::Utc::now().timestamp_millis() as u64,

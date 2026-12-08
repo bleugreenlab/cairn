@@ -110,6 +110,7 @@ fn request_delta(
         home_affinity: None,
         publication: None,
         required_peer_features: Vec::new(),
+        fenced_spawn: false,
     };
     let delta = crate::fleet::MutationDelta {
         base_commit: base.to_string(),

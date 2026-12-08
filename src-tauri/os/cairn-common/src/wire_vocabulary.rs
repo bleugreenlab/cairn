@@ -74,6 +74,22 @@ pub enum ProcessSandboxMode {
     Preview,
 }
 
+impl ProcessSandboxMode {
+    /// Whether a process spawned in this mode runs under a fence profile (a
+    /// `cairn_sandbox::SandboxPolicy`), which a machine must be able to apply:
+    /// on Linux, a kernel with Landlock at the write floor. The other modes
+    /// apply at most the operator credential boundary, which needs no fence.
+    pub const fn applies_fence(self) -> bool {
+        match self {
+            Self::Confined | Self::ReadOnlyCheckout | Self::PageCall | Self::Preview => true,
+            Self::Unconfined
+            | Self::CredentialFloor
+            | Self::BranchCode
+            | Self::OperatorUnsandboxed => false,
+        }
+    }
+}
+
 /// Which way a Seatbelt profile refused a command, recognised from what the
 /// command printed. Each is a refusal no fence answer lifts: the tool refuses
 /// inside any profile at all.

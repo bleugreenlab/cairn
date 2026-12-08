@@ -607,6 +607,7 @@ fn advertisement(scratch_id: &str) -> ExecutorAdvertisement {
             credential_floor_service_residents: false,
             resident_output_end: false,
             service_bounds: None,
+            fence_unavailable: None,
         },
         current_load: 0,
         observed_at_unix_ms: 0,

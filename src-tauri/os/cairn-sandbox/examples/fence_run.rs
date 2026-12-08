@@ -53,8 +53,9 @@ fn main() -> ExitCode {
     } else {
         None
     };
-    cairn_sandbox::install_pre_exec(&mut child, &policy);
-    let status = child.status().expect("spawn the fenced command");
+    let status = cairn_sandbox::install_pre_exec(&mut child, &policy)
+        .and_then(|()| child.status())
+        .expect("spawn the fenced command");
     ExitCode::from(status.code().unwrap_or(1).clamp(0, 255) as u8)
 }
 

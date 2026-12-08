@@ -5930,6 +5930,7 @@ mod tests {
             credential_floor_service_residents: false,
             resident_output_end: false,
             service_bounds: None,
+            fence_unavailable: None,
         }
     }
 

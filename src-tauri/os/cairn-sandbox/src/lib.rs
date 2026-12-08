@@ -796,6 +796,66 @@ pub fn is_available() -> bool {
     }
 }
 
+/// Why this host cannot apply a fence profile to a spawn, or `None` when it
+/// can.
+///
+/// Linux: the running kernel must offer Landlock at the write floor (ABI 2);
+/// the answer is read once per process, since a kernel's Landlock support is
+/// fixed at boot. macOS always can (`sandbox-exec`). Other platforms answer
+/// `None`: Windows confines a fenced batch on its own path, not through this
+/// crate's policy, and is not judged here.
+///
+/// An executor advertises this so placement never offers it fenced work, and
+/// [`install_pre_exec`] refuses a fenced spawn with it in the parent, where
+/// the words survive. A refusal raised inside a `pre_exec` hook reaches the
+/// parent only as an errno (EINVAL when the error carries none), which is how
+/// a machine with no Landlock reported every fenced spawn as
+/// `Invalid argument (os error 22)`.
+pub fn fence_unavailable() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::fence_unavailable()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Why a Linux kernel at Landlock `abi` (`None`: not implemented or not
+/// enabled) cannot apply the fence's write floor, or `None` when it can.
+/// `floor_ruleset_created` is whether a write-floor ruleset could actually be
+/// created there, which a kernel reporting a sufficient ABI can still refuse.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn landlock_floor_shortfall(
+    abi: Option<i32>,
+    floor_ruleset_created: bool,
+) -> Option<String> {
+    const FLOOR: i32 = 2;
+    match abi {
+        None => Some(
+            "its kernel has no Landlock (ABI none): Landlock is not built into this kernel or not enabled in its lsm= list"
+                .to_string(),
+        ),
+        Some(abi) if abi < FLOOR => Some(format!(
+            "its kernel's Landlock is ABI {abi}, below the ABI {FLOOR} write floor every fenced spawn requires"
+        )),
+        Some(abi) if !floor_ruleset_created => Some(format!(
+            "its kernel reports Landlock ABI {abi} but refused to create the ABI {FLOOR} write-floor ruleset"
+        )),
+        Some(_) => None,
+    }
+}
+
+/// The error a fenced spawn is refused with on a host that cannot fence, for
+/// [`fence_unavailable`]'s reason.
+pub fn fence_unavailable_error(reason: &str) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!("this machine can't run fenced processes: {reason}"),
+    )
+}
+
 /// Rewrite a spawn's `(program, args)` to apply the sandbox.
 ///
 /// On macOS this returns the `sandbox-exec`-wrapped invocation. On Linux and
@@ -816,14 +876,23 @@ pub fn wrap_argv(program: &str, args: &[String], policy: &SandboxPolicy) -> (Str
 /// Install the sandbox on a `std::process::Command` for platforms that confine
 /// in-process (Linux landlock via `pre_exec`). No-op on macOS (argv-wrapped)
 /// and unsupported platforms.
-pub fn install_pre_exec(cmd: &mut std::process::Command, policy: &SandboxPolicy) {
+///
+/// An `Err` is a refusal to spawn under `policy` at all, stated in the parent
+/// so its reason reaches the caller: the host cannot fence
+/// ([`fence_unavailable`]), or the policy asks for a boundary this platform's
+/// mechanism cannot enforce. The command must not be spawned after one.
+pub fn install_pre_exec(
+    cmd: &mut std::process::Command,
+    policy: &SandboxPolicy,
+) -> std::io::Result<()> {
     #[cfg(target_os = "linux")]
     {
-        linux::install_pre_exec(cmd, policy);
+        linux::install_pre_exec(cmd, policy)
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (cmd, policy);
+        Ok(())
     }
 }
 
@@ -1524,6 +1593,32 @@ pub fn glob_to_regex(glob: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every kernel that cannot apply the write floor gets a reason naming
+    /// Landlock and what it lacks, and the spawn refusal carries it verbatim.
+    #[test]
+    fn a_kernel_that_cannot_fence_is_refused_with_a_reason_naming_landlock() {
+        assert_eq!(landlock_floor_shortfall(Some(2), true), None);
+        assert_eq!(landlock_floor_shortfall(Some(9), true), None);
+        for (abi, created, says) in [
+            (None, false, "has no Landlock (ABI none)"),
+            (
+                Some(1),
+                true,
+                "Landlock is ABI 1, below the ABI 2 write floor",
+            ),
+            (Some(6), false, "reports Landlock ABI 6 but refused"),
+        ] {
+            let reason = landlock_floor_shortfall(abi, created).expect("cannot fence");
+            assert!(reason.contains(says), "{reason}");
+            let refused = fence_unavailable_error(&reason).to_string();
+            assert!(
+                refused.starts_with("this machine can't run fenced processes: its kernel"),
+                "{refused}"
+            );
+            assert!(refused.contains(says), "{refused}");
+        }
+    }
 
     /// The sudoers rule the Mac setup script installs and the runner-isolation
     /// gate allows, as committed. Read at compile time, so the public mirror

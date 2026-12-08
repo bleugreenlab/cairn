@@ -8602,7 +8602,9 @@ fn render_containment(
         containment.boot_generation,
         platform
     );
-    if capabilities.os.eq_ignore_ascii_case("linux") {
+    if let Some(reason) = capabilities.fence_unavailable.as_deref() {
+        out.push_str(&no_fence_summary(reason));
+    } else if capabilities.os.eq_ignore_ascii_case("linux") {
         out.push_str(&linux_fence_summary(containment));
     }
     if containment.observations.is_empty() {
@@ -8791,6 +8793,14 @@ fn render_macos_fence(
         }
     };
     format!("- Fence: {denials}; {recovery}{watchers}\n")
+}
+
+/// The Fence line of a machine that reported it cannot apply a fence profile
+/// at all: it confines nothing, and placement offers it only unfenced work.
+fn no_fence_summary(reason: &str) -> String {
+    format!(
+        "- Fence: none; this machine can't run fenced batches ({reason}), so placement offers it only work its fence dial leaves unfenced\n"
+    )
 }
 
 /// What a fenced Linux batch on this machine is actually kept from, in one
@@ -10285,6 +10295,41 @@ pub(crate) mod tests {
             unmeasured.contains("host sockets unmeasured (no probe)"),
             "{unmeasured}"
         );
+    }
+
+    /// A Linux machine whose kernel has no Landlock reports that it cannot
+    /// fence, and its page says it has no fence rather than claiming writes,
+    /// whatever its (unmeasurable) socket edge reads.
+    #[test]
+    fn a_machine_that_cannot_fence_is_not_described_as_fencing_writes() {
+        use cairn_common::executor_protocol::{
+            ContainmentObservations, EdgeDisposition, EdgeId, EdgeObservation,
+        };
+        let mut executor = inspection("bgcar", false);
+        let capabilities = &mut executor.health.advertisement.capabilities;
+        assert_eq!(capabilities.os, "linux");
+        capabilities.containment = Some(ContainmentObservations {
+            executor_build_id: "build".into(),
+            boot_generation: "boot".into(),
+            platform: None,
+            current_fingerprints: Vec::new(),
+            observations: vec![EdgeObservation {
+                edge: EdgeId::BatchSpawnHostSocketConfined,
+                disposition: EdgeDisposition::Unmeasured {
+                    reason: "spawn the host-socket probe: this machine can't run fenced processes: its kernel has no Landlock (ABI none)".into(),
+                },
+                observed_at_unix_ms: 0,
+            }],
+        });
+        capabilities.fence_unavailable = Some("its kernel has no Landlock (ABI none)".into());
+        let rendered = render_executor(&executor);
+        assert!(
+            rendered.contains(
+                "- Fence: none; this machine can't run fenced batches (its kernel has no Landlock (ABI none))"
+            ),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("- Fence: writes"), "{rendered}");
     }
 
     /// A refusal whose inputs moved under it is marked stale on the page and

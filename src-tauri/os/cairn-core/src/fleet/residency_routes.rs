@@ -201,6 +201,11 @@ pub(crate) struct HomePrices {
     /// could not run. An existing home is never moved for it. Empty for a terminal, a REPL, or a
     /// service, which an older executor still serves.
     pub(crate) required_peer_features: Vec<cairn_common::executor_protocol::PeerFeature>,
+    /// [`CellRequest::fenced_spawn`] of the work the home is acquired for: an
+    /// agent batch whose fence dial applies a sandbox, so a fresh home is never
+    /// placed on a machine that cannot fence, where every such batch after it
+    /// would be refused. An existing home is never moved for it.
+    pub(crate) fenced_spawn: bool,
 }
 
 impl HomePrices {
@@ -208,6 +213,7 @@ impl HomePrices {
     pub(super) fn placement(&self, acquisition: &ResidencyAcquireRequest) -> CellRequest {
         let mut request = residency_placement_request(acquisition);
         request.required_peer_features = self.required_peer_features.clone();
+        request.fenced_spawn = self.fenced_spawn;
         request
     }
 }
@@ -3823,6 +3829,7 @@ pub(super) fn residency_placement_request(acquisition: &ResidencyAcquireRequest)
         home_affinity: None,
         publication: None,
         required_peer_features: Vec::new(),
+        fenced_spawn: false,
     }
 }
 

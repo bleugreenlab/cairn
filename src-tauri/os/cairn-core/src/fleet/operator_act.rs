@@ -35,6 +35,7 @@ fn operator_act_request(act: &OperatorAct) -> CellRequest {
         publication: None,
         // Set from the batch by `operator_act_submission`.
         required_peer_features: Vec::new(),
+        fenced_spawn: false,
         command_class: CellCommandClass::classify(&frozen.command),
         placement_work_class: PlacementWorkClass::AgentSessions,
         command: frozen.command.clone(),

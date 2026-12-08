@@ -1453,6 +1453,31 @@ pub(crate) struct PlacementScope<'a> {
     /// ([`CellRequest::required_peer_features`]); an older executor that
     /// lacks one is waited out rather than offered the work.
     pub(crate) required_peer_features: &'a [PeerFeature],
+    /// Whether the work spawns under a fence profile
+    /// ([`CellRequest::fenced_spawn`]); a machine that reported it cannot
+    /// fence is never offered it.
+    pub(crate) fenced_spawn: bool,
+}
+
+/// Why this machine cannot take fenced work, or `None`: the work spawns
+/// under a fence profile and the machine reported it cannot apply one. A fact
+/// about the machine's kernel, so it binds a pin and an explicit name alike:
+/// offered, the work could only fail at spawn.
+pub(super) fn fence_rejection(
+    entry: &ExecutorConnectionState,
+    scope: PlacementScope<'_>,
+) -> Option<PlacementRejectionReason> {
+    if !scope.fenced_spawn {
+        return None;
+    }
+    entry
+        .advertisement
+        .capabilities
+        .fence_unavailable
+        .as_ref()
+        .map(|reason| PlacementRejectionReason::FenceUnavailable {
+            reason: reason.clone(),
+        })
 }
 
 /// Why an executor older than this runner cannot take this work, or `None`:
@@ -1534,6 +1559,7 @@ impl<'a> PlacementScope<'a> {
             pipe_floor: pipe_floor_work(request),
             publication: request.publication,
             required_peer_features: &request.required_peer_features,
+            fenced_spawn: request.fenced_spawn,
         }
     }
 
@@ -1693,6 +1719,11 @@ pub(super) fn candidate_rejection(
                 .map(|selector| selector.describe())
                 .unwrap_or_default(),
         })
+    } else if let Some(reason) = fence_rejection(entry, scope) {
+        // Beside the selector: a machine that cannot fence can never run this
+        // work, so reporting a drain or an update hold would make it a machine
+        // to wait for, and a name or a pin would only see it fail at spawn.
+        Some(reason)
     } else if !scope.verdict_platforms.is_empty()
         && !scope
             .verdict_platforms
@@ -2045,6 +2076,9 @@ fn immobile_home_refusal(request: &CellRequest, home: &PlacementRejection) -> Op
         )),
         PlacementRejectionReason::GithubCredentialMissing { .. } => Some(format!(
             "this request cannot leave {name}, and {name} {reason}. Nothing was run. Read cairn://executors/{name} for its credentials."
+        )),
+        PlacementRejectionReason::FenceUnavailable { .. } => Some(format!(
+            "this request cannot leave {name}, and {name} {reason}. Nothing was run. Read cairn://executors/{name} for its fence."
         )),
         // Only an operator ends this drain, and only a new link a closed or
         // expired one; neither is a wait with an end.
@@ -2524,6 +2558,7 @@ pub(super) fn placement_rejection_signature(reason: &PlacementRejectionReason) -
         PlacementRejectionReason::BuildPrerequisitesMissing { .. } => "buildPrerequisitesMissing",
         PlacementRejectionReason::GithubCredentialMissing { .. } => "githubCredentialMissing",
         PlacementRejectionReason::NotPublishEligible { .. } => "notPublishEligible",
+        PlacementRejectionReason::FenceUnavailable { .. } => "fenceUnavailable",
     };
     kind.to_string()
 }
@@ -2552,7 +2587,8 @@ pub(super) fn placement_rejection_log_level(rejection: &PlacementRejection) -> l
         | PlacementRejectionReason::PreparationRefused { .. }
         | PlacementRejectionReason::BuildPrerequisitesMissing { .. }
         | PlacementRejectionReason::GithubCredentialMissing { .. }
-        | PlacementRejectionReason::NotPublishEligible { .. } => log::Level::Info,
+        | PlacementRejectionReason::NotPublishEligible { .. }
+        | PlacementRejectionReason::FenceUnavailable { .. } => log::Level::Info,
         _ => log::Level::Warn,
     }
 }

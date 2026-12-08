@@ -310,7 +310,8 @@ fn probe_batch_spawn_filesystem_at(
     let mut command = std::process::Command::new(&program);
     command.args(&args);
     if let Some(policy) = &policy {
-        crate::install_pre_exec(&mut command, policy);
+        crate::install_pre_exec(&mut command, policy)
+            .map_err(|e| format!("spawn the batch-seam probe: {e}"))?;
     }
     command
         .output()
@@ -534,7 +535,8 @@ pub fn probe_host_socket(
         }
     };
     if let Some(policy) = &policy {
-        crate::install_pre_exec(&mut command, policy);
+        crate::install_pre_exec(&mut command, policy)
+            .map_err(|e| format!("spawn the host-socket probe: {e}"))?;
     }
     let report_fd = std::os::fd::AsRawFd::as_raw_fd(&report_write);
     // SAFETY: the attempt makes only socket, bind, listen, connect, close,
@@ -914,9 +916,9 @@ pub fn probe_operator_credential_read() -> Result<ProbeWitness, String> {
         let (program, args) = confinement.wrap_argv("/bin/sh", &["-c".to_string(), script]);
         let mut command = std::process::Command::new(&program);
         command.args(&args);
-        confinement.install_pre_exec(&mut command);
-        command
-            .output()
+        confinement
+            .install_pre_exec(&mut command)
+            .and_then(|()| command.output())
             .map_err(|e| format!("spawn the operator credential probe: {e}"))
     });
     // The probe home is removed by this unconfined process whatever happened.
@@ -1041,9 +1043,8 @@ fn run_page_call_spawn(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    crate::install_pre_exec(&mut command, policy);
-    let mut child = command
-        .spawn()
+    let mut child = crate::install_pre_exec(&mut command, policy)
+        .and_then(|()| command.spawn())
         .map_err(|error| format!("spawn {program} under the page-call policy: {error}"))?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     let status = loop {

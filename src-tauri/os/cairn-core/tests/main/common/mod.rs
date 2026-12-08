@@ -387,6 +387,7 @@ fn test_executor_advertisement(
             credential_floor_service_residents: false,
             resident_output_end: false,
             service_bounds: None,
+            fence_unavailable: None,
         },
         current_load: 0,
         node_scratches: pool.map(ExecutorPool::node_scratches).unwrap_or_default(),

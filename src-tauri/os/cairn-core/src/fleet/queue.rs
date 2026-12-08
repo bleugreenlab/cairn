@@ -2408,6 +2408,7 @@ impl super::Fleet {
             home_affinity: None,
             publication: None,
             required_peer_features: Vec::new(),
+            fenced_spawn: false,
         };
         let (entry_id, receiver) = self
             .queue
@@ -2487,6 +2488,7 @@ impl super::Fleet {
                         home_affinity: None,
                         publication: None,
                         required_peer_features: Vec::new(),
+                        fenced_spawn: false,
                     },
                     admission_kind: super::CellAdmissionKind::Command,
                     interactive: true,
@@ -2906,6 +2908,7 @@ pub(super) mod tests {
             home_affinity: None,
             publication: None,
             required_peer_features: Vec::new(),
+            fenced_spawn: false,
         }
     }
 

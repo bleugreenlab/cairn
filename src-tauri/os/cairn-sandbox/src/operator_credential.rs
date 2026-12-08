@@ -740,10 +740,12 @@ impl Confinement {
         }
     }
 
-    /// Install the in-process half of this confinement (Linux landlock).
-    pub fn install_pre_exec(&self, command: &mut std::process::Command) {
-        if let Self::Fenced(policy) = self {
-            crate::install_pre_exec(command, policy);
+    /// Install the in-process half of this confinement (Linux landlock). An
+    /// `Err` refuses the spawn with its reason ([`crate::install_pre_exec`]).
+    pub fn install_pre_exec(&self, command: &mut std::process::Command) -> std::io::Result<()> {
+        match self {
+            Self::Fenced(policy) => crate::install_pre_exec(command, policy),
+            Self::Unconfined | Self::CredentialFloor => Ok(()),
         }
     }
 }
