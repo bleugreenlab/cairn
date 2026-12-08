@@ -10,9 +10,13 @@
 //! cannot, so [`EXPORT_ONLY`] names the project-owned tables the sweep does not
 //! need, [`CHANNEL_KEY_ADDRESSED`] and [`EXPORT_KEYED`] the ones addressed by
 //! project key, and [`EXPORT_EXCLUDED`] what is deliberately left out and why.
-//! The `export_plan_covers_every_project_owned_table` test derives the
-//! project-owned set from both lineages' schemas, so a migration that adds a
-//! project-owned table fails it rather than silently shrinking the export.
+//! The `export_plan_covers_every_project_owned_table` test (a cairn-core unit
+//! test in this file, run by the default nextest profile) derives the
+//! project-owned set from the migrated schema: every table with an owner-id
+//! column, and every table a foreign-key chain ties to `projects` or to such a
+//! table. A migration that adds a project-owned table fails it until the table
+//! is planned here or excluded with a reason, rather than silently shrinking
+//! the export.
 //!
 //! # Consistency against a live project
 //!
@@ -144,6 +148,10 @@ const EXPORT_ONLY: &[TableCopySpec] = &[
     export_only("pr_resolution_attributions", "merge_request_id IN (SELECT id FROM merge_requests WHERE project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1) OR job_id IN (SELECT id FROM jobs WHERE project_id = ?1))"),
     export_only("tool_analytics_hourly", "project_id = ?1 OR run_id IN (SELECT id FROM runs WHERE project_id = ?1)"),
     export_only("run_activity_minutes", "run_id IN (SELECT id FROM runs WHERE project_id = ?1)"),
+    export_only("run_batch_requests", "project_id = ?1"),
+    export_only("write_check_waves", "project_id = ?1"),
+    export_only("branch_conflict_episodes", "project_id = ?1"),
+    export_only("token_forecast_labels", "issue_id IN (SELECT id FROM issues WHERE project_id = ?1)"),
     // Private lineage, naming the project directly.
     export_only("resource_notices", "project_id = ?1"),
     export_only("config_disables", "project_id = ?1"),
@@ -275,6 +283,50 @@ const EXPORT_EXCLUDED: &[(&str, &str)] = &[
         "search_outbox",
         "the search indexer's work queue: each row is (source_table, source_id, op, status), no content, naming a row exported in its own table; selecting it costs hours, because source_id is unindexed and checked against every event id the project has",
     ),
+    (
+        "pr_conflict_probes",
+        "a cache of conflict-probe results keyed by source and base heads, recomputed on demand",
+    ),
+    (
+        "branch_conflict_clock",
+        "this runner's per-branch sequencing counter for conflict delivery: coordination state, not history",
+    ),
+    (
+        "branch_regenerations",
+        "names this runner's jj store path and install group and carries its own dispatch state; a destination regenerates against its own store",
+    ),
+    (
+        "inference_runs",
+        "a run of this install's inference machines and deployments, which an export does not carry",
+    ),
+    (
+        "inference_verifications",
+        "its run_id names an inference_runs row, not a Cairn run; the row records this install's inference hardware",
+    ),
+    (
+        "machine_service_launches",
+        "this runner's own record of which program ran on which of its machines, never synced",
+    ),
+    (
+        "operator_notifications",
+        "this install's notification-center projection of open causes, displayed by joins at read; a destination's operator gets their own",
+    ),
+    (
+        "pipe_floor_releases",
+        "this host's fresh-pipe floor experiment; its parent engagement describes install hardware and is not exported",
+    ),
+    (
+        "publications",
+        "this install's own record of what it built and where, never synced",
+    ),
+    (
+        "publication_legs",
+        "the per-target legs of an install-local publication, never synced",
+    ),
+    (
+        "token_forecast_spend",
+        "this install's daily spend-cap ledger for backfill model calls",
+    ),
 ];
 
 /// Where a planned table's rows are selected from and how.
@@ -322,6 +374,9 @@ fn export_plan() -> Result<Vec<PlannedTable>, DbError> {
         }
     }
     for (table, predicates) in keyed {
+        if excluded(table) {
+            continue;
+        }
         plan.push(PlannedTable {
             table,
             selection: Selection::Keyed(predicates),
@@ -1636,6 +1691,7 @@ impl EventWriter {
 
 #[cfg(all(test, feature = "test-utils"))]
 mod tests {
+    use std::collections::{BTreeSet, HashSet};
 
     use super::*;
 
@@ -2042,6 +2098,204 @@ mod tests {
         let issues = read_jsonl(&out.path().join("issues.jsonl"));
         assert_eq!(issues.len(), 1);
         assert_eq!(issues[0]["id"], "issue-delete");
+    }
+
+    /// Columns that name an owner by id. A table carrying one is project-owned
+    /// whether or not a foreign key says so: the admission and launch ledgers
+    /// key on job and run ids with no constraint at all.
+    const OWNER_COLUMNS: &[&str] = &[
+        "project_id",
+        "project_key",
+        "issue_id",
+        "thread_id",
+        "execution_id",
+        "job_id",
+        "run_id",
+        "session_id",
+    ];
+
+    async fn names(db: &LocalDb, sql: String) -> Vec<String> {
+        db.query_all(sql, (), |row| row.text(0)).await.unwrap()
+    }
+
+    async fn schema_tables(db: &LocalDb) -> Vec<String> {
+        names(
+            db,
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' \
+             AND name NOT LIKE '__turso%'"
+                .to_string(),
+        )
+        .await
+    }
+
+    /// Every table in `db` that names an owner by an owner-id column, or that a
+    /// foreign-key chain ties to `projects` or to such a table: a child of a
+    /// project-owned row is the project's too.
+    async fn project_owned_tables(db: &LocalDb) -> BTreeSet<String> {
+        let tables = schema_tables(db).await;
+        let mut edges = Vec::new();
+        let mut owned = BTreeSet::new();
+        for table in &tables {
+            for parent in names(
+                db,
+                format!("SELECT \"table\" FROM pragma_foreign_key_list('{table}')"),
+            )
+            .await
+            {
+                edges.push((table.clone(), parent));
+            }
+            let columns = names(db, format!("SELECT name FROM pragma_table_info('{table}')")).await;
+            if columns
+                .iter()
+                .any(|column| OWNER_COLUMNS.contains(&column.as_str()))
+            {
+                owned.insert(table.clone());
+            }
+        }
+        let mut reachable = owned.clone();
+        reachable.insert("projects".to_string());
+        loop {
+            let discovered: Vec<String> = edges
+                .iter()
+                .filter(|(child, parent)| reachable.contains(parent) && !reachable.contains(child))
+                .map(|(child, _)| child.clone())
+                .collect();
+            if discovered.is_empty() {
+                break;
+            }
+            reachable.extend(discovered);
+        }
+        reachable
+    }
+
+    /// The project-owned tables the export neither plans nor excludes.
+    fn unclassified(owned: &BTreeSet<String>) -> Vec<String> {
+        let plan: HashSet<&str> = export_plan()
+            .unwrap()
+            .iter()
+            .map(|entry| entry.table)
+            .collect();
+        let excluded: HashSet<&str> = EXPORT_EXCLUDED.iter().map(|(table, _)| *table).collect();
+        owned
+            .iter()
+            .filter(|table| !plan.contains(table.as_str()) && !excluded.contains(table.as_str()))
+            .cloned()
+            .collect()
+    }
+
+    /// Every table the migrations tie to a project is either exported or
+    /// excluded with a reason, so a migration that adds a project-owned table
+    /// fails here instead of silently shrinking the export. The plan and the
+    /// exclusions name real tables, once each, and never the same one; and a
+    /// table added in neither list is caught, by column and by foreign key.
+    #[tokio::test]
+    async fn export_plan_covers_every_project_owned_table() {
+        let db = migrated_test_db("export-coverage.db").await;
+        let tables: HashSet<String> = schema_tables(&db).await.into_iter().collect();
+        let owned = project_owned_tables(&db).await;
+        for anchor in ["issues", "events", "workflow_run", "turns"] {
+            assert!(
+                owned.contains(anchor),
+                "{anchor} is not found project-owned"
+            );
+        }
+
+        let missing = unclassified(&owned);
+        assert!(
+            missing.is_empty(),
+            "project-owned tables neither exported nor excluded: {missing:?}. Add each to the \
+             ownership manifest (projects/migrate.rs COPY_ORDER), to EXPORT_ONLY, or to \
+             EXPORT_EXCLUDED in projects/export.rs with a one-line reason"
+        );
+
+        let mut planned = HashSet::new();
+        for entry in export_plan().unwrap() {
+            assert!(
+                planned.insert(entry.table),
+                "{} is planned twice",
+                entry.table
+            );
+            assert!(
+                tables.contains(entry.table),
+                "planned {} is not a table",
+                entry.table
+            );
+        }
+        let mut excluded = HashSet::new();
+        for (table, reason) in EXPORT_EXCLUDED {
+            assert!(excluded.insert(*table), "{table} is excluded twice");
+            assert!(tables.contains(*table), "excluded {table} is not a table");
+            assert!(
+                !planned.contains(table),
+                "{table} is both exported and excluded"
+            );
+            assert!(
+                !reason.trim().is_empty(),
+                "{table} is excluded without a reason"
+            );
+        }
+
+        // Negative control: one table owned by an owner-id column and one
+        // owned only through a foreign key to `issues`, in neither list.
+        db.execute_batch(
+            "CREATE TABLE coverage_canary_column(id TEXT PRIMARY KEY, project_id TEXT NOT NULL);
+             CREATE TABLE coverage_canary_chain(id TEXT PRIMARY KEY, parent TEXT REFERENCES issues(id));",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            unclassified(&project_owned_tables(&db).await),
+            ["coverage_canary_chain", "coverage_canary_column"]
+        );
+    }
+
+    /// The tables first planned by the coverage audit export the project's row
+    /// and never another project's.
+    #[tokio::test]
+    async fn audit_classified_tables_export_only_the_projects_rows() {
+        let db = Arc::new(migrated_test_db("export-audit-tables.db").await);
+        seed_complete_project_graph(&db).await;
+        insert_other_project(&db).await;
+        db.execute_batch(
+            "INSERT INTO jobs(id, project_id, status, created_at, updated_at)
+               VALUES ('job-other', 'project-other', 'complete', 1, 1);
+             INSERT INTO runs(id, project_id, job_id, status, created_at, updated_at)
+               VALUES ('run-other', 'project-other', 'job-other', 'completed', 1, 1);
+             INSERT INTO run_batch_requests(request_id, job_id, run_id, project_id, received_ms)
+               VALUES ('ours', 'job-delete', 'run-delete', 'project-delete', 1),
+                      ('theirs', 'job-other', 'run-other', 'project-other', 1);
+             INSERT INTO write_check_waves(id, project_id, job_id, run_id, tool_use_id, driven_by, snapshot_json, created_at_ms)
+               VALUES ('ours', 'project-delete', 'job-delete', 'run-delete', 't', 'r', '{}', 1),
+                      ('theirs', 'project-other', 'job-other', 'run-other', 't', 'r', '{}', 1);
+             INSERT INTO branch_conflict_episodes(id, project_id, branch, source_head, base_head, paths_json, created_at)
+               VALUES ('ours', 'project-delete', 'b', 's', 'm', '[]', 1),
+                      ('theirs', 'project-other', 'b', 's', 'm', '[]', 1);
+             INSERT INTO token_forecast_labels(issue_id, answerer_version, question_version, status, source, labeled_at)
+               VALUES ('issue-delete', 'a', 'q', 'labelled', 'filing', 1),
+                      ('issue-other', 'a', 'q', 'labelled', 'filing', 1);",
+        )
+        .await
+        .unwrap();
+
+        let out = tempfile::tempdir().unwrap();
+        let destination = out.path().join("export");
+        export_project(db.clone(), db, "delete".to_string(), destination.clone())
+            .await
+            .unwrap();
+
+        let ids = |table: &str, key: &str| -> Vec<Json> {
+            read_jsonl(&destination.join(format!("tables/{table}.jsonl")))
+                .into_iter()
+                .map(|row| row[key].clone())
+                .collect()
+        };
+        assert_eq!(ids("run_batch_requests", "request_id"), [json!("ours")]);
+        assert_eq!(ids("write_check_waves", "id"), [json!("ours")]);
+        assert_eq!(ids("branch_conflict_episodes", "id"), [json!("ours")]);
+        assert_eq!(
+            ids("token_forecast_labels", "issue_id"),
+            [json!("issue-delete")]
+        );
     }
 
     async fn insert_other_project(db: &LocalDb) {
