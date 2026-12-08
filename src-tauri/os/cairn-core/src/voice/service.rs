@@ -1535,9 +1535,13 @@ done
             engine_override: Option<PathBuf>,
         ) -> Harness {
             let root = directory.path().to_path_buf();
-            // Enabled through the settings file rather than through `enable()`,
-            // which downloads.
-            crate::config::settings::set_voice_preferences(&root, &preferences).unwrap();
+            // Seed persisted intent without Enable's downloads or the settings
+            // writer's unrelated git and login-shell subprocesses.
+            std::fs::write(
+                crate::config::settings::get_settings_path(&root),
+                serde_yaml::to_string(&serde_json::json!({ "voice": preferences })).unwrap(),
+            )
+            .unwrap();
             Harness {
                 service: VoiceService::with_engine(
                     root,
@@ -1617,9 +1621,11 @@ done
             std::fs::write(self.directory.path().join("commands.log.slow-load"), b"").unwrap();
         }
 
-        /// Wait for background work to reach the engine.
+        /// Wait for background work to reach the engine's command log, which
+        /// exposes no notification. The generous deadline is only a hang guard,
+        /// not a startup latency requirement on a loaded test host.
         async fn wait_for_loads(&self, count: usize) {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
             while self.loads().len() < count {
                 assert!(
                     tokio::time::Instant::now() < deadline,
