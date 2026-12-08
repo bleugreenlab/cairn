@@ -705,6 +705,25 @@ impl LandingMergeRule {
 }
 
 impl ProjectSettingsFile {
+    /// These settings without any key that makes Cairn run a command: what an
+    /// untrusted project has in force. Trust covers the whole in-repo
+    /// `.cairn/`, but only these keys are cleared rather than the whole file,
+    /// because the rest (the default branch above all, which fixes the base a
+    /// project's branches are cut from) must not change when trust is granted.
+    pub fn without_commands(mut self) -> Self {
+        self.setup_commands = None;
+        self.terminal_commands = None;
+        self.checks = None;
+        self.unsupported_checks.clear();
+        self.pin_bumps = None;
+        self.approved_commands = None;
+        self.mcp_servers = None;
+        if let Some(landing) = self.landing.as_mut() {
+            landing.regenerate.clear();
+        }
+        self
+    }
+
     /// The legacy global default provider this project config still carries, if any.
     pub fn legacy_active_backend(&self) -> Option<&str> {
         self.active_backend.as_deref()
@@ -879,6 +898,20 @@ pub fn load_project_settings_read_only(project_path: &Path) -> ProjectSettingsFi
             log::error!("Using default read-only project settings: {e}");
             ProjectSettingsFile::default()
         }
+    }
+}
+
+/// The project's settings as they are in force for the project checked out at
+/// `project_path`: [`load_project_settings_read_only`], with every key that
+/// makes Cairn run a command cleared when the project is untrusted
+/// ([`ProjectSettingsFile::without_commands`]). A caller that acts on the
+/// settings reads here; one that shows or edits the file reads it whole.
+pub fn load_project_settings_in_force(project_path: &Path) -> ProjectSettingsFile {
+    let file = load_project_settings_read_only(project_path);
+    if crate::library::trust::is_trusted(project_path) {
+        file
+    } else {
+        file.without_commands()
     }
 }
 
@@ -1152,7 +1185,13 @@ fn note_unsupported_checks(unsupported: &BTreeMap<String, UnsupportedCheck>) {
 /// Reads `[project_path]/.cairn/config.yaml` directly without the migration
 /// rewrite that `load_project_settings_read_only` performs, so it is safe on the hot
 /// logical-fence policy-build path. Returns an empty list when absent or invalid.
+///
+/// `project_path` is the project's primary checkout, and an untrusted
+/// project's shortcuts are not in force: the list is empty.
 pub fn load_terminal_commands(project_path: &Path) -> Vec<crate::models::TerminalCommand> {
+    if !crate::library::trust::is_trusted(project_path) {
+        return Vec::new();
+    }
     load_project_settings_file(project_path)
         .map(|(file, _)| file.terminal_commands.unwrap_or_default())
         .unwrap_or_default()
@@ -1192,6 +1231,11 @@ struct ExecutionPolicySection {
     requires: Option<Vec<String>>,
 }
 
+///
+/// An untrusted project's `setupCommands` are not in force: the policy carries
+/// none, while its population and machine requirements, which run nothing,
+/// stand. The file is still read, so a broken one refuses placement whether
+/// or not the project is trusted.
 pub fn load_execution_project_policy(
     project_path: &Path,
 ) -> Result<ExecutionProjectPolicy, String> {
@@ -1213,7 +1257,15 @@ pub fn load_execution_project_policy(
     let Some(bytes) = bytes else {
         return Ok(ExecutionProjectPolicy::default());
     };
-    execution_project_policy_from(&path, &bytes)
+    let mut policy = execution_project_policy_from(&path, &bytes)?;
+    if !policy.setup_commands.is_empty() && !crate::library::trust::is_trusted(project_path) {
+        log::debug!(
+            "{}",
+            crate::library::untrusted_config_reason(project_path, "Its setup commands")
+        );
+        policy.setup_commands.clear();
+    }
+    Ok(policy)
 }
 
 /// [`ExecutionProjectPolicy`] from the bytes of a config document; `path`
@@ -1415,7 +1467,12 @@ pub struct ChecksContract {
 /// evaluating (core’s `execution::checks::checks_contract_at_commit`), because a
 /// project-sourced contract is what let one branch's config edit rewrite every
 /// sibling job's checks (CAIRN-3333).
+///
+/// An untrusted project declares no checks in force, so this is `None` for it.
 pub fn load_checks_contract(project_path: &Path) -> Option<ChecksContract> {
+    if !crate::library::trust::is_trusted(project_path) {
+        return None;
+    }
     let (file, _) = load_project_settings_file(project_path).ok()?;
     checks_contract_from(file)
 }
@@ -1811,6 +1868,60 @@ pub fn create_default_project_config(project_path: &Path) -> Result<(), String> 
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    /// Record the checkout at `path` as a trusted project, so what its config
+    /// declares is in force.
+    fn trusted(path: &Path) {
+        crate::library::trust::set(path, "test", crate::library::ProjectTrust::Trusted);
+    }
+
+    #[test]
+    fn an_untrusted_project_runs_nothing_its_config_declares() {
+        let temp = TempDir::new().unwrap();
+        let project = temp.path();
+        let config_path = project.join(crate::project_source::CONFIG_REL_PATH);
+        std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &config_path,
+            "defaultBranch: trunk\nsetupCommands: [bun install]\n\
+             checks:\n  lint:\n    command: bun run lint\n\
+             terminalCommands:\n  - name: Dev\n    command: bun dev\n\
+             materialization:\n  populate:\n    copy: [.env]\n",
+        )
+        .unwrap();
+
+        let policy = load_execution_project_policy(project).unwrap();
+        assert!(policy.setup_commands.is_empty(), "{policy:?}");
+        assert_eq!(
+            policy.populate.copy,
+            vec![".env"],
+            "population runs nothing"
+        );
+        assert!(load_checks_contract(project).is_none());
+        assert!(load_terminal_commands(project).is_empty());
+        let in_force = load_project_settings_in_force(project);
+        assert!(in_force.setup_commands.is_none() && in_force.checks.is_none());
+        assert_eq!(
+            in_force.default_branch.as_deref(),
+            Some("trunk"),
+            "the base a project's branches are cut from does not wait on trust"
+        );
+
+        trusted(project);
+        assert_eq!(
+            load_execution_project_policy(project)
+                .unwrap()
+                .setup_commands,
+            vec!["bun install"]
+        );
+        assert!(load_checks_contract(project)
+            .unwrap()
+            .checks
+            .contains_key("lint"));
+        assert_eq!(load_terminal_commands(project).len(), 1);
+        assert!(load_project_settings_in_force(project).checks.is_some());
+        crate::library::trust::remove(project);
+    }
 
     #[test]
     fn strict_loader_distinguishes_missing_invalid_utf8_parse_and_root() {
@@ -2559,6 +2670,7 @@ checks:
         let config_path = crate::project_source::live_config_path(project_path);
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         std::fs::write(&config_path, legacy).unwrap();
+        trusted(project_path);
 
         let checks = load_checks(project_path).expect("checks present");
         assert!(checks.contains_key("frontend"));
@@ -2877,6 +2989,7 @@ terminalCommands:
         let config_path = crate::project_source::live_config_path(project_path);
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         std::fs::write(&config_path, content).unwrap();
+        trusted(project_path);
 
         let loaded = load_terminal_commands(project_path);
         assert_eq!(loaded.len(), 1);
@@ -2931,6 +3044,7 @@ terminalCommands:
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         let content = "ciCommands:\n  - old\nsetupCommands:\n  - bun install\nmaterialization:\n  populate:\n    copy: [.env, cache/]\n";
         std::fs::write(&config_path, content).unwrap();
+        trusted(temp.path());
 
         let policy = load_execution_project_policy(temp.path()).unwrap();
         assert_eq!(policy.setup_commands, vec!["bun install"]);
@@ -2955,6 +3069,7 @@ terminalCommands:
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         std::fs::write(&config_path, "setupCommands: [unterminated").unwrap();
         assert!(load_setup_commands(temp.path()).is_err());
+        trusted(temp.path());
 
         let legacy = "ciCommands:\n  - npm test\nsetupCommands:\n  - npm install\n";
         std::fs::write(&config_path, legacy).unwrap();

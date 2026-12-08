@@ -569,6 +569,7 @@ async fn project(bin: &str, job: &str, contract: &str) -> Project {
         )
         .await
         .unwrap();
+    crate::projects::library_trust::trust_for_test(&local, "proj").await;
     local
         .execute(
             "INSERT INTO issues(id,project_id,number,title,status,progress,attention,created_at,updated_at)

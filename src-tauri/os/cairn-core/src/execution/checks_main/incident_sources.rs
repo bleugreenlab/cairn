@@ -406,6 +406,7 @@ mod tests {
         )
         .await
         .unwrap();
+        crate::projects::library_trust::trust_for_test(&db, "p").await;
         let state = Arc::new(DbState::new(
             db.clone(),
             Arc::new(SearchIndex::open_or_create(temp.path().join("search.db")).unwrap()),

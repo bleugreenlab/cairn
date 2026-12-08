@@ -5,7 +5,8 @@
 //!
 //! 1. the project's `.cairn/<kind>/`, only once the operator has trusted the
 //!    project; from then on every definition there is in force as it stands,
-//!    whatever authority it carries;
+//!    whatever authority it carries. The same trust puts the commands the
+//!    project's `config.yaml` declares in force ([`trust::is_trusted`]);
 //! 2. the workspace's `<config_dir>/<kind>/`;
 //! 3. installed packs, read where they are installed
 //!    (`<config_dir>/packs/<id>/<kind>/`).
@@ -218,9 +219,11 @@ pub trait LibraryItem {
     fn authority(&self) -> Map<String, Value>;
 }
 
-/// Whether the operator has trusted a project's library definitions. Trust is
-/// the only gate: a trusted project's definitions are in force as they stand,
-/// including later changes to them.
+/// Whether the operator has trusted a project's in-repo `.cairn/`: its library
+/// definitions and the commands its `config.yaml` and `services/` declare.
+/// Trust is the only gate: a trusted project's definitions and commands are in
+/// force as they stand, including later changes to them, and an untrusted
+/// project's are not (see [`trust::is_trusted`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProjectTrust {
     #[default]
@@ -422,9 +425,19 @@ fn count_word(n: usize) -> String {
     }
 }
 
-/// Where the operator trusts a project's library: the top of that project's
+/// Where the operator trusts a project's `.cairn/`: the top of that project's
 /// own settings page.
 pub const TRUST_SETTINGS_PLACE: &str = "Settings → Project";
+
+/// Why a command the untrusted project at `path` declares in its `.cairn/`
+/// (`what`, such as "its setup commands") did not run. Every refusal the gate
+/// leaves says this, so the operator learns the one place that changes it.
+pub fn untrusted_config_reason(path: &Path, what: &str) -> String {
+    format!(
+        "{what} did not run: the project at {} has not been trusted on this install, and trust covers its .cairn/config.yaml and .cairn/services as well as its definitions. The operator trusts it in {TRUST_SETTINGS_PLACE}.",
+        path.display()
+    )
+}
 
 impl fmt::Display for ResolveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1043,6 +1056,13 @@ fn sorted_entries(dir: &Path) -> Vec<PathBuf> {
 
 /// The operator's trust decisions, keyed by project checkout path.
 ///
+/// One fact answers for the whole in-repo `.cairn/`: the project layer of the
+/// library resolver, and every place that runs a command the checkout's
+/// `config.yaml` or `services/` declares (setup commands, checks, terminal
+/// shortcuts, approved commands, MCP servers, regeneration rules, project
+/// services). Each such place asks [`is_trusted`] with the project's primary
+/// checkout, never a worktree, which this registry does not know.
+///
 /// cairn-core is the only writer: it loads every project's record at startup
 /// and rewrites a project's entry in the same call that grants or revokes
 /// trust, or that creates, repoints or deletes the project, so a
@@ -1107,6 +1127,12 @@ pub mod trust {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(path);
+    }
+
+    /// Whether the project checked out at `path` is trusted, so that what its
+    /// `.cairn/` declares is in force. A path nothing recorded is untrusted.
+    pub fn is_trusted(path: &Path) -> bool {
+        project_layer(path).trust.is_trusted()
     }
 
     /// The project layer for `path`: its recorded key and trust, or untrusted

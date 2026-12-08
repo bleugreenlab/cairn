@@ -2054,6 +2054,16 @@ impl RegenerationRunner for FleetRunner {
 }
 
 async fn run_in_fleet(orch: &Orchestrator, job: &RegenerationJob) -> BatchOutcome {
+    // The rule's commands are the project's own declaration, which an
+    // untrusted project does not have in force.
+    if !crate::config::library::trust::is_trusted(&job.repository) {
+        return BatchOutcome::NotRun {
+            reason: crate::config::library::untrusted_config_reason(
+                &job.repository,
+                "Its regeneration rule",
+            ),
+        };
+    }
     let row = &job.row;
     let requester = batch_job_id(row.id);
     let head = row.installed_head.clone();

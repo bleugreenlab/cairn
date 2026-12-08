@@ -163,6 +163,8 @@ pub(crate) async fn two_machines_with(config: Option<&str>) -> TwoMachines {
     let base = init_repo(&repository, config);
     let db = Arc::new(db);
     let project_id = common::insert_project_with_repo(&db, "nsc", &repository).await;
+    // The fixture's setup commands run only for a trusted project.
+    cairn_core::projects::library_trust::trust_for_test(&db, &project_id).await;
     let search_index = Arc::new(SearchIndex::open_or_create(temp.path().join("search")).unwrap());
     let services = Arc::new(
         TestServicesBuilder::new()

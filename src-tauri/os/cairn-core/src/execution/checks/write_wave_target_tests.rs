@@ -29,6 +29,7 @@ async fn a_sealed_write_plans_its_checks_against_the_commit_it_sealed() {
     let project = tempfile::tempdir().unwrap();
     let repo = project.path().to_path_buf();
     init_project(&repo);
+    crate::config::trust_for_test(&repo, "project");
     let base = commit(
         &repo,
         &[
@@ -200,6 +201,7 @@ async fn a_pure_rename_ships_its_destination_and_any_source_the_base_had() {
     let project = tempfile::tempdir().unwrap();
     let repo = project.path().to_path_buf();
     init_project(&repo);
+    crate::config::trust_for_test(&repo, "project");
     let base = commit(
         &repo,
         &[
@@ -284,6 +286,7 @@ async fn a_fix_landing_on_a_moved_head_re_verifies_with_that_heads_change() {
     let project = tempfile::tempdir().unwrap();
     let repo = project.path().to_path_buf();
     init_project(&repo);
+    crate::config::trust_for_test(&repo, "project");
     let base = commit(
         &repo,
         &[
@@ -410,6 +413,7 @@ async fn an_unrelated_write_requests_a_verdict_when_the_checkout_runtime_refuses
     let repo = f.root.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     init_project(&repo);
+    crate::config::trust_for_test(&repo, "project");
     // A unique pin scopes the synthetic runtime expectation below, without
     // changing PATH or depending on the executor's installed toolchains.
     let pin = format!(

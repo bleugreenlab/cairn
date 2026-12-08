@@ -561,7 +561,7 @@ mod declared_lands {
     }
 
     async fn fixture(bin: &str) -> MergeFixture {
-        setup_clean_merge_seeded(
+        let fx = setup_clean_merge_seeded(
             bin,
             crate::services::RealGitClient,
             &[
@@ -569,7 +569,9 @@ mod declared_lands {
                 ("package.json", &package("1.2.3")),
             ],
         )
-        .await
+        .await;
+        crate::projects::library_trust::trust_for_test(&fx.orch.db.local, "proj-1").await;
+        fx
     }
 
     /// The act a filing of `bump <asked>` freezes at the store's tip now.

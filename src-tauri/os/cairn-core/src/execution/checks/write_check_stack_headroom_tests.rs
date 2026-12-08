@@ -82,6 +82,7 @@ fn a_write_check_submission_fits_in_half_a_default_stack() {
                 local.execute(statement, ()).await.unwrap();
             }
         }
+        crate::projects::library_trust::trust_for_test(&local, "proj").await;
         let search = Arc::new(SearchIndex::open_or_create(config_dir.join("search")).unwrap());
         let orch = Orchestrator::builder(
             Arc::new(DbState::new(Arc::new(local), search)),

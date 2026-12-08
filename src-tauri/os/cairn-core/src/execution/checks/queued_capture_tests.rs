@@ -63,6 +63,7 @@ fn a_queued_manual_check_stays_on_its_capture_while_branch_base_and_contract_mov
             )
             .await
             .unwrap();
+        crate::projects::library_trust::trust_for_test(&local, "proj").await;
         for statement in [
             "INSERT INTO jobs(id, project_id, branch, status, created_at, updated_at)
                  VALUES ('job','proj','agent/requester','running',1,1)",

@@ -429,8 +429,17 @@ async fn resolve_run_confinement_for(
             let accepted = crate::config::settings::load_accepted_fence_commands(&orch.config_dir)
                 .remove(project_id)
                 .unwrap_or_default();
-            let project_terminals =
-                crate::config::project_settings::load_terminal_commands(std::path::Path::new(cwd));
+            // Shortcuts come from the project's canonical checkout, like the
+            // declared checks above, so a branch cannot declare its own and
+            // an untrusted project declares none.
+            let main_repo =
+                crate::projects::crud::resolve_local_repo_path_and_key(&orch.db, project_id)
+                    .await
+                    .ok()
+                    .and_then(|(path, _key)| path);
+            let project_terminals = crate::config::project_settings::load_terminal_commands(
+                std::path::Path::new(main_repo.as_deref().unwrap_or(cwd)),
+            );
             crate::config::dev_commands::resolve_carveouts(command, &project_terminals, &accepted)
                 .unconfined
         }

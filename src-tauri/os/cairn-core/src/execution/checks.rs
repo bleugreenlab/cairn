@@ -517,6 +517,9 @@ fn write_check_planning_infrastructure_failure(error: &str) -> String {
 pub(crate) enum CommitChecksContractError {
     Missing,
     NoChecks,
+    /// The project is untrusted, so no check it declares is in force; the
+    /// payload is the checkout, for the reason the refusal gives.
+    Untrusted(std::path::PathBuf),
     Read(String),
     InvalidUtf8(String),
     Parse(String),
@@ -529,6 +532,10 @@ impl CommitChecksContractError {
             Self::Missing | Self::NoChecks => {
                 format!("commit {commit} declares no configured checks")
             }
+            Self::Untrusted(checkout) => crate::config::library::untrusted_config_reason(
+                checkout,
+                &format!("The checks commit {commit} declares"),
+            ),
             Self::Read(error) => {
                 format!("failed to read {CONFIG_REL_PATH} at commit {commit}: {error}")
             }
@@ -1603,10 +1610,19 @@ pub(crate) struct CommitChecksContract {
 /// `object_repository` is the path holding the git object database (the project
 /// checkout); jj writes every sealed commit into it, so a branch commit that was
 /// never checked out anywhere is still readable here.
+///
+/// It is also what trust is asked of: an untrusted project's checks are not in
+/// force at any commit, so every cadence, manual run and gate that reads a
+/// contract here finds none to run.
 fn checks_contract_at_commit_detailed(
     object_repository: &Path,
     commit: &str,
 ) -> Result<CommitChecksContract, CommitChecksContractError> {
+    if !crate::config::library::trust::is_trusted(object_repository) {
+        return Err(CommitChecksContractError::Untrusted(
+            object_repository.to_path_buf(),
+        ));
+    }
     let reader = ObjectRepoTree {
         repo: object_repository.to_path_buf(),
     };

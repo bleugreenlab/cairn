@@ -900,6 +900,7 @@ impl ChangeTestRepo {
         common::provision_jj_workspace(config.path(), project.path(), dir.path(), branch);
         let project_id =
             common::insert_project_with_repo(&orch.db.local, "chg", project.path()).await;
+        cairn_core::projects::library_trust::trust_for_test(&orch.db.local, &project_id).await;
         let base_commit = common::head_sha(project.path());
         seed_change_run(
             &orch.db.local,

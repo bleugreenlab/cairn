@@ -2020,7 +2020,10 @@ where
     let loaded = load().await;
     let readable = matches!(
         loaded,
-        Ok(_) | Err(CommitChecksContractError::Missing | CommitChecksContractError::NoChecks)
+        Ok(_)
+            | Err(CommitChecksContractError::Missing
+                | CommitChecksContractError::NoChecks
+                | CommitChecksContractError::Untrusted(_))
     );
     slots
         .lock()
@@ -2028,9 +2031,11 @@ where
         .contract_read(project_id, commit, readable);
     match loaded {
         Ok(contract) => Ok(cadence_lanes(&contract.contract.checks)),
-        Err(CommitChecksContractError::Missing | CommitChecksContractError::NoChecks) => {
-            Ok(Vec::new())
-        }
+        Err(
+            CommitChecksContractError::Missing
+            | CommitChecksContractError::NoChecks
+            | CommitChecksContractError::Untrusted(_),
+        ) => Ok(Vec::new()),
         Err(error) => Err(format!(
             "{}; the cadence will not read it again until the tip moves",
             error.manual_diagnostic(commit)

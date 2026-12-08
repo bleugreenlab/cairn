@@ -238,6 +238,7 @@ pub mod testing {
         )
         .await
         .unwrap();
+        crate::projects::library_trust::trust_for_test(&db, "p").await;
         let search = Arc::new(SearchIndex::open_or_create(root.path().join("search")).unwrap());
         let orch = Orchestrator::builder(
             Arc::new(DbState::new(Arc::new(db), search)),

@@ -2223,6 +2223,7 @@ fn a_placed_batch_hands_its_env_to_every_command_and_exempts_only_declared_check
         "checks:\n  rust-tests:\n    command: bun run test:rust {changedFiles}\n",
     )
     .unwrap();
+    crate::config::trust_for_test(project.path(), "project");
     let declared = crate::mcp::handlers::run::DeclaredChecks::read(project.path());
     let check = "bun run test:rust src-tauri/os/cairn-core/tests/main/node_scratch_acceptance.rs";
     let shell = |command: &str, args: Vec<String>| {
@@ -2358,6 +2359,7 @@ fn a_fenced_batch_with_a_declared_check_places_on_the_oldest_accepted_executor()
         "checks:\n  rust-tests:\n    command: bun run test:rust {changedFiles}\n",
     )
     .unwrap();
+    crate::config::trust_for_test(project.path(), "project");
     let declared = crate::mcp::handlers::run::DeclaredChecks::read(project.path());
     let serialize = |mode| {
         serialize_process_batch(

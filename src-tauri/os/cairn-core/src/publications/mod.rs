@@ -380,6 +380,11 @@ async fn start_on_merge(orch: &Orchestrator, project_id: &str) -> Result<(), Str
     {
         return Ok(());
     }
+    // A publication runs the commit's own scripts, so a merge starts none for
+    // an untrusted project.
+    if !crate::config::library::trust::is_trusted(std::path::Path::new(&context.repository)) {
+        return Ok(());
+    }
     let commit = resolve_commit(&context, None).await?;
     let live_targets = live_targets_at(&context.store_dir, &commit).await?;
     if !merge_starts_a_publication(&live_targets) {

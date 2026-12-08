@@ -2911,10 +2911,11 @@ pub fn start_agent_session(
             }
 
             // Inject project-config-derived sections: available terminals and
-            // project references. Both read from the same loaded project config.
+            // project references. Both read from the same loaded project config,
+            // as it is in force: an untrusted project suggests no command.
             if let Some(ref project_path) = project_path_for_prompt {
                 let proj_config =
-                    crate::config::project_settings::load_project_settings_read_only(project_path);
+                    crate::config::project_settings::load_project_settings_in_force(project_path);
 
                 // A reading role never commits, so the check cadence and the
                 // project's shortcut terminals are not its concern.
@@ -4757,6 +4758,7 @@ mod tests {
         let db = Arc::new(migrated_db().await);
         let fixture = crate::test_support::seed_thread_session(&db).await;
         let project = tempdir().unwrap();
+        crate::config::trust_for_test(project.path(), "project");
         std::fs::create_dir_all(project.path().join(".cairn")).unwrap();
         std::fs::write(
             project.path().join(".cairn/config.yaml"),

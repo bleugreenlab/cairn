@@ -1202,6 +1202,14 @@ impl BaseTipSource {
                 "project {project_id}'s repository {repo_path} does not exist"
             ));
         }
+        // A service is code the repository ships, so an untrusted project's
+        // `.cairn/services` are not in force.
+        if !crate::config::library::trust::is_trusted(&repo_root) {
+            return Err(crate::config::library::untrusted_config_reason(
+                &repo_root,
+                "Its services",
+            ));
+        }
         let commit = crate::projects::codemap::head_commit(orch, &repo_root, &branch).await?;
         tokio::task::spawn_blocking(move || Self::at_commit(repo_root, commit))
             .await

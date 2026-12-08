@@ -1355,6 +1355,7 @@ fn check_ref_exists(repo: &Path, reference: &str) -> bool {
 fn committed_git_repo(temp: &TempDir) -> (std::path::PathBuf, String) {
     let repo = temp.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
+    crate::config::trust_for_test(&repo, "repo");
     git(&repo, &["init", "-b", "main", "-q"]);
     std::fs::write(repo.join("checked.txt"), "sealed").unwrap();
     git(&repo, &["add", "checked.txt"]);
@@ -3185,6 +3186,7 @@ fn commit_at(repo: &Path, message: &str) -> String {
 fn sibling_definitions(temp: &TempDir) -> (std::path::PathBuf, String, String) {
     let repo = temp.path().join("repo");
     std::fs::create_dir_all(repo.join("src")).unwrap();
+    crate::config::trust_for_test(&repo, "repo");
     git(&repo, &["init", "-q", "-b", "main"]);
     std::fs::write(repo.join("src").join("lib.rs"), "fn base() {}").unwrap();
     let base = commit_at(&repo, "base");
@@ -3272,6 +3274,7 @@ fn adding_and_removing_a_check_takes_effect_only_from_its_own_commit() {
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
+    crate::config::trust_for_test(&repo, "repo");
     git(&repo, &["init", "-q", "-b", "main"]);
     write_checkless_config(&repo);
     let before = commit_at(&repo, "no checks yet");
@@ -3300,6 +3303,7 @@ fn detailed_commit_config_outcomes_preserve_their_diagnostics() {
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
+    crate::config::trust_for_test(&repo, "repo");
     git(&repo, &["init", "-q", "-b", "main"]);
     std::fs::write(repo.join("README.md"), "no config here").unwrap();
     let missing = commit_at(&repo, "missing config");

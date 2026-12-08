@@ -229,6 +229,7 @@ async fn fixture(bin: &str) -> Fixture {
         ))
         .await
         .unwrap();
+    crate::projects::library_trust::trust_for_test(&local, "p").await;
     local
         .execute(
             "INSERT INTO executions(id,recipe_id,issue_id,project_id,status,snapshot,started_at,seq)

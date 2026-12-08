@@ -208,7 +208,10 @@ fn authored_mcp_servers(
         let entry = AuthoredMcpServer::shadowing(config, servers.get(&name));
         servers.insert(name, entry);
     }
-    if let Some(project_path) = project_path {
+    // An untrusted project's servers are not in force: each names a command or
+    // an endpoint the checkout chose.
+    if let Some(project_path) = project_path.filter(|path| super::library::trust::is_trusted(path))
+    {
         for (name, config) in load_project_mcp_servers(project_path) {
             let entry = AuthoredMcpServer::shadowing(config, servers.get(&name));
             servers.insert(name, entry);
@@ -1336,6 +1339,7 @@ mod tests {
             "mcpServers:\n  shared:\n    command: project\n",
         )
         .unwrap();
+        crate::config::trust_for_test(project.path(), "project");
         let entries = authored_mcp_servers(ws.path(), Some(project.path()));
         assert_eq!(entries["shared"].config.command.as_deref(), Some("project"));
         assert!(entries["shared"].pack_id.is_none());
@@ -1749,6 +1753,7 @@ mod tests {
             "mcpServers:\n  shared:\n    command: project-cmd\n  projonly:\n    command: proj-only-cmd\n",
         )
         .unwrap();
+        crate::config::trust_for_test(proj.path(), "proj");
 
         let servers = resolve_mcp_servers(
             ws.path(),

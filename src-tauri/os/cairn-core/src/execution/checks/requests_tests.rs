@@ -79,6 +79,7 @@ async fn branch_fixture_with(
     ))
     .await
     .unwrap();
+    crate::projects::library_trust::trust_for_test(&db, "p").await;
 
     let config_dir = root.path().join("config");
     std::fs::create_dir_all(&config_dir).unwrap();
@@ -783,6 +784,7 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer)
             ))
             .await
             .unwrap();
+        crate::projects::library_trust::trust_for_test(&local, "p").await;
         let runner = |search: &str| {
             let search = Arc::new(
                 crate::storage::SearchIndex::open_or_create(config_dir.join(search)).unwrap(),
@@ -1650,6 +1652,7 @@ fn request_against_recorded(recorded: Recorded) {
             ))
             .await
             .unwrap();
+        crate::projects::library_trust::trust_for_test(&local, "p").await;
         let search = Arc::new(
             crate::storage::SearchIndex::open_or_create(config_dir.join("search")).unwrap(),
         );

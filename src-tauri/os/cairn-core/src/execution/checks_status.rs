@@ -5430,6 +5430,7 @@ mod moved_wave_projection_tests {
         )
         .await
         .unwrap();
+        crate::projects::library_trust::trust_for_test(&f.db, "project-a").await;
         f.db.execute_script(
             "INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
                VALUES('issue-a','project-a',1,'I','active',1,1);
@@ -5608,6 +5609,7 @@ mod moved_wave_projection_tests {
         )
         .await
         .unwrap();
+        crate::projects::library_trust::trust_for_test(&f.db, "project-a").await;
         f.db.execute(
             "INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
                VALUES('issue-a','project-a',1,'I','active',1,1)",
@@ -5817,6 +5819,7 @@ mod moved_wave_projection_tests {
         )
         .await
         .unwrap();
+        crate::projects::library_trust::trust_for_test(&f.db, "project-a").await;
         f.db.execute(
             "INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
                VALUES('issue-a','project-a',1,'I','active',1,1)",
@@ -5964,6 +5967,7 @@ mod moved_wave_projection_tests {
         )
         .await
         .unwrap();
+        crate::projects::library_trust::trust_for_test(&f.db, "project-a").await;
         f.db.execute_script(
             "INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
                VALUES('issue-a','project-a',1,'I','merged',1,1);

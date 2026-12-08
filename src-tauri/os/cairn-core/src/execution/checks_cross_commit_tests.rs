@@ -113,6 +113,7 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
          VALUES('p','default','P','P',?1,'main',1,1)",
         (repo.to_string_lossy().into_owned(),),
     ).await.unwrap();
+    crate::projects::library_trust::trust_for_test(&db, "p").await;
     if crash {
         db.execute_script(
             "INSERT INTO threads(id,project_id,name,status,attention,created_at,updated_at)

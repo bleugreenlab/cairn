@@ -1474,6 +1474,7 @@ async fn shared_manual_grant(
         )
         .await
         .unwrap();
+    crate::projects::library_trust::trust_for_test(&local, "p").await;
     local.execute_script(
         "INSERT INTO threads(id,project_id,name,status,attention,created_at,updated_at)
            VALUES('testing','p','testing','active','none',1,1);

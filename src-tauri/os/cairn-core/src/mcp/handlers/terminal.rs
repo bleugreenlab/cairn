@@ -6190,6 +6190,16 @@ mod terminal_finalize_tests {
             "terminalCommands:\n  - name: Dev\n    command: bun dev:instance\n",
         )
         .unwrap();
+        // Shortcuts are read from the project's own trusted checkout.
+        orch.db
+            .local
+            .execute(
+                "UPDATE projects SET repo_path = ?1 WHERE id = 'p'",
+                params![checkout.path().to_string_lossy().as_ref()],
+            )
+            .await
+            .unwrap();
+        crate::projects::library_trust::trust_for_test(&orch.db.local, "p").await;
         crate::config::settings::set_accepted_fence_command(
             &orch.config_dir,
             "p",
@@ -6286,6 +6296,16 @@ mod terminal_finalize_tests {
             "terminalCommands:\n  - name: Dev\n    command: bun dev:instance\n",
         )
         .unwrap();
+        // Shortcuts are read from the project's own trusted checkout.
+        orch.db
+            .local
+            .execute(
+                "UPDATE projects SET repo_path = ?1 WHERE id = 'p'",
+                params![checkout.path().to_string_lossy().as_ref()],
+            )
+            .await
+            .unwrap();
+        crate::projects::library_trust::trust_for_test(&orch.db.local, "p").await;
         crate::config::settings::set_accepted_fence_command(
             &orch.config_dir,
             "p",

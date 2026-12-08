@@ -154,6 +154,14 @@ pub(crate) async fn default_tip(
         .await
         .map_err(|error| format!("the project is unreadable: {error}"))?
         .ok_or_else(|| format!("project {project_id} is gone"))?;
+    // Declarations are executable text from the repository: an untrusted
+    // project declares none in force.
+    if !crate::config::library::trust::is_trusted(Path::new(&repo_path)) {
+        return Err(crate::config::library::untrusted_config_reason(
+            Path::new(&repo_path),
+            "Its approved commands",
+        ));
+    }
     let branch = crate::config::project_settings::effective_default_branch(
         Some(Path::new(&repo_path)),
         stored_default.as_deref(),
