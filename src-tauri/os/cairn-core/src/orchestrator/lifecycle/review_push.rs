@@ -565,11 +565,15 @@ pub async fn evaluate_review_readiness(orch: &Orchestrator, issue_id: &str) {
     }
 }
 
-/// SQL predicate over an `artifacts a` row: the row is reviewable output.
+/// SQL predicate over `artifacts a` and its owning `jobs j`: reviewable output.
 ///
 /// A `create-pr` artifact is reviewable whether or not it is confirmed (see
-/// [`review_artifact_ref`]); a `plan` is reviewable only while it awaits
-/// confirmation. Either way the row must be the head of its version chain.
+/// [`review_artifact_ref`]); any other output is reviewable while it awaits
+/// confirmation. The artifact writer auto-confirms ungated outputs (including
+/// task returns and context-self documents). Historical task outputs can still
+/// be unconfirmed, so the non-PR arm also requires a top-level owner, just as
+/// the pending-approval fact behind `ReviewState::Awaiting` does. Either way the
+/// row must be the head of its version chain.
 /// Every version is its own row, `version` is scoped per `(job_id, output_name)`,
 /// and confirmation flips only the version that was confirmed, so the versions
 /// a confirmed plan superseded keep `confirmed = 0` forever. Testing
@@ -581,8 +585,8 @@ pub async fn evaluate_review_readiness(orch: &Orchestrator, issue_id: &str) {
 /// jobs re-arm at startup", and "what is reviewable" all splice it in, so they
 /// cannot disagree. They read it over [`REVIEW_ARTIFACTS`], never a bare
 /// `artifacts a`.
-const REVIEWABLE_ARTIFACT_PREDICATE: &str = "a.artifact_type IN ('create-pr', 'plan')
-     AND (a.artifact_type = 'create-pr' OR a.confirmed = 0)
+const REVIEWABLE_ARTIFACT_PREDICATE: &str = "(a.artifact_type = 'create-pr'
+         OR (a.confirmed = 0 AND j.parent_job_id IS NULL))
      AND NOT EXISTS (
        SELECT 1 FROM artifacts newer INDEXED BY idx_artifacts_output_job_version
        WHERE newer.job_id = a.job_id
@@ -605,7 +609,7 @@ const REVIEWABLE_ARTIFACT_PREDICATE: &str = "a.artifact_type IN ('create-pr', 'p
 const REVIEW_ARTIFACTS: &str = "artifacts a INDEXED BY idx_artifacts_job_review";
 
 /// Resolve the job that owns an issue's reviewable output — a create-pr /
-/// unconfirmed-plan artifact, or an open PR on the job's own branch. Mirrors the
+/// unconfirmed-output artifact, or an open PR on the job's own branch. Mirrors the
 /// producing-builder resolution ordering of [`find_producing_builder_job`] but is
 /// issue-scoped (no branch given): the pr-action node writes no reviewable
 /// artifact, so the artifact/worktree ordering excludes it. `None` when the issue
@@ -653,7 +657,7 @@ pub(super) fn resolve_producing_job_sql() -> String {
             CASE WHEN EXISTS (
               SELECT 1 FROM {REVIEW_ARTIFACTS}
                WHERE a.job_id = j.id
-                 AND a.artifact_type IN ('create-pr', 'plan')
+                 AND {REVIEWABLE_ARTIFACT_PREDICATE}
             ) THEN 0 ELSE 1 END,
             j.created_at DESC
           LIMIT 1"
@@ -1339,7 +1343,7 @@ pub(super) fn capacity_relief_is_due(
 /// settled jobs on a non-terminal issue that still own reviewable output.
 ///
 /// `blocked` counts as settled here alongside `idle`/terminal. It is the status of
-/// a job parked at a confirmation gate — an unconfirmed plan artifact is
+/// a job parked at a confirmation gate — an unconfirmed output artifact is
 /// reviewable output by the very predicate this query uses, and its owner is
 /// blocked precisely because someone still owes it a review (CAIRN-3347).
 ///
@@ -1444,7 +1448,7 @@ async fn create_review_push_rows(
     // Reviewable predicate (disjunction), resolved straight into the content_ref
     // the watcher follows plus a change fingerprint:
     //   arm 1 — an open unmerged PR -> the producing node's `/pr` URI;
-    //   arm 2 — a create-pr artifact or unconfirmed plan artifact -> its artifact URI.
+    //   arm 2 — a create-pr artifact or unconfirmed output artifact -> its artifact URI.
     // The second arm is load-bearing at the node-idle edge: at the create-pr idle
     // the PR may not be open yet, but the artifact write is already observable.
     // Neither arm -> no push.
@@ -1453,6 +1457,7 @@ async fn create_review_push_rows(
         fingerprint,
         written_by_job_id,
         output_name,
+        awaits_confirmation,
     }) = reviewable_ref_and_fingerprint(
         db,
         &ctx.project_key,
@@ -1469,6 +1474,12 @@ async fn create_review_push_rows(
         );
         return Ok(Vec::new());
     };
+    // A confirmation gate with no agent owner waits on the operator's approval
+    // surface, not on subscribers who cannot confirm it. PR review follows the
+    // PR lifecycle rather than artifact confirmation.
+    if awaits_confirmation && operator_only_review_gate(db, issue_id).await? {
+        return Ok(Vec::new());
+    }
     let key = format!("review:{issue_uri}");
     log::debug!(
         "review push: job={} content_ref={} fp={}",
@@ -1534,6 +1545,23 @@ async fn create_review_push_rows(
     .filter(|delivery| delivery.fresh && delivery.wake.wakes_idle())
     .map(|delivery| delivery.job_id)
     .collect())
+}
+
+async fn operator_only_review_gate(
+    db: &crate::storage::LocalDb,
+    issue_id: &str,
+) -> Result<bool, String> {
+    let issue_id = issue_id.to_string();
+    db.read(move |conn| {
+        let issue_id = issue_id.clone();
+        Box::pin(async move {
+            let (owner, _) =
+                crate::execution::checkpoints::gate_owner_conn(conn, &issue_id).await?;
+            Ok(matches!(owner, cairn_attention::wakes::GateOwner::Operator))
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 /// Every job of the principal that job `?1` is: the job itself, and every
@@ -1735,6 +1763,8 @@ pub(crate) struct ReviewableRef {
     pub(crate) written_by_job_id: Option<String>,
     /// The artifact chain's name, when the ref is an artifact.
     pub(crate) output_name: Option<String>,
+    /// A non-PR artifact awaiting its confirmation gate.
+    pub(crate) awaits_confirmation: bool,
 }
 
 /// The reviewable content_ref + change fingerprint at a work-turn idle, or `None`
@@ -1746,7 +1776,7 @@ pub(crate) struct ReviewableRef {
 ///   open PR on another branch for the same issue can't drive this node's review.
 ///   The producing node's `/pr` URI and a head-SHA-or-diffstat fingerprint (see
 ///   [`open_pr_review_arm`]).
-/// - Arm 2 (create-pr artifact or unconfirmed plan artifact): the artifact URI
+/// - Arm 2 (create-pr artifact or unconfirmed output artifact): the artifact URI
 ///   and an `artifact:{version}:{updated_at}` fingerprint.
 async fn reviewable_ref_and_fingerprint(
     db: &crate::storage::LocalDb,
@@ -1767,6 +1797,7 @@ async fn reviewable_ref_and_fingerprint(
                 fingerprint,
                 written_by_job_id: None,
                 output_name: None,
+                awaits_confirmation: false,
             }));
         }
     }
@@ -1990,7 +2021,7 @@ async fn replay_invariant_head(
     .map_err(|e| e.to_string())
 }
 
-/// The producing job's create-pr or unconfirmed plan artifact, resolved to its
+/// The producing job's create-pr or unconfirmed output artifact, resolved to its
 /// node-artifact URI plus an `artifact:{version}:{updated_at}` change fingerprint
 /// (CAIRN-1889) and the agent job that wrote that version, or `None` when the
 /// job has no such artifact. Arm 2 of the
@@ -2013,6 +2044,7 @@ pub(crate) async fn review_artifact_ref(
         i64,
         i64,
         Option<String>,
+        bool,
     )> = db
         .read(|conn| {
             let job_id = job_id.clone();
@@ -2029,6 +2061,7 @@ pub(crate) async fn review_artifact_ref(
                         row.i64(4)?,
                         row.i64(5)?,
                         row.opt_text(6)?,
+                        row.i64(7)? != 0,
                     ))),
                     None => Ok(None),
                 }
@@ -2040,7 +2073,16 @@ pub(crate) async fn review_artifact_ref(
     // (`.../{parent}/task/{task}/...`); a top-level node uses the flat node URI.
     // The flat form does not resolve for a sub-task (issue #143).
     Ok(resolved.map(
-        |(seq, node, parent_segment, output_name, version, updated_at, written_by_job_id)| {
+        |(
+            seq,
+            node,
+            parent_segment,
+            output_name,
+            version,
+            updated_at,
+            written_by_job_id,
+            awaits_confirmation,
+        )| {
             let uri = match parent_segment {
                 Some(parent) => cairn_uri::build_task_artifact_uri_named(
                     project_key,
@@ -2063,6 +2105,7 @@ pub(crate) async fn review_artifact_ref(
                 fingerprint: format!("artifact:{version}:{updated_at}"),
                 written_by_job_id,
                 output_name,
+                awaits_confirmation,
             }
         },
     ))
@@ -2074,7 +2117,7 @@ pub(crate) async fn review_artifact_ref(
 pub(super) fn review_artifact_ref_sql() -> String {
     format!(
         "SELECT e.seq, j.uri_segment, parent.uri_segment, a.output_name, a.version, a.updated_at,
-                a.written_by_job_id
+                a.written_by_job_id, (a.artifact_type != 'create-pr' AND a.confirmed = 0)
            FROM {REVIEW_ARTIFACTS}
            JOIN jobs j ON a.job_id = j.id
            JOIN executions e ON j.execution_id = e.id

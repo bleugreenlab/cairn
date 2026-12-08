@@ -1722,7 +1722,7 @@ pub async fn advance_read_cursors_conn(
 /// prefixes (`catchup`/`direct`/unknown) are always live.
 ///
 /// Resolution is coarse and issue-scoped. `review:` is live while an open
-/// unmerged `merge_requests` row OR an unconfirmed create-pr/plan artifact
+/// unmerged `merge_requests` row OR an unconfirmed output head
 /// exists for the issue (mirroring the creation predicate in
 /// `lifecycle::create_review_push_on_turn_end` — a plan-review push has no PR
 /// row, so a PR-only check would wrongly drop it). `question:` / `permission:`
@@ -1857,11 +1857,20 @@ fn review_merge_requests_sql(issues: usize) -> String {
 /// the only path left is the intended one, `jobs(issue_id)` into
 /// `artifacts(job_id)`. The arms then fall out of one pass over these rows,
 /// which is also why they can no longer drift apart: they read the same facts.
+/// The version-chain probe seeks by output and job, so superseded unconfirmed
+/// rows cannot keep a confirmed head live.
 fn review_artifact_facts_sql(issues: usize) -> String {
     format!(
-        "SELECT j.issue_id, a.artifact_type, a.confirmed, a.created_at, a.job_id
+        "SELECT j.issue_id, a.artifact_type, a.confirmed, a.created_at, a.job_id,
+                j.parent_job_id
            FROM jobs j JOIN artifacts a ON a.job_id = j.id
-          WHERE j.issue_id IN ({})",
+          WHERE j.issue_id IN ({})
+            AND NOT EXISTS (
+                SELECT 1 FROM artifacts newer INDEXED BY idx_artifacts_output_job_version
+                 WHERE newer.job_id = a.job_id
+                   AND newer.output_name IS a.output_name
+                   AND newer.version > a.version
+            )",
         placeholders(issues)
     )
 }
@@ -1899,7 +1908,7 @@ impl RetirementReason {
 ///   becomes deliverable again.
 /// - [`Verdict::Suspended`] means not deliverable *now*, with no proof of
 ///   terminality: an unanswered question on a closed issue, a review push whose
-///   issue carries no merge request or plan artifact at all, a resolution notice
+///   issue carries no merge request or output artifact at all, a resolution notice
 ///   whose issue was reopened. Reopening the issue restores deliverability, so
 ///   retiring would destroy a live obligation.
 ///
@@ -2306,8 +2315,8 @@ async fn resolve_subjects(
             // `merge_requests.job_id` is unique (`idx_mr_job`), so a job either
             // opened exactly one PR or none.
             let mut jobs_with_mr: HashSet<String> = HashSet::new();
-            let mut unconfirmed_plan = HashSet::new();
-            let mut any_plan = HashSet::new();
+            let mut unconfirmed_output = HashSet::new();
+            let mut any_output = HashSet::new();
             let mut create_pr = HashSet::new();
             let mut create_pr_awaiting_mr = HashSet::new();
             if !review_ids.is_empty() {
@@ -2343,18 +2352,6 @@ async fn resolve_subjects(
                 while let Some(row) = rows.next().await? {
                     let issue_id = row.text(0)?;
                     match row.text(1)?.as_str() {
-                        "plan" => {
-                            // Terminality needs positive evidence, so "has a
-                            // plan artifact" is tracked separately from "has an
-                            // UNCONFIRMED one". Without the distinction an issue
-                            // that never had a plan is indistinguishable from
-                            // one whose plan review completed, and only the
-                            // second may retire.
-                            if row.opt_i64(2)? == Some(0) {
-                                unconfirmed_plan.insert(issue_id.clone());
-                            }
-                            any_plan.insert(issue_id);
-                        }
                         "create-pr" => {
                             // Which review GENERATION the evidence belongs to.
                             //
@@ -2390,9 +2387,19 @@ async fn resolve_subjects(
                             }
                             create_pr.insert(issue_id);
                         }
-                        // Every other artifact type rides along in the same
-                        // index-driven read and decides nothing. Naming the two
-                        // that do in SQL is precisely what cost the index.
+                        _ if row.opt_text(5)?.is_none() => {
+                            // Only top-level output heads await confirmation.
+                            // Old delegated returns may be stored unconfirmed.
+                            // Only chain heads reach this pass. Confirmation of
+                            // a head must not leave an older unconfirmed version
+                            // holding the review open.
+                            if row.opt_i64(2)? == Some(0) {
+                                unconfirmed_output.insert(issue_id.clone());
+                            }
+                            // Positive evidence distinguishes a completed review
+                            // from an issue that has not published anything yet.
+                            any_output.insert(issue_id);
+                        }
                         _ => {}
                     }
                 }
@@ -2471,7 +2478,7 @@ async fn resolve_subjects(
                     }
                     Referent::Review => {
                         if open_mr.contains(issue_id)
-                            || unconfirmed_plan.contains(issue_id)
+                            || unconfirmed_output.contains(issue_id)
                             || (create_pr.contains(issue_id) && !any_mr.contains(issue_id))
                         {
                             Verdict::Live
@@ -2482,15 +2489,15 @@ async fn resolve_subjects(
                             // generation, not this push, so it proves nothing
                             // here. Not deliverable yet, not terminal either.
                             Verdict::Suspended
-                        } else if any_mr.contains(issue_id) || any_plan.contains(issue_id) {
+                        } else if any_mr.contains(issue_id) || any_output.contains(issue_id) {
                             // A merge request exists and is not open (merged or
-                            // closed), or a plan exists with nothing left
+                            // closed), or an output exists with nothing left
                             // unconfirmed, and no newer create-pr artifact is
                             // waiting on a PR row. The review this push names
                             // has been had.
                             Verdict::Terminal(RetirementReason::ReviewResolved)
                         } else {
-                            // No merge request, no plan: nothing durable to
+                            // No merge request, no output: nothing durable to
                             // review yet. The create-pr pre-open window lands
                             // here once its PR row appears, and a push for an
                             // issue that never produced either stays pending
@@ -3205,6 +3212,11 @@ mod tests {
              it, and intersecting that set per job is the 8.2-second sweep \
              coming back. Nothing in this statement may mention \
              artifact_type:\n{facts}"
+        );
+
+        assert!(
+            facts.contains("SEARCH newer USING COVERING INDEX idx_artifacts_output_job_version"),
+            "the head probe must seek the output\'s version chain:\n{facts}"
         );
 
         let merge_requests = query_plan(db, &review_merge_requests_sql(batch), ids).await;
@@ -4116,6 +4128,50 @@ mod tests {
             .unwrap();
         // Confirmed + no PR -> dead.
         assert!(!lazy_resolve_live(&db, &p).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn lazy_resolve_review_uses_confirmation_of_any_output_head() {
+        let db = migrated_db().await;
+        seed(&db).await;
+        db.execute_script(
+            "INSERT INTO jobs(id,project_id,issue_id,execution_id,parent_job_id,status,created_at,updated_at)
+               VALUES('legacy-task','p','issue-1','exec-1','child-job','complete',1,1);
+             INSERT INTO artifacts(id,job_id,artifact_type,output_name,data,version,confirmed,created_at,updated_at)
+               VALUES('legacy-return','legacy-task','return','return','{}',1,0,1,1);",
+        )
+        .await
+        .unwrap();
+        assert_eq!(review_verdict(&db).await, Verdict::Suspended);
+        for kind in ["report", "custom-review-output"] {
+            let p = sample_push(
+                "review:cairn://p/proj/2",
+                &format!("cairn://p/proj/2/1/planner/{kind}"),
+            );
+            db.execute_script(format!(
+                "INSERT INTO artifacts
+                   (id, job_id, artifact_type, schema_version, data, version, output_name, confirmed, created_at, updated_at)
+                 VALUES('{kind}-1','child-job','{kind}',1,'{{}}',1,'{kind}',0,1,1);"
+            ))
+            .await
+            .unwrap();
+            assert_eq!(review_verdict(&db).await, Verdict::Live);
+            assert!(lazy_resolve_live(&db, &p).await.unwrap());
+
+            // Confirmation affects only the new head, not its older version.
+            db.execute_script(format!(
+                "INSERT INTO artifacts
+                   (id, job_id, artifact_type, schema_version, data, version, output_name, confirmed, created_at, updated_at)
+                 VALUES('{kind}-2','child-job','{kind}',1,'{{}}',2,'{kind}',1,2,2);"
+            ))
+            .await
+            .unwrap();
+            assert_eq!(
+                review_verdict(&db).await,
+                Verdict::Terminal(RetirementReason::ReviewResolved)
+            );
+            assert!(!lazy_resolve_live(&db, &p).await.unwrap());
+        }
     }
 
     #[tokio::test]
