@@ -36,7 +36,8 @@ use cairn_common::query::QueryParam;
 
 use super::common::{find_node_job, node_branch, read_resource};
 use cairn_core::internal::orchestrator::base_advance::{
-    cancel_action, inflight_run_batch_on_branch, mutation_boundary_hold, InflightRunBatch,
+    cancel_action, inflight_run_batch_on_branch, mutation_boundary_hold, terminal_checkout_hold,
+    terminal_checkout_holds, InflightRunBatch, TerminalCheckoutHold,
 };
 use cairn_core::internal::orchestrator::conflict_session::{
     assess_session_tip, load_active_session, load_latest_session, load_reconcile_pass,
@@ -688,17 +689,27 @@ async fn render_closed_session(
     // happened to that advance.
     let standing = load_base_standing(orch, rows, view, branch).await;
     let now = match &standing {
-        Ok(standing) if !standing.carries_base => format!(
-            "\n⚠️ **Since then, the base has moved again.** `{}` is now at `{}`, which this \
+        Ok(standing) if !standing.carries_base => {
+            format!(
+                "\n⚠️ **Since then, the base has moved again.** `{}` is now at `{}`, which this \
              branch's ancestry does not contain, and no session opened for it. The outcome above \
              is history, not this branch's current standing.\n\n## Where the advance \
              stands\n\n{}\n{}\n{}\n",
-            standing.base_branch,
-            standing.destination,
-            load_advance_state(orch, db, job_id, branch, standing).await,
-            standing.superseded_note(),
-            replay_next_action(&standing.base_branch, blocked),
-        ),
+                standing.base_branch,
+                standing.destination,
+                load_advance_state(
+                    orch,
+                    db,
+                    job_id,
+                    branch,
+                    standing,
+                    &held_terminals(orch, rows, branch)
+                )
+                .await,
+                standing.superseded_note(),
+                replay_next_action(&standing.base_branch, blocked),
+            )
+        }
         Ok(standing) if standing.origin_drift.is_some() => format!(
             "\nThe branch carries its base's tip as the store holds it, but the store's copy of \
              the base is behind origin.\n{}{}",
@@ -1144,10 +1155,23 @@ async fn load_advance_state(
     job_id: &str,
     branch: &str,
     standing: &BaseStanding,
+    terminals: &[TerminalCheckoutHold],
 ) -> String {
     let pass = load_reconcile_pass(db, branch, &standing.store_path, &standing.destination).await;
     let hold = with_live_progress(orch, inflight_run_batch_on_branch(db, job_id, branch).await);
-    advance_state(&standing.destination, &pass, &hold)
+    advance_state(&standing.destination, &pass, &hold, terminals)
+}
+
+/// The terminal checkouts on this branch that a running command keeps behind
+/// it, as this runner holds them.
+fn held_terminals(
+    orch: &Orchestrator,
+    rows: &NodeRebaseRows,
+    branch: &str,
+) -> Vec<TerminalCheckoutHold> {
+    rows.project_id()
+        .map(|project_id| terminal_checkout_holds(orch, project_id, branch))
+        .unwrap_or_default()
 }
 
 /// The live hold with where its batch stands now, when this runner holds it.
@@ -1173,8 +1197,9 @@ fn advance_state(
     destination: &str,
     pass: &Result<Option<ReplayPass>, String>,
     hold: &Result<Option<InflightRunBatch>, String>,
+    terminals: &[TerminalCheckoutHold],
 ) -> String {
-    let held_now = match hold {
+    let batch_now = match hold {
         Ok(Some(batch)) => format!(
             " A {} is in flight on this branch now, and nothing moves the branch under it until \
              that batch ends.",
@@ -1184,6 +1209,10 @@ fn advance_state(
         Err(error) => {
             format!(" Whether a run batch on this branch is in flight is unknown: {error}.")
         }
+    };
+    let held_now = match terminal_checkout_hold(terminals) {
+        Some(terminals) => format!("{batch_now} {terminals}"),
+        None => batch_now,
     };
     let pass = match pass {
         Err(error) => {
@@ -1227,7 +1256,7 @@ fn advance_state(
             "**Deferred.** A base-advance pass onto `{destination}` reached this branch{at} and \
              stopped at the mutation boundary without attempting the rebase. It recorded:\
              {quoted}{}",
-            mutation_boundary_hold(hold)
+            mutation_boundary_hold(hold, terminals)
         ),
         (_, Some("failed")) => format!(
             "**Attempted and failed** ({}){at}. The diagnostic says what the pass changed.\
@@ -1597,10 +1626,11 @@ async fn render_no_session(
     };
     let superseded = format!("{}{}", standing.superseded_note(), standing.origin_note());
     let stale_base = standing.origin_drift.is_some();
+    let terminals = held_terminals(orch, rows, branch);
     let advance = if standing.carries_base {
         String::new()
     } else {
-        load_advance_state(orch, db, job_id, branch, &standing).await
+        load_advance_state(orch, db, job_id, branch, &standing, &terminals).await
     };
     let BaseStanding {
         base_branch,
@@ -1617,10 +1647,13 @@ async fn render_no_session(
         );
     }
     if carries_base {
+        let terminals = terminal_checkout_hold(&terminals)
+            .map(|terminals| format!("\n{terminals}\n"))
+            .unwrap_or_default();
         return format!(
             "# Rebase session\n\nNo conflict resolution session for `{branch}`, and none is \
              needed: the branch already carries `{base_branch}` at `{destination}` in its \
-             ancestry. Nothing needs doing here.\n{superseded}"
+             ancestry. Nothing needs doing here.\n{terminals}{superseded}"
         );
     }
 
@@ -3058,7 +3091,7 @@ mod tests {
     /// builder's own run batch. Each recorded state is now said as itself.
     #[test]
     fn an_advance_owed_by_a_branch_with_no_session_is_stated_from_the_record() {
-        let deferred = advance_state("279ddbcf", &Ok(Some(deferred_pass())), &held());
+        let deferred = advance_state("279ddbcf", &Ok(Some(deferred_pass())), &held(), &[]);
         assert!(deferred.contains("**Deferred.**"), "{deferred}");
         assert!(
             deferred.contains(
@@ -3071,7 +3104,7 @@ mod tests {
         assert!(!deferred.contains("stopping the turn"), "{deferred}");
         assert!(!deferred.contains("never ran"), "{deferred}");
 
-        let released = advance_state("279ddbcf", &Ok(Some(deferred_pass())), &Ok(None));
+        let released = advance_state("279ddbcf", &Ok(Some(deferred_pass())), &Ok(None), &[]);
         assert!(
             released.contains("**Deferred.**")
                 && released.contains("No committing run batch holds this branch")
@@ -3079,11 +3112,11 @@ mod tests {
             "a hold whose batch has ended says what carries the branch from here: {released}"
         );
 
-        let never = advance_state("279ddbcf", &Ok(None), &Ok(None));
+        let never = advance_state("279ddbcf", &Ok(None), &Ok(None), &[]);
         assert!(never.contains("**Never ran.**"), "{never}");
         assert!(!never.contains("Deferred"), "{never}");
 
-        let unread = advance_state("279ddbcf", &Err("no such table".to_string()), &held());
+        let unread = advance_state("279ddbcf", &Err("no such table".to_string()), &held(), &[]);
         assert!(
             unread.contains("**unknown**") && unread.contains("no such table"),
             "{unread}"
@@ -3096,7 +3129,7 @@ mod tests {
         let mut contradictory = deferred_pass();
         contradictory.intent_status = Some("completed".to_string());
         contradictory.outcome_kind = Some("rebased_clean".to_string());
-        let contradictory = advance_state("279ddbcf", &Ok(Some(contradictory)), &Ok(None));
+        let contradictory = advance_state("279ddbcf", &Ok(Some(contradictory)), &Ok(None), &[]);
         assert!(contradictory.contains("**Unknown.**"), "{contradictory}");
     }
 

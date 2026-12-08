@@ -1150,6 +1150,37 @@ impl Fleet {
     }
 }
 
+type HomeGrantObserver = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
+impl Fleet {
+    /// Call `observer` with the job id and request id each time a batch bound
+    /// to a job's home is actually granted to its machine: the moment the
+    /// home's checkout starts moving to the batch's base. A batch withdrawn,
+    /// cancelled or refused before its grant is never reported. The observer
+    /// runs on the dispatch path and must not block.
+    pub(crate) fn subscribe_home_granted(
+        &self,
+        observer: impl Fn(&str, &str) + Send + Sync + 'static,
+    ) {
+        self.home_grant_observers
+            .lock()
+            .unwrap()
+            .push(Arc::new(observer));
+    }
+
+    pub(crate) fn note_home_granted(&self, job_id: &str, request_id: &str) {
+        let observers = self.home_grant_observers.lock().unwrap().clone();
+        for observer in &observers {
+            observer(job_id, request_id);
+        }
+    }
+
+    /// Resolves once this runner has begun to stop.
+    pub(crate) async fn runner_stopped(&self) {
+        self.runner_stop.stopped().await;
+    }
+}
+
 pub(crate) mod node_scratch;
 pub use inference::DeploymentReportReceived;
 pub use inference::{build_presence, BuildPresence, Holdings};
@@ -1447,6 +1478,7 @@ pub struct Fleet {
     last_telemetry_bounce_unix_ms: Arc<Mutex<u64>>,
     resident_process_subscribers: Arc<Mutex<ResidentProcessSubscribers>>,
     job_residency_observers: Arc<Mutex<JobResidencyObservers>>,
+    home_grant_observers: Arc<Mutex<Vec<HomeGrantObserver>>>,
     node_scratch_subscribers: Arc<Mutex<Vec<node_scratch::NodeScratchSubscriber>>>,
     /// At most one live work item per question. The single chokepoint fact that
     /// makes duplicate answers unrepresentable rather than merely suppressed;
@@ -2706,6 +2738,7 @@ impl Fleet {
                 machine_services: Vec::new(),
                 credential_floor_service_residents: false,
                 resident_output_end: false,
+                terminal_command_hold: false,
                 service_bounds: None,
             },
             current_load: 0,

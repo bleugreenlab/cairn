@@ -1778,10 +1778,53 @@ pub async fn shares_live_branch(db: &LocalDb, job_id: &str, other: &str) -> Resu
 
 /// What a deferral at the mutation boundary is waiting on, read from the live
 /// suspension rows of every job on the branch: the batch that holds it, that
-/// nothing does any more, or that this could not be read. Shared by the rebase
-/// page and the replay request's answer so the two never describe the same
-/// hold differently.
-pub fn mutation_boundary_hold(batch: &Result<Option<InflightRunBatch>, String>) -> String {
+/// nothing does any more, or that this could not be read; and, after it, any
+/// terminal checkout on the branch that a running command keeps behind it
+/// ([`terminal_checkout_hold`]). Shared by the rebase page and the replay
+/// request's answer so the two never describe the same hold differently.
+pub fn mutation_boundary_hold(
+    batch: &Result<Option<InflightRunBatch>, String>,
+    terminals: &[TerminalCheckoutHold],
+) -> String {
+    let batch = batch_boundary_hold(batch);
+    match terminal_checkout_hold(terminals) {
+        Some(terminals) => format!("{batch} {terminals}"),
+        None => batch,
+    }
+}
+
+/// The terminal half of [`mutation_boundary_hold`], said on its own where no
+/// rebase was deferred: the branch moved, and these checkouts did not follow it
+/// because a command is running in one of their terminals.
+pub fn terminal_checkout_hold(holds: &[TerminalCheckoutHold]) -> Option<String> {
+    if holds.is_empty() {
+        return None;
+    }
+    Some(
+        holds
+            .iter()
+            .map(|hold| {
+                format!(
+                    "The branch is at `{head}`, but a terminal checkout on it stays at {at}, held \
+                     by {held_by}: a base advance does not rewrite a tree under a running \
+                     command. It moves when that command ends, and the terminal's output then \
+                     says `checkout advanced`. Until then, a command sent to that terminal \
+                     aligns the checkout to the branch first, and a run batch in that job's home \
+                     moves it as the batch enters, under whatever is still running there.",
+                    head = short_commit(&hold.head),
+                    at = hold.checkout.as_deref().map_or_else(
+                        || "an earlier commit".to_string(),
+                        |at| format!("`{}`", short_commit(at))
+                    ),
+                    held_by = hold.held_by,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
+fn batch_boundary_hold(batch: &Result<Option<InflightRunBatch>, String>) -> String {
     match batch {
         Ok(Some(batch)) => format!(
             "It is held by {}. \
@@ -2254,6 +2297,313 @@ async fn materialize_markers_for_branch(
 struct ResidencyRefresh {
     failed: usize,
     deferred: Vec<(String, String)>,
+    /// Leases whose refresh a command running in one of their terminals holds.
+    held: Vec<TerminalCheckoutHold>,
+}
+
+/// A live terminal lease whose checkout a base advance did not move, because
+/// a command is running in one of its terminals (or whether one is cannot be
+/// told). The branch moved; this checkout follows it once the command ends.
+///
+/// Held in this process only. After a restart nothing rechecks it: the
+/// checkout stays where it is until a command is delivered to one of its
+/// terminals (which aligns it first) or the branch advances again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalCheckoutHold {
+    pub project_id: String,
+    pub branch: String,
+    pub job_id: String,
+    /// The commit the checkout stays at, when its executor said.
+    pub checkout: Option<String>,
+    /// The branch head it is owed.
+    pub head: String,
+    /// What holds it, as a phrase: the terminals and why each does.
+    pub held_by: String,
+}
+
+/// One runner's held terminal checkouts, keyed by lease, and the jobs a
+/// watcher is rechecking. Lives on the runner's `PtyState`.
+#[derive(Default)]
+pub struct TerminalCheckoutHolds {
+    holds: std::sync::Mutex<std::collections::HashMap<String, TerminalCheckoutHold>>,
+    watches: std::sync::Mutex<BTreeSet<String>>,
+}
+
+impl TerminalCheckoutHolds {
+    fn holds(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, TerminalCheckoutHold>> {
+        self.holds.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn watches(&self) -> std::sync::MutexGuard<'_, BTreeSet<String>> {
+        self.watches.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Every hold on job `job_id`'s leases, removed.
+    fn take_job(&self, job_id: &str) -> Vec<(String, TerminalCheckoutHold)> {
+        let mut holds = self.holds();
+        let keys: Vec<String> = holds
+            .iter()
+            .filter(|(_, hold)| hold.job_id == job_id)
+            .map(|(key, _)| key.clone())
+            .collect();
+        keys.into_iter()
+            .filter_map(|key| holds.remove(&key).map(|hold| (key, hold)))
+            .collect()
+    }
+}
+
+fn terminal_holds(
+    orch: &Orchestrator,
+) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, TerminalCheckoutHold>> {
+    orch.pty_state.terminal_checkouts.holds()
+}
+
+/// The terminal checkouts on `branch` that a running command holds behind it.
+pub fn terminal_checkout_holds(
+    orch: &Orchestrator,
+    project_id: &str,
+    branch: &str,
+) -> Vec<TerminalCheckoutHold> {
+    let mut holds: Vec<TerminalCheckoutHold> = terminal_holds(orch)
+        .values()
+        .filter(|hold| hold.project_id == project_id && hold.branch == branch)
+        .cloned()
+        .collect();
+    holds.sort_by(|a, b| a.job_id.cmp(&b.job_id));
+    holds
+}
+
+fn short_commit(commit: &str) -> &str {
+    &commit[..commit.len().min(12)]
+}
+
+/// Pause between rechecks of a held terminal checkout, doubling to the
+/// ceiling. A command delivered to the terminal aligns its checkout at once,
+/// so this bounds only how long an idle terminal sits behind its branch.
+const HELD_RECHECK_FIRST: std::time::Duration = std::time::Duration::from_secs(2);
+const HELD_RECHECK_CEILING: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Record `hold` for the lease `holder_key`, telling the job's owner when it
+/// starts holding, and keep one watcher rechecking the job until its holds end.
+fn hold_terminal_checkout(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    holder_key: &str,
+    hold: TerminalCheckoutHold,
+) {
+    let newly = terminal_holds(orch)
+        .insert(holder_key.to_string(), hold.clone())
+        .is_none();
+    if newly {
+        log::info!(
+            "terminal lease {holder_key} kept at {:?} behind `{}` at {}: held by {}",
+            hold.checkout,
+            hold.branch,
+            hold.head,
+            hold.held_by
+        );
+        if let Some(run_id) = latest_run_for_job(db, &hold.job_id) {
+            let note = format!(
+                "⏸ [Terminal checkout held] {}",
+                terminal_checkout_hold(std::slice::from_ref(&hold)).unwrap_or_default()
+            );
+            if let Err(error) = queue_system_direct(orch, &run_id, &note, DeliveryUrgency::Steer) {
+                log::error!(
+                    "could not tell job {} its terminal checkout is held: {error}",
+                    hold.job_id
+                );
+            }
+        }
+    }
+    watch_held_terminal_checkouts(orch.clone(), hold.job_id);
+}
+
+/// The lease `holder_key` reached `head`: end its hold, if it had one, with a
+/// line in each of its terminals' output and a note to the job's owner.
+async fn release_terminal_checkout_hold(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    holder_key: &str,
+    head: &str,
+) {
+    let Some(hold) = terminal_holds(orch).remove(holder_key) else {
+        return;
+    };
+    let from = hold
+        .checkout
+        .as_deref()
+        .map_or("an earlier commit", short_commit);
+    let marker = format!(
+        "\r\n[cairn] checkout advanced {from} -> {} by base advance\r\n",
+        short_commit(head)
+    );
+    for session in live_terminal_sessions(db, holder_key).await {
+        crate::mcp::handlers::terminal::announce_in_terminal(orch, &session, &marker);
+    }
+    if let Some(run_id) = latest_run_for_job(db, &hold.job_id) {
+        let note = format!(
+            "[Terminal checkout advanced] The command that held this job's terminal checkout \
+             has ended, and the checkout advanced {from} -> {}, the head of `{}`. The \
+             terminal's output carries the same line.",
+            short_commit(head),
+            hold.branch
+        );
+        if let Err(error) = queue_system_direct(orch, &run_id, &note, DeliveryUrgency::Passive) {
+            log::warn!(
+                "could not tell job {} its terminal checkout advanced: {error}",
+                hold.job_id
+            );
+        }
+    }
+}
+
+/// Installed once per runner. A batch granted into a job's home moves the
+/// home's checkout to the branch head as it enters, under whatever that job's
+/// terminals are still running, so any hold on them ends there and is said in
+/// their output. Only the grant counts: a batch still queued, cancelled or
+/// refused has moved nothing. Holds only the parts it needs, never the
+/// orchestrator, which owns the fleet this is subscribed to.
+pub(crate) fn observe_home_grants(orch: &Orchestrator) {
+    let pty_state = orch.pty_state.clone();
+    let services = orch.services.clone();
+    let dbs = orch.db.clone();
+    orch.fleet
+        .subscribe_home_granted(move |job_id, request_id| {
+            let taken = pty_state.terminal_checkouts.take_job(job_id);
+            if taken.is_empty() {
+                return;
+            }
+            let batch = crate::mcp::handlers::run::occupancy::occupant(job_id)
+                .filter(|occupant| occupant.request_id == request_id && !occupant.handle.is_empty())
+                .map_or_else(
+                    || "a run batch".to_string(),
+                    |occupant| format!("run batch {}", occupant.handle),
+                );
+            let (pty_state, services, dbs) = (pty_state.clone(), services.clone(), dbs.clone());
+            let job_id = job_id.to_string();
+            cairn_common::task::spawn(async move {
+                announce_batch_moved_checkout(&pty_state, &services, &dbs, &job_id, &batch, taken)
+                    .await;
+            });
+        });
+}
+
+async fn announce_batch_moved_checkout(
+    pty_state: &crate::services::PtyState,
+    services: &crate::services::Services,
+    dbs: &Arc<crate::db::DbState>,
+    job_id: &str,
+    batch: &str,
+    taken: Vec<(String, TerminalCheckoutHold)>,
+) {
+    {
+        let db = match owning_db_for_job(dbs, job_id).await {
+            Ok(db) => db,
+            Err(error) => {
+                log::warn!("announce a run batch's checkout move for job {job_id}: {error}");
+                return;
+            }
+        };
+        for (key, hold) in taken {
+            let from = hold
+                .checkout
+                .as_deref()
+                .map_or("an earlier commit", short_commit);
+            let marker = format!(
+                "\r\n[cairn] checkout advancing {from} -> the head of `{}` for {batch}; \
+                 a command still running here may read files from both\r\n",
+                hold.branch
+            );
+            for session in live_terminal_sessions(&db, &key).await {
+                crate::mcp::handlers::terminal::announce_in_terminal_on(
+                    pty_state,
+                    &*services.emitter,
+                    &session,
+                    &marker,
+                );
+            }
+        }
+    }
+}
+
+/// Recheck job `job_id`'s held terminal checkouts, backing off to
+/// [`HELD_RECHECK_CEILING`], until none is held or the runner stops. One
+/// watcher per job. Unit tests drive the recheck themselves and start none.
+fn watch_held_terminal_checkouts(orch: Orchestrator, job_id: String) {
+    if cfg!(test)
+        || !orch
+            .pty_state
+            .terminal_checkouts
+            .watches()
+            .insert(job_id.clone())
+    {
+        return;
+    }
+    cairn_common::task::spawn(async move {
+        let mut wait = HELD_RECHECK_FIRST;
+        loop {
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                () = orch.fleet.runner_stopped() => break,
+            }
+            wait = (wait * 2).min(HELD_RECHECK_CEILING);
+            {
+                // Under the watch lock, so a hold recorded after this look
+                // finds no watcher and starts one.
+                let mut watches = orch.pty_state.terminal_checkouts.watches();
+                if !terminal_holds(&orch)
+                    .values()
+                    .any(|hold| hold.job_id == job_id)
+                {
+                    watches.remove(&job_id);
+                    return;
+                }
+            }
+            match vacated_job_head(&orch, &job_id).await {
+                Ok(Some((db, project_id, branch, _))) => {
+                    refresh_terminal_residencies(&orch, &db, &project_id, &branch, Some(&job_id))
+                        .await;
+                }
+                Ok(None) => terminal_holds(&orch).retain(|_, hold| hold.job_id != job_id),
+                Err(error) => log::warn!("recheck held terminal checkouts of {job_id}: {error}"),
+            }
+        }
+        orch.pty_state.terminal_checkouts.watches().remove(&job_id);
+    });
+}
+
+async fn live_terminal_sessions(db: &LocalDb, holder_key: &str) -> Vec<String> {
+    let holder = holder_key.to_string();
+    db.read(|conn| {
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    "SELECT session_id FROM job_terminals
+                     WHERE residency_holder = ?1 AND status = 'running'",
+                    [holder.as_str()],
+                )
+                .await?;
+            let mut sessions = Vec::new();
+            while let Some(row) = rows.next().await? {
+                sessions.push(row.text(0)?);
+            }
+            Ok(sessions)
+        })
+    })
+    .await
+    .unwrap_or_else(|error| {
+        log::warn!("read the live terminals of lease {holder_key}: {error}");
+        Vec::new()
+    })
+}
+
+/// How one terminal lease's refresh came out.
+enum LeaseRefresh {
+    Settled,
+    Held(TerminalCheckoutHold),
+    Failed,
 }
 
 /// A vacancy refresh deliberately resolves the job's branch again. Multiple
@@ -2354,6 +2704,20 @@ fn terminal_refresh_order(holder: &str) -> Arc<tokio::sync::Mutex<()>> {
     lock
 }
 
+/// Bring every live terminal lease on `branch` (or only `only_job`'s) to the
+/// branch's current head, except where what runs there must not have its tree
+/// moved: a run batch in the job's home defers it to that batch's release, and
+/// a command running in one of its terminals holds it
+/// ([`TerminalCheckoutHold`]) until a recheck finds every terminal there at its
+/// prompt. A terminal that is its own command (an agent's `shell -c`) holds it
+/// for its whole life, so its checkout never moves under it.
+///
+/// `require_clean: false` is deliberate. With a live process in the cell the
+/// executor aligns by carrying forward (`git checkout`, never a reset or a
+/// capture): a file a command wrote is carried with the tree, or the advance is
+/// refused over it, so nothing a terminal wrote is discarded. What broke a
+/// running command was the move itself, which the hold keeps from happening
+/// under it.
 async fn refresh_terminal_residencies(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -2371,10 +2735,12 @@ async fn refresh_terminal_residencies(
     };
     let mut refresh = ResidencyRefresh::default();
     let mut failed = 0;
+    let mut live = BTreeSet::new();
     for (residency_holder, incarnation_id, cell_epoch, job_id) in leases {
         if only_job.is_some_and(|id| id != job_id) {
             continue;
         }
+        live.insert(residency_holder.clone());
         let Some(holder) =
             cairn_common::executor_protocol::ResidencyHolder::parse_storage_key(&residency_holder)
         else {
@@ -2414,6 +2780,28 @@ async fn refresh_terminal_residencies(
                 continue;
             }
         };
+        let hold_at = |checkout: Option<String>, held_by: String| TerminalCheckoutHold {
+            project_id: project_id.to_string(),
+            branch: branch.to_string(),
+            job_id: job_id.clone(),
+            checkout,
+            head: current_head.clone(),
+            held_by,
+        };
+        // Fail closed: an executor that cannot hold the refresh would move the
+        // tree under whatever runs there, so it is sent none.
+        if orch.fleet.holds_refresh_for_terminal_command(&holder) == Some(false) {
+            let hold = hold_at(
+                None,
+                "its machine's executor, which predates the check for a running command, so \
+                 whether one is running there cannot be told"
+                    .into(),
+            );
+            hold_terminal_checkout(orch, &db, &residency_holder, hold.clone());
+            refresh.held.push(hold);
+            continue;
+        }
+        let held_at = hold_at(None, String::new());
         // Dispatch transfers ownership before the first send. Dropping the
         // observing JoinHandle (for example, after_install's timeout) cannot
         // release the home or let a newer refresh overtake this remote work.
@@ -2436,9 +2824,26 @@ async fn refresh_terminal_residencies(
                         },
                         base_commit: new_tip.to_string(),
                         require_clean: false,
+                        hold_for_terminal_command: true,
                     },
                 )
                 .await;
+            if let ResidencyResult::CheckoutHeld {
+                checkout, held_by, ..
+            } = result
+            {
+                let hold = TerminalCheckoutHold {
+                    checkout: Some(checkout),
+                    held_by: held_by
+                        .iter()
+                        .map(|hold| format!("terminal `{}` ({})", hold.slug, hold.reason))
+                        .collect::<Vec<_>>()
+                        .join(" and "),
+                    ..held_at
+                };
+                hold_terminal_checkout(&orch, &db, &residency_holder, hold.clone());
+                return LeaseRefresh::Held(hold);
+            }
             if let ResidencyResult::Failed {
                 kind, diagnostic, ..
             } = result
@@ -2447,7 +2852,7 @@ async fn refresh_terminal_residencies(
                     log::warn!(
                     "terminal lease {residency_holder} could not be refreshed while its executor is disconnected: {diagnostic}"
                 );
-                    return 1;
+                    return LeaseRefresh::Failed;
                 }
                 // A lease its executor no longer has, or has moved to a newer cell
                 // epoch, holds none of the processes this branch's running
@@ -2464,7 +2869,8 @@ async fn refresh_terminal_residencies(
                     log::info!(
                     "terminal lease {residency_holder} at cell epoch {cell_epoch} is no longer current on its executor ({diagnostic}); terminal liveness reconciliation settles the terminals bound to it"
                 );
-                    return 0;
+                    terminal_holds(&orch).remove(&residency_holder);
+                    return LeaseRefresh::Settled;
                 }
                 log::error!("committed branch advance could not refresh terminal lease {residency_holder}: {diagnostic}");
                 if let Some(run_id) = latest_run_for_job(&db, &job_id) {
@@ -2479,15 +2885,29 @@ async fn refresh_terminal_residencies(
                     );
                     }
                 }
-                return 1;
+                return LeaseRefresh::Failed;
             }
-            0
+            release_terminal_checkout_hold(&orch, &db, &residency_holder, new_tip).await;
+            LeaseRefresh::Settled
         });
-        failed += completion.await.unwrap_or_else(|error| {
-            log::error!("terminal refresh completion worker failed: {error}");
-            1
-        });
+        match completion.await {
+            Ok(LeaseRefresh::Settled) => {}
+            Ok(LeaseRefresh::Held(hold)) => refresh.held.push(hold),
+            Ok(LeaseRefresh::Failed) => failed += 1,
+            Err(error) => {
+                log::error!("terminal refresh completion worker failed: {error}");
+                failed += 1;
+            }
+        }
     }
+    // A hold on a lease that no longer has a running terminal is owed to
+    // nobody: the command that held it has ended with its terminal.
+    terminal_holds(orch).retain(|key, hold| {
+        live.contains(key)
+            || hold.project_id != project_id
+            || hold.branch != branch
+            || only_job.is_some_and(|id| id != hold.job_id)
+    });
     refresh.failed = failed;
     refresh
 }
@@ -4979,7 +5399,7 @@ mod tests {
             "{}",
             batch.describe_at(started + 14 * 60_000)
         );
-        let said = mutation_boundary_hold(&Ok(Some(batch)));
+        let said = mutation_boundary_hold(&Ok(Some(batch)), &[]);
         assert!(said.contains("now running item 3 of 5"), "{said}");
         assert!(
             said.contains(
@@ -5013,7 +5433,7 @@ mod tests {
         );
         let mut unresolved = held().unwrap().unwrap();
         unresolved.holder = None;
-        let said = mutation_boundary_hold(&Ok(Some(unresolved)));
+        let said = mutation_boundary_hold(&Ok(Some(unresolved)), &[]);
         assert!(
             said.contains("`batches/3` under job `job-builder`"),
             "{said}"
@@ -5226,7 +5646,7 @@ mod tests {
             "names whose turn to stop: {}",
             batch.describe()
         );
-        let said = mutation_boundary_hold(&hold);
+        let said = mutation_boundary_hold(&hold, &[]);
         assert!(
             said.contains("`batches/request-child`") && !said.contains("nothing holds"),
             "{said}"
@@ -5355,7 +5775,7 @@ mod tests {
                 progress: None,
             })
         );
-        let said = mutation_boundary_hold(&hold);
+        let said = mutation_boundary_hold(&hold, &[]);
         assert!(said.contains("`batches/req-detached`"), "{said}");
         assert!(
             said.contains(
@@ -6161,6 +6581,286 @@ mod tests {
         })
         .await
         .expect("all refresh ownership releases after the final executor reply");
+    }
+
+    /// A job of the preparation harness's project with a live run and one
+    /// running terminal on the job's home, whose transcript is returned.
+    async fn held_terminal_fixture(
+        h: &super::preparation::tests::Harness,
+        job: &str,
+    ) -> (
+        tokio::sync::mpsc::UnboundedReceiver<cairn_common::executor_protocol::ExecutorMessage>,
+        u64,
+        cairn_common::executor_protocol::PersistentCellState,
+        std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<u8>>>,
+    ) {
+        use super::preparation::tests::JOB;
+        h.db.execute(
+            "INSERT INTO jobs (id, project_id, issue_id, status, branch, created_at, updated_at)
+             SELECT ?1, project_id, issue_id, status, branch, created_at, updated_at FROM jobs WHERE id = ?2",
+            (job, JOB),
+        )
+        .await
+        .unwrap();
+        h.db.execute(
+            "INSERT INTO runs (id, issue_id, project_id, job_id, status, created_at, updated_at)
+             VALUES ('run-' || ?1, 'issue-1', 'proj-1', ?1, 'live', 1, 1)",
+            [job],
+        )
+        .await
+        .unwrap();
+        let (executor, generation, cell) = h
+            .orch
+            .fleet
+            .attach_job_home_for_test("proj-1", job, &h.repo);
+        let residency = cell.residency.as_ref().unwrap();
+        let session = format!("{job}-session");
+        h.db.execute(
+            "INSERT INTO job_terminals (id, job_id, session_id, command, status, created_at, slug,
+                residency_holder, residency_incarnation_id, cell_epoch)
+             VALUES (?1 || '-terminal', ?1, ?2, 'cargo test', 'running', 1, 'compile', ?3, ?4, ?5)",
+            params![
+                job,
+                session.as_str(),
+                residency.holder.storage_key(),
+                residency.incarnation_id.as_str(),
+                cell.cell_epoch as i64
+            ],
+        )
+        .await
+        .unwrap();
+        let transcript =
+            crate::mcp::handlers::terminal::transcript_session_for_test(&h.orch, &session);
+        (executor, generation, cell, transcript)
+    }
+
+    fn transcript_text(transcript: &std::sync::Mutex<std::collections::VecDeque<u8>>) -> String {
+        let bytes: Vec<u8> = transcript.lock().unwrap().iter().copied().collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    async fn owner_messages(db: &LocalDb, job: &str) -> Vec<String> {
+        let job = job.to_string();
+        db.read(|conn| {
+            Box::pin(async move {
+                let mut rows = conn
+                    .query(
+                        "SELECT m.content FROM messages m
+                         JOIN message_recipients r ON r.message_id = m.id
+                         WHERE r.recipient_job_id = ?1 ORDER BY m.created_at, m.rowid",
+                        [job.as_str()],
+                    )
+                    .await?;
+                let mut out = Vec::new();
+                while let Some(row) = rows.next().await? {
+                    out.push(row.text(0)?);
+                }
+                Ok(out)
+            })
+        })
+        .await
+        .unwrap()
+    }
+
+    /// The next checkout refresh the fake executor is sent, with whether it
+    /// asked to be held for a terminal's command.
+    async fn next_refresh(
+        executor: &mut tokio::sync::mpsc::UnboundedReceiver<
+            cairn_common::executor_protocol::ExecutorMessage,
+        >,
+    ) -> (String, String, bool) {
+        use cairn_common::executor_protocol::ExecutorMessage;
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match executor.recv().await.unwrap() {
+                    ExecutorMessage::DrainModeRequest { .. }
+                    | ExecutorMessage::WaitingRequests { .. } => continue,
+                    frame => break frame,
+                }
+            }
+        })
+        .await
+        .expect("a checkout refresh is sent");
+        let ExecutorMessage::ResidencyRequest {
+            correlation_id,
+            operation:
+                ResidencyOperation::RefreshCheckout {
+                    base_commit,
+                    hold_for_terminal_command,
+                    ..
+                },
+            ..
+        } = frame
+        else {
+            panic!("expected RefreshCheckout, got {frame:?}");
+        };
+        (correlation_id, base_commit, hold_for_terminal_command)
+    }
+
+    /// A command running in a terminal holds a base advance's refresh of its
+    /// checkout: nothing moves, the owner is steered with where the branch and
+    /// the checkout stand, and the boundary's description carries it. A
+    /// recheck that finds the terminal at its prompt moves it, writes
+    /// `checkout advanced X -> Y by base advance` into the transcript and leaves
+    /// the owner a note. An idle terminal is then refreshed at once and
+    /// silently, as before.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_running_terminal_command_holds_the_refresh_until_its_prompt_returns() {
+        use super::preparation::tests::{harness_or_skip, BRANCH};
+        use cairn_common::executor_protocol::{ExecutorMessage, TerminalCommandHold};
+        let h = harness_or_skip!("terminal-command-hold.db");
+        let job = "job-terminal-command-hold";
+        let (mut executor, generation, cell, transcript) = held_terminal_fixture(&h, job).await;
+        let head = h.tip(BRANCH);
+        let answer = |correlation_id: String, result: ResidencyResult| {
+            h.orch.fleet.handle_executor_message(
+                &cell.executor_id,
+                generation,
+                ExecutorMessage::ResidencyResponse {
+                    correlation_id,
+                    result,
+                },
+            );
+        };
+        let refresh_job = || {
+            let orch = h.orch.clone();
+            let db = h.db.clone();
+            cairn_common::task::spawn(async move {
+                refresh_terminal_residencies(&orch, &db, "proj-1", BRANCH, Some(job)).await
+            })
+        };
+
+        let refreshing = refresh_job();
+        let (correlation_id, base_commit, held) = next_refresh(&mut executor).await;
+        assert_eq!(base_commit, head);
+        assert!(
+            held,
+            "a base advance asks the executor to hold for a command"
+        );
+        answer(
+            correlation_id,
+            ResidencyResult::CheckoutHeld {
+                cell: cell.clone(),
+                checkout: "0123456789abcdef".into(),
+                held_by: vec![TerminalCommandHold {
+                    slug: "compile".into(),
+                    reason: "it is running the command it was started with".into(),
+                }],
+            },
+        );
+        let refresh = refreshing.await.unwrap();
+        assert_eq!(refresh.failed, 0, "a held refresh is not a failure");
+        assert_eq!(refresh.held.len(), 1);
+        let holds = terminal_checkout_holds(&h.orch, "proj-1", BRANCH);
+        assert_eq!(holds.len(), 1);
+        let said = mutation_boundary_hold(&Ok(None), &holds);
+        assert!(
+            said.contains(&format!("The branch is at `{}`", &head[..12]))
+                && said.contains("stays at `0123456789ab`")
+                && said
+                    .contains("terminal `compile` (it is running the command it was started with)")
+                && said.contains("a run batch in that job's home moves it"),
+            "{said}"
+        );
+        let told = owner_messages(&h.db, job).await;
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(
+            told[0].contains("[Terminal checkout held]") && told[0].contains("terminal `compile`"),
+            "{told:?}"
+        );
+        assert_eq!(
+            transcript_text(&transcript),
+            "",
+            "nothing moved, so nothing said"
+        );
+
+        // The recheck finds the terminal at its prompt.
+        let rechecking = refresh_job();
+        let (correlation_id, _, held) = next_refresh(&mut executor).await;
+        assert!(held);
+        answer(
+            correlation_id,
+            ResidencyResult::State { cell: cell.clone() },
+        );
+        assert_eq!(rechecking.await.unwrap().failed, 0);
+        assert!(terminal_checkout_holds(&h.orch, "proj-1", BRANCH).is_empty());
+        let marker = format!(
+            "[cairn] checkout advanced 0123456789ab -> {} by base advance",
+            &head[..12]
+        );
+        assert!(
+            transcript_text(&transcript).contains(&marker),
+            "{}",
+            transcript_text(&transcript)
+        );
+        let told = owner_messages(&h.db, job).await;
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert!(told[1].contains("[Terminal checkout advanced]"), "{told:?}");
+
+        // An idle terminal is refreshed at once and silently, as before.
+        let idle = refresh_job();
+        let (correlation_id, _, _) = next_refresh(&mut executor).await;
+        answer(
+            correlation_id,
+            ResidencyResult::State { cell: cell.clone() },
+        );
+        let idle = idle.await.unwrap();
+        assert_eq!((idle.failed, idle.held.len()), (0, 0));
+        assert_eq!(transcript_text(&transcript).matches("[cairn]").count(), 1);
+        assert_eq!(owner_messages(&h.db, job).await.len(), 2);
+    }
+
+    /// An executor that does not advertise the hold would move the tree under
+    /// the command, so it is sent no refresh: the checkout is held, and the
+    /// owner told why. A batch granted into the home moves the checkout
+    /// itself, so its grant ends the hold and says so in the terminal's
+    /// output; a grant into another job's home leaves this one held.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_executor_that_cannot_hold_is_sent_no_refresh_and_a_run_batch_ends_the_hold() {
+        use super::preparation::tests::{harness_or_skip, BRANCH};
+        use cairn_common::executor_protocol::ExecutorMessage;
+        let h = harness_or_skip!("terminal-command-hold-older.db");
+        let job = "job-terminal-command-hold-older";
+        let (mut executor, _generation, cell, transcript) = held_terminal_fixture(&h, job).await;
+        h.orch
+            .fleet
+            .advertise_terminal_command_hold_for_test(&cell.executor_id, false);
+        let refresh =
+            refresh_terminal_residencies(&h.orch, &h.db, "proj-1", BRANCH, Some(job)).await;
+        assert_eq!((refresh.failed, refresh.held.len()), (0, 1));
+        while let Ok(frame) = executor.try_recv() {
+            assert!(
+                matches!(
+                    frame,
+                    ExecutorMessage::DrainModeRequest { .. }
+                        | ExecutorMessage::WaitingRequests { .. }
+                ),
+                "an executor that cannot hold is sent no refresh: {frame:?}"
+            );
+        }
+        let holds = terminal_checkout_holds(&h.orch, "proj-1", BRANCH);
+        assert_eq!(holds.len(), 1);
+        assert_eq!(holds[0].checkout, None);
+        assert!(holds[0].held_by.contains("predates"), "{:?}", holds[0]);
+        let told = owner_messages(&h.db, job).await;
+        assert!(
+            told.len() == 1 && told[0].contains("stays at an earlier commit"),
+            "{told:?}"
+        );
+
+        observe_home_grants(&h.orch);
+        h.orch.fleet.note_home_granted("another-job", "elsewhere");
+        assert_eq!(terminal_checkout_holds(&h.orch, "proj-1", BRANCH).len(), 1);
+        h.orch.fleet.note_home_granted(job, "granted-batch");
+        assert!(terminal_checkout_holds(&h.orch, "proj-1", BRANCH).is_empty());
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !transcript_text(&transcript).contains("for a run batch; a command still running")
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the run batch's move is said in the terminal's output");
     }
 
     #[tokio::test(flavor = "current_thread")]

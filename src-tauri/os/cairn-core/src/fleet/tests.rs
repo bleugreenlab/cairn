@@ -463,7 +463,7 @@ async fn cancelling_unclaimed_work_parked_on_an_update_prevents_later_placement(
         .set_update_hold_for_test(COLOCATED_EXECUTOR_ID, true);
     let request = provenance_request();
     let identity = (request.request_id.clone(), request.attempt_id.clone());
-    let submitting = scratch_submission_with_stop(&orch, None, false).await;
+    let submitting = scratch_submission_with_stop(&orch, None, false, None).await;
     let entry_id = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let Some(entry) = orch
@@ -553,7 +553,7 @@ async fn a_request_arriving_under_a_standing_brake_is_journaled_against_it() {
 
     // Pinned to the braked machine, as the specimen was.
     let request = provenance_request();
-    let submitting = scratch_submission_with_stop(&orch, None, true).await;
+    let submitting = scratch_submission_with_stop(&orch, None, true, None).await;
     let row = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             while let Ok(batch) = journal.try_recv() {
@@ -579,15 +579,25 @@ async fn a_request_arriving_under_a_standing_brake_is_journaled_against_it() {
     let _ = tokio::time::timeout(Duration::from_secs(5), submitting).await;
 }
 
+/// A home batch's grant is what a base advance's held terminal checkout
+/// waits on, because only a granted batch moves the home: one stopped before
+/// its grant is never reported, and one granted is, exactly once.
 #[tokio::test]
 async fn a_batch_stop_before_grant_withdraws_but_after_grant_waits_for_the_machine() {
     for grant_first in [false, true] {
         let temp = tempfile::tempdir().unwrap();
         let orch = Arc::new(test_orchestrator(temp.path()).await);
+        let granted_homes = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let record = granted_homes.clone();
+        orch.fleet.subscribe_home_granted(move |job, request| {
+            record.lock().unwrap().push((job.into(), request.into()));
+        });
         let (sender, mut machine) = mpsc::unbounded_channel();
         let generation = orch.fleet.attach_announced_executor(sender);
         let stop = Arc::new(PlacementStop::default());
-        let submitting = scratch_submission_with_stop(&orch, Some(stop.clone()), true).await;
+        let submitting =
+            scratch_submission_with_stop(&orch, Some(stop.clone()), true, Some("home-grant-job"))
+                .await;
         let offered = loop {
             match tokio::time::timeout(Duration::from_secs(5), machine.recv()).await {
                 Ok(Some(ExecutorMessage::Offer { entry_id, .. })) => break entry_id,
@@ -651,6 +661,12 @@ async fn a_batch_stop_before_grant_withdraws_but_after_grant_waits_for_the_machi
         assert_eq!(executed.account.placement.is_some(), grant_first);
         assert!(executed.grant_without_result.is_none());
         assert_eq!(orch.fleet.queue.len(), 0);
+        let expected: Vec<(String, String)> = if grant_first {
+            vec![("home-grant-job".into(), request.request_id.clone())]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(*granted_homes.lock().unwrap(), expected);
         if !grant_first {
             while let Ok(frame) = machine.try_recv() {
                 assert!(
@@ -2619,6 +2635,7 @@ async fn disconnected_lifetime_lease_is_unavailable_not_not_found() {
                 },
                 base_commit: "new-head".into(),
                 require_clean: false,
+                hold_for_terminal_command: false,
             },
         )
         .await;
@@ -3091,6 +3108,7 @@ fn capabilities_with_cores(logical_cores: usize) -> ExecutorCapabilities {
         machine_services: Vec::new(),
         credential_floor_service_residents: false,
         resident_output_end: false,
+        terminal_command_hold: false,
         service_bounds: None,
         fence_unavailable: None,
     }
@@ -3225,6 +3243,7 @@ fn containment_capabilities(
         machine_services: Vec::new(),
         credential_floor_service_residents: false,
         resident_output_end: false,
+        terminal_command_hold: false,
         service_bounds: None,
         fence_unavailable: None,
     }
@@ -7246,6 +7265,11 @@ impl Fleet {
         let (sender, receiver) = mpsc::unbounded_channel();
         connection.sender = sender;
         connection.snapshots_received = 1;
+        // A current executor holds a base advance's refresh for a terminal's
+        // command; `advertise_terminal_command_hold_for_test` turns it off.
+        Arc::make_mut(&mut connection.advertisement)
+            .capabilities
+            .terminal_command_hold = true;
         let mut cell = materialization_read_cell("terminal-refresh-home", job_id);
         cell.project_id = project_id.into();
         cell.executor_id = id.clone();
@@ -7270,6 +7294,16 @@ impl Fleet {
             .unwrap()
             .insert((id, route.holder.storage_key()), route);
         (receiver, generation, cell)
+    }
+
+    /// Make executor `id` advertise, or not, that it holds a refresh for a
+    /// terminal's command, as an executor built before that does not.
+    pub(crate) fn advertise_terminal_command_hold_for_test(&self, id: &str, holds: bool) {
+        if let Some(connection) = self.lock_connections().get_mut(id) {
+            Arc::make_mut(&mut connection.advertisement)
+                .capabilities
+                .terminal_command_hold = holds;
+        }
     }
 
     /// A job's home as a machine reports it once acquired, under
@@ -7425,6 +7459,7 @@ pub(super) fn fleet_entry_at(
                     machine_services: Vec::new(),
                     credential_floor_service_residents: false,
                     resident_output_end: false,
+                    terminal_command_hold: false,
                     service_bounds: None,
                     fence_unavailable: None,
                 },
@@ -13157,13 +13192,14 @@ async fn offered_and_held(
 /// Submit a scratch-only batch pinned to the colocated executor, as a
 /// leader would, without waiting for its outcome.
 async fn scratch_submission(orch: &Arc<Orchestrator>) -> tokio::task::JoinHandle<ExecutedRequest> {
-    scratch_submission_with_stop(orch, None, true).await
+    scratch_submission_with_stop(orch, None, true, None).await
 }
 
 async fn scratch_submission_with_stop(
     orch: &Arc<Orchestrator>,
     stop: Option<Arc<PlacementStop>>,
     resident_home: bool,
+    home_job: Option<&str>,
 ) -> tokio::task::JoinHandle<ExecutedRequest> {
     let mut request = provenance_request();
     request.repository = RepositoryLocator::ScratchOnly {
@@ -13195,7 +13231,13 @@ async fn scratch_submission_with_stop(
         timeout_bases: Vec::new(),
         items: vec![cache_batch_item(Vec::new())],
         runner_context_id: None,
-        execution_residency: None,
+        execution_residency: home_job.map(|job_id| ResidencyFence {
+            holder: ResidencyHolder::Job {
+                job_id: job_id.into(),
+            },
+            incarnation_id: "home-grant".into(),
+            cell_epoch: 1,
+        }),
         containment: None,
         node_scratch: None,
     };

@@ -3986,6 +3986,17 @@ impl Fleet {
                 &grant.scratch_id,
             );
         }
+        // Read before the grant message is handed off, which `batch` borrows.
+        let home_job = match batch
+            .as_ref()
+            .and_then(|batch| batch.execution_residency.as_ref())
+            .map(|fence| &fence.holder)
+        {
+            Some(cairn_common::executor_protocol::ResidencyHolder::Job { job_id }) => {
+                Some(job_id.clone())
+            }
+            _ => None,
+        };
         let admission = self.send_new_admission(
             &selected,
             &admission_request,
@@ -3996,6 +4007,9 @@ impl Fleet {
         if sent {
             if let Some(control) = binding.as_ref() {
                 control.accept_grant();
+            }
+            if let Some(job_id) = &home_job {
+                self.note_home_granted(job_id, &key.0);
             }
             shared_grant.delivered();
             guard.granted_to = Some(selected.executor_id.clone());

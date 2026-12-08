@@ -189,8 +189,10 @@ async fn the_owner_cancels_one_parked_batch_and_releases_its_branch() {
     .expect("the parked commit-capable batch holds its branch")
     .with_live_progress(&orch);
     assert_eq!(hold.request_id, a.request_id);
-    let said =
-        cairn_core::internal::orchestrator::base_advance::mutation_boundary_hold(&Ok(Some(hold)));
+    let said = cairn_core::internal::orchestrator::base_advance::mutation_boundary_hold(
+        &Ok(Some(hold)),
+        &[],
+    );
     assert!(
         said.contains("now running item 1 of 1 (`cargo nextest run`)"),
         "{said}"

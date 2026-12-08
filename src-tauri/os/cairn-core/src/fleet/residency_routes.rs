@@ -2311,7 +2311,8 @@ impl Fleet {
             // A materialization writes files into a cell that already exists, so
             // it neither establishes nor retires a residency route.
             ResidencyResult::ConflictMaterialized { .. }
-            | ResidencyResult::AttachmentMaterialized { .. } => {}
+            | ResidencyResult::AttachmentMaterialized { .. }
+            | ResidencyResult::CheckoutHeld { .. } => {}
             ResidencyResult::Failed { .. } => {}
         }
     }

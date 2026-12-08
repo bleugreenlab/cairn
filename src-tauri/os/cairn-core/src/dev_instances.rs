@@ -63,6 +63,7 @@ pub(crate) async fn sync_live_branch_instances(
                     fence: fence.clone(),
                     base_commit: new_tip.to_string(),
                     require_clean: true,
+                    hold_for_terminal_command: false,
                 },
             )
             .await;
@@ -2068,6 +2069,7 @@ mod tests {
                 machine_services: Vec::new(),
                 credential_floor_service_residents: false,
                 resident_output_end: false,
+                terminal_command_hold: false,
                 service_bounds: None,
                 fence_unavailable: None,
             },

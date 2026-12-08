@@ -500,8 +500,23 @@ Cairn started it, so it has been left stopped.\r\n";
 ///
 /// Returns whether a live transcript took the message.
 pub(crate) fn announce_in_terminal(orch: &Orchestrator, session_id: &str, message: &str) -> bool {
-    let transcript = orch
-        .pty_state
+    announce_in_terminal_on(
+        &orch.pty_state,
+        &*orch.services.emitter,
+        session_id,
+        message,
+    )
+}
+
+/// [`announce_in_terminal`] from the parts it reads, for a caller that holds
+/// them rather than the orchestrator.
+pub(crate) fn announce_in_terminal_on(
+    pty_state: &crate::services::PtyState,
+    emitter: &dyn crate::services::EventEmitter,
+    session_id: &str,
+    message: &str,
+) -> bool {
+    let transcript = pty_state
         .sessions
         .lock()
         .ok()
@@ -513,8 +528,36 @@ pub(crate) fn announce_in_terminal(orch: &Orchestrator, session_id: &str, messag
     let Some((buffer, log)) = transcript else {
         return false;
     };
-    emit_terminal_data(&*orch.services.emitter, session_id, message, &buffer, &log);
+    emit_terminal_data(emitter, session_id, message, &buffer, &log);
     true
+}
+
+/// A live terminal session with no process behind it, whose transcript a test
+/// reads back through the returned buffer.
+#[cfg(test)]
+pub(crate) fn transcript_session_for_test(
+    orch: &Orchestrator,
+    session_id: &str,
+) -> Arc<Mutex<VecDeque<u8>>> {
+    let output_buffer = Arc::new(Mutex::new(VecDeque::new()));
+    let session = Arc::new(Mutex::new(PtySession {
+        master: None,
+        writer: None,
+        lease: None,
+        child: Box::new(crate::services::RemoteTerminalChild),
+        output_buffer: Some(output_buffer.clone()),
+        is_agent_spawned: true,
+        last_output_at: None,
+        command_state: None,
+        output_watchers: None,
+        output_log: Some(Arc::new(Mutex::new(None))),
+    }));
+    orch.pty_state
+        .sessions
+        .lock()
+        .unwrap()
+        .insert(session_id.to_string(), session);
+    output_buffer
 }
 
 /// Whether an exited terminal is one to start again rather than finalize.
@@ -2156,6 +2199,7 @@ async fn ensure_terminal_checkout_current(
                 fence: fence.clone(),
                 base_commit: tip.to_string(),
                 require_clean: false,
+                hold_for_terminal_command: false,
             },
         )
         .await;

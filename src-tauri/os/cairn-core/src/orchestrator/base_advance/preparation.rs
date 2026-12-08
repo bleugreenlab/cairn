@@ -3659,6 +3659,9 @@ impl Context<'_> {
                             "terminal checkout of `{branch}` for job `{job}` will refresh to the branch's then-current head when batch `{batch}` (running in this job's home) settles"
                         ));
                     }
+                    if let Some(held) = super::terminal_checkout_hold(&refresh.held) {
+                        warnings.push(held);
+                    }
                     if refresh.failed != 0 {
                         warnings.push(format!(
                             "{} held checkout(s) of `{branch}` were not refreshed to {}",

@@ -11095,6 +11095,24 @@ pub struct LearnedResourceEstimate {
 /// runner gets wrong talking to an older executor: nothing new; that executor
 /// omits the closure, is offered work while its guard is stopped, and declines
 /// the offer at claim as before.
+///
+/// cairn/8596 does not move the number. A base advance may now refresh a
+/// job's home without rewriting the tree under a command running in one of
+/// its terminals. [`ResidencyOperation::RefreshCheckout`] gains a defaulted
+/// `hold_for_terminal_command`; with it set, an executor that would move the
+/// checkout first asks each live terminal in the cell whether a command is
+/// running in it (a terminal that is its command always is; a shell is idle
+/// only when its own process group holds the terminal's foreground), and when
+/// one is, or it cannot tell, it moves nothing and answers the new
+/// [`ResidencyResult::CheckoutHeld`]. An executor that does this advertises
+/// [`ExecutorCapabilities::terminal_command_hold`], and the runner sends the
+/// field only to one that does. What a runner gets wrong talking to an older
+/// executor: nothing it is sent, because the runner reads the capability's
+/// absence fail-closed and sends that executor no base-advance refresh at all,
+/// so its terminals stay where they are until a command is delivered to one
+/// (which aligns the checkout first) rather than having the tree moved under a
+/// compile. The older executor therefore never meets the field or owes the
+/// variant.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 196;
 
 /// The version `build.rs` derived from the paragraphs above
@@ -13029,6 +13047,15 @@ pub struct ExecutorCapabilities {
     /// defaulted, so not a wire boundary.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub resident_output_end: bool,
+    /// Whether this executor holds a
+    /// [`ResidencyOperation::RefreshCheckout`] carrying
+    /// `hold_for_terminal_command` while a terminal in the cell runs a command,
+    /// answering [`ResidencyResult::CheckoutHeld`]. An executor built before it
+    /// omits the key and would move the tree under the command, so the runner
+    /// reads the absence fail-closed and sends it no base-advance refresh.
+    /// Additive and defaulted, so not a wire boundary.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub terminal_command_hold: bool,
     /// The bounds this executor's service manager enforces on it and on
     /// everything it runs, read from the kernel rather than from the unit
     /// file. `None` from an executor with no bound: one predating bounds,
@@ -29165,6 +29192,13 @@ pub enum ResidencyOperation {
         /// their checkout is a projection, not an authoring surface.
         #[serde(default)]
         require_clean: bool,
+        /// Move nothing, answering [`ResidencyResult::CheckoutHeld`], while a
+        /// live terminal in the cell is running a command or whether one is
+        /// cannot be read. A refresh that would not move the checkout succeeds
+        /// either way. Sent only to an executor advertising
+        /// [`ExecutorCapabilities::terminal_command_hold`].
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        hold_for_terminal_command: bool,
     },
     MaterializeConflict {
         fence: ResidencyFence,
@@ -29335,6 +29369,28 @@ pub enum ResidencyResult {
         )]
         cell_outcome: Option<Box<CellOutcome>>,
     },
+    /// A [`ResidencyOperation::RefreshCheckout`] carrying
+    /// `hold_for_terminal_command` that moved nothing, because a terminal in
+    /// the cell is running a command (or whether one is could not be read).
+    /// Not a failure: the refresh is owed, and is asked again once the command
+    /// ends.
+    CheckoutHeld {
+        #[serde(rename = "slot")]
+        cell: PersistentCellState,
+        /// The commit the checkout stays at.
+        checkout: String,
+        /// Each terminal holding it, and why.
+        held_by: Vec<TerminalCommandHold>,
+    },
+}
+
+/// One terminal that holds its cell's checkout where it is, with the reason in
+/// words: it is running a command, or whether it is could not be read.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalCommandHold {
+    pub slug: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -34025,6 +34081,7 @@ mod tests {
                 machine_services: Vec::new(),
                 credential_floor_service_residents: false,
                 resident_output_end: false,
+                terminal_command_hold: false,
                 service_bounds: None,
                 fence_unavailable: None,
             },
@@ -36911,6 +36968,7 @@ mod tests {
             },
             base_commit: "base".into(),
             require_clean: false,
+            hold_for_terminal_command: false,
         };
         assert_eq!(
             serde_json::to_value(operation).unwrap()["operation"],

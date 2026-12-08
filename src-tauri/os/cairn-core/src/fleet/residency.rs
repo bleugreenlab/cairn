@@ -421,6 +421,11 @@ async fn acquire_with_logging(
                 "acquisition returned an attachment materialization",
             ))
         }
+        ResidencyResult::CheckoutHeld { .. } => {
+            return Err(PlacementRefusal::structural(
+                "acquisition returned a held checkout refresh",
+            ))
+        }
         // An acquisition failure reaches the agent verbatim through the surface
         // that asked for the environment, so it carries the diagnostic sentence
         // alone. The typed kind describes machinery an agent cannot act on and
@@ -500,6 +505,7 @@ pub(crate) async fn refresh(
             fence: fence.clone(),
             base_commit: commit.to_string(),
             require_clean: false,
+            hold_for_terminal_command: false,
         },
         "checkout refresh",
     )
@@ -1187,6 +1193,7 @@ mod resident_callback_tests {
                         machine_services: Vec::new(),
                         credential_floor_service_residents: false,
                         resident_output_end: false,
+                        terminal_command_hold: false,
                         service_bounds: None,
                         fence_unavailable: None,
                     },
