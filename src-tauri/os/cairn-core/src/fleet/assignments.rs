@@ -181,6 +181,15 @@ fn condition_words(condition: &HostPressureCondition) -> String {
 
 /// What `room` is short of for `need`, from the shared `fits`' shortfall:
 /// the X of "no announced room fits: needs X".
+/// Whether a shortfall is of memory, whose figure has a basis to name.
+fn short_of_memory(short: &RoomShort, need: &Need, room: &AnnouncedRoom) -> bool {
+    match short {
+        RoomShort::Capacity => room.capacity_short(need).memory_budget,
+        RoomShort::Memory(_) => true,
+        _ => false,
+    }
+}
+
 fn describe_room_short(short: &RoomShort, need: &Need, room: &AnnouncedRoom) -> String {
     use cairn_common::executor_protocol::describe_gib;
     match short {
@@ -467,12 +476,31 @@ fn account_rows(
                                     let need = &candidates[executor_id].need;
                                     room_short = room_short_reason(&short, need);
                                     let capacity = announced.capacity();
-                                    let needs = match cairn_common::executor_protocol::fits(&capacity, need) {
-                                        Err(capacity_short) => format!(
-                                            "{}; this work can never fit here while standing residents remain",
-                                            describe_room_short(&capacity_short, need, &capacity)
+                                    let (needs, memory) = match cairn_common::executor_protocol::fits(&capacity, need) {
+                                        Err(capacity_short) => (
+                                            format!(
+                                                "{}; this work can never fit here while standing residents remain",
+                                                describe_room_short(&capacity_short, need, &capacity)
+                                            ),
+                                            short_of_memory(&capacity_short, need, &capacity),
                                         ),
-                                        Ok(()) => describe_room_short(&short, need, left),
+                                        Ok(()) => (
+                                            describe_room_short(&short, need, left),
+                                            short_of_memory(&short, need, left),
+                                        ),
+                                    };
+                                    // A memory shortfall says what its figure
+                                    // stands on, so a request waiting on a
+                                    // class prior reads as one.
+                                    let needs = match pending
+                                        .resolved
+                                        .get(executor_id)
+                                        .filter(|_| memory)
+                                    {
+                                        Some(resolved) => {
+                                            format!("{needs} ({})", resolved.memory_basis())
+                                        }
+                                        None => needs,
                                     };
                                     CheckCandidateStatus::NoRoomFits {
                                         needs,

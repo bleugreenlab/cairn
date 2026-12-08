@@ -3744,6 +3744,99 @@ async fn work_with_no_measurement_of_its_own_is_charged_its_class_prior() {
     );
 }
 
+/// cairn/8582: an agent's `cargo test -p cairn-common` that its submitter
+/// proved narrow is charged narrow compiles' prior, and its decision record
+/// names that suite; the same item unproved keeps cairn-core's.
+#[tokio::test]
+async fn a_proved_narrow_ad_hoc_compile_is_charged_the_narrow_prior() {
+    use crate::execution::selection::MemoryClass;
+    const GIB: u64 = 1 << 30;
+    let db = Arc::new(crate::storage::migrated_test_db("narrow-ad-hoc-charge.db").await);
+    let mut capabilities = capabilities_with_cores(32);
+    capabilities.memory_budget_bytes = Some(60 * GIB);
+    let context = ReservationPlan::context_for("bbs-device", "bbs", &capabilities);
+    let request = provenance_request();
+    for (suite, peak) in [
+        ("class:cargoTest", 24 * GIB),
+        ("rust-tests:narrow", 4 * GIB),
+    ] {
+        resource_profiles::observe_suite(
+            db.clone(),
+            Some(&format!("{}/{suite}", request.project_id)),
+            CellCommandClass::CargoTest,
+            &context,
+            &CellExecutionMeta {
+                stop: None,
+                peak_process: Some(cairn_common::executor_protocol::PeakProcess {
+                    bytes: peak,
+                    name: Some("rustc".into()),
+                }),
+                ..resource_profiles::oom_killed_for_test(GIB, None, 0, 1)
+            },
+            resource_profiles::CompletionKind::Succeeded,
+            resource_profiles::MachineAdmission::default(),
+            resource_profiles::CompletedSource::default(),
+        )
+        .await;
+    }
+    let batch = ProcessBatch {
+        preview: None,
+        files: Vec::new(),
+        runtime_packages: Vec::new(),
+        sequential: true,
+        stop_on_error: false,
+        sandbox_mode: ProcessSandboxMode::Unconfined,
+        timeout_bases: Vec::new(),
+        items: vec![ProcessBatchItem {
+            args: vec!["cargo test -p cairn-common --lib".into()],
+            ..cache_batch_item(Vec::new())
+        }],
+        runner_context_id: None,
+        execution_residency: None,
+        containment: None,
+        node_scratch: None,
+    };
+    let charged_suite = |classes: &'static [MemoryClass]| {
+        let (db, request, batch, capabilities) = (
+            db.clone(),
+            request.clone(),
+            batch.clone(),
+            capabilities.clone(),
+        );
+        async move {
+            let plan = ReservationPlan::with_memory_classes(db, &request, Some(&batch), classes);
+            let resolved = plan
+                .resolve_for(
+                    &request,
+                    "bbs-device",
+                    "bbs",
+                    &capabilities,
+                    0,
+                    resource_profiles::DurationContext {
+                        class: CellCommandClass::CargoTest,
+                        warmth: ExecutionWarmth::Cold,
+                        now_unix_ms: NOW,
+                    },
+                )
+                .await;
+            let charge = resolved
+                .rationale
+                .class_prior
+                .clone()
+                .expect("a class prior");
+            (charge.suite, charge.process_bytes, resolved.memory_basis())
+        }
+    };
+    let (suite, bytes, basis) = charged_suite(&[MemoryClass::Narrow]).await;
+    assert_eq!(suite.as_deref(), Some("rust-tests:narrow"));
+    assert_eq!(bytes, 4 * GIB / 4 * 5);
+    assert!(basis.contains("the narrow class prior"), "{basis}");
+    let (suite, bytes, basis) = charged_suite(&[]).await;
+    assert_eq!(suite.as_deref(), Some("class:cargoTest"));
+    assert_eq!(bytes, 24 * GIB / 4 * 5);
+    assert!(basis.contains("the heavy class prior"), "{basis}");
+}
+
 /// A caller's statement does not hide a measurement on any executor, grouped
 /// or not. `rust-tests` stated at 4 GiB, whose `rustc` was measured at 30 GiB
 /// here, would run under an ungrouped executor's 20 GiB service bound on its

@@ -3011,10 +3011,26 @@ struct WorkedOutNeeds {
 }
 
 impl ReservationPlan {
+    #[cfg(test)]
     pub(super) fn new(
         db: Arc<cairn_db::storage::LocalDb>,
         request: &CellRequest,
         batch: Option<&ProcessBatch>,
+    ) -> Self {
+        Self::with_memory_classes(db, request, batch, &[])
+    }
+
+    /// [`Self::new`] for a batch whose items' memory classes its submitter
+    /// proved (`narrow_compile`), index-aligned with the batch's items. An
+    /// item with no identity of its own that compiles the project's Rust and
+    /// is proved narrow is placed, and learned, under its class's narrow
+    /// suite; every other item, and every item past `memory_classes`, under
+    /// the suite it always had.
+    pub(super) fn with_memory_classes(
+        db: Arc<cairn_db::storage::LocalDb>,
+        request: &CellRequest,
+        batch: Option<&ProcessBatch>,
+        memory_classes: &[crate::execution::selection::MemoryClass],
     ) -> Self {
         // A submitter can honestly declare its CONCURRENCY demand -- it knows
         // whether its command drives its own machine-wide job server -- while
@@ -3036,21 +3052,29 @@ impl ReservationPlan {
                 batch
                     .items
                     .iter()
-                    .map(|item| {
-                        let command = std::iter::once(item.program.as_str())
-                            .chain(item.args.iter().map(String::as_str))
-                            .collect::<Vec<_>>()
-                            .join(" ");
+                    .enumerate()
+                    .map(|(index, item)| {
+                        let command = super::narrow_compile::item_command(item);
                         let class =
                             cairn_common::executor_protocol::CellCommandClass::classify(&command);
+                        let narrow = item.command_resource_identity.is_none()
+                            && class.compiles_rust()
+                            && memory_classes.get(index)
+                                == Some(&crate::execution::selection::MemoryClass::Narrow);
                         let identity = item.command_resource_identity.clone().or_else(|| {
                             resource_profiles::ad_hoc_identity(&request.project_id, &command, class)
                         });
-                        let suite = resource_profiles::suite_key(
-                            &request.project_id,
-                            identity.as_ref(),
-                            class,
-                        );
+                        let suite = match narrow {
+                            true => Some(resource_profiles::narrow_class_suite_key(
+                                &request.project_id,
+                                class,
+                            )),
+                            false => resource_profiles::suite_key(
+                                &request.project_id,
+                                identity.as_ref(),
+                                class,
+                            ),
+                        };
                         (identity, suite, class)
                     })
                     .collect()

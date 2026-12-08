@@ -23,6 +23,7 @@ pub mod load;
 pub mod machine_services;
 pub mod management;
 pub mod models;
+mod narrow_compile;
 pub(crate) mod occupancy;
 pub(crate) mod operator_act;
 pub(crate) mod output_guard;

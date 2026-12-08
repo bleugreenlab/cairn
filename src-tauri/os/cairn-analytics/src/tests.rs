@@ -587,7 +587,7 @@ async fn startup_records_the_text_of_recent_failures_indexed_without_it() {
             "toolUses": [{ "id": tool_use, "name": "write", "input": { "changes": [{ "target": "cairn://p/a/db/journal" }] } }]
         })
         .to_string();
-        db.execute_script(&format!(
+        db.execute_script(format!(
             "INSERT INTO runs(id, project_id, job_id, status, session_id, created_at, updated_at)
               VALUES ('{run}', 'proj', 'job-claude', 'exited', 'sess-claude', 1, 1);
              INSERT INTO tool_invocations(id, event_id, tool_use_id, run_id, ts, verb, tool_name,

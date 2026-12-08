@@ -325,14 +325,7 @@ impl ResolvedInputs {
         let Some(graph) = self.rust_graph.as_ref() else {
             return MemoryClass::Heavy;
         };
-        if matched.is_empty()
-            || declaration.excludes_crates.is_empty()
-            || declaration
-                .excludes_crates
-                .iter()
-                .chain(&declaration.excludes_selected)
-                .any(|name| !graph.nodes.contains_key(name))
-        {
+        if matched.is_empty() {
             return MemoryClass::Heavy;
         }
         let extra_globs: Vec<String> = self.extra_inputs.values().flatten().cloned().collect();
@@ -362,28 +355,12 @@ impl ResolvedInputs {
             let crate_source = within.is_some_and(|rel| {
                 rel.ends_with(".rs") && (rel.starts_with("src/") || rel.starts_with("tests/"))
             });
-            if node.roots_unknown
-                || owner == RUST_WORKSPACE_HACK
-                || !crate_source
-                || declaration
-                    .excludes_selected
-                    .iter()
-                    .any(|name| name == owner)
-            {
+            if node.roots_unknown || !crate_source {
                 return MemoryClass::Heavy;
             }
             owners.insert(owner.to_string());
         }
-        let built = graph.test_build_closure(&owners);
-        if declaration
-            .excludes_crates
-            .iter()
-            .any(|name| built.contains(name))
-        {
-            MemoryClass::Heavy
-        } else {
-            MemoryClass::Narrow
-        }
+        graph.selection_memory_class(declaration, &owners)
     }
 
     pub(crate) fn for_check(&self, name: &str) -> &InputSelector {
@@ -420,6 +397,27 @@ pub(crate) fn resolve_one(
         None
     };
     resolve_selector(check, extra_inputs, graph.as_ref())
+}
+
+/// The memory class of a compile that selects `packages` (`-p` each) in the
+/// tree of `snapshot`, judged by a `narrowMemoryClass` declaration: narrow only
+/// when the tree's crate graph derives, and the test build of the selection
+/// provably reaches none of the declaration's heavy crates
+/// ([`DomainGraph::selection_memory_class`]). An agent's ad hoc `cargo test -p`
+/// is priced by this before it has measured itself (docs/checks.md, "A learned
+/// resource profile").
+pub(crate) fn selection_memory_class(
+    snapshot: &TreeSnapshot<'_>,
+    declaration: &crate::config::project_settings::NarrowMemoryClass,
+    packages: &BTreeSet<String>,
+) -> crate::execution::selection::MemoryClass {
+    match project_graph(snapshot)
+        .as_ref()
+        .and_then(|graph| graph.domain(Domain::Rust))
+    {
+        Some(rust) => rust.selection_memory_class(declaration, packages),
+        None => crate::execution::selection::MemoryClass::Heavy,
+    }
 }
 
 /// Whether any configured check declares inputs at all. The check runners fetch
@@ -735,6 +733,45 @@ impl DomainGraph {
             }
         }
         out
+    }
+
+    /// The memory class of a build that selects the workspace crates
+    /// `selected`, under `declaration`. Narrow only when every name the
+    /// declaration and the selection give is a member of this graph, the
+    /// declaration names a heavy crate at all, nothing selected is the
+    /// generated workspace-hack or excluded as selected, and the test build of
+    /// the selection reaches no excluded crate. Every other answer is heavy,
+    /// which only ever costs a small machine work it could have held.
+    fn selection_memory_class(
+        &self,
+        declaration: &crate::config::project_settings::NarrowMemoryClass,
+        selected: &BTreeSet<String>,
+    ) -> crate::execution::selection::MemoryClass {
+        use crate::execution::selection::MemoryClass;
+        let unprovable = selected.is_empty()
+            || declaration.excludes_crates.is_empty()
+            || declaration
+                .excludes_crates
+                .iter()
+                .chain(&declaration.excludes_selected)
+                .chain(selected)
+                .any(|name| !self.nodes.contains_key(name))
+            || selected.iter().any(|name| {
+                name == RUST_WORKSPACE_HACK || declaration.excludes_selected.contains(name)
+            });
+        if unprovable {
+            return MemoryClass::Heavy;
+        }
+        let built = self.test_build_closure(selected);
+        if declaration
+            .excludes_crates
+            .iter()
+            .any(|name| built.contains(name))
+        {
+            MemoryClass::Heavy
+        } else {
+            MemoryClass::Narrow
+        }
     }
 }
 

@@ -191,6 +191,34 @@ impl DeclaredChecks {
         }
     }
 
+    /// Every check's `narrowMemoryClass` declaration as one, which an agent's
+    /// ad hoc compile is judged by (`fleet::narrow_compile`): the union of
+    /// their crate lists, so a compile is narrow only where every declaration
+    /// would call it narrow. `None` when no check declares the split, and then
+    /// every ad hoc compile keeps the heavy class.
+    pub(crate) fn narrow_memory_class(
+        &self,
+    ) -> Option<crate::config::project_settings::NarrowMemoryClass> {
+        let mut declarations = self
+            .checks
+            .values()
+            .filter_map(|check| check.narrow_memory_class.as_ref());
+        let mut merged = declarations.next()?.clone();
+        for declaration in declarations {
+            merged
+                .excludes_crates
+                .extend(declaration.excludes_crates.iter().cloned());
+            merged
+                .excludes_selected
+                .extend(declaration.excludes_selected.iter().cloned());
+        }
+        for list in [&mut merged.excludes_crates, &mut merged.excludes_selected] {
+            list.sort();
+            list.dedup();
+        }
+        Some(merged)
+    }
+
     /// Whether `command` runs a declared check. A whole-line
     /// `bash -lc '<cmd>'` is read as `<cmd>`.
     pub(crate) fn declares(&self, command: &str) -> bool {

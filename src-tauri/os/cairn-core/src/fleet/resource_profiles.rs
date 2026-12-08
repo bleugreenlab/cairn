@@ -513,6 +513,42 @@ impl ResolvedResourceProfile {
         });
     }
 
+    /// What this work's memory figure stands on, in the words a waiting
+    /// request's account gives beside the memory it needs: its own
+    /// measurement, its submitter's statement, a class prior and whose (the
+    /// narrow class's, or the heavy class's for a Rust compile nothing proves
+    /// narrow), or nothing at all.
+    pub(super) fn memory_basis(&self) -> String {
+        if let Some(charge) = &self.rationale.class_prior {
+            let suite = charge.suite.as_deref().unwrap_or("its class");
+            let prior = if is_narrow_suite(suite) {
+                "the narrow class prior"
+            } else if self
+                .process_evidence
+                .demand
+                .as_ref()
+                .and_then(|demand| demand.name.as_deref())
+                == Some(RUST_COMPILER_PROCESS)
+            {
+                "the heavy class prior"
+            } else {
+                "its class prior"
+            };
+            return format!(
+                "priced on {prior} ({suite}'s peak); nothing of this command was measured"
+            );
+        }
+        if self.reservation.source == ResourceReservationSource::Declared {
+            "priced on the reservation its submitter stated".to_string()
+        } else if self.reservation.source == ResourceReservationSource::Learned
+            || self.reservation.measured_peak_bytes.is_some()
+        {
+            "priced on its own measurement".to_string()
+        } else {
+            "priced on the cold-start floor; nothing of this command was measured".to_string()
+        }
+    }
+
     /// The slot tree this machine measured at `slot_width`, if any, and the
     /// most the work was measured to hold here: that tree, or else the
     /// reservation's own peak, against the largest single process measured
@@ -982,6 +1018,23 @@ pub(super) fn learned_as(
     }
 }
 
+/// The class suite an agent's ad hoc compile of `class` is placed and learned
+/// under when its selection provably avoids the heavy crates
+/// (`narrow_compile`): `class:<class>:narrow`, so neither the class's
+/// cairn-core compiles nor its narrow ones stand in for the other.
+pub(super) fn narrow_class_suite_key(project_id: &str, class: CellCommandClass) -> String {
+    format!(
+        "{project_id}/{CLASS_SUITE_PREFIX}{}{NARROW_CLASS_SUFFIX}",
+        class.as_str()
+    )
+}
+
+/// Whether a suite, keyed or as a reader names it, is a narrow class's: a
+/// configured check's narrow half or an ad hoc compile's narrow class suite.
+fn is_narrow_suite(suite: &str) -> bool {
+    suite.ends_with(NARROW_CLASS_SUFFIX)
+}
+
 /// What marks a suite keyed by command class rather than by a check's name.
 const CLASS_SUITE_PREFIX: &str = "class:";
 
@@ -1030,6 +1083,16 @@ fn suite_display(suite_key: &str) -> String {
 /// that placement defers small machines on rather than refusing them. Only
 /// when the project has measured no rustc anywhere is a Rust compile left
 /// without a number, and then `unmeasured_compile` says so.
+///
+/// An ad hoc compile placed under a narrow class suite
+/// ([`narrow_class_suite_key`]) and measured nowhere stands on narrow
+/// compiles instead: the larger of its class suite's peak and the largest
+/// named process any of the project's narrow suites measured (a configured
+/// check's `:narrow` half, such as `rust-tests:narrow`, or another class's
+/// narrow suite). Only when no narrow compile has measured anything does it
+/// fall to the project's largest rustc like any other compile, so a narrow
+/// class is never priced below what was measured of it and never priced on
+/// nothing.
 pub(super) async fn resolve_process_demand(
     db: Arc<LocalDb>,
     identity: Option<&CommandResourceIdentity>,
@@ -1101,10 +1164,24 @@ pub(super) async fn resolve_process_demand(
             });
         demand = ProcessDemand::max(own_elsewhere, suite_elsewhere);
     }
+    let project_id = suite_key
+        .and_then(|key| key.split_once('/'))
+        .map(|(project_id, _)| project_id);
+    let narrow_class = class_suite && suite_key.is_some_and(is_narrow_suite);
+    if narrow_class && measured_nowhere && class.compiles_rust() {
+        if let Some(project_id) = project_id {
+            let narrow = memory_lookup(
+                load_class_prior(db.clone(), project_id, context, PriorScope::Narrow).await,
+                "narrow_class_prior",
+                &mut unreadable_memory,
+            );
+            demand = ProcessDemand::max(demand, narrow);
+        }
+    }
     if demand.is_none() && class.compiles_rust() {
-        if let Some((project_id, _)) = suite_key.and_then(|key| key.split_once('/')) {
+        if let Some(project_id) = project_id {
             demand = memory_lookup(
-                load_class_prior(db, project_id, context).await,
+                load_class_prior(db, project_id, context, PriorScope::Heavy).await,
                 "class_prior",
                 &mut unreadable_memory,
             );
@@ -1435,19 +1512,34 @@ fn suite_kills_from_row(
     })
 }
 
+/// Which of the project's suites a class prior is drawn from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PriorScope {
+    /// Every suite, by its rustc: the price of a compile nothing proves
+    /// narrow, whatever it builds.
+    Heavy,
+    /// Only the narrow suites (`…:narrow`), by their largest named process,
+    /// whichever process that was: what a provably narrow compile has been
+    /// measured to hold.
+    Narrow,
+}
+
 /// The class prior for a Rust compile of `project_id` that nothing has
 /// measured on any platform: the largest rustc any of the project's suites
-/// measured, or lost to the kernel, on any machine. A largest rather than a
-/// typical number, because what it guards against is a kill.
+/// measured, or lost to the kernel, on any machine, or under
+/// [`PriorScope::Narrow`] the largest named process of its narrow suites. A
+/// largest rather than a typical number, because what it guards against is a
+/// kill.
 async fn load_class_prior(
     db: Arc<LocalDb>,
     project_id: &str,
     context: &ProfileContext,
+    scope: PriorScope,
 ) -> Result<Option<ProcessDemand>, String> {
     let lookup = Lookup::new(
         &db,
         format!(
-            "class_prior\u{1f}{project_id}\u{1f}{}",
+            "class_prior\u{1f}{scope:?}\u{1f}{project_id}\u{1f}{}",
             context.lookup_key()
         ),
     );
@@ -1461,17 +1553,41 @@ async fn load_class_prior(
             let prefix = prefix.clone();
             let context = context.clone();
             Box::pin(async move {
-                let mut rows = conn
-                    .query(
-                        "SELECT suite_key, executor_class, os, arch, upper_process_peak_bytes
-                     FROM suite_memory_evidence
-                     WHERE substr(suite_key, 1, ?2) = ?1 AND process_peak_name = ?3
-                       AND upper_process_peak_bytes IS NOT NULL
-                     ORDER BY upper_process_peak_bytes DESC
-                     LIMIT 1",
-                        params![prefix.clone(), prefix.len() as i64, RUST_COMPILER_PROCESS],
-                    )
-                    .await?;
+                let mut rows = match scope {
+                    PriorScope::Heavy => {
+                        conn.query(
+                            "SELECT suite_key, executor_class, os, arch, upper_process_peak_bytes,
+                                process_peak_name
+                             FROM suite_memory_evidence
+                             WHERE substr(suite_key, 1, ?2) = ?1 AND process_peak_name = ?3
+                               AND upper_process_peak_bytes IS NOT NULL
+                             ORDER BY upper_process_peak_bytes DESC
+                             LIMIT 1",
+                            params![prefix.clone(), prefix.len() as i64, RUST_COMPILER_PROCESS],
+                        )
+                        .await?
+                    }
+                    PriorScope::Narrow => {
+                        conn.query(
+                            "SELECT suite_key, executor_class, os, arch, upper_process_peak_bytes,
+                                process_peak_name
+                             FROM suite_memory_evidence
+                             WHERE substr(suite_key, 1, ?2) = ?1
+                               AND substr(suite_key, length(suite_key) - ?4 + 1) = ?3
+                               AND process_peak_name IS NOT NULL
+                               AND upper_process_peak_bytes IS NOT NULL
+                             ORDER BY upper_process_peak_bytes DESC
+                             LIMIT 1",
+                            params![
+                                prefix.clone(),
+                                prefix.len() as i64,
+                                NARROW_CLASS_SUFFIX,
+                                NARROW_CLASS_SUFFIX.len() as i64
+                            ],
+                        )
+                        .await?
+                    }
+                };
                 let Some(row) = rows.next().await? else {
                     return Ok(None);
                 };
@@ -1480,7 +1596,7 @@ async fn load_class_prior(
                 let arch = row.get::<String>(3)?;
                 Ok(Some(ProcessDemand {
                     peak_bytes: row.get::<i64>(4)?.max(0) as u64,
-                    name: Some(RUST_COMPILER_PROCESS.to_string()),
+                    name: row.get::<Option<String>>(5)?,
                     suite: Some(suite_display(&suite_key)),
                     measured_on: Some(row.get::<String>(1)?),
                     kills_here: None,
@@ -4689,6 +4805,98 @@ mod process_peak_tests {
             .demand
             .map(|demand| demand.peak_bytes),
             Some(GIB)
+        );
+    }
+
+    /// cairn/8582: an unmeasured ad hoc compile proved narrow stands on what
+    /// narrow compiles measured, never on cairn-core's rustc once one has; a
+    /// compile not proved narrow keeps the heavy class; and a command that
+    /// measured itself ignores both.
+    #[tokio::test]
+    async fn an_unmeasured_narrow_compile_stands_on_narrow_compiles() {
+        let db = Arc::new(crate::storage::migrated_test_db("process-peak-narrow.db").await);
+        let fedora = context("fedora:fedora");
+        let class = CellCommandClass::CargoTest;
+        let heavy_suite = suite_key("cairn", None, class).unwrap();
+        let narrow_suite = narrow_class_suite_key("cairn", class);
+        assert_eq!(narrow_suite, "cairn/class:cargoTest:narrow");
+        let observe = |suite: String, peak: u64| {
+            let (db, fedora) = (db.clone(), fedora.clone());
+            async move {
+                observe_suite(
+                    db,
+                    Some(&suite),
+                    class,
+                    &fedora,
+                    &completed(peak, 1),
+                    CompletionKind::Succeeded,
+                    MachineAdmission::default(),
+                    CompletedSource::default(),
+                )
+                .await;
+            }
+        };
+        let resolve = |command: &str, suite: String| {
+            let (db, fedora) = (db.clone(), fedora.clone());
+            let identity = ad_hoc_identity("cairn", command, class).unwrap();
+            async move {
+                let demand =
+                    resolve_process_demand(db, Some(&identity), Some(&suite), class, &fedora)
+                        .await
+                        .demand
+                        .expect("a compile is priced on something");
+                (demand.peak_bytes, demand.suite, demand.basis)
+            }
+        };
+        let prior = ProcessDemandBasis::ClassPrior { platform: None };
+        observe(heavy_suite.clone(), 30 * GIB).await;
+
+        // No narrow compile has measured anything: the heavy prior stands.
+        assert_eq!(
+            resolve("cargo test -p cairn-common", narrow_suite.clone()).await,
+            (30 * GIB, Some("class:cargoTest".into()), prior.clone())
+        );
+
+        // The configured check's narrow half measured: that is the prior.
+        observe("cairn/rust-tests:narrow".into(), 5 * GIB).await;
+        assert_eq!(
+            resolve(
+                "bun run test:rust -p cairn-config --test x",
+                narrow_suite.clone()
+            )
+            .await,
+            (5 * GIB, Some("rust-tests:narrow".into()), prior.clone())
+        );
+        // Not proved narrow: cairn-core's figure.
+        assert_eq!(
+            resolve("cargo test -p cairn-core", heavy_suite.clone())
+                .await
+                .0,
+            30 * GIB
+        );
+
+        // A larger narrow compile raises the narrow prior, never past it.
+        observe(narrow_suite.clone(), 6 * GIB).await;
+        assert_eq!(
+            resolve("cargo test -p cairn-common", narrow_suite.clone())
+                .await
+                .0,
+            6 * GIB
+        );
+
+        // Measured once, the command speaks for itself.
+        observe_completed(
+            db.clone(),
+            Some(&ad_hoc_identity("cairn", "cargo test -p cairn-common", class).unwrap()),
+            &fedora,
+            &completed(GIB, 2),
+            CompletionKind::Succeeded,
+            CompletedSource::default(),
+        )
+        .await;
+        assert_eq!(
+            resolve("cargo test -p cairn-common", narrow_suite).await,
+            (GIB, None, ProcessDemandBasis::ThisPlatform)
         );
     }
 

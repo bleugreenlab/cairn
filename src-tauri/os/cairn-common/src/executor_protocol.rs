@@ -7379,6 +7379,16 @@ pub struct LearnedResourceEstimate {
 /// state; no frame, field or variant changes, and an older peer sees the same
 /// checkouts.
 ///
+/// cairn/8615 does not move the number. The runner proves an agent batch's
+/// ad hoc `cargo test -p` (or `bun run test:rust -p`) narrow from the crate
+/// graph of the commit it runs at, and then places and learns it under its
+/// class's narrow suite (`class:cargoTest:narrow`) rather than
+/// `class:cargoTest`, whose stand-in is a cairn-core compile. The suite is the
+/// runner's own key: each item's `command_resource_identity` is left unset as
+/// before, the reservation fields carry the same kinds of numbers, and a
+/// waiting request's account only gains words naming what its memory figure
+/// stands on. An older executor admits and runs the same frames.
+///
 /// cairn/8489 does not move the number. The blob server's LAN address
 /// enumeration moved into `cairn_common::net` unchanged so the served API
 /// can name the same address; no frame, field or variant changes, and an

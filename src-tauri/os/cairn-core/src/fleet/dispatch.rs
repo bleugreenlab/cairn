@@ -224,6 +224,10 @@ pub(super) struct PreparedExecution {
     /// ([`resource_profiles::source_committed_at`]). `None` for scratch work,
     /// which runs no project source.
     pub(super) source_store: Option<PathBuf>,
+    /// The memory class of each of an agent batch's items, index-aligned,
+    /// that its submitter proved from the commit it runs at
+    /// (`narrow_compile`); empty, so every item heavy, for any other work.
+    pub(super) batch_memory_classes: Vec<crate::execution::selection::MemoryClass>,
 }
 
 #[derive(Clone)]
@@ -2863,6 +2867,13 @@ impl Fleet {
             ),
             _ => None,
         };
+        // An ad hoc compile is narrow only by the project's own declaration
+        // of what makes its checks heavy. A batch in the live checkout
+        // compiles what is on disk there, not its commit, so it is never
+        // proved narrow.
+        let narrow_declaration = declared_checks
+            .as_ref()
+            .and_then(crate::mcp::handlers::run::DeclaredChecks::narrow_memory_class);
         let node_scratch = batch.node_scratch.clone();
         let mut batch = match serialize_process_batch(
             batch,
@@ -2891,7 +2902,18 @@ impl Fleet {
         // outcome as a statement about whether its commands ran, so it is the
         // one that keeps the account of a grant without a result.
         let executed = match stop.until(self.prepare_execution(orch, &mut request)).await {
-            Some(Ok(prepared)) => {
+            Some(Ok(mut prepared)) => {
+                if let Some(declaration) = narrow_declaration.as_ref() {
+                    prepared.batch_memory_classes =
+                        Box::pin(super::narrow_compile::batch_memory_classes(
+                            crate::jj::environment(&orch.jj_binary_path, &orch.config_dir),
+                            prepared.source_store.as_deref(),
+                            &request.base_commit,
+                            &batch.items,
+                            declaration,
+                        ))
+                        .await;
+                }
                 self.execute_prepared_accounted(
                     orch,
                     request,
@@ -3299,6 +3321,7 @@ impl Fleet {
                 object_plane: orch.object_plane.clone(),
                 db: orch.db.local.clone(),
                 source_store: None,
+                batch_memory_classes: Vec::new(),
             });
         }
         let (local_repo_path, project_key) =
@@ -3361,6 +3384,7 @@ impl Fleet {
                 &orch.config_dir,
                 Path::new(project_path),
             )),
+            batch_memory_classes: Vec::new(),
         })
     }
 
@@ -3544,6 +3568,7 @@ impl Fleet {
             cell_client_env,
             placement_policy,
             source_store,
+            batch_memory_classes,
         } = prepared;
         let mut request = request;
         if let Err(diagnostic) = require_colocated_population(&mut request, &executor_config) {
@@ -3555,7 +3580,12 @@ impl Fleet {
             }
             .into();
         }
-        let plan = ReservationPlan::new(db.clone(), &request, batch.as_ref());
+        let plan = ReservationPlan::with_memory_classes(
+            db.clone(),
+            &request,
+            batch.as_ref(),
+            &batch_memory_classes,
+        );
         let key = (request.request_id.clone(), request.attempt_id.clone());
         // Nothing queued after the stop could be waited on by anyone.
         if let Some(stopped_at) = self.runner_stop.at() {
