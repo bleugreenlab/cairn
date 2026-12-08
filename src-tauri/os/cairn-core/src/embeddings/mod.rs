@@ -27,7 +27,8 @@ pub(crate) mod worker;
 #[cfg(feature = "internal-api")]
 pub use embedder::gateway_embedder;
 pub use embedder::{
-    Corpus, Embed, EmbedFailure, EmbedGate, EmbedHealth, EmbedSpace, Embedded, Purpose, VectorKey,
+    Corpus, Embed, EmbedFailure, EmbedGate, EmbedHealth, EmbedSpace, Embedded, Lane, Purpose,
+    VectorKey,
 };
 pub use position::{PositionConfig, PositionKind, PositionMeta};
 pub(crate) use resource_text::artifact_embed_text;

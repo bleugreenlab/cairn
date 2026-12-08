@@ -235,6 +235,9 @@ pub struct SpaceState {
     /// Where learning the active space's vibe axes stands, `None` until the
     /// recompute has looked at this space.
     vibes: Mutex<Option<VibeAxesProgress>>,
+    /// Woken when the backfill is resumed, so a sweep resting on its idle
+    /// cadence starts at once rather than a minute later.
+    resumed: tokio::sync::Notify,
 }
 
 /// How long a turn count is reused.
@@ -437,6 +440,52 @@ impl SpaceKeeper {
     pub(crate) fn set_vibe_progress(&self, generation: u64, progress: VibeAxesProgress) {
         if self.generation() == generation {
             *self.state.vibes.lock().unwrap_or_else(|e| e.into_inner()) = Some(progress);
+        }
+    }
+
+    /// Whether the operator has paused the history backfill: the turn
+    /// sweep's backward walk and deferred retry, and the resource sweep.
+    /// Read from `embedding_state` every time, so a pause holds across a
+    /// restart and every keeper agrees on it.
+    pub async fn backfill_paused(&self) -> DbResult<bool> {
+        self.db
+            .query_one(
+                "SELECT backfill_paused FROM embedding_state WHERE id = 1",
+                (),
+                |row| Ok(row.i64(0)? != 0),
+            )
+            .await
+    }
+
+    /// Pause or resume the history backfill. Resuming wakes the sweeps.
+    pub async fn set_backfill_paused(&self, paused: bool) -> DbResult<()> {
+        self.db
+            .execute(
+                "UPDATE embedding_state SET backfill_paused = ?1 WHERE id = 1",
+                params![i64::from(paused)],
+            )
+            .await?;
+        if !paused {
+            self.state.resumed.notify_waiters();
+        }
+        Ok(())
+    }
+
+    /// [`Self::backfill_paused`] for a sweep deciding its next step. A pause
+    /// that cannot be read is logged and taken as running: the database is
+    /// failing, and the step will meet that on its own.
+    pub(crate) async fn holds_backfill(&self) -> bool {
+        self.backfill_paused().await.unwrap_or_else(|error| {
+            log::warn!("embeddings: reading whether the backfill is paused failed: {error}");
+            false
+        })
+    }
+
+    /// Wait `wait`, or until the backfill is resumed.
+    pub(crate) async fn rest(&self, wait: std::time::Duration) {
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            _ = self.state.resumed.notified() => {}
         }
     }
 

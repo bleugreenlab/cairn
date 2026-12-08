@@ -2567,6 +2567,7 @@ fn sample_resource(kind: cairn_uri::ResourceKind, mode: ChangeMode) -> CairnReso
         K::Request => "cairn://requests/request-1",
         K::Grant => "cairn://grants/grant-1",
         K::ModelsSession => "cairn://models/sessions/session-1",
+        K::ModelsEmbeddings => "cairn://models/embeddings",
         K::Inference => "cairn://inference",
         K::InferenceDeployment => "cairn://inference/deployments/dsv4f-tp2",
         K::ModelsAccounts => "cairn://models/accounts",

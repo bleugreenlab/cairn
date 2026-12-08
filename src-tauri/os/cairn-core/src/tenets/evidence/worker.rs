@@ -41,7 +41,7 @@ use super::vectors::{project_tenet_vectors, tenet_embed_text, vector_db};
 use super::{
     stable_id, CONFIDENCE_FLOOR, DIGEST_WAIT_SECS, EMBED_CHUNK, RETIRE_FLOOR, SWEEP_INTERVAL,
 };
-use crate::embeddings::{Corpus, Embed, EmbedFailure, Embedded, Purpose, VectorKey};
+use crate::embeddings::{Corpus, Embed, EmbedFailure, Embedded, Lane, Purpose, VectorKey};
 use crate::models::decision::{Decision, DecisionNode, MeasuredBy};
 use crate::orchestrator::{DecisionFailure, Orchestrator};
 use crate::services::EventEmitter;
@@ -120,7 +120,11 @@ impl EvidenceDeps for OrchestratorDeps {
     }
 
     async fn embed(&self, purpose: Purpose, texts: Vec<String>) -> Result<Embedded, EmbedFailure> {
-        self.embedder.embed(Corpus::Resources, purpose, texts).await
+        // Evidence is gathered behind the event that carries it; nobody
+        // waits on it.
+        self.embedder
+            .embed(Lane::Background, Corpus::Resources, purpose, texts)
+            .await
     }
 
     fn vector_key(&self) -> Option<VectorKey> {

@@ -33,7 +33,8 @@
 //! and this loop owes each incoming event its color and position fold promptly.
 //! See [`super::turns`].
 
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -41,7 +42,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{interval, sleep, Duration, MissedTickBehavior};
 use tracing::Instrument;
 
-use super::embedder::{Corpus, Embed, EmbedFailure, Embedded, Purpose, VectorKey};
+use super::embedder::{Corpus, Embed, EmbedFailure, Embedded, Lane, Purpose, VectorKey};
 use super::position::{EvictionFlush, PositionConfig, PositionEngine, PositionKind, PositionMeta};
 use super::queries;
 use super::vector;
@@ -91,9 +92,11 @@ impl EmbedJob {
     }
 }
 
+/// Issue requests queued or in flight, by URI and source hash, each with
+/// whether anyone asked for it interactively.
 #[derive(Debug, Default)]
 struct IssueRequests {
-    pending: HashSet<(String, String)>,
+    pending: HashMap<(String, String), Arc<AtomicBool>>,
 }
 
 /// Lifetime of one canonical issue request, independent of its readers' deadlines.
@@ -102,6 +105,10 @@ pub struct IssueRequest {
     uri: String,
     text: String,
     hash: String,
+    /// Asked for by a producer or a reader rather than only by the resource
+    /// sweep. A sweep request that an interactive one coalesces into is
+    /// raised, so the filing is not left in the background lane.
+    interactive: Arc<AtomicBool>,
     requests: Arc<Mutex<IssueRequests>>,
 }
 
@@ -139,20 +146,46 @@ impl EmbedSender {
         )
     }
 
+    /// Queue `job` for someone who is waiting on it: a producer's write, a
+    /// filing's overlap check, a live event.
     pub fn send(&self, job: EmbedJob) -> Result<(), tokio::sync::mpsc::error::SendError<EmbedJob>> {
+        self.enqueue(job, Lane::Interactive)
+    }
+
+    /// Queue `job` for the resource sweep, which nobody waits on.
+    pub(crate) fn send_background(
+        &self,
+        job: EmbedJob,
+    ) -> Result<(), tokio::sync::mpsc::error::SendError<EmbedJob>> {
+        self.enqueue(job, Lane::Background)
+    }
+
+    fn enqueue(
+        &self,
+        job: EmbedJob,
+        lane: Lane,
+    ) -> Result<(), tokio::sync::mpsc::error::SendError<EmbedJob>> {
+        let interactive = lane == Lane::Interactive;
         let job = match job {
             EmbedJob::Resource { uri, text } if super::resources::is_issue_uri(&uri) => {
                 let hash = queries::resource_text_hash(&text);
                 let mut requests = self.requests.lock().unwrap();
-                if !requests.pending.insert((uri.clone(), hash.clone())) {
+                let key = (uri.clone(), hash.clone());
+                if let Some(queued) = requests.pending.get(&key) {
+                    if interactive {
+                        queued.store(true, Ordering::SeqCst);
+                    }
                     return Ok(());
                 }
+                let flag = Arc::new(AtomicBool::new(interactive));
+                requests.pending.insert(key, flag.clone());
                 drop(requests);
                 EmbedJob::Issue {
                     request: Arc::new(IssueRequest {
                         uri,
                         text,
                         hash,
+                        interactive: flag,
                         requests: self.requests.clone(),
                     }),
                 }
@@ -160,6 +193,13 @@ impl EmbedSender {
             job => job,
         };
         self.tx.send(job)
+    }
+}
+
+impl EmbedJob {
+    /// Whether only the resource sweep is waiting on this job.
+    fn is_background(&self) -> bool {
+        matches!(self, EmbedJob::Issue { request } if !request.interactive.load(Ordering::SeqCst))
     }
 }
 
@@ -208,12 +248,47 @@ pub fn spawn_embed_worker(
                             }
                         }
                     }
+                    // The sweep's issue page goes in the background lane on a
+                    // task of its own, so the events and filings behind it in
+                    // the channel are not held for the whole page. It holds no
+                    // position state, and an issue vector is written only for
+                    // the text the issue still has, so order across the two
+                    // does not matter.
+                    let (background, batch): (Vec<_>, Vec<_>) =
+                        batch.into_iter().partition(EmbedJob::is_background);
+                    if !background.is_empty() {
+                        let (embedder, dbs, vibe_state, emitter) =
+                            (embedder.clone(), dbs.clone(), vibe_state.clone(), emitter.clone());
+                        cairn_common::task::spawn(async move {
+                            let mut unused = PositionEngine::new(PositionConfig::default());
+                            process_batch(
+                                embedder.as_ref(),
+                                &dbs,
+                                vibe_state.as_deref(),
+                                &emitter,
+                                &mut unused,
+                                Lane::Background,
+                                background,
+                            )
+                            .await;
+                        });
+                    }
                     let batch_size = batch.len();
-                    process_batch(embedder.as_ref(), &dbs, vibe_state.as_deref(), &emitter, &mut engine, batch)
-                        .instrument(
-                            tracing::info_span!(target: "profiler", "embed_batch", size = batch_size),
+                    if batch_size > 0 {
+                        process_batch(
+                            embedder.as_ref(),
+                            &dbs,
+                            vibe_state.as_deref(),
+                            &emitter,
+                            &mut engine,
+                            Lane::Interactive,
+                            batch,
                         )
-                        .await;
+                            .instrument(
+                                tracing::info_span!(target: "profiler", "embed_batch", size = batch_size),
+                            )
+                            .await;
+                    }
                     if closed {
                         let active = embedder.active(Corpus::Resources);
                         apply_flush(&dbs.local, engine.drain_all(), active.as_ref()).await;
@@ -294,6 +369,7 @@ async fn process_batch(
     vibe_state: Option<&VibeState>,
     emitter: &Arc<dyn EventEmitter>,
     engine: &mut PositionEngine,
+    lane: Lane,
     batch: Vec<EmbedJob>,
 ) {
     let db = dbs.local.as_ref();
@@ -350,7 +426,7 @@ async fn process_batch(
 
     let source_texts = texts.clone();
     match embedder
-        .embed(Corpus::Resources, Purpose::Document, texts)
+        .embed(lane, Corpus::Resources, Purpose::Document, texts)
         .await
     {
         Ok(Embedded {
@@ -683,6 +759,18 @@ mod tests {
     }
 
     #[test]
+    fn a_filing_raises_the_sweeps_queued_request_out_of_the_background() {
+        let (sender, mut rx) = EmbedSender::channel();
+        let job = || EmbedJob::resource("cairn://p/proj/1", "title\nbody".into());
+        sender.send_background(job()).unwrap();
+        let queued = rx.try_recv().unwrap();
+        assert!(queued.is_background());
+        sender.send(job()).unwrap();
+        assert!(rx.try_recv().is_err(), "coalesced into the queued request");
+        assert!(!queued.is_background());
+    }
+
+    #[test]
     fn resource_job_for_nonempty_text() {
         let job = EmbedJob::resource("cairn://p/proj/1", "hello".to_string());
         assert_eq!(
@@ -741,7 +829,16 @@ mod tests {
             },
         ];
         let mut engine = PositionEngine::new(PositionConfig::default());
-        process_batch(&embedder, &dbs, None, &emitter, &mut engine, batch).await;
+        process_batch(
+            &embedder,
+            &dbs,
+            None,
+            &emitter,
+            &mut engine,
+            Lane::Interactive,
+            batch,
+        )
+        .await;
 
         let sent = source.sent();
         assert_eq!(sent.len(), 1);

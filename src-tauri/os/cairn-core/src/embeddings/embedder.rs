@@ -29,6 +29,21 @@
 //!
 //! The gate's state lives in memory, in one [`EmbedGate`] the orchestrator
 //! holds, and [`Embed::health`] is the only way to read it.
+//!
+//! ## Lanes
+//!
+//! Every call names its [`Lane`]: interactive when someone is waiting on it
+//! (a search query, a new turn, a filing's overlap check), background when
+//! nobody is (the history walks, the resource sweep, learning vibe axes,
+//! tenet evidence). The gate holds one queue of both. An interactive call is
+//! sent at once. A background call is cut into the requests the facet would
+//! send ([`cairn_models::embed::request_ranges`]), and each request waits
+//! until no interactive call is waiting or in flight and no other background
+//! request is in flight. So the provider never holds more than one
+//! background request, and an interactive call waits behind at most that
+//! one, however much history is left to embed. A slot is held until the
+//! request settles, not until its caller stops waiting: the provider is busy
+//! until then either way.
 
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -49,6 +64,18 @@ pub const HEALTH_TARGET: &str = "embeddings::health";
 const FIRST_PAUSE: Duration = Duration::from_secs(30);
 /// The longest wait between probes of a provider that keeps failing.
 const MAX_PAUSE: Duration = Duration::from_secs(30 * 60);
+
+/// Who is waiting on an embedding call, which decides its place in the
+/// gate's queue. See the module docs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lane {
+    /// Someone is waiting: sent at once, ahead of any background request
+    /// not yet in flight.
+    Interactive,
+    /// Nobody is waiting: one request in flight at a time, and only while
+    /// no interactive call is.
+    Background,
+}
 
 /// Which stored corpus a request's vectors join. Each asks for its own width.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,9 +196,11 @@ pub struct EmbedHealth {
 /// The door every embedding consumer uses.
 #[async_trait]
 pub trait Embed: Send + Sync {
-    /// Embed `texts` into `corpus`, each capped at the shared budget.
+    /// Embed `texts` into `corpus`, each capped at the shared budget, in
+    /// `lane`'s place in the queue.
     async fn embed(
         &self,
+        lane: Lane,
         corpus: Corpus,
         purpose: Purpose,
         texts: Vec<String>,
@@ -234,13 +263,90 @@ enum Transition {
     },
 }
 
-/// The pause/backoff state every consumer shares. One per orchestrator.
-#[derive(Debug, Default)]
+/// What is in flight in each lane.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Lanes {
+    /// Interactive calls admitted and not yet settled.
+    interactive: usize,
+    /// Whether a background request is admitted and not yet settled.
+    background: bool,
+}
+
+impl Lanes {
+    fn background_may_start(&self) -> bool {
+        self.interactive == 0 && !self.background
+    }
+}
+
+/// A place in one of the gate's lanes, given back when dropped: move it into
+/// whatever settles the request.
+#[derive(Debug)]
+pub struct LaneSlot {
+    gate: Arc<EmbedGate>,
+    lane: Lane,
+}
+
+impl Drop for LaneSlot {
+    fn drop(&mut self) {
+        let lane = self.lane;
+        self.gate.lanes.send_modify(|lanes| match lane {
+            Lane::Interactive => lanes.interactive = lanes.interactive.saturating_sub(1),
+            Lane::Background => lanes.background = false,
+        });
+    }
+}
+
+/// The pause/backoff state and the lanes every consumer shares. One per
+/// orchestrator.
+#[derive(Debug)]
 pub struct EmbedGate {
     state: Mutex<HealthState>,
+    lanes: tokio::sync::watch::Sender<Lanes>,
+}
+
+impl Default for EmbedGate {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            lanes: tokio::sync::watch::channel(Lanes::default()).0,
+        }
+    }
 }
 
 impl EmbedGate {
+    /// Take a place in `lane`: at once for an interactive call, and for a
+    /// background request once no interactive call and no other background
+    /// request is admitted. Dropping the future while it waits takes nothing.
+    pub async fn admit(self: &Arc<Self>, lane: Lane) -> LaneSlot {
+        match lane {
+            Lane::Interactive => self.lanes.send_modify(|lanes| lanes.interactive += 1),
+            Lane::Background => {
+                let mut changes = self.lanes.subscribe();
+                loop {
+                    let mut taken = false;
+                    self.lanes.send_if_modified(|lanes| {
+                        taken = lanes.background_may_start();
+                        lanes.background |= taken;
+                        taken
+                    });
+                    if taken {
+                        break;
+                    }
+                    // The sender lives as long as `self`, so this only ends
+                    // when the lanes may admit a background request.
+                    let _ = changes
+                        .wait_for(Lanes::background_may_start)
+                        .await
+                        .map(drop);
+                }
+            }
+        }
+        LaneSlot {
+            gate: self.clone(),
+            lane,
+        }
+    }
+
     fn state(&self) -> std::sync::MutexGuard<'_, HealthState> {
         self.state
             .lock()
@@ -436,22 +542,17 @@ fn capped(texts: Vec<String>, budget: usize) -> Result<Vec<String>, EmbedFailure
         .collect()
 }
 
-#[async_trait]
-impl Embed for FacetEmbedder {
-    async fn embed(
+impl FacetEmbedder {
+    /// Send `texts` as one call in `lane`: admitted to the lane first, then
+    /// sent unless the gate closed while it waited.
+    async fn send(
         &self,
+        lane: Lane,
         corpus: Corpus,
         purpose: Purpose,
         texts: Vec<String>,
     ) -> Result<Embedded, EmbedFailure> {
-        let offer = self.source.offer();
-        let texts = capped(
-            texts,
-            text_budget(offer.as_ref().map(|offer| &offer.capabilities), purpose),
-        )?;
-        if !self.source.configured() {
-            return Err(EmbedFailure::Unconfigured);
-        }
+        let slot = self.gate.admit(lane).await;
         if let Some(retry_at) = self.gate.closed_until(SystemTime::now()) {
             return Err(EmbedFailure::Paused { retry_at });
         }
@@ -462,6 +563,7 @@ impl Embed for FacetEmbedder {
         };
         let (source, gate) = (self.source.clone(), self.gate.clone());
         match tokio::task::spawn_blocking(move || {
+            let _slot = slot;
             let result = source.embed(&request);
             settle(source.as_ref(), &gate, result)
         })
@@ -477,6 +579,57 @@ impl Embed for FacetEmbedder {
                 )))),
             ),
         }
+    }
+}
+
+#[async_trait]
+impl Embed for FacetEmbedder {
+    async fn embed(
+        &self,
+        lane: Lane,
+        corpus: Corpus,
+        purpose: Purpose,
+        texts: Vec<String>,
+    ) -> Result<Embedded, EmbedFailure> {
+        let offer = self.source.offer();
+        let texts = capped(
+            texts,
+            text_budget(offer.as_ref().map(|offer| &offer.capabilities), purpose),
+        )?;
+        if !self.source.configured() {
+            return Err(EmbedFailure::Unconfigured);
+        }
+        // A background call goes one provider request at a time, so the
+        // lanes are asked again between its requests.
+        let ranges = match (lane, offer.as_ref()) {
+            (Lane::Background, Some(offer)) => {
+                cairn_models::embed::request_ranges(&texts, purpose, &offer.capabilities)
+                    .unwrap_or_else(|_| vec![0..texts.len()])
+            }
+            _ => vec![0..texts.len()],
+        };
+        if ranges.len() <= 1 {
+            return self.send(lane, corpus, purpose, texts).await;
+        }
+        let mut joined: Option<Embedded> = None;
+        for range in ranges {
+            let part = self
+                .send(lane, corpus, purpose, texts[range].to_vec())
+                .await?;
+            match joined.as_mut() {
+                None => joined = Some(part),
+                Some(all) if all.model == part.model && all.dims == part.dims => {
+                    all.vectors.extend(part.vectors)
+                }
+                Some(all) => {
+                    return Err(EmbedFailure::Failed(format!(
+                        "one call's requests answered in two spaces: {} at {} and {} at {}",
+                        all.model, all.dims, part.model, part.dims
+                    )))
+                }
+            }
+        }
+        Ok(joined.expect("a call of more than one request embedded something"))
     }
 
     fn active(&self, corpus: Corpus) -> Option<VectorKey> {
@@ -677,6 +830,7 @@ pub(crate) mod stub {
     /// One request the stub received.
     #[derive(Debug, Clone, PartialEq)]
     pub(crate) struct Call {
+        pub lane: Lane,
         pub corpus: Corpus,
         pub purpose: Purpose,
         pub texts: Vec<String>,
@@ -795,6 +949,7 @@ pub(crate) mod stub {
     impl Embed for StubEmbed {
         async fn embed(
             &self,
+            lane: Lane,
             corpus: Corpus,
             purpose: Purpose,
             texts: Vec<String>,
@@ -812,6 +967,7 @@ pub(crate) mod stub {
                 return Err(EmbedFailure::Failed("no embedding offer resolves".into()));
             };
             self.calls.lock().unwrap().push(Call {
+                lane,
                 corpus,
                 purpose,
                 texts: texts.clone(),
@@ -887,7 +1043,12 @@ mod tests {
 
     async fn embed_one(embedder: &FacetEmbedder) -> Result<Embedded, EmbedFailure> {
         embedder
-            .embed(Corpus::Resources, Purpose::Document, vec!["x".into()])
+            .embed(
+                Lane::Interactive,
+                Corpus::Resources,
+                Purpose::Document,
+                vec!["x".into()],
+            )
             .await
     }
 
@@ -1049,6 +1210,7 @@ mod tests {
         assert!(matches!(
             embedder
                 .embed(
+                    Lane::Interactive,
                     Corpus::Turns,
                     Purpose::Query,
                     vec!["ok".into(), "  ".into()]
@@ -1088,6 +1250,7 @@ mod tests {
         );
         embedder
             .embed(
+                Lane::Interactive,
                 Corpus::Resources,
                 Purpose::Document,
                 vec![long, "short".into()],
@@ -1117,16 +1280,161 @@ mod tests {
         let (embedder, _) = gated(&source);
         source.answer(vec![Ok(()), Ok(())]);
         embedder
-            .embed(Corpus::Turns, Purpose::Document, vec!["a".repeat(5000)])
+            .embed(
+                Lane::Interactive,
+                Corpus::Turns,
+                Purpose::Document,
+                vec!["a".repeat(5000)],
+            )
             .await
             .unwrap();
         embedder
-            .embed(Corpus::Turns, Purpose::Query, vec!["b".repeat(5000)])
+            .embed(
+                Lane::Interactive,
+                Corpus::Turns,
+                Purpose::Query,
+                vec!["b".repeat(5000)],
+            )
             .await
             .unwrap();
         let sent = source.sent();
         assert_eq!(sent[0].texts[0].len(), 1000 - "search_document: ".len());
         assert_eq!(sent[1].texts[0].len(), 1000 - "q: ".len());
+    }
+
+    /// One embedding server: it serves one request at a time, in the order
+    /// they reach it, and holds the first until released. Records the first
+    /// text of each request it served, and the most background requests
+    /// (texts not starting with `q`) it ever had at once.
+    struct OneServer {
+        serving: std::sync::Mutex<()>,
+        served: std::sync::Mutex<Vec<String>>,
+        background: std::sync::Mutex<(usize, usize)>,
+        first: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl EmbedSource for OneServer {
+        fn selection(&self) -> String {
+            "one-server".into()
+        }
+        fn configured(&self) -> bool {
+            true
+        }
+        fn offer(&self) -> Option<SelectedEmbedOffer> {
+            Some(SelectedEmbedOffer {
+                provider: "cairn".into(),
+                model: "cohere-embed-v4".into(),
+                // One text per request, so a call of n texts is n requests.
+                capabilities: EmbeddingCapabilities {
+                    limits: cairn_models::types::embedding::BatchLimits {
+                        max_texts: Some(1),
+                        ..Default::default()
+                    },
+                    ..EmbeddingCapabilities::cairn_gateway()
+                },
+            })
+        }
+        fn embed(&self, request: &EmbedRequest) -> Result<Embeddings, EmbedError> {
+            let background = !request.texts[0].starts_with('q');
+            if background {
+                let mut count = self.background.lock().unwrap();
+                count.0 += 1;
+                count.1 = count.1.max(count.0);
+            }
+            let served = {
+                let _serving = self.serving.lock().unwrap();
+                self.served.lock().unwrap().push(request.texts[0].clone());
+                let held = self.first.lock().unwrap().take();
+                if let Some(held) = held {
+                    let _ = held.recv();
+                }
+                Ok(Embeddings {
+                    vectors: request.texts.iter().map(|_| vec![0.5; 3]).collect(),
+                    provider: "cairn".into(),
+                    model: "cohere-embed-v4".into(),
+                    dims: 3,
+                    usage: Default::default(),
+                    truncated: Vec::new(),
+                })
+            };
+            if background {
+                self.background.lock().unwrap().0 -= 1;
+            }
+            served
+        }
+    }
+
+    async fn until(condition: impl Fn() -> bool) {
+        for _ in 0..500 {
+            if condition() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the condition never held");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_interactive_embed_waits_for_at_most_the_one_background_request_in_flight() {
+        let (release, held) = std::sync::mpsc::channel();
+        let server = Arc::new(OneServer {
+            serving: Default::default(),
+            served: Default::default(),
+            background: Default::default(),
+            first: std::sync::Mutex::new(Some(held)),
+        });
+        let gate = Arc::new(EmbedGate::default());
+        let embedder = Arc::new(FacetEmbedder::new(server.clone(), gate.clone()));
+
+        // Two walks with history to embed, each call four requests long:
+        // enough to keep the server busy for as long as they are allowed.
+        let walk = |prefix: &'static str| {
+            let embedder = embedder.clone();
+            tokio::spawn(async move {
+                let texts = (0..4).map(|index| format!("{prefix}{index}")).collect();
+                embedder
+                    .embed(Lane::Background, Corpus::Turns, Purpose::Document, texts)
+                    .await
+                    .unwrap()
+            })
+        };
+        let (turns, resources) = (walk("t"), walk("r"));
+        until(|| server.served.lock().unwrap().len() == 1).await;
+
+        // A search query arrives while the server holds a background request.
+        let query = {
+            let embedder = embedder.clone();
+            tokio::spawn(async move {
+                embedder
+                    .embed(
+                        Lane::Interactive,
+                        Corpus::Turns,
+                        Purpose::Query,
+                        vec!["query".into()],
+                    )
+                    .await
+                    .unwrap()
+            })
+        };
+        until(|| gate.lanes.borrow().interactive == 1).await;
+        release.send(()).unwrap();
+
+        query.await.unwrap();
+        assert_eq!(turns.await.unwrap().vectors.len(), 4);
+        assert_eq!(resources.await.unwrap().vectors.len(), 4);
+        let served = server.served.lock().unwrap().clone();
+        assert_eq!(served.len(), 9);
+        assert_ne!(served[0], "query");
+        assert_eq!(
+            served[1], "query",
+            "the query is served after the one background request in flight: {served:?}"
+        );
+        assert_eq!(
+            server.background.lock().unwrap().1,
+            1,
+            "never more than one background request reaches the server"
+        );
+        assert_eq!(*gate.lanes.borrow(), Lanes::default());
     }
 
     #[tokio::test(flavor = "multi_thread")]

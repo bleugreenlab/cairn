@@ -374,6 +374,25 @@ impl Orchestrator {
         .await
     }
 
+    /// Pause or resume the history backfill (the turn sweep's backward walk
+    /// and deferred retry, and the resource sweep) without touching the
+    /// model or its vectors, and answer with the status as it now stands.
+    /// The one control `cairn://models/embeddings` and Settings both use.
+    pub async fn set_embedding_backfill_paused(
+        &self,
+        paused: bool,
+    ) -> Result<crate::embeddings::status::EmbeddingStatus, String> {
+        self.space_keeper()
+            .set_backfill_paused(paused)
+            .await
+            .map_err(|error| format!("recording the backfill pause failed: {error}"))?;
+        log::info!(
+            "embeddings: history backfill {} by the operator",
+            if paused { "paused" } else { "resumed" }
+        );
+        Ok(self.embedding_status().await)
+    }
+
     /// Why `selection` cannot be embedded with: the gateway's missing token,
     /// or why the catalog has no offer for it.
     fn embedding_unavailable_reason(&self, selection: &str, configured: bool) -> String {
@@ -501,7 +520,14 @@ impl Orchestrator {
         let orch = self.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let _cancel_on_drop = CancelOnDrop(cancel.clone());
+        // Someone is waiting on a direct embed, so the workspace's background
+        // embedding holds back until it settles, whichever model it names.
+        let slot = self
+            .embed_gate
+            .admit(crate::embeddings::Lane::Interactive)
+            .await;
         tokio::task::spawn_blocking(move || {
+            let _slot = slot;
             orch.embed_cancellable(&scope, &model, &request, &requirements, Some(&cancel))
                 .map(|(embeddings, admitted)| {
                     let retention = admitted
@@ -1242,13 +1268,18 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn without_a_device_token_embedding_is_off_not_failing() {
-        use crate::embeddings::{Corpus, EmbedFailure};
+        use crate::embeddings::{Corpus, EmbedFailure, Lane};
         let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
         let embedder = orch.embedder();
         assert!(!embedder.ready());
         assert_eq!(
             embedder
-                .embed(Corpus::Resources, Purpose::Document, vec!["x".into()])
+                .embed(
+                    Lane::Interactive,
+                    Corpus::Resources,
+                    Purpose::Document,
+                    vec!["x".into()]
+                )
                 .await,
             Err(EmbedFailure::Unconfigured)
         );

@@ -1879,9 +1879,21 @@ pub(crate) fn render_embeddings(
             let _ = write!(paused, "; next attempt {}", instant(*retry_at));
             paused
         }
+        EmbeddingState::BackfillPaused => {
+            "backfill paused (new turns, writes, filings and queries still embed)".to_string()
+        }
         EmbeddingState::Unavailable { reason } => format!("unavailable: {reason}"),
     };
     let _ = writeln!(out, "- State: {state}");
+    let _ = writeln!(
+        out,
+        "- Backfill: {}",
+        if status.backfill_paused {
+            "paused by the operator; resume with action:\"resume\""
+        } else {
+            "running when there is history to embed; pause with action:\"pause\""
+        }
+    );
     if let Some(turns) = &status.turns {
         let _ = write!(
             out,
@@ -1919,7 +1931,7 @@ pub(crate) fn render_embeddings(
     };
     let _ = writeln!(out, "- History: {history}");
     out.push_str(
-        "\nChange the model with write cairn://settings {embeddingModel: \"provider/model\"}; null returns to the Cairn gateway. A change deletes the old model's vectors and re-embeds history.\n",
+        "\nChange the model with write cairn://settings {embeddingModel: \"provider/model\"}; null returns to the Cairn gateway. A change deletes the old model's vectors and re-embeds history. Pause or resume the history backfill with write cairn://models/embeddings {action: \"pause\" | \"resume\"}; search queries, new turns and filings always go ahead of it.\n",
     );
     out
 }

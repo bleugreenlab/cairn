@@ -33,7 +33,7 @@
 
 use std::io::Write;
 
-use cairn_core::internal::embeddings::{gateway_embedder, Corpus, Embed, Purpose};
+use cairn_core::internal::embeddings::{gateway_embedder, Corpus, Embed, Lane, Purpose};
 use cairn_core::internal::storage::{LocalDb, MigrationRunner, RowExt, TURSO_MIGRATIONS};
 use cairn_core::tenets::evidence::candidates::prepare;
 use cairn_core::tenets::evidence::{events, vectors, EMBED_CHUNK, KNN_FLOOR, KNN_K};
@@ -104,7 +104,7 @@ async fn embed_all(
         // A transient gateway failure is retried inside the facet, as it is
         // for the worker.
         match embedder
-            .embed(Corpus::Resources, purpose, chunk.to_vec())
+            .embed(Lane::Background, Corpus::Resources, purpose, chunk.to_vec())
             .await
         {
             Ok(embedded) => out.extend(embedded.vectors),
@@ -126,7 +126,7 @@ async fn bisect(jwt: &str, texts: &[String], purpose: Purpose) {
     let probe = gateway_embedder(jwt.to_string());
     let total: usize = texts.iter().map(String::len).sum();
     if probe
-        .embed(Corpus::Resources, purpose, texts.to_vec())
+        .embed(Lane::Background, Corpus::Resources, purpose, texts.to_vec())
         .await
         .is_ok()
     {

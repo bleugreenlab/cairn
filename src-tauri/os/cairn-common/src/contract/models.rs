@@ -549,15 +549,27 @@ pub(crate) const MODELS_SELECTION_CONTRACT: ResourceContract = ResourceContract 
     mutations: NO_MUTATIONS,
 };
 
+const MODELS_EMBEDDINGS_ACTION: KeySpec = KeySpec::new(
+    "action",
+    KeyType::Str,
+    "pause | resume — pause holds the history backfill (the turn walk over old history and its deferred retry, and the resource sweep, which carries the issue-text refresh) where it is; new turns, issue and artifact writes, filings and search queries still embed. resume continues from where it stopped. The pause holds across restarts and model switches, and deletes nothing",
+);
+
 pub(crate) const MODELS_EMBEDDINGS_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ModelsEmbeddings,
     uri_template: "cairn://models/embeddings",
     name: "Embeddings",
-    description: "The workspace's embedding model and how far its stored vectors are in it, as Settings → Models → Embeddings shows: the model (the `embeddingModel` setting, or the Cairn gateway's Cohere Embed v4 when it is unset), the width each corpus is stored at, the state (running, paused with when it began, the last error and the next attempt, complete, or unavailable and why), turns embedded out of those eligible (and how many are deferred because their text could not be read yet), resources embedded out of those eligible once the resource sweep has counted them, and whether history before this install is in scope (it is when the model was chosen explicitly or an account is connected). Changing the model is a `cairn://settings` patch of `embeddingModel`; it deletes the old model's vectors and re-embeds history.",
+    description: "The workspace's embedding model and how far its stored vectors are in it, as Settings → Models → Embeddings shows: the model (the `embeddingModel` setting, or the Cairn gateway's Cohere Embed v4 when it is unset), the width each corpus is stored at, the state (running; paused by a provider failure, with when it began, the last error and the next attempt; backfill paused by the operator; complete; or unavailable and why), whether the history backfill is paused, turns embedded out of those eligible (and how many are deferred because their text could not be read yet), resources embedded out of those eligible once the resource sweep has counted them, and whether history before this install is in scope (it is when the model was chosen explicitly or an account is connected). Changing the model is a `cairn://settings` patch of `embeddingModel`; it deletes the old model's vectors and re-embeds history. Patch with action:\"pause\" or \"resume\" to hold or continue the history backfill without changing the model. Interactive embeds (search queries, new turns, filings) always go ahead of the backfill, which keeps at most one request at the provider.",
     read_projections: NO_PROJECTIONS,
     related: &[RelatedSpec { label: "providers and the embedding models they offer", kind: ResourceKind::ModelsCatalog, actions: false }],
     cross_actions: NO_CROSS_ACTIONS,
-    mutations: NO_MUTATIONS,
+    mutations: &[MutationSpec {
+        mode: ChangeMode::Patch,
+        required: &[MODELS_EMBEDDINGS_ACTION],
+        optional: &[],
+        label: "pause or resume the history backfill",
+        example: r#"write({changes:[{target:"cairn://models/embeddings",mode:"patch",payload:{action:"pause"}}]})"#,
+    }],
 };
 
 pub(crate) const MODELS_SESSIONS_CONTRACT: ResourceContract = ResourceContract {

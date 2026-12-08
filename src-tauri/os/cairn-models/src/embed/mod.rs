@@ -79,6 +79,24 @@ fn with_retry<T>(
     }
 }
 
+/// The consecutive ranges of `texts` that [`embed`] would send as one provider
+/// request each, for `purpose` on an offer of `capabilities`.
+///
+/// A caller that wants to wait between requests (Cairn's background embedding
+/// yields to interactive work after every one) embeds each range on its own,
+/// and each is then exactly one request: [`embed`] only ever shortens a text
+/// before splitting, so a range that fits here fits there.
+pub fn request_ranges(
+    texts: &[String],
+    purpose: Purpose,
+    capabilities: &cairn_models_types::embedding::EmbeddingCapabilities,
+) -> Result<Vec<std::ops::Range<usize>>, EmbedError> {
+    split::batches(
+        &with_purpose(texts, purpose, &capabilities.purpose),
+        &capabilities.limits,
+    )
+}
+
 /// Embed `call.request` on one offer: one vector per text, in input order, at
 /// the admitted width. A transient provider failure is retried within the
 /// call; see [`with_retry`].

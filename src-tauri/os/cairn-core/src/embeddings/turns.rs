@@ -61,7 +61,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use super::embedder::{Corpus, Embed, EmbedFailure, Embedded, Purpose, VectorKey};
+use super::embedder::{Corpus, Embed, EmbedFailure, Embedded, Lane, Purpose, VectorKey};
 use super::space::{Reconciled, SpaceKeeper, Trigger};
 use super::vector;
 use super::{extract_embeddable_text, truncate_chars, EMBED_TEXT_BUDGET};
@@ -337,102 +337,131 @@ pub enum Scope {
 /// A failed pass waits out the embedding gate (see
 /// [`super::embedder`]) rather than a cadence of its own: every consumer is
 /// paused by the same outage, for the same time.
+///
+/// While the operator has paused the backfill
+/// ([`SpaceKeeper::backfill_paused`]) only the forward walk runs: the
+/// backward walk and the deferred retry keep their cursors and take no step,
+/// so resuming continues where they stopped.
 pub fn spawn_turn_embedding_sweep(
     keeper: Arc<SpaceKeeper>,
     consented: Arc<dyn Fn() -> bool + Send + Sync>,
 ) {
     cairn_common::task::spawn(async move {
-        let db = keeper.db().clone();
-        let embedder = keeper.embedder().clone();
-        let embedder = embedder.as_ref();
-        // When the deferred retry last ran: `None` runs it on the next loop.
-        let mut last_retry: Option<std::time::Instant> = None;
-        // Where the deferred retry resumes; held here, never written.
-        let mut deferred_after: Option<String> = None;
+        let mut sweep = TurnSweep::new(keeper.clone());
         loop {
-            match keeper.reconcile(Trigger::Sweep).await {
-                // The walks were reset by the switch itself.
-                Ok(Reconciled::Switched) => {
-                    last_retry = None;
-                    deferred_after = None;
-                }
-                // No offer to embed with: nothing to do until there is one.
-                Ok(Reconciled::Unresolved) => {
-                    tokio::time::sleep(Duration::from_secs(SWEEP_IDLE_SECS)).await;
-                    continue;
-                }
-                Ok(Reconciled::Unchanged | Reconciled::Recorded) => {}
-                Err(error) => {
-                    log::warn!("turn embeddings: reconciling the embedding space failed: {error}");
-                    tokio::time::sleep(Duration::from_secs(BOUNDARY_RETRY_SECS)).await;
-                    continue;
-                }
-            }
-
-            // Everything below is scoped by this boundary, so an install that
-            // has not established one yet does nothing at all rather than
-            // guessing. Re-read each loop because establishing it can fail.
-            let Some(boundary) = install_boundary(&db).await else {
-                tokio::time::sleep(Duration::from_secs(BOUNDARY_RETRY_SECS)).await;
-                continue;
-            };
-            if embedder.active(Corpus::Turns).is_none() {
-                tokio::time::sleep(Duration::from_secs(SWEEP_IDLE_SECS)).await;
-                continue;
-            }
-            // Asked once, so every pass of a loop answers it the same way.
-            let floor = (!consented()).then_some(boundary);
-
-            let mut backlog = false;
-            let mut failed: Option<u64> = None;
-            // Forward first, so a turn that just ended becomes searchable
-            // ahead of anything the backward walk is still reaching.
-            for scope in [Scope::Live { floor }, Scope::History { floor }] {
-                match run_pass(&db, embedder, scope).await {
-                    Ok(summary) => backlog |= summary.remaining,
-                    Err(failure) => {
-                        failed = Some(failed.unwrap_or(0).max(failure_wait(embedder, failure)))
-                    }
-                }
-            }
-
-            // Retry whatever could not be read before. Bounded and out of
-            // the way: these carry marker rows, so the walks pass over them.
-            //
-            // Floored by the same consent decision as the walks, and not
-            // merely for symmetry: a turn is deferred because an archived
-            // event would not reconstruct, and archival is what makes a turn
-            // old, so the deferred population is overwhelmingly PRE-boundary.
-            // Unfloored, disconnecting an account would leave this quietly
-            // retrying uploads of exactly the transcripts the gate exists to
-            // protect.
-            let retry_due = last_retry
-                .is_none_or(|at| at.elapsed() >= Duration::from_secs(DEFERRED_RETRY_SECS));
-            if retry_due {
-                last_retry = Some(std::time::Instant::now());
-                let deferred = Scope::Deferred {
-                    since: floor,
-                    after: deferred_after.clone(),
-                };
-                match run_pass(&db, embedder, deferred).await {
-                    // A short page is the end of the walk: start over.
-                    Ok(summary) => {
-                        deferred_after = summary.remaining.then_some(summary.last_turn).flatten();
-                    }
-                    Err(failure) => {
-                        failed = Some(failed.unwrap_or(0).max(failure_wait(embedder, failure)))
-                    }
-                }
-            }
-
-            let wait = failed.unwrap_or(if backlog {
-                SWEEP_BACKLOG_PAUSE_SECS
-            } else {
-                SWEEP_IDLE_SECS
-            });
-            tokio::time::sleep(Duration::from_secs(wait)).await;
+            let wait = sweep.step(consented()).await;
+            keeper.rest(Duration::from_secs(wait)).await;
         }
     });
+}
+
+/// The turn sweep's state between loops. Held by its task; a test drives it
+/// loop by loop.
+pub(crate) struct TurnSweep {
+    keeper: Arc<SpaceKeeper>,
+    /// When the deferred retry last ran: `None` runs it on the next loop.
+    last_retry: Option<std::time::Instant>,
+    /// Where the deferred retry resumes; held here, never written.
+    deferred_after: Option<String>,
+}
+
+impl TurnSweep {
+    pub(crate) fn new(keeper: Arc<SpaceKeeper>) -> Self {
+        Self {
+            keeper,
+            last_retry: None,
+            deferred_after: None,
+        }
+    }
+
+    /// One loop of the sweep; returns how many seconds to rest before the
+    /// next.
+    pub(crate) async fn step(&mut self, consented: bool) -> u64 {
+        let db = self.keeper.db().clone();
+        let embedder = self.keeper.embedder().clone();
+        let embedder = embedder.as_ref();
+        match self.keeper.reconcile(Trigger::Sweep).await {
+            // The walks were reset by the switch itself.
+            Ok(Reconciled::Switched) => {
+                self.last_retry = None;
+                self.deferred_after = None;
+            }
+            // No offer to embed with: nothing to do until there is one.
+            Ok(Reconciled::Unresolved) => return SWEEP_IDLE_SECS,
+            Ok(Reconciled::Unchanged | Reconciled::Recorded) => {}
+            Err(error) => {
+                log::warn!("turn embeddings: reconciling the embedding space failed: {error}");
+                return BOUNDARY_RETRY_SECS;
+            }
+        }
+
+        // Everything below is scoped by this boundary, so an install that
+        // has not established one yet does nothing at all rather than
+        // guessing. Re-read each loop because establishing it can fail.
+        let Some(boundary) = install_boundary(&db).await else {
+            return BOUNDARY_RETRY_SECS;
+        };
+        if embedder.active(Corpus::Turns).is_none() {
+            return SWEEP_IDLE_SECS;
+        }
+        // Asked once, so every pass of a loop answers it the same way.
+        let floor = (!consented).then_some(boundary);
+        let paused = self.keeper.holds_backfill().await;
+
+        let mut backlog = false;
+        let mut failed: Option<u64> = None;
+        // Forward first, so a turn that just ended becomes searchable ahead
+        // of anything the backward walk is still reaching.
+        let scopes = if paused {
+            vec![Scope::Live { floor }]
+        } else {
+            vec![Scope::Live { floor }, Scope::History { floor }]
+        };
+        for scope in scopes {
+            match run_pass(&db, embedder, scope).await {
+                Ok(summary) => backlog |= summary.remaining,
+                Err(failure) => {
+                    failed = Some(failed.unwrap_or(0).max(failure_wait(embedder, failure)))
+                }
+            }
+        }
+
+        // Retry whatever could not be read before. Bounded and out of the
+        // way: these carry marker rows, so the walks pass over them.
+        //
+        // Floored by the same consent decision as the walks, and not merely
+        // for symmetry: a turn is deferred because an archived event would
+        // not reconstruct, and archival is what makes a turn old, so the
+        // deferred population is overwhelmingly PRE-boundary. Unfloored,
+        // disconnecting an account would leave this quietly retrying uploads
+        // of exactly the transcripts the gate exists to protect. Being
+        // history, it waits out a pause too.
+        let retry_due = self
+            .last_retry
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(DEFERRED_RETRY_SECS));
+        if retry_due && !paused {
+            self.last_retry = Some(std::time::Instant::now());
+            let deferred = Scope::Deferred {
+                since: floor,
+                after: self.deferred_after.clone(),
+            };
+            match run_pass(&db, embedder, deferred).await {
+                // A short page is the end of the walk: start over.
+                Ok(summary) => {
+                    self.deferred_after = summary.remaining.then_some(summary.last_turn).flatten();
+                }
+                Err(failure) => {
+                    failed = Some(failed.unwrap_or(0).max(failure_wait(embedder, failure)))
+                }
+            }
+        }
+
+        failed.unwrap_or(if backlog {
+            SWEEP_BACKLOG_PAUSE_SECS
+        } else {
+            SWEEP_IDLE_SECS
+        })
+    }
 }
 
 /// How long a sweep waits after a pass failed this way.
@@ -610,6 +639,12 @@ pub async fn embed_pending(
         return Ok(None);
     };
     let retrying = matches!(scope, Scope::Deferred { .. });
+    // A turn that just ended is what someone searching now is looking for;
+    // the history behind it waits its turn.
+    let lane = match scope {
+        Scope::Live { .. } => Lane::Interactive,
+        Scope::History { .. } | Scope::Deferred { .. } => Lane::Background,
+    };
     let loading = |error: crate::storage::DbError| {
         SweepError::Storage(format!("loading pending turns: {error}"))
     };
@@ -656,6 +691,7 @@ pub async fn embed_pending(
     let outcome = settle(
         db,
         embedder,
+        lane,
         &key.model,
         &pending,
         retrying,
@@ -691,6 +727,7 @@ pub async fn embed_pending(
 async fn settle(
     db: &LocalDb,
     embedder: &dyn Embed,
+    lane: Lane,
     model: &str,
     pending: &[PendingTurn],
     retrying: bool,
@@ -750,7 +787,7 @@ async fn settle(
             .map(|turn| texts.remove(&turn.turn_id).unwrap_or_default())
             .collect();
         match embedder
-            .embed(Corpus::Turns, Purpose::Document, batch.clone())
+            .embed(lane, Corpus::Turns, Purpose::Document, batch.clone())
             .await
         {
             Ok(embedded) => store(db, chunk, &embedded, summary, settled).await,
@@ -768,7 +805,7 @@ async fn settle(
                         Err(EmbedFailure::Rejected(reason.clone()))
                     } else {
                         embedder
-                            .embed(Corpus::Turns, Purpose::Document, vec![text])
+                            .embed(lane, Corpus::Turns, Purpose::Document, vec![text])
                             .await
                     };
                     match alone {
@@ -1798,7 +1835,12 @@ impl SemanticSearch {
 
         // Asymmetric embedding is the validated retrieval win: the corpus is
         // embedded as documents, the query as a query.
-        let embedding = embedder.embed(Corpus::Turns, Purpose::Query, vec![query.to_string()]);
+        let embedding = embedder.embed(
+            Lane::Interactive,
+            Corpus::Turns,
+            Purpose::Query,
+            vec![query.to_string()],
+        );
         let (query_vector, space) = match tokio::time::timeout(QUERY_EMBED_TIMEOUT, embedding).await
         {
             Ok(Ok(mut embedded)) => {
@@ -3383,6 +3425,98 @@ mod tests {
             .await,
             2
         );
+    }
+
+    /// The operator's pause holds the backward walk where it is; a turn that
+    /// ends meanwhile and a search query still embed, interactively; resuming
+    /// embeds exactly the history the walk had not reached.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_paused_backfill_holds_history_embeds_new_turns_and_resumes_where_it_stopped() {
+        use crate::embeddings::space::tests::keeper;
+
+        let db = std::sync::Arc::new(migrated_db().await);
+        seed_project(&db).await;
+        let history = SWEEP_LIMIT + 6;
+        for index in 0..history {
+            let turn = format!("turn-{index:03}");
+            let text = format!("history {index}");
+            seed_turn(
+                &db,
+                &turn,
+                "complete",
+                100 + index as i64,
+                &[("assistant", &text)],
+            )
+            .await;
+        }
+        let stub = std::sync::Arc::new(StubEmbed::new("m1", 4));
+        let (keeper, _worker) = keeper(db.clone(), stub.clone());
+        let keeper = std::sync::Arc::new(keeper);
+        keeper.reconcile(Trigger::Startup).await.unwrap();
+        let mut sweep = TurnSweep::new(keeper.clone());
+        let embedded = || count_rows(&db, "SELECT COUNT(*) FROM turn_embeddings WHERE dims > 0");
+
+        // One loop: the backward walk embeds a pass of history.
+        sweep.step(true).await;
+        assert_eq!(embedded().await, SWEEP_LIMIT as i64);
+        assert!(stub
+            .calls()
+            .iter()
+            .all(|call| call.lane == Lane::Background));
+        let stopped_at = load_walk(&db).await.unwrap().tail;
+
+        keeper.set_backfill_paused(true).await.unwrap();
+        assert!(keeper.backfill_paused().await.unwrap());
+        let before = stub.calls().len();
+        seed_turn(
+            &db,
+            "turn-new",
+            "complete",
+            unix_now() - 120,
+            &[("assistant", "fresh turn")],
+        )
+        .await;
+        sweep.step(true).await;
+        let paused: Vec<_> = stub.calls().split_off(before);
+        assert_eq!(paused.len(), 1, "only the turn that just ended: {paused:?}");
+        assert_eq!(paused[0].lane, Lane::Interactive);
+        assert!(paused[0].texts[0].contains("fresh turn"));
+        assert_eq!(
+            load_walk(&db).await.unwrap().tail,
+            stopped_at,
+            "history held"
+        );
+        let ranked = SemanticSearch::new()
+            .rank_turns(stub.as_ref(), &db, None, "what happened", Some(3))
+            .await;
+        assert!(ranked.is_some_and(|turns| !turns.is_empty()));
+        let query = stub.calls().pop().unwrap();
+        assert_eq!(
+            (query.lane, query.purpose),
+            (Lane::Interactive, Purpose::Query)
+        );
+
+        keeper.set_backfill_paused(false).await.unwrap();
+        let before = stub.calls().len();
+        sweep.step(true).await;
+        let resumed: Vec<String> = stub
+            .calls()
+            .split_off(before)
+            .into_iter()
+            .flat_map(|call| call.texts)
+            .collect();
+        assert_eq!(
+            resumed.len(),
+            6,
+            "only the history not yet reached: {resumed:?}"
+        );
+        assert!(resumed.iter().all(|text| text.contains("history ")));
+        assert_eq!(embedded().await, history as i64 + 1);
+        let space = VectorKey {
+            model: "m1".into(),
+            dims: Some(4),
+        };
+        assert_eq!(pending_count(&db, &space).await.unwrap(), 0);
     }
 
     async fn rowid_of(db: &LocalDb, turn_id: &str) -> i64 {

@@ -93,7 +93,7 @@ use rand::{Rng, SeedableRng};
 
 use crate::storage::events::history::{archived_run_sql, EventFilter, HistoryReader, HotRow};
 
-use super::embedder::{Corpus, Embed, EmbedFailure, Purpose};
+use super::embedder::{Corpus, Embed, EmbedFailure, Lane, Purpose};
 use super::space::{Reconciled, SpaceKeeper, Trigger};
 use super::turns::{gate_wait, install_boundary, REJECTED_PAUSE_SECS};
 use super::vibe_axes::{
@@ -465,7 +465,12 @@ async fn recompute(
         }
 
         match embedder
-            .embed(Corpus::Resources, Purpose::Document, texts)
+            .embed(
+                Lane::Background,
+                Corpus::Resources,
+                Purpose::Document,
+                texts,
+            )
             .await
         {
             Ok(reply) => {

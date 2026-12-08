@@ -31,6 +31,9 @@ pub enum EmbeddingState {
         last_error: Option<String>,
         retry_at: i64,
     },
+    /// History is still short of the active space, and the operator paused
+    /// the backfill: new turns, producers' writes and queries still embed.
+    BackfillPaused,
     /// Every eligible turn and resource holds a vector of the active space,
     /// and the space's vibe axes are not being learned.
     Complete,
@@ -60,6 +63,8 @@ pub struct EmbeddingStatus {
     /// The space the selection embeds into, when it resolves.
     pub space: Option<EmbedSpace>,
     pub health: HealthStatus,
+    /// Whether the operator paused the history backfill, whatever the state.
+    pub backfill_paused: bool,
     pub state: EmbeddingState,
     /// `None` when the selection does not resolve.
     pub turns: Option<TurnProgress>,
@@ -81,6 +86,7 @@ fn state_of(
     turns: Option<&TurnProgress>,
     resources: Option<&ResourceProgress>,
     vibes: Option<&VibeAxesProgress>,
+    backfill_paused: bool,
     now: SystemTime,
     unavailable: impl FnOnce() -> String,
 ) -> EmbeddingState {
@@ -102,7 +108,9 @@ fn state_of(
         vibes,
         Some(VibeAxesProgress::Sampling | VibeAxesProgress::Embedding { .. })
     );
-    if turns_short || resources_short || learning_vibes {
+    if backfill_paused && (turns_short || resources_short) {
+        EmbeddingState::BackfillPaused
+    } else if turns_short || resources_short || learning_vibes {
         EmbeddingState::Running
     } else {
         EmbeddingState::Complete
@@ -146,12 +154,17 @@ pub async fn embedding_status(
     };
     let resources = space.as_ref().and(keeper.resource_progress());
     let vibes = space.as_ref().and(keeper.vibe_progress());
+    let backfill_paused = keeper.backfill_paused().await.unwrap_or_else(|error| {
+        log::debug!("embedding status: reading the backfill pause failed: {error}");
+        false
+    });
     let state = state_of(
         space.as_ref(),
         &health,
         turns.as_ref(),
         resources.as_ref(),
         vibes.as_ref(),
+        backfill_paused,
         SystemTime::now(),
         || unavailable(&health),
     );
@@ -166,6 +179,7 @@ pub async fn embedding_status(
             last_error: health.last_error.clone(),
             retry_at: health.retry_at.map(millis),
         },
+        backfill_paused,
         state,
         turns,
         resources,
@@ -215,7 +229,7 @@ mod tests {
         let now = SystemTime::now();
         let reason = || "no token".to_string();
         assert_eq!(
-            state_of(None, &configured(), None, None, None, now, reason),
+            state_of(None, &configured(), None, None, None, false, now, reason),
             EmbeddingState::Unavailable {
                 reason: "no token".into()
             }
@@ -227,6 +241,7 @@ mod tests {
                 None,
                 None,
                 None,
+                false,
                 now,
                 reason
             ),
@@ -247,6 +262,7 @@ mod tests {
                 Some(&turns),
                 Some(&resources),
                 None,
+                false,
                 now,
                 reason
             ),
@@ -266,6 +282,7 @@ mod tests {
                 Some(&turns),
                 resources.as_ref(),
                 vibes.as_ref(),
+                false,
                 now,
                 reason,
             )
@@ -299,6 +316,27 @@ mod tests {
             running_with(done.0, Some(done.1), Some(VibeAxesProgress::Ready)),
             EmbeddingState::Complete
         );
+
+        // An operator's pause reads as such while history is short, gives
+        // way to a provider outage, and says nothing once history is done.
+        let held = |turns: TurnProgress, health: &EmbedHealth| {
+            state_of(
+                Some(&space()),
+                health,
+                Some(&turns),
+                Some(&done.1),
+                None,
+                true,
+                now,
+                reason,
+            )
+        };
+        assert_eq!(held(short, &configured()), EmbeddingState::BackfillPaused);
+        assert!(matches!(
+            held(short, &paused),
+            EmbeddingState::Paused { .. }
+        ));
+        assert_eq!(held(done.0, &configured()), EmbeddingState::Complete);
     }
 
     #[tokio::test(flavor = "current_thread")]

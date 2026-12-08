@@ -2346,6 +2346,7 @@ mod tests {
     impl embeddings::Embed for SlowCanonical {
         async fn embed(
             &self,
+            _: embeddings::Lane,
             _: Corpus,
             _: embeddings::Purpose,
             texts: Vec<String>,

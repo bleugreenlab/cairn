@@ -22,7 +22,8 @@
 //! After a switch every vector is gone, and an idle install would otherwise
 //! never get its corpus back: producers only fire on change. The sweep walks
 //! the corpus kind by kind, prioritizing live then open issues, and embeds
-//! whatever has no vector in the active space, plus stale issue text hashes for\n//! live-execution issues only. It is resumable: a walk holds its position in memory,
+//! whatever has no vector in the active space, plus stale issue text hashes for
+//! live-execution issues only. It is resumable: a walk holds its position in memory,
 //! each embedding call is persisted before the next is sent, and a failed
 //! call leaves the walk where it was, so a failure costs one call. Once a
 //! walk finishes it counts the corpus for status, and the next one starts
@@ -43,7 +44,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use cairn_db::turso::{params, Value};
 
-use super::embedder::{Corpus, EmbedFailure, Embedded, Purpose, VectorKey};
+use super::embedder::{Corpus, EmbedFailure, Embedded, Lane, Purpose, VectorKey};
 use super::space::{Reconciled, ResourceProgress, SpaceKeeper, Trigger};
 use super::turns::{gate_wait, install_boundary};
 use super::{queries, vector};
@@ -583,7 +584,7 @@ async fn settle_page(
             settled.embedded += 1;
         } else if let Some(sender) = issue_sender.filter(|_| is_issue_uri(&target.uri)) {
             sender
-                .send(super::worker::EmbedJob::resource(&target.uri, target.text))
+                .send_background(super::worker::EmbedJob::resource(&target.uri, target.text))
                 .map_err(|error| PageFailure::Storage(error.to_string()))?;
             settled.pending = true;
         } else {
@@ -599,9 +600,12 @@ async fn settle_page(
     }
 
     let embed = |texts: Vec<String>| {
-        keeper
-            .embedder()
-            .embed(Corpus::Resources, Purpose::Document, texts)
+        keeper.embedder().embed(
+            Lane::Background,
+            Corpus::Resources,
+            Purpose::Document,
+            texts,
+        )
     };
     for chunk in chunks(&missing) {
         let texts: Vec<String> = chunk.iter().map(|target| target.text.clone()).collect();
@@ -700,6 +704,8 @@ pub(crate) enum Step {
     Finished,
     /// Nothing to do now.
     Idle,
+    /// The operator paused the backfill. The walk keeps its place.
+    Paused,
     /// Wait this long, in seconds.
     Wait(u64),
 }
@@ -726,6 +732,11 @@ impl ResourceSweep {
 
     /// Settle one page of the walk, starting a walk when one is due.
     pub(crate) async fn step(&mut self, consented: bool) -> Step {
+        // Every resource this walks to is history, the issue page it sends
+        // the worker included; producers embed what changes now.
+        if self.keeper.holds_backfill().await {
+            return Step::Paused;
+        }
         let embedder = self.keeper.embedder().clone();
         if !embedder.ready() {
             return if embedder.health().configured {
@@ -832,13 +843,13 @@ pub fn spawn_resource_sweep(
             let wait = match sweep.step(consented()).await {
                 Step::Worked { sent: 0 } => 0,
                 Step::Worked { .. } => BACKLOG_PAUSE_SECS,
-                Step::Finished | Step::Idle => IDLE_SECS,
+                Step::Finished | Step::Idle | Step::Paused => IDLE_SECS,
                 Step::Wait(seconds) => seconds,
             };
             if wait == 0 {
                 tokio::task::yield_now().await;
             } else {
-                tokio::time::sleep(Duration::from_secs(wait)).await;
+                keeper.rest(Duration::from_secs(wait)).await;
             }
         }
     });
@@ -1001,6 +1012,41 @@ mod tests {
                 .map(|p| (p.embedded, p.eligible)),
             Some((5, 5))
         );
+    }
+
+    /// The operator's pause holds the sweep between pages, and resuming
+    /// continues the same walk rather than starting it again.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_paused_backfill_holds_the_walk_and_resumes_where_it_stopped() {
+        let db = corpus("resources-paused.db").await;
+        let stub = Arc::new(StubEmbed::new("m", 4));
+        let (mut sweep, keeper) = sweep_over(db.clone(), stub.clone());
+        keeper.reconcile(Trigger::Startup).await.unwrap();
+
+        assert_eq!(sweep.step(true).await, Step::Worked { sent: 3 });
+        keeper.set_backfill_paused(true).await.unwrap();
+        for _ in 0..3 {
+            assert_eq!(sweep.step(true).await, Step::Paused);
+        }
+        assert_eq!(stub.calls().len(), 1, "nothing sent while paused");
+
+        keeper.set_backfill_paused(false).await.unwrap();
+        assert_eq!(walk(&mut sweep, true).await.last(), Some(&Step::Finished));
+        let sent: Vec<Vec<String>> = stub.calls().into_iter().map(|call| call.texts).collect();
+        assert_eq!(
+            sent,
+            [
+                vec!["Three\nthree", "Two\ntwo", "One\none"],
+                vec!["new"],
+                vec!["skill desc"],
+            ]
+            .map(|texts| texts.into_iter().map(str::to_string).collect::<Vec<_>>()),
+            "the issues are not embedded again"
+        );
+        assert!(stub
+            .calls()
+            .iter()
+            .all(|call| call.lane == crate::embeddings::Lane::Background));
     }
 
     /// While every deployment of the selected model is down the catalog has
@@ -1306,13 +1352,14 @@ mod tests {
     impl Embed for HeldEmbed {
         async fn embed(
             &self,
+            lane: Lane,
             corpus: Corpus,
             purpose: Purpose,
             texts: Vec<String>,
         ) -> Result<super::super::embedder::Embedded, EmbedFailure> {
             self.entered.notify_one();
             self.release.notified().await;
-            self.stub.embed(corpus, purpose, texts).await
+            self.stub.embed(lane, corpus, purpose, texts).await
         }
         fn active(&self, corpus: Corpus) -> Option<VectorKey> {
             self.stub.active(corpus)
