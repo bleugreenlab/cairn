@@ -10,7 +10,9 @@
 //! the releases of each product line in release order, which the benchmark
 //! placements keep ([`crate::benchmarks`]).
 //!
-//! An offer resolves by equality only ([`Identity::for_offer`]): nothing is
+//! Antigravity effort slugs resolve through the catalog to their family before
+//! canonical lookup; effort changes the launch setting, not the weights.
+//! An offer otherwise resolves by equality only ([`Identity::for_offer`]): nothing is
 //! matched by stripping a date or by rewriting hyphens as dots, because two
 //! names that differ that way can be two releases. The Claude CLI's aliases
 //! (`opus`, `sonnet`) resolve to nothing: the CLI, not Cairn, decides which
@@ -285,6 +287,12 @@ impl Identity {
     ) -> Option<&str> {
         if let Some(id) = self.offers.get(&format!("{provider}/{native}")) {
             return Some(id);
+        }
+        // Effort changes an Antigravity launch, not the model's weights.
+        if provider == crate::catalog::AGY_BACKEND_KEY {
+            if let Some((spec, _)) = crate::catalog::split_agy_slug(native) {
+                return self.by_rule(spec.id);
+            }
         }
         canonical_slug
             .filter(|slug| !slug.is_empty())

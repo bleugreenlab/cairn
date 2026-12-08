@@ -58,7 +58,7 @@
 use cairn_models_types::identity;
 
 /// Date the price table was last reviewed against public list prices.
-pub(crate) const PRICE_SOURCE_DATE: &str = "2026-11-12";
+pub(crate) const PRICE_SOURCE_DATE: &str = "2026-12-07";
 
 /// Prompt length (input + cache reads + cache writes) above which a request
 /// is billed at a model's [`ModelPrice::above_long_prompt`] tier. A prompt of
@@ -267,7 +267,17 @@ const GPT_5_3_CODEX: ModelPrice = ModelPrice::new(1.75, 0.175, 1.75, 14.0);
 // Standard processing: https://developers.openai.com/api/docs/pricing
 const GPT_6_1_TERRA: ModelPrice = ModelPrice::new(1.0, 0.05, 1.25, 5.0);
 
+// Google Standard paid tier: https://aistudio.google.com/docs/pricing
+// Gemini 4 uses implicit caching only, with no long-prompt tier or published
+// cache-write surcharge; cache writes therefore use plain input rates.
+const GEMINI_4_NEON: ModelPrice = ModelPrice::new(3.0, 0.15, 3.0, 15.0);
+const GEMINI_4_CARBON: ModelPrice = ModelPrice::new(4.0, 0.20, 4.0, 20.0);
+const GEMINI_4_HYDROGEN: ModelPrice = ModelPrice::new(1.50, 0.075, 1.50, 7.50);
+
 const PRICES: &[(&str, ModelPrice)] = &[
+    ("gemini-4-neon", GEMINI_4_NEON),
+    ("gemini-4-carbon", GEMINI_4_CARBON),
+    ("gemini-4-hydrogen", GEMINI_4_HYDROGEN),
     ("claude-fable-5", FABLE),
     ("claude-fable-5.1", FABLE_5_1),
     ("claude-fable-5.2", FABLE_5_2),
@@ -402,6 +412,45 @@ mod tests {
                 output,
             },
             long_prompt: Components::default(),
+        }
+    }
+
+    #[test]
+    fn gemini_four_prices_families_and_every_declared_effort() {
+        for (family, rates) in [
+            ("gemini-4-neon", [3.0, 0.15, 3.0, 15.0]),
+            ("gemini-4-carbon", [4.0, 0.20, 4.0, 20.0]),
+            ("gemini-4-hydrogen", [1.50, 0.075, 1.50, 7.50]),
+        ] {
+            let spec = cairn_models_types::catalog::agy_model_spec(family).unwrap();
+            for slug in std::iter::once(family.to_string()).chain(
+                spec.efforts
+                    .iter()
+                    .map(|effort| format!("{family}-{effort}")),
+            ) {
+                assert_eq!(canonical_model("agy", &slug), Some(family));
+                let usage = short(1_000_000, 1_000_000, 1_000_000, 1_000_000);
+                assert_eq!(component_costs_usd("agy", Some(&slug), &usage), Some(rates));
+                let long = TieredUsage {
+                    long_prompt: usage.all,
+                    ..usage
+                };
+                assert_eq!(
+                    cost_usd("agy", Some(&slug), &long),
+                    rates.iter().sum::<f64>()
+                );
+            }
+        }
+        for unknown in [
+            "gemini-4-neon-ultra",
+            "gemini-4-carbon-xhigh",
+            "gemini-99-high",
+        ] {
+            assert_eq!(canonical_model("agy", unknown), None);
+            assert_eq!(
+                component_costs_usd("agy", Some(unknown), &short(1, 2, 3, 4)),
+                None
+            );
         }
     }
 

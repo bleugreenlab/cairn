@@ -2,7 +2,7 @@
 //!
 //! Everything hangs off the [`token_events_cte`]: one row per top-level turn
 //! event carrying its billable token total, broken out by component, with
-//! project / model / role / backend joined in. Codex bills `result%` events;
+//! project / model / role / backend joined in. Codex and Antigravity bill `result%` events;
 //! Claude and OpenRouter bill `assistant` events. Every backend stores disjoint
 //! token components and shares the same total formula.
 //!
@@ -42,15 +42,23 @@ use cairn_db::storage::{DbResult, LocalDb, RowExt, TrackedConnection};
 /// dropped in migration 0081), defaulting to claude when no session resolves.
 const BACKEND_EXPR: &str = "LOWER(COALESCE(s.backend, 'claude'))";
 
+/// Backends whose disjoint per-turn usage is recorded on result events.
+const RESULT_BILLING_BACKENDS: &[&str] = &["codex", "agy"];
+
 /// A billable top-level turn event: not a sub-agent event, and the backend's
-/// billing event type (codex bills `result%`, everyone else `assistant`).
-const BILLABLE_PREDICATE: &str = "e.parent_tool_use_id IS NULL
-        AND (
-            (LOWER(COALESCE(s.backend, 'claude')) = 'codex'
-                AND e.event_type LIKE 'result%')
-         OR (LOWER(COALESCE(s.backend, 'claude')) <> 'codex'
-                AND e.event_type = 'assistant')
-        )";
+/// billing event type (result-billing backends use `result%`, others `assistant`).
+fn billable_predicate() -> String {
+    let backends = RESULT_BILLING_BACKENDS
+        .iter()
+        .map(|backend| format!("'{backend}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "e.parent_tool_use_id IS NULL
+         AND (({BACKEND_EXPR} IN ({backends}) AND e.event_type LIKE 'result%')
+           OR ({BACKEND_EXPR} NOT IN ({backends}) AND e.event_type = 'assistant'))"
+    )
+}
 
 /// The billable token total for one event. Persisted components are disjoint.
 const BILLABLE_TOTAL: &str = "COALESCE(e.input_tokens, 0)
@@ -370,7 +378,7 @@ fn rollup_insert_sql() -> String {
                  {backend},
                  e.account_id",
         backend = BACKEND_EXPR,
-        billable = BILLABLE_PREDICATE,
+        billable = billable_predicate(),
         billable_total = BILLABLE_TOTAL,
         long = long_prompt_predicate(),
         model_key = model_key_expr(),
@@ -745,7 +753,7 @@ fn token_rollup_event_upsert_sql() -> String {
                 long_cache_create_tokens + excluded.long_cache_create_tokens,
             long_output_tokens = long_output_tokens + excluded.long_output_tokens",
         backend = BACKEND_EXPR,
-        billable = BILLABLE_PREDICATE,
+        billable = billable_predicate(),
         billable_total = BILLABLE_TOTAL,
         long = long_prompt_predicate(),
         model_key = model_key_expr(),
@@ -902,17 +910,12 @@ token_events AS (
      AND metered.model IS ({model_key})
      AND metered.backend = LOWER(COALESCE(s.backend, 'claude'))
      AND metered.agent_config_id IS j.agent_config_id
-    WHERE e.parent_tool_use_id IS NULL
-      AND (
-            (LOWER(COALESCE(s.backend, 'claude')) = 'codex'
-                AND e.event_type LIKE 'result%')
-        OR (LOWER(COALESCE(s.backend, 'claude')) <> 'codex'
-                AND e.event_type = 'assistant')
-      )
+    WHERE {billable}
 )",
         long = long_prompt_predicate(),
         model_key = model_key_expr(),
         model_read = model_read_key(&model_key_expr()),
+        billable = billable_predicate(),
     )
 }
 

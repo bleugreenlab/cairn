@@ -1454,6 +1454,49 @@ async fn oracle_db() -> LocalDb {
     )
     .await;
 
+    db.execute_script(
+        "INSERT INTO jobs(id, project_id, status, model, created_at, updated_at)
+        VALUES ('ja', 'p1', 'running', 'gemini-4-neon-high', 1, 1);
+        INSERT INTO sessions(id, job_id, backend, status, sequence, created_at, updated_at)
+        VALUES ('sa', 'ja', 'agy', 'open', 1, 1, 1);
+        INSERT INTO runs(id, project_id, job_id, status, session_id, created_at, updated_at)
+        VALUES ('ra', 'p1', 'ja', 'exited', 'sa', 1, 1);",
+    )
+    .await
+    .unwrap();
+    ins_ev(
+        &db,
+        "agy-assistant",
+        "ra",
+        "sa",
+        1,
+        "assistant",
+        DAY1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        None,
+    )
+    .await;
+    ins_ev(
+        &db,
+        "agy-result",
+        "ra",
+        "sa",
+        2,
+        "result:success",
+        DAY1,
+        100,
+        200,
+        0,
+        30,
+        0,
+        None,
+    )
+    .await;
+
     // Merge requests for tokens_per_loc: jc opened day1, jo opened day2.
     db.execute_script(
             "
@@ -1924,6 +1967,156 @@ fn ev_insert(
         turn_id: None,
         cost_usd: cost,
     }
+}
+
+#[tokio::test]
+async fn agy_results_count_once_and_legacy_zero_rows_refold() {
+    let db = cost_db().await;
+    seed_run(&db, "agy", "agy", "gemini-4-neon-high").await;
+    seed_run(&db, "control", "claude", "sonnet").await;
+    seam_insert(
+        &db,
+        ev_insert(
+            "control",
+            "run-control",
+            "sess-control",
+            1,
+            "assistant",
+            100,
+            7,
+            0,
+            0,
+            3,
+            0,
+            None,
+        ),
+    )
+    .await;
+    let mut assistant = ev_insert(
+        "agy-a",
+        "run-agy",
+        "sess-agy",
+        1,
+        "assistant",
+        100,
+        0,
+        0,
+        0,
+        0,
+        0,
+        None,
+    );
+    assistant.input_tokens = None;
+    assistant.cache_read_tokens = None;
+    assistant.cache_create_tokens = None;
+    assistant.output_tokens = None;
+    seam_insert(&db, assistant).await;
+    for (seq, kind) in [(2, "result:success"), (3, "result:interrupted")] {
+        seam_insert(
+            &db,
+            ev_insert(
+                &format!("agy-{seq}"),
+                "run-agy",
+                "sess-agy",
+                seq,
+                kind,
+                100,
+                100,
+                200,
+                10,
+                30,
+                5,
+                None,
+            ),
+        )
+        .await;
+    }
+    let range = TimeRange::default();
+    let scope = Scope::default();
+    let rows = queries::cost_components(&db, &scope, &range, Bucket::Day)
+        .await
+        .unwrap();
+    let agy = rows.iter().find(|r| r.backend == "agy").unwrap();
+    assert_eq!(agy.billable, 680);
+    assert_eq!(
+        agy.usage.all,
+        pricing::Components {
+            input: 200,
+            cache_read: 400,
+            cache_create: 20,
+            output: 60
+        }
+    );
+    assert_cost_components_eq(
+        rows,
+        queries::cost_components_live(&db, &scope, &range, Bucket::Day)
+            .await
+            .unwrap(),
+        "agy results",
+    );
+    let models = tokens_by_model_timeseries(&db, &scope, &range, Bucket::Day)
+        .await
+        .unwrap();
+    let model = models
+        .iter()
+        .find(|r| r.model == "gemini-4-neon-high")
+        .unwrap();
+    assert_eq!(model.billable_tokens, 680);
+    assert!((model.cost_usd - 0.00162).abs() < 1e-12);
+    let economics = model_role_economics(&db, &scope, &range).await.unwrap();
+    let model = econ(&economics.by_model, "gemini-4-neon-high");
+    assert_eq!(model.billable_tokens, 680);
+    assert!((model.cost_usd - 0.00162).abs() < 1e-12);
+    let incremental = dump_rollup(&db).await;
+    queries::fold_token_rollup(&db).await.unwrap();
+    assert_eq!(dump_rollup(&db).await, incremental);
+
+    // Simulate a completed old fold that selected only the empty assistant.
+    db.execute_script(
+        "UPDATE token_rollup SET input_tokens = 0, cache_read_tokens = 0,
+        cache_create_tokens = 0, output_tokens = 0, thinking_tokens = 0,
+        billable_tokens = 0, token_event_count = 1 WHERE backend = 'agy';
+        UPDATE analytics_rollup_backfill_state SET backfilled_at = 1 WHERE id = 1;",
+    )
+    .await
+    .unwrap();
+    assert_eq!(queries::fold_token_rollup(&db).await.unwrap().folded, 0);
+    db.execute_script(
+        cairn_db::storage::TURSO_MIGRATIONS
+            .iter()
+            .find(|migration| migration.name() == "agy_token_rollup_results")
+            .unwrap()
+            .sql(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM token_rollup_runs WHERE run_id = 'run-control'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM token_rollup_runs WHERE run_id = 'run-agy'"
+        )
+        .await,
+        0
+    );
+    db.execute_script(
+        cairn_db::storage::TURSO_MIGRATIONS
+            .iter()
+            .find(|migration| migration.name() == "reopen_agy_token_backfill")
+            .unwrap()
+            .sql(),
+    )
+    .await
+    .unwrap();
+    run_historical_backfill(&db).await.unwrap();
+    assert_eq!(dump_rollup(&db).await, incremental);
 }
 
 #[tokio::test]
