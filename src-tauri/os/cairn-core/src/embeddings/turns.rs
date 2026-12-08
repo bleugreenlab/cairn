@@ -724,6 +724,7 @@ pub async fn embed_pending(
 ///
 /// `Ok(false)` means embedding was switched off mid-pass, and the turns not
 /// reached were left as they were.
+#[allow(clippy::too_many_arguments)]
 async fn settle(
     db: &LocalDb,
     embedder: &dyn Embed,

@@ -80,6 +80,7 @@ fn millis(at: SystemTime) -> i64 {
 }
 
 /// What the counts and the gate add up to.
+#[allow(clippy::too_many_arguments)]
 fn state_of(
     space: Option<&EmbedSpace>,
     health: &EmbedHealth,

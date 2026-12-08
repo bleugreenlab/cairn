@@ -601,12 +601,13 @@ impl Embed for FacetEmbedder {
         }
         // A background call goes one provider request at a time, so the
         // lanes are asked again between its requests.
+        let whole = || std::iter::once(0..texts.len()).collect::<Vec<_>>();
         let ranges = match (lane, offer.as_ref()) {
             (Lane::Background, Some(offer)) => {
                 cairn_models::embed::request_ranges(&texts, purpose, &offer.capabilities)
-                    .unwrap_or_else(|_| vec![0..texts.len()])
+                    .unwrap_or_else(|_| whole())
             }
-            _ => vec![0..texts.len()],
+            _ => whole(),
         };
         if ranges.len() <= 1 {
             return self.send(lane, corpus, purpose, texts).await;
@@ -1390,7 +1391,7 @@ mod tests {
         // enough to keep the server busy for as long as they are allowed.
         let walk = |prefix: &'static str| {
             let embedder = embedder.clone();
-            tokio::spawn(async move {
+            cairn_common::task::spawn(async move {
                 let texts = (0..4).map(|index| format!("{prefix}{index}")).collect();
                 embedder
                     .embed(Lane::Background, Corpus::Turns, Purpose::Document, texts)
@@ -1404,7 +1405,7 @@ mod tests {
         // A search query arrives while the server holds a background request.
         let query = {
             let embedder = embedder.clone();
-            tokio::spawn(async move {
+            cairn_common::task::spawn(async move {
                 embedder
                     .embed(
                         Lane::Interactive,
