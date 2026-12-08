@@ -42,6 +42,7 @@ pub mod operator_stop;
 pub mod path_suffix;
 pub mod paths;
 pub mod pipe_health;
+pub mod pq;
 pub mod process_identity;
 pub mod protocol;
 pub mod query;

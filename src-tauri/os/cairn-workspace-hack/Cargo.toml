@@ -9,7 +9,7 @@
 #
 # A Cargo.lock or member-manifest change makes this file stale, and the
 # workspace-hack check then fails until it is regenerated.
-# inputs-fingerprint: f59a63c9b7659086fe25990e51c02dd36557e1251607ebce1695cdd3a3c84fa1
+# inputs-fingerprint: 4a633335f21c904dff9205852b0408d75113feaf2bfa2a881b904601c36f2b30
 
 [package]
 name = "cairn-workspace-hack"
@@ -83,7 +83,8 @@ crossbeam-epoch = { version = "=0.9.18", default-features = true, features = ["a
 crossbeam-utils = { version = "=0.8.21", default-features = true, features = ["std"] }
 crypto-common = { version = "=0.1.7", default-features = false, features = ["getrandom", "rand_core", "std"] }
 deranged = { version = "=0.5.5", default-features = true, features = ["powerfmt", "serde"] }
-digest = { version = "=0.10.7", default-features = true, features = ["alloc", "block-buffer", "core-api", "mac", "std", "subtle"] }
+digest_v0_10_7 = { package = "digest", version = "=0.10.7", default-features = true, features = ["alloc", "block-buffer", "core-api", "mac", "std", "subtle"] }
+digest_v0_11_3 = { package = "digest", version = "=0.11.3", default-features = true, features = ["alloc", "block-api", "oid"] }
 either = { version = "=1.16.0", default-features = true, features = ["std", "use_std"] }
 flate2 = { version = "=1.1.5", default-features = true, features = ["any_impl", "any_zlib", "libz-rs-sys", "miniz_oxide", "rust_backend", "zlib-rs"] }
 foldhash = { version = "=0.2.0", default-features = true, features = ["std"] }
@@ -147,6 +148,7 @@ sha1 = { version = "=0.10.6", default-features = true, features = ["compress", "
 slab = { version = "=0.4.11", default-features = true, features = ["std"] }
 smallvec = { version = "=1.15.1", default-features = false, features = ["const_generics", "const_new", "serde", "union", "write"] }
 stable_deref_trait = { version = "=1.2.1", default-features = true, features = ["alloc", "std"] }
+subtle = { version = "=2.6.1", default-features = false, features = ["const-generics"] }
 time = { version = "=0.3.47", default-features = true, features = ["alloc", "formatting", "macros", "parsing", "serde", "serde-well-known", "std"] }
 tinystr = { version = "=0.8.3", default-features = false, features = ["alloc", "zerovec"] }
 tokio-rustls = { version = "=0.26.4", default-features = false, features = ["aws-lc-rs", "aws_lc_rs", "logging", "ring", "tls12"] }

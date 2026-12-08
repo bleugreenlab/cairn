@@ -308,7 +308,7 @@ async fn a_deferred_sync_refuses_when_the_pr_merged_meanwhile() {
     let orch = fixture.orch(&github);
     let edits = prose_edit_seam::install(fixture.repo.path(), |_| Ok(()));
 
-    let (_, deferral) = crate::mcp::handlers::comments_artifacts::write_artifact_change(
+    let deferral = crate::mcp::handlers::comments_artifacts::write_artifact_change(
         &orch,
         &write_request("patch", serde_json::json!({})),
         "seal",
@@ -323,7 +323,8 @@ async fn a_deferred_sync_refuses_when_the_pr_merged_meanwhile() {
         false,
     )
     .await
-    .expect("the record says open, so the version stores under the lock");
+    .expect("the record says open, so the version stores under the lock")
+    .deferred_pr_sync;
     let deferral: DeferredPrSync = deferral.expect("its sync is deferred");
     assert_eq!(github.request_count(), 0, "no network call under the lock");
 

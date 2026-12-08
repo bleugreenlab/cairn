@@ -2685,6 +2685,15 @@ async fn gate_parity_mismatches(
         cairn_uri::ResourceKind::ProjectTenet => Some(cairn_core::tenets::IMMUTABLE_REFUSAL),
         _ => None,
     };
+    // An artifact `replace` is carried out as the create it means, so with no
+    // payload it is refused for carrying no body rather than as unsupported.
+    let carried_as_create = |kind, mode| {
+        mode == ChangeMode::Replace
+            && matches!(
+                kind,
+                cairn_uri::ResourceKind::NodeArtifact | cairn_uri::ResourceKind::TaskArtifact
+            )
+    };
     let samples = cairn_uri::samples::every_resource_variant();
     let mut mismatches = Vec::new();
     for &kind in kinds {
@@ -2720,6 +2729,10 @@ async fn gate_parity_mismatches(
                             Err(failure) => {
                                 if failure.error.contains(UNSUPPORTED)
                                     || pre_gate_refusal(kind).is_some_and(|r| failure.error == r)
+                                    || (carried_as_create(kind, mode)
+                                        && failure
+                                            .error
+                                            .contains(super::artifacts::REPLACE_NEEDS_A_BODY))
                                 {
                                     Ok(())
                                 } else {

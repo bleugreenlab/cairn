@@ -73,6 +73,104 @@ async fn require_own_artifact_chain(
     }
 }
 
+/// Payload keys that act on an artifact rather than carry its content, each
+/// with what it does.
+const ARTIFACT_ACTS: [(&str, &str); 3] = [
+    ("confirmed", "confirms the gated artifact"),
+    ("defer", "sets its pending gate aside"),
+    ("action", "acts on the pull request the artifact presents"),
+];
+
+/// Payload keys of a text replacement inside an artifact field.
+const TEXT_REPLACEMENT_KEYS: [&str; 4] = ["old_string", "new_string", "replace_all", "field"];
+
+pub(super) const REPLACE_NEEDS_A_BODY: &str = "`replace` on an artifact writes its whole next version, so its payload carries the artifact's body: `{content}` for a document, `{title, content}` for a plan, `{title, body}` for a pull request, or the fields its schema declares. To change one field and keep the rest, send mode `patch`. Nothing was applied.";
+
+const REPLACE_AS_NEW_VERSION: &str = "an artifact takes a whole new body as its next version";
+
+/// The `create` item an artifact `replace` means, or `None` when `item` is not
+/// one.
+///
+/// An artifact is a version chain, so a whole new body is its next version:
+/// exactly what `create` on an existing output writes. `replace` is carried out
+/// as that create, through the one writer. It is refused when it carries no
+/// body, or carries a key that acts on the artifact (confirm, defer, a
+/// pull-request action) or edits inside it (a text replacement): those are
+/// `patch` acts, not content.
+pub(super) fn replace_as_new_version(
+    index: usize,
+    item: &ChangeItem,
+    resource: &CairnResource,
+) -> ResourceMutationResult<Option<ChangeItem>> {
+    if item.mode != ChangeMode::Replace
+        || !matches!(
+            resource,
+            CairnResource::NodeArtifact { .. } | CairnResource::TaskArtifact { .. }
+        )
+    {
+        return Ok(None);
+    }
+    let fields = item.payload.as_ref().and_then(serde_json::Value::as_object);
+    if let Some(fields) = fields {
+        if let Some((key, act)) = ARTIFACT_ACTS
+            .iter()
+            .find(|(key, _)| fields.contains_key(*key))
+        {
+            return Err(build_failure(
+                index,
+                item,
+                format!(
+                    "`replace` writes an artifact's whole body, and payload.{key} is not content: it {act}. Send it with mode `patch`, payload:{{{key}:...}}. Nothing was applied."
+                ),
+            ));
+        }
+        if let Some(key) = TEXT_REPLACEMENT_KEYS
+            .iter()
+            .find(|key| fields.contains_key(**key))
+        {
+            return Err(build_failure(
+                index,
+                item,
+                format!(
+                    "`replace` writes an artifact's whole body, and payload.{key} belongs to a text replacement inside one of its fields, which mode `patch` carries out. Send it with mode `patch`, or send the whole body with `replace`. Nothing was applied."
+                ),
+            ));
+        }
+    }
+    if fields.is_none_or(serde_json::Map::is_empty) {
+        return Err(build_failure(index, item, REPLACE_NEEDS_A_BODY));
+    }
+    let mut create = item.clone();
+    create.mode = ChangeMode::Create;
+    Ok(Some(create))
+}
+
+/// The `Adjusted:` line for a `replace` carried out as a create, naming the
+/// version it wrote, or the next one for a preview.
+fn replaced_note(index: usize, version: Option<i32>) -> cairn_common::adjustment::Adjustment {
+    cairn_common::adjustment::Adjustment::new(
+        format!("changes[{index}].mode"),
+        "`replace`",
+        match version {
+            Some(version) => format!("`create`, written as version {version}"),
+            None => "`create`, the artifact's next version".to_string(),
+        },
+        REPLACE_AS_NEW_VERSION,
+    )
+}
+
+/// `summary` with the `replace` note on the line after it when `replaced`.
+fn note_replaced(summary: String, replaced: bool, index: usize, version: Option<i32>) -> String {
+    if replaced {
+        cairn_common::adjustment::with_summary(summary, &[replaced_note(index, version)])
+    } else {
+        summary
+    }
+}
+
+/// `replaced` says `item` is the create an artifact `replace` was read as
+/// ([`replace_as_new_version`]); its reply then says so.
+///
 /// `held_store` is set when the calling write holds its project's store lock;
 /// a create-pr write then hands its pull-request sync back through
 /// `deferred_pr_sync` instead of running it under the lock.
@@ -86,6 +184,7 @@ pub(super) async fn dispatch(
     resource: &CairnResource,
     held_store: Option<&cairn_core::internal::orchestrator::JjStoreGuard>,
     deferred_pr_sync: &mut Option<cairn_core::pr_data::actions::DeferredPrSync>,
+    replaced: bool,
 ) -> ResourceMutationResult<Option<String>> {
     let summary = match (resource, item.mode) {
         (
@@ -435,9 +534,14 @@ pub(super) async fn dispatch(
                 )
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
-                format!(
-                    "Would {} artifact {node_id}/{artifact_label}",
-                    mode_name(mode)
+                note_replaced(
+                    format!(
+                        "Would {} artifact {node_id}/{artifact_label}",
+                        mode_name(mode)
+                    ),
+                    replaced,
+                    index,
+                    None,
                 )
             } else {
                 // Saving the PR artifact is a commit barrier on the branch it
@@ -483,7 +587,7 @@ pub(super) async fn dispatch(
                 } else {
                     None
                 };
-                let (summary, deferred) = comments_artifacts::write_artifact_change(
+                let written = comments_artifacts::write_artifact_change(
                     orch,
                     request,
                     project,
@@ -499,7 +603,9 @@ pub(super) async fn dispatch(
                 )
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
-                *deferred_pr_sync = deferred;
+                *deferred_pr_sync = written.deferred_pr_sync;
+                let summary =
+                    note_replaced(written.summary, replaced, index, Some(written.version));
                 match barrier {
                     Some(barrier) => barrier.prefix(barrier.warn_if_held(summary)),
                     None => summary,
@@ -538,15 +644,20 @@ pub(super) async fn dispatch(
                 )
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
-                format!(
-                    "Would {} artifact {}/task/{}/{}",
-                    mode_name(mode),
-                    node_id,
-                    task_name,
-                    name.as_deref().unwrap_or("artifact")
+                note_replaced(
+                    format!(
+                        "Would {} artifact {}/task/{}/{}",
+                        mode_name(mode),
+                        node_id,
+                        task_name,
+                        name.as_deref().unwrap_or("artifact")
+                    ),
+                    replaced,
+                    index,
+                    None,
                 )
             } else {
-                let (summary, deferred) = comments_artifacts::write_artifact_change(
+                let written = comments_artifacts::write_artifact_change(
                     orch,
                     request,
                     project,
@@ -562,8 +673,8 @@ pub(super) async fn dispatch(
                 )
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
-                *deferred_pr_sync = deferred;
-                summary
+                *deferred_pr_sync = written.deferred_pr_sync;
+                note_replaced(written.summary, replaced, index, Some(written.version))
             }
         }
         _ => return Ok(None),

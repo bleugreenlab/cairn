@@ -518,7 +518,7 @@ pub mod testing {
     }
 
     pub async fn connect_channel(orch: &Orchestrator) {
-        let (public_key, private_key) = crate::github::crypto::generate_keypair();
+        let (public_key, private_key) = crate::ingress::seal::generate_keypair();
         let private_key_encrypted = crate::github::crypto::encrypt_private_key(
             &private_key,
             &crate::github::crypto::get_machine_id(),

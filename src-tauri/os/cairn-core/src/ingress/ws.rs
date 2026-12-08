@@ -438,7 +438,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let (public_key, private_key) = crypto::generate_keypair();
+        let (public_key, private_key) = crate::ingress::seal::generate_keypair();
         let encrypted =
             crypto::encrypt_private_key(&private_key, &crypto::get_machine_id()).unwrap();
         let cursor = cursor.map(str::to_string);

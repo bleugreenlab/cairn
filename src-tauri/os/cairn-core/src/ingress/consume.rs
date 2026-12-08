@@ -41,11 +41,15 @@ pub struct EndpointEvent {
     pub body: Result<Value, NoBody>,
 }
 
+pub(crate) const DOWNGRADED_ENCRYPTION: &str = "ingress_downgraded_encryption";
+
 /// Why an endpoint event arrived without a body this install can read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoBody {
-    /// `ingress_no_body` (dropped, or would not open) or
-    /// `ingress_unknown_encryption` (sealed in a format this install lacks).
+    /// `ingress_no_body` (dropped, or would not open),
+    /// `ingress_unknown_encryption` (sealed in a format this install lacks),
+    /// or `ingress_downgraded_encryption` (classical after the channel went
+    /// hybrid).
     pub reason: &'static str,
     pub detail: String,
 }
@@ -55,6 +59,18 @@ impl NoBody {
         Self {
             reason: "ingress_no_body",
             detail: detail.into(),
+        }
+    }
+
+    /// A classical (`sealed-v1`/`sealed-v2`) row after the boundary its
+    /// channel's sealing key was registered at. The api writes only
+    /// `sealed-v3` there, so such a row is a downgrade and is not opened.
+    pub fn downgraded_encryption(encryption: &str) -> Self {
+        Self {
+            reason: DOWNGRADED_ENCRYPTION,
+            detail: format!(
+                "the relay stored this body as `{encryption}` after the channel registered its hybrid sealing key; a classical body there is refused as a downgrade"
+            ),
         }
     }
 

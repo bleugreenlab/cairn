@@ -52,6 +52,11 @@ flate2 = "1"
 # `archive::unpack_zip`: a machine service's published zip (Axon's .app and its
 # Windows build), under the same entry rules as the tar.gz extractor.
 zip = "4.2"
+# Post-quantum key agreement (`pq::xwing_hpke`): X-Wing draft-06 for the KEM,
+# and HPKE built from HKDF-SHA256 and ChaCha20-Poly1305 around it.
+x-wing = { version = "0.1.1", features = ["zeroize"] }
+hkdf = "0.12"
+chacha20poly1305 = "0.10"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

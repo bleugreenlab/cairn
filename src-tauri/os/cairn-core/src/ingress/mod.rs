@@ -19,6 +19,7 @@ pub mod channel;
 pub mod consume;
 pub mod custody;
 pub mod endpoints;
+pub mod seal;
 pub mod sync;
 pub mod ws;
 

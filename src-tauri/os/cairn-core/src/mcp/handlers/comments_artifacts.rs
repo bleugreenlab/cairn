@@ -527,6 +527,14 @@ pub async fn preview_artifact_change(
     )
 }
 
+/// What [`write_artifact_change`] stored: its reply, the version it wrote, and
+/// a create-pr sync deferred past the caller's store lock.
+pub struct ArtifactWritten {
+    pub summary: String,
+    pub version: i32,
+    pub deferred_pr_sync: Option<crate::pr_data::actions::DeferredPrSync>,
+}
+
 /// Store (or patch) a node/task artifact submitted through the `write` verb.
 ///
 /// ## Lifecycle design
@@ -567,7 +575,7 @@ pub async fn write_artifact_change(
     is_patch: bool,
     defer_pr_sync: bool,
     pr_gate_read_live: bool,
-) -> Result<(String, Option<crate::pr_data::actions::DeferredPrSync>), String> {
+) -> Result<ArtifactWritten, String> {
     let services = &orch.services;
     refuse_thread_session_artifact(number, exec_seq, node_name, task_name, artifact_name)?;
     // Resolve the project's owning database (a team project's jobs/artifacts live
@@ -967,10 +975,11 @@ pub async fn write_artifact_change(
         },
         terminal_handoff_suffix(should_arm_terminal_interrupt)
     );
-    Ok((
-        cairn_common::adjustment::with_summary(summary, &adjustments),
+    Ok(ArtifactWritten {
+        summary: cairn_common::adjustment::with_summary(summary, &adjustments),
+        version: stored.version,
         deferred_pr_sync,
-    ))
+    })
 }
 
 /// Server-side capture of a schema-constrained ephemeral call's NATIVE

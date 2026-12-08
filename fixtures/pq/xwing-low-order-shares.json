@@ -1,0 +1,14 @@
+{
+  "description": "MUST-REFUSE X-Wing ciphertexts. Take vectors[0] of xwing-draft-06.json and replace the 32-byte X25519 share (enc bytes 1088..1120) with each low-order Curve25519 u-coordinate below: 0, 1, the two points of order 8, and the non-canonical p-1, p and p+1. X25519 with any of them yields an all-zero shared secret, so decapsulation with vectors[0].seed must refuse every one. Both the Rust (cairn-common pq::xwing_hpke) and TypeScript (api/src/lib/pq/xwing-hpke.ts) sides run this file; the TypeScript refusal comes from @noble/curves' X25519, not from noble's hybrid wrapper, so an upgrade that drops it fails here.",
+  "base": "xwing-draft-06.json vectors[0]",
+  "x25519ShareOffset": 1088,
+  "shares": [
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "0100000000000000000000000000000000000000000000000000000000000000",
+    "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+    "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+    "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+  ]
+}

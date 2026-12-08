@@ -816,6 +816,7 @@ checks:
     - fixtures/approvals/**
     - fixtures/executor-protocol-ledger-cases.json
     - fixtures/executor-protocol-peers/**
+    - fixtures/pq/**
     - packages/ui/src/actions/definitions.ts
     - packages/ui/src/actions/types.ts
     - scripts/cache-wrapper.sh
@@ -882,6 +883,7 @@ checks:
     # file MIRROR_ASSETS (scripts/mirror-os.ts) carries can break it.
     - src-tauri/os/**
     - fixtures/approvals/**
+    - fixtures/pq/**
     - packages/ui/src/actions/definitions.ts
     - packages/ui/src/actions/types.ts
     - src-tauri/packs/core/recipes/**
@@ -1149,6 +1151,7 @@ checks:
     - fixtures/executor-protocol-ledger-cases.json
     - fixtures/executor-protocol-peers/**
     - fixtures/executor-wire-vocabulary-frames.json
+    - fixtures/pq/**
     - fixtures/substrate-health-snapshot.json
     - packages/*/package.json
     - packages/*/tsconfig.json
@@ -1410,6 +1413,8 @@ extraInputs:
   - .cairn/config.yaml
   rust:cairn-core:
   - scripts/executor-wire-paths.json
+  # ingress/seal.rs opens the shared relay sealed-v3 interop vectors.
+  - fixtures/pq/**
   # execution/checks.rs tests include the live config and package.json;
   # build.rs generates its action table from the UI action manifest.
   - .cairn/config.yaml
@@ -1453,6 +1458,8 @@ extraInputs:
   - src-tauri/os/cairn-checkenv/src/source_identity.rs
   rust:cairn-common:
   - packages/ui/src/generated/query-keys.json
+  # pq/ is held to the shared post-quantum known-answer and interop vectors.
+  - fixtures/pq/**
   - fixtures/approvals/phone-contract-v1.json
   - fixtures/approvals/runner-routes-v1.json
   - fixtures/executor-protocol-ledger-cases.json

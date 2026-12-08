@@ -473,6 +473,11 @@ pub async fn dispatch_resource_change_under_store(
     let resource = target_resource_for_request(orch, request, item)
         .await
         .map_err(|e| build_failure(index, item, e))?;
+    // An artifact `replace` is carried out as the create it means, so it meets
+    // the gate and the writer as that create.
+    let replaced_item = artifacts::replace_as_new_version(index, item, &resource)?;
+    let replaced = replaced_item.is_some();
+    let item = replaced_item.as_ref().unwrap_or(item);
     if let Some(refusal) = tenets::retired_shape_refusal(&resource, item) {
         return Err(build_failure(index, item, refusal));
     }
@@ -689,6 +694,7 @@ pub async fn dispatch_resource_change_under_store(
                 resource,
                 held_store,
                 deferred_pr_sync,
+                replaced,
             )
         })
     }
