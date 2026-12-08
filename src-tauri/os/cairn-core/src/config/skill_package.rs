@@ -77,7 +77,7 @@ pub(crate) fn install_fetched_skill(
     project_path: Option<&Path>,
 ) -> Result<PathBuf, String> {
     let skills_dir = if let Some(proj) = project_path {
-        proj.join(".cairn").join("skills")
+        cairn_config::project_source::library_kind_dir(proj, "skills")
     } else {
         config_dir.join("skills")
     };

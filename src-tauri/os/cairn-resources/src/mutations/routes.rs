@@ -4,9 +4,11 @@ use cairn_core::routes::{FactRegistry, RouteDefinition};
 use std::path::PathBuf;
 async fn root(o: &Orchestrator, p: Option<&str>) -> Result<PathBuf, String> {
     Ok(if let Some(k) = p {
-        cairn_core::internal::mcp::handlers::skills_resources::project_path_by_key(o, k)
-            .await?
-            .join(".cairn/routes")
+        cairn_config::project_source::library_kind_dir(
+            &cairn_core::internal::mcp::handlers::skills_resources::project_path_by_key(o, k)
+                .await?,
+            "routes",
+        )
     } else {
         o.config_dir.join("routes")
     })

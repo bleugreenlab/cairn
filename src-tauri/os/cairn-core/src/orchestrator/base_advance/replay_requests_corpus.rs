@@ -35,9 +35,9 @@ fn fixture(bin: &str) -> Fixture {
     let registry = repo.path().join(MIGRATIONS);
     std::fs::create_dir_all(registry.parent().unwrap()).unwrap();
     std::fs::create_dir_all(repo.path().join("src-tauri/turso_migrations")).unwrap();
-    std::fs::create_dir_all(repo.path().join(".cairn")).unwrap();
+    std::fs::create_dir_all(cairn_config::project_source::library_dir(repo.path())).unwrap();
     std::fs::write(
-        repo.path().join(".cairn/config.yaml"),
+        cairn_config::project_source::live_config_path(repo.path()),
         "landing:\n  merge:\n    - paths: [src-tauri/os/cairn-db/src/storage/migrations.rs]\n      kind: ordered-set\n",
     )
     .unwrap();

@@ -1904,7 +1904,7 @@ fn load_all_skills(
     {
         for result in file_skills {
             if let ConfigResult::Ok(skill) = result {
-                // config_root_subdirs yields project first, so keep the first
+                // Library resolution yields project first, so keep the first
                 // occurrence for each id to let project skills shadow workspace.
                 skills
                     .entry(skill.id.clone())

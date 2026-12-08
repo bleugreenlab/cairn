@@ -248,7 +248,7 @@ fn refuse_default_contradicting_config(repo_path: &Path, requested: &str) -> Res
         "{} declares defaultBranch `{effective}`, which wins over the requested `{requested}`; \
          omit defaultBranch, pass `{effective}`, or change the declaration in the config file \
          first. No project was created.",
-        cairn_core::config::project_settings::get_project_config_path(repo_path).display()
+        cairn_core::config::project_source::live_config_path(repo_path).display()
     ))
 }
 

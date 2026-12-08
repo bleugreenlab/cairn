@@ -25,7 +25,8 @@ use crate::config::project_settings::{
 
 use super::context::LandingSubject;
 
-const CONFIG_PATH: &str = ".cairn/config.yaml";
+use crate::config::project_source::{resolve, ProjectConfigSource, Revision, CONFIG_REL_PATH};
+use crate::config::tree_readers::ObjectRepoTree;
 
 /// Judge the config a landing on the default branch would put there. `Ok(None)`
 /// has nothing to say; `Ok(Some(notice))` lands, and the notice is for whoever
@@ -91,14 +92,13 @@ impl ConfigSides {
         // The managed store shares the project repository's objects, so its
         // commits are read there.
         let read = |commit: &str| {
-            crate::mcp::handlers::read::file_at_commit(
-                repository.to_path_buf(),
-                commit.to_string(),
-                CONFIG_PATH,
-            )
+            resolve(
+                &ProjectConfigSource::InTree { checkout: repository },
+                Revision::At { commit, reader: &ObjectRepoTree { repo: repository.to_path_buf() } },
+            ).map(|resolved| resolved.bytes)
             .map_err(|error| {
                 log::warn!(
-                    "config preflight: could not read {CONFIG_PATH} at {commit}, so the landing \
+                    "config preflight: could not read {CONFIG_REL_PATH} at {commit}, so the landing \
                      is not judged: {error}"
                 );
             })
@@ -130,7 +130,7 @@ pub(super) fn unreadable_config_refusal(
         }
     };
     format!(
-        "Refusing to merge `{source}` into `{target}`: the {CONFIG_PATH} it would land cannot be \
+        "Refusing to merge `{source}` into `{target}`: the {CONFIG_REL_PATH} it would land cannot be \
          read by the Cairn build that is running, and `{target}`'s copy can. The app reads \
          `{target}`'s copy, so {cost}. `{target}` was not advanced.\n\
          This build says: {reason}\n\

@@ -53,9 +53,13 @@ pub(super) fn plan(
         return Err(format!("Library definition not found in project: {id}"));
     }
     let path = existing.unwrap_or_else(|| match kind {
-        LibraryKind::Agent => format!(".cairn/agents/{id}.md"),
-        LibraryKind::Recipe => format!(".cairn/recipes/{id}.yaml"),
-        LibraryKind::Skill => format!(".cairn/skills/{id}/SKILL.md"),
+        LibraryKind::Agent => cairn_config::project_source::tree_rel(&format!("agents/{id}.md")),
+        LibraryKind::Recipe => {
+            cairn_config::project_source::tree_rel(&format!("recipes/{id}.yaml"))
+        }
+        LibraryKind::Skill => {
+            cairn_config::project_source::tree_rel(&format!("skills/{id}/SKILL.md"))
+        }
         _ => unreachable!(),
     });
     if mode == ChangeMode::Delete {
@@ -84,7 +88,7 @@ pub(super) fn plan(
     if kind == LibraryKind::Skill && !path.ends_with("/SKILL.md") {
         return Ok(vec![
             change(
-                format!(".cairn/skills/{id}/SKILL.md"),
+                cairn_config::project_source::tree_rel(&format!("skills/{id}/SKILL.md")),
                 ChangeMode::Create,
                 Some(json!({"content":content})),
             ),
@@ -143,21 +147,23 @@ pub(super) fn existing_path(
 ) -> Result<Option<String>, String> {
     match kind {
         LibraryKind::Agent => {
-            let path = format!(".cairn/agents/{id}.md");
+            let path = cairn_config::project_source::tree_rel(&format!("agents/{id}.md"));
             Ok(files.contains_key(&path).then_some(path))
         }
         LibraryKind::Skill => {
-            let path = format!(".cairn/skills/{id}/SKILL.md");
+            let path = cairn_config::project_source::tree_rel(&format!("skills/{id}/SKILL.md"));
             if files.contains_key(&path) {
                 return Ok(Some(path));
             }
-            let legacy = format!(".cairn/skills/{id}.md");
+            let legacy = cairn_config::project_source::tree_rel(&format!("skills/{id}.md"));
             Ok(files.contains_key(&legacy).then_some(legacy))
         }
         LibraryKind::Recipe => {
             let mut candidates = Vec::new();
             for path in files.keys() {
-                let Some(name) = path.strip_prefix(".cairn/recipes/") else {
+                let Some(name) =
+                    path.strip_prefix(&cairn_config::project_source::tree_rel("recipes/"))
+                else {
                     continue;
                 };
                 if name.contains('/') {

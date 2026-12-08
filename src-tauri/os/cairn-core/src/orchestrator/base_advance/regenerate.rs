@@ -5,7 +5,8 @@
 //! cleanly, because no line merge can settle a derived file. A project declares
 //! such outputs in `.cairn/config.yaml`'s `landing.regenerate`, read at the
 //! commit being landed onto and never at the branch, so no branch chooses the
-//! command Cairn runs on its behalf.
+//! command Cairn runs on its behalf. The check impact that annotates a failed
+//! lane is read at that same base commit, never from the live checkout.
 //!
 //! # The replay
 //!
@@ -1152,33 +1153,64 @@ pub(crate) async fn failed_lane_lines(
     };
     let found = db
         .query_opt(
-            "SELECT j.project_id, j.branch, p.repo_path FROM jobs j
-               JOIN projects p ON p.id = j.project_id WHERE j.id = ?1",
+            "SELECT project_id, branch FROM jobs WHERE id = ?1",
             params![job_id],
-            |row| Ok((row.text(0)?, row.opt_text(1)?, row.text(2)?)),
+            |row| Ok((row.text(0)?, row.opt_text(1)?)),
         )
         .await;
-    let Ok(Some((project_id, Some(branch), repo))) = found else {
+    let Ok(Some((project_id, Some(branch)))) = found else {
         return Vec::new();
     };
     let standing = match standing_failures(orch, &db, &project_id, &branch).await {
         Ok(standing) if !standing.is_empty() => standing,
         _ => return Vec::new(),
     };
-    let Some(contract) = crate::config::project_settings::load_checks_contract(Path::new(&repo))
-    else {
-        return Vec::new();
-    };
+    let sources: std::collections::HashSet<_> = standing
+        .iter()
+        .map(|(row, _)| (row.store_path.clone(), row.base_commit.clone()))
+        .collect();
+    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let contracts = tokio::task::spawn_blocking(move || {
+        use crate::config::project_source::{resolve, ProjectConfigSource, Revision};
+        use crate::config::tree_readers::JjStoreTree;
+
+        sources
+            .into_iter()
+            .filter_map(|(store, commit)| {
+                let source = ProjectConfigSource::InTree {
+                    checkout: Path::new(&store),
+                };
+                let reader = JjStoreTree {
+                    jj: &jj,
+                    store: Path::new(&store),
+                };
+                let bytes = resolve(
+                    &source,
+                    Revision::At {
+                        commit: &commit,
+                        reader: &reader,
+                    },
+                )
+                .ok()?
+                .bytes?;
+                let contract =
+                    crate::execution::checks::parse_commit_checks_contract(bytes, &commit).ok()?;
+                Some(((store, commit), contract.contract))
+            })
+            .collect::<std::collections::HashMap<_, _>>()
+    })
+    .await
+    .unwrap_or_default();
     let mut out = Vec::new();
     for lane in failed_lanes {
-        let Some(impact) = contract
-            .checks
-            .get(lane)
-            .and_then(|check| check.impact.as_ref())
-        else {
-            continue;
-        };
         for (row, line) in &standing {
+            let Some(impact) = contracts
+                .get(&(row.store_path.clone(), row.base_commit.clone()))
+                .and_then(|contract| contract.checks.get(lane))
+                .and_then(|check| check.impact.as_ref())
+            else {
+                continue;
+            };
             if row
                 .stale
                 .iter()

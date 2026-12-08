@@ -599,7 +599,7 @@ fn host_skill_snapshots(
         if !skill_ids.iter().any(|id| id == &skill.id) {
             continue;
         }
-        // config_root_subdirs yields project first, so the first occurrence of an
+        // Library resolution yields project first, so the first occurrence of an
         // id wins and project skills shadow workspace ones.
         out.entry(skill.id.clone())
             .or_insert(crate::models::SkillSnapshot {

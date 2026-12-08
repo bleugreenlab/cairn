@@ -14,9 +14,7 @@ use std::path::Path;
 use cairn_config::allotment::{
     model_ref, parse_allotment, AllotmentEntry, ModelsConfig, PoolKind, Rung,
 };
-use cairn_config::project_settings::{
-    convert_project_tiers, get_project_config_path, load_project_settings_read_only,
-};
+use cairn_config::project_settings::{convert_project_tiers, load_project_settings_read_only};
 use cairn_config::settings::{
     convert_settings_tiers, get_settings_path, load_settings_file, RETIRED_GRID_FILE,
 };
@@ -328,7 +326,11 @@ impl Orchestrator {
             self.config_dir
                 .join(cairn_config::settings::RETIRED_LEVELS_FILE),
         ];
-        files.extend(project_path.as_deref().map(get_project_config_path));
+        files.extend(
+            project_path
+                .as_deref()
+                .map(cairn_config::project_source::live_config_path),
+        );
         self.models_memo.get(project_path.clone(), &files, || {
             self.read_effective_models(project_path.as_deref())
         })

@@ -97,6 +97,8 @@
 //! bounded and always ends in a wave that runs — see [`WAVE_SETTLE_CEILING_MS`]
 //! for why deferral may never become suppression.
 
+use crate::config::project_source::{resolve, ProjectConfigSource, Revision};
+use crate::config::tree_readers::JjStoreTree;
 use std::collections::BTreeSet;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -109,7 +111,7 @@ use crate::execution::checks::{
     resolve_check_contract_at_commit, resolve_check_timeout_ms, submit_planned_check,
     turn_end_plans, CheckConsumer, CheckExecMode, CheckFailureKind, CheckOutcome, CheckProducer,
     CheckRunProducer, CheckRunTarget, CheckStatusBoard, PlannedCheckBatchItem, PlannedCheckRequest,
-    CHECKS_CONFIG_PATH, DEFAULT_REVIEW_CHECK_TIMEOUT_MS,
+    DEFAULT_REVIEW_CHECK_TIMEOUT_MS,
 };
 use crate::execution::inputs::{
     any_check_declares_inputs, ResolvedInputs, TreeBlobs, TreeSnapshot,
@@ -2073,12 +2075,26 @@ async fn run_turn_end_checks_inner(
     let config_repository = logical_repository.clone();
     let config_tip = target_head.clone();
     let owed = tokio::task::spawn_blocking(move || {
-        crate::jj::text_at_revision(
-            &config_jj,
-            &config_repository,
-            &config_tip,
-            CHECKS_CONFIG_PATH,
+        resolve(
+            &ProjectConfigSource::InTree {
+                checkout: &config_repository,
+            },
+            Revision::At {
+                commit: &config_tip,
+                reader: &JjStoreTree {
+                    jj: &config_jj,
+                    store: &config_repository,
+                },
+            },
         )
+        .map_err(|error| error.to_string())
+        .and_then(|resolved| {
+            resolved
+                .bytes
+                .map(String::from_utf8)
+                .transpose()
+                .map_err(|error| error.to_string())
+        })
     })
     .await
     .map_err(|error| format!("the target config task failed: {error}"))
@@ -6216,7 +6232,7 @@ pinBumps:
             vec![modified(
                 "src-tauri/os/cairn-models/src/session/codex/pin.rs",
             )],
-            vec![modified(".cairn/config.yaml")],
+            vec![modified(crate::config::project_source::CONFIG_REL_PATH)],
         ] {
             assert_eq!(
                 wave_lanes(Some(PIN_BUMP_TARGET_CONFIG), &changed),

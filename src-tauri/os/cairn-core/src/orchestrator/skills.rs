@@ -218,7 +218,7 @@ impl ConfigResource for SkillResource {
 
     fn target_exists(scope_root: &Path, id: &str, is_project_scoped: bool) -> bool {
         let root = if is_project_scoped {
-            scope_root.join(".cairn")
+            cairn_config::project_source::library_dir(scope_root)
         } else {
             scope_root.to_path_buf()
         };

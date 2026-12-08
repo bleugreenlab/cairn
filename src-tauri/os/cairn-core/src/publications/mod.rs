@@ -325,11 +325,19 @@ fn require_on_default_branch(
 async fn live_targets_at(store_dir: &std::path::Path, commit: &str) -> Result<Vec<String>, String> {
     let (store_dir, commit) = (store_dir.to_path_buf(), commit.to_string());
     let bytes = tokio::task::spawn_blocking(move || {
-        crate::mcp::handlers::read::file_at_commit(
-            store_dir,
-            commit,
-            crate::execution::checks::CHECKS_CONFIG_PATH,
+        crate::config::project_source::resolve(
+            &crate::config::project_source::ProjectConfigSource::InTree {
+                checkout: &store_dir,
+            },
+            crate::config::project_source::Revision::At {
+                commit: &commit,
+                reader: &crate::config::tree_readers::ObjectRepoTree {
+                    repo: store_dir.clone(),
+                },
+            },
         )
+        .map(|resolved| resolved.bytes)
+        .map_err(|error| error.to_string())
     })
     .await
     .map_err(|error| format!("reading the commit's config failed: {error}"))??;

@@ -374,7 +374,7 @@ pub fn resource_file_effects_hash(
                     let mut canonical = None;
                     let provenance = file
                         .path
-                        .strip_prefix(".cairn/skills/")
+                        .strip_prefix(&cairn_config::project_source::tree_rel("skills/"))
                         .and_then(|relative| relative.split_once('/'))
                         .is_some_and(|(id, tail)| !id.is_empty() && tail == ".meta.json");
                     if provenance {

@@ -318,7 +318,7 @@ impl Orchestrator {
             .map(|pid| self.project_path(pid))
             .transpose()?;
         let dest_workflows_dir = match &target_project_path {
-            Some(p) => p.join(".cairn").join("workflows"),
+            Some(p) => cairn_config::project_source::library_kind_dir(p, "workflows"),
             None => self.config_dir.join("workflows"),
         };
         let dest_dir = dest_workflows_dir.join(target_id);

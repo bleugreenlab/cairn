@@ -1,6 +1,6 @@
 pub use super::testing::*;
 use super::*;
-use crate::config::project_settings::get_project_config_path;
+use crate::config::project_source::live_config_path;
 use std::sync::Arc;
 fn declare(branch: &str) -> Option<DefaultBranchChange<'_>> {
     Some(DefaultBranchChange {
@@ -54,7 +54,7 @@ async fn busy_store_refuses_a_default_change_before_any_write() {
     .unwrap_err();
 
     assert_eq!(fixture.stored_default().await.as_deref(), Some("main"));
-    assert!(!get_project_config_path(&fixture.repo).exists());
+    assert!(!live_config_path(&fixture.repo).exists());
 }
 /// A base preparation that holds the guard reads one default for its whole
 /// critical section: a concurrent default change waits for the guard and lands
@@ -131,7 +131,7 @@ async fn held_guard_is_lent_rather_than_reacquired() {
 #[tokio::test]
 async fn versioned_default_change_preserves_declaration_and_row() {
     let fixture = fixture().await;
-    let config = get_project_config_path(&fixture.repo);
+    let config = live_config_path(&fixture.repo);
     std::fs::create_dir_all(config.parent().unwrap()).unwrap();
     let original = "defaultBranch: main\nsetupCommands:\n  - echo original\n";
     std::fs::write(&config, original).unwrap();
@@ -153,7 +153,7 @@ async fn versioned_default_change_preserves_declaration_and_row() {
 #[tokio::test]
 async fn versioned_noop_config_allows_database_default_transition() {
     let fixture = fixture().await;
-    let config = get_project_config_path(&fixture.repo);
+    let config = live_config_path(&fixture.repo);
     for declaration in [None, Some("release")] {
         if let Some(branch) = declaration {
             std::fs::create_dir_all(config.parent().unwrap()).unwrap();
@@ -245,7 +245,7 @@ async fn declared_checks_reads_default_tip_without_committing_local_edits() {
         return;
     };
     let fixture = fixture().await;
-    let config = get_project_config_path(&fixture.repo);
+    let config = live_config_path(&fixture.repo);
     std::fs::create_dir_all(config.parent().unwrap()).unwrap();
     std::fs::write(&config, "checks:\n  unit:\n    command: echo committed\n").unwrap();
     git(&["add", ".cairn/config.yaml"], &fixture.repo);

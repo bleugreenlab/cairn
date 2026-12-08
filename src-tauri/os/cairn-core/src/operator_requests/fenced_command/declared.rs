@@ -36,7 +36,10 @@ use crate::config::project_settings::{
 use crate::orchestrator::Orchestrator;
 use crate::storage::RowExt;
 
-const PROJECT_CONFIG_PATH: &str = ".cairn/config.yaml";
+use crate::config::project_source::{
+    resolve as resolve_project_config, ProjectConfigSource, Revision, CONFIG_REL_PATH,
+};
+use crate::config::tree_readers::JjStoreTree;
 
 /// The trailer naming the act a declared command's sealed commit performs.
 pub(crate) const REQUEST_ACT_TRAILER: &str = "Cairn-Request-Act";
@@ -171,12 +174,26 @@ fn declaration_at(
 ) -> Result<ApprovedCommandSpec, String> {
     let absent = || {
         format!(
-            "main@{} declares no approved command `{name}` (approvedCommands in {PROJECT_CONFIG_PATH})",
+            "main@{} declares no approved command `{name}` (approvedCommands in {CONFIG_REL_PATH})",
             short(commit)
         )
     };
-    let text =
-        crate::jj::text_at_revision(jj, store, commit, PROJECT_CONFIG_PATH)?.ok_or_else(absent)?;
+    let text = resolve_project_config(
+        &ProjectConfigSource::InTree { checkout: store },
+        Revision::At {
+            commit,
+            reader: &JjStoreTree { jj, store },
+        },
+    )
+    .map_err(|error| error.to_string())
+    .and_then(|resolved| {
+        resolved
+            .bytes
+            .map(String::from_utf8)
+            .transpose()
+            .map_err(|error| error.to_string())
+    })?
+    .ok_or_else(absent)?;
     let (settings, _) = parse_project_settings(&text)
         .map_err(|error| format!("main@{}'s project config: {error}", short(commit)))?;
     settings

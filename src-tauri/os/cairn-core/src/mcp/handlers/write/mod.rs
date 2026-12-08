@@ -4394,7 +4394,7 @@ pub fn library_planning_files(
     let service = super::read::object_read::ObjectReadService::new(
         resolution.object_repository_path.clone(),
         resolution.commit_id.clone(),
-        ".cairn".into(),
+        cairn_config::project_source::PROJECT_DIR.into(),
     )?;
     files.extend(service.tracked_files().map_err(|error| error.to_string())?);
     let indexed = changes

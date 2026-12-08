@@ -478,18 +478,20 @@ pub(super) async fn read_project_check_results_page(
     }
     let mut query = query;
     if query.environment == "current" {
-        let config = match cairn_core::internal::mcp::handlers::read::file_at_commit(
-            resolution.object_repository_path.clone(),
-            resolution.commit_id.clone(),
-            ".cairn/config.yaml",
-        ) {
+        let config = match cairn_core::config::project_source::resolve(
+            &cairn_core::config::project_source::ProjectConfigSource::InTree { checkout: &resolution.object_repository_path },
+            cairn_core::config::project_source::Revision::At {
+                commit: &resolution.commit_id,
+                reader: &cairn_core::config::tree_readers::ObjectRepoTree { repo: resolution.object_repository_path.clone() },
+            },
+        ).map(|resolved| resolved.bytes) {
             Ok(Some(bytes)) => bytes,
-            Ok(None) => return Err(format!("Unable to resolve suite '{}' at requested revision '{revision}': .cairn/config.yaml is unavailable", query.suite)),
+            Ok(None) => return Err(format!("Unable to resolve suite '{}' at requested revision '{revision}': {} is unavailable", query.suite, cairn_core::config::project_source::CONFIG_REL_PATH)),
             Err(error) => return Err(format!("Unable to resolve suite '{}' at requested revision '{revision}': {error}", query.suite)),
         };
         let settings: cairn_core::config::project_settings::ProjectSettingsFile = match serde_yaml::from_slice(&config) {
             Ok(settings) => settings,
-            Err(error) => return Err(format!("Unable to resolve suite '{}' at requested revision '{revision}': invalid .cairn/config.yaml: {error}", query.suite)),
+            Err(error) => return Err(format!("Unable to resolve suite '{}' at requested revision '{revision}': invalid {}: {error}", query.suite, cairn_core::config::project_source::CONFIG_REL_PATH)),
         };
         let Some(check) = settings
             .checks

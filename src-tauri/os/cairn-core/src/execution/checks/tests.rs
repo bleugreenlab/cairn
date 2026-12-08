@@ -3143,7 +3143,7 @@ fn gate_is_empty_for_a_doc_only_change() {
 /// Write a minimal `.cairn/config.yaml` declaring one `when:write` check
 /// whose command greps a marker file of the same name.
 fn write_checks_config(dir: &Path, check_name: &str) {
-    let path = crate::config::project_settings::get_project_config_path(dir);
+    let path = crate::config::project_source::live_config_path(dir);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(
         &path,
@@ -3156,7 +3156,7 @@ fn write_checks_config(dir: &Path, check_name: &str) {
 
 /// An empty `checks:` mapping is a config that declares no checks at all.
 fn write_checkless_config(dir: &Path) {
-    let path = crate::config::project_settings::get_project_config_path(dir);
+    let path = crate::config::project_source::live_config_path(dir);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, "setupCommands: []\n").unwrap();
 }
@@ -3307,7 +3307,7 @@ fn detailed_commit_config_outcomes_preserve_their_diagnostics() {
     write_checkless_config(&repo);
     let checkless = commit_at(&repo, "checkless config");
 
-    let config_path = crate::config::project_settings::get_project_config_path(&repo);
+    let config_path = crate::config::project_source::live_config_path(&repo);
     std::fs::write(&config_path, [0xff, 0xfe]).unwrap();
     let invalid_utf8 = commit_at(&repo, "invalid utf8");
 

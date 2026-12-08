@@ -21,8 +21,6 @@ use std::time::Duration;
 
 use crate::orchestrator::Orchestrator;
 
-/// The directory every project service package lives under.
-pub(crate) const SERVICES_DIR: &str = ".cairn/services";
 /// The manifest filename inside a service package.
 pub(crate) const MANIFEST_FILE: &str = "service.yaml";
 /// The entry a manifest that names none runs.
@@ -510,9 +508,10 @@ pub(crate) struct PackageOrigin {
 impl PackageOrigin {
     /// `.cairn/services/<id>` at the base tip.
     pub(crate) fn repository(id: &str) -> Self {
+        let services_dir = cairn_config::project_source::tree_rel("services");
         Self {
-            package: format!("{SERVICES_DIR}/{id}"),
-            manifest: format!("{SERVICES_DIR}/{id}/{MANIFEST_FILE}"),
+            package: format!("{services_dir}/{id}"),
+            manifest: format!("{services_dir}/{id}/{MANIFEST_FILE}"),
             pack_owned: false,
         }
     }
@@ -1229,7 +1228,8 @@ impl ServiceSource for BaseTipSource {
     fn list(&self) -> Result<Vec<ServiceListing>, String> {
         let store = self.store()?;
         let limits = Self::limits();
-        let entries = match store.entries_at_commit(&self.commit, SERVICES_DIR, &limits) {
+        let services_dir = cairn_config::project_source::tree_rel("services");
+        let entries = match store.entries_at_commit(&self.commit, &services_dir, &limits) {
             Ok(entries) => entries,
             Err(ObjectReadError::PathNotFound(_)) => return Ok(Vec::new()),
             Err(error) => return Err(error.to_string()),
@@ -1239,7 +1239,7 @@ impl ServiceSource for BaseTipSource {
             if entry.kind != TreeEntryKind::Tree {
                 continue;
             }
-            let manifest_path = format!("{SERVICES_DIR}/{}/{MANIFEST_FILE}", entry.name);
+            let manifest_path = format!("{services_dir}/{}/{MANIFEST_FILE}", entry.name);
             let text = match store.read_path_at_commit(&self.commit, &manifest_path, &limits) {
                 Ok(bytes) => bytes,
                 // A directory without a manifest is not a service.
@@ -1263,7 +1263,7 @@ impl ServiceSource for BaseTipSource {
         if !is_valid_service_id(id) {
             return Ok(None);
         }
-        let prefix = format!("{SERVICES_DIR}/{id}");
+        let prefix = cairn_config::project_source::tree_rel(&format!("services/{id}"));
         let store = self.store()?;
         let limits = Self::limits();
         let items = match store.walk_commit(&self.commit, &prefix, &limits) {

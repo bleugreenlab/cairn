@@ -909,7 +909,7 @@ where
     let layer = library::trust::project_layer(&project_path);
     let mut inputs = library::list_inputs(&orch.config_dir, Some(&project_path), R::LIBRARY_KIND);
     inputs.extend(R::extra_list_inputs(&orch.config_dir));
-    inputs.push(crate::config::project_settings::get_project_config_path(
+    inputs.push(crate::config::project_source::live_config_path(
         &project_path,
     ));
     // The contextual policy names packs by the locks under the personal home

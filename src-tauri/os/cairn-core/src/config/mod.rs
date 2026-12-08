@@ -56,10 +56,12 @@ pub mod skill_archive;
 pub mod skill_package;
 pub mod skills;
 pub mod snapshot_migrate;
+pub mod tree_readers;
 pub mod workflows;
 pub mod yaml_edit;
 pub use cairn_config::files::*;
 pub use cairn_config::library;
+pub use cairn_config::project_source;
 pub use cairn_config::served_api;
 
 use cairn_config::library::LibraryRoots;

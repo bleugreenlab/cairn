@@ -80,7 +80,7 @@ pub(crate) async fn read_workflows_collection(
     let mut by_id: BTreeMap<String, FileWorkflow> = BTreeMap::new();
     for result in workflows {
         if let ConfigResult::Ok(workflow) = result {
-            // config_root_subdirs yields project first, so keep the first
+            // Library resolution yields project first, so keep the first
             // occurrence for each id to let project workflows shadow workspace.
             by_id.entry(workflow.id.clone()).or_insert(workflow);
         }

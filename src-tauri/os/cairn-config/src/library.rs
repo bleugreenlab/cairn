@@ -473,9 +473,6 @@ impl From<ResolveError> for String {
     }
 }
 
-/// The project directory definitions live in.
-pub const PROJECT_CONFIG_DIR: &str = ".cairn";
-
 /// The refusal for a change to a pack's own item beyond its pins.
 pub fn pack_edit_refusal(kind: LibraryKind, name: &str, pack: &str) -> String {
     format!(
@@ -549,7 +546,7 @@ impl LibraryRoots {
     pub fn at(config_dir: impl AsRef<Path>, project_path: Option<impl AsRef<Path>>) -> Self {
         let roots = Self::workspace(config_dir);
         match project_path {
-            Some(path) => roots.with_project(trust::project_layer(path.as_ref())),
+            Some(path) => roots.with_project(crate::project_source::library_root(path.as_ref())),
             None => roots,
         }
     }
@@ -557,7 +554,7 @@ impl LibraryRoots {
     fn project_dir(&self, kind: LibraryKind) -> Option<PathBuf> {
         self.project
             .as_ref()
-            .map(|p| p.path.join(PROJECT_CONFIG_DIR).join(kind.dir()))
+            .map(|p| crate::project_source::library_kind_dir(&p.path, kind.dir()))
     }
 
     /// The directory a writer puts `kind` in for a definite layer. A pack is
@@ -616,7 +613,7 @@ impl LibraryRoots {
         kind: LibraryKind,
         item: &T,
     ) -> Option<ResolveError> {
-        let root = self.project.as_ref()?.path.join(PROJECT_CONFIG_DIR);
+        let root = crate::project_source::library_dir(&self.project.as_ref()?.path);
         let name = item.library_id();
         self.project_gate(kind, name, &root.join(kind.item_rel_path(name)))
             .err()
@@ -995,7 +992,7 @@ pub fn list_inputs(
 ) -> Vec<PathBuf> {
     let (mut inputs, pack_dirs) = pack_inputs(config_dir);
     let mut layers: Vec<PathBuf> = project_path
-        .map(|project| project.join(PROJECT_CONFIG_DIR).join(kind.dir()))
+        .map(|project| crate::project_source::library_kind_dir(project, kind.dir()))
         .into_iter()
         .collect();
     layers.push(config_dir.join(kind.dir()));
@@ -1148,7 +1145,7 @@ pub mod test_support {
 
     /// The directory holding a project's kind directories (`<project>/.cairn`).
     pub fn project_root(project: &Path) -> PathBuf {
-        project.join(PROJECT_CONFIG_DIR)
+        crate::project_source::library_dir(project)
     }
 
     /// The directory holding a pack's kind directories

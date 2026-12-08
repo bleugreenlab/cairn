@@ -649,7 +649,7 @@ pub fn upsert_project_mcp_server(
     name: &str,
     config: &McpServerConfig,
 ) -> Result<(), String> {
-    let path = super::project_settings::get_project_config_path(project_path);
+    let path = super::project_source::live_config_path(project_path);
     super::ensure_project_config_write_allowed(Some(project_path))?;
     upsert_mcp_server_in_file(&path, PROJECT_HEADER, name, config)?;
     super::commit_and_maybe_push(
@@ -663,7 +663,7 @@ pub fn upsert_project_mcp_server(
 /// Remove one project MCP server by `name` from `[project]/.cairn/config.yaml`.
 /// Succeeds even if the server (or the file) does not exist.
 pub fn delete_project_mcp_server(project_path: &Path, name: &str) -> Result<(), String> {
-    let path = super::project_settings::get_project_config_path(project_path);
+    let path = super::project_source::live_config_path(project_path);
     super::ensure_project_config_write_allowed(Some(project_path))?;
     delete_mcp_server_from_file(&path, PROJECT_HEADER, name)?;
     super::commit_and_maybe_push(
@@ -1981,7 +1981,7 @@ args: ["@playwright/mcp@latest"]
         git_init(&proj);
         git_set_origin(&proj, &origin);
 
-        let path = super::super::project_settings::get_project_config_path(&proj);
+        let path = super::super::project_source::live_config_path(&proj);
         let original = "mcpServers:\n  axon:\n    command: original\n";
         std::fs::write(&path, original).unwrap();
         let before = git_status(&proj);
@@ -2038,7 +2038,7 @@ args: ["@playwright/mcp@latest"]
     #[test]
     fn project_upsert_and_delete_edit_dotcairn_config() {
         let proj = TempDir::new().unwrap();
-        let config_path = super::super::project_settings::get_project_config_path(proj.path());
+        let config_path = super::super::project_source::live_config_path(proj.path());
 
         upsert_project_mcp_server(proj.path(), "axon", &axon_config()).unwrap();
         let loaded = load_project_mcp_servers(proj.path());
@@ -2056,7 +2056,7 @@ args: ["@playwright/mcp@latest"]
     #[test]
     fn project_edit_preserves_other_project_keys_verbatim() {
         let proj = TempDir::new().unwrap();
-        let config_path = super::super::project_settings::get_project_config_path(proj.path());
+        let config_path = super::super::project_source::live_config_path(proj.path());
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         std::fs::write(
             &config_path,

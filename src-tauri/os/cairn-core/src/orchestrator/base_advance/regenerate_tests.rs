@@ -845,3 +845,42 @@ async fn a_restart_resumes_a_regeneration_whose_batch_died_with_it() {
     assert_eq!(fake.runs(), 1);
     assert_eq!(show(&h, &h.tip(BRANCH), "out.gen"), "recovered");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn failed_lane_lines_reads_impact_at_base_commit() {
+    use super::preparation::tests::JOB;
+    let h = harness_or_skip!("regenerate-impact-base.db");
+    std::fs::create_dir_all(h.main_ws.join(".cairn")).unwrap();
+    h.advance_main(
+        ".cairn/config.yaml",
+        "checks:\n  generated:\n    command: verify\n    impact: ['*.gen']\n",
+    );
+    let head = h.commit(&h.branch_ws, BRANCH, "out.gen", "taken\n");
+    let id = orphan(&h, &head).await;
+    let failure = serde_json::to_string(&regenerate::RegenerationFailure {
+        command: "derive".into(),
+        exit: Some(3),
+        output_tail: String::new(),
+        reason: None,
+    })
+    .unwrap();
+    h.db.execute(
+        "UPDATE branch_regenerations SET state = 'failed', failure_json = ?2 WHERE id = ?1",
+        cairn_db::turso::params![id, failure],
+    )
+    .await
+    .unwrap();
+    std::fs::create_dir_all(h.repo.join(".cairn")).unwrap();
+    std::fs::write(
+        h.repo.join(".cairn/config.yaml"),
+        "checks:\n  generated:\n    command: verify\n    impact: ['unrelated/**']\n",
+    )
+    .unwrap();
+    let lines = regenerate::failed_lane_lines(&h.orch, JOB, &["generated".into()]).await;
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].starts_with("`generated` is red, and "),
+        "{lines:?}"
+    );
+}

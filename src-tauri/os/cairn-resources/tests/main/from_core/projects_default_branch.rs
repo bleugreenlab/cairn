@@ -1,6 +1,6 @@
 //! Moved from cairn-core `projects/default_branch_tests.rs`.
 
-use cairn_core::config::project_settings::get_project_config_path;
+use cairn_core::config::project_source::live_config_path;
 use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::StoreLockClass;
 use cairn_core::internal::storage::RowExt;
@@ -71,7 +71,7 @@ async fn project_create_refuses_a_default_contradicting_the_declared_one() {
     let other = fixture.repo.parent().unwrap().join("other");
     std::fs::create_dir_all(other.join(".cairn")).unwrap();
     git(&["init", "-q", "-b", "main"], &other);
-    let config = get_project_config_path(&other);
+    let config = live_config_path(&other);
     std::fs::write(&config, "defaultBranch: develop\n").unwrap();
     let item = ChangeItem {
         target: "cairn://projects".to_string(),

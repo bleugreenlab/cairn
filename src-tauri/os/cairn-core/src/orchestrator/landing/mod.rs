@@ -18,7 +18,8 @@ use crate::config::project_settings::{
     LandingSettings,
 };
 
-const CONFIG_PATH: &str = ".cairn/config.yaml";
+use crate::config::project_source::{resolve, ProjectConfigSource, Revision, CONFIG_REL_PATH};
+use crate::config::tree_readers::JjStoreTree;
 
 /// One declared structural merge, compiled for matching.
 struct CompiledRule {
@@ -187,23 +188,39 @@ pub(crate) fn path_matches(globs: &[String], path: &str) -> bool {
 /// invalid config declares nothing: every path keeps the line merge and no
 /// identifier is bound.
 pub fn landing_settings_at(jj: &crate::jj::JjEnv, store: &Path, rev: &str) -> LandingSettings {
-    let path = [CONFIG_PATH.to_string()];
-    let content = crate::jj::paths_present_at(jj, store, rev, &path)
-        .and_then(|present| crate::jj::file_at_revision(jj, store, rev, CONFIG_PATH, &present));
+    let content = resolve(
+        &ProjectConfigSource::InTree { checkout: store },
+        Revision::At {
+            commit: rev,
+            reader: &JjStoreTree { jj, store },
+        },
+    )
+    .map_err(|error| error.to_string())
+    .and_then(|resolved| {
+        resolved
+            .bytes
+            .map(String::from_utf8)
+            .transpose()
+            .map_err(|error| error.to_string())
+    });
     match content {
-        Ok(crate::jj::FileContent::Text(text)) => {
-            match parse_project_settings(&text) {
-                Ok((settings, _needs_migration)) => landing_from(&settings),
-                Err(error) => {
-                    log::warn!("landing: `{CONFIG_PATH}` at `{rev}` does not parse; no landing rules: {error}");
-                    LandingSettings::default()
-                }
+        Ok(Some(text)) => match parse_project_settings(&text) {
+            Ok((settings, _needs_migration)) => landing_from(&settings),
+            Err(error) => {
+                log::warn!("landing: `{CONFIG_REL_PATH}` at `{rev}` does not parse; no landing rules: {error}");
+                LandingSettings::default()
             }
-        }
+        },
         Ok(_) => LandingSettings::default(),
+        // Non-text landing config has always declared no rules without a warning.
+        Err(error)
+            if error == format!("`{CONFIG_REL_PATH}` is not UTF-8 text at revision `{rev}`") =>
+        {
+            LandingSettings::default()
+        }
         Err(error) => {
             log::warn!(
-                "landing: could not read `{CONFIG_PATH}` at `{rev}`; no landing rules: {error}"
+                "landing: could not read `{CONFIG_REL_PATH}` at `{rev}`; no landing rules: {error}"
             );
             LandingSettings::default()
         }

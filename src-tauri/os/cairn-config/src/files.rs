@@ -259,20 +259,6 @@ pub fn git_work_tree_root(dir: &Path) -> Option<PathBuf> {
     (!root.is_empty()).then(|| PathBuf::from(root))
 }
 
-/// Configuration search roots, in project-then-workspace precedence order.
-pub fn config_root_subdirs(
-    config_dir: &Path,
-    project_path: Option<&Path>,
-    subdir: &str,
-) -> Vec<(PathBuf, bool)> {
-    let mut roots = Vec::new();
-    if let Some(project_path) = project_path {
-        roots.push((project_path.join(".cairn").join(subdir), true));
-    }
-    roots.push((config_dir.join(subdir), false));
-    roots
-}
-
 /// Config file loading outcome, including parse errors for presentation.
 #[derive(Debug, Clone)]
 pub enum ConfigResult<T> {

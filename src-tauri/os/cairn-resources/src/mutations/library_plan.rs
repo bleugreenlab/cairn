@@ -56,7 +56,7 @@ fn existing_path(
     ) {
         return definitions::existing_path(kind, id, files);
     }
-    let path = format!(".cairn/{}", kind.item_rel_path(id));
+    let path = cairn_config::project_source::tree_rel(&kind.item_rel_path(id));
     if files.contains_key(&path) {
         return Ok(Some(path));
     }
@@ -255,7 +255,7 @@ pub(crate) async fn plan(
                         inherited_package =
                             skill_package_files(&package, id).map_err(|e| fail(index, e))?;
                     }
-                    let path = format!(".cairn/{}", kind.item_rel_path(id));
+                    let path = cairn_config::project_source::tree_rel(&kind.item_rel_path(id));
                     inputs.insert(path.clone(), source);
                     inherited = Some(path);
                 }
@@ -395,7 +395,8 @@ async fn plan_other(
     if mode == ChangeMode::Create && existing.is_some() {
         return Err(format!("Definition already exists: {id}"));
     }
-    let path = existing.unwrap_or_else(|| format!(".cairn/{}", kind.item_rel_path(&id)));
+    let path = existing
+        .unwrap_or_else(|| cairn_config::project_source::tree_rel(&kind.item_rel_path(&id)));
     let old = files.get(&path);
     if mode != ChangeMode::Create && old.is_none() {
         return Err(format!("Project definition not found: {id}"));
@@ -467,25 +468,30 @@ pub(super) async fn refuse_direct(
         .and_then(|v| v.as_str());
     let project_path = super::scope_project_path(orch, request, project).await?;
     let implicit = id.zip(project_path.as_ref()).is_some_and(|(id, root)| {
-        let path = root.join(".cairn").join(kind.item_rel_path(id));
+        let path = cairn_config::project_source::library_dir(root).join(kind.item_rel_path(id));
         path.exists()
             || path.with_extension("yml").exists()
-            || (kind == LibraryKind::Skill && root.join(format!(".cairn/skills/{id}.md")).exists())
+            || (kind == LibraryKind::Skill
+                && cairn_config::project_source::library_kind_dir(root, "skills")
+                    .join(format!("{id}.md"))
+                    .exists())
             || (kind == LibraryKind::Recipe
-                && std::fs::read_dir(root.join(".cairn/recipes"))
-                    .ok()
-                    .is_some_and(|entries| {
-                        entries.flatten().any(|entry| {
-                            let path = entry.path();
-                            path.file_stem()
-                                .and_then(|stem| stem.to_str())
-                                .is_some_and(|stem| stem.eq_ignore_ascii_case(id))
-                                && path
-                                    .extension()
-                                    .and_then(|extension| extension.to_str())
-                                    .is_some_and(|extension| matches!(extension, "yaml" | "yml"))
-                        })
-                    }))
+                && std::fs::read_dir(cairn_config::project_source::library_kind_dir(
+                    root, "recipes",
+                ))
+                .ok()
+                .is_some_and(|entries| {
+                    entries.flatten().any(|entry| {
+                        let path = entry.path();
+                        path.file_stem()
+                            .and_then(|stem| stem.to_str())
+                            .is_some_and(|stem| stem.eq_ignore_ascii_case(id))
+                            && path
+                                .extension()
+                                .and_then(|extension| extension.to_str())
+                                .is_some_and(|extension| matches!(extension, "yaml" | "yml"))
+                    })
+                }))
     });
     if project.is_some()
         || layer == Some("project")
@@ -657,7 +663,11 @@ fn skill_package_files(
     for directory in ["scripts", "references", "assets"] {
         let path = source.join(directory);
         if path.is_dir() {
-            visit(&path, &format!(".cairn/skills/{id}/{directory}"), &mut out)?;
+            visit(
+                &path,
+                &cairn_config::project_source::tree_rel(&format!("skills/{id}/{directory}")),
+                &mut out,
+            )?;
         }
     }
     Ok(out)

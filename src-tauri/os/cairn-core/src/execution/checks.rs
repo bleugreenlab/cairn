@@ -530,16 +530,16 @@ impl CommitChecksContractError {
                 format!("commit {commit} declares no configured checks")
             }
             Self::Read(error) => {
-                format!("failed to read {CHECKS_CONFIG_PATH} at commit {commit}: {error}")
+                format!("failed to read {CONFIG_REL_PATH} at commit {commit}: {error}")
             }
             Self::InvalidUtf8(error) => {
-                format!("{CHECKS_CONFIG_PATH} at commit {commit} is not valid UTF-8: {error}")
+                format!("{CONFIG_REL_PATH} at commit {commit} is not valid UTF-8: {error}")
             }
             Self::Parse(error) => {
-                format!("{CHECKS_CONFIG_PATH} at commit {commit} failed to parse: {error}")
+                format!("{CONFIG_REL_PATH} at commit {commit} failed to parse: {error}")
             }
             Self::BlockingTask(error) => {
-                format!("failed to load {CHECKS_CONFIG_PATH} at commit {commit}: {error}")
+                format!("failed to load {CONFIG_REL_PATH} at commit {commit}: {error}")
             }
         }
     }
@@ -1576,8 +1576,8 @@ pub(crate) mod host_ended_compile_specimens;
 #[cfg(test)]
 pub(crate) mod git_credential_fetch_specimens;
 
-/// Where a project declares its checks, inside whatever tree is being read.
-pub(crate) const CHECKS_CONFIG_PATH: &str = ".cairn/config.yaml";
+use crate::config::project_source::{resolve, ProjectConfigSource, Revision, CONFIG_REL_PATH};
+use crate::config::tree_readers::ObjectRepoTree;
 
 /// A checks contract together with the commit that DECLARED it.
 ///
@@ -1607,15 +1607,32 @@ fn checks_contract_at_commit_detailed(
     object_repository: &Path,
     commit: &str,
 ) -> Result<CommitChecksContract, CommitChecksContractError> {
-    let bytes = match crate::mcp::handlers::read::file_at_commit(
-        object_repository.to_path_buf(),
-        commit.to_string(),
-        CHECKS_CONFIG_PATH,
-    ) {
+    let reader = ObjectRepoTree {
+        repo: object_repository.to_path_buf(),
+    };
+    let source = ProjectConfigSource::InTree {
+        checkout: object_repository,
+    };
+    let bytes = match resolve(
+        &source,
+        Revision::At {
+            commit,
+            reader: &reader,
+        },
+    )
+    .map(|resolved| resolved.bytes)
+    {
         Ok(Some(bytes)) => bytes,
         Ok(None) => return Err(CommitChecksContractError::Missing),
         Err(error) => return Err(CommitChecksContractError::Read(error.to_string())),
     };
+    parse_commit_checks_contract(bytes, commit)
+}
+
+pub(crate) fn parse_commit_checks_contract(
+    bytes: Vec<u8>,
+    commit: &str,
+) -> Result<CommitChecksContract, CommitChecksContractError> {
     let content = match String::from_utf8(bytes) {
         Ok(content) => content,
         Err(error) => return Err(CommitChecksContractError::InvalidUtf8(error.to_string())),

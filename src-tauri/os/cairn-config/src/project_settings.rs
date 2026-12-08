@@ -784,11 +784,6 @@ struct LegacyTerminalCommand {
     persistent: bool,
 }
 
-/// Get the path to the project config file (\[project\]/.cairn/config.yaml)
-pub fn get_project_config_path(project_path: &Path) -> PathBuf {
-    project_path.join(".cairn").join("config.yaml")
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProjectConfigMigration {
     Current,
@@ -858,17 +853,19 @@ impl std::error::Error for ProjectConfigError {}
 pub fn load_project_settings_strict(
     project_path: &Path,
 ) -> Result<(ProjectSettingsFile, ProjectConfigMigration), ProjectConfigError> {
-    let path = get_project_config_path(project_path);
-    let bytes = std::fs::read(&path).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            ProjectConfigError::Missing { path: path.clone() }
-        } else {
-            ProjectConfigError::Read {
-                path: path.clone(),
-                source: error.to_string(),
-            }
-        }
-    })?;
+    let path = crate::project_source::live_config_path(project_path);
+    let bytes = crate::project_source::resolve(
+        &crate::project_source::ProjectConfigSource::InTree {
+            checkout: project_path,
+        },
+        crate::project_source::Revision::Live,
+    )
+    .map_err(|error| ProjectConfigError::Read {
+        path: path.clone(),
+        source: error.to_string(),
+    })?
+    .bytes
+    .ok_or_else(|| ProjectConfigError::Missing { path: path.clone() })?;
     parse_project_settings_bytes(&path, &bytes)
 }
 
@@ -1198,19 +1195,23 @@ struct ExecutionPolicySection {
 pub fn load_execution_project_policy(
     project_path: &Path,
 ) -> Result<ExecutionProjectPolicy, String> {
-    let path = get_project_config_path(project_path);
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(ExecutionProjectPolicy::default())
+    let path = crate::project_source::live_config_path(project_path);
+    let bytes = crate::project_source::resolve(
+        &crate::project_source::ProjectConfigSource::InTree {
+            checkout: project_path,
+        },
+        crate::project_source::Revision::Live,
+    )
+    .map_err(|error| {
+        ProjectConfigError::Read {
+            path: path.clone(),
+            source: error.to_string(),
         }
-        Err(error) => {
-            return Err(ProjectConfigError::Read {
-                path,
-                source: error.to_string(),
-            }
-            .to_string())
-        }
+        .to_string()
+    })?
+    .bytes;
+    let Some(bytes) = bytes else {
+        return Ok(ExecutionProjectPolicy::default());
     };
     execution_project_policy_from(&path, &bytes)
 }
@@ -1294,8 +1295,8 @@ fn read_project_config_under(
     };
     let unreadable =
         |cost, reason| ProjectConfigReading::Unreadable(UnreadableProjectConfig { cost, reason });
-    let path = Path::new(".cairn").join("config.yaml");
-    if let Err(reason) = execution_project_policy_from(&path, bytes) {
+    let path = Path::new(crate::project_source::CONFIG_REL_PATH);
+    if let Err(reason) = execution_project_policy_from(path, bytes) {
         return unreadable(UnreadableConfigCost::EveryExecution, reason);
     }
     // The policy read above confirmed the bytes are UTF-8.
@@ -1492,7 +1493,7 @@ fn mutate_project_settings_inner<T>(
     let _guard = lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let path = get_project_config_path(project_path);
+    let path = crate::project_source::live_config_path(project_path);
     let original = match std::fs::read(&path) {
         Ok(bytes) => Some(bytes),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -1750,7 +1751,7 @@ fn guard_destructive_change(
 
 /// Create a default project config file with commented template
 pub fn create_default_project_config(project_path: &Path) -> Result<(), String> {
-    let path = get_project_config_path(project_path);
+    let path = crate::project_source::live_config_path(project_path);
 
     // Don't overwrite existing config
     if path.exists() {
@@ -1814,7 +1815,7 @@ mod tests {
     #[test]
     fn strict_loader_distinguishes_missing_invalid_utf8_parse_and_root() {
         let temp = TempDir::new().unwrap();
-        let path = get_project_config_path(temp.path());
+        let path = crate::project_source::live_config_path(temp.path());
         assert!(matches!(
             load_project_settings_strict(temp.path()),
             Err(ProjectConfigError::Missing { .. })
@@ -1857,7 +1858,7 @@ mod tests {
     fn saving_onto_generated_template_preserves_comments_and_appends_keys() {
         let temp = TempDir::new().unwrap();
         create_default_project_config(temp.path()).unwrap();
-        let config_path = get_project_config_path(temp.path());
+        let config_path = crate::project_source::live_config_path(temp.path());
         let template = std::fs::read_to_string(&config_path).unwrap();
 
         let settings = ProjectSettingsFile {
@@ -1935,7 +1936,7 @@ mod tests {
     #[test]
     fn transactional_mutation_refuses_malformed_and_preserves_unknown_content() {
         let temp = TempDir::new().unwrap();
-        let path = get_project_config_path(temp.path());
+        let path = crate::project_source::live_config_path(temp.path());
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "checks: [").unwrap();
         let error = mutate_project_settings(temp.path(), |settings| {
@@ -1962,7 +1963,7 @@ mod tests {
     #[test]
     fn transactional_mutation_creates_noops_and_guards_large_deletions() {
         let temp = TempDir::new().unwrap();
-        let path = get_project_config_path(temp.path());
+        let path = crate::project_source::live_config_path(temp.path());
         mutate_project_settings(temp.path(), |settings| {
             settings.default_branch = Some("main".into());
             Ok(())
@@ -2489,7 +2490,7 @@ checks:
     #[test]
     fn a_settings_save_keeps_a_check_this_build_cannot_read() {
         let temp = TempDir::new().unwrap();
-        let path = get_project_config_path(temp.path());
+        let path = crate::project_source::live_config_path(temp.path());
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(
             &path,
@@ -2555,7 +2556,7 @@ checks:
         // and commit. `load_checks` must read the checks WITHOUT that side effect.
         let legacy =
             "ciCommands:\n  - npm test\nchecks:\n  frontend:\n    command: vitest run\n    when: write\n";
-        let config_path = get_project_config_path(project_path);
+        let config_path = crate::project_source::live_config_path(project_path);
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         std::fs::write(&config_path, legacy).unwrap();
 
@@ -2588,7 +2589,7 @@ copyFiles:
   - .env
   - config/secrets.yaml
 "#;
-        let config_path = get_project_config_path(project_path);
+        let config_path = crate::project_source::live_config_path(project_path);
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         std::fs::write(&config_path, legacy_content).unwrap();
 
@@ -2691,7 +2692,7 @@ copyFiles:
         assert!(error.contains("reviewed branch"), "{error}");
         assert_eq!(git_commit_count(&proj), 0);
         assert_eq!(git_status(&proj), before);
-        assert!(!get_project_config_path(&proj).exists());
+        assert!(!crate::project_source::live_config_path(&proj).exists());
         assert!(!origin_has_branch(&origin, "main"));
     }
 
@@ -2808,7 +2809,7 @@ terminalCommands:
     persistent: true
 defaultBranch: main
 "#;
-        let config_path = get_project_config_path(project_path);
+        let config_path = crate::project_source::live_config_path(project_path);
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         std::fs::write(&config_path, legacy_content).unwrap();
 
@@ -2847,7 +2848,7 @@ backends:
       options:
         reasoningEffort: high
 "#;
-        let config_path = get_project_config_path(project_path);
+        let config_path = crate::project_source::live_config_path(project_path);
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         std::fs::write(&config_path, content).unwrap();
 
@@ -2873,7 +2874,7 @@ terminalCommands:
     write:
       - "~/.aws"
 "#;
-        let config_path = get_project_config_path(project_path);
+        let config_path = crate::project_source::live_config_path(project_path);
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         std::fs::write(&config_path, content).unwrap();
 
@@ -2926,7 +2927,7 @@ terminalCommands:
     #[test]
     fn execution_policy_loads_setup_and_populate_without_rewriting() {
         let temp = TempDir::new().unwrap();
-        let config_path = get_project_config_path(temp.path());
+        let config_path = crate::project_source::live_config_path(temp.path());
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         let content = "ciCommands:\n  - old\nsetupCommands:\n  - bun install\nmaterialization:\n  populate:\n    copy: [.env, cache/]\n";
         std::fs::write(&config_path, content).unwrap();
@@ -2939,7 +2940,7 @@ terminalCommands:
     #[test]
     fn execution_policy_surfaces_a_retired_symlink_rule_instead_of_defaulting() {
         let temp = TempDir::new().unwrap();
-        let config_path = get_project_config_path(temp.path());
+        let config_path = crate::project_source::live_config_path(temp.path());
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         let content = "materialization:\n  populate:\n    symlink: [cache/]\n";
         std::fs::write(&config_path, content).unwrap();
@@ -2950,7 +2951,7 @@ terminalCommands:
     #[test]
     fn setup_command_hot_path_is_fallible_and_side_effect_free() {
         let temp = TempDir::new().unwrap();
-        let config_path = get_project_config_path(temp.path());
+        let config_path = crate::project_source::live_config_path(temp.path());
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         std::fs::write(&config_path, "setupCommands: [unterminated").unwrap();
         assert!(load_setup_commands(temp.path()).is_err());
@@ -2969,7 +2970,7 @@ terminalCommands:
         let project_path = temp.path();
         init_git_repo(project_path);
 
-        let config_path = get_project_config_path(project_path);
+        let config_path = crate::project_source::live_config_path(project_path);
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         std::fs::write(
             &config_path,
@@ -3000,7 +3001,7 @@ terminalCommands:
         };
         let project_path = repo.as_path();
         init_git_repo(project_path);
-        let config_path = get_project_config_path(project_path);
+        let config_path = crate::project_source::live_config_path(project_path);
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         std::fs::write(&config_path, "defaultBranch: main\n").unwrap();
         commit_all(project_path, "seed config");
@@ -3072,7 +3073,7 @@ terminalCommands:
     }
 
     fn write_project_config(project_path: &Path, content: &str) -> PathBuf {
-        let path = get_project_config_path(project_path);
+        let path = crate::project_source::live_config_path(project_path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, content).unwrap();
         path

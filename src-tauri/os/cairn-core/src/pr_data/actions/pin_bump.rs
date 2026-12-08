@@ -30,8 +30,10 @@ use crate::storage::{LocalDb, RowExt};
 
 use super::context::MergeMrContext;
 
-/// Where the project config lives in every revision the gate reads.
-const PROJECT_CONFIG_PATH: &str = ".cairn/config.yaml";
+use crate::config::project_source::{
+    resolve as resolve_project_config, ProjectConfigSource, Revision,
+};
+use crate::config::tree_readers::JjStoreTree;
 
 /// The `pinBumps` and `checks` sections of the merge TARGET's config.
 #[derive(Debug, Clone, Default)]
@@ -880,8 +882,25 @@ pub(crate) async fn collect_inputs(
         (Err(error), _) | (_, Err(error)) => Err(error.clone()),
     };
     let base_config = target_tip.clone().and_then(|tip| {
-        crate::jj::text_at_revision(&jj, &store, &tip, PROJECT_CONFIG_PATH)
-            .and_then(base_gate_config)
+        resolve_project_config(
+            &ProjectConfigSource::InTree { checkout: &store },
+            Revision::At {
+                commit: &tip,
+                reader: &JjStoreTree {
+                    jj: &jj,
+                    store: &store,
+                },
+            },
+        )
+        .map_err(|error| error.to_string())
+        .and_then(|resolved| {
+            resolved
+                .bytes
+                .map(String::from_utf8)
+                .transpose()
+                .map_err(|error| error.to_string())
+        })
+        .and_then(base_gate_config)
     });
 
     let matched = match (&changed_files, &base_config) {
