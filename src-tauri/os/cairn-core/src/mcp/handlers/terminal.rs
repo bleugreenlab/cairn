@@ -8,10 +8,11 @@ use super::terminal_ref::TerminalOwner;
 use crate::services::{ensure_submitted_line, LeaseTerminalBinding, PtySession};
 use crate::storage::{DbResult, LocalDb, RowExt};
 use cairn_common::executor_protocol::{
-    CellOwnerRef, ExecutorSelector, ResidencyAcquireRequest, ResidencyFence, ResidencyOperation,
-    ResidencyResult, ResidentProcessEvent, ResidentProcessEventKind, ResidentProcessIoMode,
-    ResidentProcessKind, ResidentProcessSpec, ResidentProcessStatus, ResidentPtySize,
-    ResidentStreamFraming, RESIDENT_PROCESS_DEFAULT_SHELL, RESIDENT_PROCESS_SHELL_COMMAND_FLAG,
+    CellOwnerRef, ExecutorSelector, ResidencyAcquireRequest, ResidencyFence, ResidencyHolder,
+    ResidencyOperation, ResidencyResult, ResidentProcessEvent, ResidentProcessEventKind,
+    ResidentProcessIoMode, ResidentProcessKind, ResidentProcessSpec, ResidentProcessStatus,
+    ResidentPtySize, ResidentStreamFraming, RESIDENT_PROCESS_DEFAULT_SHELL,
+    RESIDENT_PROCESS_SHELL_COMMAND_FLAG,
 };
 use cairn_common::ids;
 use cairn_db::turso::params;
@@ -428,7 +429,7 @@ async fn rollback_terminal_creation(
         })
         .await
         .unwrap_or(true);
-    if !has_siblings {
+    if terminal_owns_residency_lifetime(&fence.holder) && !has_siblings {
         // No connected cell means there cannot be a visible sibling process to
         // preserve. Release is fenced and therefore harmless if the lease already
         // disappeared or was replaced concurrently.
@@ -1513,6 +1514,11 @@ pub(crate) async fn release_terminal_by_session(
     Ok(())
 }
 
+// Job teardown owns the shared home used by terminals, batches, and REPLs.
+fn terminal_owns_residency_lifetime(holder: &ResidencyHolder) -> bool {
+    matches!(holder, ResidencyHolder::ProjectTerminals { .. })
+}
+
 async fn release_terminal_process(
     orch: &Orchestrator,
     binding: &crate::services::LeaseTerminalBinding,
@@ -1543,10 +1549,10 @@ async fn release_terminal_process(
             })
             .ok_or_else(|| format!("Failed to stop terminal before release: {other:?}"))?,
     };
-    // Nothing is left running in this environment, so the cell it holds can go
-    // back to the pool.
-    let release_group =
-        cell.residency.is_some() && cell.occupancy.live_processes().next().is_none();
+    // Only terminal-owned homes return to the pool when their last process stops.
+    let release_group = terminal_owns_residency_lifetime(&binding.fence.holder)
+        && cell.residency.is_some()
+        && cell.occupancy.live_processes().next().is_none();
     if release_group {
         let release = orch
             .fleet
@@ -2153,20 +2159,9 @@ async fn materialize_terminal_lease(
         // Force the managed checkout to the current bookmark tip before the shell
         // spawns. The executor judges currency against the actual checkout HEAD and
         // is the residency authority, so send unconditionally and let it self-heal a
-        // lease whose recorded base lies. Fail closed: release the freshly acquired
-        // lease so no stale terminal is left behind.
-        if let Err(error) = ensure_terminal_checkout_current(orch, &fence, &resolved_tip).await {
-            let _ = orch
-                .fleet
-                .operate_residency(
-                    orch,
-                    ResidencyOperation::Release {
-                        fence: fence.clone(),
-                    },
-                )
-                .await;
-            return Err(error);
-        }
+        // lease whose recorded base lies. Fail closed without spawning a stale
+        // terminal, but preserve the shared home for the rest of the job.
+        ensure_terminal_checkout_current(orch, &fence, &resolved_tip).await?;
     }
     target.cwd = cwd;
     target.lease = Some(fence);
@@ -6565,6 +6560,20 @@ mod terminal_finalize_tests {
         cell: PersistentCellState,
         behavior: FakeTerminalStart,
     ) -> FakeTerminalExecutor {
+        attach_fake_terminal_executor_signaling_stop(orch, cell, behavior, None)
+    }
+
+    // Production terminal tasks precede the test fixture. The runtime-scoped
+    // task census lets an exit test join the otherwise detached cleanup without
+    // mistaking receipt of StopProcess for completion of its caller.
+    const TERMINAL_TEST_TASK_BOUNDARY: u32 = line!();
+
+    fn attach_fake_terminal_executor_signaling_stop(
+        orch: &Orchestrator,
+        mut cell: PersistentCellState,
+        behavior: FakeTerminalStart,
+        mut stop_seen: Option<tokio::sync::oneshot::Sender<Vec<u32>>>,
+    ) -> FakeTerminalExecutor {
         let fence = fence_from_cell(&cell);
         let pool: Arc<Fleet> = orch.fleet.clone();
         let db = orch.db.local.clone();
@@ -6585,7 +6594,9 @@ mod terminal_finalize_tests {
         let ops_log = ops.clone();
         let start_process: Arc<Mutex<Option<ResidentProcessSpec>>> = Arc::new(Mutex::new(None));
         let start_process_log = start_process.clone();
+        let process_template = cell.occupancy.processes.get("main").unwrap().clone();
         let task = cairn_common::task::spawn(async move {
+            let mut tasks_before_exit = Vec::new();
             while let Some(message) = receiver.recv().await {
                 let ExecutorMessage::ResidencyRequest {
                     correlation_id,
@@ -6610,7 +6621,17 @@ mod terminal_finalize_tests {
                 if let ResidencyOperation::StartProcess { process, .. } = &operation {
                     *start_process_log.lock().unwrap() = Some(*process.clone());
                 }
+                let stopping = matches!(&operation, ResidencyOperation::StopProcess { .. });
                 let result = match operation {
+                    ResidencyOperation::RefreshCheckout {
+                        fence: requested, ..
+                    } if cell.residency.is_none() || requested != fence => {
+                        ResidencyResult::Failed {
+                            kind: ResidencyFailureKind::NotFound,
+                            diagnostic: "residency not found for fence".into(),
+                            cell_outcome: None,
+                        }
+                    }
                     ResidencyOperation::RefreshCheckout { .. }
                         if matches!(behavior, FakeTerminalStart::FailRefresh) =>
                     {
@@ -6646,11 +6667,8 @@ mod terminal_finalize_tests {
                                     .push(format!("row_title={observed:?}"));
                             }
                             let mut started_slot = cell.clone();
-                            let process = started_slot
-                                .occupancy
-                                .processes
-                                .remove("main")
-                                .expect("terminal fixture process");
+                            started_slot.occupancy.processes.remove("main");
+                            let process = process_template.clone();
                             started_slot
                                 .occupancy
                                 .processes
@@ -6668,11 +6686,8 @@ mod terminal_finalize_tests {
                         }
                         FakeTerminalStart::ImmediateExit => {
                             let mut started_slot = cell.clone();
-                            let process = started_slot
-                                .occupancy
-                                .processes
-                                .remove("main")
-                                .expect("terminal fixture process");
+                            started_slot.occupancy.processes.remove("main");
+                            let process = process_template.clone();
                             started_slot
                                 .occupancy
                                 .processes
@@ -6702,6 +6717,14 @@ mod terminal_finalize_tests {
                                     },
                                 },
                             };
+                            tasks_before_exit = cairn_common::task::snapshot(
+                                &tokio::runtime::Handle::current(),
+                                usize::MAX,
+                            )
+                            .top_sites
+                            .into_iter()
+                            .map(|site| (site.file, site.line))
+                            .collect();
                             // Delivery before StartProcess responds is the race
                             // that creation must tolerate. A duplicate proves
                             // finalization and event emission remain idempotent.
@@ -6727,11 +6750,8 @@ mod terminal_finalize_tests {
                             .await
                             .unwrap();
                             let mut started_slot = cell.clone();
-                            let process = started_slot
-                                .occupancy
-                                .processes
-                                .remove("main")
-                                .expect("terminal fixture process");
+                            started_slot.occupancy.processes.remove("main");
+                            let process = process_template.clone();
                             started_slot
                                 .occupancy
                                 .processes
@@ -6739,14 +6759,52 @@ mod terminal_finalize_tests {
                             ResidencyResult::State { cell: started_slot }
                         }
                     },
-                    ResidencyOperation::Release { .. } => {
+                    ResidencyOperation::StopProcess {
+                        fence: requested, ..
+                    } => {
+                        assert_eq!(requested, fence);
+                        cell.occupancy.processes.clear();
+                        ResidencyResult::State { cell: cell.clone() }
+                    }
+                    ResidencyOperation::Release { fence: requested } => {
+                        assert_eq!(requested, fence);
                         release_count.fetch_add(1, AtomicOrdering::SeqCst);
+                        cell.residency = None;
+                        cell.occupancy.processes.clear();
                         ResidencyResult::Released {
                             holder: fence.holder.clone(),
                             cell_epoch: fence.cell_epoch,
                         }
                     }
                     _ => ResidencyResult::State { cell: cell.clone() },
+                };
+                if let ResidencyResult::State { cell: updated } = &result {
+                    cell = updated.clone();
+                }
+                // The return value reports a changed snapshot, not acceptance:
+                // Acquire and failed operations can leave the account unchanged.
+                pool.set_executor_snapshot(
+                    "colocated",
+                    connection_generation,
+                    FleetSnapshot {
+                        cells: vec![cell.clone()],
+                        ..Default::default()
+                    },
+                    ExecutorSubstrateReport::default(),
+                );
+                let cleanup_sites = if stopping {
+                    cairn_common::task::snapshot(&tokio::runtime::Handle::current(), usize::MAX)
+                        .top_sites
+                        .into_iter()
+                        .filter(|site| {
+                            site.file == file!()
+                                && site.line < TERMINAL_TEST_TASK_BOUNDARY
+                                && !tasks_before_exit.contains(&(site.file, site.line))
+                        })
+                        .map(|site| site.line)
+                        .collect()
+                } else {
+                    Vec::new()
                 };
                 pool.handle_executor_message(
                     "colocated",
@@ -6756,9 +6814,169 @@ mod terminal_finalize_tests {
                         result,
                     },
                 );
+                if stopping {
+                    if let Some(stop_seen) = stop_seen.take() {
+                        let _ = stop_seen.send(cleanup_sites);
+                    }
+                }
             }
         });
         (task, releases, ops, start_process)
+    }
+
+    async fn await_settled_terminal_cleanup(stop_seen: tokio::sync::oneshot::Receiver<Vec<u32>>) {
+        // The channel proves the detached cleanup actually ran. Receipt alone
+        // does not prove it has consumed the response and decided about Release.
+        // Census retirement proves that decision is complete, including any
+        // Release response. Each test has its own runtime, so parallel tests
+        // cannot satisfy or delay this condition.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let cleanup_sites = stop_seen.await.expect("executor must observe StopProcess");
+            assert!(
+                !cleanup_sites.is_empty(),
+                "cleanup must be live while awaiting StopProcess"
+            );
+            // Exclude pre-existing terminal heartbeats: only tasks born during
+            // exit delivery can be the detached cleanup awaiting this response.
+            let runtime = tokio::runtime::Handle::current();
+            loop {
+                let census = cairn_common::task::snapshot(&runtime, usize::MAX);
+                if !census
+                    .top_sites
+                    .iter()
+                    .any(|site| site.file == file!() && cleanup_sites.contains(&site.line))
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("terminal background cleanup must finish");
+    }
+
+    async fn terminal_ownership_lifecycle_case(immediate_exit: bool) {
+        for project_terminal in [false, true] {
+            let db = crate::storage::migrated_test_db("term_ownership_lifecycle.db").await;
+            let orch = test_orchestrator(db);
+            seed(&orch.db.local).await;
+            let (mut target, mut fence) = test_terminal_target("ownership");
+            if project_terminal {
+                fence.holder = ResidencyHolder::ProjectTerminals {
+                    project_id: "p".into(),
+                };
+                target.lease = Some(fence.clone());
+            }
+            let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+            let (executor, releases, ops, _) = attach_fake_terminal_executor_signaling_stop(
+                &orch,
+                test_terminal_slot(&fence),
+                if immediate_exit {
+                    FakeTerminalStart::ImmediateExit
+                } else {
+                    FakeTerminalStart::StaysRunning
+                },
+                Some(stop_tx),
+            );
+            let session_id = spawn_terminal_session(
+                &orch,
+                node_terminal_resource("ownership"),
+                target,
+                String::new(),
+                None,
+                None,
+                None,
+                ResidentPtySize {
+                    rows: 24,
+                    cols: 80,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                },
+            )
+            .await
+            .unwrap();
+
+            if immediate_exit {
+                await_settled_terminal_cleanup(stop_rx).await;
+                let (status, code, _) = read_terminal(&orch.db.local, &session_id).await;
+                assert_eq!(status, "exited");
+                assert_eq!(code, Some(0));
+            } else {
+                release_terminal_by_session(&orch, &session_id)
+                    .await
+                    .unwrap();
+                stop_rx.await.unwrap();
+            }
+            assert!(!orch
+                .pty_state
+                .sessions
+                .lock()
+                .unwrap()
+                .contains_key(&session_id));
+            assert!(!orch
+                .pty_state
+                .lifetime_handlers
+                .lock()
+                .unwrap()
+                .contains_key(&(fence.holder.storage_key(), session_id)));
+            assert_eq!(
+                releases.load(AtomicOrdering::SeqCst),
+                usize::from(project_terminal)
+            );
+            assert_eq!(
+                *ops.lock().unwrap(),
+                if project_terminal {
+                    vec!["StartProcess", "StopProcess", "Release"]
+                } else {
+                    vec!["StartProcess", "StopProcess"]
+                }
+            );
+
+            // Reuse the exact acquired fence, not a newly acquired environment.
+            // The fixture invalidates it on Release, so an accidental job
+            // release cannot hide behind a permissive fake refresh response.
+            let followup = orch
+                .fleet
+                .operate_residency(
+                    &orch,
+                    ResidencyOperation::RefreshCheckout {
+                        fence: fence.clone(),
+                        base_commit: "followup".into(),
+                        require_clean: false,
+                        hold_for_terminal_command: false,
+                    },
+                )
+                .await;
+            if project_terminal {
+                assert!(
+                    matches!(followup, ResidencyResult::Failed { .. }),
+                    "{followup:?}"
+                );
+                assert!(!orch.fleet.snapshot().cells.iter().any(|cell| {
+                    cell.residency
+                        .as_ref()
+                        .is_some_and(|residency| residency.holder == fence.holder)
+                }));
+            } else {
+                let ResidencyResult::State { cell } = followup else {
+                    panic!("job home must remain usable with its original fence: {followup:?}");
+                };
+                assert_eq!(fence_from_cell(&cell), fence);
+                assert!(cell.occupancy.live_processes().next().is_none());
+                assert_eq!(ops.lock().unwrap().last().unwrap(), "RefreshCheckout");
+            }
+            executor.abort();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn settled_terminal_exit_respects_residency_ownership() {
+        terminal_ownership_lifecycle_case(true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn explicit_terminal_stop_respects_residency_ownership() {
+        terminal_ownership_lifecycle_case(false).await;
     }
 
     // Reuse the real logical-checkout and executor transport fixtures above: a
@@ -7107,91 +7325,121 @@ mod terminal_finalize_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn start_failure_rolls_back_row_session_handler_and_retained_lease() {
-        let db = crate::storage::migrated_test_db("term_start_rollback.db").await;
-        let orch = test_orchestrator(db);
-        seed(&orch.db.local).await;
-        let (target, fence) = test_terminal_target("fast");
-        let residency_holder = fence.holder.storage_key().clone();
-        let (executor, releases, _, _) =
-            attach_fake_terminal_executor(&orch, fence, FakeTerminalStart::FailStart);
+        for project_terminal in [false, true] {
+            let db = crate::storage::migrated_test_db("term_start_rollback.db").await;
+            let orch = test_orchestrator(db);
+            seed(&orch.db.local).await;
+            let (mut target, mut fence) = test_terminal_target("fast");
+            if project_terminal {
+                fence.holder = ResidencyHolder::ProjectTerminals {
+                    project_id: "p".into(),
+                };
+                target.lease = Some(fence.clone());
+            }
+            let residency_holder = fence.holder.storage_key().clone();
+            let (executor, releases, _, _) =
+                attach_fake_terminal_executor(&orch, fence, FakeTerminalStart::FailStart);
 
-        let result = spawn_terminal_session(
-            &orch,
-            CairnResource::NodeTerminal {
-                project: "p".into(),
-                number: 7,
-                exec_seq: 2,
-                node_id: "builder".into(),
-                slug: "fast".into(),
-            },
-            target,
-            String::new(),
-            None,
-            None,
-            None,
-            ResidentPtySize {
-                rows: 24,
-                cols: 80,
-                pixel_width: 0,
-                pixel_height: 0,
-            },
-        )
-        .await;
-        assert!(result.is_err());
-        assert_eq!(terminal_row_count(&orch.db.local, "fast").await, 0);
-        assert!(orch.pty_state.sessions.lock().unwrap().is_empty());
-        assert!(!orch
-            .pty_state
-            .lifetime_handlers
-            .lock()
-            .unwrap()
-            .keys()
-            .any(|(candidate, _)| candidate == &residency_holder));
-        assert_eq!(releases.load(AtomicOrdering::SeqCst), 1);
-        executor.abort();
+            let result = spawn_terminal_session(
+                &orch,
+                CairnResource::NodeTerminal {
+                    project: "p".into(),
+                    number: 7,
+                    exec_seq: 2,
+                    node_id: "builder".into(),
+                    slug: "fast".into(),
+                },
+                target,
+                String::new(),
+                None,
+                None,
+                None,
+                ResidentPtySize {
+                    rows: 24,
+                    cols: 80,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                },
+            )
+            .await;
+            assert!(result.is_err());
+            assert_eq!(terminal_row_count(&orch.db.local, "fast").await, 0);
+            assert!(orch.pty_state.sessions.lock().unwrap().is_empty());
+            assert!(!orch
+                .pty_state
+                .lifetime_handlers
+                .lock()
+                .unwrap()
+                .keys()
+                .any(|(candidate, _)| candidate == &residency_holder));
+            if project_terminal {
+                // Stopping the last process releases first; creation rollback
+                // also attempts its fenced fallback release with no siblings.
+                assert!(releases.load(AtomicOrdering::SeqCst) > 0);
+            } else {
+                assert_eq!(releases.load(AtomicOrdering::SeqCst), 0);
+            }
+            assert!(orch.pty_state.lifetime_handlers.lock().unwrap().is_empty());
+            executor.abort();
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn missing_generation_binding_rolls_back_started_process_and_lease() {
-        let db = crate::storage::migrated_test_db("term_persist_rollback.db").await;
-        let orch = test_orchestrator(db);
-        seed(&orch.db.local).await;
-        let (target, fence) = test_terminal_target("fast");
-        let (executor, releases, _, _) = attach_fake_terminal_executor(
-            &orch,
-            fence,
-            FakeTerminalStart::DeleteBindingBeforeResponse,
-        );
+        for project_terminal in [false, true] {
+            let db = crate::storage::migrated_test_db("term_persist_rollback.db").await;
+            let orch = test_orchestrator(db);
+            seed(&orch.db.local).await;
+            let (mut target, mut fence) = test_terminal_target("fast");
+            if project_terminal {
+                fence.holder = ResidencyHolder::ProjectTerminals {
+                    project_id: "p".into(),
+                };
+                target.lease = Some(fence.clone());
+            }
+            let (executor, releases, _, _) = attach_fake_terminal_executor(
+                &orch,
+                fence,
+                FakeTerminalStart::DeleteBindingBeforeResponse,
+            );
 
-        let result = spawn_terminal_session(
-            &orch,
-            CairnResource::NodeTerminal {
-                project: "p".into(),
-                number: 7,
-                exec_seq: 2,
-                node_id: "builder".into(),
-                slug: "fast".into(),
-            },
-            target,
-            String::new(),
-            None,
-            None,
-            None,
-            ResidentPtySize {
-                rows: 24,
-                cols: 80,
-                pixel_width: 0,
-                pixel_height: 0,
-            },
-        )
-        .await;
-        assert!(result
-            .unwrap_err()
-            .contains("terminal generation binding disappeared"));
-        assert_eq!(terminal_row_count(&orch.db.local, "fast").await, 0);
-        assert!(orch.pty_state.sessions.lock().unwrap().is_empty());
-        assert_eq!(releases.load(AtomicOrdering::SeqCst), 1);
-        executor.abort();
+            let result = spawn_terminal_session(
+                &orch,
+                CairnResource::NodeTerminal {
+                    project: "p".into(),
+                    number: 7,
+                    exec_seq: 2,
+                    node_id: "builder".into(),
+                    slug: "fast".into(),
+                },
+                target,
+                String::new(),
+                None,
+                None,
+                None,
+                ResidentPtySize {
+                    rows: 24,
+                    cols: 80,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                },
+            )
+            .await;
+            assert!(result
+                .unwrap_err()
+                .contains("terminal generation binding disappeared"));
+            assert_eq!(terminal_row_count(&orch.db.local, "fast").await, 0);
+            assert!(orch.pty_state.sessions.lock().unwrap().is_empty());
+            if project_terminal {
+                // Stopping the last process releases first; creation rollback
+                // also attempts its fenced fallback release with no siblings.
+                assert!(releases.load(AtomicOrdering::SeqCst) > 0);
+            } else {
+                assert_eq!(releases.load(AtomicOrdering::SeqCst), 0);
+            }
+            assert!(orch.pty_state.lifetime_handlers.lock().unwrap().is_empty());
+            executor.abort();
+        }
     }
 
     /// Point project `p` and job `j` at a real jj checkout so a NodeTerminal
@@ -7587,7 +7835,7 @@ mod terminal_finalize_tests {
             .await
             .unwrap();
         let cell = terminal_slot_for_request(&request, checkout.path());
-        let (executor, _releases, ops, _) =
+        let (executor, releases, ops, start_process) =
             attach_fake_terminal_executor_with_cell(&orch, cell, FakeTerminalStart::FailRefresh);
 
         let result = create_interactive_terminal_from_resource(
@@ -7612,18 +7860,18 @@ mod terminal_finalize_tests {
         let recorded = ops.lock().unwrap().clone();
         assert_eq!(
             recorded,
-            vec![
-                "Acquire".to_string(),
-                "RefreshCheckout".to_string(),
-                "Release".to_string()
-            ],
-            "a failed refresh acquires, refreshes, then releases the lease"
+            vec!["Acquire".to_string(), "RefreshCheckout".to_string()],
+            "a failed refresh must leave the job home held"
         );
         assert_eq!(
             terminal_row_count(&orch.db.local, "direct").await,
             0,
             "no running terminal row may be inserted when creation fails closed"
         );
+        assert_eq!(releases.load(AtomicOrdering::SeqCst), 0);
+        assert!(start_process.lock().unwrap().is_none());
+        assert!(orch.pty_state.sessions.lock().unwrap().is_empty());
+        assert!(orch.pty_state.lifetime_handlers.lock().unwrap().is_empty());
         executor.abort();
     }
 
@@ -8400,6 +8648,19 @@ mod terminal_finalize_tests {
                 .expect("the terminal starts");
         subscribe_terminal_exit(&orch.db.local, &job_id, &uri).await;
 
+        // Recovery re-adopts a surviving process rather than restarting it.
+        // Model the lost process explicitly so this exercises a new session.
+        let stopped = orch
+            .fleet
+            .operate_residency(
+                &orch,
+                ResidencyOperation::StopProcess {
+                    fence: fence.clone(),
+                    process_key: first.clone(),
+                },
+            )
+            .await;
+        assert!(matches!(stopped, ResidencyResult::State { .. }));
         orch.pty_state.sessions.lock().unwrap().clear();
         crate::terminal_host::prepare_terminal_recovery(&orch)
             .await
