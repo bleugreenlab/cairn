@@ -264,7 +264,7 @@ pub(crate) async fn ensure_host_wait_successor_conn(
         let mut rows = conn
             .query(
                 "SELECT id FROM turns WHERE job_id = ?1 AND state IN ('pending', 'running') \
-                 ORDER BY sequence DESC LIMIT 1",
+                 ORDER BY created_at DESC, sequence DESC LIMIT 1",
                 params![job_id.as_str()],
             )
             .await?;

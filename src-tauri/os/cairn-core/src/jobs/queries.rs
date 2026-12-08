@@ -682,6 +682,22 @@ pub(crate) const JOB_HEAD_JOIN_SQL: &str = "LEFT JOIN turns ht ON ht.id = COALES
     (SELECT t.id FROM turns t WHERE t.job_id = j.id
      ORDER BY t.created_at DESC, t.sequence DESC LIMIT 1)
 )";
+/// Resolve a job's head across session rotations, preferring its explicit pointer.
+pub async fn get_head_turn_for_job(db: &LocalDb, job_id: &str) -> Result<Option<Turn>, DbError> {
+    db.query_opt(
+        format!(
+            "SELECT ht.id, ht.session_id, ht.run_id, ht.job_id, ht.sequence,
+                    ht.predecessor_id, ht.state, ht.yield_reason, ht.end_reason,
+                    ht.start_reason, ht.created_at, ht.started_at, ht.ended_at, ht.updated_at
+             FROM jobs j {JOB_HEAD_JOIN_SQL}
+             WHERE j.id = ?1 AND ht.id IS NOT NULL"
+        ),
+        (job_id.to_string(),),
+        crate::turns::queries::turn_from_row,
+    )
+    .await
+}
+
 pub(crate) const JOB_PENDING_PROMPT_SQL: &str = "EXISTS (
     SELECT 1 FROM prompts p WHERE p.turn_id = j.current_turn_id
     AND p.response IS NULL AND p.withdrawn_at IS NULL
@@ -2001,6 +2017,70 @@ mod tests {
     async fn test_db() -> LocalDb {
         let path = tempfile::tempdir().unwrap().keep().join("node-status.db");
         LocalDb::open_migrated_for_test(path).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn job_head_survives_session_sequence_reset() {
+        let db = stored_threads_fixture().await;
+        db.execute_script(
+            "INSERT INTO sessions (id, job_id, backend, status, sequence, created_at, updated_at)
+               VALUES ('old-session', 'j-run', 'claude', 'open', 1, 1, 1),
+                      ('current-session', 'j-run', 'claude', 'open', 2, 2, 2);
+             INSERT INTO turns (id, session_id, job_id, sequence, state, start_reason, created_at, updated_at)
+               VALUES ('old-head', 'old-session', 'j-run', 283, 'complete', 'initial', 1, 1),
+                      ('current-first', 'current-session', 'j-run', 1, 'complete', 'initial', 2, 2),
+                      ('running-head', 'current-session', 'j-run', 2, 'running', 'initial', 3, 3);
+             UPDATE jobs SET current_session_id = 'current-session', current_turn_id = 'running-head'
+               WHERE id = 'j-run';",
+        )
+        .await
+        .unwrap();
+        let head = super::get_head_turn_for_job(&db, "j-run")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(head.id, "running-head");
+        assert_eq!(head.sequence, 2);
+        assert_eq!(head.state, crate::models::TurnState::Running);
+
+        // Without a pointer, recency still outranks session-local sequence.
+        db.execute(
+            "UPDATE jobs SET current_turn_id = NULL WHERE id = 'j-run'",
+            (),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            super::get_head_turn_for_job(&db, "j-run")
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            "running-head"
+        );
+        // An explicit pointer wins over recency.
+        db.execute(
+            "UPDATE jobs SET current_turn_id = 'old-head' WHERE id = 'j-run'",
+            (),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            super::get_head_turn_for_job(&db, "j-run")
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            "old-head"
+        );
+        assert!(super::get_head_turn_for_job(&db, "j-other")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(super::get_head_turn_for_job(&db, "missing")
+            .await
+            .unwrap()
+            .is_none());
     }
 
     // ── Per-thread unread transcript counts ────────────────────────────────

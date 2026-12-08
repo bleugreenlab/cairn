@@ -6619,7 +6619,7 @@ fn load_active_turn_for_continue(
                          FROM turns
                          WHERE job_id = ?1
                            AND state IN ('pending', 'running')
-                         ORDER BY sequence DESC
+                         ORDER BY created_at DESC, sequence DESC
                          LIMIT 1",
                         (job_id.as_str(),),
                     )

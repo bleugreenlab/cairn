@@ -471,39 +471,25 @@ impl HeadTurnRow {
 }
 
 async fn head_turn_row(db: &LocalDb, job_id: &str) -> Result<Option<HeadTurnRow>, String> {
-    let job_id = job_id.to_string();
-    db.read(|conn| {
-        let job_id = job_id.clone();
-        Box::pin(async move {
-            let mut rows = conn
-                .query(
-                    "SELECT t.id, t.state, t.yield_reason, t.run_id
-                     FROM jobs j
-                     LEFT JOIN turns current ON current.id = j.current_turn_id
-                     JOIN turns t ON t.id = COALESCE(
-                         current.id,
-                         (SELECT fallback.id
-                            FROM turns fallback
-                           WHERE fallback.job_id = j.id
-                           ORDER BY fallback.created_at DESC, fallback.sequence DESC
-                           LIMIT 1)
-                     )
-                     WHERE j.id = ?1
-                     LIMIT 1",
-                    params![job_id.as_str()],
-                )
-                .await?;
-            let Some(row) = rows.next().await? else {
-                return Ok(None);
-            };
-            Ok(Some(HeadTurnRow {
+    // Delivery must tolerate historical and future yield reasons, so decode
+    // its raw fields rather than the strictly typed full Turn.
+    db.query_opt(
+        format!(
+            "SELECT ht.id, ht.state, ht.yield_reason, ht.run_id
+             FROM jobs j {}
+             WHERE j.id = ?1 AND ht.id IS NOT NULL",
+            crate::jobs::queries::JOB_HEAD_JOIN_SQL
+        ),
+        (job_id.to_string(),),
+        |row| {
+            Ok(HeadTurnRow {
                 id: row.text(0)?,
                 state: row.text(1)?,
                 yield_reason: row.opt_text(2)?,
                 run_id: row.opt_text(3)?,
-            }))
-        })
-    })
+            })
+        },
+    )
     .await
     .map_err(|e| e.to_string())
 }
