@@ -77,10 +77,10 @@ pub(crate) async fn read_recipes_collection(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     explicit_project: Option<&str>,
-) -> String {
+) -> Result<String, String> {
     let (project_key, project_path) = match resolve_scope(orch, request, explicit_project).await {
         Ok(scope) => scope,
-        Err(e) => return e,
+        Err(e) => return Err(e),
     };
 
     let rows = match config_recipes::list_recipe_rows(&LibraryRoots::at(
@@ -88,16 +88,16 @@ pub(crate) async fn read_recipes_collection(
         project_path.as_deref(),
     )) {
         Ok(rows) => rows,
-        Err(e) => return format!("Error listing recipes: {e}"),
+        Err(e) => return Err(format!("Error listing recipes: {e}")),
     };
     let policy =
         cairn_core::config::contextual_packages::load_contextual_packages(project_path.as_deref());
-    render_rows(
+    Ok(render_rows(
         rows,
         project_key.as_deref(),
         explicit_project.is_some(),
         &policy,
-    )
+    ))
 }
 
 /// Render a single recipe as its full editable YAML source.
@@ -110,10 +110,10 @@ pub(crate) async fn read_recipe(
     request: &McpCallbackRequest,
     recipe_id: &str,
     explicit_project: Option<&str>,
-) -> String {
+) -> Result<String, String> {
     let (project_key, project_path) = match resolve_scope(orch, request, explicit_project).await {
         Ok(scope) => scope,
-        Err(e) => return e,
+        Err(e) => return Err(e),
     };
 
     let resolved = match config_recipes::resolve_recipe(
@@ -121,16 +121,16 @@ pub(crate) async fn read_recipe(
         recipe_id,
     ) {
         Ok(resolved) => resolved,
-        Err(error) if error.is_not_found() => return not_found(recipe_id, explicit_project),
+        Err(error) if error.is_not_found() => return Err(not_found(recipe_id, explicit_project)),
         // Untrusted, colliding or unreadable: the refusal names
         // the definition and what the operator does about it.
-        Err(error) => return format!("{error}\n"),
+        Err(error) => return Err(format!("{error}\n")),
     };
 
     // Explicit project scope is project-only: never silently resolve a shared
     // workspace recipe behind an explicit project URI.
     if explicit_project.is_some() && !resolved.origin.is_project() {
-        return not_found(recipe_id, explicit_project);
+        return Err(not_found(recipe_id, explicit_project));
     }
     let recipe = &resolved.item;
     let policy =
@@ -140,12 +140,12 @@ pub(crate) async fn read_recipe(
         recipe_id,
         &recipe.bundles,
     ) {
-        return not_found(recipe_id, explicit_project);
+        return Err(not_found(recipe_id, explicit_project));
     }
 
     let source = match std::fs::read_to_string(&recipe.file_path) {
         Ok(source) => source,
-        Err(e) => return format!("Error reading recipe source: {e}"),
+        Err(e) => return Err(format!("Error reading recipe source: {e}")),
     };
     let project_id = match project_key.as_deref() {
         Some(key) => orch
@@ -161,7 +161,7 @@ pub(crate) async fn read_recipe(
         None => None,
     };
     let diagnostics = orch.decision_diagnostics(&recipe.recipe.nodes, project_id.as_deref());
-    render_recipe_full_source(&resolved, &source, &diagnostics)
+    Ok(render_recipe_full_source(&resolved, &source, &diagnostics))
 }
 
 /// Render the recipe header, what its decision nodes need, and its verbatim

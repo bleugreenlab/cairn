@@ -2029,7 +2029,8 @@ mod tests {
             &[],
             cairn_core::internal::resource_support::paging::ReadLimits::Paged,
         )
-        .await;
+        .await
+        .unwrap();
         let refusal = cairn_core::internal::orchestrator::catch_up::landing_review_gate(
             &s.orch,
             &s.mode().await.unwrap(),

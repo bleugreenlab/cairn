@@ -24,7 +24,8 @@ async fn a_dismissed_row_reads_with_who_dismissed_it_when_and_why() {
             value: "json".into(),
         }],
     )
-    .await;
+    .await
+    .unwrap();
     let json: serde_json::Value = serde_json::from_str(&json).unwrap();
     let row = |source: &str| {
         json["evidence"]
@@ -139,7 +140,9 @@ mod errata {
             }]
         );
 
-        let read = cairn_resources::testing::tenets::read_entity(&db, "prj", "1", &[]).await;
+        let read = cairn_resources::testing::tenets::read_entity(&db, "prj", "1", &[])
+            .await
+            .unwrap();
         let at = |needle: &str| {
             read.find(needle)
                 .unwrap_or_else(|| panic!("{needle} in {read}"))

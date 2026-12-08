@@ -42,10 +42,10 @@ pub(crate) async fn read_agents_collection(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     explicit_project: Option<&str>,
-) -> String {
+) -> Result<String, String> {
     let (project_key, project_path) = match resolve_scope(orch, request, explicit_project).await {
         Ok(scope) => scope,
-        Err(e) => return e,
+        Err(e) => return Err(e),
     };
 
     let rows = match config_agents::list_agent_rows(&LibraryRoots::at(
@@ -53,9 +53,13 @@ pub(crate) async fn read_agents_collection(
         project_path.as_deref(),
     )) {
         Ok(rows) => rows,
-        Err(e) => return format!("Error listing agents: {e}"),
+        Err(e) => return Err(format!("Error listing agents: {e}")),
     };
-    render_rows(rows, project_key.as_deref(), explicit_project.is_some())
+    Ok(render_rows(
+        rows,
+        project_key.as_deref(),
+        explicit_project.is_some(),
+    ))
 }
 
 fn render_rows(
@@ -81,10 +85,10 @@ pub(crate) async fn read_agent(
     request: &McpCallbackRequest,
     agent_id: &str,
     explicit_project: Option<&str>,
-) -> String {
+) -> Result<String, String> {
     let (_, project_path) = match resolve_scope(orch, request, explicit_project).await {
         Ok(scope) => scope,
-        Err(e) => return e,
+        Err(e) => return Err(e),
     };
 
     let resolved = match config_agents::resolve_agent(
@@ -92,18 +96,18 @@ pub(crate) async fn read_agent(
         agent_id,
     ) {
         Ok(resolved) => resolved,
-        Err(error) if error.is_not_found() => return not_found(agent_id, explicit_project),
+        Err(error) if error.is_not_found() => return Err(not_found(agent_id, explicit_project)),
         // Untrusted, colliding or unreadable: the refusal names
         // the definition and what the operator does about it.
-        Err(error) => return format!("{error}\n"),
+        Err(error) => return Err(format!("{error}\n")),
     };
 
     // Explicit project scope is project-only: never resolve a shared workspace
     // agent behind an explicit project URI.
     if explicit_project.is_some() && !resolved.origin.is_project() {
-        return not_found(agent_id, explicit_project);
+        return Err(not_found(agent_id, explicit_project));
     }
-    render_agent(&resolved)
+    Ok(render_agent(&resolved))
 }
 
 pub(crate) fn render_agent(resolved: &library::Resolved<FileAgent>) -> String {

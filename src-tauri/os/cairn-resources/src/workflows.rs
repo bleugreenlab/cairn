@@ -63,10 +63,10 @@ pub(crate) async fn read_workflows_collection(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     explicit_project: Option<&str>,
-) -> String {
+) -> Result<String, String> {
     let (project_key, project_path) = match resolve_scope(orch, request, explicit_project).await {
         Ok(scope) => scope,
-        Err(e) => return e,
+        Err(e) => return Err(e),
     };
 
     let workflows = match config_workflows::list_workflows(&LibraryRoots::at(
@@ -74,7 +74,7 @@ pub(crate) async fn read_workflows_collection(
         project_path.as_deref(),
     )) {
         Ok(workflows) => workflows,
-        Err(e) => return format!("Error listing workflows: {e}"),
+        Err(e) => return Err(format!("Error listing workflows: {e}")),
     };
 
     let mut by_id: BTreeMap<String, FileWorkflow> = BTreeMap::new();
@@ -108,7 +108,7 @@ pub(crate) async fn read_workflows_collection(
         out.push('\n');
     }
 
-    out
+    Ok(out)
 }
 
 /// Render a single workflow: id, name, description, script, args, output.
@@ -117,10 +117,10 @@ pub(crate) async fn read_workflow(
     request: &McpCallbackRequest,
     workflow_id: &str,
     explicit_project: Option<&str>,
-) -> String {
+) -> Result<String, String> {
     let (_, project_path) = match resolve_scope(orch, request, explicit_project).await {
         Ok(scope) => scope,
-        Err(e) => return e,
+        Err(e) => return Err(e),
     };
 
     let workflow = match config_workflows::get_workflow(
@@ -128,14 +128,14 @@ pub(crate) async fn read_workflow(
         workflow_id,
     ) {
         Ok(Some(workflow)) => workflow,
-        Ok(None) => return not_found(workflow_id, explicit_project),
-        Err(e) => return format!("Error loading workflow: {e}"),
+        Ok(None) => return Err(not_found(workflow_id, explicit_project)),
+        Err(e) => return Err(format!("Error loading workflow: {e}")),
     };
 
     // Explicit project scope is project-only: never resolve a shared workspace
     // workflow behind an explicit project URI.
     if explicit_project.is_some() && !workflow.is_project_scoped() {
-        return not_found(workflow_id, explicit_project);
+        return Err(not_found(workflow_id, explicit_project));
     }
 
     let mut out = format!(
@@ -163,7 +163,7 @@ pub(crate) async fn read_workflow(
         out.push_str("## args schema\n\nThis workflow declares no args.\n\n");
     }
 
-    out
+    Ok(out)
 }
 
 fn not_found(workflow_id: &str, explicit_project: Option<&str>) -> String {

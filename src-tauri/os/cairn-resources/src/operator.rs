@@ -87,17 +87,6 @@ pub async fn render_operator(
     request: &McpCallbackRequest,
     params: &[QueryParam],
     limits: cairn_core::internal::resource_support::paging::ReadLimits,
-) -> String {
-    match operator_view(orch, request, params, limits).await {
-        Ok(body) | Err(body) => body,
-    }
-}
-
-async fn operator_view(
-    orch: &Orchestrator,
-    request: &McpCallbackRequest,
-    params: &[QueryParam],
-    limits: cairn_core::internal::resource_support::paging::ReadLimits,
 ) -> Result<String, String> {
     if let Some(param) = params.iter().find(|param| param.key != "limit") {
         return Err(format!(
@@ -147,13 +136,7 @@ async fn operator_view(
 
 /// `cairn://operator/messages/{id}`. A read never marks it seen, the
 /// operator's included; an agent reads only its own.
-pub async fn render_message(orch: &Orchestrator, request: &McpCallbackRequest, id: &str) -> String {
-    match message_view(orch, request, id).await {
-        Ok(body) | Err(body) => body,
-    }
-}
-
-async fn message_view(
+pub async fn render_message(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     id: &str,

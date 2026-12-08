@@ -40,7 +40,7 @@ pub(super) async fn read_project_check_observation(
     orch: &Orchestrator,
     project: &str,
     handle: &str,
-) -> String {
+) -> Result<String, String> {
     use cairn_db::storage::address_numbers::{id_for_number, parse_number, Numbered};
     let uuid = request_handle(handle);
     let number = parse_number(handle);
@@ -48,12 +48,12 @@ pub(super) async fn read_project_check_observation(
         && number.is_none()
         && (handle.len() != 24 || !handle.bytes().all(|byte| byte.is_ascii_hexdigit()))
     {
-        return "Invalid check observation address: expected its number".to_string();
+        return Err("Invalid check observation address: expected its number".to_string());
     }
     let db = orch.db.for_project(project).await;
     let project_id = match project_id_by_key(&db, project).await {
         Ok(project_id) => project_id,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     // The number first; a legacy 24-hex handle or row UUID still opens the
     // same row, and the page names the mapping on its first line.
@@ -67,17 +67,17 @@ pub(super) async fn read_project_check_observation(
                     })
                     .await
                 }
-                Err(error) => return format!("Unable to read check observation: {error}"),
+                Err(error) => return Err(format!("Unable to read check observation: {error}")),
             };
         return match get_check_result_observation_by_id(db.clone(), &project_id, &id) {
-            Ok(Some(observation)) => render_ledger_row(orch, project, &observation),
+            Ok(Some(observation)) => Ok(render_ledger_row(orch, project, &observation)),
             Ok(None) => {
                 cairn_platform::stack::off_frame(|| {
                     missing_numbered_observation(&db, project, &project_id, number)
                 })
                 .await
             }
-            Err(error) => format!("Unable to read check observation: {error}"),
+            Err(error) => Err(format!("Unable to read check observation: {error}")),
         };
     }
     let legacy = |observation: &CheckResultObservationProjection| {
@@ -95,30 +95,30 @@ pub(super) async fn read_project_check_observation(
     };
     let Some(uuid) = uuid else {
         return match get_check_result_observation_by_handle(db, &project_id, handle) {
-            Ok(Some(observation)) => legacy(&observation),
-            Ok(None) => "Check observation not found".to_string(),
-            Err(error) => format!("Unable to read check observation: {error}"),
+            Ok(Some(observation)) => Ok(legacy(&observation)),
+            Ok(None) => Err("Check observation not found".to_string()),
+            Err(error) => Err(format!("Unable to read check observation: {error}")),
         };
     };
     // A UUID is either a raw observation row id or a check request id; only a
     // lookup tells which, and an address naming neither is simply not found.
     match get_check_result_observation_by_id(db, &project_id, &uuid) {
-        Ok(Some(observation)) => return legacy(&observation),
+        Ok(Some(observation)) => return Ok(legacy(&observation)),
         Ok(None) => {}
-        Err(error) => return format!("Unable to read check observation: {error}"),
+        Err(error) => return Err(format!("Unable to read check observation: {error}")),
     }
     let request_db = match requests::request_db(orch, &project_id).await {
         Ok(db) => db,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     match requests::load_request(&request_db, &project_id, &uuid).await {
-        Ok(Some(row)) => format!(
+        Ok(Some(row)) => Err(format!(
             "This is check request {}, not a ledger row. Read it at {}",
             row.number,
             row.uri(project)
-        ),
-        Ok(None) => "Check observation not found".to_string(),
-        Err(error) => error,
+        )),
+        Ok(None) => Err("Check observation not found".to_string()),
+        Err(error) => Err(error),
     }
 }
 
@@ -127,15 +127,15 @@ async fn missing_numbered_observation(
     project: &str,
     project_id: &str,
     number: u64,
-) -> String {
+) -> Result<String, String> {
     use cairn_db::storage::address_numbers::{allocated_max, Numbered};
     match allocated_max(db, Numbered::CheckObservation, project_id).await {
-        Ok(max) if number <= max => format!(
+        Ok(max) if number <= max => Err(format!(
             "Check observation {} was evicted by retention (windows: main 365d, review/manual 90d, write/other 30d).",
             cairn_uri::build_project_check_observation_uri(project, number)
-        ),
-        Ok(_) => "Check observation not found".to_string(),
-        Err(error) => format!("Unable to read check observation: {error}"),
+        )),
+        Ok(_) => Err("Check observation not found".to_string()),
+        Err(error) => Err(format!("Unable to read check observation: {error}")),
     }
 }
 
@@ -452,10 +452,10 @@ pub(super) async fn read_project_check_results(
     revision: &str,
     params: &[QueryParam],
     limits: ReadLimits,
-) -> String {
+) -> Result<String, String> {
     read_project_check_results_page(orch, request, project, revision, params, limits)
         .await
-        .map_or_else(|error| error, |page| page.body)
+        .map(|page| page.body)
 }
 
 /// [`read_project_check_results`] as a page the read view continues in tests.
@@ -1405,23 +1405,33 @@ mod tests {
     #[tokio::test]
     async fn an_observation_opens_by_its_number_and_other_shapes_are_refused() {
         let (_root, orch) = request_fixture().await;
-        let page = read_project_check_observation(&orch, "proj", "1").await;
+        let page = read_project_check_observation(&orch, "proj", "1")
+            .await
+            .unwrap_err();
         assert_eq!(page, "Check observation not found");
         seed_held_observation(&orch).await;
-        let page = read_project_check_observation(&orch, "proj", "1").await;
+        let page = read_project_check_observation(&orch, "proj", "1")
+            .await
+            .unwrap();
         assert!(page.starts_with("# Check results: rust-tests"), "{page}");
         // A legacy 24-hex handle keeps its shape, and one naming no row is
         // not found.
-        let page = read_project_check_observation(&orch, "proj", "0123456789abcdef01234567").await;
+        let page = read_project_check_observation(&orch, "proj", "0123456789abcdef01234567")
+            .await
+            .unwrap_err();
         assert_eq!(page, "Check observation not found");
-        let page = read_project_check_observation(&orch, "proj", "not-a-handle").await;
+        let page = read_project_check_observation(&orch, "proj", "not-a-handle")
+            .await
+            .unwrap_err();
         assert_eq!(
             page,
             "Invalid check observation address: expected its number"
         );
         // A 32-hex UUID spelling is neither shape: request ids are hyphenated.
         let simple = uuid::Uuid::new_v4().simple().to_string();
-        let page = read_project_check_observation(&orch, "proj", &simple).await;
+        let page = read_project_check_observation(&orch, "proj", &simple)
+            .await
+            .unwrap_err();
         assert_eq!(
             page,
             "Invalid check observation address: expected its number"
@@ -1452,7 +1462,9 @@ mod tests {
             2
         );
         for number in ["1", "2"] {
-            let page = read_project_check_observation(&orch, "proj", number).await;
+            let page = read_project_check_observation(&orch, "proj", number)
+                .await
+                .unwrap_err();
             assert!(
                 page.contains(&format!(
                     "cairn://p/proj/check-observations/{number} was evicted by retention"
@@ -1465,12 +1477,15 @@ mod tests {
         }
         for (project, number) in [("proj", "3"), ("other", "1")] {
             assert_eq!(
-                read_project_check_observation(&orch, project, number).await,
+                read_project_check_observation(&orch, project, number)
+                    .await
+                    .unwrap_err(),
                 "Check observation not found"
             );
         }
         assert!(read_project_check_observation(&orch, "proj", "0")
             .await
+            .unwrap_err()
             .starts_with("Invalid"));
     }
 
@@ -1550,7 +1565,9 @@ mod tests {
                 "Adjusted: `address` `cairn://p/proj/check-observations/{legacy}` → `cairn://p/proj/check-observations/1` (addressed by its number; the storage-id link still resolves to the same row).\n\n"
             )
         };
-        let numbered = read_project_check_observation(&orch, "proj", "1").await;
+        let numbered = read_project_check_observation(&orch, "proj", "1")
+            .await
+            .unwrap();
         assert!(
             numbered.starts_with("# Check results: rust-tests"),
             "{numbered}"
@@ -1559,7 +1576,9 @@ mod tests {
             numbered.contains("(cairn://p/proj/check-observations/1)"),
             "{numbered}"
         );
-        let page = read_project_check_observation(&orch, "proj", HELD_OBSERVATION).await;
+        let page = read_project_check_observation(&orch, "proj", HELD_OBSERVATION)
+            .await
+            .unwrap();
         assert_eq!(
             page.strip_prefix(&adjusted(HELD_OBSERVATION)),
             Some(numbered.as_str()),
@@ -1567,7 +1586,9 @@ mod tests {
         );
         assert!(!page.contains("check-requests"), "{page}");
         // The row is the same one its legacy handle names.
-        let by_handle = read_project_check_observation(&orch, "proj", HELD_HANDLE).await;
+        let by_handle = read_project_check_observation(&orch, "proj", HELD_HANDLE)
+            .await
+            .unwrap();
         assert_eq!(
             by_handle.strip_prefix(&adjusted(HELD_HANDLE)),
             Some(numbered.as_str()),
@@ -1575,21 +1596,29 @@ mod tests {
         );
         // Another project's row is not this project's.
         assert_eq!(
-            read_project_check_observation(&orch, "other", HELD_OBSERVATION).await,
+            read_project_check_observation(&orch, "other", HELD_OBSERVATION)
+                .await
+                .unwrap_err(),
             "Check observation not found"
         );
 
         // A check request id points at the request, which opens.
-        let page = read_project_check_observation(&orch, "proj", &request).await;
+        let page = read_project_check_observation(&orch, "proj", &request)
+            .await
+            .unwrap_err();
         assert!(page.contains("cairn://p/proj/check-requests/1"), "{page}");
         let opened =
-            super::super::check_requests::read_check_request(&orch, "proj", &request, false).await;
+            super::super::check_requests::read_check_request(&orch, "proj", &request, false)
+                .await
+                .unwrap();
         assert!(!opened.contains("is unknown"), "{opened}");
 
         // A UUID naming neither is not found, never a redirect to nothing.
         let unknown = uuid::Uuid::new_v4().to_string();
         assert_eq!(
-            read_project_check_observation(&orch, "proj", &unknown).await,
+            read_project_check_observation(&orch, "proj", &unknown)
+                .await
+                .unwrap_err(),
             "Check observation not found"
         );
     }
@@ -1617,7 +1646,9 @@ mod tests {
             .take_while(|c| c.is_ascii_digit())
             .collect();
         assert_eq!(number, "1", "{text}");
-        let page = read_project_check_observation(&orch, "proj", &number).await;
+        let page = read_project_check_observation(&orch, "proj", &number)
+            .await
+            .unwrap();
         assert!(page.starts_with("# Check results: rust-tests"), "{page}");
         assert!(
             !text.contains(&format!("held observation `{HELD_OBSERVATION}`")),

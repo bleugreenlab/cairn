@@ -26,7 +26,7 @@ async fn usage_count(conn: &cairn_db::storage::TrackedConnection, label_id: &str
     }
 }
 
-pub(super) async fn read_labels(db: &LocalDb) -> String {
+pub(super) async fn read_labels(db: &LocalDb) -> Result<String, String> {
     let labels = match read_resource(db, |conn| {
         Box::pin(async move {
             let labels = list_labels_conn(conn, DEFAULT_WORKSPACE_ID)
@@ -43,7 +43,7 @@ pub(super) async fn read_labels(db: &LocalDb) -> String {
     .await
     {
         Ok(labels) => labels,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
 
     let mut out = "# Labels — workspace\n\n".to_string();
@@ -61,10 +61,10 @@ pub(super) async fn read_labels(db: &LocalDb) -> String {
         }
         out.push('\n');
     }
-    out
+    Ok(out)
 }
 
-pub(super) async fn read_label(db: &LocalDb, label_id: &str) -> String {
+pub(super) async fn read_label(db: &LocalDb, label_id: &str) -> Result<String, String> {
     let requested = label_id.to_owned();
     let (label, count) = match read_resource(db, move |conn| {
         Box::pin(async move {
@@ -78,11 +78,11 @@ pub(super) async fn read_label(db: &LocalDb, label_id: &str) -> String {
     .await
     {
         Ok(found) => found,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     let mut out = format!("# Label `{}`\n\n", label.id);
     out.push_str(&format!("Name: {}\n", label.name));
     out.push_str(&format!("Color: `{}`\n", label.color));
     out.push_str(&format!("Issues: {}\n\n", count));
-    out
+    Ok(out)
 }

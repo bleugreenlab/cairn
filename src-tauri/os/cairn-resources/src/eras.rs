@@ -141,7 +141,7 @@ pub(crate) async fn render_node_eras(
     job_id: &str,
     limit: Option<usize>,
     offset: i64,
-) -> String {
+) -> Result<String, String> {
     match render_node_eras_page(db, node_id, collection_uri, chat_uri, job_id, limit, offset).await
     {
         Ok(page) => {
@@ -154,9 +154,9 @@ pub(crate) async fn render_node_eras(
                     "\n_Continue: {collection_uri}?offset={next_offset}&limit={limit}_\n"
                 ));
             }
-            out
+            Ok(out)
         }
-        Err(error) => error,
+        Err(error) => Err(error),
     }
 }
 
@@ -213,15 +213,15 @@ pub(crate) async fn render_node_era(
     chat_uri: &str,
     job_id: &str,
     era_seq: i32,
-) -> String {
+) -> Result<String, String> {
     let era = match eras::get_era(db, job_id, era_seq).await {
         Ok(Some(era)) => era,
-        Ok(None) => return format!("Era not found at {node_id}/eras/{era_seq}"),
-        Err(error) => return format!("Error loading era: {error}"),
+        Ok(None) => return Err(format!("Era not found at {node_id}/eras/{era_seq}")),
+        Err(error) => return Err(format!("Error loading era: {error}")),
     };
     let children = match eras::era_children(db, job_id, era_seq).await {
         Ok(children) => children,
-        Err(error) => return format!("Error loading era children: {error}"),
+        Err(error) => return Err(format!("Error loading era children: {error}")),
     };
 
     let mut out = format!(
@@ -243,7 +243,7 @@ pub(crate) async fn render_node_era(
     if let Some(model) = &era.summary_model {
         out.push_str(&format!("- summarized by: {model}\n"));
     }
-    out
+    Ok(out)
 }
 
 pub(crate) async fn read_node_eras_collection(
@@ -254,16 +254,16 @@ pub(crate) async fn read_node_eras_collection(
     node_id: &str,
     params: &[QueryParam],
     limits: ReadLimits,
-) -> String {
+) -> Result<String, String> {
     let (limit, offset) = match parse_query(params, limits) {
         Ok(pair) => pair,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     let db = orch.db.for_project(project).await;
     let (job_id, chat_uri) = match resolve_eras_owner(&db, project, number, exec_seq, node_id).await
     {
         Ok(owner) => owner,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     let collection_uri = build_node_eras_uri(project, number, exec_seq, node_id);
     render_node_eras(
@@ -328,7 +328,7 @@ pub(crate) async fn read_node_era(
     exec_seq: i32,
     node_id: &str,
     era_seq: i32,
-) -> String {
+) -> Result<String, String> {
     let db = orch.db.for_project(project).await;
     let job_id = match cairn_core::internal::resource_support::node_owner::resolve_node_or_task_job_id_for_read(
         &db, project, number, exec_seq, node_id, None,
@@ -336,11 +336,11 @@ pub(crate) async fn read_node_era(
     .await
     {
         Ok(job_id) => job_id,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     let chat_uri = match resolve_chat_uri(&db, node_id, &job_id).await {
         Ok(chat_uri) => chat_uri,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     let member_uri = build_node_era_uri(project, number, exec_seq, node_id, era_seq);
     render_node_era(&db, node_id, &member_uri, &chat_uri, &job_id, era_seq).await

@@ -37,7 +37,7 @@ pub(crate) async fn read_pack_item(
     pack_id: &str,
     kind: LibraryKind,
     name: &str,
-) -> String {
+) -> Result<String, String> {
     let (project_key, project_path) = match current_run_project(orch, request).await {
         Some((key, path)) => (Some(key), path),
         None => (None, None),
@@ -86,16 +86,16 @@ struct PackItemRead<'a> {
 
 type Diagnose<'a> = dyn Fn(&FileRecipe) -> Vec<DecisionDiagnostic> + 'a;
 
-fn render_pack_item(read: &PackItemRead, diagnose: &Diagnose) -> String {
+fn render_pack_item(read: &PackItemRead, diagnose: &Diagnose) -> Result<String, String> {
     let Some(entry) = read.catalog.find(read.pack_id) else {
-        return pack_not_found(read.catalog, read.pack_id);
+        return Err(pack_not_found(read.catalog, read.pack_id));
     };
     let installed = read.roots.pack(read.pack_id).is_some();
     let pinned_roots = if installed {
         read.roots.clone()
     } else {
         let Some(root) = &read.shipped_root else {
-            return not_on_this_machine(entry, read);
+            return Err(not_on_this_machine(entry, read));
         };
         let mut roots = read.roots.clone();
         roots.packs.push(PackLayer {
@@ -114,7 +114,7 @@ fn render_pack_item(read: &PackItemRead, diagnose: &Diagnose) -> String {
             installed,
             config_agents::resolve_agent(&pinned_roots, &address),
             || config_agents::resolve_agent(bare, name),
-            |resolved, _| super::agents::render_agent(resolved),
+            |resolved, _| Ok(super::agents::render_agent(resolved)),
         ),
         LibraryKind::Recipe => compose(
             read,
@@ -123,12 +123,12 @@ fn render_pack_item(read: &PackItemRead, diagnose: &Diagnose) -> String {
             config_recipes::resolve_recipe(&pinned_roots, &address),
             || config_recipes::resolve_recipe(bare, name),
             |resolved, _| match std::fs::read_to_string(&resolved.item.file_path) {
-                Ok(source) => super::recipes::render_recipe_full_source(
+                Ok(source) => Ok(super::recipes::render_recipe_full_source(
                     resolved,
                     &source,
                     &diagnose(&resolved.item),
-                ),
-                Err(error) => format!("Error reading recipe source: {error}"),
+                )),
+                Err(error) => Err(format!("Error reading recipe source: {error}")),
             },
         ),
         LibraryKind::Skill => compose(
@@ -140,10 +140,10 @@ fn render_pack_item(read: &PackItemRead, diagnose: &Diagnose) -> String {
             // In force, this version is what `cairn://skills/<id>` reads, so
             // it renders exactly as that address does, package links included.
             |resolved, in_force| {
-                render_skill(
+                Ok(render_skill(
                     &resolved.item,
                     in_force.then_some(&SkillScopeUri::Contextual),
-                )
+                ))
             },
         ),
         LibraryKind::Response => compose(
@@ -205,20 +205,20 @@ fn compose<T>(
     installed: bool,
     pinned: Result<Resolved<T>, ResolveError>,
     bare: impl FnOnce() -> Result<Resolved<T>, ResolveError>,
-    render: impl FnOnce(&Resolved<T>, bool) -> String,
-) -> String {
+    render: impl FnOnce(&Resolved<T>, bool) -> Result<String, String>,
+) -> Result<String, String> {
     let resolved = match pinned {
         Ok(resolved) => resolved,
-        Err(ResolveError::NotFound { .. }) => return item_not_found(entry, read),
+        Err(ResolveError::NotFound { .. }) => return Err(item_not_found(entry, read)),
         Err(error @ ResolveError::Removed { .. }) => {
-            return format!("{error}\n\n{}", item_list(entry))
+            return Err(format!("{error}\n\n{}", item_list(entry)))
         }
-        Err(error) => return format!("{error}\n"),
+        Err(error) => return Err(format!("{error}\n")),
     };
     let bare = bare().map(|resolved| resolved.origin);
     let in_force = installed && matches!(&bare, Ok(Origin::Pack { id }) if id == read.pack_id);
     let line = resolution_line(read, installed, &bare);
-    insert_after_heading(&render(&resolved, in_force), &line)
+    Ok(insert_after_heading(&render(&resolved, in_force)?, &line))
 }
 
 fn resolution_line(
@@ -276,17 +276,22 @@ fn render_source<T>(
     title: &str,
     resolved: &Resolved<T>,
     path: &Path,
-) -> String {
+) -> Result<String, String> {
     let source = match std::fs::read_to_string(path) {
         Ok(source) => source,
-        Err(error) => return format!("Error reading {kind} source at {}: {error}", path.display()),
+        Err(error) => {
+            return Err(format!(
+                "Error reading {kind} source at {}: {error}",
+                path.display()
+            ))
+        }
     };
-    format!(
+    Ok(format!(
         "# {} `{id}` — {title}\n\n{}\n## source\n\n{}\n",
         capitalized(kind.as_str()),
         origin_lines(kind, id, &resolved.origin, &resolved.shadows),
         source.trim_end()
-    )
+    ))
 }
 
 fn capitalized(word: &str) -> String {

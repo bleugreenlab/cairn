@@ -4608,7 +4608,9 @@ mod tests {
                 "a missing output waits on its agent, not the operator: {entries:#?}"
             );
         }
-        let summary = crate::node::read_node(&orch, "prj", 24, 1, "planner", false).await;
+        let summary = crate::node::read_node(&orch, "prj", 24, 1, "planner", false)
+            .await
+            .unwrap();
         assert!(summary.starts_with("# planner [◼]\n"), "{summary}");
         assert!(
             summary.contains("Blocked: its turn ended without `plan` "),

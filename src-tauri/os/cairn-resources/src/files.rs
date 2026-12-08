@@ -104,25 +104,30 @@ type IssueFileChangeRow = (
     Option<String>,
     String,
 );
-async fn issue_has_jobs(conn: &cairn_db::storage::TrackedConnection, issue_id: &str) -> bool {
-    match conn
+async fn issue_has_jobs(
+    conn: &cairn_db::storage::TrackedConnection,
+    issue_id: &str,
+) -> Result<bool, String> {
+    let mut rows = conn
         .query(
             "SELECT id FROM jobs WHERE issue_id = ?1 LIMIT 1",
             (issue_id,),
         )
         .await
-    {
-        Ok(mut rows) => matches!(rows.next().await, Ok(Some(_))),
-        Err(_) => false,
-    }
+        .map_err(|error| format!("Failed to load issue jobs: {error}"))?;
+    Ok(rows
+        .next()
+        .await
+        .map_err(|error| format!("Failed to load issue jobs: {error}"))?
+        .is_some())
 }
 
 async fn load_issue_file_changes_with_agents(
     conn: &cairn_db::storage::TrackedConnection,
     issue_id: &str,
-) -> Vec<IssueFileChangeRow> {
+) -> Result<Vec<IssueFileChangeRow>, String> {
     let mut results = Vec::new();
-    if let Ok(mut rows) = conn
+    let mut rows = conn
         .query(
             "
             SELECT fc.file_path, fc.status, fc.additions, fc.deletions,
@@ -135,8 +140,13 @@ async fn load_issue_file_changes_with_agents(
             (issue_id,),
         )
         .await
+        .map_err(|error| format!("Failed to load issue file changes: {error}"))?;
     {
-        while let Ok(Some(row)) = rows.next().await {
+        while let Some(row) = rows
+            .next()
+            .await
+            .map_err(|error| format!("Failed to load issue file changes: {error}"))?
+        {
             let (
                 Ok(file_path),
                 Ok(status),
@@ -165,15 +175,15 @@ async fn load_issue_file_changes_with_agents(
             ));
         }
     }
-    results
+    Ok(results)
 }
 
 async fn load_issue_file_changes(
     conn: &cairn_db::storage::TrackedConnection,
     issue_id: &str,
-) -> Vec<FileChangeRow> {
+) -> Result<Vec<FileChangeRow>, String> {
     let mut results = Vec::new();
-    if let Ok(mut rows) = conn
+    let mut rows = conn
         .query(
             "
             SELECT fc.file_path, fc.status, fc.additions, fc.deletions, fc.previous_path
@@ -185,8 +195,13 @@ async fn load_issue_file_changes(
             (issue_id,),
         )
         .await
+        .map_err(|error| format!("Failed to load issue file changes: {error}"))?;
     {
-        while let Ok(Some(row)) = rows.next().await {
+        while let Some(row) = rows
+            .next()
+            .await
+            .map_err(|error| format!("Failed to load issue file changes: {error}"))?
+        {
             let (Ok(file_path), Ok(status), Ok(additions), Ok(deletions), Ok(previous_path)) = (
                 row.text(0),
                 row.text(1),
@@ -205,7 +220,7 @@ async fn load_issue_file_changes(
             ));
         }
     }
-    results
+    Ok(results)
 }
 
 pub(super) async fn load_job_file_changes(
@@ -329,31 +344,40 @@ pub(super) fn push_file_change_table(output: &mut String, rows: &[FileChangeRow]
 }
 
 /// Read all file changes for an issue (aggregated across all jobs)
-pub(super) async fn read_issue_changed(db: &LocalDb, project_key: &str, number: i32) -> String {
+pub(super) async fn read_issue_changed(
+    db: &LocalDb,
+    project_key: &str,
+    number: i32,
+) -> Result<String, String> {
     let key = project_key.to_owned();
     let results = match read_resource(db, move |conn| {
         Box::pin(async move {
             let (_, issue_id) = resolve_issue_id(conn, &key, number).await?;
-            if !issue_has_jobs(conn, &issue_id).await {
+            if !issue_has_jobs(conn, &issue_id).await? {
                 return Ok(None);
             }
             Ok(Some(
-                load_issue_file_changes_with_agents(conn, &issue_id).await,
+                load_issue_file_changes_with_agents(conn, &issue_id).await?,
             ))
         })
     })
     .await
     {
         Ok(Some(results)) => results,
-        Ok(None) => return format!("No jobs found for issue {}/{}", project_key, number),
-        Err(error) => return error,
+        Ok(None) => {
+            return Ok(format!(
+                "No jobs found for issue {}/{}",
+                project_key, number
+            ))
+        }
+        Err(error) => return Err(error),
     };
 
     if results.is_empty() {
-        return format!(
+        return Ok(format!(
             "No file changes recorded for issue {}/{}",
             project_key, number
-        );
+        ));
     }
 
     let mut output = format!("# Files Changed - {}/{}\n\n", project_key, number);
@@ -393,7 +417,7 @@ pub(super) async fn read_issue_changed(db: &LocalDb, project_key: &str, number: 
         flush_agent_rows(&mut output, agent_name, &mut current_agent_rows);
     }
 
-    output
+    Ok(output)
 }
 
 /// Read file changes for a specific node (job)
@@ -402,26 +426,31 @@ pub(super) async fn read_issue_changed_projection(
     project_key: &str,
     number: i32,
     params: &[QueryParam],
-) -> String {
+) -> Result<String, String> {
     let key = project_key.to_owned();
     let changes = match read_resource(db, move |conn| {
         Box::pin(async move {
             let (_, issue_id) = resolve_issue_id(conn, &key, number).await?;
-            if !issue_has_jobs(conn, &issue_id).await {
+            if !issue_has_jobs(conn, &issue_id).await? {
                 return Ok(None);
             }
-            Ok(Some(load_issue_file_changes(conn, &issue_id).await))
+            Ok(Some(load_issue_file_changes(conn, &issue_id).await?))
         })
     })
     .await
     {
         Ok(Some(changes)) => changes,
-        Ok(None) => return format!("No jobs found for issue {}/{}", project_key, number),
-        Err(error) => return error,
+        Ok(None) => {
+            return Ok(format!(
+                "No jobs found for issue {}/{}",
+                project_key, number
+            ))
+        }
+        Err(error) => return Err(error),
     };
     let entries = file_projection_entries(changes);
 
-    parse_file_projection_lines(params, entries, "issue files").unwrap_or_else(|error| error)
+    parse_file_projection_lines(params, entries, "issue files")
 }
 
 #[cfg(test)]

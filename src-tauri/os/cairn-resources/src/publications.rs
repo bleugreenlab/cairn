@@ -145,14 +145,16 @@ pub(super) async fn read_collection(
     project: &str,
     params: &[QueryParam],
     limits: ReadLimits,
-) -> String {
-    match list_page(orch, project, params, limits).await {
-        Ok(page) => page.body,
-        Err(error) => format!(
-            "Unable to read {}: {error}",
-            build_project_publish_uri(project)
-        ),
-    }
+) -> Result<String, String> {
+    list_page(orch, project, params, limits)
+        .await
+        .map(|page| page.body)
+        .map_err(|error| {
+            format!(
+                "Unable to read {}: {error}",
+                build_project_publish_uri(project)
+            )
+        })
 }
 
 fn asset_cell(leg: &PublicationLeg) -> String {
@@ -241,27 +243,27 @@ pub(super) async fn read_publication(
     project: &str,
     id: &str,
     params: &[QueryParam],
-) -> String {
+) -> Result<String, String> {
     if let Some(param) = params.first() {
-        return format!(
+        return Err(format!(
             "Query parameter `{}` is not supported on a publication",
             param.key
-        );
+        ));
     }
     let uri = build_project_publication_uri(project, id);
     let project_id = match project_id(orch, project).await {
         Ok(id) => id,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     match orch.db.local.get_publication(id).await {
         Ok(Some(row)) if row.project_id == project_id => {
             match orch.db.local.publication_legs(id).await {
-                Ok(legs) => render_publication(project, &row, &legs),
-                Err(error) => format!("Unable to read {uri}: {error}"),
+                Ok(legs) => Ok(render_publication(project, &row, &legs)),
+                Err(error) => Err(format!("Unable to read {uri}: {error}")),
             }
         }
-        Ok(_) => format!("No publication is recorded at {uri}."),
-        Err(error) => format!("Unable to read {uri}: {error}"),
+        Ok(_) => Err(format!("No publication is recorded at {uri}.")),
+        Err(error) => Err(format!("Unable to read {uri}: {error}")),
     }
 }
 
@@ -288,7 +290,7 @@ pub(super) async fn read_leg_log(
     leg: &str,
     params: &[QueryParam],
     limits: cairn_core::internal::resource_support::paging::ReadLimits,
-) -> String {
+) -> Result<String, String> {
     let mut since = 0usize;
     let mut limit = None;
     for param in params {
@@ -297,13 +299,15 @@ pub(super) async fn read_leg_log(
             ("since", Ok(value)) => since = value,
             ("limit", Ok(value)) if value > 0 => limit = Some(value),
             ("since" | "limit", _) => {
-                return format!(
+                return Err(format!(
                     "`{}` must be a positive integer, not `{}`",
                     param.key, param.value
-                )
+                ))
             }
             (other, _) => {
-                return format!("Query parameter `{other}` is not supported on a leg log")
+                return Err(format!(
+                    "Query parameter `{other}` is not supported on a leg log"
+                ))
             }
         }
     }
@@ -311,25 +315,27 @@ pub(super) async fn read_leg_log(
     let uri = build_project_publication_leg_log_uri(project, id, target, leg);
     let project_id = match project_id(orch, project).await {
         Ok(id) => id,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     match orch.db.local.get_publication(id).await {
         Ok(Some(row)) if row.project_id == project_id => {}
         Ok(_) => {
-            return format!(
+            return Err(format!(
                 "No publication is recorded at {}.",
                 build_project_publication_uri(project, id)
-            )
+            ))
         }
-        Err(error) => return format!("Unable to read {uri}: {error}"),
+        Err(error) => return Err(format!("Unable to read {uri}: {error}")),
     }
     let path = leg_log_path(&orch.config_dir, id, target, leg);
     let text = match tokio::fs::read_to_string(&path).await {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return format!("{uri} has no log yet: the leg has not been placed, or never ran.")
+            return Ok(format!(
+                "{uri} has no log yet: the leg has not been placed, or never ran."
+            ))
         }
-        Err(error) => return format!("Unable to read {uri}: {error}"),
+        Err(error) => return Err(format!("Unable to read {uri}: {error}")),
     };
     let (lines, more) = window(&text, since, limit);
     let mut out = format!("# {target} {leg} log of publication {id}\n\n```text\n");
@@ -342,7 +348,7 @@ pub(super) async fn read_leg_log(
         let next = lines.last().map_or(since, |(number, _)| *number);
         out.push_str(&format!("\ncontinue: {uri}?since={next}&limit={limit}\n"));
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]

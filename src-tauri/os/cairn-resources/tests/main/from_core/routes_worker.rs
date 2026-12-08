@@ -23,8 +23,9 @@ async fn an_unmatched_fact_still_has_a_readable_row_whose_ref_resolves() {
     assert_eq!(stored.route_state, route_state::UNMATCHED);
     assert_eq!(stored.record_id.as_deref(), Some("77"));
 
-    let list =
-        cairn_resources::testing::events::list(&orch, Some("cairn"), &[], ReadLimits::Paged).await;
+    let list = cairn_resources::testing::events::list(&orch, Some("cairn"), &[], ReadLimits::Paged)
+        .await
+        .unwrap();
     assert!(
         list.contains(&format!("[#{id}](cairn://p/cairn/events/{id})")),
         "{list}"
@@ -34,7 +35,9 @@ async fn an_unmatched_fact_still_has_a_readable_row_whose_ref_resolves() {
         list.contains("record: https://github.com/o/r/issues/1#issuecomment-77"),
         "{list}"
     );
-    let member = cairn_resources::testing::events::member(&orch, Some("cairn"), id, &[]).await;
+    let member = cairn_resources::testing::events::member(&orch, Some("cairn"), id, &[])
+        .await
+        .unwrap();
     assert!(member.contains("- GitHub comment id: 77"), "{member}");
     assert!(
         member.contains("- ref: https://github.com/o/r/issues/1#issuecomment-77"),
@@ -58,8 +61,9 @@ async fn a_matched_fact_joins_its_firing_to_its_row() {
         .find(|firing| firing.route_id == "to-issue")
         .expect("the route's firing joins the row");
     assert_eq!(firing.status, "fired");
-    let list =
-        cairn_resources::testing::events::list(&orch, Some("cairn"), &[], ReadLimits::Paged).await;
+    let list = cairn_resources::testing::events::list(&orch, Some("cairn"), &[], ReadLimits::Paged)
+        .await
+        .unwrap();
     assert!(
         list.contains(&format!(
             "[to-issue #{}](cairn://routes/to-issue/history/{})",
@@ -128,8 +132,9 @@ async fn a_file_changed_path_prefix_wakes_the_thread_only_under_its_prefix() {
         Some(1),
         "the wake reached the thread's session"
     );
-    let list =
-        cairn_resources::testing::events::list(&orch, Some("cairn"), &[], ReadLimits::Paged).await;
+    let list = cairn_resources::testing::events::list(&orch, Some("cairn"), &[], ReadLimits::Paged)
+        .await
+        .unwrap();
     assert!(list.contains("woke 1 thread: "), "{list}");
     assert!(list.contains("routes: unmatched"), "{list}");
     assert!(list.contains("by cairn://p/cairn/42/1/builder"), "{list}");
@@ -154,18 +159,22 @@ async fn a_project_less_fact_is_a_workspace_event_only() {
     .unwrap()
     .unwrap();
     drain_fact_log(&orch).await;
-    let workspace =
-        cairn_resources::testing::events::list(&orch, None, &[], ReadLimits::Paged).await;
+    let workspace = cairn_resources::testing::events::list(&orch, None, &[], ReadLimits::Paged)
+        .await
+        .unwrap();
     assert!(
         workspace.contains(&format!("[#{id}](cairn://routes/events/{id})")),
         "{workspace}"
     );
     let project =
-        cairn_resources::testing::events::list(&orch, Some("cairn"), &[], ReadLimits::Paged).await;
+        cairn_resources::testing::events::list(&orch, Some("cairn"), &[], ReadLimits::Paged)
+            .await
+            .unwrap();
     assert!(project.contains("No events match."), "{project}");
     assert!(
         cairn_resources::testing::events::member(&orch, Some("cairn"), id, &[])
             .await
+            .unwrap_err()
             .starts_with("Event not found"),
         "a project view never shows another scope's row"
     );
@@ -430,7 +439,8 @@ mod coalescing {
 
         let list =
             cairn_resources::testing::events::list(&orch, Some("cairn"), &[], ReadLimits::Paged)
-                .await;
+                .await
+                .unwrap();
         assert!(
             list.contains("woke 0 threads, 1 pending: ")
                 && list.contains("(coalesced, pending: 20 rows so far)"),
@@ -485,15 +495,17 @@ mod coalescing {
 
         let list =
             cairn_resources::testing::events::list(&orch, Some("cairn"), &[], ReadLimits::Paged)
-                .await;
+                .await
+                .unwrap();
         assert_eq!(
             list.matches("(coalesced, 20 rows)").count(),
             20,
             "every coalesced row shows the delivered batch: {list}"
         );
         assert!(list.contains("woke 1 thread: "), "{list}");
-        let member =
-            cairn_resources::testing::events::member(&orch, Some("cairn"), ids[7], &[]).await;
+        let member = cairn_resources::testing::events::member(&orch, Some("cairn"), ids[7], &[])
+            .await
+            .unwrap();
         assert!(
             member.contains(&format!(
                 "coalesced into wake #1 (20 rows, ids {first}\u{2013}{last}): delivered"
@@ -511,7 +523,8 @@ mod coalescing {
             ]),
             ReadLimits::Paged,
         )
-        .await;
+        .await
+        .unwrap();
         let listed: Vec<i64> = ids
             .iter()
             .copied()
@@ -542,7 +555,8 @@ mod coalescing {
         );
         let list =
             cairn_resources::testing::events::list(&orch, Some("cairn"), &[], ReadLimits::Paged)
-                .await;
+                .await
+                .unwrap();
         assert!(list.contains("woke 1 thread: "), "{list}");
         assert!(!list.contains("coalesced, 1 row"), "{list}");
     }

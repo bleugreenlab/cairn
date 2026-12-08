@@ -237,11 +237,14 @@ fn wait_label(reason: &str) -> Option<&'static str> {
     }
 }
 
-pub(super) async fn read_project_queue(orch: &Orchestrator, _project: &str) -> String {
-    match view(orch).await {
-        Ok(view) => render(&view),
-        Err(error) => format!("# Queue\n\nCould not read the queue: {error}"),
-    }
+pub(super) async fn read_project_queue(
+    orch: &Orchestrator,
+    _project: &str,
+) -> Result<String, String> {
+    view(orch)
+        .await
+        .map(|view| render(&view))
+        .map_err(|error| format!("Could not read the queue: {error}"))
 }
 
 type QueueGroup = (&'static str, fn(&QueueItem) -> bool);

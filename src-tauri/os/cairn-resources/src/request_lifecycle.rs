@@ -128,14 +128,19 @@ pub(crate) async fn parked_section(orch: &Orchestrator, executor_id: &str) -> Op
 }
 
 /// Read one request's lifecycle as Markdown or (`json`) as one JSON object.
-pub async fn read_request(orch: &Orchestrator, project: &str, id: &str, json: bool) -> String {
+pub async fn read_request(
+    orch: &Orchestrator,
+    project: &str,
+    id: &str,
+    json: bool,
+) -> Result<String, String> {
     let db = orch.db.for_project(project).await;
     let project_id =
         match cairn_core::internal::mcp::handlers::run_context::project_id_by_key(&db, project)
             .await
         {
             Ok(project_id) => project_id,
-            Err(error) => return error,
+            Err(error) => return Err(error),
         };
     let local = &orch.db.local;
     let checks_db =
@@ -144,19 +149,19 @@ pub async fn read_request(orch: &Orchestrator, project: &str, id: &str, json: bo
             .ok();
     let resolution = match resolve(&db, local, checks_db.as_deref(), &project_id, id).await {
         Ok(resolution) => resolution,
-        Err(error) => return format!("Unable to resolve `{id}`: {error}"),
+        Err(error) => return Err(format!("Unable to resolve `{id}`: {error}")),
     };
     let requests = resolution.request_ids();
-    match requests.as_slice() {
+    Ok(match requests.as_slice() {
         [] => match &resolution.check_request {
             Some(check) => check_request_only(project, check, json),
-            None => unknown(id, json),
+            None => return Err(unknown(id, json)),
         },
         [request_id] => {
             let wait_hint = resolution.waits.get(request_id).map(String::as_str);
             let facts = match gather(&db, local, request_id, wait_hint).await {
                 Ok(facts) => facts,
-                Err(error) => return format!("Unable to read request {request_id}: {error}"),
+                Err(error) => return Err(format!("Unable to read request {request_id}: {error}")),
             };
             let context = Context::live(orch, &db, request_id, &facts).await;
             let lifecycle = build(
@@ -168,7 +173,7 @@ pub async fn read_request(orch: &Orchestrator, project: &str, id: &str, json: bo
                 &context,
             );
             if json {
-                serde_json::to_string_pretty(&lifecycle).unwrap_or_else(|error| error.to_string())
+                serde_json::to_string_pretty(&lifecycle).map_err(|error| error.to_string())?
             } else {
                 render(&lifecycle)
             }
@@ -176,12 +181,14 @@ pub async fn read_request(orch: &Orchestrator, project: &str, id: &str, json: bo
         many => {
             let rows = match summaries(&db, many).await {
                 Ok(rows) => rows,
-                Err(error) => return format!("Unable to list the requests `{id}` names: {error}"),
+                Err(error) => {
+                    return Err(format!("Unable to list the requests `{id}` names: {error}"))
+                }
             };
             let run = run_row(&db, id).await.ok().flatten();
             disambiguation(project, id, &resolution, &rows, run.as_ref(), json)
         }
-    }
+    })
 }
 
 // --- Resolution -----------------------------------------------------------

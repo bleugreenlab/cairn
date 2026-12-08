@@ -142,7 +142,7 @@ async fn failure_of(orch: &Orchestrator, uri: &str) -> (String, String) {
 #[tokio::test]
 async fn a_failed_read_is_its_error_whole_under_any_projection_with_its_affordances() {
     let orch = seeded_orch().await;
-    seed_project(&orch).await;
+    seed_home_run(&orch).await;
 
     let failing = [
         ("vcs", "cairn://p/rb/vcs/diff?commit=nope"),
@@ -153,6 +153,36 @@ async fn a_failed_read_is_its_error_whole_under_any_projection_with_its_affordan
         ("message", "cairn://p/rb/messages/999"),
         ("inference", "cairn://inference/profiles/no-such-profile"),
         ("usage", "cairn://models/usage?view=bogus"),
+        ("node sub-resource", "cairn://p/rb/99/1/builder/chat"),
+        ("routes", "cairn://routes/no-such-route"),
+        ("responses", "cairn://responses/no-such-response"),
+        ("services", "cairn://p/no-such-project/services"),
+        ("symbols", "cairn://p/no-such-project/symbols/NoSuchSymbol"),
+        ("events", "cairn://p/rb/events/999"),
+        ("eras", "cairn://p/rb/1/1/builder/eras/999"),
+        ("check requests", "cairn://p/rb/check-requests/999"),
+        ("check results", "cairn://p/rb/check-results/main"),
+        (
+            "check observations",
+            "cairn://p/rb/check-observations/invalid",
+        ),
+        ("rebase", "cairn://p/rb/99/1/builder/rebase"),
+        ("skills", "cairn://skills/no-such-skill"),
+        ("pages", "cairn://p/rb/1/1/builder/pages/missing"),
+        ("external MCP", "cairn://mcp/no-such-server"),
+        ("grants", "cairn://grants/no-such-grant"),
+        ("operator requests", "cairn://requests/999"),
+        ("rebuilds", "cairn://rebuilds/no-such-rebuild"),
+        ("channels", "cairn://channels"),
+        ("operator", "cairn://operator"),
+        ("camps", "cairn://p/rb/camps/no-such-camp"),
+        ("headlines", "cairn://p/no-such-project/headlines"),
+        ("packs", "cairn://packs/no-such-pack"),
+        (
+            "client inbox",
+            "cairn://models/clients/no-such-client/messages",
+        ),
+        ("notices", "cairn://p/no-such-project/notices"),
     ];
     for (family, uri) in failing {
         let (error, affordance) = failure_of(&orch, uri).await;

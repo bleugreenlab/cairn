@@ -28,8 +28,8 @@ fn json(uri: &str, params: &[QueryParam]) -> Result<bool, String> {
     }
 }
 
-fn data<T: serde::Serialize>(value: &T) -> String {
-    serde_json::to_string_pretty(value).unwrap_or_else(|error| format!("{{\"error\":\"{error}\"}}"))
+fn data<T: serde::Serialize>(value: &T) -> Result<String, String> {
+    serde_json::to_string_pretty(value).map_err(|error| error.to_string())
 }
 
 /// A stage in a few words.
@@ -108,18 +108,21 @@ fn section(out: &mut String, view: &RunView) {
 }
 
 /// `cairn://inference/runs`.
-pub(crate) async fn render_runs(orch: &Orchestrator, params: &[QueryParam]) -> String {
+pub(crate) async fn render_runs(
+    orch: &Orchestrator,
+    params: &[QueryParam],
+) -> Result<String, String> {
     const URI: &str = "cairn://inference/runs";
     if let Some(error) = reject(URI, params) {
-        return error;
+        return Err(error);
     }
     let as_data = match json(URI, params) {
         Ok(as_data) => as_data,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     let views = match run::views(orch).await {
         Ok(views) => views,
-        Err(error) => return format!("the runs could not be read: {error}"),
+        Err(error) => return Err(format!("the runs could not be read: {error}")),
     };
     if as_data {
         return data(&views);
@@ -133,32 +136,40 @@ pub(crate) async fn render_runs(orch: &Orchestrator, params: &[QueryParam]) -> S
     for view in &views {
         section(&mut out, view);
     }
-    out
+    Ok(out)
 }
 
 /// `cairn://inference/runs/<id>`.
-pub(crate) async fn render_run(orch: &Orchestrator, id: i64, params: &[QueryParam]) -> String {
+pub(crate) async fn render_run(
+    orch: &Orchestrator,
+    id: i64,
+    params: &[QueryParam],
+) -> Result<String, String> {
     let uri = format!("cairn://inference/runs/{id}");
     if let Some(error) = reject(&uri, params) {
-        return error;
+        return Err(error);
     }
     let as_data = match json(&uri, params) {
         Ok(as_data) => as_data,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     let row = match run::get_run(&orch.db.local, id).await {
         Ok(Some(row)) => row,
-        Ok(None) => return format!("there is no run {id}; cairn://inference/runs lists them"),
-        Err(error) => return error,
+        Ok(None) => {
+            return Err(format!(
+                "there is no run {id}; cairn://inference/runs lists them"
+            ))
+        }
+        Err(error) => return Err(error),
     };
     let view = match run::view(orch, row).await {
         Ok(view) => view,
-        Err(error) => return format!("run {id} could not be read: {error}"),
+        Err(error) => return Err(format!("run {id} could not be read: {error}")),
     };
     if as_data {
         return data(&view);
     }
     let mut out = String::from("# Inference run\n\n");
     section(&mut out, &view);
-    out
+    Ok(out)
 }

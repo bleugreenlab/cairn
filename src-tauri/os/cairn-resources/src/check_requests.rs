@@ -17,29 +17,38 @@ pub(super) async fn read_check_request(
     project: &str,
     id: &str,
     json: bool,
-) -> String {
+) -> Result<String, String> {
     let segment = id;
     let db = orch.db.for_project(project).await;
     let project_id = match project_id_by_key(&db, project).await {
         Ok(project_id) => project_id,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     let request_db = match requests::request_db(orch, &project_id).await {
         Ok(db) => db,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     let (row, legacy) =
         match requests::load_request_by_segment(&request_db, &project_id, segment).await {
             Ok(Some(found)) => found,
-            Ok(None) => return format!("Check request {segment} is unknown in this project"),
-            Err(error) => return error,
+            Ok(None) => {
+                return Err(format!(
+                    "Check request {segment} is unknown in this project"
+                ))
+            }
+            Err(error) => return Err(error),
         };
     let value = match requests::request_value(orch, request_db, project, &row).await {
         Ok(value) => value,
-        Err(error) => return format!("Unable to read check request {}: {error}", row.number),
+        Err(error) => {
+            return Err(format!(
+                "Unable to read check request {}: {error}",
+                row.number
+            ))
+        }
     };
     if json {
-        return value.to_string();
+        return Ok(value.to_string());
     }
     let body = render(project, &row, &value);
     if legacy {
@@ -48,12 +57,12 @@ pub(super) async fn read_check_request(
             id: segment.to_string(),
         }
         .to_uri();
-        format!(
+        Ok(format!(
             "{}\n\n{body}",
             cairn_db::storage::address_numbers::legacy_adjustment(&received, &row.uri(project))
-        )
+        ))
     } else {
-        body
+        Ok(body)
     }
 }
 
@@ -212,7 +221,7 @@ pub(super) async fn read_open_check_requests(
     exec_seq: i32,
     node_id: &str,
     task_name: Option<&str>,
-) -> String {
+) -> Result<String, String> {
     let db = orch.db.for_project(project).await;
     let job_id = match cairn_core::internal::resource_support::node_owner::resolve_node_or_task_job_id_for_read(
         &db, project, number, exec_seq, node_id, task_name,
@@ -220,10 +229,10 @@ pub(super) async fn read_open_check_requests(
     .await
     {
         Ok(job_id) => job_id,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     match requests::open_requests_of_requester(orch, &job_id).await {
-        Ok(rows) => render_open(
+        Ok(rows) => Ok(render_open(
             project,
             number,
             exec_seq,
@@ -231,8 +240,8 @@ pub(super) async fn read_open_check_requests(
             task_name,
             &rows,
             now_ms(),
-        ),
-        Err(error) => format!("Unable to read open check requests: {error}"),
+        )),
+        Err(error) => Err(format!("Unable to read open check requests: {error}")),
     }
 }
 

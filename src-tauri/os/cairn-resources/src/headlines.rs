@@ -78,17 +78,6 @@ pub(crate) async fn read_project_headlines(
     project: &str,
     params: &[QueryParam],
     limits: ReadLimits,
-) -> String {
-    match render_project_headlines(db, project, params, limits).await {
-        Ok(text) | Err(text) => text,
-    }
-}
-
-async fn render_project_headlines(
-    db: &LocalDb,
-    project: &str,
-    params: &[QueryParam],
-    limits: ReadLimits,
 ) -> Result<String, String> {
     let query = parse_params(project, params, limits)?;
     let project_id =

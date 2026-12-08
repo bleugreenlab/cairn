@@ -830,7 +830,8 @@ mod tests {
             &[],
             cairn_core::internal::resource_support::paging::ReadLimits::Paged,
         )
-        .await;
+        .await
+        .unwrap();
         #[allow(clippy::single_element_loop)]
         for expected in ["content: mine"] {
             assert!(body.contains(expected), "{expected}: {body}");
@@ -854,7 +855,9 @@ mod tests {
             ),
         )
         .await;
-        let body = crate::operator::render_message(&orch, &request(Some("r-live")), &plain).await;
+        let body = crate::operator::render_message(&orch, &request(Some("r-live")), &plain)
+            .await
+            .unwrap();
         assert!(body.contains("- content: FYI"), "{body}");
         assert!(entries(&orch).await.is_empty());
         assert_eq!(outbound_rows(&orch).await, 0);
@@ -1137,7 +1140,9 @@ mod tests {
     )
     .await;
         let uri = stored_uri(&orch, &id).await;
-        crate::operator::render_message(&orch, &request(Some("r-live")), &id).await;
+        crate::operator::render_message(&orch, &request(Some("r-live")), &id)
+            .await
+            .unwrap();
         assert_eq!(
             state_of(&orch, &id).await,
             State::Delivered,

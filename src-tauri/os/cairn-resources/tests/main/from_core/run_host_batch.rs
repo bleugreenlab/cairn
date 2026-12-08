@@ -55,7 +55,8 @@ async fn a_committing_batch_waiting_for_its_home_detaches_parked_naming_its_pred
         &control.request_id,
         false,
     )
-    .await;
+    .await
+    .unwrap();
     assert!(
         rendered.contains("detached and not yet started"),
         "{rendered}"

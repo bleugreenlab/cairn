@@ -1031,7 +1031,8 @@ mod non_blocking_question_tests {
         .unwrap();
         let waited: serde_json::Value = serde_json::from_str(
             &crate::node::wait_for_question(&orch, &db, "prj", 7, 1, "flow", None, "q-1", None)
-                .await,
+                .await
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(waited["state"], "answered");
@@ -1088,7 +1089,8 @@ mod non_blocking_question_tests {
         .unwrap();
         let waited: serde_json::Value = serde_json::from_str(
             &crate::node::wait_for_question(&orch, &db, "prj", 7, 1, "flow", None, "q-2", None)
-                .await,
+                .await
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(
@@ -1302,7 +1304,9 @@ mod non_blocking_question_tests {
             "a long context is stored and reported, not refused: {stored}"
         );
 
-        let single = crate::node::read_question(&db, "prj", 0, 0, "platform", None, "q-1").await;
+        let single = crate::node::read_question(&db, "prj", 0, 0, "platform", None, "q-1")
+            .await
+            .unwrap();
         for expected in [
             "Status: open · non-blocking",
             "URI: cairn://p/prj/platform/questions/q-1",
@@ -1496,7 +1500,8 @@ mod non_blocking_question_tests {
         .await;
         let waited: serde_json::Value = serde_json::from_str(
             &crate::node::wait_for_question(&orch, &db, "prj", 0, 0, "platform", None, "q-1", None)
-                .await,
+                .await
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(waited["state"], "handled");

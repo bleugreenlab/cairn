@@ -48,8 +48,8 @@ fn json(uri: &str, params: &[QueryParam]) -> Result<bool, String> {
     }
 }
 
-fn data<T: Serialize>(value: &T) -> String {
-    serde_json::to_string_pretty(value).unwrap_or_else(|error| format!("{{\"error\":\"{error}\"}}"))
+fn data<T: Serialize>(value: &T) -> Result<String, String> {
+    serde_json::to_string_pretty(value).map_err(|error| error.to_string())
 }
 
 fn required<'a>(uri: &str, params: &'a [QueryParam], key: &str) -> Result<&'a str, String> {
@@ -108,22 +108,22 @@ pub(crate) async fn render_model_files(
     orch: &Orchestrator,
     name: &str,
     params: &[QueryParam],
-) -> String {
+) -> Result<String, String> {
     let uri = format!("cairn://inference/models/{name}/files");
     if let Some(error) = reject(&uri, params, &["format"]) {
-        return error;
+        return Err(error);
     }
     let as_data = match json(&uri, params) {
         Ok(as_data) => as_data,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     let model = match registered(orch, name).await {
         Ok(model) => model,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     let (files, skipped) = match files_of(&model).await {
         Ok(read) => read,
-        Err(error) => return format!("{name}'s files could not be read: {error}"),
+        Err(error) => return Err(format!("{name}'s files could not be read: {error}")),
     };
     let holders = orch.fleet.attached_holdings();
     let present: BTreeMap<&str, Vec<BuildPresence>> = files
@@ -202,7 +202,7 @@ pub(crate) async fn render_model_files(
             skipped.join("; ")
         );
     }
-    out
+    Ok(out)
 }
 
 /// `cairn://inference/pools/<pool>/hardware`.
@@ -210,18 +210,18 @@ pub(crate) async fn render_pool_hardware(
     orch: &Orchestrator,
     pool: &str,
     params: &[QueryParam],
-) -> String {
+) -> Result<String, String> {
     let uri = format!("cairn://inference/pools/{pool}/hardware");
     if let Some(error) = reject(&uri, params, &["format", "generation"]) {
-        return error;
+        return Err(error);
     }
     let as_data = match json(&uri, params) {
         Ok(as_data) => as_data,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     let facts = match pool_facts(orch, pool, params).await {
         Ok(facts) => facts,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     if as_data {
         return data(&facts);
@@ -272,7 +272,7 @@ pub(crate) async fn render_pool_hardware(
             },
         );
     }
-    out
+    Ok(out)
 }
 
 async fn pool_facts(
@@ -293,14 +293,17 @@ async fn pool_facts(
 }
 
 /// `cairn://inference/fit?model=&pool=&source=`.
-pub(crate) async fn render_fit(orch: &Orchestrator, params: &[QueryParam]) -> String {
+pub(crate) async fn render_fit(
+    orch: &Orchestrator,
+    params: &[QueryParam],
+) -> Result<String, String> {
     const URI: &str = "cairn://inference/fit";
     if let Some(error) = reject(
         URI,
         params,
         &["model", "pool", "source", "generation", "format"],
     ) {
-        return error;
+        return Err(error);
     }
     let answer = async {
         let as_data = json(URI, params)?;
@@ -340,7 +343,7 @@ pub(crate) async fn render_fit(orch: &Orchestrator, params: &[QueryParam]) -> St
     .await;
     let (as_data, model, pool, fits, present) = match answer {
         Ok(answer) => answer,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     if as_data {
         return data(
@@ -357,7 +360,7 @@ pub(crate) async fn render_fit(orch: &Orchestrator, params: &[QueryParam]) -> St
             let _ = writeln!(out, "  - {}", held.sentence());
         }
     }
-    out
+    Ok(out)
 }
 
 fn fit_line(out: &mut String, fit: &FitAnswer) {
@@ -436,7 +439,11 @@ struct TemplatesScope {
     accelerator: AcceleratorFamily,
 }
 
-fn templates_page(scope: Option<&TemplatesScope>, listed: &[&Template], as_data: bool) -> String {
+fn templates_page(
+    scope: Option<&TemplatesScope>,
+    listed: &[&Template],
+    as_data: bool,
+) -> Result<String, String> {
     if as_data {
         return data(&listed);
     }
@@ -457,19 +464,22 @@ fn templates_page(scope: Option<&TemplatesScope>, listed: &[&Template], as_data:
     for template in listed {
         template_lines(&mut out, template);
     }
-    out
+    Ok(out)
 }
 
 /// `cairn://inference/templates`, every template or, with `?pool=`, those
 /// that serve the pool's accelerator and CPU.
-pub(crate) async fn render_templates(orch: &Orchestrator, params: &[QueryParam]) -> String {
+pub(crate) async fn render_templates(
+    orch: &Orchestrator,
+    params: &[QueryParam],
+) -> Result<String, String> {
     const URI: &str = "cairn://inference/templates";
     if let Some(error) = reject(URI, params, &["format", "pool", "generation"]) {
-        return error;
+        return Err(error);
     }
     let as_data = match json(URI, params) {
         Ok(as_data) => as_data,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     let pins = cairn_core::internal::orchestrator::inference_pins::current();
     let Some(pool) = find_query_value(params, "pool") else {
@@ -488,7 +498,7 @@ pub(crate) async fn render_templates(orch: &Orchestrator, params: &[QueryParam])
     .await;
     match scoped {
         Ok((scope, listed)) => templates_page(Some(&scope), &listed, as_data),
-        Err(error) => error,
+        Err(error) => Err(error),
     }
 }
 
@@ -498,14 +508,14 @@ pub(crate) async fn render_template(
     orch: &Orchestrator,
     id: &str,
     params: &[QueryParam],
-) -> String {
+) -> Result<String, String> {
     let uri = format!("cairn://inference/templates/{id}");
     if let Some(error) = reject(
         &uri,
         params,
         &["model", "pool", "source", "projector", "generation"],
     ) {
-        return error;
+        return Err(error);
     }
     if find_query_value(params, "model").is_none() {
         return match cairn_core::internal::orchestrator::inference_pins::current().template(id) {
@@ -513,9 +523,11 @@ pub(crate) async fn render_template(
                 let mut out = String::from("# Inference template\n\n");
                 template_lines(&mut out, template);
                 out.push_str("Add `?model=<name>&pool=<pool>&source=<repo>@<quant>` for a starting profile.\n");
-                out
+                Ok(out)
             }
-            None => format!("there is no template {id}; cairn://inference/templates lists them"),
+            None => Err(format!(
+                "there is no template {id}; cairn://inference/templates lists them"
+            )),
         };
     }
     let profile = async {
@@ -535,12 +547,12 @@ pub(crate) async fn render_template(
     .await;
     match profile {
         Ok(profile) => match serde_yaml::to_string(&profile) {
-            Ok(yaml) => format!(
+            Ok(yaml) => Ok(format!(
                 "# Starting profile from template {id}\n\nA starting point: keep it or change it, then write it as `generated.profile`. Its memory need is what the fit predicts; verification measures the real one.\n\n```yaml\n{yaml}```\n"
-            ),
-            Err(error) => format!("the starting profile did not serialize: {error}"),
+            )),
+            Err(error) => Err(format!("the starting profile did not serialize: {error}")),
         },
-        Err(error) => error,
+        Err(error) => Err(error),
     }
 }
 
@@ -611,18 +623,21 @@ fn generation_section(out: &mut String, view: &GenerationView) {
 }
 
 /// `cairn://inference/generations`.
-pub(crate) async fn render_generations(orch: &Orchestrator, params: &[QueryParam]) -> String {
+pub(crate) async fn render_generations(
+    orch: &Orchestrator,
+    params: &[QueryParam],
+) -> Result<String, String> {
     const URI: &str = "cairn://inference/generations";
     if let Some(error) = reject(URI, params, &["format"]) {
-        return error;
+        return Err(error);
     }
     let as_data = match json(URI, params) {
         Ok(as_data) => as_data,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     let views = match generate::generation_views(orch).await {
         Ok(views) => views,
-        Err(error) => return format!("the generations could not be read: {error}"),
+        Err(error) => return Err(format!("the generations could not be read: {error}")),
     };
     if as_data {
         return data(&views);
@@ -636,7 +651,7 @@ pub(crate) async fn render_generations(orch: &Orchestrator, params: &[QueryParam
     for view in &views {
         generation_section(&mut out, view);
     }
-    out
+    Ok(out)
 }
 
 /// `cairn://inference/generations/<id>`.
@@ -644,19 +659,19 @@ pub(crate) async fn render_generation(
     orch: &Orchestrator,
     id: &str,
     params: &[QueryParam],
-) -> String {
+) -> Result<String, String> {
     let uri = format!("cairn://inference/generations/{id}");
     if let Some(error) = reject(&uri, params, &["format"]) {
-        return error;
+        return Err(error);
     }
     let as_data = match json(&uri, params) {
         Ok(as_data) => as_data,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     let row = match generate::get_generation(&orch.db.local, id).await {
         Ok(Some(row)) => row,
-        Ok(None) => return format!("there is no generation {id}"),
-        Err(error) => return error,
+        Ok(None) => return Err(format!("there is no generation {id}")),
+        Err(error) => return Err(error),
     };
     let view = generate::generation_view(orch, row).await;
     if as_data {
@@ -664,5 +679,5 @@ pub(crate) async fn render_generation(
     }
     let mut out = String::from("# Inference profile generation\n\n");
     generation_section(&mut out, &view);
-    out
+    Ok(out)
 }

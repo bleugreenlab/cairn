@@ -1441,6 +1441,13 @@ extraInputs:
   # and its tests run that staging script to hold the two file sets equal.
   - packages/runtime-files.json
   - scripts/stage-workflow-runtime.ts
+  rust:cairn-resources:
+  # The reader failure guard inspects these sibling crate renderers.
+  - src-tauri/os/cairn-core/src/messages/client_inbox.rs
+  - src-tauri/os/cairn-core/src/resource_notices.rs
+  - src-tauri/os/cairn-core/src/mcp/handlers/mcp_resources.rs
+  - src-tauri/os/cairn-core/src/mcp/handlers/skills_resources.rs
+  - src-tauri/os/cairn-core/src/pages/render.rs
   rust:cairn-build-id:
   # build.rs compiles the identity's walk and hash from cairn-checkenv by #[path].
   - src-tauri/os/cairn-checkenv/src/source_identity.rs

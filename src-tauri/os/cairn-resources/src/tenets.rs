@@ -116,11 +116,10 @@ pub(crate) async fn read_collection(
     project_key: &str,
     params: &[QueryParam],
     limits: ReadLimits,
-) -> String {
-    match collection_page(db, project_key, params, limits).await {
-        Ok(page) => page.body,
-        Err(error) => error,
-    }
+) -> Result<String, String> {
+    collection_page(db, project_key, params, limits)
+        .await
+        .map(|page| page.body)
 }
 
 /// One page of `cairn://p/{project}/tenets`, counted, which the read view
@@ -228,11 +227,8 @@ pub async fn read_entity(
     project_key: &str,
     key: &str,
     params: &[QueryParam],
-) -> String {
-    match entity(db, project_key, key, params).await {
-        Ok(text) => text,
-        Err(error) => error,
-    }
+) -> Result<String, String> {
+    entity(db, project_key, key, params).await
 }
 
 async fn entity(
@@ -272,7 +268,7 @@ pub async fn read_judgement(
     project_key: &str,
     key: &str,
     params: &[QueryParam],
-) -> String {
+) -> Result<String, String> {
     let answer = async {
         if let Some(param) = params.iter().find(|param| param.key != "judgement") {
             return Err(format!(
@@ -312,7 +308,7 @@ pub async fn read_judgement(
                 .await?;
         serde_json::to_string_pretty(&answer).map_err(|error| error.to_string())
     };
-    answer.await.unwrap_or_else(|error: String| error)
+    answer.await
 }
 
 /// How a tenet's `supersedes` reads. The replacement is in effect only once

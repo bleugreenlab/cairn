@@ -43,14 +43,14 @@ pub(crate) async fn collection(
     o: &Orchestrator,
     r: &McpCallbackRequest,
     p: Option<&str>,
-) -> String {
+) -> Result<String, String> {
     let (k, path) = match scope(o, r, p).await {
         Ok(x) => x,
-        Err(e) => return e,
+        Err(e) => return Err(e),
     };
     let list = match cfg::list_responses(&LibraryRoots::at(&o.config_dir, path.as_deref())) {
         Ok(x) => x,
-        Err(e) => return e,
+        Err(e) => return Err(e),
     };
     let mut map = BTreeMap::new();
     let mut bad = vec![];
@@ -118,7 +118,7 @@ pub(crate) async fn collection(
     for (p, e) in bad {
         out.push_str(&format!("- invalid {} — {}\n", p.display(), e));
     }
-    out
+    Ok(out)
 }
 /// A response's allotment as one line.
 fn allotment_text(models: Option<&[cairn_config::allotment::AllotmentEntry]>) -> String {
@@ -140,15 +140,15 @@ pub(crate) async fn member(
     r: &McpCallbackRequest,
     id: &str,
     p: Option<&str>,
-) -> String {
+) -> Result<String, String> {
     let (k, path) = match scope(o, r, p).await {
         Ok(x) => x,
-        Err(e) => return e,
+        Err(e) => return Err(e),
     };
     let x = match cfg::get_response(&LibraryRoots::at(&o.config_dir, path.as_deref()), id) {
         Ok(Some(x)) if p.is_none() || x.is_project_scoped() => x,
-        Ok(_) => return format!("Response not found: {id}"),
-        Err(e) => return e,
+        Ok(_) => return Err(format!("Response not found: {id}")),
+        Err(e) => return Err(e),
     };
     let d = &x.definition;
     let h = if x.is_project_scoped() {
@@ -202,12 +202,16 @@ pub(crate) async fn member(
         }
         Err(e) => out.push_str(&e.to_string()),
     };
-    out
+    Ok(out)
 }
-pub(crate) async fn history(o: &Orchestrator, id: &str, project: Option<&str>) -> String {
+pub(crate) async fn history(
+    o: &Orchestrator,
+    id: &str,
+    project: Option<&str>,
+) -> Result<String, String> {
     let scope_key = match history_scope(o, project).await {
         Ok(value) => value,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     match cairn_db::storage::list_response_invocations(&o.db.local, &scope_key, id, 200).await {
         Ok(v) => {
@@ -225,15 +229,20 @@ pub(crate) async fn history(o: &Orchestrator, id: &str, project: Option<&str>) -
                 }
                 s.push('\n');
             }
-            s
+            Ok(s)
         }
-        Err(e) => e.to_string(),
+        Err(e) => Err(e.to_string()),
     }
 }
-pub(crate) async fn entry(o: &Orchestrator, id: &str, seq: i64, project: Option<&str>) -> String {
+pub(crate) async fn entry(
+    o: &Orchestrator,
+    id: &str,
+    seq: i64,
+    project: Option<&str>,
+) -> Result<String, String> {
     let scope_key = match history_scope(o, project).await {
         Ok(value) => value,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     match cairn_db::storage::get_response_invocation(&o.db.local, &scope_key, id, seq).await {
         Ok(Some(q)) => {
@@ -258,10 +267,10 @@ pub(crate) async fn entry(o: &Orchestrator, id: &str, seq: i64, project: Option<
                 q.rendered_prompt,
                 q.output_text.unwrap_or_default()
             ));
-            out
+            Ok(out)
         }
-        Ok(None) => format!("Response history entry not found: {id}/{seq}"),
-        Err(e) => e.to_string(),
+        Ok(None) => Err(format!("Response history entry not found: {id}/{seq}")),
+        Err(e) => Err(e.to_string()),
     }
 }
 
@@ -315,12 +324,16 @@ mod tests {
         .await
         .unwrap();
 
-        let rendered = entry(&orch, "builtin:workflow-condition", record.seq, None).await;
+        let rendered = entry(&orch, "builtin:workflow-condition", record.seq, None)
+            .await
+            .unwrap();
         assert!(
             rendered.contains(&format!("## error\n\n{error}")),
             "{rendered}"
         );
-        let listed = history(&orch, "builtin:workflow-condition", None).await;
+        let listed = history(&orch, "builtin:workflow-condition", None)
+            .await
+            .unwrap();
         assert!(
             listed.contains(&format!("· failed · 1 · {error}")),
             "{listed}"

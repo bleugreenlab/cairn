@@ -193,7 +193,11 @@ pub(super) async fn read_node_rebase_page(
         }
         Err(error) => return Some(Err(error)),
     };
-    let body = read_node_rebase(orch, project, number, exec_seq, node_id, params, limits).await;
+    let body =
+        match read_node_rebase(orch, project, number, exec_seq, node_id, params, limits).await {
+            Ok(body) => body,
+            Err(error) => return Some(Err(error)),
+        };
     // The renderer reports the lines it rendered only in its own footer; the
     // page size asked for is what a smaller re-read is scaled from, and a read
     // with no limit is scaled from the whole body.
@@ -219,17 +223,17 @@ pub(crate) async fn read_node_rebase(
     node_id: &str,
     params: &[QueryParam],
     limits: ReadLimits,
-) -> String {
+) -> Result<String, String> {
     let request = match parse_rebase_request(params, limits) {
         Ok(request) => request,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     let note = request.limit_note.clone();
-    let body = render_node_rebase(orch, project, number, exec_seq, node_id, request).await;
-    match note {
+    let body = render_node_rebase(orch, project, number, exec_seq, node_id, request).await?;
+    Ok(match note {
         Some(note) => format!("> {note}\n\n{body}"),
         None => body,
-    }
+    })
 }
 
 async fn render_node_rebase(
@@ -239,11 +243,11 @@ async fn render_node_rebase(
     exec_seq: i32,
     node_id: &str,
     request: RebaseRequest<'_>,
-) -> String {
+) -> Result<String, String> {
     let db = orch.db.for_project(project).await;
     let rows = match NodeRebaseRows::read(&db, project, number, exec_seq, node_id).await {
         Ok(rows) => rows,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     let notices = if matches!(request.view, RebaseView::Summary) {
         cairn_core::internal::resource_notices::render_for(
@@ -255,7 +259,9 @@ async fn render_node_rebase(
         String::new()
     };
     let Some(branch) = rows.branch.clone() else {
-        return format!("{notices}This node has no branch, so it cannot have a rebase session.");
+        return Ok(format!(
+            "{notices}This node has no branch, so it cannot have a rebase session."
+        ));
     };
     // One pinned view of the store for the whole page, so every section
     // describes the same operation and none can settle a split log.
@@ -323,19 +329,19 @@ async fn render_node_rebase(
     let session = match load_active_session(&db, &branch).await {
         Ok(Some(session)) => session,
         Ok(None) => {
-            return format!(
+            return Ok(format!(
                 "{name_section}{request_section}{}",
                 render_closed_session(orch, &db, &rows, &view, &branch, blocked.as_deref()).await
-            )
+            ))
         }
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
 
     let rendered = match request.view {
         RebaseView::Summary => {
             let standing = load_live_standing(orch, &rows, &view, &branch, &session).await;
             let placed = replay_scope(orch, &db, &rows, &branch).await;
-            render_summary(
+            Ok(render_summary(
                 placed,
                 orch,
                 project,
@@ -348,7 +354,7 @@ async fn render_node_rebase(
                 &view,
                 blocked.as_deref(),
                 request.limits,
-            )
+            ))
         }
         RebaseView::Merged => render_merged(
             &view, project, number, exec_seq, node_id, &session, &request,
@@ -356,11 +362,11 @@ async fn render_node_rebase(
         RebaseView::BaseOurs | RebaseView::BaseTheirs => {
             render_side(orch, project, number, exec_seq, node_id, &session, &request)
         }
-    };
+    }?;
     if !matches!(request.view, RebaseView::Summary) {
-        return rendered;
+        return Ok(rendered);
     }
-    format!("{name_section}{rendered}")
+    Ok(format!("{name_section}{rendered}"))
 }
 
 /// The branch's newest explicit replay request with the hold it is waiting
@@ -2108,23 +2114,23 @@ fn render_merged(
     node_id: &str,
     session: &ConflictSession,
     request: &RebaseRequest<'_>,
-) -> String {
+) -> Result<String, String> {
     let uri = format!("cairn://p/{project}/{number}/{exec_seq}/{node_id}/rebase");
     let (Some(base_rev), Some(theirs_rev)) = (session.base.as_deref(), session.theirs.as_deref())
     else {
-        return format!(
+        return Err(format!(
             "# Merged view\n\nThis merge cannot be computed: the session did not record both \
              outer coordinates for it. The stored identity and file inventory are still intact — \
              read `{uri}` for them."
-        );
+        ));
     };
     if session.is_base_drift() {
-        return format!(
+        return Ok(format!(
             "# Merged view\n\nThis session is **base drift**: every conflicting file is already \
              byte-identical between your branch and the new base, so there is no content to \
              merge and this view would show you an unchanged file. What is stale is your branch's \
              ANCESTRY. Read `{uri}` and request the replay."
-        );
+        ));
     }
 
     // The LIVE tip, not the session's frozen `ours`: a resolution the agent has
@@ -2134,11 +2140,11 @@ fn render_merged(
     let (jj, store) = match store_view.pinned() {
         Ok(pinned) => pinned,
         Err(reason) => {
-            return format!(
+            return Err(format!(
                 "# Merged view\n\nUnavailable: {reason}. This view merges against your branch's \
                  live tip, which cannot be read right now without changing the store; nothing \
                  has been substituted for it. Read `{uri}?view=merged` again shortly."
-            )
+            ))
         }
     };
     let ours_rev = store_view
@@ -2150,7 +2156,7 @@ fn render_merged(
         Some(file) => render_merged_file(
             jj, store, base_rev, &ours_rev, theirs_rev, file, tip_moved, request, &uri,
         ),
-        None => render_merged_overview(
+        None => Ok(render_merged_overview(
             jj,
             store,
             base_rev,
@@ -2160,9 +2166,9 @@ fn render_merged(
             tip_moved,
             &uri,
             request.limits,
-        ),
-    };
-    if session.is_unparseable() {
+        )),
+    }?;
+    Ok(if session.is_unparseable() {
         // The line merge of an unparseable session reports no conflict, so
         // nothing below looks wrong; it is the very text that was refused.
         format!(
@@ -2172,7 +2178,7 @@ fn render_merged(
         )
     } else {
         view
-    }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2186,22 +2192,24 @@ fn render_merged_file(
     tip_moved: bool,
     request: &RebaseRequest<'_>,
     uri: &str,
-) -> String {
+) -> Result<String, String> {
     let paths = vec![file.to_string()];
     let Some((_, sides)) = cairn_core::internal::jj::read_sides_for_paths(
         jj, store, base_rev, ours_rev, theirs_rev, &paths,
     )
     .into_iter()
     .next() else {
-        return format!("# Merged — `{file}`\n\nNothing to merge for this path.");
+        return Ok(format!(
+            "# Merged — `{file}`\n\nNothing to merge for this path."
+        ));
     };
     let sides = match sides {
         Ok(sides) => sides,
         Err(error) => {
-            return format!(
+            return Err(format!(
                 "# Merged — `{file}`\n\nThis merge is unavailable: {error}\n\nThe conflict's \
                  identity and complete file inventory are still recorded — read `{uri}` for them."
-            )
+            ))
         }
     };
     let (Some(base), Some(ours), Some(theirs)) = (
@@ -2209,11 +2217,11 @@ fn render_merged_file(
         sides.ours.mergeable(),
         sides.theirs.mergeable(),
     ) else {
-        return format!(
+        return Err(format!(
             "# Merged — `{file}`\n\nOne side of this path is not UTF-8 text, so it cannot be \
              merged line-wise and this view will not guess at it. Read the two sides as patches \
              instead: `{uri}?view=base-ours&file={file}` and `{uri}?view=base-theirs&file={file}`."
-        );
+        ));
     };
 
     // An unmoved tip has nothing resolved yet, so the markers ARE the answer. A
@@ -2257,7 +2265,9 @@ fn render_merged_file(
     let lines: Vec<&str> = body.lines().collect();
     let total = lines.len();
     if total == 0 {
-        return format!("# Merged — `{file}`\n\n{note}\n\nThe merged file is empty.");
+        return Ok(format!(
+            "# Merged — `{file}`\n\n{note}\n\nThe merged file is empty."
+        ));
     }
     let start = request.offset.min(total);
     let limit = request.limit.unwrap_or(total);
@@ -2283,7 +2293,7 @@ fn render_merged_file(
     } else {
         out.push_str(&format!("\n[lines {}–{} of {}]\n", start + 1, end, total));
     }
-    out
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2777,7 +2787,7 @@ fn render_side(
     node_id: &str,
     session: &ConflictSession,
     request: &RebaseRequest<'_>,
-) -> String {
+) -> Result<String, String> {
     let (label, to) = match request.view {
         RebaseView::BaseTheirs => ("base→theirs (what arrived)", session.theirs.as_deref()),
         _ => ("base→ours (what your branch did)", session.ours.as_deref()),
@@ -2789,12 +2799,12 @@ fn render_side(
     let uri = format!("cairn://p/{project}/{number}/{exec_seq}/{node_id}/rebase");
 
     let (Some(from), Some(to)) = (session.base.as_deref(), to) else {
-        return format!(
+        return Err(format!(
             "# {label}\n\nThis side cannot be rendered: the session did not record both \
              coordinates for it. The stored identity and file inventory are still intact — read \
              `{uri}` for them. Nothing here has been substituted from your current tree, which \
              describes a different range."
-        );
+        ));
     };
 
     // Both ends are exact commits: read through a pin that indexes them.
@@ -2806,19 +2816,21 @@ fn render_side(
             }) {
             Ok(patch) => patch,
             Err(error) => {
-                return format!(
+                return Err(format!(
                 "# {label}\n\nThis side is unavailable: {error}\n\nThe conflict's identity and \
                  complete file inventory are still recorded — read `{uri}` for them. This read \
                  deliberately does NOT fall back to your current tree: that describes a different \
                  range and would answer a question you did not ask."
-            );
+            ));
             }
         };
 
     let lines: Vec<&str> = patch.lines().collect();
     let total = lines.len();
     if total == 0 {
-        return format!("# {label}\n\n`{from}` → `{to}` — no changes on this side.");
+        return Ok(format!(
+            "# {label}\n\n`{from}` → `{to}` — no changes on this side."
+        ));
     }
     let start = request.offset.min(total);
     let limit = request.limit.unwrap_or(total);
@@ -2846,7 +2858,7 @@ fn render_side(
     } else {
         out.push_str(&format!("\n[lines {}–{} of {}]\n", start + 1, end, total));
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]

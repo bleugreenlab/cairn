@@ -36,7 +36,7 @@ pub(crate) async fn read_actions_collection(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     explicit_project: Option<&str>,
-) -> String {
+) -> Result<String, String> {
     let (project_id, project_key): (Option<String>, Option<String>) = match explicit_project {
         Some(project) => {
             // A team project's `projects` row lives in its replica; resolve the
@@ -44,7 +44,7 @@ pub(crate) async fn read_actions_collection(
             let project_db = orch.db.for_project(project).await;
             match run_context::project_id_by_key(&project_db, project).await {
                 Ok(id) => (Some(id), Some(cairn_uri::canonical_project(project))),
-                Err(e) => return e,
+                Err(e) => return Err(e),
             }
         }
         None => match run_context::lookup_run_routed(&orch.db, request).await {
@@ -67,7 +67,7 @@ pub(crate) async fn read_actions_collection(
             let project_db = match cairn_core::projects::crud::owning_db(&orch.db, project_id).await
             {
                 Ok(db) => db,
-                Err(e) => return format!("Error listing actions: {e}"),
+                Err(e) => return Err(format!("Error listing actions: {e}")),
             };
             match action_queries::list_action_configs_for_context(
                 &orch.db.local,
@@ -78,7 +78,7 @@ pub(crate) async fn read_actions_collection(
             .await
             {
                 Ok(list) => list,
-                Err(e) => return format!("Error listing actions: {e}"),
+                Err(e) => return Err(format!("Error listing actions: {e}")),
             }
         }
         None => match action_queries::list_action_configs(
@@ -90,7 +90,7 @@ pub(crate) async fn read_actions_collection(
         .await
         {
             Ok(list) => list,
-            Err(e) => return format!("Error listing actions: {e}"),
+            Err(e) => return Err(format!("Error listing actions: {e}")),
         },
     };
 
@@ -116,7 +116,7 @@ pub(crate) async fn read_actions_collection(
         out.push('\n');
     }
 
-    out
+    Ok(out)
 }
 
 /// Render a single action: name, description, command template, schemas, actions.
@@ -124,22 +124,22 @@ pub(crate) async fn read_action(
     orch: &Orchestrator,
     action_id: &str,
     explicit_project: Option<&str>,
-) -> String {
+) -> Result<String, String> {
     // Route by the action id (team-prefixed for a team project's action); a bare
     // id is a strict no-op onto the private DB.
     let db = match cairn_core::projects::crud::owning_db(&orch.db, action_id).await {
         Ok(db) => db,
-        Err(e) => return format!("Error loading action: {e}"),
+        Err(e) => return Err(format!("Error loading action: {e}")),
     };
     let action = match action_queries::get_action_config(&db, action_id).await {
         Ok(Some(action)) => action,
-        Ok(None) => return not_found(action_id, explicit_project),
-        Err(e) => return format!("Error loading action: {e}"),
+        Ok(None) => return Err(not_found(action_id, explicit_project)),
+        Err(e) => return Err(format!("Error loading action: {e}")),
     };
 
     // Explicit project scope is project-only.
     if explicit_project.is_some() && action.project_id.is_none() {
-        return not_found(action_id, explicit_project);
+        return Err(not_found(action_id, explicit_project));
     }
 
     let mut out = format!(
@@ -169,7 +169,7 @@ pub(crate) async fn read_action(
         out.push_str("\n```\n\n");
     }
 
-    out
+    Ok(out)
 }
 
 fn not_found(action_id: &str, explicit_project: Option<&str>) -> String {

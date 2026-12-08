@@ -124,27 +124,29 @@ pub async fn read_page(
     db: &LocalDb,
     address: &PageAddress,
     params: &[QueryParam],
-) -> String {
+) -> Result<String, String> {
     let view = match page_view(params) {
         Ok(view) => view,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     if view == PageView::Rendered && is_page_read(request) {
-        return "a page cannot read a page's rendered view; read it with ?format=json for its source"
-            .to_string();
+        return Err(
+            "a page cannot read a page's rendered view; read it with ?format=json for its source"
+                .to_string(),
+        );
     }
     let version = match value(params, "version") {
         None => None,
         Some(raw) => match raw.parse::<i32>() {
             Ok(n) if n >= 1 => Some(n),
-            _ => return format!("version must be a positive integer, not {raw}"),
+            _ => return Err(format!("version must be a positive integer, not {raw}")),
         },
     };
     let uri = address.uri();
     let (owner, row) = match load_page(db, address, version).await {
         Ok(Some(found)) => found,
         Ok(None) => {
-            return match version {
+            return Err(match version {
                 Some(version) => format!("{uri} has no version {version}"),
                 None => format!(
                     "No page at {uri}. Write one with mode `create`; read {} for the pages here.",
@@ -155,13 +157,13 @@ pub async fn read_page(
                         &address.node_id
                     )
                 ),
-            }
+            });
         }
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     if view == PageView::Source {
         return serde_json::to_string_pretty(&row.data)
-            .unwrap_or_else(|error| format!("Failed to render page: {error}"));
+            .map_err(|error| format!("Failed to render page: {error}"));
     }
     let latest = if version.is_some() {
         load_page(db, address, None)
@@ -176,7 +178,7 @@ pub async fn read_page(
     let project_id =
         match crate::mcp::handlers::run_context::project_id_by_key(db, &address.project).await {
             Ok(id) => id,
-            Err(error) => return error,
+            Err(error) => return Err(error),
         };
     let reader = PageReader::for_request(orch, request).await;
     // Host-owned, so it is counted whether or not the page itself renders.
@@ -199,7 +201,7 @@ pub async fn read_page(
         &PageReadAnswerer,
     )
     .await;
-    rendered_body(
+    let body = rendered_body(
         address,
         &owner,
         &row,
@@ -207,7 +209,13 @@ pub async fn read_page(
         &rendered,
         badge.as_ref(),
         RenderLimits::default(),
-    )
+    );
+    match &rendered.outcome {
+        RenderOutcome::Failed { .. }
+        | RenderOutcome::Stopped { .. }
+        | RenderOutcome::Refused { .. } => Err(body),
+        RenderOutcome::Settled | RenderOutcome::Deadline { .. } => Ok(body),
+    }
 }
 
 /// The footer line naming a declared badge: what the tab shows, or why it
@@ -337,7 +345,7 @@ pub async fn read_pages(
     number: i32,
     exec_seq: i32,
     node_id: &str,
-) -> String {
+) -> Result<String, String> {
     let address = PageAddress {
         project: project.to_string(),
         number,
@@ -348,12 +356,12 @@ pub async fn read_pages(
     let home = address.home_uri();
     let (owner, pages) = match list_owner_pages(db, &address).await {
         Ok(listed) => listed,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     let project_id = if pages.iter().any(|(_, row)| row.data.get("badge").is_some()) {
         match crate::mcp::handlers::run_context::project_id_by_key(db, project).await {
             Ok(id) => id,
-            Err(error) => return error,
+            Err(error) => return Err(error),
         }
     } else {
         String::new()
@@ -370,7 +378,7 @@ pub async fn read_pages(
         out.push_str(&format!(
             "No pages. Write one with mode `create` at {home}/pages/<name>.\n"
         ));
-        return out;
+        return Ok(out);
     }
     for (name, row) in pages {
         let page = PageAddress {
@@ -396,7 +404,7 @@ pub async fn read_pages(
             badge_note(badge.as_ref()),
         ));
     }
-    out
+    Ok(out)
 }
 
 fn actor_label(actor: &Value) -> String {
@@ -419,19 +427,19 @@ pub async fn read_page_log(
     address: &PageAddress,
     params: &[QueryParam],
     limits: ReadLimits,
-) -> String {
+) -> Result<String, String> {
     let limit = match limit(params, limits, LOG_DEFAULT_LIMIT, LOG_MAX_LIMIT) {
         Ok(limit) => limit,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     let verb = match value(params, "verb") {
         None => None,
         Some(raw) => match PageCallVerb::parse(raw) {
             Some(verb) => Some(verb),
             None => {
-                return format!(
+                return Err(format!(
                     "verb must be read|subscribe|refresh|diag|navigation|write|service, not {raw}"
-                )
+                ))
             }
         },
     };
@@ -439,23 +447,23 @@ pub async fn read_page_log(
         None => None,
         Some(raw) => match PageCallOutcome::parse(raw) {
             Some(outcome) => Some(outcome),
-            None => return format!("outcome must be ok|refused|error, not {raw}"),
+            None => return Err(format!("outcome must be ok|refused|error, not {raw}")),
         },
     };
     let uri = address.uri();
     match load_page(db, address, None).await {
         Ok(Some(_)) => {}
-        Ok(None) => return format!("No page at {uri}"),
-        Err(error) => return error,
+        Ok(None) => return Err(format!("No page at {uri}")),
+        Err(error) => return Err(error),
     }
     let calls = match list_calls(local, &uri, limit, verb, outcome).await {
         Ok(calls) => calls,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     let mut out = format!("# Call log — {uri}\n\n");
     if calls.is_empty() {
         out.push_str("No calls recorded.\n");
-        return out;
+        return Ok(out);
     }
     out.push_str(&format!("{} call(s), newest first\n\n", calls.len()));
     for call in calls {
@@ -477,7 +485,7 @@ pub async fn read_page_log(
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// `cairn://p/{project}/pages`: the project's Pages index.
@@ -488,18 +496,18 @@ pub async fn read_project_pages(
     project: &str,
     params: &[QueryParam],
     limits: ReadLimits,
-) -> String {
+) -> Result<String, String> {
     let json = match wants_json(params, "pages") {
         Ok(json) => json,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     let limit = match limit(params, limits, INDEX_DEFAULT_LIMIT, INDEX_MAX_LIMIT) {
         Ok(limit) => limit,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     let project_id = match crate::mcp::handlers::run_context::project_id_by_key(db, project).await {
         Ok(id) => id,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     let filter = PageIndexFilter {
         thread: value(params, "thread").map(str::to_string),
@@ -508,7 +516,7 @@ pub async fn read_project_pages(
     };
     let pages = match list_project_pages(db, &project_id, &filter).await {
         Ok(pages) => pages,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     let reader = PageReader::for_request(orch, request).await;
     let actor = reader_actor(&reader);
@@ -543,12 +551,12 @@ pub async fn read_project_pages(
             })
             .collect();
         return serde_json::to_string_pretty(&listed)
-            .unwrap_or_else(|error| format!("Failed to render pages: {error}"));
+            .map_err(|error| format!("Failed to render pages: {error}"));
     }
     let mut out = format!("# Pages — {}\n\n", canonical(project));
     if pages.is_empty() {
         out.push_str("No promoted pages. A thread lists one by writing `promoted: true` on it.\n");
-        return out;
+        return Ok(out);
     }
     for (page, badge) in pages.into_iter().zip(badges) {
         out.push_str(&format!(
@@ -566,7 +574,7 @@ pub async fn read_project_pages(
             out.push_str(&format!("  {description}\n"));
         }
     }
-    out
+    Ok(out)
 }
 
 fn canonical(project: &str) -> String {

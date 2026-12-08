@@ -422,20 +422,16 @@ pub async fn list(
     project: Option<&str>,
     params: &[QueryParam],
     limits: ReadLimits,
-) -> String {
-    match list_page(orch, project, params, limits).await {
-        Ok(page) => {
-            let mut out = page.body;
-            if page.more {
-                out.push_str(&format!(
-                    "\nMore rows may follow: add `offset={}`.\n",
-                    page.offset + page.shown
-                ));
-            }
-            out
-        }
-        Err(error) => error,
+) -> Result<String, String> {
+    let page = list_page(orch, project, params, limits).await?;
+    let mut out = page.body;
+    if page.more {
+        out.push_str(&format!(
+            "\nMore rows may follow: add `offset={}`.\n",
+            page.offset + page.shown
+        ));
     }
+    Ok(out)
 }
 
 /// One page of [`list`], counted in rows. The total is not counted: a `match=`
@@ -592,26 +588,26 @@ pub async fn member(
     project: Option<&str>,
     id: i64,
     params: &[QueryParam],
-) -> String {
+) -> Result<String, String> {
     let mut explain: Option<String> = None;
     for param in params {
         match param.key.as_str() {
             "explain" if explain.is_some() => {
-                return "Query parameter 'explain' must be specified once".to_string()
+                return Err("Query parameter 'explain' must be specified once".to_string())
             }
             "explain" => match cairn_uri::parse_uri(param.value.trim()) {
                 Some(resource) => explain = Some(resource.to_uri()),
                 None => {
-                    return format!(
+                    return Err(format!(
                         "Query parameter 'explain' must be a thread or node URI, got '{}'",
                         param.value
-                    )
+                    ))
                 }
             },
             other => {
-                return format!(
+                return Err(format!(
                     "Unsupported query parameter '{other}' for an event (accepted: explain)"
-                )
+                ))
             }
         }
     }
@@ -621,14 +617,14 @@ pub async fn member(
     };
     let row = match cairn_core::internal::storage::get_fact(&orch.db.local, id).await {
         Ok(Some(row)) => row,
-        Ok(None) => return not_found(),
-        Err(error) => return error.to_string(),
+        Ok(None) => return Err(not_found()),
+        Err(error) => return Err(error.to_string()),
     };
     if let Some(project) = project {
         match project_id_for_key(orch, project).await {
             Ok(project_id) if row.project_id.as_deref() == Some(project_id.as_str()) => {}
-            Ok(_) => return not_found(),
-            Err(error) => return error,
+            Ok(_) => return Err(not_found()),
+            Err(error) => return Err(error),
         }
     }
     let keys = project_keys(orch).await;
@@ -729,7 +725,7 @@ pub async fn member(
         Err(error) => out.push_str(&format!("\nReading event feedback failed: {error}\n")),
         _ => {}
     }
-    out
+    Ok(out)
 }
 
 /// Why this row did or did not wake the thread at `home`, clause by clause.
@@ -990,10 +986,10 @@ pub async fn render_feedback(
     project: &str,
     params: &[QueryParam],
     limits: cairn_core::internal::resource_support::paging::ReadLimits,
-) -> String {
+) -> Result<String, String> {
     feedback_page(orch, project, params, limits)
         .await
-        .map_or_else(|error| error, |page| page.body)
+        .map(|page| page.body)
 }
 
 /// One counted page of the label set, which the read view continues in rows.
@@ -1231,7 +1227,8 @@ mod tests {
             ]),
             ReadLimits::Paged,
         )
-        .await;
+        .await
+        .unwrap();
         let listed_ids: Vec<i64> = listed
             .lines()
             .filter_map(|line| line.strip_prefix("[#"))
@@ -1306,13 +1303,16 @@ mod tests {
             &params(&[("source", "thread_stream")]),
             ReadLimits::Paged,
         )
-        .await;
+        .await
+        .unwrap();
         assert!(listed.contains(&format!("[#{id}]")), "{listed}");
 
-        let page = member(&orch, Some("cairn"), id, &[]).await;
+        let page = member(&orch, Some("cairn"), id, &[]).await.unwrap();
         assert!(page.contains("\"threadUri\""), "{page}");
 
-        let history = super::super::routes::history(&orch, "followed-thread-stream", None).await;
+        let history = super::super::routes::history(&orch, "followed-thread-stream", None)
+            .await
+            .unwrap();
         assert!(history.contains("· fired · thread_stream ·"), "{history}");
     }
 }

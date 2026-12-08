@@ -75,7 +75,7 @@ fn alias_provenance_survives_without_a_benchmark_and_never_changes_stored_levels
             .find(|r| r.model == "claude/opus")
             .unwrap();
         assert_eq!(opus.identity_note.as_deref(), Some(note.as_str()));
-        let text = render_ladder(&[], || Ok(view.clone()));
+        let text = render_ladder(&[], || Ok(view.clone())).unwrap();
         assert!(text.contains(&note), "{text}");
         if report == Some("claude-opus-4-6") && age == 0 && version.is_none() {
             let hint = opus.benchmark.as_ref().expect("fresh alias benchmark");
@@ -130,7 +130,9 @@ fn alias_provenance_survives_without_a_benchmark_and_never_changes_stored_levels
             .find(|m| m.model == "claude/opus")
             .unwrap();
         assert_eq!(alias.identity_note.as_deref(), Some(note.as_str()));
-        assert!(render_ladder(&[], || Ok(unranked.clone())).contains(&note));
+        assert!(render_ladder(&[], || Ok(unranked.clone()))
+            .unwrap()
+            .contains(&note));
 
         let ctx = SelectionContext {
             models: &models,
@@ -170,6 +172,7 @@ fn alias_provenance_survives_without_a_benchmark_and_never_changes_stored_levels
             asked: PreviewedAllotment::WorkspaceDefault,
             record: Ok(record.clone()),
         })
+        .unwrap()
         .contains(&note));
         let pinned = cairn_core::internal::execution::model_selection::pinned(
             &models,
@@ -261,7 +264,7 @@ fn approved_openrouter_variants_show_benchmark_hints_in_a_ladder_read() {
         .push(rung("openrouter/meta-llama/llama-3.3-70b-instruct", "lg"));
     let original = models.clone();
     let view = ladder_view(&models, &catalog);
-    let text = render_ladder(&[], || Ok(view.clone()));
+    let text = render_ladder(&[], || Ok(view.clone())).unwrap();
     for (native, canonical) in offers {
         let reference = format!("openrouter/{native}");
         let placement = catalog.benchmark("openrouter", native).unwrap();
@@ -392,7 +395,7 @@ fn unplaced_models_carry_a_suggested_band_and_are_not_placed() {
 fn the_ladder_renders_bands_highest_first_with_their_members() {
     let mut models = models();
     models.pools[0].name = Some("Large".into());
-    let text = render_ladder(&[], || Ok(ladder_view(&models, &catalog())));
+    let text = render_ladder(&[], || Ok(ladder_view(&models, &catalog()))).unwrap();
     let lg = text.find("### Large (`lg`)\n").expect(&text);
     let sm = text.find("### sm\n").expect(&text);
     assert!(lg < sm, "{text}");
@@ -410,7 +413,8 @@ fn the_ladder_renders_bands_highest_first_with_their_members() {
     let refused = render_ladder(
         &cairn_common::query::parse_query_params("view=x").unwrap(),
         || unreachable!("a refused query reads nothing"),
-    );
+    )
+    .unwrap_err();
     assert!(refused.contains("takes no query parameters"), "{refused}");
 }
 
@@ -431,7 +435,8 @@ fn the_selection_preview_renders_the_provenance_and_the_ranked_band() {
                 asked: PreviewedAllotment::Asked(asked),
             }
         },
-    );
+    )
+    .unwrap();
     assert!(text.contains("[sm, md, lg] for session"), "{text}");
     assert!(text.contains("Chosen: `codex/gpt-5.6-sol`,"), "{text}");
     assert!(text.contains("; effort: provider default**"), "{text}");
@@ -450,7 +455,8 @@ fn the_selection_preview_renders_the_provenance_and_the_ranked_band() {
             asked: PreviewedAllotment::WorkspaceDefault,
             record: Err("nothing to run".to_string()),
         }
-    });
+    })
+    .unwrap();
     assert!(
         refused.contains("The workspace's default allotment for session"),
         "{refused}"
@@ -459,7 +465,8 @@ fn the_selection_preview_renders_the_provenance_and_the_ranked_band() {
     let verb = render_selection(
         &cairn_common::query::parse_query_params("verb=image").unwrap(),
         |_, _| unreachable!("an unselectable verb is refused first"),
-    );
+    )
+    .unwrap_err();
     assert!(verb.contains("does not select from an allotment"), "{verb}");
 }
 

@@ -244,39 +244,49 @@ pub(super) async fn read_requests(
     orch: &Orchestrator,
     params: &[QueryParam],
     limits: ReadLimits,
-) -> String {
-    match list_page(orch, params, limits).await {
-        Ok(page) => page.body,
-        Err(error) => format!("Unable to read operator requests: {error}"),
-    }
+) -> Result<String, String> {
+    list_page(orch, params, limits)
+        .await
+        .map(|page| page.body)
+        .map_err(|error| format!("Unable to read operator requests: {error}"))
 }
 
-pub(super) async fn read_request(orch: &Orchestrator, id: &str, params: &[QueryParam]) -> String {
+pub(super) async fn read_request(
+    orch: &Orchestrator,
+    id: &str,
+    params: &[QueryParam],
+) -> Result<String, String> {
     use cairn_db::storage::address_numbers::{resolve, with_legacy_line, Numbered};
     let output_only = match params.iter().find(|param| param.key == "section") {
         None => false,
         Some(param) if param.value == "output" => true,
         Some(param) => {
-            return format!(
+            return Err(format!(
                 "Unsupported section '{}' for an operator request; the one section is output",
                 param.value
-            )
+            ))
         }
     };
-    let resolved = match resolve(&orch.db.local, Numbered::OperatorRequest, None, id).await {
-        Ok(Some(resolved)) => resolved,
-        Ok(None) => return format!("Operator request '{id}' does not exist"),
-        Err(error) => return format!("Unable to read operator request '{id}': {error}"),
-    };
-    match operator_requests::get(orch, &resolved.id).await {
-        Ok(Some(request)) if output_only => render_run_output(&request),
-        Ok(Some(request)) => {
-            let received = cairn_uri::CairnResource::Request { id: id.to_string() }.to_uri();
-            with_legacy_line(&resolved, &received, &request.uri, render_request(&request))
-        }
-        Ok(None) => format!("Operator request '{id}' does not exist"),
-        Err(error) => format!("Unable to read operator request '{id}': {error}"),
+    let unreadable = |error: String| format!("Unable to read operator request '{id}': {error}");
+    let missing = || format!("Operator request '{id}' does not exist");
+    let resolved = resolve(&orch.db.local, Numbered::OperatorRequest, None, id)
+        .await
+        .map_err(|error| unreadable(error.to_string()))?
+        .ok_or_else(missing)?;
+    let request = operator_requests::get(orch, &resolved.id)
+        .await
+        .map_err(|error| unreadable(error.to_string()))?
+        .ok_or_else(missing)?;
+    if output_only {
+        return Ok(render_run_output(&request));
     }
+    let received = cairn_uri::CairnResource::Request { id: id.to_string() }.to_uri();
+    Ok(with_legacy_line(
+        &resolved,
+        &received,
+        &request.uri,
+        render_request(&request),
+    ))
 }
 
 #[cfg(test)]

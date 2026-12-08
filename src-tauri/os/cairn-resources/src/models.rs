@@ -465,15 +465,15 @@ pub fn render_ladder(
     params: &[QueryParam],
     view: impl FnOnce()
         -> Result<cairn_core::internal::orchestrator::model_selection::LadderView, String>,
-) -> String {
+) -> Result<String, String> {
     use cairn_core::internal::orchestrator::model_selection::LadderMember;
     const URI: &str = "cairn://models/ladder";
     if let Some(error) = unsupported(URI, params, &[]) {
-        return error;
+        return Err(error);
     }
     let view = match view() {
         Ok(view) => view,
-        Err(error) => return format!("Could not read the ladder: {error}"),
+        Err(error) => return Err(format!("Could not read the ladder: {error}")),
     };
     let mut out = String::from("# Model ladder\n\n");
     out.push_str("An allotment (`models: [sm, md, lg]`, `models: [lg, claude/fable]`) names pools and models; a launch selects inside it. Bands are listed highest first, and that order is all that ranks them. The models in one band are equally capable: a launch takes its allotment's top band and, inside it, the cheapest supply, then the workspace's provider order, then the model id. Set pools are hand-picked. Change any of it with a `cairn://settings` patch of `models` (a band pool is `{id, name?, band: true}`, a ladder entry `{model, band?, options?}`).\n");
@@ -578,7 +578,7 @@ pub fn render_ladder(
             let _ = writeln!(out, "- {line}");
         }
     }
-    out
+    Ok(out)
 }
 
 /// `cairn://models/selection`: what an allotment would run on now.
@@ -590,18 +590,15 @@ pub fn render_selection(
         Option<Vec<String>>,
         VerbKind,
     ) -> cairn_core::internal::orchestrator::model_selection::SelectionPreview,
-) -> String {
+) -> Result<String, String> {
     use cairn_core::internal::orchestrator::model_selection::PreviewedAllotment;
     const URI: &str = "cairn://models/selection";
     if let Some(error) = unsupported(URI, params, &["models", "verb"]) {
-        return error;
+        return Err(error);
     }
-    let verb = match cairn_core::internal::orchestrator::model_selection::preview_verb(
+    let verb = cairn_core::internal::orchestrator::model_selection::preview_verb(
         find_query_value(params, "verb"),
-    ) {
-        Ok(verb) => verb,
-        Err(error) => return error,
-    };
+    )?;
     let allotment: Option<Vec<String>> = find_query_value(params, "models").map(|raw| {
         raw.split(',')
             .map(str::trim)
@@ -636,7 +633,7 @@ pub fn render_selection(
                     "\nEvery decision node without its own models is refused until `decisionModel` names what an installed provider serves. The offers that serve decide now: `cairn://models/decide`."
                 );
             }
-            return out;
+            return Ok(out);
         }
     };
     let best_offer = preview.asked == PreviewedAllotment::BestDecisionOffer;
@@ -668,7 +665,7 @@ pub fn render_selection(
     }
     if best_offer {
         out.push_str("\nNo allotment is walked: every offer that serves decide, best first, is at `cairn://models/decide`.\n");
-        return out;
+        return Ok(out);
     }
     out.push_str("\n## Candidates\n\nIn supply order, then everything set aside.\n\n");
     for candidate in &record.candidates {
@@ -693,7 +690,7 @@ pub fn render_selection(
         let _ = write!(line, " — {state}{}", candidate.note);
         let _ = writeln!(out, "{line}");
     }
-    out
+    Ok(out)
 }
 
 pub(crate) fn render_index() -> String {
@@ -711,7 +708,7 @@ pub(crate) fn render_index() -> String {
 pub(crate) fn render_decide(
     facet: &dyn Models,
     workspace_default: &cairn_core::internal::orchestrator::model_defaults::SettingStanding,
-) -> String {
+) -> Result<String, String> {
     let mut out = String::from(
         "# Decide\n\nInvoke with `run`, not `write`: `run({commands:[{target:\"cairn://models/decide\", payload:{args_json:{model, input, questions, provider?, requirements?}}}]})`. Each question is answered in order with the model's probability over every answer and how it was measured; a declined question comes back as a refusal. The model is never chosen for you.\n\nThe reply carries the call's `cost` and `costSource`: `provider` when the provider reported what it charged, `catalog` when it did not and the cost is the catalog's list price for the tokens it reported. `requirements: {zeroDataRetention: true}` admits only a deployment that keeps none of the input (an OpenRouter model with a zero-retention endpoint, the operator's own hardware, a private custom endpoint, or a provider declared in `zeroDataRetentionProviders`) and refuses anything else before it is sent; the workspace's OpenRouter zero-retention setting requires it of every OpenRouter call. The reply's `zeroDataRetention` says what required it and how it was kept.\n\n",
     );
@@ -735,11 +732,13 @@ pub(crate) fn render_decide(
             );
         }
     }
+    // The invocation instructions above stand without the catalog, so a
+    // catalog failure is one section of this page, not the whole read.
     let catalog = match facet.catalog(&ModelScope::workspace()) {
         Ok(catalog) => catalog,
         Err(error) => {
             let _ = writeln!(out, "Could not read the catalog: {error}");
-            return out;
+            return Ok(out);
         }
     };
     let offers = catalog.offers_serving(VerbKind::Decide);
@@ -749,7 +748,7 @@ pub(crate) fn render_decide(
             "Nothing in this workspace serves decide yet. {}",
             cairn_models::interface::fixes(VerbKind::Decide)
         );
-        return out;
+        return Ok(out);
     }
     out.push_str("## Offers that serve decide\n\n");
     let names = catalog.request_names(&offers);
@@ -757,7 +756,7 @@ pub(crate) fn render_decide(
         let _ = writeln!(out, "{}", decide_offer_line(&name, offer));
     }
     out.push_str("\nAn offer over `openai-chat` not yet seen to answer is asked one probe question before its first decision, because Cairn reads its logprobs itself; an offer over a decision wire (`openai-decisions`, `systemone`) is taken at its word whatever it measures. Each offer in full: `cairn://models/catalog?serves=decide`.\n");
-    out
+    Ok(out)
 }
 
 /// One decide offer as the decide door lists it: how it is measured, which
@@ -774,15 +773,17 @@ fn decide_offer_line(name: &str, offer: &cairn_models::interface::SelectedOffer)
 
 /// The embed door: what it takes, and every offer that could embed through it
 /// now, with what each declares.
-pub(crate) fn render_embed(facet: &dyn Models) -> String {
+pub(crate) fn render_embed(facet: &dyn Models) -> Result<String, String> {
     let mut out = String::from(
         "# Embed\n\nInvoke with `run`, not `write`: `run({commands:[{target:\"cairn://models/embed\", payload:{args_json:{model, input, purpose?, width?, save?, requirements?}}}]})`. It embeds each text, in input order, with the exact model and width that produce the vectors. `purpose` is `document` (the default) or `query`; `width` asks for exactly that many dimensions, and is refused when the offer cannot return it. `requirements: {zeroDataRetention: true}` admits only a deployment that keeps none of the texts and refuses anything else before it is sent; the reply's `zeroDataRetention` says how it was kept. The reply's `cost` is the provider's figure, or the catalog's list price for the tokens reported (`costSource` says which). The model is never chosen for you.\n\nThe reply is saved into your node's `$TMPDIR`, and the result is one line (`N × D · model · provider · cost · latency`) and the two files: `embeddings/<stamp>-<id>.json` holds the whole reply (model, dims, provider, usage, cost, and the input texts beside their vectors), and the `.npy` beside it holds the vectors as float32, shape `[N, dims]`. Your next `run` finds them on whatever machine it lands. Load them in Python with `np.load(os.environ[\"TMPDIR\"] + \"/embeddings/<name>.npy\")`, or in Bun with `(await Bun.file(process.env.TMPDIR + \"/embeddings/<name>.json\").json()).vectors`. A script also gets every vector in the item's `data`, with the paths as `saved`. Pass `save: false` when embedding a corpus in many calls, so the copies do not fill the scratch; an unsaved result is the whole reply.\n\n",
     );
+    // The invocation instructions above stand without the catalog, so a
+    // catalog failure is one section of this page, not the whole read.
     let catalog = match facet.catalog(&ModelScope::workspace()) {
         Ok(catalog) => catalog,
         Err(error) => {
             let _ = writeln!(out, "Could not read the catalog: {error}");
-            return out;
+            return Ok(out);
         }
     };
     let offers = catalog.offers_serving(VerbKind::Embed);
@@ -792,7 +793,7 @@ pub(crate) fn render_embed(facet: &dyn Models) -> String {
             "Nothing in this workspace serves embed yet. {}",
             cairn_models::interface::fixes(VerbKind::Embed)
         );
-        return out;
+        return Ok(out);
     }
     out.push_str("## Offers that serve embed\n\nEach is named as `model` takes it, qualified as `provider/model` where another provider offers the same model; it gives its native width, the other widths it can return, how it tells documents from queries, and its batch limits. A request over the limits is split into consecutive requests and joined in order.\n\n");
     let names = catalog.request_names(&offers);
@@ -804,7 +805,7 @@ pub(crate) fn render_embed(facet: &dyn Models) -> String {
         let _ = writeln!(out, "- `{name}` on `{}` — {declared}", offer.provider);
     }
     out.push_str("\nEach offer in full: `cairn://models/catalog?serves=embed`.\n");
-    out
+    Ok(out)
 }
 
 /// The image or speak door: what it takes, the workspace default that stands
@@ -813,7 +814,7 @@ pub(crate) fn render_media(
     facet: &dyn Models,
     verb: VerbKind,
     workspace_default: &cairn_core::internal::orchestrator::model_defaults::SettingStanding,
-) -> String {
+) -> Result<String, String> {
     let (title, uri, takes, setting, section) = match verb {
         VerbKind::Image => (
             "Image",
@@ -853,11 +854,13 @@ pub(crate) fn render_media(
             );
         }
     }
+    // The invocation instructions above stand without the catalog, so a
+    // catalog failure is one section of this page, not the whole read.
     let catalog = match facet.catalog(&ModelScope::workspace()) {
         Ok(catalog) => catalog,
         Err(error) => {
             let _ = writeln!(out, "Could not read the catalog: {error}");
-            return out;
+            return Ok(out);
         }
     };
     let offers = catalog.offers_serving(verb);
@@ -868,7 +871,7 @@ pub(crate) fn render_media(
             verb.as_str(),
             cairn_models::interface::fixes(verb)
         );
-        return out;
+        return Ok(out);
     }
     let _ = writeln!(out, "## Offers that serve {}\n", verb.as_str());
     let names = catalog.request_names(&offers);
@@ -889,7 +892,7 @@ pub(crate) fn render_media(
         "\nEach offer in full: `cairn://models/catalog?serves={}`.",
         verb.as_str()
     );
-    out
+    Ok(out)
 }
 
 /// How many of a provider's completion models the complete page names before
@@ -899,15 +902,17 @@ const COMPLETE_MODELS_NAMED: usize = 5;
 /// The complete door: what it takes, and which providers serve completions
 /// now. A routing provider offers hundreds of models, so each provider is a
 /// line with its count and a few names, and the catalog holds the rest.
-pub(crate) fn render_complete(facet: &dyn Models) -> String {
+pub(crate) fn render_complete(facet: &dyn Models) -> Result<String, String> {
     let mut out = String::from(
         "# Complete\n\nInvoke with `run`, not `write`: `run({commands:[{target:\"cairn://models/complete\", payload:{args_json:{model, prompt | messages, system?, options?, output?, requirements?}}}]})`. `requirements: {zeroDataRetention: true}` admits only a deployment that keeps none of the conversation and refuses anything else before it is sent; the reply's `zeroDataRetention` says how it was kept. One tool-free completion, sent and journaled exactly as a named response's is, without writing a definition first. `output` is a JSON Schema the answer must meet; the parsed answer comes back as `structured`. The model is never chosen for you.\n\nThe reply contains `text`, nullable `reasoning`, the selected `model` and `provider`, `usage`, optional `cost` (USD) with `costSource` (`provider`, or `catalog` when it is the list price for the tokens reported), `latencyMs`, and `history` (the response-history URI). `structured` is present only when an output schema was supplied and satisfied. `usage` contains `inputTokens`, `outputTokens`, `cachedInputTokens`, and `reasoningTokens`: each is null when unreported, preserves an explicit zero, and otherwise carries the provider-reported count. Reasoning tokens are a detail of output tokens, not an additional total. `reasoning` contains only visible plain reasoning or summaries, concatenated in provider order up to 16 KiB of UTF-8 in total; absent, empty, or over-limit reasoning is null, never truncated. Opaque signatures, redacted thinking, and encrypted continuation state are excluded. Chat accepts `reasoning` and `reasoning_content`; visible structured details take precedence, otherwise plain text is used. Messages exposes visible thinking, and Responses exposes summary text. Claude and Codex one-shot CLI replies currently return null reasoning. After a schema retry, reply text, reasoning, and usage describe the accepted attempt.\n\n",
     );
+    // The invocation instructions above stand without the catalog, so a
+    // catalog failure is one section of this page, not the whole read.
     let catalog = match facet.catalog(&ModelScope::workspace()) {
         Ok(catalog) => catalog,
         Err(error) => {
             let _ = writeln!(out, "Could not read the catalog: {error}");
-            return out;
+            return Ok(out);
         }
     };
     let mut providers: Vec<(String, Vec<String>)> = Vec::new();
@@ -923,7 +928,7 @@ pub(crate) fn render_complete(facet: &dyn Models) -> String {
             "Nothing in this workspace serves complete yet. {}",
             cairn_models::interface::fixes(VerbKind::Complete)
         );
-        return out;
+        return Ok(out);
     }
     out.push_str("## Providers that serve complete\n\nName a model as `provider/model`, or by its catalog id.\n\n");
     for (provider, models) in providers {
@@ -948,23 +953,25 @@ pub(crate) fn render_complete(facet: &dyn Models) -> String {
         }
         out.push('\n');
     }
-    out
+    Ok(out)
 }
 
-pub fn render_catalog(facet: &dyn Models, params: &[QueryParam]) -> String {
+pub fn render_catalog(facet: &dyn Models, params: &[QueryParam]) -> Result<String, String> {
     const URI: &str = "cairn://models/catalog";
     if let Some(error) = unsupported(
         URI,
         params,
         &["view", "provider", "installed", "serves", "format"],
     ) {
-        return error;
+        return Err(error);
     }
     let json = match find_query_value(params, "format") {
         None | Some("markdown") => false,
         Some("json") => true,
         Some(other) => {
-            return format!("Unknown format '{other}' for {URI}; expected markdown or json.")
+            return Err(format!(
+                "Unknown format '{other}' for {URI}; expected markdown or json."
+            ))
         }
     };
     let serving = match find_query_value(params, "serves") {
@@ -972,17 +979,21 @@ pub fn render_catalog(facet: &dyn Models, params: &[QueryParam]) -> String {
         Some(value) => match VerbKind::parse(value) {
             Some(verb) => Some(verb),
             None => {
-                return format!(
+                return Err(format!(
                     "Unknown serves='{value}' for {URI}; expected one of {}.",
                     VerbKind::ALL.map(VerbKind::as_str).join(", ")
-                )
+                ))
             }
         },
     };
     let include_uninstalled = match find_query_value(params, "installed") {
         None => false,
         Some("all") => true,
-        Some(other) => return format!("Unknown installed='{other}' for {URI}; expected all."),
+        Some(other) => {
+            return Err(format!(
+                "Unknown installed='{other}' for {URI}; expected all."
+            ))
+        }
     };
     let only = find_query_value(params, "provider");
     let scope = ModelScope::workspace();
@@ -992,14 +1003,14 @@ pub fn render_catalog(facet: &dyn Models, params: &[QueryParam]) -> String {
         None | Some("providers") => {
             let mut listing = match facet.catalog_listing(&scope, serving) {
                 Ok(listing) => listing,
-                Err(error) => return format!("Could not read the catalog: {error}"),
+                Err(error) => return Err(format!("Could not read the catalog: {error}")),
             };
             let keys = listing
                 .providers
                 .iter()
                 .map(|provider| provider.descriptor.key.as_ref());
             if let Some(refusal) = unknown_provider(only, keys) {
-                return refusal;
+                return Err(refusal);
             }
             if json {
                 listing.providers.retain(|provider| {
@@ -1014,34 +1025,38 @@ pub fn render_catalog(facet: &dyn Models, params: &[QueryParam]) -> String {
                 }) {
                     listing.selected = None;
                 }
-                return serde_json::to_string_pretty(&listing).expect("catalog listing serializes");
+                return Ok(
+                    serde_json::to_string_pretty(&listing).expect("catalog listing serializes")
+                );
             }
             let accounts = sorted_accounts(facet, &scope).unwrap_or_default();
             let catalog = facet.catalog(&scope).ok();
-            render_providers(
+            Ok(render_providers(
                 &listing,
                 catalog.as_ref(),
                 &accounts,
                 only,
                 include_uninstalled,
-            )
+            ))
         }
         // The catalog-id view is the projection offer selection walks.
         Some("models") => {
             let catalog = match facet.catalog(&scope) {
                 Ok(catalog) => catalog,
-                Err(error) => return format!("Could not read the catalog: {error}"),
+                Err(error) => return Err(format!("Could not read the catalog: {error}")),
             };
             let keys = catalog
                 .providers
                 .iter()
                 .map(|provider| provider.descriptor.key.as_ref());
             if let Some(refusal) = unknown_provider(only, keys) {
-                return refusal;
+                return Err(refusal);
             }
-            render_models(&catalog, only, serving, json)
+            Ok(render_models(&catalog, only, serving, json))
         }
-        Some(other) => format!("Unknown view '{other}' for {URI}; expected providers or models."),
+        Some(other) => Err(format!(
+            "Unknown view '{other}' for {URI}; expected providers or models."
+        )),
     }
 }
 
@@ -1513,15 +1528,17 @@ pub(crate) fn render_accounts(
     facet: &dyn Models,
     params: &[QueryParam],
     pending: &[PendingSignIn],
-) -> String {
+) -> Result<String, String> {
     const URI: &str = "cairn://models/accounts";
     if let Some(error) = unsupported(URI, params, &["provider"]) {
-        return error;
+        return Err(error);
     }
     let scope = ModelScope::workspace();
     let (catalog, accounts) = match (facet.catalog(&scope), sorted_accounts(facet, &scope)) {
         (Ok(catalog), Ok(accounts)) => (catalog, accounts),
-        (Err(error), _) | (_, Err(error)) => return format!("Could not read accounts: {error}"),
+        (Err(error), _) | (_, Err(error)) => {
+            return Err(format!("Could not read accounts: {error}"))
+        }
     };
     let only = find_query_value(params, "provider");
     let now = chrono::Utc::now().timestamp();
@@ -1568,9 +1585,9 @@ pub(crate) fn render_accounts(
     }
     if let Some(key) = only {
         if shown == 0 {
-            return format!("No installed provider '{key}'. Installed providers are listed at cairn://models/catalog.");
+            return Err(format!("No installed provider '{key}'. Installed providers are listed at cairn://models/catalog."));
         }
-        return out;
+        return Ok(out);
     }
     let others: Vec<&Value> = accounts
         .iter()
@@ -1584,7 +1601,7 @@ pub(crate) fn render_accounts(
             account_block(account, now, pending, &resets, &mut out);
         }
     }
-    out
+    Ok(out)
 }
 
 /// Who started a sign-in, as a reader may see it. Never the appearance
@@ -1633,18 +1650,22 @@ pub(crate) struct AccountSignIns {
     pub history: Result<Vec<CredentialEvent>, String>,
 }
 
-pub(crate) fn render_account(facet: &dyn Models, id: &str, sign_ins: &AccountSignIns) -> String {
+pub(crate) fn render_account(
+    facet: &dyn Models,
+    id: &str,
+    sign_ins: &AccountSignIns,
+) -> Result<String, String> {
     let accounts = match sorted_accounts(facet, &ModelScope::workspace()) {
         Ok(accounts) => accounts,
-        Err(error) => return format!("Could not read accounts: {error}"),
+        Err(error) => return Err(format!("Could not read accounts: {error}")),
     };
     let Some(account) = accounts
         .iter()
         .find(|account| account["id"].as_str() == Some(id))
     else {
-        return format!(
+        return Err(format!(
             "No account `{id}` in this workspace. Accounts are listed at cairn://models/accounts."
-        );
+        ));
     };
     let now = chrono::Utc::now().timestamp();
     let mut out = format!(
@@ -1692,7 +1713,7 @@ pub(crate) fn render_account(facet: &dyn Models, id: &str, sign_ins: &AccountSig
     } else {
         out.push_str("\nThis credential is not a subscription sign-in; change it through `cairn://settings` `accounts` or Settings → Providers.\n");
     }
-    out
+    Ok(out)
 }
 
 fn pool_block(pool: &ProviderPoolSnapshot, label: &str, out: &mut String) {
@@ -1839,11 +1860,11 @@ fn instant(millis: i64) -> String {
 pub(crate) fn render_embeddings(
     status: &cairn_core::internal::embeddings::status::EmbeddingStatus,
     params: &[QueryParam],
-) -> String {
+) -> Result<String, String> {
     use cairn_core::internal::embeddings::status::EmbeddingState;
     const URI: &str = "cairn://models/embeddings";
     if let Some(error) = unsupported(URI, params, &[]) {
-        return error;
+        return Err(error);
     }
     let mut out = String::from("# Embeddings\n\n");
     let chosen = if status.explicit {
@@ -1933,7 +1954,7 @@ pub(crate) fn render_embeddings(
     out.push_str(
         "\nChange the model with write cairn://settings {embeddingModel: \"provider/model\"}; null returns to the Cairn gateway. A change deletes the old model's vectors and re-embeds history. Pause or resume the history backfill with write cairn://models/embeddings {action: \"pause\" | \"resume\"}; search queries, new turns and filings always go ahead of it.\n",
     );
-    out
+    Ok(out)
 }
 
 /// Where learning the active model's vibe axes stands, as one line.
@@ -1968,12 +1989,12 @@ fn vibe_progress(progress: &cairn_core::internal::embeddings::VibeAxesProgress) 
 pub(crate) async fn render_clients(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     one: Option<&str>,
-) -> String {
+) -> Result<String, String> {
     use cairn_core::internal::orchestrator::served_api::{clients, listener_status};
     let db = &orch.db.local;
     let all = match clients::list(db).await {
         Ok(all) => all,
-        Err(error) => return format!("Served-API clients are unavailable: {error}"),
+        Err(error) => return Err(format!("Served-API clients are unavailable: {error}")),
     };
     let last_used: HashMap<String, i64> =
         cairn_db::storage::served_api::last_model_request_by_client(db)
@@ -1986,9 +2007,9 @@ pub(crate) async fn render_clients(
         Some(id) => all.iter().filter(|client| client.id == id).collect(),
     };
     if let (Some(id), true) = (one, shown.is_empty()) {
-        return format!(
+        return Err(format!(
             "No served-API client `{id}`. Clients are listed at cairn://models/clients."
-        );
+        ));
     }
     let mut out = match one {
         None => format!(
@@ -1999,7 +2020,7 @@ pub(crate) async fn render_clients(
     };
     if shown.is_empty() {
         out.push_str("No clients. Append {name} to mint a key, or {import:[{name, keyHash}]} to keep existing keys.\n");
-        return out;
+        return Ok(out);
     }
     for client in shown {
         let grants = clients::remote_grants(db, client).await.unwrap_or_default();
@@ -2036,7 +2057,7 @@ pub(crate) async fn render_clients(
             when(client.created_at),
         );
     }
-    out
+    Ok(out)
 }
 
 /// The served API's requests: per-client totals, then the rows newest first.
@@ -2411,15 +2432,15 @@ fn process_facts(
     out
 }
 
-pub(crate) fn render_session(facet: &dyn Models, id: &str) -> String {
+pub(crate) fn render_session(facet: &dyn Models, id: &str) -> Result<String, String> {
     let Some(session) = facet
         .sessions()
         .into_iter()
         .find(|session| session.is_addressed_by(id))
     else {
-        return format!(
+        return Err(format!(
             "No live session `{id}` on this host. Live sessions are listed at cairn://models/sessions."
-        );
+        ));
     };
     let mut out = format!("# Model session {}\n\n", session.key());
     out.push_str(&session_line(&session));
@@ -2436,7 +2457,7 @@ pub(crate) fn render_session(facet: &dyn Models, id: &str) -> String {
         );
     }
     out.push_str("\n\nStopping it interrupts the active turn and parks the session warm and resumable, exactly as stopping its node does.\n");
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -2705,8 +2726,9 @@ mod tests {
         let orch = seeded_orchestrator().await;
         let render =
             |query: &str| super::render_catalog(&orch, &parse_query_params(query).unwrap());
-        let json =
-            |query: &str| -> serde_json::Value { serde_json::from_str(&render(query)).unwrap() };
+        let json = |query: &str| -> serde_json::Value {
+            serde_json::from_str(&render(query).unwrap()).unwrap()
+        };
         let providers = json("format=json");
         assert!(providers["providers"]
             .as_array()

@@ -640,10 +640,10 @@ pub(super) async fn read_project_images(
     db: &LocalDb,
     project_key: &str,
     scope: &AttachmentScopeRef,
-) -> String {
+) -> Result<String, String> {
     let rows = match scope_rows(db, project_key, scope).await {
         Ok((_, rows)) => rows,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     let images: Vec<_> = rows
         .into_iter()
@@ -665,7 +665,7 @@ pub(super) async fn read_project_images(
         body.push_str(&format!(
             "\nEvery uploaded object in this scope, images and files alike, is at `{attachments}`.\n"
         ));
-        return body;
+        return Ok(body);
     }
     body.push_str(&format!("{} image(s)\n\n", images.len()));
     for row in &images {
@@ -679,7 +679,7 @@ pub(super) async fn read_project_images(
     body.push_str(&format!(
         "\nRead any of these URIs to see the image itself. Ordinals are stable and never\nreused, and images share one sequence with files, so a gap here is a file rather\nthan a missing image — `{attachments}` lists them all.\n"
     ));
-    body
+    Ok(body)
 }
 
 /// The enumeration behind an attachment scope: every durable object uploaded
@@ -692,10 +692,10 @@ pub(super) async fn read_project_attachments(
     db: &LocalDb,
     project_key: &str,
     scope: &AttachmentScopeRef,
-) -> String {
+) -> Result<String, String> {
     let rows = match scope_rows(db, project_key, scope).await {
         Ok((_, rows)) => rows,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
 
     let base = cairn_uri::build_project_attachments_uri(project_key, scope);
@@ -705,7 +705,7 @@ pub(super) async fn read_project_attachments(
     );
     if rows.is_empty() {
         body.push_str("Nothing has been attached in this scope.\n");
-        return body;
+        return Ok(body);
     }
     body.push_str(&format!("{} attachment(s)\n\n", rows.len()));
     for row in &rows {
@@ -732,7 +732,7 @@ pub(super) async fn read_project_attachments(
     body.push_str(
         "\nRead any of these URIs for the object itself: an image returns an image block, a\nPDF returns extracted text, text-shaped content returns text. If a tool needs a\nfilesystem path, materialize the attachment into your current cell:\nwrite({changes:[{target:\"‹uri›\",mode:\"patch\",payload:{action:\"materialize\"}}]}).\n",
     );
-    body
+    Ok(body)
 }
 
 /// A listed row's tombstone, when its bytes were removed.
@@ -765,7 +765,7 @@ fn human_bytes(bytes: i64) -> String {
 // ============================================================================
 
 /// Read project overview with stats, recent activity, and terminals
-pub(super) async fn read_project(orch: &Orchestrator, project_key: &str) -> String {
+pub(super) async fn read_project(orch: &Orchestrator, project_key: &str) -> Result<String, String> {
     // Route to the project's owning database: the private DB for a local project,
     // the team replica for a shared one. PR #1953 refactored read_project to take
     // `orch` and read `orch.db.local`; resolving the owning DB by key here keeps
@@ -891,7 +891,7 @@ pub(super) async fn read_project(orch: &Orchestrator, project_key: &str) -> Stri
         (issue_stats, recent_issues, labels, terminals, held, threads),
     ) = match read.await {
         Ok(rows) => rows,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
 
     // Format as markdown
@@ -1040,7 +1040,7 @@ pub(super) async fn read_project(orch: &Orchestrator, project_key: &str) -> Stri
     }
     output.push('\n');
 
-    output
+    Ok(output)
 }
 
 /// The `## Threads` section: every active thread by name, linked, with the
@@ -1719,7 +1719,7 @@ fn render_main_in_flight(
     out.push('\n');
 }
 
-pub(super) async fn read_projects(db: &LocalDb) -> String {
+pub(super) async fn read_projects(db: &LocalDb) -> Result<String, String> {
     let projects = match read_resource(db, |conn| {
         Box::pin(async move {
             let mut rows = conn
@@ -1742,7 +1742,7 @@ pub(super) async fn read_projects(db: &LocalDb) -> String {
     .await
     {
         Ok(projects) => projects,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
 
     let mut out = String::from("# Projects\n\n");
@@ -1762,7 +1762,7 @@ pub(super) async fn read_projects(db: &LocalDb) -> String {
         out.push_str("No projects.\n");
     }
     out.push('\n');
-    out
+    Ok(out)
 }
 
 fn render_configured_reference(
@@ -1857,11 +1857,14 @@ async fn project_repo_path_row(db: &LocalDb, project_key: &str) -> Result<String
     .await
 }
 
-pub(super) async fn read_project_references(orch: &Orchestrator, project_key: &str) -> String {
+pub(super) async fn read_project_references(
+    orch: &Orchestrator,
+    project_key: &str,
+) -> Result<String, String> {
     let lookup = cairn_uri::canonical_project(project_key);
     let repo_path = match project_repo_path_row(&orch.db.local, project_key).await {
         Ok(repo_path) => repo_path,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     let config = cairn_core::config::project_settings::load_project_settings_read_only(
         std::path::Path::new(&repo_path),
@@ -1876,7 +1879,7 @@ pub(super) async fn read_project_references(orch: &Orchestrator, project_key: &s
             "Add references at `{}`.\n",
             build_project_references_uri(&lookup)
         ));
-        return out;
+        return Ok(out);
     }
     for reference in &references {
         if let Some(status) = statuses.iter().find(|status| status.name == reference.name) {
@@ -1885,34 +1888,45 @@ pub(super) async fn read_project_references(orch: &Orchestrator, project_key: &s
             ));
         }
     }
-    out
+    Ok(out)
 }
 
 pub(super) async fn read_project_reference(
     orch: &Orchestrator,
     project_key: &str,
     name: &str,
-) -> String {
+) -> Result<String, String> {
     let lookup = cairn_uri::canonical_project(project_key);
     let repo_path = match project_repo_path_row(&orch.db.local, project_key).await {
         Ok(repo_path) => repo_path,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     let config = cairn_core::config::project_settings::load_project_settings_read_only(
         std::path::Path::new(&repo_path),
     );
     let references = config.references.clone().unwrap_or_default();
     let Some(reference) = references.iter().find(|reference| reference.name == name) else {
-        return format!("Project reference '{}' not found in {}", name, lookup);
+        return Err(format!(
+            "Project reference '{}' not found in {}",
+            name, lookup
+        ));
     };
     let statuses = cairn_core::references::list_reference_status(&orch.config_dir, &references);
     let Some(status) = statuses.iter().find(|status| status.name == name) else {
-        return format!("Project reference '{}' not found in {}", name, lookup);
+        return Err(format!(
+            "Project reference '{}' not found in {}",
+            name, lookup
+        ));
     };
-    render_configured_reference(&lookup, reference, status, true)
+    Ok(render_configured_reference(
+        &lookup, reference, status, true,
+    ))
 }
 
-pub(super) async fn read_project_settings(orch: &Orchestrator, project_key: &str) -> String {
+pub(super) async fn read_project_settings(
+    orch: &Orchestrator,
+    project_key: &str,
+) -> Result<String, String> {
     let routed_db = orch.db.for_project(project_key).await;
     let lookup = cairn_uri::canonical_project(project_key);
     let requested_key = project_key.to_owned();
@@ -1939,7 +1953,7 @@ pub(super) async fn read_project_settings(orch: &Orchestrator, project_key: &str
         .await
         {
             Ok(row) => row,
-            Err(error) => return error,
+            Err(error) => return Err(error),
         };
 
     let repo = std::path::Path::new(&repo_path);
@@ -2027,7 +2041,7 @@ pub(super) async fn read_project_settings(orch: &Orchestrator, project_key: &str
     }
     out.push('\n');
 
-    out
+    Ok(out)
 }
 
 /// The checks in force for new work: what the default branch's tip commit
@@ -2278,7 +2292,9 @@ mod project_issues_query_tests {
                 "{}",
                 page.body
             );
-            let issue = crate::issue::read_issue(&db, &db, "lbl", number).await;
+            let issue = crate::issue::read_issue(&db, &db, "lbl", number)
+                .await
+                .unwrap();
             assert!(issue.contains(&format!("Status: {status} |")), "{issue}");
             assert_eq!(
                 status
@@ -2370,7 +2386,7 @@ mod project_issues_query_tests {
             std::sync::Arc::new(crate::ResourcesHost),
         )
         .build();
-        let overview = read_project(&orch, "lbl").await;
+        let overview = read_project(&orch, "lbl").await.unwrap();
         assert!(
             overview.contains(&format!(
                 "(cairn://p/lbl/1) Rerun after the fix — exec 1 — {HELD_SUMMARY}\n"
@@ -2421,7 +2437,7 @@ mod project_issues_query_tests {
             std::sync::Arc::new(crate::ResourcesHost),
         )
         .build();
-        let overview = read_project(&orch, "lbl").await;
+        let overview = read_project(&orch, "lbl").await.unwrap();
         assert!(
             overview.contains("[design](cairn://p/lbl/design), [general](cairn://p/lbl/general)"),
             "{overview}"
@@ -2806,7 +2822,7 @@ mod ref_store_render_tests {
         .await
         .unwrap();
 
-        let page = read_project(&orch, "page").await;
+        let page = read_project(&orch, "page").await.unwrap();
         assert!(page.contains("failed after 0m: git gc: out of disk"));
     }
 }

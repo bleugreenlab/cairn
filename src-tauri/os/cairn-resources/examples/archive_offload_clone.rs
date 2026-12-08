@@ -294,7 +294,7 @@ async fn snapshot(path: &str, archive: &str, limit: &str) -> Res<Json> {
         let jobs = jobs_of(&db, execution).await?;
         let mut chats = BTreeMap::new();
         for job in &jobs {
-            let raw = render_job_chat_raw_json(&db, job).await;
+            let raw = render_job_chat_raw_json(&db, job).await?;
             stubs += raw.matches(STUB_PREFIX).count();
             chats.insert(job.clone(), sha(raw.as_bytes()));
         }
@@ -421,7 +421,7 @@ async fn probe(path: &str, archive: &str, execution: &str) -> Res<Json> {
     let jobs = jobs_of(&db, execution).await?;
     let mut chats = Vec::new();
     for job in &jobs {
-        let raw = render_job_chat_raw_json(&db, job).await;
+        let raw = render_job_chat_raw_json(&db, job).await?;
         chats.push(json!({
             "job": job,
             "bytes": raw.len(),

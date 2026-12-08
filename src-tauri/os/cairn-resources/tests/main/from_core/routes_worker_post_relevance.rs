@@ -26,7 +26,9 @@ async fn other_directs(orch: &Orchestrator) -> Vec<(String, String)> {
 }
 
 async fn read_post(orch: &Orchestrator, post: &Post) -> String {
-    cairn_resources::testing::posts::read_post(&orch.db.local, Some(orch), post.id, &[]).await
+    cairn_resources::testing::posts::read_post(&orch.db.local, Some(orch), post.id, &[])
+        .await
+        .unwrap()
 }
 
 /// Acceptance 2, 3 (attribution) and 6: one admitted pick hears the post as

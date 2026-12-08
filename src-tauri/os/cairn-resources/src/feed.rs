@@ -153,7 +153,7 @@ pub(super) async fn read_home_feed(
     task_name: Option<&str>,
     params: &[QueryParam],
     limits: ReadLimits,
-) -> String {
+) -> Result<String, String> {
     let NodeCoordinate {
         project,
         number,
@@ -162,7 +162,7 @@ pub(super) async fn read_home_feed(
     } = node;
     let (limit, json) = match options(params, limits) {
         Ok(options) => options,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     let routed = orch.db.for_project(project).await;
     let home = match resolve_feed_home(
@@ -177,20 +177,20 @@ pub(super) async fn read_home_feed(
     .await
     {
         Ok(home) => home,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     // Fail closed: a page whose issuance did not commit is never rendered, so a
     // token an agent can see always has a server record of what it showed.
     let page = match orch.db.local.issue_feed_page(&home, limit).await {
         Ok(page) => page,
-        Err(error) => return format!("Failed to read feed: {error}"),
+        Err(error) => return Err(format!("Failed to read feed: {error}")),
     };
     let uri = build_home_feed_uri(project, number, exec_seq, node_id, task_name);
-    if json {
+    Ok(if json {
         render_json(&uri, &page)
     } else {
         render_markdown(&orch.db.local, Some(orch), &uri, &page).await
-    }
+    })
 }
 
 #[cfg(test)]

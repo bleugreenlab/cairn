@@ -91,25 +91,28 @@ pub(super) async fn resolve_migrated_thread_uri(
     Ok(Some((mapped, canonical)))
 }
 
-pub(super) async fn read_project_threads(db: &LocalDb, project_key: &str) -> String {
+pub(super) async fn read_project_threads(
+    db: &LocalDb,
+    project_key: &str,
+) -> Result<String, String> {
     let project_key = project_key.to_owned();
     read_resource(db, move |conn| {
         Box::pin(async move {
             let project_key = project_key.as_str();
             let project = match lookup_project_by_key(conn, project_key).await {
                 Ok(v) => v,
-                Err(e) => return Ok(e),
+                Err(e) => return Err(e),
             };
             // Active only. This collection is what an agent reads to find the threads it
             // can address, so a closed thread must not appear in it — while its own
             // canonical URI keeps resolving, transcript and children intact, so it can be
             // read and reopened.
             let mut rows = match conn.query("SELECT name, jurisdiction, status, attention, updated_at FROM threads WHERE project_id = ?1 AND status = 'active' ORDER BY name", params![project.project_id.as_str()]).await {
-                Ok(v) => v, Err(e) => return Ok(format!("Failed to load project threads: {e}"))
+                Ok(v) => v, Err(e) => return Err(format!("Failed to load project threads: {e}"))
             };
             let mut out = format!("# Threads — {}\n\n", project.project_key);
             let mut count = 0;
-            while let Ok(Some(row)) = rows.next().await {
+            while let Some(row) = rows.next().await.map_err(|error| format!("Failed to load project threads: {error}"))? {
                 let (Ok(name), Ok(jurisdiction), Ok(status), Ok(attention), Ok(updated_at)) = (
                     row.text(0),
                     row.opt_text(1),
@@ -130,7 +133,6 @@ pub(super) async fn read_project_threads(db: &LocalDb, project_key: &str) -> Str
         })
     })
     .await
-    .unwrap_or_else(|error| error)
 }
 
 /// What appending to a thread does to its session, said where a caller decides
@@ -299,7 +301,7 @@ mod tests {
     #[tokio::test]
     async fn collection_and_overview_render_first_class_thread_fields() {
         let db = fixture().await;
-        let collection = read_project_threads(&db, "thr").await;
+        let collection = read_project_threads(&db, "thr").await.unwrap();
         assert!(collection.contains("Jurisdiction: Own architecture decisions"));
     }
 
@@ -319,7 +321,7 @@ mod tests {
         .await
         .unwrap();
 
-        let collection = read_project_threads(&db, "thr").await;
+        let collection = read_project_threads(&db, "thr").await.unwrap();
         assert!(collection.contains("[design-review](cairn://p/thr/design-review)"));
         assert!(
             !collection.contains("retired-topic"),
@@ -360,7 +362,9 @@ mod tests {
             .await
             .unwrap();
 
-        let wakes = super::super::node::read_node_wakes(&db, "thr", 0, 0, "design-review").await;
+        let wakes = super::super::node::read_node_wakes(&db, "thr", 0, 0, "design-review")
+            .await
+            .unwrap();
 
         assert!(
             wakes.contains("This thread parents these children")
@@ -576,8 +580,12 @@ mod tests {
         assert_eq!(job_count(&db).await, 0);
 
         for body in [
-            super::super::node::read_node_wakes(&db, "thr", 0, 0, "design-review").await,
-            super::super::node::read_job_todos(&db, "thr", 0, 0, "design-review", None).await,
+            super::super::node::read_node_wakes(&db, "thr", 0, 0, "design-review")
+                .await
+                .unwrap(),
+            super::super::node::read_job_todos(&db, "thr", 0, 0, "design-review", None)
+                .await
+                .unwrap(),
             super::super::node::read_node_tasks(
                 &db,
                 "thr",
@@ -587,7 +595,8 @@ mod tests {
                 None,
                 &Default::default(),
             )
-            .await,
+            .await
+            .unwrap(),
         ] {
             assert!(body.contains("has no session yet"), "{body}");
             assert!(body.contains("cairn://p/thr/design-review"), "{body}");
@@ -636,7 +645,8 @@ mod tests {
             Some(50),
             0,
         )
-        .await;
+        .await
+        .unwrap();
         assert!(
             collection.contains("cairn://p/thr/design-review/chat?offset=0&limit=3"),
             "the range is derived from the thread's live chat URI, not persisted: {collection}"
@@ -650,7 +660,8 @@ mod tests {
             &job_id,
             1,
         )
-        .await;
+        .await
+        .unwrap();
         assert!(
             member.contains("Settled the initial layout question."),
             "{member}"

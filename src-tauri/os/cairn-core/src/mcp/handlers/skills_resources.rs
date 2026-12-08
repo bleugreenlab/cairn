@@ -219,7 +219,7 @@ pub async fn read_skills_collection(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     explicit_project: Option<&str>,
-) -> String {
+) -> Result<String, String> {
     // Resolve project context: explicit project key + id + path, or current run.
     let (_project_id, project_key, project_path) = if let Some(project) = explicit_project {
         match project_path_by_key(orch, project).await {
@@ -229,7 +229,7 @@ pub async fn read_skills_collection(
                     .ok();
                 (id, Some(cairn_uri::canonical_project(project)), Some(base))
             }
-            Err(e) => return e,
+            Err(e) => return Err(e),
         }
     } else {
         match super::run_context::lookup_run(&orch.db.local, request).await {
@@ -250,7 +250,7 @@ pub async fn read_skills_collection(
         project_path.as_deref(),
     )) {
         Ok(rows) => rows,
-        Err(e) => return format!("Error listing skills: {e}"),
+        Err(e) => return Err(format!("Error listing skills: {e}")),
     };
     let policy =
         crate::config::contextual_packages::load_contextual_packages(project_path.as_deref());
@@ -269,7 +269,7 @@ pub async fn read_skills_collection(
     out.push_str(&format!(
         "- [create skill]({create_uri}): required `payload.name`, `payload.description`, `payload.prompt`; optional `payload.allowedTools`, `payload.model`, `payload.sourceIssue`\n",
     ));
-    out
+    Ok(out)
 }
 
 /// Resolve and render a skill package given a scope URI context.
@@ -279,7 +279,7 @@ pub async fn read_skill(
     skill_id: &str,
     path: &[String],
     explicit_project: Option<&str>,
-) -> String {
+) -> Result<String, String> {
     let (_project_id, project_path) = if let Some(project) = explicit_project {
         match project_path_by_key(orch, project).await {
             Ok(base) => {
@@ -288,7 +288,7 @@ pub async fn read_skill(
                     .ok();
                 (id, Some(base))
             }
-            Err(e) => return e,
+            Err(e) => return Err(e),
         }
     } else {
         match super::run_context::lookup_run(&orch.db.local, request).await {
@@ -312,7 +312,7 @@ pub async fn read_skill(
     ) {
         Ok(Some(skill)) => skill,
         Ok(None) => {
-            return match explicit_project {
+            return Err(match explicit_project {
                 Some(project) => {
                     format!(
                         "Skill not found in project {}: {skill_id}",
@@ -320,9 +320,9 @@ pub async fn read_skill(
                     )
                 }
                 None => format!("Skill not found: {skill_id}"),
-            }
+            });
         }
-        Err(e) => return format!("Error loading skill: {e}"),
+        Err(e) => return Err(format!("Error loading skill: {e}")),
     };
 
     let policy =
@@ -332,13 +332,13 @@ pub async fn read_skill(
         &skill.id,
         &skill.bundles,
     ) {
-        return match explicit_project {
+        return Err(match explicit_project {
             Some(project) => format!(
                 "Skill not found in project {}: {skill_id}",
                 cairn_uri::canonical_project(project)
             ),
             None => format!("Skill not found: {skill_id}"),
-        };
+        });
     }
 
     let scope = match explicit_project {
@@ -347,15 +347,15 @@ pub async fn read_skill(
     };
 
     if path.is_empty() {
-        return render_skill(&skill, Some(&scope));
+        return Ok(render_skill(&skill, Some(&scope)));
     }
 
     // SKILL.md content is served at the skill root, not as a sub-resource.
     if path.len() == 1 && path[0].eq_ignore_ascii_case("SKILL.md") {
-        return format!(
+        return Err(format!(
             "SKILL.md content is served at the skill root: {}",
             scope.skill_uri(&skill.id, &[])
-        );
+        ));
     }
 
     read_skill_subpath(&skill, path, &scope)
@@ -439,18 +439,19 @@ pub fn render_skill(skill: &FileSkill, scope: Option<&SkillScopeUri>) -> String 
     out
 }
 
-fn read_skill_subpath(skill: &FileSkill, path: &[String], scope: &SkillScopeUri) -> String {
-    let resolved = match resolve_safe_path(&skill.dir_path, path) {
-        Ok(resolved) => resolved,
-        Err(e) => return e,
-    };
+fn read_skill_subpath(
+    skill: &FileSkill,
+    path: &[String],
+    scope: &SkillScopeUri,
+) -> Result<String, String> {
+    let resolved = resolve_safe_path(&skill.dir_path, path)?;
 
     if resolved.is_dir() {
         render_directory(skill, path, &resolved, scope)
     } else {
         match std::fs::read_to_string(&resolved) {
-            Ok(content) => content,
-            Err(e) => format!("Failed to read {}: {e}", path.join("/")),
+            Ok(content) => Ok(content),
+            Err(e) => Err(format!("Failed to read {}: {e}", path.join("/"))),
         }
     }
 }
@@ -460,7 +461,7 @@ fn render_directory(
     path: &[String],
     resolved: &Path,
     scope: &SkillScopeUri,
-) -> String {
+) -> Result<String, String> {
     let rel = path.join("/");
     let mut out = format!("# {}/{}\n\n", skill.id, rel);
 
@@ -473,13 +474,13 @@ fn render_directory(
                 Some((name, is_dir))
             })
             .collect(),
-        Err(e) => return format!("Failed to read directory {rel}: {e}"),
+        Err(e) => return Err(format!("Failed to read directory {rel}: {e}")),
     };
     entries.sort();
 
     if entries.is_empty() {
         out.push_str("(empty)\n");
-        return out;
+        return Ok(out);
     }
 
     for (name, is_dir) in entries {
@@ -492,7 +493,7 @@ fn render_directory(
             scope.skill_uri(&skill.id, &child)
         ));
     }
-    out
+    Ok(out)
 }
 
 /// Join package-relative segments under `dir_path`, rejecting traversal/escape.
@@ -631,14 +632,23 @@ mod tests {
             &["references".to_string()],
             &SkillScopeUri::Contextual,
         );
-        assert!(listing.contains("a.md"));
+        assert!(listing.unwrap().contains("a.md"));
 
         let content = read_skill_subpath(
             &skill,
             &["references".to_string(), "a.md".to_string()],
             &SkillScopeUri::Contextual,
         );
-        assert_eq!(content, "alpha");
+        assert_eq!(content.unwrap(), "alpha");
+        let missing = read_skill_subpath(
+            &skill,
+            &["references".to_string(), "missing.md".to_string()],
+            &SkillScopeUri::Contextual,
+        );
+        assert!(missing.unwrap_err().contains("Path not found"));
+        assert!(
+            read_skill_subpath(&skill, &["..".to_string()], &SkillScopeUri::Contextual,).is_err()
+        );
     }
 
     // --- worktree-vs-base project skill resolution -----------------------

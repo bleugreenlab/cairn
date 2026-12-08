@@ -378,12 +378,11 @@ pub async fn list_grant_summaries(db: &LocalDb) -> Result<Vec<GrantSummary>, Str
 }
 
 /// `cairn://grants` — every grant in the workspace.
-pub async fn read_grants(db: &LocalDb) -> String {
+pub async fn read_grants(db: &LocalDb) -> Result<String, String> {
     let at = now();
-    let grants = match authorization::list_grants(db, 200).await {
-        Ok(grants) => grants,
-        Err(error) => return format!("# Authority grants\n\nCould not read grants: {error}"),
-    };
+    let grants = authorization::list_grants(db, 200)
+        .await
+        .map_err(|error| format!("Could not read grants: {error}"))?;
 
     let mut out = String::from("# Authority grants\n\n");
     if grants.is_empty() {
@@ -392,7 +391,7 @@ pub async fn read_grants(db: &LocalDb) -> String {
              when an operator approves a named authority boundary, such as installing a \
              workspace MCP server or writing a capability-bearing workspace setting.\n",
         );
-        return out;
+        return Ok(out);
     }
 
     let (active, spent): (Vec<_>, Vec<_>) = grants.iter().partition(|grant| !grant.is_spent(at));
@@ -415,30 +414,27 @@ pub async fn read_grants(db: &LocalDb) -> String {
             out.push('\n');
         }
     }
-    out
+    Ok(out)
 }
 
 /// `cairn://grants?view=decisions` — the authorization journal.
-pub async fn read_decisions(db: &LocalDb) -> String {
-    let decisions = match authorization::recent_decisions(db, 100).await {
-        Ok(decisions) => decisions,
-        Err(error) => {
-            return format!("# Authorization decisions\n\nCould not read decisions: {error}")
-        }
-    };
+pub async fn read_decisions(db: &LocalDb) -> Result<String, String> {
+    let decisions = authorization::recent_decisions(db, 100)
+        .await
+        .map_err(|error| format!("Could not read decisions: {error}"))?;
     let mut out = String::from("# Authorization decisions\n\n");
     if decisions.is_empty() {
         out.push_str(
             "No decisions recorded. Only approval-required outcomes are journaled; ordinary \
              direct work is deliberately absent so the boundary crossings stay visible.\n",
         );
-        return out;
+        return Ok(out);
     }
     for decision in &decisions {
         out.push_str(&render_decision(decision));
         out.push('\n');
     }
-    out
+    Ok(out)
 }
 
 /// How long a lease has left, which is what an operator wants from an expiry
@@ -506,15 +502,12 @@ pub fn read_leases() -> String {
 /// and what of that has leaked. An operator reading this is usually asking
 /// "what do I still have to do myself", so the rotation column is the point of
 /// the table and an unrotated incident stays visible however much was contained.
-pub async fn read_incidents(db: &LocalDb) -> String {
+pub async fn read_incidents(db: &LocalDb) -> Result<String, String> {
     use cairn_core::security::remediation::store;
 
-    let incidents = match store::list_incidents(db, 100).await {
-        Ok(incidents) => incidents,
-        Err(error) => {
-            return format!("# Disclosure incidents\n\nCould not read incidents: {error}")
-        }
-    };
+    let incidents = store::list_incidents(db, 100)
+        .await
+        .map_err(|error| format!("Could not read incidents: {error}"))?;
 
     let mut out = String::from("# Disclosure incidents\n\n");
     if incidents.is_empty() {
@@ -524,7 +517,7 @@ pub async fn read_incidents(db: &LocalDb) -> String {
              operator. Recording one revokes the authority it carries, inventories every store \
              that holds it, and withholds those records the read path can gate.\n",
         );
-        return out;
+        return Ok(out);
     }
 
     out.push_str(
@@ -628,18 +621,17 @@ pub async fn read_incidents(db: &LocalDb) -> String {
         }
     }
 
-    out
+    Ok(out)
 }
 
 /// `cairn://grants/{id}` — one grant and everything it authorized.
-pub async fn read_grant(db: &LocalDb, id: &str) -> String {
+pub async fn read_grant(db: &LocalDb, id: &str) -> Result<String, String> {
     let at = now();
     let stored_id = stored_grant_id(id);
-    let grant = match authorization::get_grant(db, &stored_id).await {
-        Ok(Some(grant)) => grant,
-        Ok(None) => return format!("# Authority grant\n\nNo grant with id `{id}`."),
-        Err(error) => return format!("# Authority grant\n\nCould not read grant: {error}"),
-    };
+    let grant = authorization::get_grant(db, &stored_id)
+        .await
+        .map_err(|error| format!("Could not read grant `{id}`: {error}"))?
+        .ok_or_else(|| format!("No grant with id `{id}`."))?;
 
     let display_id = render_uuid_id(&grant.id);
     let mut out = format!("# Authority grant `{display_id}`\n\n");
@@ -713,7 +705,7 @@ pub async fn read_grant(db: &LocalDb, id: &str) -> String {
         Ok(_) => out.push_str("\nNo decision has cited this grant yet.\n"),
         Err(error) => out.push_str(&format!("\nCould not read decisions: {error}\n")),
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]

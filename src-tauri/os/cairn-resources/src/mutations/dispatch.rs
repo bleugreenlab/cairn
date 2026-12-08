@@ -792,7 +792,8 @@ pub async fn dispatch_resource_change_under_store(
             cairn_core::browsers::BridgeFormat::Markdown,
             cairn_web::Mode::Full,
         )
-        .await;
+        .await
+        .unwrap_or_else(|error| error);
         format!("{summary}\n\n{page}")
     } else {
         summary

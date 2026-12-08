@@ -1826,12 +1826,12 @@ pub(crate) fn read_pack(
     library: &LibraryContext,
     machines: &MachineServiceSnapshot,
     pack_id: &str,
-) -> String {
+) -> Result<String, String> {
     let catalog = pack_catalog(config_dir, library, machines);
-    match catalog.find(pack_id) {
-        Some(entry) => render_pack(entry),
-        None => format!("Pack not found: {pack_id}"),
-    }
+    catalog
+        .find(pack_id)
+        .map(render_pack)
+        .ok_or_else(|| format!("Pack not found: {pack_id}"))
 }
 
 fn render_pack(entry: &PackCatalogEntry) -> String {

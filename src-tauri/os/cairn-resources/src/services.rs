@@ -110,15 +110,15 @@ fn log_uri(target: &ServiceRef) -> String {
     }
 }
 
-pub(crate) async fn read_index(orch: &Orchestrator, project: &str) -> String {
+pub(crate) async fn read_index(orch: &Orchestrator, project: &str) -> Result<String, String> {
     let project_id = match project_id_for_key(orch, project).await {
         Ok(id) => id,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     let (revision, listings) =
         match supervisor::declarations(orch, &project_id, &ServiceOwner::Project).await {
             Ok(found) => found,
-            Err(error) => return format!("Could not read the services of {project}: {error}"),
+            Err(error) => return Err(format!("Could not read the services of {project}: {error}")),
         };
     let mut out = format!(
         "# Services — {project}\n\nDeclared under `.cairn/services/` at base {}. {} service(s). \
@@ -128,7 +128,7 @@ pub(crate) async fn read_index(orch: &Orchestrator, project: &str) -> String {
     );
     if listings.is_empty() {
         out.push_str("No services are declared.\n");
-        return out;
+        return Ok(out);
     }
     out.push_str("| Service | State | Start | Executor | Generation | Source | Uptime | Restarts | Last error |\n");
     out.push_str("|---|---|---|---|---|---|---|---|---|\n");
@@ -161,21 +161,25 @@ pub(crate) async fn read_index(orch: &Orchestrator, project: &str) -> String {
             error = cell(&error),
         ));
     }
-    out
+    Ok(out)
 }
 
 /// The services a thread has written, newest version of each.
-pub(crate) async fn read_thread_index(orch: &Orchestrator, project: &str, thread: &str) -> String {
+pub(crate) async fn read_thread_index(
+    orch: &Orchestrator,
+    project: &str,
+    thread: &str,
+) -> Result<String, String> {
     let project_key = cairn_uri::canonical_project(project);
     let db = orch.db.for_project(project).await;
     let (project_id, owner) = match thread_store::resolve_owner(&db, &project_key, thread).await {
         Ok(found) => found,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     let thread_id = owner.thread_id().unwrap_or_default().to_string();
     let rows = match thread_store::list_latest(&db, &thread_id).await {
         Ok(rows) => rows,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     let mut out = format!(
         "# Services — {}\n\n{} service(s) this thread has written. Write one at `{}/<name>`: a page is \
@@ -186,7 +190,7 @@ pub(crate) async fn read_thread_index(orch: &Orchestrator, project: &str, thread
     );
     if rows.is_empty() {
         out.push_str("No services yet.\n");
-        return out;
+        return Ok(out);
     }
     out.push_str("| Service | Title | State | Version | Serving | Generation | Uptime | Restarts | Last error |\n");
     out.push_str("|---|---|---|---|---|---|---|---|---|\n");
@@ -215,7 +219,7 @@ pub(crate) async fn read_thread_index(orch: &Orchestrator, project: &str, thread
             error = cell(status.as_ref().and_then(|s| s.last_error.as_deref()).unwrap_or("")),
         ));
     }
-    out
+    Ok(out)
 }
 
 /// The newest stored version whose package is the one the service serves.
@@ -457,10 +461,14 @@ async fn live_sections(
     out
 }
 
-pub(crate) async fn read_service(orch: &Orchestrator, project: &str, service: &str) -> String {
+pub(crate) async fn read_service(
+    orch: &Orchestrator,
+    project: &str,
+    service: &str,
+) -> Result<String, String> {
     let target = match resolve(orch, project, None, service).await {
         Ok(target) => target,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     let declared = supervisor::declarations(orch, &target.project_id, &target.owner)
         .await
@@ -497,7 +505,7 @@ pub(crate) async fn read_service(orch: &Orchestrator, project: &str, service: &s
         Err(error) => out.push_str(&format!("Could not read the declaration: {error}\n\n")),
     }
     out.push_str(&live_sections(orch, &target, status.as_ref(), None).await);
-    out
+    Ok(out)
 }
 
 /// A thread's service: what the thread wrote, which version is serving, and
@@ -508,46 +516,50 @@ pub(crate) async fn read_thread_service(
     thread: &str,
     service: &str,
     params: &[QueryParam],
-) -> String {
+) -> Result<String, String> {
     let mut format_json = false;
     let mut version = None;
     for param in params {
         match param.key.as_str() {
             "format" if param.value == "json" => format_json = true,
-            "format" => return format!("`format` must be json, not `{}`", param.value),
+            "format" => return Err(format!("`format` must be json, not `{}`", param.value)),
             "version" => match param.value.parse::<i64>() {
                 Ok(value) if value > 0 => version = Some(value),
                 _ => {
-                    return format!(
+                    return Err(format!(
                         "`version` must be a positive integer, not `{}`",
                         param.value
-                    )
+                    ))
                 }
             },
             other => {
-                return format!("Query parameter `{other}` is not supported on a thread service")
+                return Err(format!(
+                    "Query parameter `{other}` is not supported on a thread service"
+                ))
             }
         }
     }
     let target = match resolve(orch, project, Some(thread), service).await {
         Ok(target) => target,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     let uri = target.owner.home(&target.project_key, service);
     let db = match owning_db(orch, &target).await {
         Ok(db) => db,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     let thread_id = target.owner.thread_id().unwrap_or_default().to_string();
     let row = match thread_store::load(&db, &thread_id, service, version).await {
         Ok(row) => row,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     if format_json {
-        return match &row {
-            Some(row) => serde_json::to_string_pretty(&row.data).unwrap_or_else(|_| "null".into()),
+        return Ok(match &row {
+            Some(row) => {
+                serde_json::to_string_pretty(&row.data).map_err(|error| error.to_string())?
+            }
             None => "null".to_string(),
-        };
+        });
     }
     let status = target.status(orch);
     let serving = serving_version(&db, &target.owner, service, status.as_ref()).await;
@@ -608,7 +620,7 @@ pub(crate) async fn read_thread_service(
         }
     }
     out.push_str(&live_sections(orch, &target, status.as_ref(), serving).await);
-    out
+    Ok(out)
 }
 
 pub(crate) async fn read_status(
@@ -616,21 +628,21 @@ pub(crate) async fn read_status(
     project: &str,
     thread: Option<&str>,
     service: &str,
-) -> String {
+) -> Result<String, String> {
     let target = match resolve(orch, project, thread, service).await {
         Ok(target) => target,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     let status = target.status(orch);
     let serving = match owning_db(orch, &target).await {
         Ok(db) => serving_version(&db, &target.owner, service, status.as_ref()).await,
         Err(_) => None,
     };
-    format!(
+    Ok(format!(
         "# Status — service `{service}`\n\n{}{}\n{CONFINEMENT_NOTE}\n",
         status_block(status.as_ref(), serving),
         schedule_block(orch, &target, status.as_ref()).await
-    )
+    ))
 }
 
 pub(crate) async fn read_log(
@@ -640,10 +652,10 @@ pub(crate) async fn read_log(
     service: &str,
     params: &[QueryParam],
     limits: cairn_core::internal::resource_support::paging::ReadLimits,
-) -> String {
+) -> Result<String, String> {
     log_page(orch, project, thread, service, params, limits)
         .await
-        .map_or_else(|error| error, |page| page.body)
+        .map(|page| page.body)
 }
 
 /// One page of a service's log, oldest first, which the read view continues

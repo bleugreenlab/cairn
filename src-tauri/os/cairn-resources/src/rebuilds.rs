@@ -126,18 +126,21 @@ pub(super) async fn read_collection(
     db: &LocalDb,
     params: &[QueryParam],
     limits: ReadLimits,
-) -> String {
-    match list_page(db, params, limits).await {
-        Ok(page) => page.body,
-        Err(error) => format!("Unable to read rebuild ledger: {error}"),
-    }
+) -> Result<String, String> {
+    list_page(db, params, limits)
+        .await
+        .map(|page| page.body)
+        .map_err(|error| format!("Unable to read rebuild ledger: {error}"))
 }
 
-pub(super) async fn read_rebuild(db: &LocalDb, id: &str) -> String {
+pub(super) async fn read_rebuild(db: &LocalDb, id: &str) -> Result<String, String> {
     match db.get_rebuild(id).await {
-        Ok(Some(row)) => format!("{NOTICE}\n\n{}", render_record(&row)),
-        Ok(None) => format!("No rebuild is recorded at {}.", build_rebuild_uri(id)),
-        Err(error) => format!("Unable to read {}: {error}", build_rebuild_uri(id)),
+        Ok(Some(row)) => Ok(format!("{NOTICE}\n\n{}", render_record(&row))),
+        Ok(None) => Err(format!(
+            "No rebuild is recorded at {}.",
+            build_rebuild_uri(id)
+        )),
+        Err(error) => Err(format!("Unable to read {}: {error}", build_rebuild_uri(id))),
     }
 }
 
@@ -206,7 +209,7 @@ mod tests {
         assert_eq!(page.shown, 1);
         assert!(page.body.contains("cairn://rebuilds/rebuild-1"));
         assert!(page.body.contains("malformed_line"));
-        let member = read_rebuild(&db, "rebuild-1").await;
+        let member = read_rebuild(&db, "rebuild-1").await.unwrap();
         for expected in [
             "inconclusive",
             "verify timed out",

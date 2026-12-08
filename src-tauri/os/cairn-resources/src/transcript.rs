@@ -373,7 +373,7 @@ pub(super) async fn render_single_event(
     run_id: &str,
     event_seq: i32,
     hot: Result<Option<HotPage>, String>,
-) -> String {
+) -> Result<String, String> {
     let mut reader = HistoryReader::new(db);
     let selected = match hot {
         Ok(Some(page)) => Ok(page
@@ -387,12 +387,12 @@ pub(super) async fn render_single_event(
                 .run_event_by_sequence(run_id, i64::from(event_seq))
                 .await
         }
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     let row = match selected {
         Ok(Some(row)) => row,
-        Ok(None) => return format!("Event with sequence {} not found", event_seq),
-        Err(error) => return error.to_string(),
+        Ok(None) => return Err(format!("Event with sequence {} not found", event_seq)),
+        Err(error) => return Err(error.to_string()),
     };
     let HistoryRow { event, extras, .. } = row;
     let resolved_tool_name = match unresolved_tool_use_id(&event.event_type, &event.data) {
@@ -409,7 +409,7 @@ pub(super) async fn render_single_event(
     if event.event_type == "assistant" {
         append_recorded_write_reports(db, run_id, &event.data, &mut rendered).await;
     }
-    rendered
+    Ok(rendered)
 }
 
 /// The report each `write` call in an assistant event recorded in the write
@@ -2565,7 +2565,9 @@ mod tests {
         .await
         .unwrap();
 
-        let rendered = render_single_event(&db, "run-1", 2, Ok(None)).await;
+        let rendered = render_single_event(&db, "run-1", 2, Ok(None))
+            .await
+            .unwrap();
         assert_eq!(db.live_connections(), 0);
 
         assert!(rendered.contains("body"));

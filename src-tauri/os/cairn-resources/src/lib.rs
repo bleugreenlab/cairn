@@ -169,6 +169,6 @@ pub(crate) use transcript::{era_source_digest, navigation_passage_event_id};
 pub async fn render_job_chat_raw_json(
     db: &cairn_core::internal::storage::LocalDb,
     job_id: &str,
-) -> String {
+) -> Result<String, String> {
     node::render_job_chat_raw(db, job_id, transcript::RawTranscriptFormat::Json).await
 }

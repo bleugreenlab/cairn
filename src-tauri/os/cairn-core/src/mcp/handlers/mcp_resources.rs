@@ -106,7 +106,7 @@ pub async fn handle_mcp_read(
     request: &McpCallbackRequest,
     server: Option<String>,
     resource: Option<String>,
-) -> String {
+) -> Result<String, String> {
     let caller = McpCaller::resolve(orch, request).await;
 
     // A machine service is described from its instance set, which needs no
@@ -120,25 +120,30 @@ pub async fn handle_mcp_read(
             let key = match entry {
                 Ok(key) => key,
                 Err(reason) => {
-                    return format!(
+                    return Err(format!(
                     "MCP server '{server}' is a machine service that reaches no service: {reason}"
-                )
+                ));
                 }
             };
             if resource.is_some() {
-                return format!(
+                return Err(format!(
                     "`{server}` advertises tools, not resources, through Cairn; run \
                      `cairn://mcp/{server}/<tool>`, and read `cairn://mcp/{server}` for each \
                      machine's tools."
-                );
+                ));
             }
             let instances = crate::project_services::supervisor::machine::instances(orch, &key);
-            return describe_machine_service(server, &key, &instances, &caller.machines.machines);
+            return Ok(describe_machine_service(
+                server,
+                &key,
+                &instances,
+                &caller.machines.machines,
+            ));
         }
     }
 
     let Some(gateway) = orch.mcp_gateway() else {
-        return "MCP gateway is not available in this host".to_string();
+        return Err("MCP gateway is not available in this host".to_string());
     };
     let session_key = &caller.session_key;
     let servers = &caller.servers;
@@ -150,19 +155,19 @@ pub async fn handle_mcp_read(
             let instances_for = |key: &MachineServiceKey| {
                 crate::project_services::supervisor::machine::instances(orch, key)
             };
-            list_servers(gateway.as_ref(), &read, servers, &instances_for).await
+            Ok(list_servers(gateway.as_ref(), &read, servers, &instances_for).await)
         }
         // One server: full tool inputSchemas + resources.
         (Some(server), None) => {
             let Some(entry) = servers.get(&server) else {
-                return unknown_server(&orch.config_dir, &server, servers);
+                return Err(unknown_server(&orch.config_dir, &server, servers));
             };
-            describe_server(gateway.as_ref(), &read, &read.target(&server, entry)).await
+            Ok(describe_server(gateway.as_ref(), &read, &read.target(&server, entry)).await)
         }
         // Proxied resources/read.
         (Some(server), Some(uri)) => {
             let Some(entry) = servers.get(&server) else {
-                return unknown_server(&orch.config_dir, &server, servers);
+                return Err(unknown_server(&orch.config_dir, &server, servers));
             };
             let target = read.target(&server, entry);
             let config = match entry
@@ -172,15 +177,19 @@ pub async fn handle_mcp_read(
             {
                 Ok(config) => config,
                 Err(error) => {
-                    return format!("Failed to read {uri} from MCP server '{server}': {error}")
+                    return Err(format!(
+                        "Failed to read {uri} from MCP server '{server}': {error}"
+                    ));
                 }
             };
             match gateway
                 .read_resource(session_key, &target.credential_key, &config, &uri)
                 .await
             {
-                Ok(body) => body,
-                Err(e) => format!("Failed to read {uri} from MCP server '{server}': {e}"),
+                Ok(body) => Ok(body),
+                Err(e) => Err(format!(
+                    "Failed to read {uri} from MCP server '{server}': {e}"
+                )),
             }
         }
     }

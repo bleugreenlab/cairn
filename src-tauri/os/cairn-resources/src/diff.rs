@@ -260,10 +260,10 @@ pub(super) async fn read_node_diff(
     node_id: &str,
     params: &[QueryParam],
     limits: ReadLimits,
-) -> String {
+) -> Result<String, String> {
     let request = match parse_diff_request(params) {
         Ok(request) => request,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     let db = orch.db.for_project(project).await;
     let (project_key, node) = (project.to_owned(), node_id.to_owned());
@@ -277,7 +277,7 @@ pub(super) async fn read_node_diff(
     .await
     {
         Ok(found) => found,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
 
     // The live range is jj work and the archived one is an object-store diff;
@@ -296,12 +296,12 @@ pub(super) async fn read_node_diff(
     if let Some(pattern) = request.glob {
         let matcher = match GlobBuilder::new(pattern).literal_separator(false).build() {
             Ok(glob) => glob.compile_matcher(),
-            Err(error) => return format!("Invalid glob '{pattern}': {error}"),
+            Err(error) => return Err(format!("Invalid glob '{pattern}': {error}")),
         };
         filter_diff_data_by_glob(&mut data, &matcher);
     }
 
-    match request.view {
+    Ok(match request.view {
         DiffView::Summary => render_summary(project, number, exec_seq, node_id, &data),
         DiffView::Commits => render_commits(project, number, node_id, &data),
         DiffView::Patch => {
@@ -323,7 +323,7 @@ pub(super) async fn read_node_diff(
         }
         DiffView::Symbols => render_symbols(project, number, node_id, &data, request.glob),
         DiffView::Check => render_check(project, number, node_id, &data),
-    }
+    })
 }
 
 fn parse_diff_request(params: &[QueryParam]) -> Result<DiffRequest<'_>, String> {

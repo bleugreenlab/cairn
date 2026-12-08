@@ -136,6 +136,7 @@ mod host {
                 &orch,
                 &parse_query_params(query).unwrap(),
             )
+            .unwrap()
         };
         let read = || {
             Models::catalog(&orch, &ModelScope::workspace())

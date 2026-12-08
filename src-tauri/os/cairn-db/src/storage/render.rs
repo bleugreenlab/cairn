@@ -614,8 +614,9 @@ fn past_end_sentence(meta: &SegmentMeta, shown: usize) -> Option<String> {
     } else {
         "body"
     };
+    let unit = if total == 1 { "line" } else { "lines" };
     Some(format!(
-        "The {noun} has {total} lines, so offset={offset} is past its end; offset=0 reads from the start and offset=-N the last N lines."
+        "The {noun} has {total} {unit}, so offset={offset} is past its end; offset=0 reads from the start and offset=-N the last N lines."
     ))
 }
 
@@ -640,7 +641,8 @@ fn segment_suffix(meta: &SegmentMeta, shown: usize) -> Option<String> {
                 return None;
             }
             if let Some(offset) = offset_past_end(meta, shown) {
-                return Some(format!("{total} lines; offset {offset} is past the end"));
+                let unit = if total == 1 { "line" } else { "lines" };
+                return Some(format!("{total} {unit}; offset {offset} is past the end"));
             }
             Some(format!(
                 "lines {}\u{2013}{} of {}",
@@ -2130,7 +2132,7 @@ mod tests {
         let out = render_segment(ReadSegment::text(window.body, meta), 10_000);
         assert_eq!(
             out.text,
-            "=== cairn://p/X/vcs/ancestry?offset=1470&limit=14 [1 lines; offset 1470 is past the end] ===\nThe body has 1 lines, so offset=1470 is past its end; offset=0 reads from the start and offset=-N the last N lines."
+            "=== cairn://p/X/vcs/ancestry?offset=1470&limit=14 [1 line; offset 1470 is past the end] ===\nThe body has 1 line, so offset=1470 is past its end; offset=0 reads from the start and offset=-N the last N lines."
         );
         assert!(out.meta.continuation.is_none());
     }

@@ -18,7 +18,7 @@ pub(super) async fn read_node_progress(
     exec_seq: i32,
     node_name: &str,
     params: &[QueryParam],
-) -> String {
+) -> Result<String, String> {
     let mut since: Option<i64> = None;
     let mut limit: Option<usize> = None;
     for param in params {
@@ -26,22 +26,25 @@ pub(super) async fn read_node_progress(
             "since" => match param.value.parse::<i64>() {
                 Ok(value) => since = Some(value),
                 Err(_) => {
-                    return format!("Invalid `since`: {} (expected epoch seconds)", param.value)
+                    return Err(format!(
+                        "Invalid `since`: {} (expected epoch seconds)",
+                        param.value
+                    ))
                 }
             },
             "limit" => match param.value.parse::<usize>() {
                 Ok(value) => limit = Some(value),
                 Err(_) => {
-                    return format!(
+                    return Err(format!(
                         "Invalid `limit`: {} (expected a non-negative integer)",
                         param.value
-                    )
+                    ))
                 }
             },
             other => {
-                return format!(
+                return Err(format!(
                     "Unknown query param `{other}` for progress (accepts: since, limit)"
-                )
+                ))
             }
         }
     }
@@ -57,12 +60,12 @@ pub(super) async fn read_node_progress(
     .await
     {
         Ok(job_id) => job_id,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
 
     let entries = match workflow_progress::list_entries(db, &job_id).await {
         Ok(entries) => entries,
-        Err(error) => return format!("Failed to query workflow progress: {error}"),
+        Err(error) => return Err(format!("Failed to query workflow progress: {error}")),
     };
 
     let filtered: Vec<&ProgressEntry> = entries
@@ -93,5 +96,5 @@ pub(super) async fn read_node_progress(
             _ => out.push_str(&format!("[{ts}]   {}\n", entry.text)),
         }
     }
-    out
+    Ok(out)
 }

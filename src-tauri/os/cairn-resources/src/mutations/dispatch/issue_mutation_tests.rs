@@ -501,7 +501,9 @@ async fn creating_an_issue_with_an_unknown_label_creates_the_label() {
         vec!["execution-fabric"]
     );
 
-    let rendered = crate::issue::read_issue(&orch.db.local, &orch.db.local, "cairn", 2).await;
+    let rendered = crate::issue::read_issue(&orch.db.local, &orch.db.local, "cairn", 2)
+        .await
+        .unwrap();
     assert!(rendered.contains("execution-fabric"), "in: {rendered}");
 }
 
@@ -572,7 +574,9 @@ async fn patching_labels_whose_names_share_a_long_slug_prefix_attaches_each() {
     vocabulary_names.sort();
     assert_eq!(vocabulary_names, names.to_vec());
 
-    let rendered = crate::issue::read_issue(&orch.db.local, &orch.db.local, "cairn", number).await;
+    let rendered = crate::issue::read_issue(&orch.db.local, &orch.db.local, "cairn", number)
+        .await
+        .unwrap();
     for name in &names {
         assert!(rendered.contains(name.as_str()), "{name} in: {rendered}");
     }
@@ -594,7 +598,9 @@ async fn read_collection_lists_comments_with_seq_source_and_content() {
     let (issue_id, number) = seed_issue(&orch).await;
     let c1 = seed_comment(&orch, &issue_id, "first comment").await;
     let _c2 = seed_comment(&orch, &issue_id, "second comment").await;
-    let rendered = crate::issue::read_issue_comments(&orch.db.local, "cairn", number).await;
+    let rendered = crate::issue::read_issue_comments(&orch.db.local, "cairn", number)
+        .await
+        .unwrap();
     assert!(rendered.contains("first comment"));
     assert!(rendered.contains("second comment"));
     // The raw UUID must NOT be surfaced as the comment identifier.
@@ -3277,7 +3283,8 @@ async fn post_reads_are_complete_ordered_and_limited_without_mutating_query() {
         &params,
         cairn_core::internal::resource_support::paging::ReadLimits::Paged,
     )
-    .await;
+    .await
+    .unwrap();
     assert!(rendered.contains("Newer two"), "{rendered}");
     assert!(!rendered.contains("Newer one") && !rendered.contains("Needle"));
     assert_eq!(
@@ -3295,7 +3302,8 @@ async fn post_reads_are_complete_ordered_and_limited_without_mutating_query() {
         }],
         cairn_core::internal::resource_support::paging::ReadLimits::Paged,
     )
-    .await;
+    .await
+    .unwrap_err();
     assert!(searched.contains("/search?q="), "{searched}");
 
     for content in ["first comment", "second comment"] {
@@ -3312,7 +3320,9 @@ async fn post_reads_are_complete_ordered_and_limited_without_mutating_query() {
         value: "json".into(),
     }];
     let json: serde_json::Value = serde_json::from_str(
-        &crate::posts::read_post(&orch.db.local, None, post.id, &json_params).await,
+        &crate::posts::read_post(&orch.db.local, None, post.id, &json_params)
+            .await
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(json["post"]["content"], "old match");
@@ -3322,7 +3332,9 @@ async fn post_reads_are_complete_ordered_and_limited_without_mutating_query() {
     assert!(json["comments"][0]["author"].is_object());
     assert!(json["comments"][0]["appearance"].is_object());
 
-    let markdown = crate::posts::read_post(&orch.db.local, None, post.id, &[]).await;
+    let markdown = crate::posts::read_post(&orch.db.local, None, post.id, &[])
+        .await
+        .unwrap();
     let first = markdown.find("first comment").unwrap();
     let second = markdown.find("second comment").unwrap();
     assert!(first < second, "comments must render in creation order");
@@ -3637,7 +3649,9 @@ async fn a_thread_proposes_and_withdraws_tenets_but_never_answers_or_edits_them(
         tenet.row.rationale.as_deref(),
         Some("Rejected: Z, because it doubles the release time (cairn://p/cairn/1).")
     );
-    let entity = crate::tenets::read_entity(&orch.db.local, "cairn", "1", &[]).await;
+    let entity = crate::tenets::read_entity(&orch.db.local, "cairn", "1", &[])
+        .await
+        .unwrap();
     assert!(
         entity.contains(
             "X ships via Y.\n\n## Rationale\n\nRejected: Z, because it doubles the release time"
@@ -3927,7 +3941,8 @@ async fn question_resource_patch_names_the_actual_answering_node() {
     .unwrap();
     let rendered =
         crate::node::read_question(&orch.db.local, "cairn", number, 1, "builder", None, "q-1")
-            .await;
+            .await
+            .unwrap();
     assert!(
         rendered.contains("Resolved resource_patch by cairn://p/cairn/answerer"),
         "the receipt must name the answering node rather than the asker: {rendered}"

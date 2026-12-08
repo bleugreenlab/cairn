@@ -62,22 +62,22 @@ pub async fn render(
     since: Option<i64>,
     limit: Option<i64>,
     limits: crate::resource_support::paging::ReadLimits,
-) -> String {
+) -> Result<String, String> {
     let client = match clients::find(&orch.db.local, client_id).await {
         Ok(Some(client)) => client,
         Ok(None) => {
-            return format!(
+            return Err(format!(
                 "No served-API client {client_id}; clients are listed at cairn://models/clients"
-            )
+            ))
         }
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     let requested = limit.map(|limit| usize::try_from(limit.max(1)).unwrap_or(usize::MAX));
     let limit = limits.limit(requested, DEFAULT_LIMIT, Some(MAX_LIMIT));
     let (messages, cursor) =
         match query_client_inbox(&orch.db.local, &client.id, InboxSide::Both, since, limit).await {
             Ok(page) => page,
-            Err(error) => return error,
+            Err(error) => return Err(error),
         };
     let uri = cairn_attention::message_render::client_uri(&client.id);
     let mut out = format!("# Inbox of client {} ({uri})\n\n", client.name);
@@ -91,7 +91,7 @@ pub async fn render(
             Some(_) => "No messages after `since`.\n",
             None => "No messages yet.\n",
         });
-        return out;
+        return Ok(out);
     }
     for message in &messages {
         let direction = if message.sender_client.is_some() {
@@ -115,7 +115,7 @@ pub async fn render(
             "This page is full ({limit}); more may follow `since={last}`.\n"
         ));
     }
-    out
+    Ok(out)
 }
 
 /// Wait for a reply to `client_id` newer than `since`, answering with the

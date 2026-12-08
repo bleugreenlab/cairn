@@ -40,7 +40,7 @@ pub(crate) async fn read_node_symbols(
     symbol: Option<&str>,
     params: &[QueryParam],
     reader: &cairn_core::internal::mcp::types::McpCallbackRequest,
-) -> String {
+) -> Result<String, String> {
     let NodeCoordinate {
         project,
         number,
@@ -50,15 +50,15 @@ pub(crate) async fn read_node_symbols(
     let db = orch.db.for_project(project).await;
     let job = match load_node_job(&db, project, number, exec_seq, node_id).await {
         Ok(job) => job,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     let job = match cairn_core::jobs::queries::get_job(&db, &job.id).await {
         Ok(job) => job,
-        Err(error) => return format!("Error loading node job: {error}"),
+        Err(error) => return Err(format!("Error loading node job: {error}")),
     };
     let run_id = match latest_run_id_for_job(&db, &job.id).await {
         Ok(run_id) => run_id,
-        Err(error) => return format!("instance unavailable — {error}"),
+        Err(error) => return Err(format!("instance unavailable — {error}")),
     };
     let request = cairn_core::internal::mcp::types::McpCallbackRequest {
         answer_bound_ms: None,
@@ -77,7 +77,7 @@ pub(crate) async fn read_node_symbols(
             .await
         {
             Ok(resolution) => resolution,
-            Err(error) => return format!("instance unavailable — {error}"),
+            Err(error) => return Err(format!("instance unavailable — {error}")),
         };
     // The node's synthetic request above resolves the coordinate; the object
     // limits follow the audience the read itself is for.
@@ -89,14 +89,14 @@ pub(crate) async fn read_node_symbols(
             reader,
         ) {
             Ok(service) => service,
-            Err(error) => return error,
+            Err(error) => return Err(error),
         };
     let Some(symbol) = symbol else {
-        return "append a symbol name, e.g. `/IssueStatus`".to_string();
+        return Ok("append a symbol name, e.g. `/IssueStatus`".to_string());
     };
     let (op, glob, projection) = match parse_query(params) {
         Ok(query) => query,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     let entries = match orch.project_overlays.entries(
         &resolution.project_id,
@@ -107,7 +107,7 @@ pub(crate) async fn read_node_symbols(
         service.limits(),
     ) {
         Ok(entries) => entries,
-        Err(error) => return error.to_string(),
+        Err(error) => return Err(error.to_string()),
     };
     let entries = match cairn_core::symbols::walk::select_entries(
         entries,
@@ -115,7 +115,7 @@ pub(crate) async fn read_node_symbols(
         glob.as_deref(),
     ) {
         Ok(entries) => entries,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     let files = match orch.project_overlays.load_entries(
         &resolution.project_id,
@@ -124,7 +124,7 @@ pub(crate) async fn read_node_symbols(
         service.limits(),
     ) {
         Ok(files) => files,
-        Err(error) => return error.to_string(),
+        Err(error) => return Err(error.to_string()),
     };
     let texts = files
         .into_iter()
@@ -132,12 +132,12 @@ pub(crate) async fn read_node_symbols(
         .collect::<Vec<_>>();
     let body = cairn_core::symbols::nav::query_texts(&texts, op, symbol, None, &projection).body;
     if job.branch.is_some() {
-        return body;
+        return Ok(body);
     }
-    format!(
+    Ok(format!(
         "{}\n\n{body}",
         base_provenance(&resolution.rev, &resolution.commit_id)
-    )
+    ))
 }
 
 /// The line that tells a branchless node's reader which tree answered: the
@@ -154,7 +154,7 @@ pub(crate) async fn read_project_symbols(
     project: &str,
     symbol: Option<&str>,
     params: &[QueryParam],
-) -> String {
+) -> Result<String, String> {
     let repo_path = {
         let routed_db = orch.db.for_project(project).await;
         let project_key = project.to_owned();
@@ -164,13 +164,15 @@ pub(crate) async fn read_project_symbols(
         .await
         {
             Ok(path) => path,
-            Err(error) => return error,
+            Err(error) => return Err(error),
         }
     };
     let worktree = match repo_path {
         Some(path) if Path::new(&path).exists() => PathBuf::from(path),
         _ => {
-            return "instance unavailable — the project's main checkout is unavailable".to_string()
+            return Err(
+                "instance unavailable — the project's main checkout is unavailable".to_string(),
+            )
         }
     };
     dispatch(&worktree, symbol, params)
@@ -238,6 +240,9 @@ fn parse_query(
         ));
     }
     let glob = find_query_value(params, "in").map(str::to_string);
+    if let Some(glob) = &glob {
+        cairn_core::symbols::walk::build_globset(glob)?;
+    }
     let op = match find_query_value(params, "op") {
         None | Some("") => None,
         Some(name) => Some(SymbolOp::from_name(name).ok_or_else(|| format!("Unknown symbol op '{name}' (definition|references|callers|implementations; absent op = overview)"))?),
@@ -245,44 +250,23 @@ fn parse_query(
     Ok((op, glob, build_projection(params)?))
 }
 
-fn dispatch(worktree: &Path, symbol: Option<&str>, params: &[QueryParam]) -> String {
-    if let Some(unsupported) = params
-        .iter()
-        .find(|param| !SYMBOL_KEYS.contains(&param.key.as_str()))
-    {
-        return format!(
-            "Unsupported query parameter '{}' for symbol resources (supported: {})",
-            unsupported.key,
-            SYMBOL_KEYS.join(", ")
-        );
-    }
-    let glob = find_query_value(params, "in");
-    let op = match find_query_value(params, "op") {
-        None | Some("") => None,
-        Some(name) => match SymbolOp::from_name(name) {
-            Some(op) => Some(op),
-            None => {
-                return format!(
-                    "Unknown symbol op '{name}' (definition|references|callers|implementations; absent op = overview)"
-                )
-            }
-        },
-    };
+fn dispatch(
+    worktree: &Path,
+    symbol: Option<&str>,
+    params: &[QueryParam],
+) -> Result<String, String> {
+    let (op, glob, projection) = parse_query(params)?;
     let Some(symbol) = symbol else {
-        return usage();
+        return Ok(usage());
     };
-    let proj = match build_projection(params) {
-        Ok(proj) => proj,
-        Err(error) => return error,
-    };
-    symbol_query(worktree, worktree, op, symbol, glob, &proj).body
+    Ok(symbol_query(worktree, worktree, op, symbol, glob.as_deref(), &projection).body)
 }
 
 /// Build the context/limit projection from query params, mirroring the grep
 /// grammar's precedence: `-C`/`context` set both sides (`-C` wins), then
 /// `-A`/`-B` override one side each; `head_limit` wins over its `limit` alias.
 /// Returns the existing `Invalid integer for query parameter` message on a bad
-/// value, matching the resource's "return the message string" convention.
+/// value.
 fn build_projection(params: &[QueryParam]) -> Result<NavProjection, String> {
     let u = |key: &str| parse_optional_usize_param(params, key);
     let ctx = match (u("-C")?, u("context")?) {
@@ -336,6 +320,8 @@ mod tests {
     #[test]
     fn bad_integer_returns_error_message() {
         build_projection(&[qp("-C", "abc")]).unwrap_err();
+        dispatch(Path::new("."), Some("Symbol"), &[qp("-C", "abc")]).unwrap_err();
+        dispatch(Path::new("."), Some("Symbol"), &[qp("in", "[")]).unwrap_err();
         assert!(base_provenance("main", "0123456789abcdef")
             .starts_with("answered from main @ 0123456789ab "));
     }

@@ -54,7 +54,7 @@ fn model_defaults(settings: &cairn_core::models::Settings) -> String {
     .concat()
 }
 
-pub(super) async fn read_settings(orch: &Orchestrator) -> String {
+pub(super) async fn read_settings(orch: &Orchestrator) -> Result<String, String> {
     let mut out = String::from("# Workspace settings\n\n");
 
     // Capture YAML-backed sections together; runtime probes and awaits must
@@ -68,10 +68,8 @@ pub(super) async fn read_settings(orch: &Orchestrator) -> String {
                 cairn_core::config::settings::load_build_services(&orch.config_dir),
             ))
         });
-    let (settings, inference, served, build_services) = match snapshot {
-        Ok(snapshot) => snapshot,
-        Err(error) => return format!("{out}Settings unavailable: {error}\n"),
-    };
+    let (settings, inference, served, build_services) =
+        snapshot.map_err(|error| format!("Settings unavailable: {error}"))?;
 
     // --- App preferences ---
     out.push_str(&format!(
@@ -369,7 +367,7 @@ pub(super) async fn read_settings(orch: &Orchestrator) -> String {
         &cairn_core::security::secret_store_escrow::summary(),
     ));
 
-    out
+    Ok(out)
 }
 
 fn when(at: Option<i64>) -> String {
@@ -463,7 +461,7 @@ mod tests {
             embedding_model: Some(Some("ollama/nomic-embed-text".into())),
             ..Default::default()
         });
-        let set = super::read_settings(&orch).await;
+        let set = super::read_settings(&orch).await.unwrap();
         for line in [
             "- decisionModel: `sm`",
             "- imageModel: `codex/gpt-image-2`",
