@@ -597,11 +597,10 @@ pub(super) async fn read_project_issues(
     project_key: &str,
     params: &[QueryParam],
     limits: ReadLimits,
-) -> String {
-    match produce_project_issues(db, project_key, params, limits).await {
-        Ok(page) => page.body,
-        Err(error) => error,
-    }
+) -> Result<String, String> {
+    produce_project_issues(db, project_key, params, limits)
+        .await
+        .map(|page| page.body)
 }
 
 /// How an attachment scope reads in prose.

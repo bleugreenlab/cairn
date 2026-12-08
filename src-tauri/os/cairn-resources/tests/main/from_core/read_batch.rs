@@ -108,6 +108,111 @@ async fn a_failed_blame_returns_its_error_whole_under_an_offset() {
     assert!(error < filters, "{}", envelope.text);
 }
 
+/// `uri`'s failure and its affordance block's first line, as the producer
+/// reports them with nothing projected over the read.
+async fn failure_of(orch: &Orchestrator, uri: &str) -> (String, String) {
+    let request = cairn_core::internal::mcp::types::McpCallbackRequest {
+        answer_bound_ms: None,
+        thread_id: None,
+        cwd: String::new(),
+        run_id: None,
+        tool: "read".to_string(),
+        payload: serde_json::json!({}),
+        tool_use_id: None,
+        origin: None,
+    };
+    let rendered = orch.resources().produce_resource(orch, &request, uri).await;
+    assert!(rendered.failed, "{uri} did not fail: {}", rendered.content);
+    let block = rendered
+        .affordance
+        .unwrap_or_else(|| panic!("{uri} failed without its affordance block"))
+        .block;
+    let first = block
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap()
+        .to_string();
+    (rendered.content.trim().to_string(), first)
+}
+
+/// One failing read from each family whose renderers once flattened a
+/// failure into body text. Under every projection the failure makes moot
+/// (a line window, a grep, a grep count) the read is an error segment
+/// carrying the error whole, then the resource's affordance block.
+#[tokio::test]
+async fn a_failed_read_is_its_error_whole_under_any_projection_with_its_affordances() {
+    let orch = seeded_orch().await;
+    seed_project(&orch).await;
+
+    let failing = [
+        ("vcs", "cairn://p/rb/vcs/diff?commit=nope"),
+        ("thread", "cairn://p/rb/nosuch-thread"),
+        ("task", "cairn://p/rb/99/1/builder/task/ghost"),
+        ("db", "cairn://db?sql=SELEC 1"),
+        ("thread db", "cairn://p/rb/nosuch-thread/db"),
+        ("message", "cairn://p/rb/messages/999"),
+        ("inference", "cairn://inference/profiles/no-such-profile"),
+        ("usage", "cairn://models/usage?view=bogus"),
+    ];
+    for (family, uri) in failing {
+        let (error, affordance) = failure_of(&orch, uri).await;
+        let join = if uri.contains('?') { '&' } else { '?' };
+        for projection in ["offset=5&limit=3", "grep=zzz", "grep=zzz&output_mode=count"] {
+            let target = format!("{uri}{join}{projection}");
+            let envelope = read_batch_envelope(&orch, serde_json::json!([target])).await;
+            let text = &envelope.text;
+            assert_eq!(
+                envelope.segments[0].kind,
+                SegmentKind::Error,
+                "{family}: {target}\n{text}"
+            );
+            let at = text.find(&error).unwrap_or_else(|| {
+                panic!("{family}: error not whole under {projection}:\n{error}\n---\n{text}")
+            });
+            let block = text[at..].find(&affordance).unwrap_or_else(|| {
+                panic!("{family}: no affordance block after the error:\n{text}")
+            });
+            assert!(block > 0, "{family}: {text}");
+            for paged in ["No matches", "past the end", "[lines", "0 matches"] {
+                assert!(!text.contains(paged), "{family}: {projection}: {text}");
+            }
+        }
+    }
+}
+
+/// A failed target is its own error segment; the targets beside it read as
+/// they would alone.
+#[tokio::test]
+async fn a_failed_target_leaves_the_others_in_its_batch_unaffected() {
+    let orch = seeded_orch().await;
+    seed_project(&orch).await;
+
+    let envelope = read_batch_envelope(
+        &orch,
+        serde_json::json!(["cairn://models/usage?view=bogus&grep=zzz", "cairn://help"]),
+    )
+    .await;
+
+    assert_eq!(envelope.segments.len(), 2, "{}", envelope.text);
+    assert_eq!(
+        envelope.segments[0].kind,
+        SegmentKind::Error,
+        "{}",
+        envelope.text
+    );
+    assert_ne!(
+        envelope.segments[1].kind,
+        SegmentKind::Error,
+        "{}",
+        envelope.text
+    );
+    assert!(
+        envelope.text.contains("Unknown view 'bogus'"),
+        "{}",
+        envelope.text
+    );
+}
+
 #[tokio::test]
 async fn read_batch_bare_home_resolves_to_node_summary() {
     let orch = seeded_orch().await;

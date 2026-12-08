@@ -34,19 +34,17 @@ pub(crate) async fn read_thread_queue(
     db: &LocalDb,
     project_key: &str,
     thread: &str,
-) -> String {
-    let id = match resolve_thread_id(db, project_key, thread).await {
-        Ok(Some(id)) => id,
-        Ok(None) => return format!("Thread '{thread}' not found"),
-        Err(error) => return error,
-    };
+) -> Result<String, String> {
+    let id = resolve_thread_id(db, project_key, thread)
+        .await?
+        .ok_or_else(|| format!("Thread '{thread}' not found"))?;
     match super::queue::view(orch).await {
         Ok(mut view) => {
             view.items
                 .retain(|row| row.item.thread_id.as_deref() == Some(id.as_str()));
-            super::queue::render(&view)
+            Ok(super::queue::render(&view))
         }
-        Err(error) => format!("Could not read {thread}'s queue: {error}"),
+        Err(error) => Err(format!("Could not read {thread}'s queue: {error}")),
     }
 }
 
@@ -160,7 +158,7 @@ pub(super) async fn read_thread(
     path: &[String],
     selection: ChildSelection,
     observer: &WorkObserver,
-) -> String {
+) -> Result<String, String> {
     let project_key = project_key.to_owned();
     let name = name.to_owned();
     let path = path.to_vec();
@@ -264,10 +262,7 @@ pub(super) async fn read_thread(
     })
     .await
     .and_then(|header| header);
-    let (mut out, id, canonical) = match header {
-        Ok(header) => header,
-        Err(error) => return error,
-    };
+    let (mut out, id, canonical) = header?;
     out.push_str(
         &render_root_children(
             db,
@@ -279,7 +274,7 @@ pub(super) async fn read_thread(
         )
         .await,
     );
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -339,7 +334,8 @@ mod tests {
             ChildSelection::Live,
             &WorkObserver::nothing(),
         )
-        .await;
+        .await
+        .unwrap();
         assert!(
             overview.contains("- `cairn://p/thr/44` **backlog** · Still open child\n"),
             "closing routes attention, it does not disown children: {overview}"
@@ -406,6 +402,7 @@ mod tests {
             &WorkObserver::nothing(),
         )
         .await
+        .unwrap()
     }
 
     /// The root is a jumping-off point: live children are listed, the many

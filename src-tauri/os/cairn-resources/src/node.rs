@@ -4241,7 +4241,7 @@ pub(super) async fn read_task(
     exec_seq: i32,
     node_name: &str,
     task_name: &str,
-) -> String {
+) -> Result<String, String> {
     let observer = observer.clone();
     let read = read_task_rows(
         db,
@@ -4279,10 +4279,7 @@ pub(super) async fn read_task(
             })
         },
     );
-    let (_, task_job, (parent_segment, artifact, work, failure_reason)) = match read.await {
-        Ok(read) => read,
-        Err(error) => return error,
-    };
+    let (_, task_job, (parent_segment, artifact, work, failure_reason)) = read.await?;
 
     let hold = cairn_core::messages::delivery::describe_hold(db, &task_job.id).await;
     let admission_wait = admission_waits.get(&task_job.id);
@@ -4347,7 +4344,7 @@ pub(super) async fn read_task(
         ));
     }
 
-    output
+    Ok(output)
 }
 
 pub(super) async fn read_task_chat(
@@ -5860,6 +5857,7 @@ mod stopped_work_tests {
                 "scout",
             )
             .await
+            .unwrap()
         };
         read().await;
 

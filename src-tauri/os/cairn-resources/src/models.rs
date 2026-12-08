@@ -2262,22 +2262,22 @@ pub(crate) fn render_usage(
     facet: &dyn Models,
     params: &[QueryParam],
     limits: cairn_core::internal::resource_support::paging::ReadLimits,
-) -> String {
+) -> Result<String, String> {
     const URI: &str = "cairn://models/usage";
     if let Some(key) = ["window", "format"]
         .into_iter()
         .find(|key| find_query_value(params, key).is_some())
     {
-        return format!(
+        return Err(format!(
             "{key} reads only with history=<account>, e.g. cairn://models/usage?history=ACCOUNT_ID&window=Opus&format=json (account ids are at cairn://models/accounts)."
-        );
+        ));
     }
     if let Some(error) = unsupported(
         URI,
         params,
         &["provider", "view", "client", "hours", "history"],
     ) {
-        return error;
+        return Err(error);
     }
     let scope = ModelScope::workspace();
     match find_query_value(params, "view") {
@@ -2293,22 +2293,25 @@ pub(crate) fn render_usage(
             if let Some(hours) = find_query_value(params, "hours") {
                 match hours.parse::<u32>() {
                     Ok(hours) if hours > 0 => query.hours = hours,
-                    _ => return format!("hours must be a positive whole number (got '{hours}')."),
+                    _ => {
+                        return Err(format!(
+                            "hours must be a positive whole number (got '{hours}')."
+                        ))
+                    }
                 }
             }
             return match facet.requests(&query) {
-                Ok(rows) => render_requests(&query, &rows),
-                Err(error) => format!("Per-request rows are unavailable: {error}"),
+                Ok(rows) => Ok(render_requests(&query, &rows)),
+                Err(error) => Err(format!("Per-request rows are unavailable: {error}")),
             };
         }
         Some(other) => {
-            return format!("Unknown view '{other}' for {URI}; expected card or requests.")
+            return Err(format!(
+                "Unknown view '{other}' for {URI}; expected card or requests."
+            ))
         }
     }
-    let pools = match facet.usage(&scope, find_query_value(params, "provider")) {
-        Ok(pools) => pools,
-        Err(error) => return error,
-    };
+    let pools = facet.usage(&scope, find_query_value(params, "provider"))?;
     let names = facet.catalog(&scope).ok();
     let label = |key: &str| {
         names
@@ -2328,7 +2331,7 @@ pub(crate) fn render_usage(
     for pool in &pools {
         pool_block(pool, &label(&pool.backend), &mut out);
     }
-    out
+    Ok(out)
 }
 
 fn session_line(session: &SessionView) -> String {

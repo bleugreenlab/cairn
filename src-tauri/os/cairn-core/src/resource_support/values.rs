@@ -91,6 +91,17 @@ impl RenderedResource {
         }
     }
 
+    /// The body, or the failure the read reported. A renderer that composes a
+    /// produced resource into a larger body passes its failure on rather than
+    /// taking the error text for content.
+    pub fn into_body(self) -> Result<String, String> {
+        if self.failed {
+            Err(self.content)
+        } else {
+            Ok(self.content)
+        }
+    }
+
     /// A `Match`-unit result: the universal grep already paginated the body by
     /// `head_limit`, so the view never re-windows it. The counts describe the
     /// COMPLETE result and `grep_shown` says how much of it the body carries,

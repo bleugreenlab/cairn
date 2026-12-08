@@ -937,6 +937,7 @@ async fn thread_overview(orch: &Orchestrator) -> String {
             .unwrap(),
     )
     .await
+    .unwrap()
 }
 
 /// A thread's placement default (cairn/5920): the patch echoes the line, the

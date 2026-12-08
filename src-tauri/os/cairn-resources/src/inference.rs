@@ -127,15 +127,19 @@ fn reject_params(uri: &str, params: &[QueryParam], allowed: &[&str]) -> Option<S
 
 /// `cairn://inference`: the record counts, the collections, and, under
 /// `?format=yaml`, the inventory in Cairn's own record format.
-pub(crate) fn render_index(view: &InferenceView, params: &[QueryParam]) -> String {
+pub(crate) fn render_index(view: &InferenceView, params: &[QueryParam]) -> Result<String, String> {
     const URI: &str = "cairn://inference";
     if let Some(error) = reject_params(URI, params, &["format"]) {
-        return error;
+        return Err(error);
     }
     match find_query_value(params, "format") {
         None => {}
-        Some("yaml") => return view.inventory.to_yaml(),
-        Some(other) => return format!("Unknown format='{other}' for {URI}; expected yaml."),
+        Some("yaml") => return Ok(view.inventory.to_yaml()),
+        Some(other) => {
+            return Err(format!(
+                "Unknown format='{other}' for {URI}; expected yaml."
+            ))
+        }
     }
     let mut out = String::from(
         "# cairn-inference\n\nHow each local model is run and where. Profiles say how a model is run, deployments place a profile on named machines, and machines say where each answers. Every record is Cairn's own and the operator writes it here: replace this resource with a whole inventory (the document `?format=yaml` reads), or patch it to add, replace or remove records; a write is validated as a whole and refused naming every problem. Which model runs is placement's: it detects pools of machines joined by a fast link, holds a running model as a resident on one, loads a model a request asks for, evicts an idle one when other work is refused its room, and places a pool's warm model when the pool is idle. One deployment's page (`cairn://inference/deployments/<id>`) starts or stops it by hand. Cairn powers nothing.\n\n",
@@ -151,7 +155,7 @@ pub(crate) fn render_index(view: &InferenceView, params: &[QueryParam]) -> Strin
     for (uri, what) in INDEX {
         let _ = writeln!(out, "- `{uri}` — {what}");
     }
-    out
+    Ok(out)
 }
 
 fn requirements_lines(out: &mut String, requirements: &Requirements) {
@@ -423,24 +427,30 @@ fn profile_section(out: &mut String, profile: &InferenceProfile) {
     out.push('\n');
 }
 
-pub(crate) fn render_profiles(view: &InferenceView, params: &[QueryParam]) -> String {
+pub(crate) fn render_profiles(
+    view: &InferenceView,
+    params: &[QueryParam],
+) -> Result<String, String> {
     if let Some(error) = reject_params("cairn://inference/profiles", params, &[]) {
-        return error;
+        return Err(error);
     }
     let mut out = String::from("# Inference profiles\n\n");
     if view.inventory.profiles.is_empty() {
         out.push_str("No profiles yet. Write them by replacing or patching cairn://inference.\n");
-        return out;
+        return Ok(out);
     }
     for profile in view.inventory.profiles.values() {
         profile_section(&mut out, profile);
     }
-    out
+    Ok(out)
 }
 
-pub(crate) fn render_deployments(view: &InferenceView, params: &[QueryParam]) -> String {
+pub(crate) fn render_deployments(
+    view: &InferenceView,
+    params: &[QueryParam],
+) -> Result<String, String> {
     if let Some(error) = reject_params("cairn://inference/deployments", params, &[]) {
-        return error;
+        return Err(error);
     }
     let inventory = &view.inventory;
     let mut out = String::from("# Inference deployments\n\n");
@@ -448,7 +458,7 @@ pub(crate) fn render_deployments(view: &InferenceView, params: &[QueryParam]) ->
         out.push_str(
             "No deployments yet. Write them by replacing or patching cairn://inference.\n",
         );
-        return out;
+        return Ok(out);
     }
     for deployment in inventory.deployments.values() {
         let _ = writeln!(out, "## {}\n", deployment.id);
@@ -474,7 +484,7 @@ pub(crate) fn render_deployments(view: &InferenceView, params: &[QueryParam]) ->
         );
         out.push('\n');
     }
-    out
+    Ok(out)
 }
 
 fn standby_line(out: &mut String, deployment: &cairn_inference::Deployment) {
@@ -729,16 +739,20 @@ fn machine_line(
 
 /// `cairn://inference/deployments/<id>`: one deployment and what Cairn has
 /// done to it.
-pub(crate) fn render_deployment(view: &InferenceView, id: &str, params: &[QueryParam]) -> String {
+pub(crate) fn render_deployment(
+    view: &InferenceView,
+    id: &str,
+    params: &[QueryParam],
+) -> Result<String, String> {
     let uri = format!("cairn://inference/deployments/{id}");
     if let Some(error) = reject_params(&uri, params, &[]) {
-        return error;
+        return Err(error);
     }
     let id = DeploymentId::new(id);
     let Some(deployment) = view.inventory.deployments.get(&id) else {
-        return format!(
+        return Err(format!(
             "No deployment `{id}`. cairn://inference/deployments lists every deployment.\n"
-        );
+        ));
     };
     let mut out = format!("# Inference deployment {id}\n\n");
     let _ = writeln!(out, "- source: {}", source_label(deployment.source));
@@ -808,7 +822,7 @@ pub(crate) fn render_deployment(view: &InferenceView, id: &str, params: &[QueryP
         out,
         "\n## Acting on it\n\n- start: `write({{changes:[{{target:\"{uri}\",mode:\"patch\",payload:{{action:\"start\"}}}}]}})` makes it a resident: placement reserves its footprint on every machine above at once, then runs the profile's start command on the head once each has room. On a resident whose phase is failed it starts it again. A machine holds as many models as fit in what models may take of its memory: refused, naming the machine and the figures, when its footprint does not fit beside the models resident on one of its machines (or when either footprint is unknown); stop one of them first.\n- stop: the same with `action:\"stop\"` lets it go: the profile's stop command runs on the head until the health check stops answering. Refused while it is pinned. A request for it acquires it again.\n- To load it on demand instead, append its model to cairn://inference/requests; to keep it loaded, pin it on cairn://inference/pools.\n- While its model occupies its machines, a write to cairn://inference may not remove it or move it to other machines; stop it first. A changed start or stop command takes effect at the next start or stop.\n"
     );
-    out
+    Ok(out)
 }
 
 /// A resident's phase in a few words; the deployment's own page has the rest.
@@ -926,10 +940,10 @@ fn pool_section(out: &mut String, view: &InferenceView, pool: &PoolView) {
     out.push('\n');
 }
 
-pub(crate) fn render_pools(view: &InferenceView, params: &[QueryParam]) -> String {
+pub(crate) fn render_pools(view: &InferenceView, params: &[QueryParam]) -> Result<String, String> {
     const URI: &str = "cairn://inference/pools";
     if let Some(error) = reject_params(URI, params, &[]) {
-        return error;
+        return Err(error);
     }
     let models: &ModelsView = &view.models;
     let mut out = String::from(
@@ -975,14 +989,17 @@ pub(crate) fn render_pools(view: &InferenceView, params: &[QueryParam]) -> Strin
         out,
         "## Setting them\n\nPatch this resource with `{{pool, warm?, idleSecs?, pin?, release?, revoke?}}`, naming the pool by its key:\n- `warm`: the model, by its real name, placed when the pool is idle; `null` clears it.\n- `idleSecs`: the pool's idle window in seconds; `null` derives it from the pool's measured load again.\n- `pin`: a model to keep resident: a standing lease, never evicted for room, acquired at once if absent. Another holder's pinned model it does not fit beside refuses it.\n- `release`: `true` releases your pins on the pool, or name the model; `revoke` does the same for anyone's pin.\n\ne.g. `write({{changes:[{{target:\"{URI}\",mode:\"patch\",payload:{{pool:\"bginf-sp1+bginf-sp2\",warm:\"deepseek-ai/DeepSeek-V4-Flash\"}}}}]}})`\n"
     );
-    out
+    Ok(out)
 }
 
 /// `cairn://inference/requests`: every waiting request with what it waits on,
 /// then the last week's answered ones, newest first.
-pub(crate) fn render_requests(view: &InferenceView, params: &[QueryParam]) -> String {
+pub(crate) fn render_requests(
+    view: &InferenceView,
+    params: &[QueryParam],
+) -> Result<String, String> {
     if let Some(error) = reject_params("cairn://inference/requests", params, &[]) {
-        return error;
+        return Err(error);
     }
     let models = &view.models;
     let mut out = String::from(
@@ -1024,7 +1041,7 @@ pub(crate) fn render_requests(view: &InferenceView, params: &[QueryParam]) -> St
             request.id, request.model, request.pool, request.requester
         );
     }
-    out
+    Ok(out)
 }
 
 /// A verification's served context and its endpoint's maximum, each named for
@@ -1170,14 +1187,14 @@ fn profile_summary(profile: &InferenceProfile) -> String {
     )
 }
 
-pub(crate) fn render_models(view: &InferenceView, params: &[QueryParam]) -> String {
+pub(crate) fn render_models(view: &InferenceView, params: &[QueryParam]) -> Result<String, String> {
     if let Some(error) = reject_params("cairn://inference/models", params, &[]) {
-        return error;
+        return Err(error);
     }
     let mut out = String::from("# Inference models\n\n");
     if view.inventory.models.is_empty() {
         out.push_str("No models yet. Register one by appending its Hugging Face name to cairn://inference/models.\n");
-        return out;
+        return Ok(out);
     }
     for model in view.inventory.models.values() {
         let profiles: Vec<String> = view
@@ -1199,16 +1216,20 @@ pub(crate) fn render_models(view: &InferenceView, params: &[QueryParam]) -> Stri
             }
         );
     }
-    out
+    Ok(out)
 }
 
-pub(crate) fn render_model(view: &InferenceView, name: &str, params: &[QueryParam]) -> String {
+pub(crate) fn render_model(
+    view: &InferenceView,
+    name: &str,
+    params: &[QueryParam],
+) -> Result<String, String> {
     let uri = format!("cairn://inference/models/{name}");
     if let Some(error) = reject_params(&uri, params, &[]) {
-        return error;
+        return Err(error);
     }
     let Some(model) = view.inventory.models.get(name) else {
-        return format!("There is no model {name}. cairn://inference/models lists them; append a Hugging Face name there to register one.");
+        return Err(format!("There is no model {name}. cairn://inference/models lists them; append a Hugging Face name there to register one."));
     };
     let mut out = format!("# {}\n\n- {}\n", model.name, model_line(model));
     let facts = &model.facts;
@@ -1255,20 +1276,26 @@ pub(crate) fn render_model(view: &InferenceView, name: &str, params: &[QueryPara
             let _ = writeln!(out, "  - {}", verification_line(view, row));
         }
     }
-    out
+    Ok(out)
 }
 
-pub(crate) fn render_profile(view: &InferenceView, id: &str, params: &[QueryParam]) -> String {
+pub(crate) fn render_profile(
+    view: &InferenceView,
+    id: &str,
+    params: &[QueryParam],
+) -> Result<String, String> {
     let uri = format!("cairn://inference/profiles/{id}");
     if let Some(error) = reject_params(&uri, params, &[]) {
-        return error;
+        return Err(error);
     }
     let Some(profile) = view
         .inventory
         .profiles
         .get(&cairn_inference::InferenceProfileId::from(id))
     else {
-        return format!("There is no profile {id}. cairn://inference/profiles lists them.");
+        return Err(format!(
+            "There is no profile {id}. cairn://inference/profiles lists them."
+        ));
     };
     let mut out = String::new();
     profile_section(&mut out, profile);
@@ -1308,12 +1335,15 @@ pub(crate) fn render_profile(view: &InferenceView, id: &str, params: &[QueryPara
     for row in rows {
         let _ = writeln!(out, "- {}", verification_line(view, row));
     }
-    out
+    Ok(out)
 }
 
-pub(crate) fn render_verifications(view: &InferenceView, params: &[QueryParam]) -> String {
+pub(crate) fn render_verifications(
+    view: &InferenceView,
+    params: &[QueryParam],
+) -> Result<String, String> {
     if let Some(error) = reject_params("cairn://inference/verifications", params, &[]) {
-        return error;
+        return Err(error);
     }
     let mut out = String::from("# Inference verifications\n\n");
     if view.verifications.is_empty() {
@@ -1327,26 +1357,34 @@ pub(crate) fn render_verifications(view: &InferenceView, params: &[QueryParam]) 
             verification_line(view, row)
         );
     }
-    out
+    Ok(out)
 }
 
-pub(crate) fn render_verification(view: &InferenceView, id: &str, params: &[QueryParam]) -> String {
+pub(crate) fn render_verification(
+    view: &InferenceView,
+    id: &str,
+    params: &[QueryParam],
+) -> Result<String, String> {
     let uri = format!("cairn://inference/verifications/{id}");
     if let Some(error) = reject_params(&uri, params, &["format"]) {
-        return error;
+        return Err(error);
     }
     let as_data = match find_query_value(params, "format") {
         None => false,
         Some("json") => true,
-        Some(other) => return format!("Unknown format='{other}' for {uri}; expected json."),
+        Some(other) => {
+            return Err(format!(
+                "Unknown format='{other}' for {uri}; expected json."
+            ))
+        }
     };
     let Some(row) = view.verifications.iter().find(|r| r.id == id) else {
-        return format!(
+        return Err(format!(
             "There is no verification {id}. cairn://inference/verifications lists them."
-        );
+        ));
     };
     if as_data {
-        return serde_json::to_string_pretty(row).unwrap_or_default();
+        return Ok(serde_json::to_string_pretty(row).unwrap_or_default());
     }
     let mut out = format!("# Verification {id}\n\n");
     let _ = writeln!(
@@ -1361,7 +1399,7 @@ pub(crate) fn render_verification(view: &InferenceView, id: &str, params: &[Quer
         let _ = writeln!(out, "- finished: {}", at(view, finished));
     }
     let _ = writeln!(out, "- {}", verification_line(view, row));
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1409,26 +1447,34 @@ machines:
     #[test]
     fn profiles_and_deployments_state_their_unknowns() {
         let mut view = view();
-        assert!(render_profiles(&view, &[]).contains("- decide wire: openai-chat"));
+        assert!(render_profiles(&view, &[])
+            .unwrap()
+            .contains("- decide wire: openai-chat"));
         view.inventory
             .profiles
             .get_mut(&"dsv4f-tp2".into())
             .unwrap()
             .decide_wire = Some(cairn_inference::profile::DecideWire::SystemOne);
-        assert!(render_profiles(&view, &[]).contains("- decide wire: systemone"));
-        assert!(render_profiles(&view, &[]).contains("- decide measured by: native"));
+        assert!(render_profiles(&view, &[])
+            .unwrap()
+            .contains("- decide wire: systemone"));
+        assert!(render_profiles(&view, &[])
+            .unwrap()
+            .contains("- decide measured by: native"));
         view.inventory
             .profiles
             .get_mut(&"dsv4f-tp2".into())
             .unwrap()
             .decide_measured_by = Some(cairn_models::types::decision::MeasuredBy::Logprobs);
-        assert!(render_profiles(&view, &[]).contains("- decide measured by: logprobs"));
-        let profiles = render_profiles(&view, &[]);
+        assert!(render_profiles(&view, &[])
+            .unwrap()
+            .contains("- decide measured by: logprobs"));
+        let profiles = render_profiles(&view, &[]).unwrap();
         assert!(
             profiles.contains("    ./start.sh --port 8888"),
             "{profiles}"
         );
-        let deployments = render_deployments(&view, &[]);
+        let deployments = render_deployments(&view, &[]).unwrap();
         assert!(
             deployments.contains(
                 "- head address: 192.0.2.43 (record)\n- API base: http://192.0.2.43:8090/v1"
@@ -1447,7 +1493,7 @@ machines:
         view.network
             .connections
             .insert("fedora".into(), "10.10.10.10".parse().unwrap());
-        let deployments = render_deployments(&view, &[]);
+        let deployments = render_deployments(&view, &[]).unwrap();
         assert!(
             deployments.contains(
                 "- head address: 10.10.10.10 (observed from its connection)\n- API base: http://10.10.10.10:8090/v1\n- health: http://10.10.10.10:8090/health\n"
@@ -1463,7 +1509,7 @@ machines:
             key: "format".into(),
             value: "yaml".into(),
         };
-        let yaml = render_index(&view, std::slice::from_ref(&format));
+        let yaml = render_index(&view, std::slice::from_ref(&format)).unwrap();
         assert_eq!(
             cairn_inference::Inventory::from_yaml(&yaml),
             Ok(view.inventory.clone())
