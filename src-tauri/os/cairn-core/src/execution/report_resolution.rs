@@ -469,7 +469,7 @@ pub async fn confirm_pending_report(
     let outcome = if dry_run {
         check_confirmation(orch, &report.job_id, confirmer).await
     } else {
-        confirm_gated_artifact(orch, &report.job_id, confirmer)
+        confirm_gated_artifact(orch, &report.job_id, confirmer, None)
             .await
             .map(|_| ())
     };
@@ -507,6 +507,15 @@ impl std::fmt::Display for ReportConfirmError {
                     f,
                     "Refusing to mark this issue done: its report {} ({}) is waiting for \
                      confirmation, and resolving the issue done confirms it. {refusal}",
+                    report.title, report.artifact_uri
+                )
+            }
+            (Some(report), crate::execution::checkpoints::ConfirmError::Unread(unread)) => {
+                write!(
+                    f,
+                    "Refusing to mark this issue done: its report {} ({}) is waiting for \
+                     confirmation, and resolving the issue done confirms it. {unread} Read the \
+                     report, then resolve the issue again.",
                     report.title, report.artifact_uri
                 )
             }

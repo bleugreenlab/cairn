@@ -482,6 +482,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
         "delete with its job; no foreign key carries it today",
     ),
     // Deleted with their parent.
+    owned("artifact_reads", "jobs"),
     owned("attention_pushes", "jobs"),
     owned("attention_read_cursors", "jobs"),
     owned("checkpoint_command_cache", "jobs"),

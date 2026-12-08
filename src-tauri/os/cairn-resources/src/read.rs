@@ -3440,6 +3440,7 @@ async fn render_resource_body(
                     name.as_deref(),
                     format,
                     diff_full,
+                    request.run_id.as_deref().filter(|run| !run.is_empty()),
                 )
                 .await
             }

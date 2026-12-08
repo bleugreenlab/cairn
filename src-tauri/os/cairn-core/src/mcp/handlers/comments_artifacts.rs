@@ -1797,6 +1797,16 @@ pub(crate) async fn insert_next_artifact_version(
     .await?;
     let _ = cairn_db::stored_status::notifications::artifact_version_written(conn, &artifact_id)
         .await?;
+    if let Some(writer) = written_by_job_id {
+        crate::execution::artifact_reads::record_read_conn(
+            conn,
+            writer,
+            job_id,
+            Some(output_name),
+            version.into(),
+        )
+        .await?;
+    }
 
     Ok(StoredArtifact {
         artifact_id,

@@ -3233,7 +3233,7 @@ async fn gated_report_and_arbitrary_declared_output_wake_thread_then_confirmatio
                 device_id: "test-desktop".into(),
             },
         );
-        crate::execution::checkpoints::confirm_gated_artifact(&orch, "j-prod", &operator)
+        crate::execution::checkpoints::confirm_gated_artifact(&orch, "j-prod", &operator, None)
             .await
             .expect("the operator confirms the declared output");
         run_review_push(&orch).await;

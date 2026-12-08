@@ -73,6 +73,51 @@ async fn require_own_artifact_chain(
     }
 }
 
+/// The reply to a confirmation refused because the artifact is not at the
+/// version its confirmer vouched for: what changed since that version as one
+/// whole unified diff of the rendered text, or the whole current text when the
+/// confirmer never read it (or named a version the chain does not have).
+///
+/// The whole text rather than an address to read: a gated artifact is a plan
+/// or a report that a read returns in one result anyway, and the point of the
+/// reply is that one more `confirmed:true` suffices. The reply shows the
+/// current version, so it is recorded as the confirmer's read of it; a second
+/// confirmation then applies unless the artifact moved again.
+async fn unread_reply(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    unread: &cairn_core::internal::execution::checkpoints::UnreadVersion,
+) -> String {
+    let current = unread.current_version;
+    let current_text = crate::node::render_artifact_markdown(&unread.current_data);
+    let shown = match (unread.vouched_version, unread.vouched_data.as_deref()) {
+        (Some(vouched), Some(data)) => format!(
+            "Here is what changed from v{vouched} to v{current}:\n\n```diff\n{}```",
+            cairn_core::internal::execution::artifact_reads::version_diff(
+                vouched,
+                &crate::node::render_artifact_markdown(data),
+                current,
+                &current_text,
+            )
+        ),
+        _ => format!("Here is the whole of v{current}:\n\n{current_text}"),
+    };
+    if let Some(run_id) = request.run_id.as_deref().filter(|run| !run.is_empty()) {
+        if let Err(error) = cairn_core::internal::execution::artifact_reads::record_read(
+            orch,
+            run_id,
+            &unread.job_id,
+            unread.output_name.as_deref(),
+            current,
+        )
+        .await
+        {
+            log::warn!("recording the confirmation reply as a read failed: {error}");
+        }
+    }
+    format!("{unread}\n\n{shown}\n\nSend `confirmed:true` again to confirm v{current}.")
+}
+
 /// Payload keys that act on an artifact rather than carry its content, each
 /// with what it does.
 const ARTIFACT_ACTS: [(&str, &str); 3] = [
@@ -207,6 +252,8 @@ pub(super) async fn dispatch(
             let artifact_label = name.as_deref().unwrap_or("artifact");
             // A `patch` carrying the reserved `defer` key sets a pending gate
             // aside until a cause comes true, instead of editing artifact data.
+            // Unlike `confirmed`, it is not checked against the version the
+            // caller last read: deferring vouches for no content.
             if matches!(mode, ChangeMode::Patch) && payload.get("defer").is_some() {
                 let until =
                     cairn_core::internal::execution::gates::ask_conditions::defer_until(payload)
@@ -421,6 +468,16 @@ pub(super) async fn dispatch(
                         "payload.confirmed must be true to confirm a gated artifact; there is no 'unconfirm' (omit the key to edit artifact data)",
                     ));
                 }
+                let version = match payload.get("version") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(value) => Some(value.as_i64().filter(|version| *version > 0).ok_or_else(|| {
+                        build_failure(
+                            index,
+                            item,
+                            "payload.version is the positive version number you are confirming: payload:{confirmed:true, version:3}. Omit it to confirm the version you last read. Nothing was applied.",
+                        )
+                    })?),
+                };
                 // The confirmer is the run this request authenticated as. A
                 // resource write never carries operator authority: the
                 // operator confirms through the `approve_job` invoke.
@@ -475,13 +532,27 @@ pub(super) async fn dispatch(
                     }
                     let confirmed =
                         cairn_core::internal::execution::checkpoints::confirm_gated_artifact(
-                            orch, &job_id, &confirmer,
+                            orch, &job_id, &confirmer, version,
                         )
-                        .await
-                        .map_err(|error| build_failure(index, item, error.to_string()))?;
+                        .await;
+                    let confirmed = match confirmed {
+                        Ok(confirmed) => confirmed,
+                        Err(
+                            cairn_core::internal::execution::checkpoints::ConfirmError::Unread(
+                                unread,
+                            ),
+                        ) => {
+                            return Err(build_failure(
+                                index,
+                                item,
+                                unread_reply(orch, request, &unread).await,
+                            ))
+                        }
+                        Err(error) => return Err(build_failure(index, item, error.to_string())),
+                    };
                     let summary = match confirmed {
-                        cairn_core::internal::execution::checkpoints::Confirmed::Now => {
-                            format!("Confirmed artifact {node_id}/{artifact_label}; gate resolved")
+                        cairn_core::internal::execution::checkpoints::Confirmed::Now { version } => {
+                            format!("Confirmed {node_id}/{artifact_label} v{version}; gate resolved")
                         }
                         cairn_core::internal::execution::checkpoints::Confirmed::Already { at } => format!(
                             "Artifact {node_id}/{artifact_label} was already confirmed{}; nothing changed",

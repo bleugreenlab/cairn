@@ -172,6 +172,7 @@ async fn planner_writes_and_confirms(orch: &Orchestrator, content: &str) {
         json!([{"target": PLAN_URI, "mode": "create", "payload": plan(content)}]),
     )
     .await;
+    common::read_resource_as_run(orch, PLAN_URI, Some("run-lead")).await;
     write_as_lead(
         orch,
         json!([{"target": PLAN_URI, "mode": "patch", "payload": {"confirmed": true}}]),

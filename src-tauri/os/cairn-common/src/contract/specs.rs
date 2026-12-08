@@ -322,7 +322,12 @@ pub(crate) const TODOS: KeySpec = KeySpec::new("todos", KeyType::Array(&KeyType:
 pub(crate) const CONFIRMED: KeySpec = KeySpec::new(
     "confirmed",
     KeyType::Bool,
-    "set true to confirm a gated artifact and advance the DAG; omit to edit data",
+    "set true to confirm a gated artifact and advance the DAG; omit to edit data. It confirms the version you last read; when the artifact has moved on since, nothing is confirmed and the reply shows what changed",
+);
+pub(crate) const CONFIRM_VERSION: KeySpec = KeySpec::new(
+    "version",
+    KeyType::Int,
+    "with confirmed:true, the version you are confirming; refused with what changed when it is not the current version (absent = the version you last read)",
 );
 pub(crate) const DEFER: KeySpec = KeySpec::new(
     "defer",

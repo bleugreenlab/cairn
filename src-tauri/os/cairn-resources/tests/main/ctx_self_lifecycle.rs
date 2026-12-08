@@ -204,6 +204,8 @@ async fn ctx_self_living_doc_lifecycle_alongside_terminal_gate() {
 
     // The filing thread confirms the gate (the reserved `confirmed` key on a
     // patch).
+    // The lead reads the report it confirms.
+    common::read_resource_as_run(&orch, summary_uri, Some("run-lead")).await;
     common::change_resource_as_run(
         &orch,
         write_to(summary_uri, "patch", json!({"confirmed": true})),
@@ -284,6 +286,22 @@ async fn status_done_confirms_a_pending_report_only_for_its_gate_owner() {
         common::scalar_text_by_id(&db, "SELECT status FROM issues WHERE id = ?1", "i-1").await;
     assert_ne!(status.as_deref(), Some("done"));
 
+    // Resolving done confirms the report, so the gate owner must have read it.
+    let unread = common::change_resource_as_run(
+        &orch,
+        write_to(issue_uri, "patch", json!({"status": "done"})),
+        Some("run-lead"),
+    )
+    .await;
+    assert!(
+        unread.contains("you have not read it") && unread.contains("Read the report"),
+        "{unread}"
+    );
+    let status =
+        common::scalar_text_by_id(&db, "SELECT status FROM issues WHERE id = ?1", "i-1").await;
+    assert_ne!(status.as_deref(), Some("done"));
+
+    common::read_resource_as_run(&orch, summary_uri, Some("run-lead")).await;
     let confirmed = common::change_resource_as_run(
         &orch,
         write_to(issue_uri, "patch", json!({"status": "done"})),
@@ -396,6 +414,8 @@ async fn a_report_confirmed_first_resolves_when_a_non_job_branch_finishes_last()
         write_to(summary_uri, "create", json!({"result": "findings"})),
     )
     .await;
+    // The lead reads the report it confirms.
+    common::read_resource_as_run(&orch, summary_uri, Some("run-lead")).await;
     common::change_resource_as_run(
         &orch,
         write_to(summary_uri, "patch", json!({"confirmed": true})),
@@ -554,6 +574,10 @@ async fn a_report_waits_on_review_in_its_seat_and_done_hands_the_seat_on() {
         "a report awaiting confirmation reads as waiting in its seat, never running: {}",
         report.state
     );
+
+    // The lead reads the report it confirms.
+
+    common::read_resource_as_run(&orch, summary_uri, Some("run-lead")).await;
 
     common::change_resource_as_run(
         &orch,

@@ -1620,11 +1620,19 @@ pub fn untrusted_refusal(kind: &str, name: &str, project: &str, path: &str) -> S
 }
 
 pub async fn read_resource(orch: &Orchestrator, uri: impl AsRef<str>) -> String {
+    read_resource_as_run(orch, uri, None).await
+}
+
+pub async fn read_resource_as_run(
+    orch: &Orchestrator,
+    uri: impl AsRef<str>,
+    run_id: Option<&str>,
+) -> String {
     let request = McpCallbackRequest {
         answer_bound_ms: None,
         thread_id: None,
         cwd: String::new(),
-        run_id: None,
+        run_id: run_id.map(str::to_string),
         tool: "read_issue_resource".to_string(),
         payload: json!({ "uri": uri.as_ref() }),
         tool_use_id: None,

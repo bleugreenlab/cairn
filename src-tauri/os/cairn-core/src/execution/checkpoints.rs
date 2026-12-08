@@ -35,6 +35,10 @@ pub enum ConfirmError {
     /// The confirmer may not confirm this gate. Nothing changed and the gate
     /// is still pending.
     Refused(ConfirmRefusal),
+    /// The version a confirmation would confirm is not the one its confirmer
+    /// vouches for: the one it named, else the one it last read. Nothing
+    /// changed and the gate is still pending.
+    Unread(Box<UnreadVersion>),
     /// What the artifact shows no longer holds (a generation's profile whose
     /// draft has moved on), so confirming it would save something else.
     /// Nothing changed and the gate is still pending.
@@ -48,6 +52,7 @@ impl std::fmt::Display for ConfirmError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ConfirmError::Refused(refusal) => refusal.fmt(f),
+            ConfirmError::Unread(unread) => unread.fmt(f),
             ConfirmError::Superseded(why) => f.write_str(why),
             ConfirmError::Failed(error) => f.write_str(error),
         }
@@ -80,15 +85,70 @@ impl std::fmt::Display for ConfirmRefusal {
     }
 }
 
+/// A confirmation refused because the artifact is not at the version its
+/// confirmer vouches for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadVersion {
+    /// The artifact's job.
+    pub job_id: String,
+    /// The gated chain's output name, `None` for an unnamed artifact.
+    pub output_name: Option<String>,
+    /// The current version: what a confirmation would confirm.
+    pub current_version: i64,
+    /// The current version's stored JSON.
+    pub current_data: String,
+    /// The version the confirmer vouches for, `None` when it named none and
+    /// never read the artifact.
+    pub vouched_version: Option<i64>,
+    /// That version's stored JSON, `None` when the chain has no such version.
+    pub vouched_data: Option<String>,
+    /// Whether the confirmer named `vouched_version` (`{confirmed:true,
+    /// version:N}`) rather than having last read it.
+    pub named: bool,
+}
+
+impl std::fmt::Display for UnreadVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let current = self.current_version;
+        match (self.vouched_version, self.named) {
+            (Some(vouched), true) if self.vouched_data.is_none() => write!(
+                f,
+                "You named v{vouched}, which this artifact does not have; it is now v{current}."
+            )?,
+            (Some(vouched), true) => write!(
+                f,
+                "You named v{vouched}, but this artifact is now v{current}."
+            )?,
+            (Some(vouched), false) => write!(
+                f,
+                "This artifact is now v{current}; you last read v{vouched}."
+            )?,
+            (None, _) => write!(
+                f,
+                "This artifact is now v{current}, and you have not read it."
+            )?,
+        }
+        f.write_str(" Nothing was confirmed and the gate is still pending.")
+    }
+}
+
 /// Confirm `job_id`'s gated artifact as `confirmer`, then advance the DAG.
 ///
 /// The gate is validated first, so "nothing to confirm" reads the same to
 /// everyone. An unauthorized confirmer is then refused before anything is
 /// written, and the refusal is journaled.
+///
+/// A confirmation applies to one version: `version` when the confirmer names
+/// it, else, for an agent, the version it last read (`artifact_reads`). When
+/// that is not the current version nothing is confirmed and the refusal
+/// carries both texts, so the caller can show what changed. The operator's app
+/// names no version today, so without one the operator confirms the current
+/// version. Deferring a gate has no such check: it vouches for nothing.
 pub async fn confirm_gated_artifact(
     orch: &Orchestrator,
     job_id: &str,
     confirmer: &Confirmer,
+    version: Option<i64>,
 ) -> Result<Confirmed, ConfirmError> {
     let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
@@ -110,16 +170,144 @@ pub async fn confirm_gated_artifact(
         return Err(error);
     }
 
+    let vouched = vouched_version(orch, &db, job_id, confirmer, version).await?;
+    let head = gated_head(&db, job_id).await?;
+    let expected = match (&head, vouched) {
+        (Some(head), Some(vouched)) => {
+            if vouched.version != i64::from(head.version) {
+                return Err(unread(&db, head, vouched).await?);
+            }
+            Some(head.id.clone())
+        }
+        _ => None,
+    };
+
     // Record the resolution fact (artifact.confirmed), then let the projection
     // derive Complete and advance the DAG. Agent jobs from the resulting
     // AdvanceDag are started by the executor directly.
-    let artifact = confirm_artifact(orch, &db, job_id).await?;
+    let artifact = match confirm_artifact(orch, &db, job_id, expected.as_deref()).await {
+        Ok(artifact) => artifact,
+        // A version written between the check and the confirmation's own
+        // write is refused like one written before the check.
+        Err(error) => match (gated_head(&db, job_id).await?, vouched) {
+            (Some(now), Some(vouched)) if Some(&now.id) != expected.as_ref() => {
+                return Err(unread(&db, &now, vouched).await?)
+            }
+            _ => return Err(error),
+        },
+    };
     orch.notifier.artifact(&db, &artifact).await;
     crate::execution::advancement::recompute_job(orch, job_id).map_err(ConfirmError::Failed)?;
-    Ok(Confirmed::Now)
+    Ok(Confirmed::Now {
+        version: artifact.version.into(),
+    })
+}
+
+/// The version a confirmation vouches for, and whether its confirmer named it.
+#[derive(Debug, Clone, Copy)]
+struct Vouched {
+    version: i64,
+    named: bool,
+}
+
+/// What `confirmer` vouches for: the version it named, else, for an agent,
+/// the version of the gated chain it last read (`version: 0`, which no chain
+/// has, when it never read it). `None` when nothing is vouched for, which only
+/// the operator's unversioned confirmation is.
+async fn vouched_version(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    job_id: &str,
+    confirmer: &Confirmer,
+    named: Option<i64>,
+) -> Result<Option<Vouched>, ConfirmError> {
+    if let Some(version) = named {
+        return Ok(Some(Vouched {
+            version,
+            named: true,
+        }));
+    }
+    let Confirmer::AgentRun(run_id) = confirmer else {
+        return Ok(None);
+    };
+    let reader = crate::mcp::handlers::run_context::authenticated_agent_for_run(&orch.db, run_id)
+        .await
+        .map_err(ConfirmError::Failed)?;
+    let Some(head) = gated_head(db, job_id).await? else {
+        return Ok(None);
+    };
+    let read = crate::execution::artifact_reads::last_read(
+        db,
+        &reader.job_id,
+        job_id,
+        head.output_name.as_deref(),
+    )
+    .await
+    .map_err(ConfirmError::Failed)?;
+    Ok(Some(Vouched {
+        version: read.unwrap_or(0),
+        named: false,
+    }))
+}
+
+async fn gated_head(
+    db: &LocalDb,
+    job_id: &str,
+) -> Result<Option<crate::models::Artifact>, ConfirmError> {
+    let job_id = job_id.to_string();
+    db.read(move |conn| {
+        let job_id = job_id.clone();
+        Box::pin(async move { gated_head_conn(conn, &job_id).await })
+    })
+    .await
+    .map_err(|error| ConfirmError::Failed(error.to_string()))
+}
+
+/// The refusal for confirming `head` while vouching for `vouched`, carrying
+/// both versions' texts.
+async fn unread(
+    db: &LocalDb,
+    head: &crate::models::Artifact,
+    vouched: Vouched,
+) -> Result<ConfirmError, ConfirmError> {
+    let job_id = head.job_id.clone().unwrap_or_default();
+    let vouched_data = if vouched.version > 0 {
+        let (job, chain, version) = (job_id.clone(), head.output_name.clone(), vouched.version);
+        db.read(move |conn| {
+            let (job, chain) = (job.clone(), chain.clone());
+            Box::pin(async move {
+                let mut rows = conn
+                    .query(
+                        "SELECT data FROM artifacts
+                          WHERE job_id = ?1 AND output_name IS ?2 AND version = ?3",
+                        params![job.as_str(), chain.as_deref(), version],
+                    )
+                    .await?;
+                match rows.next().await? {
+                    Some(row) => Ok(Some(row.text(0)?)),
+                    None => Ok(None),
+                }
+            })
+        })
+        .await
+        .map_err(|error| ConfirmError::Failed(error.to_string()))?
+    } else {
+        None
+    };
+    Ok(ConfirmError::Unread(Box::new(UnreadVersion {
+        job_id,
+        output_name: head.output_name.clone(),
+        current_version: head.version.into(),
+        current_data: head.data.to_string(),
+        vouched_version: (vouched.version > 0).then_some(vouched.version),
+        vouched_data,
+        named: vouched.named,
+    })))
 }
 
 /// Record the confirmation of `job_id`'s authorized gate in its owning `db`.
+/// With `vouched`, the confirmation holds only if that artifact is still the
+/// gate's newest version.
 ///
 /// A generation's profile is saved by its confirmation, so what it shows must
 /// still hold, and the confirmation then names exactly that version. The
@@ -129,12 +317,20 @@ pub(crate) async fn confirm_artifact(
     orch: &Orchestrator,
     db: &LocalDb,
     job_id: &str,
+    vouched: Option<&str>,
 ) -> Result<crate::models::Artifact, ConfirmError> {
     use crate::orchestrator::inference_generate::profile;
     let _turn = profile::profile_turn().await;
     let saved = profile::before_confirm(orch, db, job_id).await?;
     let job_id_owned = job_id.to_string();
-    let expected = saved.as_ref().map(|saved| saved.artifact_id.clone());
+    let expected = match (saved.as_ref().map(|saved| saved.artifact_id.clone()), vouched) {
+        (Some(saved), Some(vouched)) if saved != vouched => {
+            return Err(ConfirmError::Superseded(format!(
+                "the profile shows artifact {saved}, not the version you vouched for ({vouched}), so nothing was confirmed"
+            )))
+        }
+        (saved, vouched) => saved.or(vouched.map(str::to_string)),
+    };
     let artifact = db
         .write(|conn| {
             let (job_id, expected) = (job_id_owned.clone(), expected.clone());
@@ -163,8 +359,8 @@ pub(crate) async fn confirm_artifact(
 /// What a confirmation did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Confirmed {
-    /// The gate was pending and is now confirmed.
-    Now,
+    /// The gate was pending and is now confirmed, at `version`.
+    Now { version: i64 },
     /// The gate was already confirmed, at `at` (unix seconds); nothing was
     /// written.
     Already { at: i64 },

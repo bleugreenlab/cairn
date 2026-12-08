@@ -4141,7 +4141,7 @@ fn render_gated_artifact_actions(
     let facts =
         cairn_core::internal::execution::gates::ask_conditions::deferrable_facts().join(", ");
     format!(
-        "{body}\n\n## actions\n- [confirm]({artifact_uri}): patch with confirmed:true to approve this gated artifact and advance the DAG. e.g. write({{changes:[{{target:\"{artifact_uri}\",mode:\"patch\",payload:{{confirmed:true}}}}]}})\n- [defer]({artifact_uri}): patch with defer:{{until:[...]}} to set it aside until a cause comes true, in the `after:` gate vocabulary ({facts}); you are woken once when every clause holds or one can never hold, and deferring again replaces the last deferral. e.g. write({{changes:[{{target:\"{artifact_uri}\",mode:\"patch\",payload:{{defer:{{until:[{{fact:\"issue_resolution\",issue:\"cairn://p/PROJECT/N\",resolution:\"merged\"}}]}}}}}}]}})\n- [continue]({messages_uri}): append a message to the producing node; it resumes with your feedback and revises (re-blocking on a new version). e.g. write({{changes:[{{target:\"{messages_uri}\",mode:\"append\",payload:{{content:\"...\"}}}}]}})"
+        "{body}\n\n## actions\n- [confirm]({artifact_uri}): patch with confirmed:true to approve the version you last read and advance the DAG, or add version:N to name it; if the artifact has moved on, nothing is confirmed and the reply shows what changed. e.g. write({{changes:[{{target:\"{artifact_uri}\",mode:\"patch\",payload:{{confirmed:true}}}}]}})\n- [defer]({artifact_uri}): patch with defer:{{until:[...]}} to set it aside until a cause comes true, in the `after:` gate vocabulary ({facts}); you are woken once when every clause holds or one can never hold, and deferring again replaces the last deferral. e.g. write({{changes:[{{target:\"{artifact_uri}\",mode:\"patch\",payload:{{defer:{{until:[{{fact:\"issue_resolution\",issue:\"cairn://p/PROJECT/N\",resolution:\"merged\"}}]}}}}}}]}})\n- [continue]({messages_uri}): append a message to the producing node; it resumes with your feedback and revises (re-blocking on a new version). e.g. write({{changes:[{{target:\"{messages_uri}\",mode:\"append\",payload:{{content:\"...\"}}}}]}})"
     )
 }
 
@@ -4152,12 +4152,16 @@ pub(super) struct ArtifactCoordinates<'a> {
     pub node_name: &'a str,
 }
 
+/// `reader` is the agent run reading, whose read of the artifact's version is
+/// recorded (`artifact_reads`) so a later confirmation applies to the version
+/// it read.
 pub(super) async fn read_node_artifact(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     coordinates: ArtifactCoordinates<'_>,
     artifact_name: Option<&str>,
     format: ArtifactFormat,
     diff_full: bool,
+    reader: Option<&str>,
 ) -> Result<String, String> {
     let ArtifactCoordinates {
         project_key,
@@ -4213,6 +4217,19 @@ pub(super) async fn read_node_artifact(
             ),
             None => refusal,
         });
+    }
+    if let (Some(run_id), Some(shown)) = (reader, artifact.as_ref()) {
+        if let Err(error) = cairn_core::internal::execution::artifact_reads::record_read(
+            orch,
+            run_id,
+            &job.id,
+            shown.output_name.as_deref(),
+            shown.version,
+        )
+        .await
+        {
+            log::debug!("artifact read not recorded for run {run_id}: {error}");
+        }
     }
     let body = match &artifact {
         Some(a) if format == ArtifactFormat::Json => a.data.clone(),

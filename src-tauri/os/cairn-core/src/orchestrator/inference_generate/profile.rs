@@ -953,7 +953,7 @@ requirements:
         }
 
         async fn confirm(orch: &Orchestrator) -> Result<Confirmed, ConfirmError> {
-            confirm_gated_artifact(orch, "j1", &operator()).await
+            confirm_gated_artifact(orch, "j1", &operator(), None).await
         }
 
         /// The operator's confirmation saves exactly the version the pass
@@ -988,7 +988,10 @@ requirements:
             assert!(refusal.contains("already written"), "{refusal}");
             assert_eq!(versions(&db).await, vec![(v1.clone(), false)]);
 
-            assert_eq!(confirm(&orch).await.unwrap(), Confirmed::Now);
+            assert!(matches!(
+                confirm(&orch).await.unwrap(),
+                Confirmed::Now { .. }
+            ));
             assert_eq!(versions(&db).await, vec![(v1.clone(), true)]);
             let saved = g1(&db).await;
             assert_eq!(saved.state, VERIFIED);
@@ -1038,7 +1041,10 @@ requirements:
 
             pass(&db, "v2").await;
             let v2 = write(&orch).await.unwrap();
-            assert_eq!(confirm(&orch).await.unwrap(), Confirmed::Now);
+            assert!(matches!(
+                confirm(&orch).await.unwrap(),
+                Confirmed::Now { .. }
+            ));
             assert_eq!(versions(&db).await, vec![(v1, false), (v2.clone(), true)]);
             let saved = g1(&db).await;
             assert_eq!(saved.state, VERIFIED);
@@ -1108,7 +1114,10 @@ requirements:
             bind(&orch, &binding, &v3).await.unwrap();
             drop(turn);
 
-            assert_eq!(confirming.await.unwrap().unwrap(), Confirmed::Now);
+            assert!(matches!(
+                confirming.await.unwrap().unwrap(),
+                Confirmed::Now { .. }
+            ));
             assert_eq!(
                 versions(&db).await,
                 vec![(v1, false), (stray, false), (v3.clone(), true)]
@@ -1143,7 +1152,10 @@ requirements:
             assert!(!confirming.is_finished() && !writing.is_finished());
             drop(turn);
 
-            assert_eq!(confirming.await.unwrap().unwrap(), Confirmed::Now);
+            assert!(matches!(
+                confirming.await.unwrap().unwrap(),
+                Confirmed::Now { .. }
+            ));
             let refusal = writing.await.unwrap().unwrap_err();
             assert!(refusal.contains("has ended"), "{refusal}");
             assert_eq!(versions(&db).await, vec![(v1, true)]);
@@ -1167,7 +1179,10 @@ requirements:
             assert_eq!(g1(&db).await.state, VERIFIED);
             assert_eq!(versions(&db).await, vec![(v1.clone(), false)]);
 
-            assert_eq!(confirm(&orch).await.unwrap(), Confirmed::Now);
+            assert!(matches!(
+                confirm(&orch).await.unwrap(),
+                Confirmed::Now { .. }
+            ));
             assert_eq!(versions(&db).await, vec![(v1.clone(), true)]);
             assert_eq!(promoted(&db).await.as_deref(), Some("v1"));
 

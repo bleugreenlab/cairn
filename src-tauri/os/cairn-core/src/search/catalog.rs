@@ -380,6 +380,7 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             "archival_progress",
             // Empty; artifact versions live in `artifacts`.
             "artifact_content",
+            "artifact_reads",
             "ask_conditions",
             "attention_push_retirement_backfill",
             "attention_pushes",

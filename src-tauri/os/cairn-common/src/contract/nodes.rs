@@ -222,6 +222,7 @@ pub(crate) const NODE_ARTIFACT_CONTRACT: ResourceContract =
                     FIELD,
                     REPLACE_ALL,
                     CONFIRMED,
+                    CONFIRM_VERSION,
                     DEFER,
                 ],
                 label: ARTIFACT_PATCH_LABEL,
