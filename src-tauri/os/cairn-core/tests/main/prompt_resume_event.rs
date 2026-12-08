@@ -196,8 +196,14 @@ async fn answered_write_question_preserves_report_and_opaque_answer() {
     let event: Value = serde_json::from_str(&data).unwrap();
     assert_eq!(event["toolUseId"], "toolu_question");
     assert_eq!(event["sessionId"], "session-1");
-    assert_eq!(event["isError"], false);
-    let result = event["toolResult"].as_str().unwrap();
+    // Rendered as the client renders the same call answered inline: the
+    // batch's failed item makes it an error, led by the count line.
+    assert_eq!(event["isError"], true);
+    let result = event["toolResult"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("1 of 2 changes failed: [1] file:missing.md patch: not found\n\n")
+        .expect("the stored result leads with the count line");
     let mut stream = serde_json::Deserializer::from_str(result).into_iter::<Value>();
     let report = stream.next().unwrap().unwrap();
     assert_eq!(&result[stream.byte_offset()..], suffix);

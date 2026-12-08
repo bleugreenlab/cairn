@@ -702,8 +702,11 @@ async fn ask_questions_owned(
                         &error,
                     )
                     .await;
+                    let delivered =
+                        queue_lost_answer(orch, &owning_db, &run_id, &prompt_id, &answered.framed)
+                            .await;
                     return format!(
-                        "The answer was recorded, but this inline call no longer owns its continuation: {error}"
+                        "The answer was recorded, but this inline call no longer owns its continuation: {error}. {delivered}"
                     ).into();
                 }
             }
@@ -1994,6 +1997,43 @@ async fn announce_queued_answer(
             log::warn!("answer delivery nudge for job {job_id} failed: {error}");
         }
     });
+}
+
+/// Queue an answer whose inline call lost its continuation for the asking
+/// job's next boundary, once, under the prompt's id: nothing else carries it,
+/// because the pending successor it minted was unwound. Answers the sentence
+/// that ends the lost call's reply, which carries the answer itself when the
+/// job could not be told.
+pub(crate) async fn queue_lost_answer(
+    orch: &Orchestrator,
+    db: &crate::storage::LocalDb,
+    run_id: &str,
+    prompt_id: &str,
+    framed: &str,
+) -> String {
+    let queued = async {
+        let job_id = db
+            .query_opt(
+                "SELECT job_id FROM runs WHERE id = ?1",
+                params![run_id],
+                |row| row.opt_text(0),
+            )
+            .await
+            .map_err(|error| format!("its job could not be read: {error}"))?
+            .flatten()
+            .ok_or_else(|| format!("run {run_id} has no owning job"))?;
+        queue_question_resolution(orch, db, &job_id, prompt_id, framed, None)
+            .await
+            .map_err(|error| format!("queueing the answer failed: {error}"))
+    }
+    .await;
+    match queued {
+        Ok(()) => "The answer is queued for the job's next turn.".to_string(),
+        Err(why) => {
+            log::warn!("question {prompt_id}: the answer was not queued: {why}");
+            format!("The job could not be told: {why}. The answer was: {framed}")
+        }
+    }
 }
 
 pub(crate) async fn queue_question_resolution(

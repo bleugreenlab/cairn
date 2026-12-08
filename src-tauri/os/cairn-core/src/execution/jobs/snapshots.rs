@@ -1042,13 +1042,16 @@ pub(crate) fn store_blocking_write_result_with_resolution(
         crate::mcp::handlers::write::replay::complete_blocking_report(&db, &run, &tool, blocking)
             .await
     })?;
+    // The report renders as the client renders the same call answered inline:
+    // led by its failure line, and an error whenever an item failed.
+    let shown = cairn_common::delivery::change_result_text(&report);
     store_tool_result_event_with_resolution(
         orch,
         run_id,
         session_id,
         tool_use_id,
-        &report,
-        is_error,
+        &shown.text,
+        is_error || shown.is_error,
         now,
         turn_id,
         resolution,

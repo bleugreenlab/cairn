@@ -2450,6 +2450,13 @@ impl Orchestrator {
         &self.resources
     }
 
+    /// The config directory, so a test can read what a workspace-scope write
+    /// stored there.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn config_dir_for_test(&self) -> &std::path::Path {
+        &self.config_dir
+    }
+
     pub fn set_executor(
         &self,
         executor: Arc<dyn EffectExecutor>,
