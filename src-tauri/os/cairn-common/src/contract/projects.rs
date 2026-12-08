@@ -287,6 +287,7 @@ pub(crate) const SETTINGS_CONTRACT: ResourceContract =
                 SETTINGS_SEED_ERAS,
                 SETTINGS_EXTERNAL_REPLIES,
                 SETTINGS_OPENROUTER_ROUTING,
+                SETTINGS_AGY_PLAN_CHOICE,
                 SETTINGS_ROUTE_CALLS_VIA_OPENROUTER,
                 SETTINGS_PRIVATE_DEDICATED_PROCESS_CAPACITY,
                 SETTINGS_CHANNELS,

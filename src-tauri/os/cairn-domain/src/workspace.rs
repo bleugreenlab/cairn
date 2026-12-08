@@ -255,6 +255,16 @@ pub struct Workspace {
     pub updated_at: i64,
 }
 
+/// Last subscription tier reported by a successful Antigravity session open.
+/// This is provider metadata, never an account or an operator plan declaration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgySubscriptionTier {
+    pub id: String,
+    pub name: String,
+    pub observed_at: i64,
+}
+
 /// OpenRouter provider-routing controls. OpenRouter is the only backend with a
 /// routing concept, so this is a single typed object rather than a backend-keyed
 /// map. Defaults leave OpenRouter's normal routing untouched.
@@ -369,6 +379,11 @@ pub struct Settings {
     /// normal routing.
     #[serde(default)]
     pub openrouter_routing: OpenRouterRouting,
+    /// Read-only provider-reported Antigravity tier, not writable through UpdateSettings.
+    #[serde(default)]
+    pub agy_subscription_tier: Option<AgySubscriptionTier>,
+    #[serde(default)]
+    pub agy_plan_choice: Option<String>,
     /// Route tier-based ephemeral calls through OpenRouter's in-process HTTP loop
     /// instead of the native backend (Claude/Codex CLI). Opt-in, default false:
     /// it moves billing from a CLI subscription to OpenRouter API credit, so it
@@ -461,6 +476,9 @@ pub struct UpdateSettings {
     pub log_retention_days: Option<u64>,
     /// OpenRouter provider-routing controls (replaces the whole object).
     pub openrouter_routing: Option<OpenRouterRouting>,
+    /// Disambiguate a provider-reported Ultra tier; null clears the choice.
+    #[serde(default, deserialize_with = "deserialize_optional_nullable")]
+    pub agy_plan_choice: Option<Option<String>>,
     /// Opt-in: route tier-based ephemeral calls through OpenRouter's in-process
     /// loop instead of the native backend. Default false.
     #[serde(rename = "routeCallsViaOpenRouter")]

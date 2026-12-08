@@ -25,9 +25,9 @@ pub use protocol::{
     jsonrpc_request, method_not_found_response, parse_incoming_message, parse_permission_request,
     parse_prompt_result, parse_session_open_result, parse_session_update, permission_response,
     qualify_mcp_tool_name, session_cancel_notification, session_fork_params, session_new_params,
-    session_prompt_params, session_resume_params, set_config_option_params, IncomingMessage,
-    JsonRpcError, PermissionDecision, PermissionOption, PermissionRequest, PromptResult,
-    SessionOpenResult, SessionUpdate, StopReason, MISSING_TOOL_OUTPUT_FALLBACK,
+    session_prompt_params, session_resume_params, set_config_option_params, AgyTier,
+    IncomingMessage, JsonRpcError, PermissionDecision, PermissionOption, PermissionRequest,
+    PromptResult, SessionOpenResult, SessionUpdate, StopReason, MISSING_TOOL_OUTPUT_FALLBACK,
 };
 pub use refusal::{classify_refusal, ProviderRefusal};
 pub use usage::{neutral_usage, AcpTurnUsage};

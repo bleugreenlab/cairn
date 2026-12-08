@@ -43,27 +43,63 @@ pub(crate) fn held_subscriptions(store: &CredentialStore) -> Vec<HeldSubscriptio
 }
 
 impl Orchestrator {
+    pub(crate) fn observe_agy_subscription_tier(&self, tier: Option<(&str, &str)>) {
+        if let Err(error) = crate::config::settings::observe_agy_subscription_tier(
+            &self.config_dir,
+            tier,
+            chrono::Utc::now().timestamp(),
+        ) {
+            log::warn!("Could not persist Antigravity tier: {error}");
+            return;
+        }
+        self.reconcile_subscription_periods();
+        let _ = self.services.emitter.emit(
+            "config-changed",
+            serde_json::json!({"entity_type": "settings"}),
+        );
+    }
+
     /// Bring `subscription_periods` in line with what the store holds now.
     /// Never the reason a lifecycle step fails: a write that does not land is
     /// logged and retried by the next call, since the memo is only advanced
     /// on success.
     pub(crate) fn reconcile_subscription_periods(&self) {
-        let held = {
+        let now = chrono::Utc::now().timestamp();
+        let mut held = {
             let Ok(mut guard) = self.credential_store.lock() else {
                 return;
             };
-            let Some(store) = guard.as_mut() else {
-                return;
-            };
-            // A choice the plan outgrew is dropped first, so no period opens
-            // on it.
-            if store.clear_stale_plan_choices() {
-                if let Err(error) = self.credential_store.persist_locked(store) {
-                    log::warn!("Could not drop stale plan choices: {error}");
+            if let Some(store) = guard.as_mut() {
+                // A choice the plan outgrew is dropped first, so no period opens
+                // on it.
+                if store.clear_stale_plan_choices() {
+                    if let Err(error) = self.credential_store.persist_locked(store) {
+                        log::warn!("Could not drop stale plan choices: {error}");
+                    }
                 }
+                held_subscriptions(store)
+            } else {
+                Vec::new()
             }
-            held_subscriptions(store)
         };
+        let settings = self.get_settings();
+        if let Some(tier) = settings.agy_subscription_tier {
+            use cairn_models::types::subscription::{resolve, settle, SubscriptionProvider};
+            let provider = SubscriptionProvider::Agy;
+            let plan = settle(
+                provider,
+                &resolve(provider, Some(&tier.name), Some(&tier.id)),
+                settings.agy_plan_choice.as_deref(),
+            );
+            held.push(HeldSubscription {
+                account_id: "agy".into(),
+                account_label: "Antigravity".into(),
+                provider: plan.provider,
+                plan_key: plan.key,
+                plan_label: plan.label,
+                created_at: tier.observed_at,
+            });
+        }
         let Ok(mut reconciled) = self.reconciled_subscriptions.lock() else {
             return;
         };
@@ -71,7 +107,6 @@ impl Orchestrator {
             return;
         }
         let db = self.db.local.clone();
-        let now = chrono::Utc::now().timestamp();
         let pending = held.clone();
         let written = crate::storage::run_db_blocking(move || async move {
             reconcile_periods(&db, &pending, now)
@@ -104,6 +139,59 @@ mod tests {
     use crate::orchestrator::OrchestratorBuilder;
     use crate::services::testing::TestServicesBuilder;
     use crate::storage::{LocalDb, SearchIndex};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agy_observations_reconcile_without_credentials_and_never_backdate() {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = root.path().join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let local = Arc::new(
+            LocalDb::open_migrated_for_test(root.path().join("orch.db"))
+                .await
+                .unwrap(),
+        );
+        let search = Arc::new(SearchIndex::open_or_create(root.path().join("search")).unwrap());
+        let orch = OrchestratorBuilder::new(
+            Arc::new(DbState::new(local.clone(), search)),
+            Arc::new(TestServicesBuilder::new().build()),
+            config_dir,
+            crate::resource_support::testing::port(),
+        )
+        .build();
+        assert!(orch.credential_store.lock().unwrap().is_none());
+        let before = chrono::Utc::now().timestamp();
+        orch.observe_agy_subscription_tier(Some(("g1-ultra-lite-tier", "Google AI Ultra")));
+        let initial = plan_periods(&local).await.unwrap();
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].account_id, "agy");
+        assert_eq!(initial[0].account_label, "Antigravity");
+        assert_eq!(initial[0].provider, "agy");
+        assert!(initial[0].plan_key.is_none());
+        assert!((before..=chrono::Utc::now().timestamp()).contains(&initial[0].started_at));
+        orch.observe_agy_subscription_tier(Some(("g1-ultra-lite-tier", "Google AI Ultra")));
+        assert_eq!(plan_periods(&local).await.unwrap(), initial);
+        orch.update_settings(crate::models::UpdateSettings {
+            agy_plan_choice: Some(Some("ultra_5x".into())),
+            ..Default::default()
+        })
+        .unwrap();
+        let chosen = plan_periods(&local).await.unwrap();
+        assert_eq!(chosen.len(), 2);
+        assert_eq!(chosen[0].ended_at, Some(chosen[1].started_at));
+        assert_eq!(chosen[1].plan_key.as_deref(), Some("ultra_5x"));
+        orch.observe_agy_subscription_tier(Some(("pro", "Google AI Pro")));
+        let changed = plan_periods(&local).await.unwrap();
+        assert_eq!(changed.len(), 3);
+        assert_eq!(changed[1].ended_at, Some(changed[2].started_at));
+        assert_eq!(changed[2].plan_key.as_deref(), Some("pro"));
+        assert!(orch.get_settings().agy_plan_choice.is_none());
+        orch.observe_agy_subscription_tier(None);
+        let removed = plan_periods(&local).await.unwrap();
+        assert_eq!(removed.len(), 3);
+        assert!(removed.iter().all(|period| period.ended_at.is_some()));
+        orch.reconcile_subscription_periods();
+        assert_eq!(plan_periods(&local).await.unwrap(), removed);
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn publishing_claude_plan_metadata_opens_history_at_detection_time() {

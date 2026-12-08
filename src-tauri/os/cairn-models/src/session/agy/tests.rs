@@ -354,7 +354,12 @@ fn warmup_runs_on_new_resume_and_fork_suppresses_updates_and_delivers_turn_one()
                     "session/new" | "session/resume" | "session/fork" => {
                         send_json(
                             &mut w,
-                            &json!({"jsonrpc": "2.0", "id": id, "result": {"sessionId": open_id}}),
+                            &json!({"jsonrpc": "2.0", "id": id, "result": {
+                                "sessionId": open_id,
+                                "_meta": {"antigravity": {"tier": {
+                                    "id": "g1-ultra-lite-tier", "name": "Google AI Ultra"
+                                }}}
+                            }}),
                         );
                     }
                     "session/set_config_option" => {
@@ -534,6 +539,10 @@ fn warmup_runs_on_new_resume_and_fork_suppresses_updates_and_delivers_turn_one()
             "warm-up updates must be suppressed: {events:?}"
         );
         assert!(events.iter().any(|ev| matches!(ev, SessionEvent::Started { backend_session_id: Some(id), .. } if id == expected_session_id)));
+        assert!(events.iter().any(|ev| matches!(ev,
+            SessionEvent::SubscriptionTier { provider, id: Some(id), name: Some(name) }
+            if provider == AGY_PROVIDER && id == "g1-ultra-lite-tier" && name == "Google AI Ultra"
+        )));
         assert!(events
             .iter()
             .any(|ev| matches!(ev, SessionEvent::ThinkingDelta { text } if text == "thinking")));

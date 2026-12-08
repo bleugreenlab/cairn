@@ -311,6 +311,8 @@ impl Orchestrator {
             );
         }
 
+        self.reconcile_subscription_periods();
+
         // Emit config-changed event
         let _ = self.services.emitter.emit(
             "config-changed",

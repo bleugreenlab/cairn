@@ -258,10 +258,10 @@ pub(crate) fn month_subscriptions(
             .plan_key
             .as_deref()
             .and_then(|key| plan_price(provider, key))
-            .and_then(|entry| entry.monthly_usd);
+            .and_then(|entry| entry.monthly_usd());
         match price {
             Some(usd) => {
-                *month.paid.get_or_insert(0.0) += f64::from(usd);
+                *month.paid.get_or_insert(0.0) += usd;
                 match month
                     .plans
                     .iter_mut()

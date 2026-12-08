@@ -365,6 +365,12 @@ impl SessionProvider for AgyCli {
             }
         }
 
+        let _ = event_tx.send(SessionEvent::SubscriptionTier {
+            provider: AGY_PROVIDER.to_string(),
+            id: opened.tier.as_ref().map(|tier| tier.id.clone()),
+            name: opened.tier.map(|tier| tier.name),
+        });
+
         // 4. Emit Started event into the session's event channel.
         let _ = event_tx.send(SessionEvent::Started {
             backend_session_id: Some(session_id.clone()),

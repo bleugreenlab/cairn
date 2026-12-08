@@ -180,9 +180,8 @@ pub fn nominal_multiple(provider: &str, plan: &str) -> Option<f64> {
         return Some(1.0);
     }
     plan_price(provider, plan)
-        .and_then(|price| price.monthly_usd)
-        .filter(|usd| *usd > 0)
-        .map(f64::from)
+        .and_then(|price| price.monthly_usd())
+        .filter(|usd| *usd > 0.0)
 }
 
 // ---------------------------------------------------------------------------

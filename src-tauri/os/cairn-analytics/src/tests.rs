@@ -4068,3 +4068,95 @@ async fn an_archived_run_keeps_its_tool_reconciliation_and_hourly_rollup() {
     assert_eq!(tool_watermark(&db).await, Some(13));
     assert_eq!(tool_hourly_rows(&db).await, hourly);
 }
+
+#[tokio::test]
+async fn agy_effective_cost_requires_a_held_plan_and_uses_latest_fractional_price() {
+    let db = cost_db().await;
+    // Exercise subscription allocation from its rollup boundary independently
+    // of which wire event carries a backend\'s tokens. Use a priced fixture
+    // model so this also works before Gemini list pricing is installed.
+    db.execute(
+        "INSERT INTO token_rollup (id, bucket_start, project_id, run_id, model, backend,
+            input_tokens, output_tokens, billable_tokens, token_event_count, exact_cost, exact_cost_count)
+         VALUES (\'agy-cost\', ?1, \'proj\', \'agy-run\', \'claude-sonnet-4-5\', \'agy\',
+            1000000, 1000000, 2000000, 1, 12.5, 1)",
+        (JAN_2025,),
+    ).await.unwrap();
+    let points = effective_cost(&db, &Scope::default(), &TimeRange::default(), Bucket::Month)
+        .await
+        .unwrap();
+    let p = point(&points, JAN_2025, "agy");
+    assert!(p.metered);
+    assert_eq!(p.subscription_cost, None);
+    assert_eq!(p.effective_cost, 12.5);
+
+    hold(
+        &db,
+        "google",
+        "agy",
+        Some("pro"),
+        "Google AI Pro",
+        JAN_2025,
+        None,
+    )
+    .await;
+    let points = effective_cost(&db, &Scope::default(), &TimeRange::default(), Bucket::Month)
+        .await
+        .unwrap();
+    let p = point(&points, JAN_2025, "agy");
+    assert!(!p.metered);
+    assert_eq!(p.subscription_cost, Some(19.99));
+    assert!((p.effective_cost - 19.99).abs() < 1e-9);
+    assert_eq!(
+        p.plans,
+        vec![PlanCount {
+            label: "Google AI Pro".into(),
+            count: 1
+        }]
+    );
+
+    let changed_at = JAN_2025 + 15 * 86400;
+    db.execute(
+        "UPDATE subscription_periods SET ended_at = ?1 WHERE account_id = 'google'",
+        (changed_at,),
+    )
+    .await
+    .unwrap();
+    hold(
+        &db,
+        "google",
+        "agy",
+        Some("ultra_20x"),
+        "Google AI Ultra 20x",
+        changed_at,
+        None,
+    )
+    .await;
+    let points = effective_cost(&db, &Scope::default(), &TimeRange::default(), Bucket::Month)
+        .await
+        .unwrap();
+    let p = point(&points, JAN_2025, "agy");
+    assert!(!p.metered);
+    assert_eq!(p.subscription_cost, Some(199.99));
+    assert!((p.effective_cost - 199.99).abs() < 1e-9);
+    assert_eq!(
+        p.plans,
+        vec![PlanCount {
+            label: "Google AI Ultra 20x".into(),
+            count: 1
+        }]
+    );
+
+    db.execute(
+        "UPDATE token_rollup SET model = \'unpriced-agy-fixture\', exact_cost = 0, exact_cost_count = 0",
+        (),
+    ).await.unwrap();
+    let points = effective_cost(&db, &Scope::default(), &TimeRange::default(), Bucket::Month)
+        .await
+        .unwrap();
+    let p = point(&points, JAN_2025, "agy");
+    assert!(!p.metered);
+    assert_eq!(p.subscription_cost, Some(199.99));
+    assert_eq!(p.ratio, None);
+    assert_eq!(p.effective_cost, 0.0);
+}

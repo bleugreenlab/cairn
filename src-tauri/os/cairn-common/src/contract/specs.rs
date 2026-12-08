@@ -1132,6 +1132,11 @@ pub(crate) const SETTINGS_EXTERNAL_REPLIES: KeySpec = KeySpec::new(
     KeyType::Str,
     "policy for replies addressed to an external correspondent",
 );
+pub(crate) const SETTINGS_AGY_PLAN_CHOICE: KeySpec = KeySpec::new(
+    "agyPlanChoice",
+    KeyType::Str,
+    "billing option of provider-reported Antigravity Ultra; null clears the choice",
+);
 pub(crate) const SETTINGS_OPENROUTER_ROUTING: KeySpec = KeySpec::new(
     "openrouterRouting",
     KeyType::Object,

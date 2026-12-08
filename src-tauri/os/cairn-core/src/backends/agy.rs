@@ -663,6 +663,10 @@ impl AgyReaderHost {
 }
 
 impl AgyHost for AgyReaderHost {
+    fn subscription_tier(&self, id: Option<&str>, name: Option<&str>) {
+        self.orch.observe_agy_subscription_tier(id.zip(name));
+    }
+
     fn transcripts(&self) -> &dyn cairn_session::transcripts::TranscriptHost {
         &self.transcripts
     }
