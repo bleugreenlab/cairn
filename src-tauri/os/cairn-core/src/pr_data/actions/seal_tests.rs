@@ -948,7 +948,7 @@ async fn with_nothing_owed_the_settlement_sleeps_through_time() {
     let orch = fixture.orch(&github);
     let timed = Arc::new(AtomicUsize::new(0));
     let counted = timed.clone();
-    let settlement = tokio::spawn(super::forge_wait::run_forge_settlement(
+    let settlement = cairn_common::task::spawn(super::forge_wait::run_forge_settlement(
         orch,
         move |probe, _| {
             if probe {
