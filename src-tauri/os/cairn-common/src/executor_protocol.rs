@@ -7348,6 +7348,15 @@ pub struct LearnedResourceEstimate {
 /// `None` as it always has. The number moves as a rollout trigger, as 137 and
 /// 151 did: without it no attached machine would run the corrected forecast.
 ///
+/// cairn/8620 does not move the number. The runner now judges whether a
+/// completion was built from nothing by its command class as well: only a
+/// Rust compile is held to `BuildJobProcesses::speaks_for_a_typical_job`, so a
+/// formatter's or typecheck's cold runs can supersede a largest process. It
+/// reads only fields every executor already reports (warmth, cell origin,
+/// the build-job census) and the class the runner itself placed the work
+/// under; no frame, field or variant changes, and an older executor is read
+/// exactly as a current one.
+///
 /// cairn/8578 does not move the number. The runner now resolves a committing
 /// batch's base after its machine claims the offer and before sending Granted.
 /// The offer's base remains a cache-distance hint; Granted carries the execution

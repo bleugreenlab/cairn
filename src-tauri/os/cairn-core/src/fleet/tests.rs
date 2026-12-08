@@ -3566,6 +3566,7 @@ async fn a_class_suites_build_jobs_never_price_an_ad_hoc_compile() {
     resource_profiles::observe_completed(
         db.clone(),
         Some(&identity),
+        CellCommandClass::CargoTest,
         &resource_profiles::ProfileContext {
             executor_class: "elsewhere-device:elsewhere".into(),
             ..context.clone()
@@ -8284,6 +8285,7 @@ async fn a_terminal_command_a_batch_measured_is_judged_on_that_measurement() {
     resource_profiles::observe_completed(
         db.clone(),
         Some(&identity),
+        CellCommandClass::CargoTest,
         &context,
         &peak(2_760 * 1024 * 1024),
         resource_profiles::CompletionKind::Succeeded,

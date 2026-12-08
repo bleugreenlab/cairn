@@ -910,6 +910,7 @@ impl Fleet {
         resource_profiles::observe_completed(
             db,
             Some(identity),
+            cairn_common::executor_protocol::CellCommandClass::ReleaseBuild,
             &context,
             &adopted_release_metadata(&selected, measured),
             match succeeded {

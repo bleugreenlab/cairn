@@ -347,6 +347,7 @@ async fn an_aarch64_peak_refuses_a_cold_x86_identity_on_the_small_machine() {
     resource_profiles::observe_completed(
         db.clone(),
         Some(&id),
+        CellCommandClass::CargoTest,
         &linux("fedora:fedora", "x86_64"),
         &unnamed,
         resource_profiles::CompletionKind::Succeeded,
@@ -356,6 +357,7 @@ async fn an_aarch64_peak_refuses_a_cold_x86_identity_on_the_small_machine() {
     resource_profiles::observe_completed(
         db.clone(),
         Some(&id),
+        CellCommandClass::CargoTest,
         &linux("bginf-sp1-device:bginf-sp1", "aarch64"),
         &rustc_completion(12 * GIB, 2),
         resource_profiles::CompletionKind::Succeeded,

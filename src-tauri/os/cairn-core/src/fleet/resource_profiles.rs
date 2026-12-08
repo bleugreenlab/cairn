@@ -1657,7 +1657,7 @@ pub(super) async fn observe_suite(
     if kind == CompletionKind::SelectedNothing {
         return;
     }
-    let peak_source = PeakSource::of(metadata, kind, source);
+    let peak_source = PeakSource::of(metadata, class, kind, source);
     let mut peak = metadata
         .peak_process
         .as_ref()
@@ -2093,10 +2093,16 @@ struct PeakSource {
 }
 
 impl PeakSource {
-    fn of(metadata: &CellExecutionMeta, kind: CompletionKind, source: CompletedSource) -> Self {
+    fn of(
+        metadata: &CellExecutionMeta,
+        class: CellCommandClass,
+        kind: CompletionKind,
+        source: CompletedSource,
+    ) -> Self {
         Self {
             tree_committed_at_unix_ms: source.committed_at_unix_ms,
-            built_from_nothing: source.began_on_the_cell && built_from_nothing(metadata, kind),
+            built_from_nothing: source.began_on_the_cell
+                && built_from_nothing(metadata, class, kind),
             killed: matches!(metadata.stop, Some(CommandStop::OomKilled { .. })),
         }
     }
@@ -2116,9 +2122,20 @@ impl PeakSource {
 /// largest process is the largest its source holds: the executor says no
 /// retained cell had done this work class, the cell was not cloned from a
 /// sibling's build products, the compile ran to its end (the run succeeded,
-/// or its tests started), and it ran enough build jobs to be the work rather
-/// than a fragment of it, the bar a clean run clears to release kills.
-fn built_from_nothing(metadata: &CellExecutionMeta, kind: CompletionKind) -> bool {
+/// or its tests started), and, for a Rust compile, it ran enough build jobs
+/// to be the work rather than a fragment of it, the bar a clean run clears
+/// to release kills.
+///
+/// The job floor is a Rust compile's alone: cargo's incremental build can
+/// rebuild a crate or two on an otherwise cold cell and so measure a
+/// fragment. Other work (a formatter, a typecheck, a test runner, the
+/// frontend bundle) may never run eight processes past the census floor at
+/// all, and held to it could never lower a peak a since-fixed run once set.
+fn built_from_nothing(
+    metadata: &CellExecutionMeta,
+    class: CellCommandClass,
+    kind: CompletionKind,
+) -> bool {
     let unprepared = matches!(
         metadata.warmth,
         Some(ExecutionWarmth::Cold | ExecutionWarmth::RepositoryOnly)
@@ -2133,12 +2150,11 @@ fn built_from_nothing(metadata: &CellExecutionMeta, kind: CompletionKind) -> boo
         })
     );
     let compiled_through = kind == CompletionKind::Succeeded || metadata.test_phase.is_some();
-    unprepared
-        && !cloned
-        && compiled_through
-        && metadata
+    let whole_work = !class.compiles_rust()
+        || metadata
             .build_job_processes
-            .is_some_and(|jobs| jobs.speaks_for_a_typical_job())
+            .is_some_and(|jobs| jobs.speaks_for_a_typical_job());
+    unprepared && !cloned && compiled_through && whole_work
 }
 
 /// One completion's largest process, as the supersession rule reads it.
@@ -3186,6 +3202,7 @@ impl CompletionKind {
 pub(super) async fn observe_completed(
     db: Arc<LocalDb>,
     identity: Option<&CommandResourceIdentity>,
+    class: CellCommandClass,
     context: &ProfileContext,
     metadata: &CellExecutionMeta,
     kind: CompletionKind,
@@ -3261,7 +3278,7 @@ pub(super) async fn observe_completed(
         // inflates its working set. It falls only when runs built from
         // nothing on newer source show the code shrank.
         metadata.peak_process.as_ref(),
-        PeakSource::of(metadata, kind, source),
+        PeakSource::of(metadata, class, kind, source),
     )
     .await;
 }
@@ -3981,6 +3998,7 @@ mod process_peak_tests {
         observe_completed(
             db.clone(),
             Some(&id),
+            CellCommandClass::CargoTest,
             &here,
             &completed(8 * GIB, 1),
             CompletionKind::Succeeded,
@@ -4486,6 +4504,7 @@ mod process_peak_tests {
             observe_completed(
                 db.clone(),
                 Some(&id),
+                CellCommandClass::CargoTest,
                 &fedora,
                 &meta,
                 CompletionKind::Succeeded,
@@ -4671,6 +4690,7 @@ mod process_peak_tests {
             observe_completed(
                 db.clone(),
                 Some(id),
+                CellCommandClass::CargoTest,
                 &spark,
                 &completed(peak, 2),
                 CompletionKind::Succeeded,
@@ -4787,6 +4807,7 @@ mod process_peak_tests {
         observe_completed(
             db.clone(),
             Some(&small),
+            CellCommandClass::CargoTest,
             &fedora,
             &completed(GIB, 2),
             CompletionKind::Succeeded,
@@ -4888,6 +4909,7 @@ mod process_peak_tests {
         observe_completed(
             db.clone(),
             Some(&ad_hoc_identity("cairn", "cargo test -p cairn-common", class).unwrap()),
+            CellCommandClass::CargoTest,
             &fedora,
             &completed(GIB, 2),
             CompletionKind::Succeeded,
@@ -4982,6 +5004,7 @@ mod process_peak_tests {
                 observe_completed(
                     db,
                     Some(&identity),
+                    CellCommandClass::CargoTest,
                     &fedora,
                     &completed(peak, 2),
                     CompletionKind::Succeeded,
@@ -5049,6 +5072,7 @@ mod process_peak_tests {
         observe_completed(
             db.clone(),
             Some(&small),
+            CellCommandClass::CargoTest,
             &fedora,
             &completed(2 * GIB / 5, 2),
             CompletionKind::Succeeded,
@@ -5477,6 +5501,7 @@ mod process_peak_tests {
             observe_completed(
                 db.clone(),
                 Some(&id),
+                CellCommandClass::CargoTest,
                 &host,
                 &unnamed,
                 CompletionKind::Succeeded,
@@ -5531,11 +5556,22 @@ mod process_peak_tests {
         meta: &CellExecutionMeta,
         source: CompletedSource,
     ) {
-        let suite = suite_key("cairn", Some(id), CellCommandClass::CargoTest);
+        learn_as(db, machine, id, CellCommandClass::CargoTest, meta, source).await;
+    }
+
+    async fn learn_as(
+        db: &Arc<LocalDb>,
+        machine: &ProfileContext,
+        id: &CommandResourceIdentity,
+        class: CellCommandClass,
+        meta: &CellExecutionMeta,
+        source: CompletedSource,
+    ) {
+        let suite = suite_key("cairn", Some(id), class);
         observe_suite(
             db.clone(),
             suite.as_deref(),
-            CellCommandClass::CargoTest,
+            class,
             machine,
             meta,
             CompletionKind::Succeeded,
@@ -5546,6 +5582,7 @@ mod process_peak_tests {
         observe_completed(
             db.clone(),
             Some(id),
+            class,
             machine,
             meta,
             CompletionKind::Succeeded,
@@ -5632,8 +5669,11 @@ mod process_peak_tests {
     fn only_a_whole_compile_on_a_fresh_cell_is_built_from_nothing() {
         use cairn_common::executor_protocol::CellOrigin;
         let cold = from_nothing(4 * GIB, 1);
+        let built_as = |class, meta: &CellExecutionMeta, kind, source| {
+            PeakSource::of(meta, class, kind, source).built_from_nothing
+        };
         let built = |meta: &CellExecutionMeta, kind, source| {
-            PeakSource::of(meta, kind, source).built_from_nothing
+            built_as(CellCommandClass::CargoTest, meta, kind, source)
         };
         assert!(built(&cold, CompletionKind::Succeeded, dated(1)));
         assert!(
@@ -5696,9 +5736,126 @@ mod process_peak_tests {
                 largest_bytes: GIB,
                 typical_bytes: GIB,
             }),
-            ..cold
+            ..cold.clone()
         };
         assert!(!built(&fragment, CompletionKind::Succeeded, dated(1)));
+
+        // Only a Rust compile is held to the job floor: an incremental cargo
+        // build can measure a fragment of an otherwise cold cell, where a
+        // formatter or the frontend bundle may never run eight job processes.
+        let censusless = CellExecutionMeta {
+            build_job_processes: None,
+            ..cold
+        };
+        for class in [
+            CellCommandClass::CargoCheck,
+            CellCommandClass::CargoTest,
+            CellCommandClass::CargoClippy,
+            CellCommandClass::ReleaseBuild,
+        ] {
+            for meta in [&fragment, &censusless] {
+                assert!(
+                    !built_as(class, meta, CompletionKind::Succeeded, dated(1)),
+                    "{class:?} is held to the job floor"
+                );
+            }
+        }
+        for class in [
+            CellCommandClass::Other,
+            CellCommandClass::Build,
+            CellCommandClass::Typecheck,
+            CellCommandClass::Vitest,
+        ] {
+            for meta in [&fragment, &censusless] {
+                assert!(
+                    built_as(class, meta, CompletionKind::Succeeded, dated(1)),
+                    "{class:?} is not held to the job floor"
+                );
+            }
+            assert!(
+                !built_as(class, &warm, CompletionKind::Succeeded, dated(1)),
+                "{class:?} must still be cold"
+            );
+            assert!(
+                !built_as(class, &cloned, CompletionKind::Succeeded, dated(1)),
+                "{class:?} must still be uncloned"
+            );
+            assert!(
+                !built_as(class, &censusless, CompletionKind::Failed, dated(1)),
+                "{class:?} must still run to its end"
+            );
+        }
+    }
+
+    /// cairn/8620: rust-fmt's `rustfmt --check` once peaked near 20 GiB on a
+    /// quadratic diff, and its fixed run peaks near 105 MiB, a single process
+    /// below the census floor. Work that is not a Rust compile supersedes its
+    /// peak after the streak of cold runs on newer source, in the suite's
+    /// rows and the identity's alike; a Rust compile that measured only a
+    /// fragment of its job processes still cannot.
+    #[tokio::test]
+    async fn only_a_rust_compile_is_held_to_the_job_floor_to_lower_a_peak() {
+        let db = Arc::new(crate::storage::migrated_test_db("process-peak-class-floor.db").await);
+        let fedora = context("fedora:fedora");
+        let fixed = 105 << 20;
+        let cold = |peak, census, at| CellExecutionMeta {
+            warmth: Some(ExecutionWarmth::Cold),
+            build_job_processes: census,
+            ..completed(peak, at)
+        };
+        let fragment = Some(BuildJobProcesses {
+            processes: BuildJobProcesses::TYPICAL_FROM_PROCESSES - 1,
+            largest_bytes: fixed.max(BuildJobProcesses::FLOOR_BYTES),
+            typical_bytes: BuildJobProcesses::FLOOR_BYTES,
+        });
+        for (class, check, census, settles_at) in [
+            (CellCommandClass::Other, "rust-fmt", None, fixed),
+            (
+                CellCommandClass::CargoTest,
+                "rust-tests",
+                fragment,
+                20 * GIB,
+            ),
+        ] {
+            let id = CommandResourceIdentity {
+                version: 1,
+                key: format!("{check}-floor"),
+                suite: Some(check.into()),
+            };
+            let source = |at| dated(DAY_MS + at);
+            learn_as(
+                &db,
+                &fedora,
+                &id,
+                class,
+                &cold(20 * GIB, census, 1),
+                source(0),
+            )
+            .await;
+            for at in 2..2 + u64::from(PEAK_SUPERSEDED_AFTER) {
+                learn_as(
+                    &db,
+                    &fedora,
+                    &id,
+                    class,
+                    &cold(fixed, census, at),
+                    source(at),
+                )
+                .await;
+            }
+            let suite = suite_key("cairn", Some(&id), class);
+            for (rows, identity, suite) in [
+                ("identity", Some(&id), None),
+                ("suite", None, suite.as_deref()),
+            ] {
+                let judged = resolve_process_demand(db.clone(), identity, suite, class, &fedora)
+                    .await
+                    .demand
+                    .unwrap()
+                    .peak_bytes;
+                assert_eq!(judged, settles_at, "{check}'s {rows} rows");
+            }
+        }
     }
 
     /// cairn/6262's acceptance: a suite whose largest process fell is offered
@@ -5881,6 +6038,7 @@ mod process_peak_tests {
         observe_completed(
             db.clone(),
             Some(id),
+            CellCommandClass::CargoTest,
             machine,
             &meta,
             CompletionKind::Failed,
@@ -6716,6 +6874,7 @@ mod tests {
         observe_completed(
             db.clone(),
             Some(&identity),
+            CellCommandClass::CargoTest,
             &context,
             &metadata,
             CompletionKind::Succeeded,
@@ -6725,6 +6884,7 @@ mod tests {
         observe_completed(
             db.clone(),
             Some(&identity),
+            CellCommandClass::CargoTest,
             &context,
             &metadata,
             CompletionKind::Succeeded,
@@ -7205,6 +7365,7 @@ mod tests {
         observe_completed(
             db.clone(),
             Some(&identity),
+            CellCommandClass::CargoTest,
             &context,
             &killed,
             CompletionKind::Failed,
@@ -7437,6 +7598,7 @@ mod tests {
             observe_completed(
                 db.clone(),
                 Some(&identity),
+                CellCommandClass::CargoTest,
                 &context,
                 &completion(Some(ExecutionWarmth::Cold), finished, 300_000),
                 CompletionKind::Succeeded,
@@ -7446,6 +7608,7 @@ mod tests {
             observe_completed(
                 db.clone(),
                 Some(&identity),
+                CellCommandClass::CargoTest,
                 &context,
                 &completion(Some(ExecutionWarmth::PreparedWarmSlot), finished, 20_000),
                 CompletionKind::Succeeded,
@@ -7500,6 +7663,7 @@ mod tests {
             observe_completed(
                 db.clone(),
                 Some(&identity),
+                CellCommandClass::CargoTest,
                 &here,
                 &completion(Some(ExecutionWarmth::Cold), finished, 50_000),
                 CompletionKind::Succeeded,
@@ -7570,6 +7734,7 @@ mod tests {
             observe_completed(
                 db.clone(),
                 Some(&identity),
+                CellCommandClass::CargoTest,
                 &context,
                 &completion(Some(ExecutionWarmth::Cold), finished, 60_000),
                 CompletionKind::Succeeded,
@@ -7580,6 +7745,7 @@ mod tests {
         observe_completed(
             db.clone(),
             Some(&identity),
+            CellCommandClass::CargoTest,
             &context,
             &completion(Some(ExecutionWarmth::Cold), 3, 2_400_000),
             CompletionKind::Succeeded,
@@ -7599,6 +7765,7 @@ mod tests {
             observe_completed(
                 db.clone(),
                 Some(&identity),
+                CellCommandClass::CargoTest,
                 &context,
                 &completion(Some(ExecutionWarmth::Cold), finished, 55_000),
                 CompletionKind::Succeeded,
@@ -7671,6 +7838,7 @@ mod tests {
             observe_completed(
                 db.clone(),
                 Some(&identity),
+                CellCommandClass::CargoTest,
                 &context,
                 &completion(Some(ExecutionWarmth::Cold), finished, 1_000),
                 CompletionKind::Succeeded,
@@ -7697,6 +7865,7 @@ mod tests {
         observe_completed(
             db.clone(),
             Some(&identity),
+            CellCommandClass::CargoTest,
             &context,
             &completion(
                 Some(ExecutionWarmth::Cold),
@@ -7748,6 +7917,7 @@ mod tests {
             observe_completed(
                 db.clone(),
                 Some(&identity),
+                CellCommandClass::CargoTest,
                 &context,
                 &completion(None, finished, 42_000),
                 CompletionKind::Succeeded,
@@ -7910,6 +8080,7 @@ mod tests {
             observe_completed(
                 db.clone(),
                 Some(&identity),
+                CellCommandClass::CargoTest,
                 &context,
                 &completion(Some(warmth), finished, 400_000),
                 CompletionKind::Succeeded,
@@ -7928,6 +8099,7 @@ mod tests {
             observe_completed(
                 db.clone(),
                 Some(&identity),
+                CellCommandClass::CargoTest,
                 &context,
                 &failed,
                 CompletionKind::Failed,
@@ -7981,6 +8153,7 @@ mod tests {
             observe_completed(
                 db.clone(),
                 Some(&identity),
+                CellCommandClass::CargoTest,
                 &context,
                 &completion(Some(warmth), finished, 400_000),
                 CompletionKind::Succeeded,
@@ -8014,6 +8187,7 @@ mod tests {
             observe_completed(
                 db.clone(),
                 Some(&identity),
+                CellCommandClass::CargoTest,
                 &context,
                 &no_op,
                 CompletionKind::SelectedNothing,
@@ -8038,6 +8212,7 @@ mod tests {
             observe_completed(
                 db.clone(),
                 Some(&identity),
+                CellCommandClass::CargoTest,
                 &context,
                 &completion(Some(warmth), finished, 400_000),
                 CompletionKind::Succeeded,
@@ -8050,6 +8225,7 @@ mod tests {
         observe_completed(
             db.clone(),
             Some(&identity),
+            CellCommandClass::CargoTest,
             &context,
             &under_load,
             CompletionKind::Failed,
@@ -8069,6 +8245,7 @@ mod tests {
         observe_completed(
             db.clone(),
             Some(&identity),
+            CellCommandClass::CargoTest,
             &context,
             &loaded(completion(Some(warmth), 5, 800_000)),
             CompletionKind::Succeeded,
@@ -8118,6 +8295,7 @@ mod tests {
                 observe_completed(
                     db.clone(),
                     Some(&identity),
+                    CellCommandClass::CargoTest,
                     context,
                     &under_stall(completion(Some(warmth), finished, 10_000), 0, stall),
                     CompletionKind::Succeeded,
@@ -8167,6 +8345,7 @@ mod tests {
         observe_completed(
             db.clone(),
             Some(&identity),
+            CellCommandClass::CargoTest,
             &measuring,
             &under_stall(completion(Some(warmth), 4, 20_000), 2, Some(230)),
             CompletionKind::Succeeded,
@@ -8202,6 +8381,7 @@ mod tests {
             observe_completed(
                 db.clone(),
                 Some(&identity),
+                CellCommandClass::CargoTest,
                 &context,
                 &meta,
                 CompletionKind::Succeeded,
@@ -8258,6 +8438,7 @@ mod tests {
             observe_completed(
                 db.clone(),
                 Some(&identity),
+                CellCommandClass::CargoTest,
                 &context,
                 &completion(Some(warmth), finished, 30_000),
                 CompletionKind::Succeeded,

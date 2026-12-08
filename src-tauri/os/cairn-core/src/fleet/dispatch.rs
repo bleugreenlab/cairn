@@ -4292,6 +4292,7 @@ impl Fleet {
                 resource_profiles::observe_completed(
                     db,
                     learned_identity.as_ref(),
+                    admission_request.command_class,
                     &profile_context,
                     metadata,
                     kind,
@@ -4418,6 +4419,7 @@ impl Fleet {
                     resource_profiles::observe_completed(
                         db.clone(),
                         learned[index].0.as_ref(),
+                        batch_classes[index],
                         &profile_context,
                         &item_meta,
                         kind,
