@@ -71,7 +71,7 @@ const HEADLINE_SHORTENED: &str =
 
 /// `text`, trimmed, cut at the last word boundary that leaves room for an
 /// ellipsis within `max` characters.
-fn shorten_at_word(text: &str, max: usize) -> String {
+pub(crate) fn shorten_at_word(text: &str, max: usize) -> String {
     let text = text.trim();
     if text.chars().count() <= max {
         return text.to_string();

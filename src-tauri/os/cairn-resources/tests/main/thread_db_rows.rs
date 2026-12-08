@@ -1040,3 +1040,201 @@ async fn the_application_database_reads_rows_and_refuses_every_write() {
         );
     }
 }
+
+fn headlines() -> String {
+    format!("{}/headlines", root())
+}
+
+fn thread_id(fixture: &Fixture) -> String {
+    format!("thread-{}", fixture.run)
+}
+
+/// Ten live headlines, ids 1 to 10, the store's cap.
+async fn ten_headlines(fixture: &Fixture) {
+    let rows: Vec<Value> = (1..=10)
+        .map(|n| json!({ "line": format!("Line {n} of ten"), "ref": "cairn://p/thread-rows/1" }))
+        .collect();
+    let written = report(
+        &write(
+            fixture,
+            &headlines(),
+            "append",
+            Some(json!({ "rows": rows })),
+        )
+        .await,
+    );
+    assert_eq!(written["applied"][0]["data"]["count"], 10, "{written}");
+}
+
+/// The operator's cursor, as his app would leave it.
+async fn read_through(fixture: &Fixture, id: i64) {
+    fixture
+        ._db
+        .execute(
+            "INSERT INTO headline_read_cursors (reader, thread_id, seen_through_id, seen_at)
+             VALUES ('operator', ?1, ?2, 0)",
+            cairn_db::turso::params![thread_id(fixture), id],
+        )
+        .await
+        .unwrap();
+}
+
+async fn live_ids(fixture: &Fixture) -> Vec<i64> {
+    cairn_core::threads::db_store::open(&thread_id(fixture))
+        .await
+        .unwrap()
+        .query_all(
+            "SELECT id FROM headlines WHERE until > strftime('%Y-%m-%dT%H:%M:%SZ','now') ORDER BY id",
+            (),
+            |row| cairn_core::internal::storage::RowExt::i64(row, 0),
+        )
+        .await
+        .unwrap()
+}
+
+async fn store_text(fixture: &Fixture, sql: &str) -> String {
+    cairn_core::threads::db_store::open(&thread_id(fixture))
+        .await
+        .unwrap()
+        .query_opt_text(sql, ())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+fn summary_of(rendered: &str) -> String {
+    report(rendered)["applied"][0]["summary"]
+        .as_str()
+        .unwrap_or_else(|| panic!("not applied: {rendered}"))
+        .to_string()
+}
+
+fn seconds_from_now(stamp: &str) -> i64 {
+    chrono::DateTime::parse_from_rfc3339(stamp)
+        .unwrap()
+        .timestamp()
+        - chrono::Utc::now().timestamp()
+}
+
+/// The cap's retirement lives in the insert path, which reads the operator's
+/// cursor, so a store written before it gets it with no schema change; its
+/// migration 0008 only rewords the trigger SQL inserts meet.
+#[tokio::test]
+async fn an_append_past_the_cap_retires_the_oldest_read_headline_on_an_existing_store() {
+    let fixture = fixture().await;
+    let path = fixture._temp.path().join(format!("{}.db", fixture.run));
+    drop(cairn_core::threads::db_store::stage_store_for_test(&path, "0007").await);
+    ten_headlines(&fixture).await;
+    read_through(&fixture, 3).await;
+
+    let appended = write(
+        &fixture,
+        &headlines(),
+        "append",
+        Some(json!({ "line": "The eleventh line", "ref": "cairn://p/thread-rows/1" })),
+    )
+    .await;
+    let summary = summary_of(&appended);
+    assert!(
+        summary.starts_with(&format!("Inserted {}/11", headlines())),
+        "{summary}"
+    );
+    assert_eq!(summary.matches("Adjusted:").count(), 1, "{summary}");
+    assert!(
+        summary
+            .contains(&format!(
+            "retiring {}/1 \"Line 1 of ten\" (its until set to now), which the operator has read"
+        , headlines())),
+        "{summary}"
+    );
+    assert_eq!(live_ids(&fixture).await, (2..=11).collect::<Vec<_>>());
+    let until = store_text(&fixture, "SELECT until FROM headlines WHERE id = 1").await;
+    assert!(seconds_from_now(&until).abs() <= 5, "{until}");
+
+    let cap = store_text(
+        &fixture,
+        "SELECT sql FROM sqlite_schema WHERE name = '_cairn_headlines_cap'",
+    )
+    .await;
+    assert!(cap.contains("{retire:true}"), "{cap}");
+}
+
+#[tokio::test]
+async fn an_append_past_the_cap_with_every_headline_unread_is_refused_naming_the_oldest() {
+    let fixture = fixture().await;
+    ten_headlines(&fixture).await;
+
+    let refused = report(
+        &write(
+            &fixture,
+            &headlines(),
+            "append",
+            Some(json!({ "line": "The eleventh line", "ref": "cairn://p/thread-rows/1" })),
+        )
+        .await,
+    );
+    let error = refused["failures"][0]["error"]
+        .as_str()
+        .unwrap_or_else(|| panic!("not refused: {refused}"));
+    assert!(error.contains("all 10 are unread"), "{error}");
+    assert!(
+        error.contains(&format!(
+            "The oldest is {}/1 \"Line 1 of ten\"",
+            headlines()
+        )),
+        "{error}"
+    );
+    assert!(
+        error.contains(&format!("patch {}/1 {{retire:true}}", headlines())),
+        "{error}"
+    );
+    assert_eq!(live_ids(&fixture).await, (1..=10).collect::<Vec<_>>());
+
+    // SQL meets the store's own cap, which names the same retirement.
+    let sql_refusal = sql(
+        &fixture,
+        "INSERT INTO headlines(line, ref) VALUES ('x', 'cairn://p/thread-rows/1')",
+    )
+    .await;
+    assert!(sql_refusal.contains("{retire:true}"), "{sql_refusal}");
+}
+
+#[tokio::test]
+async fn retire_true_sets_until_to_now_and_a_future_until_says_the_row_is_still_live() {
+    let fixture = fixture().await;
+    ten_headlines(&fixture).await;
+
+    let retired = summary_of(
+        &write(
+            &fixture,
+            &format!("{}/4", headlines()),
+            "patch",
+            Some(json!({ "retire": true })),
+        )
+        .await,
+    );
+    assert!(retired.contains("Retired: until set to "), "{retired}");
+    let until = store_text(&fixture, "SELECT until FROM headlines WHERE id = 4").await;
+    assert!(seconds_from_now(&until).abs() <= 5, "{until}");
+    assert!(!live_ids(&fixture).await.contains(&4));
+
+    let later = (chrono::Utc::now() + chrono::Duration::minutes(30))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let extended = summary_of(
+        &write(
+            &fixture,
+            &format!("{}/5", headlines()),
+            "patch",
+            Some(json!({ "until": later })),
+        )
+        .await,
+    );
+    assert!(
+        extended.contains(&format!(
+            "{}/5 is still live until {later}, 30 minutes from now",
+            headlines()
+        )),
+        "{extended}"
+    );
+}

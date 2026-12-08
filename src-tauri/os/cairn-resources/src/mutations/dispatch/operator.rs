@@ -255,15 +255,17 @@ async fn headline_request(
 }
 
 /// Write a new headline through the thread store's one write path, so its
-/// table triggers hold it to the cap, ref, and until rules and its change is
-/// announced like any other headline's.
+/// table triggers hold it to the ref and until rules and its change is
+/// announced like any other headline's. Past the live cap it retires the
+/// oldest line the operator has read, as a row append does, and returns the
+/// `Adjusted:` line saying which.
 async fn write_headline(
     orch: &Orchestrator,
     thread: &SenderThread,
     line: &str,
     link: &str,
     until: Option<&str>,
-) -> Result<HeadlineLink, String> {
+) -> Result<(HeadlineLink, Vec<cairn_common::adjustment::Adjustment>), String> {
     use cairn_core::threads::db_store::{
         self, RowAction, RowKey, RowTarget, WriteScope, WriteStatement,
     };
@@ -288,18 +290,22 @@ async fn write_headline(
         thread_name: thread.name.clone(),
         attribution: None,
     };
+    let room = super::headlines::make_room(&orch.db.local, &scope, 1).await?;
+    let retiring = room.statements.len();
+    let mut statements = room.statements;
+    statements.push(WriteStatement {
+        sql: sql.to_string(),
+        params,
+        row: Some(RowTarget {
+            table: "headlines".to_string(),
+            action: RowAction::Insert,
+            key: RowKey::Returned,
+            position: None,
+        }),
+    });
     let outcome = db_store::apply_write(
         &scope,
-        vec![WriteStatement {
-            sql: sql.to_string(),
-            params,
-            row: Some(RowTarget {
-                table: "headlines".to_string(),
-                action: RowAction::Insert,
-                key: RowKey::Returned,
-                position: None,
-            }),
-        }],
+        statements,
         orch.services.emitter.as_ref(),
         &orch.db.local,
     )
@@ -307,6 +313,7 @@ async fn write_headline(
     let uri = outcome
         .rows
         .into_iter()
+        .skip(retiring)
         .flatten()
         .next()
         .ok_or("the headline was written but returned no row")?;
@@ -315,11 +322,14 @@ async fn write_headline(
         .next()
         .and_then(|id| id.parse::<i64>().ok())
         .ok_or_else(|| format!("the headline row {uri} has no numeric id"))?;
-    Ok(HeadlineLink {
-        uri,
-        thread_id: thread.thread_id.clone(),
-        row_id,
-    })
+    Ok((
+        HeadlineLink {
+            uri,
+            thread_id: thread.thread_id.clone(),
+            row_id,
+        },
+        room.adjustments,
+    ))
 }
 
 /// The operator's own conversation on a phone channel, exactly as that
@@ -417,19 +427,20 @@ async fn send(
         ));
     }
 
-    let link = match headline {
-        None => None,
-        Some(HeadlineRequest::Existing(link)) => Some(link),
-        Some(HeadlineRequest::New { line, link, until }) => Some(
-            write_headline(
+    let (link, adjusted) = match headline {
+        None => (None, Vec::new()),
+        Some(HeadlineRequest::Existing(link)) => (Some(link), Vec::new()),
+        Some(HeadlineRequest::New { line, link, until }) => {
+            let (link, adjusted) = write_headline(
                 orch,
                 thread.as_ref().expect("a new headline needs a thread"),
                 &line,
                 &link,
                 until.as_deref(),
             )
-            .await?,
-        ),
+            .await?;
+            (Some(link), adjusted)
+        }
     };
     let now = chrono::Utc::now();
     let id = uuid::Uuid::new_v4().to_string();
@@ -463,16 +474,19 @@ async fn send(
         .ok_or_else(|| format!("message {id} was written but cannot be read back"))?;
     let outbound = messages::delivery(&orch.db.local, &stored).await?;
     let state = messages::state(&stored, outbound.as_ref());
-    Ok(format!(
-        "Sent {} via {} ({}){}.",
-        stored.uri(),
-        via.display_name(),
-        state.word(),
-        stored
-            .headline
-            .as_deref()
-            .map(|headline| format!(", linked to {headline}"))
-            .unwrap_or_default()
+    Ok(cairn_common::adjustment::with_summary(
+        format!(
+            "Sent {} via {} ({}){}.",
+            stored.uri(),
+            via.display_name(),
+            state.word(),
+            stored
+                .headline
+                .as_deref()
+                .map(|headline| format!(", linked to {headline}"))
+                .unwrap_or_default()
+        ),
+        &adjusted,
     ))
 }
 

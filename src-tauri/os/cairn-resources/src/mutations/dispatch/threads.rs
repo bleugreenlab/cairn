@@ -9,6 +9,7 @@ use cairn_db::models::CreateThread;
 use cairn_uri::thread_name::validate_thread_name;
 use cairn_uri::CairnResource;
 
+use super::headlines;
 use crate::db_rows;
 use cairn_core::internal::resource_support::sql_rows::PayloadUse;
 use cairn_core::internal::resource_support::sql_rows::TableShape;
@@ -776,26 +777,44 @@ pub(super) async fn dispatch(
             } else {
                 RowKey::Unaddressed
             };
+            // An upsert may only update, so it is left to the store's cap.
+            let room = if headlines::is_headlines(table) && !append.upsert {
+                headlines::make_room(&orch.db.local, &scope, append.rows.len())
+                    .await
+                    .map_err(|error| build_failure(index, item, error))?
+            } else {
+                headlines::Room::default()
+            };
+            let retiring = room.statements.len();
+            let mut adjustments = append.adjustments.clone();
+            adjustments.extend(room.adjustments);
             // A bulk append is one `apply_write`, so its rows commit or roll
-            // back together.
-            let statements: Vec<WriteStatement> = db_rows::append_sql(&shape, &append)
-                .map_err(|error| build_failure(index, item, error))?
+            // back together, with any retirement that made room for them.
+            let inserts = db_rows::append_sql(&shape, &append)
+                .map_err(|error| build_failure(index, item, error))?;
+            let count = inserts.len();
+            let statements: Vec<WriteStatement> = room
+                .statements
                 .into_iter()
-                .enumerate()
-                .map(|(position, (sql, params))| WriteStatement {
-                    sql,
-                    params,
-                    row: Some(RowTarget {
-                        table: shape.table.clone(),
-                        action: if append.upsert {
-                            RowAction::Upsert
-                        } else {
-                            RowAction::Insert
-                        },
-                        key: key.clone(),
-                        position: append.bulk.then_some(position),
-                    }),
-                })
+                .chain(
+                    inserts
+                        .into_iter()
+                        .enumerate()
+                        .map(|(position, (sql, params))| WriteStatement {
+                            sql,
+                            params,
+                            row: Some(RowTarget {
+                                table: shape.table.clone(),
+                                action: if append.upsert {
+                                    RowAction::Upsert
+                                } else {
+                                    RowAction::Insert
+                                },
+                                key: key.clone(),
+                                position: append.bulk.then_some(position),
+                            }),
+                        }),
+                )
                 .collect();
             police(&statements).map_err(|error| build_failure(index, item, error))?;
             let collection = cairn_uri::build_db_table_uri(&scope.db_root(), table);
@@ -804,9 +823,11 @@ pub(super) async fn dispatch(
             } else {
                 ("Inserted", "insert")
             };
-            let count = statements.len();
             if dry_run {
-                format!("Would {would} {count} row(s) into {collection}")
+                cairn_common::adjustment::with_summary(
+                    format!("Would {would} {count} row(s) into {collection}"),
+                    &adjustments,
+                )
             } else {
                 let outcome = apply_write(
                     &scope,
@@ -816,12 +837,13 @@ pub(super) async fn dispatch(
                 )
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
+                let rows: Vec<Option<String>> = outcome.rows.into_iter().skip(retiring).collect();
                 let unaddressed = format!(
                     "`{table}` has a composite (or no) primary key, so its rows have no URI"
                 );
                 let summary = if append.bulk {
                     *applied_data = Some(serde_json::json!({
-                        "uris": outcome.rows,
+                        "uris": rows,
                         "count": count,
                     }));
                     match key {
@@ -833,7 +855,7 @@ pub(super) async fn dispatch(
                         ),
                     }
                 } else {
-                    match outcome.rows.into_iter().flatten().next() {
+                    match rows.into_iter().flatten().next() {
                         Some(row) => {
                             let summary = format!("{verb} {row}");
                             *applied_data = Some(serde_json::json!({ "uri": row }));
@@ -844,7 +866,7 @@ pub(super) async fn dispatch(
                 };
                 writer.summary(
                     &scope,
-                    cairn_common::adjustment::with_summary(summary, &append.adjustments),
+                    cairn_common::adjustment::with_summary(summary, &adjustments),
                 )
             }
         }
@@ -973,7 +995,8 @@ pub(super) async fn dispatch(
         ) => {
             refuse_target_query(item, "A row URI")
                 .map_err(|error| build_failure(index, item, error))?;
-            let payload = row_payload(item).map_err(|error| build_failure(index, item, error))?;
+            let mut payload =
+                row_payload(item).map_err(|error| build_failure(index, item, error))?;
             if mode == ChangeMode::Patch && payload.is_empty() {
                 return Err(build_failure(
                     index,
@@ -984,6 +1007,13 @@ pub(super) async fn dispatch(
             if mode == ChangeMode::Delete && !payload.is_empty() {
                 return Err(build_failure(index, item, "delete takes no payload"));
             }
+            let headline_patch = mode == ChangeMode::Patch && headlines::is_headlines(table);
+            let retired = if headline_patch {
+                headlines::take_retire(&mut payload)
+                    .map_err(|error| build_failure(index, item, error))?
+            } else {
+                None
+            };
             let (scope, writer) = thread_write_scope(orch, request, project, name)
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
@@ -1000,6 +1030,7 @@ pub(super) async fn dispatch(
             })?;
             let mut adjustments = Vec::new();
             let mut replaced = None;
+            let mut live_note = None;
             let (sql, params, action) = if mode == ChangeMode::Patch {
                 let db = cairn_core::threads::db_store::open(&scope.thread_id)
                     .await
@@ -1024,6 +1055,10 @@ pub(super) async fn dispatch(
                     &mut adjustments,
                 )
                 .map_err(|error| build_failure(index, item, error))?;
+                if headline_patch && retired.is_none() {
+                    live_note =
+                        headlines::still_live(&scope.thread_id, &row_uri, pk, &columns).await;
+                }
                 let (sql, params) = db_rows::update_sql(&shape, key, pk, &columns);
                 (sql, params, RowAction::Update)
             } else {
@@ -1048,6 +1083,12 @@ pub(super) async fn dispatch(
                 "Deleted"
             };
             let replaced = replaced.map(|line| format!(". {line}")).unwrap_or_default();
+            let note = retired
+                .as_deref()
+                .map(headlines::retired_line)
+                .or(live_note)
+                .map(|note| format!("\n{note}"))
+                .unwrap_or_default();
             if dry_run {
                 format!(
                     "Would have {} {row_uri}{replaced}",
@@ -1062,7 +1103,7 @@ pub(super) async fn dispatch(
                 )
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
-                let summary = format!("{verb} {row_uri}{replaced}");
+                let summary = format!("{verb} {row_uri}{replaced}{note}");
                 *applied_data = Some(serde_json::json!({ "uri": row_uri }));
                 writer.summary(
                     &scope,
