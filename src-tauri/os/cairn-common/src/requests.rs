@@ -666,6 +666,13 @@ pub struct RequestFilter {
 pub struct FiledOperatorRequest {
     pub request: OperatorRequest,
     pub created: bool,
+    /// The filer's origin, which tells its own contribution from those of the
+    /// others already waiting on a joined request.
+    #[serde(default)]
+    pub origin_uri: String,
+    /// Where the request's outcome wakes the filer.
+    #[serde(default)]
+    pub wake_destination: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestOutbox {

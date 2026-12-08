@@ -426,6 +426,105 @@ async fn origins_are_authenticated_and_delegation_wakes_the_owning_thread() {
     assert!(origin(&orch, &callback("service-run")).await.is_err());
 }
 
+/// A filing that joins an open request says so and names who else waits on
+/// it, and its data is only the request's address, kind, state and join.
+#[tokio::test]
+async fn a_joined_filing_says_it_joined_and_who_else_is_waiting() {
+    let orch = fixture().await;
+    register(&orch, RequestKind::Rebuild);
+    let first = file(
+        &orch,
+        &callback("run"),
+        input(RequestKind::Rebuild, None, "ship it"),
+    )
+    .await
+    .unwrap();
+    let (text, data) = wait::filed_reply(&first, &[]);
+    assert!(
+        text.starts_with(&format!("Filed {} (rebuild, open): ", first.request.uri)),
+        "{text}"
+    );
+    assert!(
+        text.contains("Its outcome wakes cairn://p/project/devops when it settles"),
+        "{text}"
+    );
+    assert_eq!(data["joined"], false);
+
+    let joined = file(
+        &orch,
+        &callback("thread-run"),
+        input(RequestKind::Rebuild, None, "me too"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(joined.request.id, first.request.id);
+    let (text, data) = wait::filed_reply(&joined, &[]);
+    assert!(
+        text.starts_with(&format!(
+            "Joined {} (rebuild, open), an existing request cairn://p/project/1 already waiting on: ",
+            joined.request.uri
+        )),
+        "{text}"
+    );
+    assert_eq!(
+        data,
+        json!({
+            "uri": joined.request.uri, "kind": "rebuild", "state": "open",
+            "created": joined.request.created_at, "joined": true
+        })
+    );
+}
+
+/// A withdrawal answers with the address and the request's state now: open
+/// while someone else still waits on it, withdrawn once no one does.
+#[tokio::test]
+async fn a_withdrawal_says_whether_the_request_stays_open_or_is_withdrawn() {
+    let orch = fixture().await;
+    register(&orch, RequestKind::Rebuild);
+    let card = file_rebuild(&orch, "run", "ship it").await;
+    file_rebuild(&orch, "thread-run", "me too").await;
+    let uri = &card.uri;
+    let keys = |data: &serde_json::Value| {
+        let mut keys: Vec<String> = data.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        keys
+    };
+    let small = |text: &str, data: &serde_json::Value| {
+        let serialized = json!({"summary": text, "data": data}).to_string();
+        assert!(
+            serialized.len() < 600,
+            "{} bytes: {serialized}",
+            serialized.len()
+        );
+    };
+
+    let still_open = withdraw(&orch, &callback("thread-run"), &card.id)
+        .await
+        .unwrap();
+    let (text, data) = wait::withdrawn_reply(&still_open, &[]);
+    assert_eq!(
+        text,
+        format!("Withdrew your open contribution to {uri}; cairn://p/project/1 is still waiting on it, so it stays open.")
+    );
+    assert_eq!(keys(&data), ["created", "kind", "state", "uri"]);
+    assert_eq!(data["state"], "open");
+    small(&text, &data);
+
+    let withdrawn = withdraw(&orch, &callback("run"), &card.id).await.unwrap();
+    let (text, data) = wait::withdrawn_reply(&withdrawn, &[]);
+    assert_eq!(
+        text,
+        format!(
+            "Withdrew your open contribution to {uri}; no one else is waiting on it, so it is withdrawn."
+        )
+    );
+    assert_eq!(
+        data,
+        json!({"uri": uri, "kind": "rebuild", "state": "withdrawn", "created": card.created_at})
+    );
+    small(&text, &data);
+}
+
 #[tokio::test]
 async fn rebuild_requirements_are_fixed_and_unlanded_commits_are_refused() {
     let orch = fixture().await;
@@ -2614,6 +2713,37 @@ mod fenced_command_acceptance {
         )
     }
 
+    /// A run request filed without waiting answers with its address, state,
+    /// machine and wake in a few hundred bytes, not the stored record.
+    #[tokio::test]
+    async fn a_non_waiting_filing_answers_with_address_state_and_wake() {
+        let orch = fixture().await;
+        let (mut request, _) = filed_with(&orch, act()).await;
+        // The production card names the executor; the test consumer's does not.
+        request.facts.as_mut().unwrap().document = json!({"executor": {"name": "studio"}});
+        let (origin_uri, wake_destination, _, _) = origin(&orch, &callback("run")).await.unwrap();
+        let filed = FiledOperatorRequest {
+            request,
+            created: true,
+            origin_uri,
+            wake_destination,
+        };
+        let (text, data) = wait::filed_reply(&filed, &[]);
+        let uri = &filed.request.uri;
+        assert_eq!(
+            text,
+            format!(
+                "Filed {uri} (fenced_command, open): waiting for the operator to accept it on studio. Its outcome wakes cairn://p/project/devops when it settles; read {uri} for its state, or withdraw it with patch {{withdraw:true}}."
+            )
+        );
+        let serialized = json!({"summary": text, "data": data}).to_string();
+        assert!(
+            serialized.len() < 600,
+            "{} bytes: {serialized}",
+            serialized.len()
+        );
+    }
+
     async fn authorization_events(orch: &Orchestrator) -> i64 {
         orch.db
             .local
@@ -2953,6 +3083,39 @@ mod secret_slot_supply {
     async fn file_slot(orch: &Orchestrator, name: &str, rotate: bool) -> FiledOperatorRequest {
         let parsed = wait::split_filing(&payload(name, rotate)).unwrap();
         file(orch, &callback("run"), parsed.input).await.unwrap()
+    }
+
+    /// A slot filing's reply names the slot and says only presence comes back,
+    /// and carries no field a value could ride in.
+    #[tokio::test]
+    async fn a_slot_filing_reply_names_the_slot_and_carries_no_value_field() {
+        let orch = installed().await;
+        let filed = file_slot(&orch, "bglab-reply", false).await;
+        let (text, data) = wait::filed_reply(&filed, &[]);
+        assert!(
+            text.contains("(secret_slot, open): waiting for the operator to fill slot `bglab-reply`; only the slot's presence comes back, never a value."),
+            "{text}"
+        );
+        let keys: Vec<&str> = data
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys.len(), 5, "{data}");
+        for key in ["uri", "kind", "state", "created", "joined"] {
+            assert!(keys.contains(&key), "{data}");
+        }
+        let serialized = json!({"summary": text, "data": data}).to_string();
+        for absent in [
+            "accessKeyId",
+            "secretAccessKey",
+            "value\"",
+            "values",
+            "fields",
+        ] {
+            assert!(!serialized.contains(absent), "{absent}: {serialized}");
+        }
     }
 
     fn binding() -> SecretSlotBinding {

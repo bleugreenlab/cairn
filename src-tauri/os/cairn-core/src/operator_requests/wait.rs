@@ -119,6 +119,125 @@ pub fn filed_summary(filed: &FiledOperatorRequest, adjustments: &[Adjustment]) -
     )
 }
 
+/// What a filing that does not wait answers with: the request's address, kind
+/// and state, what it is waiting for, and how its outcome reaches the filer,
+/// with the adjustments its payload was read with on the lines after. `data`
+/// carries only what a program would use; the full record is one read away at
+/// the request's own address.
+pub fn filed_reply(filed: &FiledOperatorRequest, adjustments: &[Adjustment]) -> (String, Value) {
+    let request = &filed.request;
+    let uri = &request.uri;
+    let label = format!(
+        "{uri} ({}, {})",
+        request.kind.as_str(),
+        request.state.as_str()
+    );
+    let head = if filed.created {
+        format!("Filed {label}")
+    } else {
+        let others: std::collections::BTreeSet<&str> = request
+            .requesters
+            .iter()
+            .filter(|requester| requester.active && requester.origin_uri != filed.origin_uri)
+            .map(|requester| requester.origin_uri.as_str())
+            .collect();
+        if others.is_empty() {
+            format!("Joined {label}, an existing request you had already filed")
+        } else {
+            format!(
+                "Joined {label}, an existing request {} already waiting on",
+                others.into_iter().collect::<Vec<_>>().join(", ")
+            )
+        }
+    };
+    let wake = if filed.wake_destination.is_empty() {
+        "you"
+    } else {
+        filed.wake_destination.as_str()
+    };
+    let slot = || request.target.as_deref().unwrap_or("the requested slot");
+    let body = match request.state {
+        RequestState::Open => {
+            let what = match request.kind {
+                RequestKind::FencedCommand => {
+                    let machine = request
+                        .facts
+                        .as_ref()
+                        .and_then(|facts| facts.document.pointer("/executor/name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("its executor");
+                    format!("waiting for the operator to accept it on {machine}")
+                }
+                RequestKind::Rebuild => "waiting for the operator to accept the rebuild".into(),
+                RequestKind::LiftDrain => format!(
+                    "waiting for the operator to accept lifting the drain on {}",
+                    request.target.as_deref().unwrap_or("its executor")
+                ),
+                RequestKind::SecretSlot => format!(
+                    "waiting for the operator to fill slot `{}`; only the slot's presence comes back, never a value",
+                    slot()
+                ),
+            };
+            format!(
+                "{what}. Its outcome wakes {wake} when it settles; read {uri} for its state, or withdraw it with patch {{withdraw:true}}."
+            )
+        }
+        RequestState::Accepted | RequestState::Acting => format!(
+            "the operator accepted it and it is under way. Its outcome wakes {wake} when it settles; read {uri} for its state."
+        ),
+        _ if request.kind == RequestKind::SecretSlot => format!(
+            "slot `{}` is already filled; read {uri} for its presence, never a value.",
+            slot()
+        ),
+        _ => format!("it has already settled; read {uri} for its outcome."),
+    };
+    let text = cairn_common::adjustment::with_summary(format!("{head}: {body}"), adjustments);
+    let mut data = request_data(request);
+    data["joined"] = Value::Bool(!filed.created);
+    (text, data)
+}
+
+/// The `data` every request mutation reply carries: what a program would use,
+/// with the full record one read away at `uri`.
+pub fn request_data(request: &OperatorRequest) -> Value {
+    serde_json::json!({
+        "uri": request.uri,
+        "kind": request.kind.as_str(),
+        "state": request.state.as_str(),
+        "created": request.created_at,
+    })
+}
+
+/// What a withdrawal answers with: the address and the state the request is in
+/// now, which depends on whether anyone else still waits on it. The
+/// withdrawer's contribution is already inactive, so every active requester is
+/// someone else.
+pub fn withdrawn_reply(request: &OperatorRequest, adjustments: &[Adjustment]) -> (String, Value) {
+    let others: std::collections::BTreeSet<&str> = request
+        .requesters
+        .iter()
+        .filter(|requester| requester.active)
+        .map(|requester| requester.origin_uri.as_str())
+        .collect();
+    let state = request.state.as_str();
+    let outcome = match others.len() {
+        0 => format!("no one else is waiting on it, so it is {state}"),
+        count => format!(
+            "{} {} still waiting on it, so it stays {state}",
+            others.into_iter().collect::<Vec<_>>().join(", "),
+            if count == 1 { "is" } else { "are" }
+        ),
+    };
+    let text = cairn_common::adjustment::with_summary(
+        format!(
+            "Withdrew your open contribution to {}; {outcome}.",
+            request.uri
+        ),
+        adjustments,
+    );
+    (text, request_data(request))
+}
+
 /// File a waiting request and hold the call for its outcome: the filing, its
 /// applied summary, and the rendered outcome when it arrives inside the
 /// inline budget, otherwise the hand-off marker with the call parked. Fails

@@ -432,6 +432,8 @@ pub async fn file(
                 return Ok(FiledOperatorRequest {
                     request: require_request(orch, &id).await?,
                     created: false,
+                    origin_uri,
+                    wake_destination,
                 });
             }
             Some(slot)
@@ -472,6 +474,8 @@ pub async fn file(
             return Ok(FiledOperatorRequest {
                 request: require_request(orch, &id).await?,
                 created: false,
+                origin_uri,
+                wake_destination,
             });
         }
     }

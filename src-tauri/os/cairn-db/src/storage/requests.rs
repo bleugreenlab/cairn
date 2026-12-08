@@ -576,6 +576,8 @@ async fn file_conn(
             .await?
             .ok_or_else(|| error("missing filed request"))?,
         created,
+        origin_uri: input.contribution.origin_uri.clone(),
+        wake_destination: input.contribution.wake_destination.clone(),
     })
 }
 pub async fn withdraw_request(

@@ -68,12 +68,9 @@ pub(super) async fn dispatch(
             let filed = cairn_core::operator_requests::file(orch, request, parsed.input)
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
-            let summary =
-                cairn_core::operator_requests::wait::filed_summary(&filed, &parsed.adjustments);
-            *applied_data = Some(
-                serde_json::to_value(filed)
-                    .map_err(|error| build_failure(index, item, error.to_string()))?,
-            );
+            let (summary, data) =
+                cairn_core::operator_requests::wait::filed_reply(&filed, &parsed.adjustments);
+            *applied_data = Some(data);
             summary
         }
         CairnResource::Request { id } => {
@@ -97,14 +94,9 @@ pub(super) async fn dispatch(
                 .then(|| legacy_adjustment(&resource.to_uri(), &updated.uri))
                 .into_iter()
                 .collect();
-            let summary = cairn_common::adjustment::with_summary(
-                format!("Withdrew your open contribution to {}", updated.uri),
-                &adjusted,
-            );
-            *applied_data = Some(
-                serde_json::to_value(updated)
-                    .map_err(|error| build_failure(index, item, error.to_string()))?,
-            );
+            let (summary, data) =
+                cairn_core::operator_requests::wait::withdrawn_reply(&updated, &adjusted);
+            *applied_data = Some(data);
             summary
         }
         _ => unreachable!(),
