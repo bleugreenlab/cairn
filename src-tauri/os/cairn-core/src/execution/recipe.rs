@@ -516,7 +516,13 @@ async fn launch_recipe_execution(
 
     // Phase 2, after the fence has committed.
     stop_superseded_agents(orch, &launch.supersessions);
-    if !held {
+    // A held filing does not join the list, but a gate that names an issue is
+    // demand on that issue's entry, which this settle records at once.
+    if !held
+        || gates
+            .iter()
+            .any(|gate| cairn_workflow::gates::store::waited_edge(gate).is_some())
+    {
         settle_queue_after_filing(orch, &exec_id).await;
     }
 

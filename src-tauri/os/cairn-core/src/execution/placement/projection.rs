@@ -3,8 +3,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-/// Later fact tiers may supply other values without teaching the value scorer
-/// to infer facts from prose. Milestone one supplies only the default tier.
+/// A fact that orders entries above value, without teaching the value scorer
+/// to infer facts from prose: an entry's derived demand (the distinct other
+/// threads waiting on it). Pairwise placement permutes only within one tier.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FactTier(pub i32);
 
@@ -44,6 +45,16 @@ pub struct Projection {
 
 impl Projection {
     pub fn movable_positions(&self, owner: &Owner, tier: FactTier) -> Vec<usize> {
+        self.movable(owner, Some(tier))
+    }
+
+    /// Every movable position of `owner`, whatever its tier: the bracket an
+    /// owner-wide rescore ranks, one band at a time.
+    pub fn movable_positions_in_every_tier(&self, owner: &Owner) -> Vec<usize> {
+        self.movable(owner, None)
+    }
+
+    fn movable(&self, owner: &Owner, tier: Option<FactTier>) -> Vec<usize> {
         self.entries
             .iter()
             .enumerate()
@@ -53,10 +64,51 @@ impl Projection {
                     && !e.parked
                     && !e.pinned
                     && &e.owner == owner
-                    && e.tier == tier
+                    && tier.is_none_or(|tier| e.tier == tier)
             })
             .map(|(at, _)| at)
             .collect()
+    }
+
+    /// Validate an owner-wide order of every movable entry, all tiers, and
+    /// apply it band by band: each tier's positions receive that tier's
+    /// entries in the order `ordered` gives them, so no entry crosses a band.
+    pub fn permute_bands(&self, owner: &Owner, ordered: &[String]) -> Result<Vec<Entry>, String> {
+        let positions = self.movable_positions_in_every_tier(owner);
+        let expected: HashSet<&str> = positions
+            .iter()
+            .map(|&at| self.entries[at].execution_id.as_str())
+            .collect();
+        let actual: HashSet<&str> = ordered.iter().map(String::as_str).collect();
+        if positions.len() != ordered.len() || actual.len() != ordered.len() || expected != actual {
+            return Err("Placement is not a permutation of the current movable positions.".into());
+        }
+        let by_id: HashMap<&str, &Entry> = positions
+            .iter()
+            .map(|&at| (self.entries[at].execution_id.as_str(), &self.entries[at]))
+            .collect();
+        let mut result = self.entries.clone();
+        let tiers: HashSet<FactTier> = positions.iter().map(|&at| self.entries[at].tier).collect();
+        for tier in tiers {
+            let slots = positions
+                .iter()
+                .copied()
+                .filter(|&at| self.entries[at].tier == tier);
+            let band = ordered.iter().filter(|id| by_id[id.as_str()].tier == tier);
+            for (at, id) in slots.zip(band) {
+                result[at] = by_id[id.as_str()].clone();
+            }
+        }
+        Ok(result)
+    }
+
+    /// The tier a placement job ranks in: its insertion subject's, or the
+    /// default tier for an owner-wide rescore (no subject).
+    pub fn lease_tier(&self, subject: Option<&str>) -> FactTier {
+        subject
+            .and_then(|id| self.entries.iter().find(|e| e.execution_id == id))
+            .map(|e| e.tier)
+            .unwrap_or_default()
     }
 
     /// Validate a complete permutation before assigning any identities. The
@@ -147,6 +199,36 @@ mod tests {
             .permute(&a, FactTier(0), &["new".into(), "new".into(), "a2".into()])
             .is_err());
     }
+    #[test]
+    fn an_owner_wide_order_applies_band_by_band() {
+        let a = owner("p", None);
+        let mut entries = vec![
+            entry("hi1", a.clone()),
+            entry("hi2", a.clone()),
+            entry("lo1", a.clone()),
+            entry("lo2", a.clone()),
+        ];
+        entries[0].tier = FactTier(1);
+        entries[1].tier = FactTier(1);
+        let p = Projection { entries, cap: 0 };
+        // Ranked as one list, interleaved across bands; each band keeps its slots.
+        let out = p
+            .permute_bands(
+                &a,
+                &["lo2".into(), "hi2".into(), "lo1".into(), "hi1".into()],
+            )
+            .unwrap();
+        assert_eq!(
+            out.iter()
+                .map(|e| e.execution_id.as_str())
+                .collect::<Vec<_>>(),
+            ["hi2", "hi1", "lo2", "lo1"]
+        );
+        assert!(p.permute_bands(&a, &["hi1".into(), "hi2".into()]).is_err());
+        assert_eq!(p.lease_tier(Some("hi1")), FactTier(1));
+        assert_eq!(p.lease_tier(None), FactTier(0));
+    }
+
     #[test]
     fn unthreaded_owners_are_project_local_and_stale_brackets_differ() {
         let a = owner("a", None);

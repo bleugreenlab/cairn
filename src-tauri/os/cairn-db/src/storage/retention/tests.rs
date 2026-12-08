@@ -1726,8 +1726,8 @@ async fn run_queue_rows_go_an_hour_after_their_execution_settles() {
         assert!(!plan.iter().any(|p| p.contains("SORTER") || p.contains("TEMP B-TREE")), "{sql}: {plan:?}");
     }
     for (sql, binds) in [
-        ("SELECT p.id,p.membership_id,p.status,p.reason FROM queue_placements p WHERE p.execution_id=?1 AND p.membership_id=(SELECT membership_id FROM run_queue WHERE execution_id=?1) ORDER BY p.sequence DESC LIMIT 1", 1),
-        ("SELECT p.reason FROM queue_placements p WHERE p.execution_id=?1 AND p.membership_id=(SELECT membership_id FROM run_queue WHERE execution_id=?1) AND p.status='applied' ORDER BY p.sequence DESC LIMIT 1", 1),
+        ("SELECT p.id,p.membership_id,p.status,p.reason FROM queue_placements p WHERE p.execution_id=?1 AND p.membership_id=(SELECT membership_id FROM run_queue WHERE execution_id=?1) AND p.scorer<>'demand' ORDER BY p.sequence DESC LIMIT 1", 1),
+        ("SELECT p.reason FROM queue_placements p WHERE p.execution_id=?1 AND p.membership_id=(SELECT membership_id FROM run_queue WHERE execution_id=?1) AND p.status='applied' AND p.scorer<>'demand' ORDER BY p.sequence DESC LIMIT 1", 1),
         ("UPDATE queue_placements SET payload=json_set(payload,'$.forecast_accounting',json(?2),'$.cost_known_usd',(SELECT json_extract(payload,'$.cost_known_usd') FROM queue_placement_jobs WHERE id=?1),'$.cost_unknown_calls',(SELECT json_extract(payload,'$.cost_unknown_calls') FROM queue_placement_jobs WHERE id=?1)) WHERE execution_id=(SELECT execution_id FROM queue_placement_jobs WHERE id=?1) AND membership_id=(SELECT membership_id FROM queue_placement_jobs WHERE id=?1)", 2),
     ] {
         let plan = query_plan(&db, sql, binds).await;

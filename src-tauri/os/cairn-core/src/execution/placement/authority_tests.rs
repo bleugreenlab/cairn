@@ -802,6 +802,7 @@ async fn membership_and_its_obligation_commit_together_and_expired_leases_are_re
             issue_id: format!("i-{id}"),
             rank: at as i64 + 1,
             parked: false,
+            demand: 0,
         })
         .collect();
     let facts: HashMap<String, ExecutionFact> = rows
@@ -1465,52 +1466,6 @@ async fn an_inverted_scorer_places_a_filing_and_a_rescore_moves_all_but_the_pin(
             |row| row.text(0),
         )
     };
-    async fn approve_direction(orch: &Orchestrator, statement: &str) {
-        use crate::tenets::{self, Answer, Proposal, Proposer, TenetOrigin, Verdict};
-        use cairn_common::identity::PrincipalRef;
-        let db = &orch.db.local;
-        db.execute_script(
-            "INSERT OR IGNORE INTO threads(id,project_id,name,created_at,updated_at) VALUES('dir','p','direction',1,1);",
-        ).await.unwrap();
-        let now = orch.services.clock.now();
-        let proposed = tenets::propose(
-            db,
-            orch.services.emitter.as_ref(),
-            now,
-            &Proposer {
-                project_id: "p".into(),
-                thread_id: "dir".into(),
-                principal: PrincipalRef::Agent {
-                    node: "cairn://p/p/direction".into(),
-                    run_id: None,
-                },
-            },
-            Proposal {
-                statement: statement.into(),
-                rationale: None,
-                supersedes: vec![],
-                origin: TenetOrigin::Standing,
-            },
-        )
-        .await
-        .unwrap();
-        tenets::answer(
-            db,
-            orch.services.emitter.as_ref(),
-            now + 1,
-            "p",
-            proposed.number,
-            Answer {
-                verdict: Verdict::Yes,
-                comment: None,
-                principal: PrincipalRef::Machine {
-                    device_id: "fixture".into(),
-                },
-            },
-        )
-        .await
-        .unwrap();
-    }
     // First observation establishes a baseline without moving existing work.
     let before_baseline = listed(&db).await;
     let calls_before_baseline = scorer.calls.load(SeqCst);
@@ -1938,4 +1893,140 @@ async fn passive_summaries_merge_disjoint_pending_moves() {
             .unwrap()
             .contains(&state.item(id).unwrap().state(None)));
     }
+}
+
+/// Approve a standing tenet for project `p`: a real direction change, which
+/// the next context reconciliation turns into a rescore obligation.
+async fn approve_direction(orch: &Orchestrator, statement: &str) {
+    use crate::tenets::{self, Answer, Proposal, Proposer, TenetOrigin, Verdict};
+    use cairn_common::identity::PrincipalRef;
+    let db = &orch.db.local;
+    db.execute_script(
+        "INSERT OR IGNORE INTO threads(id,project_id,name,created_at,updated_at) VALUES('dir','p','direction',1,1);",
+    )
+    .await
+    .unwrap();
+    let now = orch.services.clock.now();
+    let proposed = tenets::propose(
+        db,
+        orch.services.emitter.as_ref(),
+        now,
+        &Proposer {
+            project_id: "p".into(),
+            thread_id: "dir".into(),
+            principal: PrincipalRef::Agent {
+                node: "cairn://p/p/direction".into(),
+                run_id: None,
+            },
+        },
+        Proposal {
+            statement: statement.into(),
+            rationale: None,
+            supersedes: vec![],
+            origin: TenetOrigin::Standing,
+        },
+    )
+    .await
+    .unwrap();
+    tenets::answer(
+        db,
+        orch.services.emitter.as_ref(),
+        now + 1,
+        "p",
+        proposed.number,
+        Answer {
+            verdict: Verdict::Yes,
+            comment: None,
+            principal: PrincipalRef::Machine {
+                device_id: "fixture".into(),
+            },
+        },
+    )
+    .await
+    .unwrap();
+}
+
+/// An owner-wide rescore value-ranks every fact tier, each on its own: two
+/// waiting entries in demand band 1 are reordered by the scorer, the band-0
+/// entries are reordered among themselves, and no comparison crosses bands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(placement_permits)]
+async fn a_rescore_value_ranks_every_demand_band_on_its_own() {
+    let scorer = Inverted::new(&[("a1", 2), ("a2", 3), ("a3", 4), ("a4", 5)]);
+    let orch = transport_fixture(scorer.clone()).await;
+    let db = orch.db.local.clone();
+    lane(&orch, &[("a1", 2), ("a2", 3), ("a3", 4)], ("a4", 5)).await;
+    // Other threads' held work waits on a1 and on a2, so both join band 1.
+    queue::seeded_under_lock(async {
+        db.execute_script(
+            "INSERT INTO threads(id,project_id,name,created_at,updated_at)
+               VALUES('tx','p','x',1,1),('ty','p','y',1,1);
+             INSERT INTO issues(id,project_id,number,title,status,parent_thread_id,created_at,updated_at)
+               VALUES('i-wx','p',20,'Waiter x','active','tx',1,1),('i-wy','p',21,'Waiter y','active','ty',1,1);
+             INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq,gate_standing)
+               VALUES('wx','recipe-default','i-wx','p','held',20,1,'held'),
+                     ('wy','recipe-default','i-wy','p','held',21,1,'held');",
+        )
+        .await
+        .unwrap();
+        for (waiter, number) in [("wx", 2), ("wy", 3)] {
+            let predicate = format!(
+                r#"{{"fact":"issue_resolution","issue":"cairn://p/p/{number}","resolution":"merged"}}"#
+            );
+            db.write(move |conn| {
+                let predicate = predicate.clone();
+                Box::pin(async move {
+                    cairn_workflow::gates::store::insert_gates_conn(conn, waiter, &[predicate], 1)
+                        .await
+                })
+            })
+            .await
+            .unwrap();
+        }
+    })
+    .await;
+    queue::settle(&orch).await.unwrap();
+    assert_eq!(listed(&db).await, ["seat", "a1", "a2", "a3", "a4"]);
+    // Only the rescore ranks here: retire the band change's reinsertions.
+    db.execute(
+        "UPDATE queue_placement_jobs SET state='completed' WHERE kind='insertion'",
+        (),
+    )
+    .await
+    .unwrap();
+    super::jobs::reconcile_contexts(&orch).await.unwrap();
+    let calls_before = scorer.calls.load(SeqCst);
+    approve_direction(&orch, "Rank by value within factual equals.").await;
+    // A sweep claims only as many due jobs as there are placement permits, so
+    // other due work (overlap checks of the filings) can take a pass's slots;
+    // keep sweeping, as the cadence does, until the rescore lands.
+    // Inverted: the later filing goes first within each band.
+    settles(
+        "the banded rescore",
+        || {
+            let (orch, db) = (orch.clone(), db.clone());
+            async move {
+                super::jobs::sweep(&orch).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                listed(&db).await
+            }
+        },
+        |order: &Vec<String>| order == &["seat", "a2", "a1", "a4", "a3"],
+    )
+    .await;
+    assert!(scorer.calls.load(SeqCst) > calls_before);
+    let pairs = db
+        .query_all(
+            "SELECT issue_a, issue_b FROM queue_comparisons WHERE job_id LIKE 'rescore:%'",
+            (),
+            |row| Ok((row.text(0)?, row.text(1)?)),
+        )
+        .await
+        .unwrap();
+    let band = |issue: &str| matches!(issue, "i-a1" | "i-a2");
+    assert!(!pairs.is_empty());
+    assert!(
+        pairs.iter().all(|(a, b)| band(a) == band(b)),
+        "no comparison crosses a demand band: {pairs:?}"
+    );
 }

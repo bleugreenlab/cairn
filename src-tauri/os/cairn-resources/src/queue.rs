@@ -19,6 +19,9 @@ pub struct QueueRow {
     pub state: String,
     pub pinned: bool,
     pub placement_reason: Option<String>,
+    /// Distinct other threads whose held work waits on this entry, as the
+    /// last settle derived it; `None` when no one waits.
+    pub demand_threads: Option<u32>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -45,6 +48,7 @@ pub async fn view(orch: &Orchestrator) -> Result<QueueView, String> {
             seq: None,
             pinned: false,
             placement_reason: None,
+            demand_threads: None,
         };
         for db in orch.db.all_dbs().await {
             let id = row.item.execution_id.clone();
@@ -167,7 +171,7 @@ pub async fn view(orch: &Orchestrator) -> Result<QueueView, String> {
             }
         }
         let id = row.item.execution_id.clone();
-        let (pinned, reason) = orch.db.local.read(move |conn| {
+        let (pinned, reason, demand) = orch.db.local.read(move |conn| {
             let id = id.clone();
             Box::pin(async move {
                 let mut pins = conn.query(
@@ -175,6 +179,12 @@ pub async fn view(orch: &Orchestrator) -> Result<QueueView, String> {
                     [id.as_str()]).await?;
                 let pinned = pins.next().await?.is_some();
                 drop(pins);
+                let mut demands = conn.query(
+                    "SELECT demand FROM run_queue WHERE execution_id=?1",
+                    [id.as_str()]).await?;
+                let demand = demands.next().await?.map(|row| row.i64(0)).transpose()?
+                    .and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0);
+                drop(demands);
                 let mut pending = conn.query(
                     "SELECT 1 FROM queue_placement_jobs j JOIN run_queue q
                      ON q.execution_id=j.execution_id AND q.membership_id=j.membership_id
@@ -184,19 +194,21 @@ pub async fn view(orch: &Orchestrator) -> Result<QueueView, String> {
                 let ranking_pending = pending.next().await?.is_some();
                 drop(pending);
                 if ranking_pending {
-                    return Ok((pinned, Some("ranking pending".to_string())));
+                    return Ok((pinned, Some("ranking pending".to_string()), demand));
                 }
+                // The value reason only: demand is a fact read from the row.
                 let mut reasons = conn.query(
                     "SELECT p.reason FROM queue_placements p WHERE p.execution_id=?1
                      AND p.membership_id=(SELECT membership_id FROM run_queue WHERE execution_id=?1)
-                     AND p.status='applied' ORDER BY p.sequence DESC LIMIT 1",
+                     AND p.status='applied' AND p.scorer<>'demand' ORDER BY p.sequence DESC LIMIT 1",
                     [id.as_str()]).await?;
                 let reason = reasons.next().await?.map(|row| row.text(0)).transpose()?.filter(|s| !s.is_empty());
-                Ok((pinned, reason))
+                Ok((pinned, reason, demand))
             })
         }).await.map_err(|e| e.to_string())?;
         row.pinned = pinned;
         row.placement_reason = reason;
+        row.demand_threads = demand;
         items.push(row);
     }
     Ok(QueueView {
@@ -271,6 +283,12 @@ pub(super) fn render(view: &QueueView) -> String {
                 row.state,
                 execution_label(row)
             ));
+            if let Some(count) = row.demand_threads {
+                out.push_str(&format!(
+                    "  {}\n",
+                    cairn_core::internal::execution::placement::demand::phrase(count)
+                ));
+            }
             if let Some(reason) = &row.placement_reason {
                 out.push_str(&format!("  {reason}\n"));
             }
@@ -337,6 +355,7 @@ mod tests {
             seq: Some(seq),
             pinned: false,
             placement_reason: None,
+            demand_threads: None,
         }
     }
 
@@ -383,6 +402,7 @@ mod tests {
         )));
         assert!(text.contains(&format!("running 1/25 · {c}\n")));
         assert!(!text.contains("execution a"), "{text}");
+        assert!(!text.contains("waiting\n"), "no entry is demanded: {text}");
         let at = |needle: &str| text.find(needle).unwrap();
         assert!(at("## Running") < at(c) && at(c) < at(d));
         assert!(at("## Queued") < at(b) && at(b) < at("## Waiting"));
@@ -397,6 +417,29 @@ mod tests {
         ] {
             assert!(!text.contains(old));
         }
+    }
+
+    /// A demanded entry says how many other threads wait on it, whether it
+    /// runs or waits for a seat.
+    #[test]
+    fn a_demanded_entry_says_how_many_threads_wait_on_it() {
+        let mut seated = row("seated", 1, Some(1), true, Activity::Active);
+        seated.demand_threads = Some(1);
+        let mut waiting = row("waiting", 2, Some(2), false, Activity::Wanting);
+        waiting.demand_threads = Some(2);
+        waiting.placement_reason = Some("ranking pending".into());
+        let text = render(&QueueView {
+            items: vec![seated, waiting],
+            global_cap: 1,
+        });
+        assert!(
+            text.contains("/executions/1\n  1 thread waiting\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("/executions/2\n  2 threads waiting\n  ranking pending\n"),
+            "{text}"
+        );
     }
 
     /// A thread whose work is all running or waiting on a person reads with no

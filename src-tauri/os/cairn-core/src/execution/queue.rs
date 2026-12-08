@@ -48,6 +48,13 @@
 //! Every change to the list ends in [`settle`], which reads the list, decides,
 //! and acts. The same pass runs at startup and on the gate sweep's cadence, so
 //! a restart reproduces the seats from the stored list alone.
+//!
+//! A settle pass also derives demand ([`demand`]): each entry records how many
+//! distinct other threads have held work waiting on its issue, and the waiting
+//! entries it is free to reorder go by that count, most first, before the pass
+//! decides. Seats, parks and pins never move for it.
+
+pub mod demand;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
@@ -80,6 +87,9 @@ pub struct StoredRow {
     pub issue_id: String,
     pub rank: i64,
     pub parked: bool,
+    /// Distinct other threads whose held work waits on this entry's issue, as
+    /// the last settle derived it: its fact tier.
+    pub demand: u32,
 }
 
 /// What the owning database says about one execution on this runner.
@@ -261,6 +271,7 @@ pub fn plan_membership(
             issue_id: fact.issue_id.clone(),
             rank: 0,
             parked: false,
+            demand: 0,
         };
         match kept
             .iter()
@@ -404,7 +415,7 @@ pub fn cap(orch: &Orchestrator) -> usize {
 // ---------------------------------------------------------------------------
 
 const STORED_ROWS_SQL: &str =
-    "SELECT execution_id, issue_id, rank, parked_at IS NOT NULL, project_id, owner_key, membership_id FROM run_queue ORDER BY rank, execution_id";
+    "SELECT execution_id, issue_id, rank, parked_at IS NOT NULL, project_id, owner_key, membership_id, demand FROM run_queue ORDER BY rank, execution_id";
 
 /// The live executions on this runner (`?1`) in one database that `$source`
 /// names: each one's issue, its thread, and whether it is runnable now. A held
@@ -510,6 +521,7 @@ async fn stored_state_conn(
             issue_id: row.text(1)?,
             rank: row.i64(2)?,
             parked: row.i64(3)? != 0,
+            demand: u32::try_from(row.i64(7)?).unwrap_or(0),
         });
     }
     Ok((out, memberships))
@@ -532,17 +544,20 @@ async fn write_rows(
     dropped: Vec<String>,
     inherited: HashMap<String, String>,
     facts: HashMap<String, ExecutionFact>,
+    demand: super::placement::demand::Effects,
     now: i64,
 ) -> DbResult<()> {
     db.write(move |conn| {
-        let (rows, dropped, inherited, facts) = (
+        let (rows, dropped, inherited, facts, demand) = (
             rows.clone(),
             dropped.clone(),
             inherited.clone(),
             facts.clone(),
+            demand.clone(),
         );
         Box::pin(async move {
             write_rows_conn(conn, &rows, &dropped, &inherited, &facts, now).await?;
+            super::placement::demand::record_conn(conn, &demand, now).await?;
             Ok(())
         })
     })
@@ -590,19 +605,23 @@ pub(super) async fn write_rows_conn(
         if previous.get(&row.execution_id) == Some(row) {
             continue;
         }
+        // A demand change bumps the version like a move: it changes the
+        // entry's tier, so an in-flight placement must retry.
         conn.execute(
-            "INSERT INTO run_queue(execution_id, issue_id, rank, parked_at, added_at)
-                     VALUES (?1, ?2, ?3, CASE WHEN ?4 THEN ?5 END, ?5)
+            "INSERT INTO run_queue(execution_id, issue_id, rank, parked_at, added_at, demand)
+                     VALUES (?1, ?2, ?3, CASE WHEN ?4 THEN ?5 END, ?5, ?6)
                      ON CONFLICT(execution_id) DO UPDATE SET
-                       version = run_queue.version + CASE WHEN run_queue.rank<>excluded.rank OR (run_queue.parked_at IS NULL)<> (?4=0) THEN 1 ELSE 0 END,
+                       version = run_queue.version + CASE WHEN run_queue.rank<>excluded.rank OR (run_queue.parked_at IS NULL)<> (?4=0) OR run_queue.demand<>excluded.demand THEN 1 ELSE 0 END,
                        rank = excluded.rank,
+                       demand = excluded.demand,
                        parked_at = CASE WHEN ?4 THEN COALESCE(run_queue.parked_at, ?5) END",
             params![
                 row.execution_id.as_str(),
                 row.issue_id.as_str(),
                 row.rank,
                 i64::from(row.parked),
-                now
+                now,
+                i64::from(row.demand)
             ],
         )
         .await?;
@@ -825,13 +844,15 @@ struct Pass {
     timings: SettleTimings,
 }
 
-/// Read the list, bring its membership up to date, apply `change` to it, store
-/// it, and decide it. `change` returns false when its subject is not in the
-/// list, which fails the call without writing. `caller` names the pass in its
-/// DEBUG timing line.
+/// Read the list, bring its membership up to date, apply `change` to it,
+/// derive demand when `derive_demand` (settle passes only), store it, and
+/// decide it. `change` returns false when its subject is not in the list,
+/// which fails the call without writing. `caller` names the pass in its DEBUG
+/// timing line.
 async fn under_lock(
     orch: &Orchestrator,
     caller: &'static str,
+    derive_demand: bool,
     change: impl FnOnce(&mut Vec<StoredRow>) -> Result<(), String>,
 ) -> Result<Pass, String> {
     let waited = std::time::Instant::now();
@@ -853,6 +874,20 @@ async fn under_lock(
         ..
     } = plan_membership(stored, &facts, &known);
     change(&mut rows)?;
+    let fleet_cap = cap(orch);
+    let mut demand = super::placement::demand::Effects::default();
+    if derive_demand {
+        // A failed read leaves the order and the counts as they stand; the
+        // next settle derives them again.
+        match super::placement::demand::derive(
+            orch, &before, &mut rows, &facts, &known, &inherited, &located, fleet_cap,
+        )
+        .await
+        {
+            Ok(effects) => demand = effects,
+            Err(error) => log::warn!("run queue could not derive demand: {error}"),
+        }
+    }
     let metadata_changed = rows.iter().any(|row| {
         facts.get(&row.execution_id).is_some_and(|fact| {
             memberships
@@ -860,19 +895,20 @@ async fn under_lock(
                 .is_none_or(|membership| membership.needs_refresh(fact))
         })
     });
-    if rows != before || !dropped.is_empty() || metadata_changed {
+    if rows != before || !dropped.is_empty() || metadata_changed || !demand.is_empty() {
         write_rows(
             &local,
             rows.clone(),
             dropped,
             inherited,
             facts.clone(),
+            demand,
             orch.services.clock.now(),
         )
         .await
         .map_err(|error| format!("failed to store the run queue: {error}"))?;
     }
-    let state = decide(&rows, &facts, cap(orch));
+    let state = decide(&rows, &facts, fleet_cap);
     let lock_ms = elapsed_ms(locked);
     log::debug!(
         "run queue pass caller={caller} wait_ms={wait_ms} lock_ms={lock_ms} facts_ms={facts_ms} live={}",
@@ -894,9 +930,10 @@ async fn under_lock(
 /// decision a launch asks ([`crate::orchestrator::wakes::queue_job_refusal`]):
 /// the same one the settle that displaces work reads, and since it does not
 /// depend on what any execution is doing, no settle between a launch's answer
-/// and its first turn can read the seat differently.
+/// and its first turn can read the seat differently. It derives no demand: it
+/// reads the order the last settle stored.
 pub async fn read(orch: &Orchestrator) -> Result<QueueState, String> {
-    Ok(under_lock(orch, "read", |_| Ok(())).await?.state)
+    Ok(under_lock(orch, "read", false, |_| Ok(())).await?.state)
 }
 
 /// A premise effect revalidates the seated set under the same authority as
@@ -1054,7 +1091,7 @@ pub async fn settle_timed(orch: &Orchestrator) -> Result<(QueueState, SettleTimi
         state,
         located,
         mut timings,
-    } = under_lock(orch, "settle", |_| Ok(())).await?;
+    } = under_lock(orch, "settle", true, |_| Ok(())).await?;
     let acted = std::time::Instant::now();
     let acts = act(orch, &state, &located).await;
     timings.act_ms = elapsed_ms(acted);
@@ -1290,7 +1327,7 @@ async fn placement_snapshot_locked(
             execution_id: row.execution_id.clone(),
             membership_id: membership_id.clone(),
             owner: entry_owner,
-            tier: FactTier::default(),
+            tier: FactTier(i32::try_from(row.demand).unwrap_or(i32::MAX)),
             known: fact.is_some(),
             seated: state.runs(&row.execution_id),
             parked: row.parked,
@@ -1360,7 +1397,6 @@ async fn apply_placement_at_boundary(
     reason: &str,
     before_commit: impl std::future::Future<Output = ()>,
 ) -> Result<bool, String> {
-    use super::placement::projection::FactTier;
     let _guard = QUEUE_LOCK.lock().await;
     let current = placement_snapshot_locked(orch, &snapshot.owner).await?;
     if current.queue_version != snapshot.queue_version
@@ -1386,9 +1422,15 @@ async fn apply_placement_at_boundary(
             return Ok(false);
         }
     }
-    let projected = current
-        .projection
-        .permute(&snapshot.owner, FactTier::default(), ordered)?;
+    let projected = if lease.kind == "rescore" {
+        current.projection.permute_bands(&snapshot.owner, ordered)?
+    } else {
+        current.projection.permute(
+            &snapshot.owner,
+            current.projection.lease_tier(lease.execution_id.as_deref()),
+            ordered,
+        )?
+    };
     let rows = stored_rows(&orch.db.local)
         .await
         .map_err(|e| e.to_string())?;
@@ -1568,7 +1610,7 @@ pub async fn filing_snapshot(
         .query_opt(
             "SELECT p.id,p.membership_id,p.status,p.reason FROM queue_placements p
          WHERE p.execution_id=?1 AND p.membership_id=(SELECT membership_id FROM run_queue WHERE execution_id=?1)
-         ORDER BY p.sequence DESC LIMIT 1",
+         AND p.scorer<>'demand' ORDER BY p.sequence DESC LIMIT 1",
             params![execution_id],
             |r| {
                 Ok(FilingPlacement {

@@ -1,7 +1,7 @@
 //! Durable, sliced pairwise ordering. Only queue authority installs a permutation.
 use super::{
     context::hash,
-    projection::{FactTier, Owner},
+    projection::Owner,
     scorer::{Comparison, ComparisonEvidence, PairwiseScorer},
     store::{self, Lease},
 };
@@ -34,9 +34,20 @@ struct Progress {
     hi: usize,
     #[serde(default)]
     compared: bool,
+    /// An owner-wide rescore's fact tier per entry. `sorted` stays grouped by
+    /// tier, highest first, and each entry is searched for only within its
+    /// own band, so every band is value-ranked and none is compared across.
+    /// Empty for an insertion, which ranks within its subject's band only.
+    #[serde(default)]
+    tiers: std::collections::BTreeMap<String, i32>,
 }
 impl Progress {
-    fn start(key: String, ids: Vec<String>, insertion: Option<&str>) -> Self {
+    fn start(
+        key: String,
+        ids: Vec<String>,
+        insertion: Option<&str>,
+        tiers: std::collections::BTreeMap<String, i32>,
+    ) -> Self {
         if let Some(subject) = insertion {
             let sorted: Vec<_> = ids.into_iter().filter(|v| v != subject).collect();
             let hi = sorted.len();
@@ -51,9 +62,13 @@ impl Progress {
             Self {
                 key,
                 remaining: ids,
+                tiers,
                 ..Self::default()
             }
         }
+    }
+    fn tier(&self, id: &str) -> i32 {
+        self.tiers.get(id).copied().unwrap_or_default()
     }
     fn next(&mut self) -> Option<(String, String)> {
         loop {
@@ -61,9 +76,16 @@ impl Progress {
                 if self.remaining.is_empty() {
                     return None;
                 }
-                self.subject = Some(self.remaining.remove(0));
-                self.lo = 0;
-                self.hi = self.sorted.len();
+                let subject = self.remaining.remove(0);
+                let tier = self.tier(&subject);
+                self.lo = self.sorted.iter().filter(|id| self.tier(id) > tier).count();
+                self.hi = self.lo
+                    + self
+                        .sorted
+                        .iter()
+                        .filter(|id| self.tier(id) == tier)
+                        .count();
+                self.subject = Some(subject);
             }
             if self.lo == self.hi {
                 self.sorted.insert(self.lo, self.subject.take().unwrap());
@@ -222,12 +244,32 @@ async fn work(
         Err(_) => return Ok((false, lease.progress.clone(), false)),
     };
     let key = snapshot_key(&snapshot);
-    let ids: Vec<_> = snapshot
-        .projection
-        .movable_positions(&owner, FactTier::default())
-        .into_iter()
-        .map(|i| snapshot.projection.entries[i].execution_id.clone())
+    // An insertion ranks within its subject's fact tier; an owner-wide
+    // rescore ranks every tier, each band on its own.
+    let rescore = lease.kind == "rescore";
+    let positions = if rescore {
+        snapshot.projection.movable_positions_in_every_tier(&owner)
+    } else {
+        snapshot.projection.movable_positions(
+            &owner,
+            snapshot
+                .projection
+                .lease_tier(lease.execution_id.as_deref()),
+        )
+    };
+    let entry = |i: usize| &snapshot.projection.entries[i];
+    let ids: Vec<_> = positions
+        .iter()
+        .map(|&i| entry(i).execution_id.clone())
         .collect();
+    let tiers = if rescore {
+        positions
+            .iter()
+            .map(|&i| (entry(i).execution_id.clone(), entry(i).tier.0))
+            .collect()
+    } else {
+        Default::default()
+    };
     // A subject outside the movable set cannot be automatically moved.
     if lease.kind == "insertion" && !ids.iter().any(|id| Some(id) == lease.execution_id.as_ref()) {
         let applied = queue::apply_placement(orch, &snapshot, lease, &ids, "").await?;
@@ -243,6 +285,7 @@ async fn work(
             } else {
                 None
             },
+            tiers,
         );
     }
 
@@ -871,7 +914,12 @@ mod tests {
     }
     #[test]
     fn reinsertion_is_resumable_and_ties_follow_the_compared_entry() {
-        let mut p = Progress::start("key".into(), vec!["a".into(), "b".into(), "c".into()], None);
+        let mut p = Progress::start(
+            "key".into(),
+            vec!["a".into(), "b".into(), "c".into()],
+            None,
+            Default::default(),
+        );
         assert_eq!(p.next(), Some(("b".into(), "a".into())));
         p.accept(Comparison::Before);
         let json = serde_json::to_string(&p).unwrap();
@@ -887,6 +935,7 @@ mod tests {
             "key".into(),
             vec!["a".into(), "b".into(), "new".into()],
             Some("new"),
+            Default::default(),
         );
         let pair = p.next();
         p.accept(Comparison::Unavailable);
@@ -895,5 +944,27 @@ mod tests {
         p.accept(Comparison::Before);
         assert_eq!(p.next(), None);
         assert_eq!(p.sorted, ["new", "a", "b"]);
+    }
+    /// A rescore searches each entry only within its own band, so the first
+    /// entry of a band is placed without a comparison and bands stay grouped,
+    /// highest tier first.
+    #[test]
+    fn a_rescore_compares_only_within_a_band() {
+        let tiers = [("lo1", 0), ("hi1", 1), ("lo2", 0), ("hi2", 1)]
+            .into_iter()
+            .map(|(id, t)| (id.to_string(), t))
+            .collect();
+        let mut p = Progress::start(
+            "key".into(),
+            vec!["lo1".into(), "hi1".into(), "lo2".into(), "hi2".into()],
+            None,
+            tiers,
+        );
+        assert_eq!(p.next(), Some(("lo2".into(), "lo1".into())));
+        p.accept(Comparison::Before);
+        assert_eq!(p.next(), Some(("hi2".into(), "hi1".into())));
+        p.accept(Comparison::Before);
+        assert_eq!(p.next(), None);
+        assert_eq!(p.sorted, ["hi2", "hi1", "lo2", "lo1"]);
     }
 }

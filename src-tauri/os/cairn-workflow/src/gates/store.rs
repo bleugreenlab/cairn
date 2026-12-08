@@ -36,6 +36,36 @@ use crate::storage::{DbResult, RowExt};
 const GATE_COLUMNS: &str = "id, execution_id, seq, predicate_json, satisfied_at, \
                             last_outcome, foreclosed_at, foreclosed_reason, created_at";
 
+/// The facts whose clause names an issue the gated execution waits on: every
+/// fact whose evidence that issue's own work produces (its resolution, its pull
+/// request, an artifact its jobs confirm, a check verdict on its branch). Each
+/// is a wait edge: it can close a cycle, and it is demand on that issue's run
+/// queue entry.
+///
+/// `tenet_verdict` is deliberately absent: only the operator answers a tenet,
+/// so no execution can produce that fact and its clause waits on no issue.
+pub const ISSUE_EDGE_FACTS: &[&str] = &[
+    "issue_resolution",
+    "pr_state",
+    "artifact_confirmed",
+    "check_verdict",
+];
+
+/// The fact and canonical issue URI of a stored predicate's wait edge, when
+/// its fact is one that names an issue. The one definition of a wait edge:
+/// [`insert_gates_conn`] stores its issue as `waits_on_issue`, and cycle
+/// refusal walks it.
+pub fn waited_edge(predicate_json: &str) -> Option<(String, String)> {
+    let clause: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(predicate_json).ok()?;
+    let fact = clause.get("fact")?.as_str()?;
+    if !ISSUE_EDGE_FACTS.contains(&fact) {
+        return None;
+    }
+    let issue = cairn_db::relations::canonicalize_issue_uri(clause.get("issue")?.as_str()?).ok()?;
+    Some((fact.to_string(), issue))
+}
+
 fn gate_from_row(row: &cairn_db::turso::Row) -> DbResult<ExecutionGate> {
     Ok(ExecutionGate {
         id: row.text(0)?,
@@ -55,6 +85,9 @@ fn gate_from_row(row: &cairn_db::turso::Row) -> DbResult<ExecutionGate> {
 ///
 /// `seq` is the index in `predicates`, so authored order survives into every
 /// later listing regardless of how rows come back off disk.
+///
+/// The only writer of gate rows, so `waits_on_issue` (the issue a gate's wait
+/// edge names, read by the run queue's demand step) is set on every row.
 pub async fn insert_gates_conn(
     conn: &TrackedConnection,
     execution_id: &str,
@@ -64,16 +97,18 @@ pub async fn insert_gates_conn(
     let mut ids = Vec::with_capacity(predicates.len());
     for (seq, predicate_json) in predicates.iter().enumerate() {
         let id = cairn_common::ids::mint_child(execution_id);
+        let waits_on_issue = waited_edge(predicate_json).map(|(_, issue)| issue);
         conn.execute(
             "INSERT INTO execution_gates (
-                 id, execution_id, seq, predicate_json, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5)",
+                 id, execution_id, seq, predicate_json, created_at, waits_on_issue
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 id.as_str(),
                 execution_id,
                 seq as i64,
                 predicate_json.as_str(),
-                now
+                now,
+                waits_on_issue.as_deref()
             ],
         )
         .await?;
@@ -581,6 +616,95 @@ mod tests {
         assert!(
             !gates[0].is_satisfied(),
             "foreclosure holds; it does not release"
+        );
+    }
+
+    /// Every issue-naming gate carries its edge on the row, and only those.
+    #[tokio::test]
+    async fn inserted_gates_carry_the_issue_their_edge_names() {
+        let db = seeded_db().await;
+        insert(
+            &db,
+            vec![
+                r#"{"fact":"issue_resolution","issue":"cairn://p/CAIRN/7","resolution":"merged"}"#.into(),
+                r#"{"fact":"check_verdict","issue":"cairn://p/cairn/8","check":"x","verdict":"passed"}"#.into(),
+                r#"{"fact":"tenet_verdict","tenet":"cairn://p/cairn/tenets/1"}"#.into(),
+                r#"{"fact":"clock","notBefore":"2026-09-05T12:00:00Z"}"#.into(),
+            ],
+        )
+        .await;
+        let edges = db
+            .query_all(
+                "SELECT waits_on_issue FROM execution_gates ORDER BY seq",
+                (),
+                |row| row.opt_text(0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            edges,
+            vec![
+                Some("cairn://p/cairn/7".to_string()),
+                Some("cairn://p/cairn/8".to_string()),
+                None,
+                None
+            ]
+        );
+    }
+
+    /// [`insert_gates_conn`] is the one production writer of gate rows, so
+    /// `waits_on_issue` cannot be left unset by a second insert path. Test
+    /// fixtures (files named for tests or benches, or code after a
+    /// `#[cfg(test)]`) may seed rows by hand.
+    #[test]
+    fn no_production_gate_insert_bypasses_the_helper() {
+        let os = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let needle = ["INSERT INTO ", "execution_gates"].concat();
+        let mut stack = vec![os];
+        let mut offenders = Vec::new();
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                let name = path.file_name().unwrap().to_string_lossy().to_string();
+                if path.is_dir() {
+                    if name != "target" && name != "tests" && !name.starts_with('.') {
+                        stack.push(path);
+                    }
+                    continue;
+                }
+                if !name.ends_with(".rs") || name.contains("test") || name.contains("bench") {
+                    continue;
+                }
+                let source = std::fs::read_to_string(&path).unwrap();
+                // An occurrence is test code when the nearest `#[cfg(test)]`
+                // above it opens an inline module.
+                let count = source
+                    .match_indices(needle.as_str())
+                    .filter(|(at, _)| {
+                        let Some(cfg) = source[..*at].rfind("#[cfg(test)]") else {
+                            return true;
+                        };
+                        let item = source[cfg + "#[cfg(test)]".len()..].trim_start();
+                        let item = item
+                            .strip_prefix("pub(crate) ")
+                            .or_else(|| item.strip_prefix("pub "))
+                            .unwrap_or(item);
+                        let line = item.lines().next().unwrap_or("");
+                        !(line.starts_with("mod ") && line.contains('{'))
+                    })
+                    .count();
+                let allowed = usize::from(path.ends_with("cairn-workflow/src/gates/store.rs"));
+                if count > allowed {
+                    offenders.push(path.display().to_string());
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "gate rows must be inserted through insert_gates_conn: {offenders:?}"
         );
     }
 

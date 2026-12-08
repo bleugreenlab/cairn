@@ -6,6 +6,7 @@ pub mod projection;
 pub mod protection;
 
 pub mod context;
+pub mod demand;
 pub mod scorer;
 pub mod store;
 

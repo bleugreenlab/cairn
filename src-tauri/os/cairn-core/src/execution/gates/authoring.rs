@@ -22,24 +22,9 @@ use super::vocabulary::{GateContext, GateOutcome, GateVocabulary};
 use crate::issues::relations::{canonicalize_issue_uri, issue_uri_for_id};
 use crate::routes::{FactRegistry, TriggerClause};
 use crate::storage::{DbError, DbResult};
+use cairn_workflow::gates::store::waited_edge;
 
-/// The facts whose clause names an issue the gated execution waits on: every
-/// fact whose evidence that issue's own work produces (its resolution, its pull
-/// request, an artifact its jobs confirm, a check verdict on its branch). Each
-/// is a wait edge, so each can close a cycle.
-///
-/// `tenet_verdict` is deliberately absent here and from
-/// [`SELF_PRODUCIBLE_FACTS`]: only the operator answers a tenet, so no
-/// execution can produce that fact, its clause waits on no issue, and it can
-/// close no wait cycle.
-const ISSUE_EDGE_FACTS: &[&str] = &[
-    "issue_resolution",
-    "pr_state",
-    "artifact_confirmed",
-    "check_verdict",
-];
-
-/// The edge facts another execution of the SAME issue can satisfy ("build held
+/// The edge facts (of [`cairn_workflow::gates::store::ISSUE_EDGE_FACTS`]) another execution of the SAME issue can satisfy ("build held
 /// until this issue's plan is confirmed"). A self-edge on one of these is a
 /// wait rather than a cycle while such a producer is live; a self-edge on any
 /// other edge fact is always a cycle, since an issue cannot wait on its own
@@ -214,17 +199,6 @@ pub fn canonical_predicates(clauses: &[TriggerClause], key: &str) -> Result<Vec<
 /// one that names an issue.
 fn waited_issue(predicate_json: &str) -> Option<String> {
     waited_edge(predicate_json).map(|(_, issue)| issue)
-}
-
-/// The fact and canonical issue of a wait edge.
-fn waited_edge(predicate_json: &str) -> Option<(String, String)> {
-    let clause: TriggerClause = serde_json::from_str(predicate_json).ok()?;
-    let fact = clause.get("fact")?.as_str()?;
-    if !ISSUE_EDGE_FACTS.contains(&fact) {
-        return None;
-    }
-    let issue = canonicalize_issue_uri(clause.get("issue")?.as_str()?).ok()?;
-    Some((fact.to_string(), issue))
 }
 
 /// The wait-edge predicates among `predicates` whose evidence already says yes.
@@ -881,6 +855,13 @@ async fn write_gates(
         super::sweep::ConnRelease::NotHeld => {}
     }
     let evaluation = super::sweep::evaluate_execution(orch, execution_id).await?;
+    if reheld.is_none() && !evaluation.released {
+        // The replaced gates may add or drop demand on another issue's entry;
+        // settle so the queue records it now rather than at the next sweep.
+        if let Err(error) = crate::execution::queue::settle(orch).await {
+            log::warn!("run queue could not settle after gating {execution_id}: {error}");
+        }
+    }
     if let Some(by) = reheld {
         let now_waits = if evaluation.released {
             "every gate is already satisfied, so it rejoined the end of the run queue".to_string()
