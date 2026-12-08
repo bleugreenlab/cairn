@@ -108,10 +108,14 @@ pub fn apply(rows: &mut Vec<StoredRow>, mutation: &Mutation) -> Result<(), Strin
         .ok_or_else(|| "Execution is absent or parked; unpark it before moving it.".into())
 }
 
+/// One side of an override's evidence. Both ranks are one-based.
 #[derive(Serialize)]
 struct Position {
-    stored: Option<usize>,
-    raw_list_index: Option<usize>,
+    /// The stored `run_queue.rank`: unparked entries first, then parked ones,
+    /// so a parked entry still has one.
+    rank: Option<usize>,
+    /// Place among unparked entries, the number a move names; `None` when parked.
+    listed_rank: Option<usize>,
     visible: Option<queue::QueuePlace>,
     owner_ordinal: Option<usize>,
     owner_size: usize,
@@ -141,12 +145,12 @@ fn position(
         })
         .collect();
     serde_json::to_string(&Position {
-        stored: item.and_then(|item| item.rank),
-        raw_list_index: state
+        rank: state
             .items
             .iter()
             .position(|item| item.execution_id == id)
             .map(|at| at + 1),
+        listed_rank: item.and_then(|item| item.rank),
         visible: item.and_then(|item| item.place),
         owner_ordinal: owner_entries
             .iter()

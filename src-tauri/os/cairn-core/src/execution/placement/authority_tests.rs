@@ -1079,6 +1079,17 @@ async fn upgraded_rows_and_reruns_take_identity_without_ranking_work() {
     assert_eq!(
         count(
             &db,
+            "SELECT COUNT(*) FROM queue_placements p JOIN run_queue r ON r.execution_id=p.execution_id
+              WHERE p.job_id=?1 AND r.rank=3 AND json_extract(p.payload,'$.rank')=r.rank",
+            params![job.as_str()],
+        )
+        .await,
+        1,
+        "the receipt records the one-based stored rank at insertion"
+    );
+    assert_eq!(
+        count(
+            &db,
             "SELECT COUNT(*) FROM queue_placement_jobs WHERE state IN ('pending','leased')",
             (),
         )

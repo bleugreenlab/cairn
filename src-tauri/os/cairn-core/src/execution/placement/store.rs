@@ -27,7 +27,9 @@ pub async fn join_conn(
     };
     let old = row.text(0)?;
     let old_owner = row.text(1)?;
-    let raw_list_index = row.i64(2)?;
+    // The one-based stored rank, the same quantity demand and endorsement
+    // receipts call `from_rank`/`to_rank`.
+    let rank = row.i64(2)?;
     drop(rows);
     let joining = old.is_empty();
     let membership_id = if joining {
@@ -112,7 +114,7 @@ pub async fn join_conn(
              VALUES(?1,?2,?3,?4,?5,?6,'applied','Inherited the existing issue position',?1,?7,?7,?8)",
             params![receipt_id.as_str(),owner.project_id.as_str(),owner_key.as_str(),execution_id,
                 membership_id.as_str(),job_id.as_str(),now,
-                serde_json::json!({"cause":"inherited","inherited_from":sibling,"ranking_pending":false,"raw_list_index":raw_list_index}).to_string()],
+                serde_json::json!({"cause":"inherited","inherited_from":sibling,"ranking_pending":false,"rank":rank}).to_string()],
         ).await?;
         return Ok(());
     }
@@ -127,10 +129,19 @@ pub async fn join_conn(
         "INSERT OR IGNORE INTO queue_placements
          (id,project_id,owner_key,execution_id,membership_id,job_id,created_at,payload)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-        params![format!("provisional:{job_id}"),owner.project_id.as_str(),owner_key.as_str(),
-            execution_id,membership_id.as_str(),job_id.as_str(),now,
-            serde_json::json!({"cause":"first_membership","ranking_pending":true,"raw_list_index":raw_list_index}).to_string()],
-    ).await?;
+        params![
+            format!("provisional:{job_id}"),
+            owner.project_id.as_str(),
+            owner_key.as_str(),
+            execution_id,
+            membership_id.as_str(),
+            job_id.as_str(),
+            now,
+            serde_json::json!({"cause":"first_membership","ranking_pending":true,"rank":rank})
+                .to_string()
+        ],
+    )
+    .await?;
     Ok(())
 }
 

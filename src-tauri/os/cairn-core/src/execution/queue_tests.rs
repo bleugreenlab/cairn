@@ -1156,6 +1156,22 @@ async fn explicit_queue_protection_is_atomic_and_membership_scoped() {
         .await
         .unwrap();
         assert_eq!(state.item("a").unwrap().parked, parked);
+        if parked {
+            let after = db
+                .query_text(
+                    "SELECT after_json FROM queue_overrides WHERE execution_id='a' AND operation='park'",
+                    (),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let after: serde_json::Value = serde_json::from_str(&after).unwrap();
+            assert_eq!(
+                (after["rank"].clone(), after["listed_rank"].clone()),
+                (2.into(), serde_json::Value::Null),
+                "a parked entry keeps a stored rank at the tail but has no listed rank"
+            );
+        }
         assert_eq!(
             db.query_text(
                 "SELECT membership_id FROM queue_position_locks WHERE execution_id='a'",
