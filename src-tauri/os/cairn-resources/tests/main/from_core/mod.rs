@@ -40,6 +40,7 @@ mod routes_worker_ambient;
 mod routes_worker_post_relevance;
 mod routes_worker_posts;
 mod run_adopted;
+mod run_beside_write;
 mod run_detached;
 mod run_host_batch;
 mod run_slot_publication;

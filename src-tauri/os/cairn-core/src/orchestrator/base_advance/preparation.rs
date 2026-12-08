@@ -11,7 +11,9 @@
 //! anything except the lock itself:
 //!
 //! 1. **Snapshot** (under the lock): read the declared base relationship from
-//!    the database, refuse a branch held by an in-flight run batch, recover an
+//!    the database, refuse a branch held by an in-flight run batch (an owner's
+//!    file commit instead defers the advance and lands on the branch's own
+//!    head beside it; see [`PreparationRequest::beside_run_batches`]), recover an
 //!    accepted install whose Git export never completed, and capture head `H`
 //!    and base `B` from one exact operation. The relationship is read under the
 //!    lock because every writer of `jobs.base_branch` and of the project default
@@ -245,6 +247,12 @@ pub(crate) struct PreparationRequest {
     /// its timeout key: when its budget started, how large it is, and the
     /// resolution semantics the carry alone does not show.
     pub(crate) explicit_cost: Option<super::replay_cost::ExplicitCost>,
+    /// An owner's file commit, which lands beside a running committing batch
+    /// rather than being refused by it: the batch's delta is merged onto
+    /// whatever head it finds when it publishes. The base advance itself still
+    /// never runs under the batch; it is deferred (`advance_pending`) at the
+    /// snapshot, and a hold that appears before install restarts the attempt.
+    pub(crate) beside_run_batches: bool,
 }
 
 /// `bound`, clamped to what is left of the request's deadline.
@@ -283,6 +291,7 @@ impl PreparationRequest {
             deadline: None,
             expected_head: None,
             explicit_cost: None,
+            beside_run_batches: false,
         }
     }
 
@@ -1112,6 +1121,7 @@ async fn prepare_branch_unobserved(
         pinned: std::sync::Mutex::new(None),
         recorded: std::sync::atomic::AtomicBool::new(false),
         fenced_here: std::sync::Mutex::new(None),
+        held_by_batch: std::sync::Mutex::new(None),
         started: std::time::Instant::now(),
         cost: std::sync::Mutex::new(AttemptCost::default()),
     };
@@ -2183,6 +2193,10 @@ struct Context<'a> {
     /// The fence this preparation recorded itself. Nothing more is spawned
     /// against the store through it: a writer it killed may still run.
     fenced_here: std::sync::Mutex<Option<String>>,
+    /// The run batch holding the branch at the latest held-branch check, when
+    /// the request lands beside it ([`PreparationRequest::beside_run_batches`])
+    /// instead of being refused: its hold clause.
+    held_by_batch: std::sync::Mutex<Option<String>>,
     started: std::time::Instant,
     /// What the latest attempt cost, for its replay cost sample.
     cost: std::sync::Mutex<AttemptCost>,
@@ -2811,6 +2825,22 @@ impl Context<'_> {
             } else {
                 guard
             };
+        // A replay is needed and a committing batch holds the branch, bound to
+        // its current history: an owner's file commit lands on the branch's own
+        // head and the advance waits for the batch, computing nothing here.
+        if let Some(clause) = self.held_by_batch() {
+            drop(guard);
+            return self
+                .with_advance_pending(
+                    merge_mode,
+                    &relationship,
+                    &coordinate,
+                    attempt,
+                    recovered_export,
+                    Err(PreparationRefusal::Busy(BusyReason::RunBatch(clause))),
+                )
+                .await;
+        }
         // A session recorded at exactly this head and base already holds what
         // a replay here would compute: the same conflict. It is answered from
         // the record, so automatic preparation of the head the session holds
@@ -3334,6 +3364,14 @@ impl Context<'_> {
             return Ok(Attempt::Raced(relationship_change(&relationship, &current)));
         }
         self.refuse_held_branch(&current).await?;
+        if let Some(clause) = self.held_by_batch() {
+            // Bound to the branch while this candidate computed: the next
+            // attempt defers the advance at its snapshot.
+            return Ok(Attempt::Raced(format!(
+                "{} took the branch during computation",
+                hold_clause_batch(&clause)
+            )));
+        }
         self.refuse_unpublished_default(&current).await?;
         self.refuse_parent_conflict(&current).await?;
         self.refuse_fenced(&guard, &[branch]).await?;
@@ -4101,9 +4139,13 @@ impl Context<'_> {
                 PreparationRefusal::Conflict(conflict)
                     if matches!(conflict.record, ConflictRecord::Session { .. })
             );
+        let batch_hold = request.beside_run_batches
+            && matches!(refusal, PreparationRefusal::Busy(BusyReason::RunBatch(_)));
+        // Classes deferred with or without a bound session.
+        let unconditional = timeout_class || batch_hold;
         if request.purpose != PreparationPurpose::OwnerCommit
             || request.explicit_replay
-            || !(timeout_class || merge_conflict)
+            || !(unconditional || merge_conflict)
         {
             return Err(refusal);
         }
@@ -4114,13 +4156,13 @@ impl Context<'_> {
         }
         self.refuse_fenced(&guard, &[branch]).await?;
         let (guard, bound) = self.bound_session(guard, coordinate, merge_mode).await?;
-        if bound.is_none() && !timeout_class {
+        if bound.is_none() && !unconditional {
             return Err(refusal);
         }
         let (guard, tree) = self.tree_of(guard, &coordinate.head).await?;
         drop(guard);
         let pending = match &bound {
-            Some(bound) if !timeout_class => format!(
+            Some(bound) if !unconditional => format!(
                 "`{branch}` catches up by merge: this commit lands on its head under conflict \
                  session {}, and the merge onto `{}` at {} is still pending ({refusal})",
                 bound.intent_id, coordinate.base_branch, coordinate.base
@@ -4250,11 +4292,16 @@ impl Context<'_> {
     /// the up-to-date and session-bound answers included. A check or run is a
     /// snapshot, never a writer: the writer's branch permit decides later.
     /// The invoking batch's own verified sealed publication is the single
-    /// exemption.
+    /// exemption. An owner's file commit
+    /// ([`PreparationRequest::beside_run_batches`]) is not refused by a run
+    /// batch: the hold is recorded ([`Self::held_by_batch`]), and the callers
+    /// defer the advance at the snapshot and restart an install it appeared
+    /// under, so the branch is never carried under the batch.
     async fn refuse_held_branch(
         &self,
         relationship: &BaseRelationship,
     ) -> Result<(), PreparationRefusal> {
+        *self.held_by_batch.lock().unwrap() = None;
         if !self.request.purpose.actionable() {
             return Ok(());
         }
@@ -4286,6 +4333,12 @@ impl Context<'_> {
         .await
         {
             Ok(None) => {}
+            Ok(Some(batch))
+                if request.beside_run_batches
+                    && request.purpose == PreparationPurpose::OwnerCommit =>
+            {
+                *self.held_by_batch.lock().unwrap() = Some(batch.hold_clause());
+            }
             Ok(Some(batch)) => {
                 return Err(PreparationRefusal::Busy(BusyReason::RunBatch(
                     batch.hold_clause(),
@@ -4307,6 +4360,12 @@ impl Context<'_> {
             ))),
             Err(error) => Err(PreparationRefusal::Repository(error)),
         }
+    }
+
+    /// The hold clause of the run batch the latest held-branch check let this
+    /// owner's file commit land beside, if any.
+    fn held_by_batch(&self) -> Option<String> {
+        self.held_by_batch.lock().unwrap().clone()
     }
 
     /// Every purpose that would move the branch is held while its immediate
@@ -6438,8 +6497,20 @@ fn deferral_reason(refusal: &PreparationRefusal) -> String {
             "an automatic attempt at this head timed out and is cooling down until {}",
             unix_rfc3339(*retry_at)
         ),
+        PreparationRefusal::Busy(BusyReason::RunBatch(clause)) => format!(
+            "{} holds the branch until its commit is published",
+            hold_clause_batch(clause)
+        ),
         other => other.to_string(),
     }
+}
+
+/// The batch a run-batch hold clause describes, without its release text
+/// ("which carries a commit_msg and may commit…; cancel it with …").
+fn hold_clause_batch(clause: &str) -> &str {
+    clause
+        .split_once(super::HOLD_CLAUSE_RELEASE)
+        .map_or(clause, |(batch, _)| batch)
 }
 
 fn unix_rfc3339(seconds: i64) -> String {

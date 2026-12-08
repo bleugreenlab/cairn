@@ -1681,7 +1681,7 @@ fn batch_commit_sentence(
         "- Commits: it carries a commit_msg. It holds no branch until a machine is granted it, and then it runs on the branch head as of that moment.".to_string()
     } else if state == "running" {
         format!(
-            "- Commits: it carries a commit_msg and holds its branch from its grant at {} until its commit is published.",
+            "- Commits: it carries a commit_msg. From its grant at {} until its commit is published, it defers the branch's base advance, its merge and other batches' publication. File writes to the branch still land, and its commit is merged onto them when it publishes.",
             clock_of(granted_ms)
         )
     } else {
@@ -2113,7 +2113,9 @@ mod grant_text_tests {
         assert!(parked.contains("holds no branch until a machine is granted it"));
         assert!(parked.contains("branch head as of that moment"));
         let running = batch_commit_sentence(true, "running", None, Some(2_000));
-        assert!(running.contains("from its grant at 1970-01-01 00:00:02Z"));
+        assert!(running.contains("From its grant at 1970-01-01 00:00:02Z"));
+        assert!(running.contains("defers the branch's base advance"));
+        assert!(running.contains("File writes to the branch still land"));
         assert!(!running.contains("including while queued"));
         let legacy = batch_commit_sentence(true, "running", None, None);
         assert!(legacy.contains("an unrecorded time"));

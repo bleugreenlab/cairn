@@ -296,6 +296,33 @@ pub(crate) async fn held_rows(
     rows_with_status(db, project_id, branch, false).await
 }
 
+/// Whether `delta` is a held delta a drain already landed on `branch` here:
+/// `unpublished` from the moment it landed until a push carries it, `landed`
+/// after. Either way its content is on the branch, even when a later commit
+/// changed the same lines so the branch no longer reads as carrying it.
+pub(crate) async fn landed_here(
+    db: &LocalDb,
+    project_id: &str,
+    branch: &str,
+    delta: &str,
+) -> Result<bool, String> {
+    db.query_opt(
+        "SELECT 1 FROM held_publications
+          WHERE project_id = ?1 AND branch = ?2 AND status IN ('unpublished', 'landed')
+            AND delta_commit = ?3
+          LIMIT 1",
+        (
+            project_id.to_string(),
+            branch.to_string(),
+            delta.to_string(),
+        ),
+        |_| Ok(()),
+    )
+    .await
+    .map(|row| row.is_some())
+    .map_err(|error| error.to_string())
+}
+
 /// Everything on the branch a merge must wait for: held deltas, and ones that
 /// landed here but never reached the remote.
 pub(crate) async fn blocking_rows(

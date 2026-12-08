@@ -439,7 +439,7 @@ async fn serve_one_step(
             super::run::held::settle_drained(
                 orch,
                 drained,
-                crate::orchestrator::BatchAdmission::None,
+                crate::orchestrator::BatchAdmission::FileWrite,
             )
             .await,
         )
@@ -1178,6 +1178,7 @@ async fn prepare_current_write(
         Some(run.job_id),
         PreparationPurpose::OwnerCommit,
     );
+    preparation.beside_run_batches = true;
     preparation.write_replay = write_call
         .cloned()
         .map(|call| replay::WriteReplayProbe::new(orch.db.local.clone(), call));
@@ -1978,7 +1979,7 @@ async fn handle_write_attempt(
                     reservation,
                     guard,
                     &resolution.commit_id,
-                    crate::orchestrator::BatchAdmission::None,
+                    crate::orchestrator::BatchAdmission::FileWrite,
                 )
                 .await
                 {
@@ -2974,7 +2975,7 @@ async fn handle_write_attempt(
                             orch,
                             &resolution.repository_path,
                             &resolution.rev,
-                            crate::orchestrator::BatchAdmission::None,
+                            crate::orchestrator::BatchAdmission::FileWrite,
                         )
                         .await
                     }

@@ -2613,9 +2613,12 @@ async fn publish_visible_slot_delta(
 /// While the parent is a held delta still waiting on this branch, nothing: this
 /// delta is held behind it, because publishing it first would land the batch's
 /// edits of a change the branch does not have yet, and the held commit landing
-/// afterwards would then re-apply whatever the batch undid. A parent the runner
-/// never received (it never reached the store) is published together with the
-/// delta, against the routed base.
+/// afterwards would then re-apply whatever the batch undid. A parent a drain
+/// already landed here is on the branch even when a later commit (a sibling's
+/// write) rewrote its lines so the head no longer reads as carrying it, so it
+/// is still the merge base. A parent the runner never received (it never
+/// reached the store) is published together with the delta, against the routed
+/// base.
 async fn merge_base_for_carried_parent(
     orch: &Orchestrator,
     publication: &DeltaPublication<'_>,
@@ -2641,6 +2644,17 @@ async fn merge_base_for_carried_parent(
              waiting to be published to this branch, so this one waits behind it",
             row.delta_commit
         )));
+    }
+    if held::landed_here(
+        &orch.db.local,
+        publication.project_id,
+        publication.branch,
+        parent,
+    )
+    .await
+    .map_err(PublishFailure::Failed)?
+    {
+        return Ok(parent.to_string());
     }
     Ok(publication.base_commit.to_string())
 }
@@ -3784,6 +3798,127 @@ pub mod slot_publication_testing {
         assert!(row.holds_branch);
         assert_eq!(row.state, detached::DetachedState::Running);
     }
+
+    /// A committing batch granted and running on `feature`, whose runner is
+    /// gone: its result is settled from its durable row, as a restarted runner
+    /// adopts it, through the same `settle_run_batch` a live result reaches.
+    pub struct AdoptableBatch {
+        pub id: String,
+        pub attempt: String,
+        /// The head it was bound to at grant.
+        pub base: String,
+        persisted: PersistedSettlement,
+    }
+
+    /// Record and grant a committing batch of `run`'s `job` at the branch's
+    /// current head.
+    pub async fn bind_adoptable_batch(
+        orch: &Orchestrator,
+        fx: &Straddle,
+        run: &str,
+        job: &str,
+        id: &str,
+    ) -> AdoptableBatch {
+        let callback = McpCallbackRequest {
+            answer_bound_ms: None,
+            thread_id: None,
+            cwd: fx.home().to_string_lossy().into_owned(),
+            run_id: Some(run.into()),
+            tool: "run".into(),
+            tool_use_id: Some(format!("call-{id}")),
+            payload: serde_json::json!({"commands":[{"command":"true"}],"commit_msg":"the batch"}),
+            origin: None,
+        };
+        let mut request = fx.request.clone();
+        request.request_id = id.into();
+        request.attempt_id = format!("attempt-{id}");
+        request.requesting_job_id = Some(job.into());
+        let control = BatchControl::with_request_id(id, true);
+        resolve_provisional_for_batch(
+            orch,
+            &callback,
+            &control,
+            true,
+            CallDeadlines::for_request(tokio::time::Instant::now(), &callback),
+        )
+        .await
+        .expect("the batch is recorded");
+        bind_publication_batch(orch, fx, &callback, &control, &mut request).await;
+        let stored = orch
+            .db
+            .local
+            .query_text(
+                "SELECT settlement_json FROM run_batch_detached WHERE request_id=?1",
+                (id.to_string(),),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        drop(control);
+        AdoptableBatch {
+            id: id.into(),
+            attempt: request.attempt_id,
+            base: request.base_commit,
+            persisted: serde_json::from_str(&stored).unwrap(),
+        }
+    }
+
+    /// Settle `batch`'s successful result carrying sealed `delta` (parented at
+    /// its bound base) from its durable row. Returns its text and verdict.
+    pub async fn finish_adopted_batch(
+        orch: &Orchestrator,
+        batch: &AdoptableBatch,
+        delta: &str,
+    ) -> (String, String) {
+        let output = serde_json::to_string(&serde_json::json!([{
+            "header": "true", "body": "", "succeeded": true, "suspended": false,
+            "exitCode": 0, "startedAtUnixMs": 1, "finishedAtUnixMs": 2, "durationMs": 1
+        }]))
+        .unwrap();
+        let (text, verdict) = settle_adopted_result(
+            orch,
+            &batch.id,
+            &batch.persisted,
+            0,
+            CellOutcome::Completed {
+                request_id: batch.id.clone(),
+                attempt_id: batch.attempt.clone(),
+                exit_code: Some(0),
+                output,
+                timed_out: false,
+                metadata: serde_json::from_value(serde_json::json!({
+                    "slotId": "home", "cellEpoch": 7, "startedAtUnixMs": 1, "finishedAtUnixMs": 2
+                }))
+                .unwrap(),
+                mutation_delta: Some(Box::new(crate::fleet::MutationDelta {
+                    base_commit: batch.base.clone(),
+                    delta_commit: delta.into(),
+                    upload_receipt: None,
+                })),
+                sandbox_denials: Vec::new(),
+                tracked_modifications: None,
+                node_scratch: None,
+            },
+            "fake executor",
+        )
+        .await;
+        detached::settle_answered_inline(orch, &orch.db.local, &batch.id, &verdict, &text).await;
+        (text, verdict)
+    }
+
+    /// How many `held_publications` rows are in `status`.
+    pub async fn held_publication_count(orch: &Orchestrator, status: &str) -> i64 {
+        orch.db
+            .local
+            .query_one(
+                "SELECT COUNT(*) FROM held_publications WHERE status = ?1",
+                (status.to_string(),),
+                |row| row.i64(0),
+            )
+            .await
+            .unwrap()
+    }
+
     /// A second batch routed at the same base but opened on the first batch's
     /// unpublished commit, as an execution home that carried that commit
     /// forward seals it: its parent is the first delta, and its own diff is
@@ -6699,6 +6834,114 @@ pub(crate) mod slot_publication_tests {
         assert_eq!(fx.blob(&landed.head, "mine.rs"), "the batch's work");
         assert_eq!(fx.blob(&landed.head, "other.rs"), "next");
         assert_eq!(fx.blob(&landed.head, "third.rs"), "own");
+    }
+    /// A held delta D1 that a sibling's write drains, and the write's own
+    /// commit rewriting D1's line, all before the batch built on D1 (whose
+    /// delta also sets `files`) publishes. `settle` climbs the drain's
+    /// remaining rungs (`landed`); without it the row stays `unpublished`.
+    /// Returns the write's head and the batch's publication.
+    async fn publish_over_a_rewritten_carried_parent(
+        fx: &mut Straddle,
+        orch: &Orchestrator,
+        files: &[(&str, &str)],
+        settle: bool,
+    ) -> (String, Result<SlotPublication, SlotPublicationError>) {
+        hold(orch, fx, "later").await;
+        create_bookmark(fx, "later", &fx.base);
+        let drained = drain(orch, fx, "later").await;
+        assert!(held::any_landed(&drained), "{drained:?}");
+        if settle {
+            held::settle_drained(orch, drained, crate::orchestrator::BatchAdmission::None).await;
+        }
+        let drained_head = bookmark_at(fx, "later");
+        let rewrite = side_commit(fx, &drained_head, &[("mine.rs", "the sibling's rewrite\n")]);
+        let written = crate::jj::publish_logical_head_exported(
+            &fx.jj,
+            fx.store(),
+            "later",
+            &drained_head,
+            crate::jj::ProposedPublication::DeltaCommit(rewrite.into()),
+            None,
+            cairn_vcs::PublicationMode::Child {
+                description: "a sibling writes".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .landed
+        .head;
+        let (request, delta) = absorbing_delta(fx, files);
+        let publication = publish_visible_slot_delta(
+            orch,
+            &fx.target,
+            &request,
+            &delta,
+            "the next batch",
+            None,
+            None,
+        )
+        .await;
+        (written, publication)
+    }
+    /// The carried parent a drain landed is still the merge base after a
+    /// sibling's write rewrote its line: the batch built on it contributes only
+    /// its own file, and the write's rewrite stands. Falling back to the routed
+    /// base would have read the batch as re-applying the parent's line, and
+    /// stranded it over a conflict it never made.
+    #[tokio::test]
+    #[serial_test::serial(jj)]
+    async fn a_carried_parent_a_write_rewrote_after_its_drain_is_still_the_merge_base() {
+        for settle in [false, true] {
+            let Some(mut fx) = straddle(None, &[("mine.rs", "the batch's work\n")]).await else {
+                eprintln!("skipping a_carried_parent_a_write_rewrote: jj not resolvable");
+                return;
+            };
+            let orch = orchestrator(&fx).await;
+            let (written, publication) = publish_over_a_rewritten_carried_parent(
+                &mut fx,
+                &orch,
+                &[("other.rs", "next\n")],
+                settle,
+            )
+            .await;
+            let SlotPublicationOutcome::Published { landed, .. } = publication
+                .unwrap_or_else(|error| panic!("settle={settle}: lands clean: {error:?}"))
+                .outcome
+            else {
+                panic!("settle={settle}: expected a publication");
+            };
+            assert_eq!(
+                git_stdout(&fx.repository, &["rev-parse", &format!("{}^", landed.head)]),
+                written,
+                "settle={settle}"
+            );
+            assert_eq!(fx.blob(&landed.head, "mine.rs"), "the sibling's rewrite");
+            assert_eq!(fx.blob(&landed.head, "other.rs"), "next");
+        }
+    }
+    /// The same shape where the batch reverted the parent's line: that is a
+    /// real conflict with the write's rewrite, so the batch is stranded and
+    /// says so, never silently dropping either side.
+    #[tokio::test]
+    #[serial_test::serial(jj)]
+    async fn a_batch_reverting_a_carried_parent_a_write_rewrote_is_stranded() {
+        let Some(mut fx) = straddle(None, &[("mine.rs", "the batch's work\n")]).await else {
+            eprintln!("skipping a_batch_reverting_a_carried_parent: jj not resolvable");
+            return;
+        };
+        let orch = orchestrator(&fx).await;
+        let (written, publication) =
+            publish_over_a_rewritten_carried_parent(&mut fx, &orch, &[("mine.rs", "base\n")], true)
+                .await;
+        let Err(SlotPublicationError::Straddled(text)) = publication else {
+            panic!("expected the revert to strand: {publication:?}");
+        };
+        assert!(text.contains("mine.rs"), "{text}");
+        assert_eq!(
+            bookmark_at(&fx, "later"),
+            written,
+            "the write's rewrite stands"
+        );
     }
     async fn set_held_path(orch: &Orchestrator, attempt_id: &str, column: &str, path: &Path) {
         orch.db

@@ -1653,6 +1653,13 @@ pub(crate) enum BatchAdmission<'a> {
     /// An ordinary writer: refused while any run batch on the branch may
     /// still commit to it.
     None,
+    /// A file `write`'s own commit, the held deltas its drain lands and its
+    /// origin push: admitted beside a running committing batch. Such a write
+    /// only appends descendants of the batch's bound base, which stays a valid
+    /// merge base, and the batch's sealed delta is merged onto whatever head
+    /// the branch holds when it publishes (a conflict strands it, named).
+    /// Every other gate (reservation, regeneration, acceptance debt) applies.
+    FileWrite,
     /// A run's (or a held drain's) publication of its own sealed result: only
     /// that exact job and request are exempt, and only on the project, store
     /// and branch it was sealed for, so another batch, or a child task's batch
@@ -1782,7 +1789,9 @@ impl JjStoreGuard {
     /// Admit a writer of `branch` of this guard's store: the caller must hold
     /// the branch's `reservation`; no run batch on the branch may still commit
     /// to it, except the exact sealed publication `batch` names (a capability
-    /// sealed for another project, store or branch exempts nothing); and the branch
+    /// sealed for another project, store or branch exempts nothing) and except
+    /// for a file write ([`BatchAdmission::FileWrite`]), which no run batch
+    /// holds; no regeneration may hold it; and the branch
     /// must owe no acceptance once its rows are settled against its exact head
     /// (so a pending row whose install is exactly the head is accepted, and
     /// the same call admits). The batch rows are read fresh under this guard,
@@ -1807,25 +1816,31 @@ impl JjStoreGuard {
             BatchAdmission::Sealed(sealed) if sealed.is_for(project_id, store, branch) => {
                 Some((sealed.job_id(), sealed.request_id()))
             }
-            BatchAdmission::Sealed(_) | BatchAdmission::None | BatchAdmission::LandingIssue(_) => {
-                None
-            }
+            BatchAdmission::Sealed(_)
+            | BatchAdmission::None
+            | BatchAdmission::FileWrite
+            | BatchAdmission::LandingIssue(_) => None,
         };
         let started = Instant::now();
         let landing_issue = match batch {
             BatchAdmission::LandingIssue(issue) => Some(issue),
             _ => None,
         };
-        match crate::orchestrator::base_advance::inflight_run_batch_for_landing(
-            db,
-            project_id,
-            branch,
-            None,
-            exempt,
-            landing_issue,
-        )
-        .await
-        {
+        let held = match batch {
+            BatchAdmission::FileWrite => Ok(None),
+            _ => {
+                crate::orchestrator::base_advance::inflight_run_batch_for_landing(
+                    db,
+                    project_id,
+                    branch,
+                    None,
+                    exempt,
+                    landing_issue,
+                )
+                .await
+            }
+        };
+        match held {
             Ok(None) => {}
             Ok(Some(held)) => {
                 return Err(BranchAdmissionRefusal::InFlightBatch {

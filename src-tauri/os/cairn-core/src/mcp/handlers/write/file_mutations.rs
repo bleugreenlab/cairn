@@ -2042,7 +2042,7 @@ pub(super) async fn finalize_file_commit(
                 reservation,
                 &prepared.coordinate.project_id,
                 &prepared.coordinate.branch,
-                crate::orchestrator::BatchAdmission::None,
+                crate::orchestrator::BatchAdmission::FileWrite,
             )
             .await
             .map_err(|error| {

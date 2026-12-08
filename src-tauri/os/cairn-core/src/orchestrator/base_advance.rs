@@ -1611,7 +1611,10 @@ pub async fn inflight_run_batch_on_branch(
 /// several are open, since that is the one its reader can end itself.
 ///
 /// A committing batch holds from its machine grant until its commit barrier
-/// finishes or every durable row settles, whichever is first. A detached row
+/// finishes or every durable row settles, whichever is first. A file `write`
+/// does not consult this ([`crate::orchestrator::BatchAdmission::FileWrite`]):
+/// it only appends descendants of the batch's bound base, onto which the
+/// batch's delta is merged when it publishes. A detached row
 /// holds only while `running`; a `parked` row also suppresses its open
 /// run-batch wait (`pending` or `resolving`). A legacy wait with no detached
 /// row fails closed. Neither holds after the row records `published_ms`. Past that

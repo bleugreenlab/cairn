@@ -8,13 +8,15 @@ use cairn_core::internal::mcp::types::McpCallbackRequest;
 
 /// A committing batch's provisional record before grace holds nothing, so an
 /// actual sibling writer lands while it waits for a machine. Its grant binds
-/// the head that writer left and from then on refuses writers. The exclusion
-/// is read under the barrier's guard, not only at preparation: a batch
-/// granted after the delta was prepared still holds the landing, and the
-/// sealed delta is held exactly as sealed.
+/// the head that writer left. A file write still lands after the grant, as a
+/// descendant of that bound base, which the batch's delta is merged onto at
+/// publication. Another batch's landing is still excluded, read under the
+/// barrier's guard, not only at preparation: a batch granted after the delta
+/// was prepared still holds the landing, and the sealed delta is held exactly
+/// as sealed.
 #[tokio::test]
 #[serial_test::serial(jj)]
-async fn a_committing_batch_admits_writers_until_its_grant_then_holds_them() {
+async fn a_committing_batch_binds_at_grant_and_still_admits_file_writes() {
     let Some(fx) = straddle(None, &[("mine.rs", "the batch's work\n")]).await else {
         eprintln!("skipping a_batch_that_parks_after_preparation: jj not resolvable");
         return;
@@ -123,11 +125,17 @@ async fn a_committing_batch_admits_writers_until_its_grant_then_holds_them() {
         &writer("writer-after-grant", "after-grant.txt"),
     )
     .await;
-    assert_eq!(
-        fx.bookmark(),
-        granted_head,
-        "the actual writer is refused once the batch is granted"
+    let written_head = fx.bookmark();
+    assert_ne!(
+        written_head, granted_head,
+        "a file write lands beside the granted batch"
     );
+    assert_eq!(
+        git_stdout(&fx.repository, &["rev-parse", &format!("{written_head}^")]),
+        granted_head,
+        "as a descendant of the base the batch is bound to"
+    );
+    assert_eq!(fx.blob(&written_head, "after-grant.txt"), "after-grant.txt");
 
     let (_, landed) = delta_barrier(
         &orch,
@@ -148,7 +156,7 @@ async fn a_committing_batch_admits_writers_until_its_grant_then_holds_them() {
         ),
         fx.delta.delta_commit
     );
-    assert_eq!(fx.bookmark(), granted_head, "the branch did not move");
+    assert_eq!(fx.bookmark(), written_head, "the branch did not move");
 
     // A synchronous preparation failure still answers through the ordinary
     // call tail, retiring the authority without a notice or a turn wake.
@@ -279,7 +287,7 @@ async fn a_committing_batch_admits_writers_until_its_grant_then_holds_them() {
     .await;
     let head = fx.bookmark();
     assert_ne!(
-        head, granted_head,
+        head, written_head,
         "writer succeeds after settlement with a commitless batch paused"
     );
     assert_eq!(fx.blob(&head, "after-inline.txt"), "after-inline.txt");

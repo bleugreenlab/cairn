@@ -853,7 +853,9 @@ pub(crate) async fn await_inner_wait_release(db: &LocalDb, record: &Record) {
 
 /// Whether a batch has branch commit authority. The durable hold begins only
 /// when a machine grants it, not while it queues; readers also check the
-/// batch's bound/running state. A commitless batch never holds the branch:
+/// batch's bound/running state. The hold defers base advance, regeneration,
+/// teardown, landing and other batches' publication, never a file `write`,
+/// whose commit the batch's delta is merged onto at publication. A commitless batch never holds the branch:
 /// its checkout is aligned at entry and guarded by the executor's
 /// residency operation lock through all commands. Logical writes do not edit
 /// that checkout, and terminal refresh is deferred while its home is occupied.
