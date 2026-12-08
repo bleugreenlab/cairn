@@ -1986,7 +1986,12 @@ async fn a_rescore_value_ranks_every_demand_band_on_its_own() {
     })
     .await;
     queue::settle(&orch).await.unwrap();
-    assert_eq!(listed(&db).await, ["seat", "a1", "a2", "a3", "a4"]);
+    // Placement jobs run only when a test sweeps or runs one: a bare
+    // orchestrator never starts the gate sweep loop that dispatches them. So
+    // the band change's reinsertions wait here, and the order changes only
+    // through the job this test runs below.
+    let unranked = ["seat", "a1", "a2", "a3", "a4"];
+    assert_eq!(listed(&db).await, unranked);
     // Only the rescore ranks here: retire the band change's reinsertions.
     db.execute(
         "UPDATE queue_placement_jobs SET state='completed' WHERE kind='insertion'",
@@ -1994,39 +1999,60 @@ async fn a_rescore_value_ranks_every_demand_band_on_its_own() {
     )
     .await
     .unwrap();
+    // The first observation records the context baseline and requests nothing.
     super::jobs::reconcile_contexts(&orch).await.unwrap();
     let calls_before = scorer.calls.load(SeqCst);
-    approve_direction(&orch, "Rank by value within factual equals.").await;
-    // A sweep claims only as many due jobs as there are placement permits, so
-    // other due work (overlap checks of the filings) can take a pass's slots;
-    // keep sweeping, as the cadence does, until the rescore lands.
-    // Inverted: the later filing goes first within each band.
-    settles(
-        "the banded rescore",
-        || {
-            let (orch, db) = (orch.clone(), db.clone());
-            async move {
-                super::jobs::sweep(&orch).await.unwrap();
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                listed(&db).await
-            }
-        },
-        |order: &Vec<String>| order == &["seat", "a2", "a1", "a4", "a3"],
-    )
-    .await;
-    assert!(scorer.calls.load(SeqCst) > calls_before);
-    let pairs = db
-        .query_all(
-            "SELECT issue_a, issue_b FROM queue_comparisons WHERE job_id LIKE 'rescore:%'",
+    let comparisons = || {
+        db.query_all(
+            "SELECT id, job_id, issue_a, issue_b FROM queue_comparisons",
             (),
-            |row| Ok((row.text(0)?, row.text(1)?)),
+            |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?, row.text(3)?)),
         )
+    };
+    let compared_before: std::collections::HashSet<_> = comparisons()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(id, ..)| id)
+        .collect();
+    approve_direction(&orch, "Rank by value within factual equals.").await;
+    // The approved tenet changes the owner's context, which requests the
+    // rescore. Run that one job directly: a sweep shares its two permits with
+    // the filings' other due work and cuts each job into wall-clock slices,
+    // and a slice that expires mid-comparison can defer the job a full minute.
+    super::jobs::reconcile_contexts(&orch).await.unwrap();
+    let rescore = format!("rescore:{}", owner("p").key());
+    assert_eq!(job_state(&db, &rescore).await.as_deref(), Some("pending"));
+    assert_eq!(
+        listed(&db).await,
+        unranked,
+        "nothing ranks before the rescore runs"
+    );
+    super::jobs::run_job(&orch, &rescore, unexpiring())
         .await
         .unwrap();
-    let band = |issue: &str| matches!(issue, "i-a1" | "i-a2");
+    assert_eq!(job_state(&db, &rescore).await.as_deref(), Some("completed"));
+    // Inverted: the later filing goes first within each band.
+    assert_eq!(listed(&db).await, ["seat", "a2", "a1", "a4", "a3"]);
+    let pairs: Vec<_> = comparisons()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|(id, ..)| !compared_before.contains(id))
+        .collect();
     assert!(!pairs.is_empty());
     assert!(
-        pairs.iter().all(|(a, b)| band(a) == band(b)),
+        pairs.iter().all(|(_, job, ..)| job == &rescore),
+        "every comparison since the direction changed is the rescore's: {pairs:?}"
+    );
+    assert_eq!(
+        scorer.calls.load(SeqCst) - calls_before,
+        2 * pairs.len(),
+        "every provider call since is one of the rescore's comparisons, asked in both orders"
+    );
+    let band = |issue: &str| matches!(issue, "i-a1" | "i-a2");
+    assert!(
+        pairs.iter().all(|(_, _, a, b)| band(a) == band(b)),
         "no comparison crosses a demand band: {pairs:?}"
     );
 }
