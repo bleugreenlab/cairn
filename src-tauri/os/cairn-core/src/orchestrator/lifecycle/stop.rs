@@ -2136,14 +2136,20 @@ fn kill_session_with_reason_inner(
     // Set exit reason and finalize as Exited (clean kill) or Crashed
     let final_status = if matches!(
         exit_reason,
-        "crash" | PROVIDER_SILENCE_RECOVERY_EXIT_REASON | WATCHDOG_ARM_FAILED_EXIT_REASON
+        "crash"
+            | PROVIDER_SILENCE_RECOVERY_EXIT_REASON
+            | crate::runs::outage::RUNNER_OUTAGE_RECOVERY
+            | WATCHDOG_ARM_FAILED_EXIT_REASON
     ) {
         RunStatus::Crashed
     } else {
         RunStatus::Exited
     };
 
-    if exit_reason == PROVIDER_SILENCE_RECOVERY_EXIT_REASON {
+    if matches!(
+        exit_reason,
+        PROVIDER_SILENCE_RECOVERY_EXIT_REASON | crate::runs::outage::RUNNER_OUTAGE_RECOVERY
+    ) {
         super::finalize_run_for_recovery(orch, run_id, final_status)?;
     } else if exit_reason == OPERATOR_COMPACT_EXIT_REASON {
         super::finalize_run_for_operator_compact(orch, run_id, final_status, locked_job_id)?;
@@ -2167,6 +2173,7 @@ fn kill_session_with_reason_inner(
 pub(crate) fn kill_cut_off_reason(exit_reason: &str) -> Option<TurnEndReason> {
     match exit_reason {
         PROVIDER_SILENCE_RECOVERY_EXIT_REASON => Some(TurnEndReason::WatchdogRecovery),
+        crate::runs::outage::RUNNER_OUTAGE_RECOVERY => Some(TurnEndReason::RunnerOutageRecovery),
         // A provider change is the operator's edit; its stop settles the live
         // turn `user_stop` before the kill, and a turn started since ends so too.
         "user_stop" | "provider_change" => Some(TurnEndReason::UserStop),

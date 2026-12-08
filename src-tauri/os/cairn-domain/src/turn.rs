@@ -187,6 +187,8 @@ pub enum TurnEndReason {
     /// own goal or a successor turn the recovery starts on the same session.
     /// Not a failure.
     WatchdogRecovery,
+    /// An inherited turn was cut off while the runner was unavailable.
+    RunnerOutageRecovery,
     /// The provider aborted the turn (Codex `interrupted`, `replaced` or
     /// `review_ended`) with no interrupt Cairn had asked for. The turn was cut
     /// off; nothing continues it automatically. Not a failure.
@@ -198,7 +200,10 @@ impl TurnEndReason {
     /// its work is unfinished, so the job rests resumable instead of either
     /// completing (and firing downstream) or being claimed afresh.
     pub fn truncates_work(&self) -> bool {
-        matches!(self, Self::WatchdogRecovery | Self::ProviderInterrupt)
+        matches!(
+            self,
+            Self::WatchdogRecovery | Self::RunnerOutageRecovery | Self::ProviderInterrupt
+        )
     }
 }
 
@@ -221,6 +226,7 @@ impl std::fmt::Display for TurnEndReason {
             TurnEndReason::HostRestart => write!(f, "host_restart"),
             TurnEndReason::ProviderFailure => write!(f, "provider_failure"),
             TurnEndReason::WatchdogRecovery => write!(f, "watchdog_recovery"),
+            TurnEndReason::RunnerOutageRecovery => write!(f, "runner_outage_recovery"),
             TurnEndReason::ProviderInterrupt => write!(f, "provider_interrupt"),
         }
     }
@@ -247,6 +253,7 @@ impl std::str::FromStr for TurnEndReason {
             "host_restart" => Ok(TurnEndReason::HostRestart),
             "provider_failure" => Ok(TurnEndReason::ProviderFailure),
             "watchdog_recovery" => Ok(TurnEndReason::WatchdogRecovery),
+            "runner_outage_recovery" => Ok(TurnEndReason::RunnerOutageRecovery),
             "provider_interrupt" => Ok(TurnEndReason::ProviderInterrupt),
             _ => Err(format!("Unknown turn end reason: {}", s)),
         }

@@ -783,7 +783,15 @@ pub fn finalize_run_for_recovery(
         run_id,
         status,
         FinalizeEffects::Ordinary,
-        Some(TurnEndReason::WatchdogRecovery),
+        Some(
+            if run_exit_reason(orch, run_id).as_deref()
+                == Some(crate::runs::outage::RUNNER_OUTAGE_RECOVERY)
+            {
+                TurnEndReason::RunnerOutageRecovery
+            } else {
+                TurnEndReason::WatchdogRecovery
+            },
+        ),
         None,
         None,
     )
@@ -1011,6 +1019,7 @@ fn process_end_cut_off(
                 && turn_end_reason(orch, turn_id).is_some_and(|reason| {
                     reason == TurnEndReason::UserStop.to_string()
                         || reason == TurnEndReason::WatchdogRecovery.to_string()
+                        || reason == TurnEndReason::RunnerOutageRecovery.to_string()
                 })
         }
         _ => false,

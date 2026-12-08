@@ -1,3 +1,4 @@
+pub(crate) mod outage;
 pub mod ownership;
 pub mod queries;
 pub mod read_tokens;

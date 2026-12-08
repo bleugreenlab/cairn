@@ -137,12 +137,13 @@ pub(super) fn finish_settled_recovery(
             Box::pin(async move {
                 let mut settled = conn
                     .query(
-                        "SELECT 1 FROM jobs j
+                        "SELECT r.exit_reason FROM jobs j
                          JOIN turns t ON t.id = j.current_turn_id
                          JOIN sessions s ON s.id = j.current_session_id
                          JOIN codex_watchdog_leases w
                            ON w.run_id = ?1 AND w.session_id = ?2
                           AND w.provider_turn_id = ?3 AND w.generation = ?4
+                         JOIN runs r ON r.id = w.run_id
                          WHERE j.id = ?5 AND j.current_session_id = ?2
                            AND j.current_turn_id = ?6 AND j.status IN ('blocked', 'complete')
                            AND s.status = 'open'
@@ -159,9 +160,16 @@ pub(super) fn finish_settled_recovery(
                         ),
                     )
                     .await?;
-                if settled.next().await?.is_none() {
+                let Some(settled) = settled.next().await? else {
                     return Ok(false);
-                }
+                };
+                let reason = if settled.opt_text(0)?.as_deref()
+                    == Some(crate::runs::outage::RUNNER_OUTAGE_RECOVERY)
+                {
+                    crate::runs::outage::RUNNER_OUTAGE_RECOVERY
+                } else {
+                    ALREADY_TERMINAL_RECONCILED_REASON
+                };
                 let finished = conn
                     .execute(
                         "UPDATE codex_watchdog_leases
@@ -169,7 +177,7 @@ pub(super) fn finish_settled_recovery(
                          WHERE run_id = ?3 AND session_id = ?4 AND provider_turn_id = ?5
                            AND generation = ?6 AND state = 'recovery_claimed' AND updated_at = ?7",
                         (
-                            ALREADY_TERMINAL_RECONCILED_REASON,
+                            reason,
                             now,
                             identity.run_id.as_str(),
                             identity.session_id.as_str(),
@@ -362,6 +370,21 @@ pub fn recover_provider_watchdog(
     now: i64,
 ) -> Result<ProviderWatchdogRecovery, String> {
     let db = owning_db_for_identity(orch, identity)?;
+    let outage = run_db_blocking({
+        let orch = orch.clone();
+        let db = db.clone();
+        let run_id = identity.run_id.clone();
+        move || async move {
+            crate::runs::outage::inherited_outage(&orch, &db, &run_id, now)
+                .await
+                .map_err(|error| error.to_string())
+        }
+    })?;
+    let recovery_reason = if outage.is_some() {
+        crate::runs::outage::RUNNER_OUTAGE_RECOVERY
+    } else {
+        PROVIDER_SILENCE_RECOVERY_EXIT_REASON
+    };
     let claimed_at = now;
     if !run_db_blocking({
         let db = db.clone();
@@ -378,8 +401,12 @@ pub fn recover_provider_watchdog(
         db.clone(),
         identity,
         WatchdogLifecycleKind::RecoveryClaimed,
-        Some("provider_watchdog_expired"),
-        None,
+        Some(if outage.is_some() {
+            recovery_reason
+        } else {
+            "provider_watchdog_expired"
+        }),
+        outage.as_ref().map(|outage| serde_json::json!(outage)),
         now,
     );
 
@@ -409,7 +436,10 @@ pub fn recover_provider_watchdog(
     }
     let settled_without_successor =
         target.turn_state == "complete" && target.job_status == "complete";
-    if phase == WatchdogPhase::PostToolContinuation && !settled_without_successor {
+    if outage.is_none()
+        && phase == WatchdogPhase::PostToolContinuation
+        && !settled_without_successor
+    {
         match crate::backends::stdin::interrupt_exact_codex_turn(
             &orch.process_state,
             &identity.run_id,
@@ -594,7 +624,7 @@ pub fn recover_provider_watchdog(
     // run: the kill then has nothing to stop and finalizes the orphaned row.
     let settled_without_successor =
         target.turn_state == "complete" && target.job_status == "complete";
-    if !settled_without_successor {
+    if outage.is_none() && !settled_without_successor {
         match reserve_recovery_successor(db.clone(), identity, &target.job_id, now) {
             SuccessorReservation::Reserved => {}
             SuccessorReservation::BudgetExhausted => {
@@ -646,14 +676,18 @@ pub fn recover_provider_watchdog(
     if let Err(error) = kill_session_with_reason(
         orch,
         &identity.run_id,
-        PROVIDER_SILENCE_RECOVERY_EXIT_REASON,
+        recovery_reason,
         TerminalPolicy::Keep,
     ) {
         record_lifecycle(
             db.clone(),
             identity,
             WatchdogLifecycleKind::TerminalizationFailed,
-            Some("provider_silence_terminalization_failed"),
+            Some(if outage.is_some() {
+                recovery_reason
+            } else {
+                "provider_silence_terminalization_failed"
+            }),
             Some(serde_json::json!({ "error": error })),
             claimed_at,
         );
@@ -662,7 +696,11 @@ pub fn recover_provider_watchdog(
             identity,
             claimed_at,
             false,
-            "provider_silence_terminalization_failed",
+            if outage.is_some() {
+                recovery_reason
+            } else {
+                "provider_silence_terminalization_failed"
+            },
             None,
             now,
         )?;
@@ -677,6 +715,11 @@ pub fn recover_provider_watchdog(
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     if finish_settled_recovery(db.clone(), identity, &target, claimed_at, now)? {
+        let settled_reason = if outage.is_some() {
+            recovery_reason
+        } else {
+            ALREADY_TERMINAL_RECONCILED_REASON
+        };
         if let Err(error) = crate::execution::advancement::recompute_job(orch, &target.job_id) {
             log::error!(
                 "failed to recompute job {} after settled watchdog recovery: {}",
@@ -688,7 +731,7 @@ pub fn recover_provider_watchdog(
             db.clone(),
             identity,
             WatchdogLifecycleKind::TerminalizationSucceeded,
-            Some(ALREADY_TERMINAL_RECONCILED_REASON),
+            Some(settled_reason),
             Some(serde_json::json!({
                 "turn_id": target.cairn_turn_id,
                 "observed_turn_state": target.turn_state,
@@ -706,7 +749,7 @@ pub fn recover_provider_watchdog(
             || has_pending_resume_trigger(db.clone(), &target.job_id)?
         {
             return Ok(ProviderWatchdogRecovery::Recovered {
-                reason: ALREADY_TERMINAL_RECONCILED_REASON.to_string(),
+                reason: settled_reason.to_string(),
                 successor: None,
             });
         }
@@ -731,24 +774,24 @@ pub fn recover_provider_watchdog(
                 db,
                 identity,
                 WatchdogLifecycleKind::SuccessorStarted,
-                Some(ALREADY_TERMINAL_RECONCILED_REASON),
+                Some(settled_reason),
                 Some(serde_json::json!({ "predecessor_turn_id": target.cairn_turn_id })),
                 now,
             );
             return Ok(ProviderWatchdogRecovery::Recovered {
-                reason: ALREADY_TERMINAL_RECONCILED_REASON.to_string(),
+                reason: settled_reason.to_string(),
                 successor: Some(successor),
             });
         }
         notify_watchdog_successor_started(db.clone(), &successor.0, &successor.1);
         if successor_is_started(orch, &successor) {
             return Ok(ProviderWatchdogRecovery::Recovered {
-                reason: ALREADY_TERMINAL_RECONCILED_REASON.to_string(),
+                reason: settled_reason.to_string(),
                 successor: Some(successor),
             });
         }
         return Ok(ProviderWatchdogRecovery::Queued {
-            reason: ALREADY_TERMINAL_RECONCILED_REASON.to_string(),
+            reason: settled_reason.to_string(),
             successor,
         });
     }
@@ -777,7 +820,7 @@ pub fn recover_provider_watchdog(
         db.clone(),
         identity,
         WatchdogLifecycleKind::TerminalizationSucceeded,
-        Some(PROVIDER_SILENCE_RECOVERY_EXIT_REASON),
+        Some(recovery_reason),
         None,
         now,
     );
@@ -802,7 +845,11 @@ pub fn recover_provider_watchdog(
                 db.clone(),
                 identity,
                 WatchdogLifecycleKind::SuccessorFailed,
-                Some("provider_silence_successor_failed"),
+                Some(if outage.is_some() {
+                    recovery_reason
+                } else {
+                    "provider_silence_successor_failed"
+                }),
                 Some(serde_json::json!({ "error": error })),
                 now,
             );
@@ -811,7 +858,11 @@ pub fn recover_provider_watchdog(
                 identity,
                 claimed_at,
                 false,
-                "provider_silence_successor_failed",
+                if outage.is_some() {
+                    recovery_reason
+                } else {
+                    "provider_silence_successor_failed"
+                },
                 None,
                 now,
             )?;
@@ -831,7 +882,7 @@ pub fn recover_provider_watchdog(
             db.clone(),
             identity,
             WatchdogLifecycleKind::SuccessorStarted,
-            Some(PROVIDER_SILENCE_RECOVERY_EXIT_REASON),
+            Some(recovery_reason),
             Some(serde_json::json!({ "predecessor_turn_id": target.cairn_turn_id })),
             now,
         );
@@ -840,12 +891,12 @@ pub fn recover_provider_watchdog(
             identity,
             claimed_at,
             true,
-            PROVIDER_SILENCE_RECOVERY_EXIT_REASON,
+            recovery_reason,
             Some((&successor.0, &successor.1)),
             now,
         )?;
         return Ok(ProviderWatchdogRecovery::Recovered {
-            reason: PROVIDER_SILENCE_RECOVERY_EXIT_REASON.to_string(),
+            reason: recovery_reason.to_string(),
             successor: Some(successor),
         });
     }
@@ -871,12 +922,12 @@ pub fn recover_provider_watchdog(
     notify_watchdog_successor_started(db.clone(), &successor.0, &successor.1);
     if successor_is_started(orch, &successor) {
         Ok(ProviderWatchdogRecovery::Recovered {
-            reason: PROVIDER_SILENCE_RECOVERY_EXIT_REASON.to_string(),
+            reason: recovery_reason.to_string(),
             successor: Some(successor),
         })
     } else {
         Ok(ProviderWatchdogRecovery::Queued {
-            reason: PROVIDER_SILENCE_RECOVERY_EXIT_REASON.to_string(),
+            reason: recovery_reason.to_string(),
             successor,
         })
     }
@@ -945,7 +996,8 @@ pub(crate) fn notify_watchdog_successor_started(
     let result = run_db_blocking(move || async move {
         let candidates = db
             .query_all(
-                "SELECT run_id,session_id,provider_turn_id,generation,state,updated_at
+                "SELECT run_id,session_id,provider_turn_id,generation,state,updated_at,
+                        (SELECT exit_reason FROM runs r WHERE r.id=codex_watchdog_leases.run_id)
                  FROM codex_watchdog_leases
                  WHERE successor_run_id=?1 AND successor_turn_id=?2
                    AND state IN ('recovery_claimed','terminalized')",
@@ -960,17 +1012,21 @@ pub(crate) fn notify_watchdog_successor_started(
                         },
                         row.text(4)?,
                         row.i64(5)?,
+                        row.opt_text(6)?,
                     ))
                 },
             )
             .await
             .map_err(|error| error.to_string())?;
-        for (identity, state, claimed_at) in candidates {
-            let reason = if state == "recovery_claimed" {
-                PROVIDER_SILENCE_RECOVERY_EXIT_REASON
-            } else {
-                ALREADY_TERMINAL_RECONCILED_REASON
-            };
+        for (identity, state, claimed_at, exit_reason) in candidates {
+            let reason =
+                if exit_reason.as_deref() == Some(crate::runs::outage::RUNNER_OUTAGE_RECOVERY) {
+                    crate::runs::outage::RUNNER_OUTAGE_RECOVERY
+                } else if state == "recovery_claimed" {
+                    PROVIDER_SILENCE_RECOVERY_EXIT_REASON
+                } else {
+                    ALREADY_TERMINAL_RECONCILED_REASON
+                };
             if state == "recovery_claimed"
                 && !finish_watchdog_recovery(
                     &db,
@@ -1083,14 +1139,14 @@ pub(crate) fn sweep_stranded_watchdog_jobs(orch: &Orchestrator) -> usize {
         let db = db.clone();
         move || async move {
             db.query_all(
-                "SELECT j.id, w.run_id, w.session_id, w.provider_turn_id, w.generation
+                "SELECT j.id, w.run_id, w.session_id, w.provider_turn_id, w.generation, w.terminal_reason
                  FROM jobs j
                  JOIN runs r ON r.job_id = j.id
                  JOIN codex_watchdog_leases w ON w.run_id = r.id
                  WHERE j.status IN ('blocked', 'running')
                    AND j.current_session_id = w.session_id
                    AND w.state = 'terminalized'
-                   AND w.terminal_reason = 'provider_silence_already_terminal_reconciled'
+                   AND w.terminal_reason IN ('provider_silence_already_terminal_reconciled','runner_outage_recovery')
                    -- The lease's own successor field is what says this
                    -- reconciliation has already been continued. It replaces
                    -- `needs_fresh_session`, which a successor consumed by
@@ -1122,6 +1178,7 @@ pub(crate) fn sweep_stranded_watchdog_jobs(orch: &Orchestrator) -> usize {
                             provider_turn_id: row.text(3)?,
                             generation: row.text(4)?,
                         },
+                        row.text(5)?,
                     ))
                 },
             )
@@ -1137,7 +1194,7 @@ pub(crate) fn sweep_stranded_watchdog_jobs(orch: &Orchestrator) -> usize {
     };
 
     let mut recovered = 0;
-    for (job_id, identity) in candidates {
+    for (job_id, identity, terminal_reason) in candidates {
         let launch_lock = orch.job_launch_lock(&job_id);
         let guard = match launch_lock.try_lock() {
             Ok(guard) => guard,
@@ -1147,7 +1204,12 @@ pub(crate) fn sweep_stranded_watchdog_jobs(orch: &Orchestrator) -> usize {
         if has_pending_resume_trigger(db.clone(), &job_id).unwrap_or(true) {
             continue;
         }
-        let reservation = reserve_recovery_successor(db.clone(), &identity, &job_id, now);
+        let outage = terminal_reason == crate::runs::outage::RUNNER_OUTAGE_RECOVERY;
+        let reservation = if outage {
+            SuccessorReservation::Reserved
+        } else {
+            reserve_recovery_successor(db.clone(), &identity, &job_id, now)
+        };
         if reservation != SuccessorReservation::Reserved {
             let (reason, details) = match reservation {
                 SuccessorReservation::BudgetExhausted => (
@@ -1197,7 +1259,11 @@ pub(crate) fn sweep_stranded_watchdog_jobs(orch: &Orchestrator) -> usize {
                         db.clone(),
                         &identity,
                         WatchdogLifecycleKind::SuccessorStarted,
-                        Some("stranded_watchdog_recovery"),
+                        Some(if outage {
+                            crate::runs::outage::RUNNER_OUTAGE_RECOVERY
+                        } else {
+                            "stranded_watchdog_recovery"
+                        }),
                         Some(serde_json::json!({
                             "source": "periodic_sweep",
                             "successor_run_id": run.id
@@ -1212,7 +1278,11 @@ pub(crate) fn sweep_stranded_watchdog_jobs(orch: &Orchestrator) -> usize {
                     db.clone(),
                     &identity,
                     WatchdogLifecycleKind::SuccessorFailed,
-                    Some("stranded_watchdog_successor_failed"),
+                    Some(if outage {
+                        crate::runs::outage::RUNNER_OUTAGE_RECOVERY
+                    } else {
+                        "stranded_watchdog_successor_failed"
+                    }),
                     Some(serde_json::json!({ "error": error, "source": "periodic_sweep" })),
                     now,
                 );
