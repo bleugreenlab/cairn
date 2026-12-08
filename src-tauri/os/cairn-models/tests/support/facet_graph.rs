@@ -86,25 +86,8 @@ pub struct Graph {
     edges: HashMap<String, Vec<(String, bool)>>,
 }
 
-fn metadata(workspace_manifest: &Path) -> Result<Value, String> {
-    let output = std::process::Command::new(env!("CARGO"))
-        .args([
-            "metadata",
-            "--offline",
-            "--locked",
-            "--all-features",
-            "--format-version",
-            "1",
-            "--manifest-path",
-        ])
-        .arg(workspace_manifest)
-        .output()
-        .map_err(|err| format!("run cargo metadata: {err}"))?;
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
-    }
-    serde_json::from_slice(&output.stdout).map_err(|err| err.to_string())
-}
+#[path = "workspace_metadata.rs"]
+mod workspace_metadata;
 
 impl Graph {
     /// Load the resolved graph of the workspace that builds `manifest_dir`.
@@ -125,7 +108,7 @@ impl Graph {
             if !is_workspace {
                 continue;
             }
-            match metadata(&candidate) {
+            match workspace_metadata::metadata(&candidate) {
                 Ok(graph) => {
                     let graph = Graph::from_metadata(&graph);
                     if graph
@@ -137,7 +120,7 @@ impl Graph {
                     }
                     failures.push(format!("{}: not a member", candidate.display()));
                 }
-                Err(err) => failures.push(format!("{}: {err}", candidate.display())),
+                Err(err) => panic!("{err}\nmanifest: {}", candidate.display()),
             }
         }
         panic!(

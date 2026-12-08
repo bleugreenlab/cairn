@@ -1,28 +1,17 @@
 //! A workflow engine must build and test without importing its application host.
+#[path = "../../cairn-models/tests/support/workspace_metadata.rs"]
+mod workspace_metadata;
+
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
 #[test]
 fn workflow_runtime_and_tests_do_not_depend_on_application_hosts() {
-    let output = std::process::Command::new(env!("CARGO"))
-        .args([
-            "metadata",
-            "--offline",
-            "--locked",
-            "--all-features",
-            "--format-version",
-            "1",
-            "--manifest-path",
-        ])
-        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.toml"))
-        .output()
-        .expect("run cargo metadata");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let graph: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let graph = workspace_metadata::metadata(std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../Cargo.toml"
+    )))
+    .unwrap_or_else(|err| panic!("{err}"));
     let packages: HashMap<&str, &str> = graph["packages"]
         .as_array()
         .unwrap()

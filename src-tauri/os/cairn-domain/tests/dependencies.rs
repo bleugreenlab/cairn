@@ -1,28 +1,17 @@
 //! Domain models and their tests must build without storage or the application runtime.
+#[path = "../../cairn-models/tests/support/workspace_metadata.rs"]
+mod workspace_metadata;
+
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
 #[test]
 fn models_and_test_graph_do_not_depend_on_storage_or_runtime() {
-    let output = std::process::Command::new(env!("CARGO"))
-        .args([
-            "metadata",
-            "--offline",
-            "--locked",
-            "--all-features",
-            "--format-version",
-            "1",
-            "--manifest-path",
-        ])
-        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.toml"))
-        .output()
-        .expect("run cargo metadata");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let graph: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let graph = workspace_metadata::metadata(std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../Cargo.toml"
+    )))
+    .unwrap_or_else(|err| panic!("{err}"));
     let packages: HashMap<&str, &str> = graph["packages"]
         .as_array()
         .unwrap()
