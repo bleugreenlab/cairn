@@ -18,6 +18,8 @@ use serde_json::Value;
 
 use cairn_db::models::Event;
 
+use crate::tool_failure::ToolFailure;
+
 /// Analytics-owned wire projection kept structurally identical to the stored
 /// transcript event so extraction preserves the existing deserialization boundary.
 #[allow(dead_code)]
@@ -66,9 +68,21 @@ pub struct ToolInvocation {
     pub(crate) target_path: Option<String>,
     pub(crate) is_error: bool,
     pub(crate) result_ts: Option<i64>,
+    /// What the failure said; present exactly when `is_error`.
+    pub(crate) failure: Option<ToolFailure>,
 }
 
 impl ToolInvocation {
+    pub(crate) fn error_excerpt(&self) -> Option<&str> {
+        self.failure
+            .as_ref()
+            .map(|failure| failure.excerpt.as_str())
+    }
+
+    pub(crate) fn error_shape(&self) -> Option<&str> {
+        self.failure.as_ref().map(|failure| failure.shape.as_str())
+    }
+
     /// Stable upsert key: one row per (event, tool use).
     pub(crate) fn id(&self) -> String {
         format!("{}:{}", self.event_id, self.tool_use_id)
@@ -79,18 +93,18 @@ impl ToolInvocation {
 ///
 /// Two passes, composed from the per-event primitives so the run-level backfill
 /// and the per-event live maintenance share one extraction/classification path:
-/// first [`tool_result_error`] over every `tool_result` event builds the
-/// tool-use-id -> (is_error, result timestamp) map, then
+/// first [`tool_result_link`] over every `tool_result` event builds the
+/// tool-use-id -> (result link, result timestamp) map, then
 /// [`extract_event_invocations`] over every assistant event yields the rows
 /// (result fields linked from the map).
 pub(crate) fn extract_run_invocations(events: &[Event]) -> Vec<ToolInvocation> {
-    let mut results: HashMap<String, (bool, i64)> = HashMap::new();
+    let mut results: HashMap<String, (ToolResultLink, i64)> = HashMap::new();
     for event in events {
         if event.event_type != "tool_result" {
             continue;
         }
-        if let Some((id, is_error)) = tool_result_error(&event.data) {
-            results.insert(id, (is_error, event.created_at));
+        if let Some(link) = tool_result_link(&event.data) {
+            results.insert(link.tool_use_id.clone(), (link, event.created_at));
         }
     }
 
@@ -102,9 +116,10 @@ pub(crate) fn extract_run_invocations(events: &[Event]) -> Vec<ToolInvocation> {
         for mut row in
             extract_event_invocations(&event.id, &event.run_id, event.created_at, &event.data)
         {
-            if let Some((is_error, result_ts)) = results.get(&row.tool_use_id).copied() {
-                row.is_error = is_error;
-                row.result_ts = Some(result_ts);
+            if let Some((link, result_ts)) = results.get(&row.tool_use_id) {
+                row.is_error = link.is_error;
+                row.failure = link.failure.clone();
+                row.result_ts = Some(*result_ts);
             }
             out.push(row);
         }
@@ -146,18 +161,36 @@ pub(crate) fn extract_event_invocations(
             target_path: path,
             is_error: false,
             result_ts: None,
+            failure: None,
         });
     }
     out
 }
 
-/// The `(tool_use_id, is_error)` a SINGLE `tool_result` event links, or `None`
-/// when its data carries no tool-use id. Used both by the run-level error map
-/// and by the per-event Tier B maintenance (which updates the matching row).
-pub(crate) fn tool_result_error(data: &str) -> Option<(String, bool)> {
+/// What a SINGLE `tool_result` event says about the tool use it answers.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ToolResultLink {
+    pub(crate) tool_use_id: String,
+    pub(crate) is_error: bool,
+    /// Present exactly when `is_error`, read from the result's text (the
+    /// transcript stores a result's text parts already joined).
+    pub(crate) failure: Option<ToolFailure>,
+}
+
+/// The [`ToolResultLink`] a SINGLE `tool_result` event carries, or `None` when
+/// its data carries no tool-use id. Used both by the run-level result map and
+/// by the per-event Tier B maintenance (which updates the matching row).
+pub(crate) fn tool_result_link(data: &str) -> Option<ToolResultLink> {
     let parsed = serde_json::from_str::<TranscriptEvent>(data).ok()?;
-    let id = parsed.tool_use_id?;
-    Some((id, parsed.is_error))
+    let tool_use_id = parsed.tool_use_id?;
+    let failure = parsed
+        .is_error
+        .then(|| ToolFailure::of(parsed.tool_result.as_deref().unwrap_or_default()));
+    Some(ToolResultLink {
+        tool_use_id,
+        is_error: parsed.is_error,
+        failure,
+    })
 }
 
 /// Strip an MCP prefix (`mcp__cairn__read` -> `read`) and lowercase.

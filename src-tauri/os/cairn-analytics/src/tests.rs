@@ -113,7 +113,14 @@ async fn tool_result_update_seeks_its_buckets() {
     let ops = db
         .query_all(
             format!("EXPLAIN {}", queries::TOOL_RESULT_UPDATE_SQL),
-            params!["run-claude", "plan-tu", 1i64, 90010i64],
+            params![
+                "run-claude",
+                "plan-tu",
+                1i64,
+                90010i64,
+                "refused",
+                "refused"
+            ],
             |row| Ok((row.text(1)?, row.text(7)?)),
         )
         .await
@@ -152,7 +159,14 @@ async fn tool_result_update_rebuilds_a_lone_bucket() {
     .unwrap();
     db.execute(
         queries::TOOL_RESULT_UPDATE_SQL,
-        params!["run-claude", "lone-tu", 1i64, 90007i64],
+        params![
+            "run-claude",
+            "lone-tu",
+            1i64,
+            90007i64,
+            "refused",
+            "refused"
+        ],
     )
     .await
     .unwrap();
@@ -449,6 +463,180 @@ async fn live_tool_maintenance_sets_result_timestamp() {
         .await
         .unwrap();
     assert_eq!(row, (1, Some(92009)));
+}
+
+/// A `tool_result` event's data as the transcript stores it.
+fn tool_result_data(tool_use_id: &str, text: &str, is_error: bool) -> String {
+    serde_json::json!({
+        "eventType": "tool_result",
+        "toolUseId": tool_use_id,
+        "toolResult": text,
+        "isError": is_error,
+    })
+    .to_string()
+}
+
+async fn error_text(db: &LocalDb, tool_use_id: &str) -> (Option<String>, Option<String>) {
+    db.query_one(
+        "SELECT error_excerpt, error_shape FROM tool_invocations WHERE tool_use_id = ?1",
+        params![tool_use_id],
+        |row| Ok((row.opt_text(0)?, row.opt_text(1)?)),
+    )
+    .await
+    .unwrap()
+}
+
+const JOURNAL_REFUSAL: &str = r#"`journal.refs` holds a JSON array; got the plain string "cairn://p/a/1 cairn://p/a/2", which is not JSON; send `refs: ["…", "…"]`"#;
+const JOURNAL_SHAPE: &str = r#"`journal.refs` holds a JSON array; got the plain string "…", which is not JSON; send `refs: ["…", "…"]`"#;
+
+/// A failed call records its failure's own message and shape, the same for a
+/// refusal sent alone as for one item of a partly applied batch; a call that
+/// succeeded records neither.
+#[tokio::test]
+async fn live_tool_maintenance_records_what_a_failure_said() {
+    let db = fixture_db().await;
+    let other_refusal = r#"`journal.refs` holds a JSON array; got the plain string "cairn://p/cairn/8576, cairn://p/cairn/check-observations/291319"…, which is not JSON; send `refs: ["…", "…"]`"#;
+    let report = serde_json::json!({
+        "applied": [{ "index": 0, "target": "cairn://p/rs/1/messages", "mode": "append", "kind": "resource", "summary": "Sent" }],
+        "failures": [{ "index": 1, "target": "cairn://p/rs/ironman/db/journal", "mode": "append", "kind": "resource", "error": other_refusal }],
+        "partial_success": true
+    });
+    let batch = format!(
+        "1 of 2 changes failed: [1] cairn://p/rs/ironman/db/journal append: {other_refusal}\n\n{report}"
+    );
+    let alone = format!(
+        "1 of 1 changes failed: [0] cairn://p/rs/ironman/db/journal append: {JOURNAL_REFUSAL}"
+    );
+    let results = [
+        ("ok-tu", "applied".to_string(), false),
+        ("alone-tu", alone, true),
+        ("batch-tu", batch, true),
+    ];
+    db.write(move |conn| {
+        let results = results.clone();
+        Box::pin(async move {
+            let uses: Vec<_> = results
+                .iter()
+                .map(|(id, _, _)| {
+                    serde_json::json!({
+                        "id": id,
+                        "name": "mcp__cairn__write",
+                        "input": { "changes": [{ "target": "cairn://p/rs/ironman/db/journal", "mode": "append" }] }
+                    })
+                })
+                .collect();
+            let assistant = serde_json::json!({ "eventType": "assistant", "isError": false, "toolUses": uses });
+            queries::maintain_rollups_on_insert(
+                conn,
+                "fail-a",
+                "run-claude",
+                94000,
+                "assistant",
+                &assistant.to_string(),
+                None,
+            )
+            .await?;
+            for (at, (id, text, is_error)) in results.iter().enumerate() {
+                queries::maintain_rollups_on_insert(
+                    conn,
+                    &format!("fail-r{at}"),
+                    "run-claude",
+                    94001,
+                    "tool_result",
+                    &tool_result_data(id, text, *is_error),
+                    None,
+                )
+                .await?;
+            }
+            Ok(())
+        })
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(error_text(&db, "ok-tu").await, (None, None));
+    assert_eq!(
+        error_text(&db, "alone-tu").await,
+        (
+            Some(JOURNAL_REFUSAL.to_string()),
+            Some(JOURNAL_SHAPE.to_string())
+        )
+    );
+    assert_eq!(
+        error_text(&db, "batch-tu").await,
+        (
+            Some(other_refusal.to_string()),
+            Some(JOURNAL_SHAPE.to_string())
+        )
+    );
+}
+
+/// Failed calls indexed before the columns existed get their text from the
+/// one-time startup pass, which reaches back 30 days.
+#[tokio::test]
+async fn startup_records_the_text_of_recent_failures_indexed_without_it() {
+    let db = fixture_db().await;
+    let now = chrono::Utc::now().timestamp();
+    let recent = now - 86_400;
+    let stale = now - 40 * 86_400;
+    for (run, at) in [("run-recent-failure", recent), ("run-stale-failure", stale)] {
+        let tool_use = format!("{run}-tu");
+        let assistant = serde_json::json!({
+            "eventType": "assistant",
+            "isError": false,
+            "toolUses": [{ "id": tool_use, "name": "write", "input": { "changes": [{ "target": "cairn://p/a/db/journal" }] } }]
+        })
+        .to_string();
+        db.execute_script(&format!(
+            "INSERT INTO runs(id, project_id, job_id, status, session_id, created_at, updated_at)
+              VALUES ('{run}', 'proj', 'job-claude', 'exited', 'sess-claude', 1, 1);
+             INSERT INTO tool_invocations(id, event_id, tool_use_id, run_id, ts, verb, tool_name,
+                 target_scheme, target_kind, target_path, is_error, result_ts)
+              VALUES ('{run}-a:{tool_use}', '{run}-a', '{tool_use}', '{run}', {at},
+                 'write', 'write', 'cairn', 'db', 'cairn://p/a/db/journal', 1, {at});"
+        ))
+        .await
+        .unwrap();
+        for (seq, (id, kind, data)) in [
+            (format!("{run}-a"), "assistant", assistant),
+            (
+                format!("{run}-r"),
+                "tool_result",
+                tool_result_data(&tool_use, JOURNAL_REFUSAL, true),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            db.execute(
+                "INSERT INTO events(id, run_id, session_id, sequence, timestamp, event_type, data,
+                     parent_tool_use_id, created_at)
+                 VALUES (?1, ?2, 'sess-claude', ?3, ?3, ?4, ?5, NULL, ?6)",
+                params![id, run, seq as i64, kind, data, at],
+            )
+            .await
+            .unwrap();
+        }
+    }
+    db.execute_script(
+        "UPDATE analytics_rollup_backfill_state
+          SET backfilled_at = 1, tool_results_backfilled_at = 1,
+              tool_error_text_backfilled_at = NULL
+          WHERE id = 1;",
+    )
+    .await
+    .unwrap();
+
+    run_historical_backfill(&db).await.unwrap();
+
+    assert_eq!(
+        error_text(&db, "run-recent-failure-tu").await,
+        (
+            Some(JOURNAL_REFUSAL.to_string()),
+            Some(JOURNAL_SHAPE.to_string())
+        )
+    );
+    assert_eq!(error_text(&db, "run-stale-failure-tu").await, (None, None));
 }
 
 #[tokio::test]

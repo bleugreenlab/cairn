@@ -20,6 +20,7 @@ mod tools;
 pub mod pricing;
 pub mod queries;
 pub mod tool_extract;
+mod tool_failure;
 pub mod types;
 
 #[cfg(test)]
