@@ -66,6 +66,7 @@ impl WorkflowHost for Host {
     fn claimed_launch_job_ids(&self) -> HashSet<String> {
         HashSet::new()
     }
+    fn action_run_stopped(&self, _: &str) {}
     fn resolve_coordinate(&self, _: &Path, _: &str) -> Result<String, String> {
         Ok(self.head.lock().unwrap().clone())
     }

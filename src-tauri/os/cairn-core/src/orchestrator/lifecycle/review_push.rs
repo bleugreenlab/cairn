@@ -511,8 +511,8 @@ pub(crate) fn spawn_checks_settled_edge(orch: &Orchestrator, job_id: &str) {
 /// The shared review-readiness evaluator (CAIRN-2483). A review fires when
 /// **(reviewable output exists) AND (issue quiescent)**, at the moment the last
 /// of those becomes true. Multiple trigger edges (turn-end checks completion, the
-/// job-terminal recompute hook, and the PR-open edge) may evaluate at different
-/// moments; the per-watcher fingerprint dedupe inside [`create_review_push_rows`]
+/// job-terminal recompute hook, an action run stopping, and the PR-open edge)
+/// may evaluate at different moments; the per-watcher fingerprint dedupe inside [`create_review_push_rows`]
 /// guarantees at most one wake per reviewed state.
 ///
 /// Detached turn-end checks are feedback for the producing child, not semantic
@@ -1411,10 +1411,12 @@ pub(super) fn rearm_candidate_jobs_sql() -> String {
 /// This edge now defers to [`evaluate_review_readiness`], which carries the full
 /// issue-quiescence gate. `source_branch` is retained for the
 /// caller's signature and logging; the evaluator resolves the producing job from
-/// the issue itself. At PR-open time the review agent or the checks suite is
-/// usually still live, so this edge typically defers and a later settled edge
-/// (the job-terminal recompute hook or checks completion) fires the wake; it
-/// covers the case where the MR row lands only after everything else has settled.
+/// the issue itself. From a `pr` node this edge runs inside the action, whose own
+/// run is still `running`, so it always defers there; the wake comes from that
+/// run reaching its open-PR gate (`execution::actions::action_run_stopped`), or
+/// from a later job edge when other work is still live. It fires on its own for
+/// a legacy `create_pr` action, or when the MR row lands after everything else
+/// has settled.
 pub async fn create_review_push_for_pr_open(
     orch: &Orchestrator,
     issue_id: &str,

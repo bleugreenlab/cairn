@@ -1937,6 +1937,99 @@ async fn transient_action_run_defers_then_blocked_fires() {
     assert_eq!(pending(&orch, "j-watch").await.len(), 1);
 }
 
+fn pr_node() -> crate::models::RecipeNode {
+    crate::models::RecipeNode {
+        id: "pr".into(),
+        name: "pr".into(),
+        node_type: crate::models::RecipeNodeType::Pr,
+        position: crate::models::NodePosition { x: 0.0, y: 0.0 },
+        parent_id: None,
+        trigger_config: None,
+        agent_config: None,
+        action_config: None,
+        checkpoint_config: None,
+        artifact_config: None,
+        condition_config: None,
+        decision_config: None,
+        context_config: None,
+    }
+}
+
+/// A build-recipe child whose builder has handed off: create-pr written, the
+/// PR open, and the `pr` action run still `running` (pushing, opening).
+async fn seed_pr_action_running() -> Orchestrator {
+    let db = test_db().await;
+    seed(&db, "initial").await;
+    insert_artifact(&db, "create-pr", 1).await;
+    insert_open_pr(&db).await;
+    db.execute_script(
+        "INSERT INTO action_runs(id, execution_id, recipe_node_id, action_config_id, issue_id, project_id, parent_job_id, status, created_at)
+         VALUES('ar-pr','e-rev','pr','builtin:pr','i-rev','p-rev','j-prod','running',1);",
+    )
+    .await
+    .unwrap();
+    test_orchestrator(db)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pr_action_reaching_its_gate_after_the_turn_end_wave_wakes_the_reviewer() {
+    // rs/2263: the builder obtained its verdicts on the head before handing
+    // off, so the turn-end wave settled from recorded verdicts while the pr
+    // action was still opening the PR. Every edge so far saw an unsettled
+    // issue; the run reaching its open-PR gate is the last fact to settle.
+    let orch = seed_pr_action_running().await;
+    run_review_push(&orch).await; // the turn-end wave completing
+    run_pr_open(&orch).await; // the PR-open edge, inside the still-running action
+    assert!(pending(&orch, "j-watch").await.is_empty());
+
+    crate::execution::actions::complete_action_run(
+        &orch,
+        "ar-pr",
+        &pr_node(),
+        Some(serde_json::json!({"pr_url": "https://github.com/o/r/pull/7"})),
+    )
+    .await
+    .unwrap();
+
+    let watcher = pending(&orch, "j-watch").await;
+    assert_eq!(watcher.len(), 1, "the gate is a readiness edge");
+    assert_eq!(watcher[0].key, REVIEW_KEY);
+    assert_eq!(watcher[0].wake, Wake::Wake);
+    assert!(pending(&orch, "j-prod").await.is_empty());
+
+    // A later edge over the same reviewed state adds nothing.
+    run_review_push(&orch).await;
+    assert_eq!(pending(&orch, "j-watch").await.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_action_run_with_reviewable_output_wakes_the_reviewer() {
+    // A run that fails after the PR opened leaves the PR for the reviewer to
+    // judge; failing is as much an end of running as reaching the gate.
+    let orch = seed_pr_action_running().await;
+    run_review_push(&orch).await;
+    assert!(pending(&orch, "j-watch").await.is_empty());
+
+    let runtime = crate::workflow_host::runtime(&orch);
+    tokio::task::spawn_blocking(move || {
+        cairn_workflow::advancement::mark_action_run_failed(&runtime, "ar-pr", "forge refused")
+    })
+    .await
+    .unwrap()
+    .unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let watcher = loop {
+        let watcher = pending(&orch, "j-watch").await;
+        if !watcher.is_empty() || std::time::Instant::now() > deadline {
+            break watcher;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    assert_eq!(watcher.len(), 1, "the failed run is a readiness edge");
+    assert_eq!(watcher[0].wake, Wake::Wake);
+}
+
 #[tokio::test]
 async fn turn_end_cancel_resolves_immediately_when_already_cancelled() {
     use crate::orchestrator::TurnEndCancel;

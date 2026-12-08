@@ -935,6 +935,7 @@ pub fn mark_action_run_failed(
     if let Some((execution_id, outcome)) = projection {
         super::recompute::publish_recompute_outcome(runtime, &execution_id, outcome)?;
     }
+    runtime.host.action_run_stopped(&log_action_run_id);
     let runtime_for_ack = runtime.clone();
     let id_for_ack = log_action_run_id.clone();
     if let Err(error) = run_advancement_db(async move {

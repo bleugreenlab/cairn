@@ -100,6 +100,10 @@ pub trait WorkflowHost: Send + Sync {
     /// execution's own status may have changed (a non-job branch finishing
     /// last completes it with no job edge). The default does nothing.
     fn execution_swept(&self, _execution_id: &str) {}
+    /// `action_run_id`'s status, now committed, left `pending`/`running`. A
+    /// transient action run holds its issue unsettled, so its stopping can be
+    /// the moment the issue becomes reviewable.
+    fn action_run_stopped(&self, action_run_id: &str);
     /// A condition evaluation row was stored, routed or blocked, and the
     /// owning issue (if any) re-projected.
     fn condition_evaluated(

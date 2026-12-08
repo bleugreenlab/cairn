@@ -113,6 +113,7 @@ pub async fn complete_action_run(
         if let Some(issue_id) = pr_action_run.issue_id.as_deref() {
             orch.wake_for_issue(issue_id).await;
         }
+        action_run_stopped(orch, action_run_id).await;
         return Ok(result);
     }
 
@@ -121,8 +122,32 @@ pub async fn complete_action_run(
 
     let change = crate::notify::action_run_db_change_for_id(&db, action_run_id, "update").await;
     let _ = orch.services.emitter.emit("db-change", change);
+    action_run_stopped(orch, action_run_id).await;
 
     Ok(result)
+}
+
+/// The review-readiness edge of an action run that has stopped running: its
+/// status, now committed, left `pending`/`running` for `blocked` (a `pr` node
+/// at its open-PR gate), `complete` or `failed`.
+///
+/// A transient action run holds its issue unsettled, so when it is the last
+/// thing to stop, no other edge evaluates the review. The PR-open edge runs
+/// inside the action while its own run is still `running`, and the turn-end
+/// check wave may already have completed: a builder that took its verdicts on
+/// the head before handing off makes that wave settle in seconds, before the
+/// PR has finished opening (rs/2263).
+pub(crate) async fn action_run_stopped(orch: &Orchestrator, action_run_id: &str) {
+    let issue_id = match get_action_run_for_orchestrator(orch, action_run_id).await {
+        Ok(action_run) => action_run.issue_id,
+        Err(error) => {
+            log::warn!("review readiness for stopped action run {action_run_id}: {error}");
+            return;
+        }
+    };
+    if let Some(issue_id) = issue_id {
+        crate::orchestrator::lifecycle::evaluate_review_readiness(orch, &issue_id).await;
+    }
 }
 
 /// Execute an action node inline during DAG advancement.
