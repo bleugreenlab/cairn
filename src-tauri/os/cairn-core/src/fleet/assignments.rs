@@ -279,13 +279,17 @@ fn describe_room_short(short: &RoomShort, need: &Need, room: &AnnouncedRoom) -> 
 }
 
 /// A room shortfall as a placement rejection, where one says it: memory
-/// available under the need's floor, or a build volume under its floor.
+/// available under the need's floor, or a build volume under its floor. A
+/// need held behind a lane running alone is no memory inequality (its floor
+/// counts the lane's charge), so it is told by the room account, which names
+/// the hold.
 fn room_short_reason(short: &RoomShort, need: &Need) -> Option<PlacementRejectionReason> {
     match short {
         RoomShort::Memory(HostPressureCondition::MemoryAvailable {
             available_bytes,
             floor_bytes,
             owed_bytes,
+            alone_beside: None,
             ..
         }) => Some(PlacementRejectionReason::InsufficientMemory {
             required_bytes: *floor_bytes,
@@ -663,6 +667,29 @@ fn hard_key(
             .unmeasured_compile
             .then(|| entry_process_capacity(machine)),
         clamped: resolved.memory_fit.ceiling().is_some(),
+    }
+}
+
+/// The admission kind `machine` will judge `request`'s offer as
+/// ([`Need::of`]). An executor older than
+/// [`PeerFeature::ResidencyBesideAlone`] judges an acquisition as it judges a
+/// command no class names, holding it behind a lane running alone, so it is
+/// figured there as that executor will decide it.
+fn judged_kind(
+    request: &CellRequest,
+    machine: &ExecutorConnectionState,
+) -> cairn_common::wire_vocabulary::CellAdmissionKind {
+    use cairn_common::executor_protocol::PeerFeature;
+    use cairn_common::wire_vocabulary::CellAdmissionKind;
+    match super::residency_routes::admission_kind(request) {
+        CellAdmissionKind::Residency
+            if !machine
+                .peer_protocol
+                .supports(PeerFeature::ResidencyBesideAlone) =>
+        {
+            CellAdmissionKind::Command
+        }
+        kind => kind,
     }
 }
 
@@ -1423,6 +1450,7 @@ impl Fleet {
             let need = Need::of(
                 reservation,
                 request.command_class,
+                judged_kind(request, machine),
                 interactive,
                 pipe_floor_work(request),
                 cairn_common::executor_protocol::needs_build_volume(&offered_repository(
@@ -2488,10 +2516,12 @@ impl Fleet {
 
     /// The requests waiting for room that may run on `executor_id`, oldest
     /// first, each with the closures of that machine's room that hold it (by
-    /// its own need; none when it waits only for room to free). A machine's
-    /// own queue counts only what it has been offered, so this is what waits
-    /// for it that nothing else there shows.
+    /// its own need) and, judged as the dispatcher's walk judges it, whatever
+    /// else keeps it off the machine now. A machine's own queue counts only
+    /// what it has been offered, so this is what waits for it that nothing
+    /// else there shows.
     pub fn parked_against(&self, executor_id: &str) -> Vec<ParkedRequest> {
+        let now = unix_time_ms();
         let placing = self.lock_placing();
         let waiting: Vec<_> = placing
             .core
@@ -2499,18 +2529,27 @@ impl Fleet {
             .into_iter()
             .map(|(id, since)| {
                 let holds = placing.core.holds_on(&id, executor_id);
-                (id, since, holds)
+                let kept = kept_off(&placing.core, &id, executor_id, now);
+                (id, since, holds, kept)
             })
             .collect();
         drop(placing);
         waiting
             .into_iter()
-            .filter_map(|(id, since, holds)| {
+            .filter_map(|(id, since, holds, kept)| {
+                let waits_for = kept.map(|kept| match kept {
+                    KeptOff::Short(short) => short,
+                    KeptOff::Behind(better) => format!(
+                        "{}, which it may run on and is kept for",
+                        self.executor_name_for_text(&better)
+                    ),
+                });
                 self.queue.with_entry(&id, |entry| ParkedRequest {
                     request_id: entry.request.request_id.clone(),
                     project_id: entry.request.project_id.clone(),
                     since_unix_ms: since,
                     holds,
+                    waits_for,
                 })
             })
             .collect()
@@ -2876,6 +2915,53 @@ pub struct ParkedRequest {
     pub project_id: String,
     pub since_unix_ms: u64,
     pub holds: Vec<cairn_common::executor_protocol::RoomClosure>,
+    /// What keeps it off the machine now, in the words of a placement
+    /// account ("needs ..." completes it): what the room is short of for its
+    /// need, the machine it is kept for, or a refusal that stands. `None`
+    /// when nothing does, which lasts no longer than the dispatch pass that
+    /// offers it.
+    pub waits_for: Option<String>,
+}
+
+/// Why a waiting entry is not offered a machine it may run on.
+enum KeptOff {
+    /// In words: what the room is short of, or what refused it there.
+    Short(String),
+    /// A better machine it is held for ([`Dispatcher::held_off_by`]).
+    Behind(String),
+}
+
+/// What keeps `entry_id` off `executor_id` at `now`, in the order the walk
+/// passes over it: away for now, refused or turned away under the figures the
+/// machine still announces, a room its need does not fit, then a better
+/// machine. `None` when the walk would offer it.
+fn kept_off(core: &Dispatcher, entry_id: &str, executor_id: &str, now: u64) -> Option<KeptOff> {
+    let candidate = core.candidates(entry_id)?.get(executor_id)?;
+    if candidate.away {
+        return Some(KeptOff::Short(
+            "the machine to return from its drain or update".into(),
+        ));
+    }
+    let (_, _, left) = core.room(executor_id)?;
+    if core.refusal_stands(entry_id, executor_id) {
+        return Some(KeptOff::Short(
+            "room the machine has not announced since it refused this request".into(),
+        ));
+    }
+    if core.turned_away_stands(entry_id, executor_id) {
+        return Some(KeptOff::Short(
+            "the runner's last look to pass (a stale link or model residents' room)".into(),
+        ));
+    }
+    if let Some(Err(short)) = core.shortfall(entry_id, executor_id, now) {
+        return Some(KeptOff::Short(describe_room_short(
+            &short,
+            &candidate.need,
+            left,
+        )));
+    }
+    core.held_off_by(entry_id, executor_id, now)
+        .map(|better| KeptOff::Behind(better.to_string()))
 }
 
 /// The closures holding `entry_id` on each machine it may run on, in the
@@ -3192,5 +3278,221 @@ mod room_short_tests {
              which nothing priced; compile-class work waits until it ends)"
         );
         assert!(!words.contains("of memory"));
+    }
+}
+
+#[cfg(test)]
+mod parked_tests {
+    use super::*;
+    use crate::fleet::dispatcher::{Candidate, Dispatcher, Waiting};
+    use crate::fleet::residency_routes::{admission_kind, pipe_floor_work};
+    use cairn_common::executor_protocol::{
+        Allowance, AloneHold, AloneReason, AloneRoom, CellCommandClass, ExecutorSelector,
+        MemoryRoom, OwnerDeathPolicy, ResidencyAcquireRequest, ResidencyFootprint, ResidencyHolder,
+        ResourceReservation,
+    };
+    use cairn_common::pipe_health::PipeFloorWork;
+    use cairn_common::wire_vocabulary::{CellAdmissionKind, CellPriority};
+
+    const GIB: u64 = 1 << 30;
+    const MIB: u64 = 1 << 20;
+    const NOW: u64 = 1_000;
+    const SLOTS: CompileSlots = CompileSlots { slots: 4, width: 8 };
+
+    /// bbs as its page read at 13:01Z: 3 of 4 compile slots and 22 of 32
+    /// units free, 11.6 GiB of memory free, and one cargoTest lane that runs
+    /// alone.
+    fn bbs() -> AnnouncedRoom {
+        AnnouncedRoom {
+            standing: Default::default(),
+            slots: SLOTS,
+            compiling: 1,
+            test_cores: 0,
+            cores: Allowance {
+                limit: 32,
+                committed: 10,
+            },
+            memory: Some(MemoryRoom {
+                available_bytes: 31 * GIB,
+                owed_bytes: 19 * GIB,
+                total_bytes: 62 * GIB,
+            }),
+            memory_budget: None,
+            disk: None,
+            disk_budget: None,
+            reclaimable_memory_bytes: 0,
+            alone: Some(AloneRoom {
+                hold: AloneHold {
+                    request_id: "slot-872".into(),
+                    reason: AloneReason::CommandSetsJobs,
+                },
+                charge_bytes: 31 * GIB,
+            }),
+            provisioning: Vec::new(),
+            holds: Vec::new(),
+            closures: Vec::new(),
+        }
+    }
+
+    /// An agent's job environment, acquired for a terminal named onto bbs.
+    fn acquisition() -> CellRequest {
+        crate::fleet::residency_placement_request_for_test(&ResidencyAcquireRequest {
+            holder: ResidencyHolder::Job {
+                job_id: "a00cc6c2".into(),
+            },
+            repository: RepositoryLocator::ManagedObjects {
+                project_id: "p".into(),
+                repository_id: "p".into(),
+                object_format: cairn_common::executor_protocol::GitObjectFormat::Sha1,
+            },
+            executor: Some(ExecutorSelector {
+                name: Some("bbs".into()),
+                ..ExecutorSelector::default()
+            }),
+            owner_ref: None,
+            selector: None,
+            initial_base_commit: "abc".into(),
+            footprint: ResidencyFootprint {
+                memory_bytes: 64 * MIB,
+                disk_growth_bytes: GIB,
+            },
+            death_policy: OwnerDeathPolicy {
+                heartbeat_timeout_ms: 30_000,
+                reclaim_grace_ms: 30_000,
+            },
+            priority: CellPriority::AgentInteractive,
+            wait_horizon_unix_ms: NOW + 600_000,
+            waiting_since_unix_ms: NOW,
+        })
+    }
+
+    fn need_of(request: &CellRequest, kind: CellAdmissionKind) -> Need {
+        Need::of(
+            &request.resource_reservation,
+            request.command_class,
+            kind,
+            true,
+            pipe_floor_work(request),
+            false,
+            None,
+            SLOTS,
+        )
+    }
+
+    fn waiting(entry_id: &str, need: Need, priority: CellPriority, sequence: u64) -> Waiting {
+        Waiting {
+            entry_id: entry_id.into(),
+            seat: Seat::Ordinary,
+            priority,
+            queued_at_unix_ms: NOW,
+            sequence,
+            horizon_unix_ms: NOW + 600_000,
+            reserve_from_unix_ms: NOW + 600_000,
+            candidates: [(
+                "bbs".to_string(),
+                Candidate {
+                    need,
+                    warm: false,
+                    preference: Default::default(),
+                    key: Default::default(),
+                    away: false,
+                },
+            )]
+            .into(),
+            may_spill: false,
+        }
+    }
+
+    fn offered(effects: &Effects) -> Vec<&str> {
+        effects
+            .assigned
+            .iter()
+            .map(|assignment| assignment.entry_id.as_str())
+            .collect()
+    }
+
+    /// bbs, 12-07 (cairn/8549): a terminal's job acquisition named onto bbs,
+    /// asking no units and 64 MiB, was never offered for its whole horizon
+    /// while other work placed there, and bbs's page said no closure held
+    /// it. It was judged an unclassified command, which waits for a lane
+    /// running alone (cairn/8490), with a floor of that lane's 31 GiB charge.
+    /// An acquisition runs no command: it is offered at once. An executor
+    /// older than the rule still holds it, and both the parked list and the
+    /// horizon's record then name the lone lane, not "nothing" or a memory
+    /// inequality.
+    #[test]
+    fn a_job_acquisition_named_onto_a_machine_is_offered_beside_a_lane_running_alone() {
+        let mut yes = |_: &str, _: &str| true;
+        let mut d = Dispatcher::default();
+        d.attach("bbs", 1);
+        d.set_room("bbs", 1, 1, bbs(), NOW, &mut yes);
+
+        let other = Need::of(
+            &ResourceReservation {
+                concurrency_units: 1,
+                memory_bytes: GIB,
+                ..ResourceReservation::default()
+            },
+            CellCommandClass::Vitest,
+            CellAdmissionKind::Command,
+            false,
+            PipeFloorWork::Process,
+            false,
+            None,
+            SLOTS,
+        );
+        let placed = d.enqueue(
+            waiting("other", other, CellPriority::ReviewCheck, 0),
+            NOW,
+            &mut yes,
+        );
+        assert_eq!(offered(&placed), ["other"], "other work keeps placing");
+
+        let request = acquisition();
+        assert_eq!(request.resource_reservation.concurrency_units, 0);
+        assert_eq!(
+            request.executor.as_ref().and_then(|s| s.name.as_deref()),
+            Some("bbs")
+        );
+
+        // As an executor older than the rule judges it: an unclassified
+        // command, held behind the lone lane.
+        let unclassified = need_of(&request, CellAdmissionKind::Command);
+        assert!(unclassified.unclassified);
+        let held = d.enqueue(
+            waiting(
+                "older",
+                unclassified.clone(),
+                CellPriority::AgentInteractive,
+                1,
+            ),
+            NOW,
+            &mut yes,
+        );
+        assert!(offered(&held).is_empty());
+        match kept_off(&d, "older", "bbs", NOW) {
+            Some(KeptOff::Short(words)) => {
+                assert!(words.starts_with("its alone hold to clear"), "{words}")
+            }
+            _ => panic!("the parked list must name what holds it"),
+        }
+        let Some(Err(short)) = d.shortfall("older", "bbs", NOW) else {
+            panic!("the lone lane holds it");
+        };
+        assert_eq!(
+            room_short_reason(&short, &unclassified),
+            None,
+            "no memory inequality is recorded for a hold"
+        );
+
+        let need = need_of(&request, admission_kind(&request));
+        assert!(!need.unclassified, "an acquisition runs no command");
+        let joined = d.enqueue(
+            waiting("acquire", need, CellPriority::AgentInteractive, 2),
+            NOW,
+            &mut yes,
+        );
+        assert_eq!(offered(&joined), ["acquire"], "offered at once");
+        assert!(d.stranded(NOW).is_empty());
     }
 }

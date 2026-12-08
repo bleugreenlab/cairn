@@ -2775,14 +2775,6 @@ impl Fleet {
         }
     }
 
-    /// What every agent batch relies on of the executor that runs it, whatever
-    /// its items ask besides. The batch's request carries it from the start, so
-    /// the home acquired for the batch, and the check that a kept home can still
-    /// run it, hold that machine to what dispatch does.
-    pub(crate) const AGENT_BATCH_PEER_FEATURES:
-        &'static [cairn_common::executor_protocol::PeerFeature] =
-        &[cairn_common::executor_protocol::PeerFeature::BoundedBatchPreparation];
-
     pub(crate) async fn submit_run_batch(
         &self,
         orch: &Orchestrator,
@@ -2888,9 +2880,6 @@ impl Fleet {
         };
         batch.node_scratch = node_scratch;
         request.required_peer_features = batch.required_peer_features();
-        request
-            .required_peer_features
-            .extend_from_slice(Self::AGENT_BATCH_PEER_FEATURES);
         // An agent's batch is the one submission whose requester reads the
         // outcome as a statement about whether its commands ran, so it is the
         // one that keeps the account of a grant without a result.

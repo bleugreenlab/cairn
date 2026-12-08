@@ -10730,7 +10730,10 @@ pub struct LearnedResourceEstimate {
 /// cancel is answered. That breaks the tool's stated contract, so the number
 /// moves. An older runner ignores the new field, and its batches get the newer
 /// executor's grant-origin timeouts.
-/// Older executors: gated by [`PeerFeature::BoundedBatchPreparation`].
+/// Older executors: raises the minimum to this version, because every attached
+/// executor runs v192 (`cairn://executors`, 12-07) and cairn/8549's version
+/// would otherwise widen the supported range past
+/// [`MAX_SUPPORTED_EXECUTOR_PROTOCOL_SPAN`].
 ///
 /// cairn/8191 does not move the number. The fence's default writable set no
 /// longer holds the host temp roots (`/tmp`, `/var/folders` and their
@@ -11038,7 +11041,20 @@ pub struct LearnedResourceEstimate {
 /// runner-side values in fields an executor already passes through without
 /// reading, and the runner learns the class from the check's own result file,
 /// so an older executor runs and reports the item exactly as before.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 195;
+///
+/// Version 196 (cairn/8549) stops holding a residency acquisition behind a
+/// lane that runs alone. [`Need::of`] now takes the offer's existing
+/// `admission_kind`, and only a command no class names is unclassified work
+/// ([`Need::unclassified`]); an acquisition runs no command, so an agent's
+/// terminal or job environment is admitted beside a compile as any shell is
+/// (tenet 1323). No frame, field or variant changes. What a runner gets wrong
+/// talking to an older executor: it offers an acquisition the older executor
+/// still declines on memory beside an alone hold, which waits as it did before
+/// until the hold clears. The number moves as a rollout trigger, as 151 and 153
+/// did: the executor's own `fits` decides the offer, so without it no attached
+/// machine would admit the acquisition.
+/// Older executors: gated by [`PeerFeature::ResidencyBesideAlone`].
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 196;
 
 /// The version `build.rs` derived from the paragraphs above
 /// [`EXECUTOR_PROTOCOL_VERSION`].
@@ -11144,9 +11160,6 @@ impl std::fmt::Display for PeerProtocol {
 /// version, the variant and its gate line are deleted together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PeerFeature {
-    /// Agent batches charge preparation to their grant schedule and can
-    /// cancel preparation. An older executor cannot uphold that bound.
-    BoundedBatchPreparation,
     /// Health-only publications reuse the session's last delivered snapshot.
     /// Older executors keep publishing full snapshots and need no placement gate.
     HealthOnlyUpdate,
@@ -11174,11 +11187,14 @@ pub enum PeerFeature {
     /// and reports the model files its machine holds outside its own Hugging
     /// Face snapshots. An older peer is never sent the roots.
     LocalWeightReuse,
+    /// A residency acquisition is not unclassified work ([`Need::of`]). An
+    /// older peer still holds one behind a lane running alone, so the runner
+    /// judges an acquisition there as that peer will.
+    ResidencyBesideAlone,
 }
 
 impl PeerFeature {
     pub const ALL: [Self; 8] = [
-        Self::BoundedBatchPreparation,
         Self::HealthOnlyUpdate,
         Self::OperatorLoginShell,
         Self::BlobPeerTransfer,
@@ -11186,6 +11202,7 @@ impl PeerFeature {
         Self::PreviewSandbox,
         Self::ResidencySupersededRefusal,
         Self::LocalWeightReuse,
+        Self::ResidencyBesideAlone,
     ];
 
     /// The ledger's version, including the number assigned to NEXT at landing.
@@ -11196,7 +11213,6 @@ impl PeerFeature {
     /// The variant's name, as a ledger gate line spells it.
     pub const fn name(self) -> &'static str {
         match self {
-            Self::BoundedBatchPreparation => "BoundedBatchPreparation",
             Self::HealthOnlyUpdate => "HealthOnlyUpdate",
             Self::OperatorLoginShell => "OperatorLoginShell",
             Self::BlobPeerTransfer => "BlobPeerTransfer",
@@ -11204,15 +11220,13 @@ impl PeerFeature {
             Self::PreviewSandbox => "PreviewSandbox",
             Self::ResidencySupersededRefusal => "ResidencySupersededRefusal",
             Self::LocalWeightReuse => "LocalWeightReuse",
+            Self::ResidencyBesideAlone => "ResidencyBesideAlone",
         }
     }
 
     /// What it is, in the words a placement wait reason uses.
     pub const fn describe(self) -> &'static str {
         match self {
-            Self::BoundedBatchPreparation => {
-                "cancellable preparation charged to an agent batch's timeout"
-            }
             Self::HealthOnlyUpdate => "health updates without resending unchanged snapshots",
             Self::OperatorLoginShell => "an operator act in the operator's login-shell environment",
             Self::BlobPeerTransfer => "weight files pulled from a LAN peer",
@@ -11222,6 +11236,7 @@ impl PeerFeature {
                 "a typed refusal for a batch whose residency was replaced before it started"
             }
             Self::LocalWeightReuse => "weight files reused from elsewhere on the machine",
+            Self::ResidencyBesideAlone => "a residency acquired beside a lane running alone",
         }
     }
 }
@@ -11333,8 +11348,8 @@ mod peer_protocol_tests {
         }
     }
 
-    /// The frames a deployed v187 executor sends, as v187's serializer writes
-    /// them (its wire shape is v184's recording with v187's number), read by
+    /// The frames a deployed v188 executor sends, as v188's serializer writes
+    /// them (its wire shape is v184's recording with v188's number), read by
     /// today's decoder. A field this build added to a frame
     /// an executor sends must default, or the oldest accepted executor stops
     /// decoding; re-recorded from the binding commit whenever the minimum rises.
@@ -11345,32 +11360,32 @@ mod peer_protocol_tests {
             document["frame"].to_string()
         }
         let hello = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v187/hello.json"
+            "../../../../fixtures/executor-protocol-peers/v188/hello.json"
         ));
         let claim = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v187/claim_report.json"
+            "../../../../fixtures/executor-protocol-peers/v188/claim_report.json"
         ));
         let result = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v187/process_batch_result.json"
+            "../../../../fixtures/executor-protocol-peers/v188/process_batch_result.json"
         ));
         let ExecutorMessage::Hello {
             protocol_version, ..
         } = decode_executor_message(&hello).unwrap()
         else {
-            panic!("a v187 Hello decodes as a Hello");
+            panic!("a v188 Hello decodes as a Hello");
         };
         assert_eq!(protocol_version, MIN_SUPPORTED_EXECUTOR_PROTOCOL);
         assert!(PeerProtocol::accept(protocol_version).is_some());
         assert!(matches!(
             decode_executor_message(&claim).unwrap(),
-            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v187"
+            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v188"
         ));
         let ExecutorMessage::Result {
             outcome: CellOutcome::Completed { output, .. },
             ..
         } = decode_executor_message(&result).unwrap()
         else {
-            panic!("a v187 batch Result decodes as a completed outcome");
+            panic!("a v188 batch Result decodes as a completed outcome");
         };
         let items: Vec<ProcessBatchItemOutcome> = serde_json::from_str(&output).unwrap();
         assert_eq!(items.len(), 1);
@@ -14671,10 +14686,12 @@ pub struct Need {
     /// work in a cell it already has, which grows nothing predictable.
     pub disk_bytes: u64,
     pub compile: bool,
-    /// No command class names the work ([`CellCommandClass::Other`]), so it
-    /// is not known to compile nothing: a script may run cargo. Beside
-    /// compile company it is held as a compile is on memory and by an alone
-    /// hold ([`fits`]).
+    /// A command no class names ([`CellCommandClass::Other`]), so it is not
+    /// known to compile nothing: a script may run cargo. Beside compile
+    /// company it is held as a compile is on memory and by an alone hold
+    /// ([`fits`]). A residency acquisition is never unclassified: it runs no
+    /// command, only makes the environment ready, so an agent's shell is not
+    /// held behind a lane running alone (tenet 1323).
     pub unclassified: bool,
     /// Someone is blocked on it (tenet 1323): it passes protected headroom
     /// holds and closures scoped to non-interactive work, and is checked
@@ -14706,9 +14723,11 @@ impl Need {
     }
 
     /// The need of work with `reservation`, on a machine with `slots`.
+    #[allow(clippy::too_many_arguments)]
     pub fn of(
         reservation: &ResourceReservation,
         class: CellCommandClass,
+        kind: CellAdmissionKind,
         interactive: bool,
         work: crate::pipe_health::PipeFloorWork,
         needs_build_volume: bool,
@@ -14731,7 +14750,7 @@ impl Need {
                 reservation.disk_growth_bytes
             },
             compile,
-            unclassified: class == CellCommandClass::Other,
+            unclassified: class == CellCommandClass::Other && kind == CellAdmissionKind::Command,
             interactive,
             work,
             needs_build_volume,
@@ -15427,6 +15446,7 @@ mod room_tests {
         Need::of(
             &reservation(memory_bytes),
             class,
+            crate::wire_vocabulary::CellAdmissionKind::Command,
             interactive,
             PipeFloorWork::Process,
             true,
@@ -15481,6 +15501,7 @@ mod room_tests {
         let need = Need::of(
             &measured,
             CellCommandClass::CargoTest,
+            crate::wire_vocabulary::CellAdmissionKind::Command,
             false,
             PipeFloorWork::Process,
             true,
@@ -15509,6 +15530,7 @@ mod room_tests {
         let at = Need::of(
             &boundary,
             CellCommandClass::CargoTest,
+            crate::wire_vocabulary::CellAdmissionKind::Command,
             false,
             PipeFloorWork::Process,
             true,
@@ -15520,6 +15542,7 @@ mod room_tests {
         let over = Need::of(
             &boundary,
             CellCommandClass::CargoTest,
+            crate::wire_vocabulary::CellAdmissionKind::Command,
             false,
             PipeFloorWork::Process,
             true,
@@ -15588,6 +15611,7 @@ mod room_tests {
         let gross = Need::of(
             &reservation,
             CellCommandClass::CargoTest,
+            crate::wire_vocabulary::CellAdmissionKind::Command,
             false,
             PipeFloorWork::Process,
             false,
@@ -15670,6 +15694,7 @@ mod room_tests {
         let compile = Need::of(
             &reservation,
             CellCommandClass::CargoTest,
+            crate::wire_vocabulary::CellAdmissionKind::Command,
             false,
             PipeFloorWork::Process,
             true,
@@ -15723,6 +15748,7 @@ mod room_tests {
         let compile = Need::of(
             &slot_sized,
             CellCommandClass::CargoTest,
+            crate::wire_vocabulary::CellAdmissionKind::Command,
             false,
             PipeFloorWork::Process,
             true,
@@ -16154,6 +16180,7 @@ mod room_tests {
         let hold = Need::of(
             &slot_sized,
             CellCommandClass::CargoTest,
+            crate::wire_vocabulary::CellAdmissionKind::Command,
             false,
             PipeFloorWork::Process,
             true,

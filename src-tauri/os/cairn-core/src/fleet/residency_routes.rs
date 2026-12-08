@@ -3723,12 +3723,17 @@ pub(crate) fn residency_queue_entry_id(holder: &ResidencyHolder) -> String {
 /// A placement request as the fresh-pipe floor classifies it. An acquisition
 /// rides placement as a request too, and is a residency, never a command.
 pub(super) fn pipe_floor_work(request: &CellRequest) -> PipeFloorWork {
-    let kind = if request.attempt_id == RESIDENCY_ACQUIRE_ATTEMPT_ID {
+    PipeFloorWork::of(request.priority, admission_kind(request))
+}
+
+/// What a placement request asks the machine to admit: an acquisition is a
+/// residency, everything else a command. Its offer carries the same kind.
+pub(super) fn admission_kind(request: &CellRequest) -> CellAdmissionKind {
+    if request.attempt_id == RESIDENCY_ACQUIRE_ATTEMPT_ID {
         CellAdmissionKind::Residency
     } else {
         CellAdmissionKind::Command
-    };
-    PipeFloorWork::of(request.priority, kind)
+    }
 }
 
 pub(super) fn acquired_residency_holder(request: &CellRequest) -> Option<ResidencyHolder> {

@@ -75,7 +75,7 @@ pub(crate) async fn parked_section(orch: &Orchestrator, executor_id: &str) -> Op
     }
     let now_ms = chrono::Utc::now().timestamp_millis();
     let mut out = format!(
-        "\n## Parked against this machine ({})\n\nRequests waiting for room here that this machine has not been offered, so its own queue does not count them. Each names the closures of this machine's room that hold it, judged by its own need as admission judges it.\n\n",
+        "\n## Parked against this machine ({})\n\nRequests waiting for room here that this machine has not been offered, so its own queue does not count them. Each names the closures of this machine's room that hold it, or else what its own need waits for here, judged as admission judges it.\n\n",
         rows.len()
     );
     for row in rows {
@@ -84,9 +84,15 @@ pub(crate) async fn parked_section(orch: &Orchestrator, executor_id: &str) -> Op
             project_id,
             since_unix_ms: since,
             holds,
+            waits_for,
         } = row;
         let held = if holds.is_empty() {
-            "no closure holds it; it waits for room to free".to_string()
+            match waits_for {
+                Some(waits_for) => format!("no closure holds it; it needs {waits_for}"),
+                None => {
+                    "nothing holds it here; it is offered at the next dispatch pass".to_string()
+                }
+            }
         } else {
             holds
                 .iter()

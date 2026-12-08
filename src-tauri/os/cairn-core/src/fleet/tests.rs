@@ -1883,7 +1883,7 @@ async fn a_result_read_off_the_replaced_link_settles_the_rebound_claim() {
 #[tokio::test]
 async fn a_result_records_the_protocol_its_work_was_placed_at_across_a_redial() {
     use cairn_common::executor_protocol::{PeerFeature, PeerProtocol};
-    let older = PeerProtocol::accept(PeerFeature::BoundedBatchPreparation.since() - 1).unwrap();
+    let older = PeerProtocol::accept(PeerFeature::HealthOnlyUpdate.since() - 1).unwrap();
     let pool = Fleet::default();
     let (_, connection) = fleet_entry("fedora", "linux", 0, &[]);
     let first = pool
@@ -2349,7 +2349,7 @@ fn a_fenced_batch_with_a_declared_check_places_on_the_oldest_accepted_executor()
     assert!(fenced.required_peer_features.is_empty());
     assert!(place(&connections, &fenced).unwrap().selected.is_some());
 
-    let gate = PeerFeature::BoundedBatchPreparation;
+    let gate = PeerFeature::OperatorLoginShell;
     let mut agent = targeted_request("linux");
     agent.required_peer_features = vec![gate];
     connections.get_mut(&id).unwrap().peer_protocol =
@@ -2740,6 +2740,7 @@ fn a_waiting_report_names_a_reserved_entry_until_its_hold_ends() {
             ..ResourceReservation::default()
         },
         CellCommandClass::Other,
+        cairn_common::wire_vocabulary::CellAdmissionKind::Command,
         false,
         cairn_common::pipe_health::PipeFloorWork::Process,
         true,
@@ -3650,6 +3651,7 @@ async fn work_with_no_measurement_of_its_own_is_charged_its_class_prior() {
     let need = Need::of(
         &resolved.reservation,
         CellCommandClass::CargoTest,
+        cairn_common::wire_vocabulary::CellAdmissionKind::Command,
         true,
         PipeFloorWork::ShortCommand,
         false,
@@ -20567,8 +20569,13 @@ fn a_batch_does_not_bind_a_drained_home_or_restore_its_released_route() {
     }
 }
 
+/// A peer feature a batch can require of its executor, which these tests hold
+/// a job's home to.
+const BATCH_GATE: cairn_common::executor_protocol::PeerFeature =
+    cairn_common::executor_protocol::PeerFeature::OperatorLoginShell;
+
 /// cairn/5423's specimen with fedora attached and undrained, but speaking the
-/// protocol just below what an agent batch relies on.
+/// protocol just below what the batch relies on ([`BATCH_GATE`]).
 fn pool_with_an_outdated_home(
     live: Option<cairn_common::executor_protocol::ResidentProcessKind>,
 ) -> (
@@ -20582,25 +20589,24 @@ fn pool_with_an_outdated_home(
         let mut connections = pool.lock_connections();
         let fedora = connections.get_mut("fedora").unwrap();
         fedora.drained = false;
-        fedora.peer_protocol =
-            PeerProtocol::accept(Fleet::AGENT_BATCH_PEER_FEATURES[0].since() - 1).unwrap();
+        fedora.peer_protocol = PeerProtocol::accept(BATCH_GATE.since() - 1).unwrap();
     }
     (pool, request, inbox)
 }
 
-fn agent_batch_terms() -> HomePrices {
+fn batch_terms() -> HomePrices {
     HomePrices {
-        required_peer_features: Fleet::AGENT_BATCH_PEER_FEATURES.to_vec(),
+        required_peer_features: vec![BATCH_GATE],
         ..Default::default()
     }
 }
 
 /// An executor update is a wait, not a reason to discard an environment: a
-/// home on an executor too old for agent batches is reattached as it is, for
-/// any acquisition, and only what the batch decides from the refusal moves
-/// the batch. A fresh home for an agent batch passes fedora over for bbs.
+/// home on an executor too old for a batch is reattached as it is, for any
+/// acquisition, and only what the batch decides from the refusal moves the
+/// batch. A fresh home held to the batch's gate passes fedora over for bbs.
 #[test]
-fn a_home_too_old_for_agent_batches_is_kept_and_a_fresh_one_goes_to_a_capable_machine() {
+fn a_home_too_old_for_a_batch_is_kept_and_a_fresh_one_goes_to_a_capable_machine() {
     let (pool, mut request, mut inbox) = pool_with_an_outdated_home(None);
     assert_eq!(
         pool.resolve_residency_acquire_route(&mut request)
@@ -20612,11 +20618,11 @@ fn a_home_too_old_for_agent_batches_is_kept_and_a_fresh_one_goes_to_a_capable_ma
     assert!(pool.take_environment_eviction(&request.holder).is_none());
     assert_eq!(pool.residency_routes.lock().unwrap().len(), 1);
 
-    let placement = agent_batch_terms().placement(&request);
+    let placement = batch_terms().placement(&request);
     let refusal = pool
         .home_protocol_refusal("fedora", &placement)
         .expect("the batch learns its home cannot run it yet");
-    let feature = Fleet::AGENT_BATCH_PEER_FEATURES[0];
+    let feature = BATCH_GATE;
     assert!(
         refusal.starts_with(&format!(
             "speaks v{}; this needs v{}",

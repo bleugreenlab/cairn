@@ -7992,10 +7992,8 @@ async fn prepare_and_run_batch(
                 scratch_sync: None,
                 home_affinity: None,
                 publication: None,
-                // Dispatch adds what the batch's items ask; this is what any
-                // agent batch asks, carried from the start so the home
-                // acquired for it is held to it too.
-                required_peer_features: crate::fleet::Fleet::AGENT_BATCH_PEER_FEATURES.to_vec(),
+                // Dispatch sets what the batch's items ask of their executor.
+                required_peer_features: Vec::new(),
             };
             // Where the scratch is warm is placement affinity: each candidate
             // is priced by how long bringing it current there would take.

@@ -1,7 +1,0 @@
-{
-  "description": "the Claim a v187 executor reports when it takes an offer. Derived from the v184 recording (serialized by cairn-common at 1e8cbe6ce0d6e3af7547e7e613be5d52e7383216) when the minimum rose to v187 (cairn/8494): neither v185 (cairn/8084), v186 (cairn/8099, a field the runner sends) nor v187 (cairn/8039: defaulted fields, new variants, and a field removed from a callback) changed these frames as an executor sends them, so only the version number and the version-named identifiers moved to v187. The current decoder must read it (cairn/8149). Re-record it from the binding commit of the new minimum whenever the minimum rises.",
-  "frame": {
-    "type": "claim",
-    "entry_id": "entry-v187"
-  }
-}

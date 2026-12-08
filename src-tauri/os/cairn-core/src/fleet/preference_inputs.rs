@@ -608,6 +608,7 @@ mod posted_hold_tests {
         let need = Need::of(
             &ResourceReservation::default(),
             CellCommandClass::Other,
+            cairn_common::wire_vocabulary::CellAdmissionKind::Command,
             false,
             cairn_common::pipe_health::PipeFloorWork::Process,
             true,

@@ -596,7 +596,6 @@ impl Dispatcher {
     /// Whether `admit`'s turning `entry_id` away from `executor_id` stands:
     /// the entry may run there, and it was turned away under the figures
     /// the machine still announces.
-    #[cfg(test)]
     pub(crate) fn turned_away_stands(&self, entry_id: &str, executor_id: &str) -> bool {
         let (Some(entry), Some(announced)) = (
             self.entries.get(entry_id),
@@ -2938,6 +2937,7 @@ mod tests {
                 ..ResourceReservation::default()
             },
             CellCommandClass::Other,
+            cairn_common::wire_vocabulary::CellAdmissionKind::Command,
             false,
             PipeFloorWork::Process,
             true,
@@ -3167,6 +3167,7 @@ mod tests {
                 ..ResourceReservation::default()
             },
             CellCommandClass::CargoTest,
+            cairn_common::wire_vocabulary::CellAdmissionKind::Command,
             false,
             PipeFloorWork::Process,
             true,
@@ -3221,6 +3222,7 @@ mod tests {
                 ..ResourceReservation::default()
             },
             CellCommandClass::CargoTest,
+            cairn_common::wire_vocabulary::CellAdmissionKind::Command,
             true,
             PipeFloorWork::Process,
             true,
