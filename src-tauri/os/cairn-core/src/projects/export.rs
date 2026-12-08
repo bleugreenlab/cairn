@@ -27,7 +27,7 @@
 //!
 //! 1. **Membership.** Before any row is fetched, every planned table's
 //!    selection runs as `SELECT rowid FROM <table> WHERE <term>`, one short
-//!    statement per term, in both databases. That fixes which rows each table
+//!    statement per term. That fixes which rows each table
 //!    will contain, all as close to one instant as the selections allow;
 //!    `tables[].selected_at_ms` records when each was taken.
 //! 2. **Pages.** Rows are then fetched in rowid order, a bounded number of
@@ -94,7 +94,7 @@ use serde_json::{json, Map, Value as Json};
 use futures_util::future::BoxFuture;
 
 use super::migrate::{
-    delete_only, owned, owner, OwnerSet, TableCopySpec, CHANNEL_KEY_ADDRESSED, COPY_ORDER,
+    owned, owner, spec, OwnerSet, TableCopySpec, CHANNEL_KEY_ADDRESSED, COPY_ORDER,
 };
 use crate::models::Event;
 use crate::storage::content_store::content_hash;
@@ -119,8 +119,11 @@ const FORMAT_VERSION: u32 = 2;
 /// Bytes buffered per table file before a blocking write is handed off.
 const WRITE_CHUNK_BYTES: usize = 8 * 1024 * 1024;
 
+/// The database every table is read from, as the manifest names it.
+const DATABASE_LABEL: &str = "private";
+
 const fn export_only(table: &'static str, predicate: &'static str) -> TableCopySpec {
-    delete_only(table, predicate)
+    spec(table, predicate)
 }
 
 /// The workspace label vocabulary is not project-owned, so the sweep never
@@ -169,17 +172,17 @@ const EXPORT_EXCLUDED: &[(&str, &str)] = &[
     ("session_skyline_cache", "derived skyline data stamped with the source database clock; rebuild from imported events and vibes"),
     ("session_skyline_watermarks", "database-local event/vibe summaries and ABA tombstones; destination inserts maintain their own summaries"),
     ("skyline_vibe_mutations", "database-local vibe mutation journal including deletion tombstones; destination vibe inserts maintain their own journal"),
-    ("requests", "install-local operator authorization/runtime evidence; must not export, delete with project, or move to team"),
-    ("request_requesters", "install-local operator authorization/runtime evidence; must not export, delete with project, or move to team"),
-    ("request_waiting", "install-local operator authorization/runtime evidence; must not export, delete with project, or move to team"),
-    ("request_cohorts", "install-local operator authorization/runtime evidence; must not export, delete with project, or move to team"),
-    ("request_cohort_members", "install-local operator authorization/runtime evidence; must not export, delete with project, or move to team"),
-    ("request_attempts", "install-local operator authorization/runtime evidence; must not export, delete with project, or move to team"),
-    ("request_attempt_members", "install-local operator authorization/runtime evidence; must not export, delete with project, or move to team"),
-    ("request_facts", "install-local operator authorization/runtime evidence; must not export, delete with project, or move to team"),
-    ("request_outbox", "install-local operator authorization/runtime evidence; must not export, delete with project, or move to team"),
-    ("request_report_receipts", "install-local operator authorization/runtime evidence; must not export, delete with project, or move to team"),
-    ("request_chains", "install-local operator authorization/runtime evidence; must not export, delete with project, or move to team"),
+    ("requests", "install-local operator authorization/runtime evidence; must not export or delete with project"),
+    ("request_requesters", "install-local operator authorization/runtime evidence; must not export or delete with project"),
+    ("request_waiting", "install-local operator authorization/runtime evidence; must not export or delete with project"),
+    ("request_cohorts", "install-local operator authorization/runtime evidence; must not export or delete with project"),
+    ("request_cohort_members", "install-local operator authorization/runtime evidence; must not export or delete with project"),
+    ("request_attempts", "install-local operator authorization/runtime evidence; must not export or delete with project"),
+    ("request_attempt_members", "install-local operator authorization/runtime evidence; must not export or delete with project"),
+    ("request_facts", "install-local operator authorization/runtime evidence; must not export or delete with project"),
+    ("request_outbox", "install-local operator authorization/runtime evidence; must not export or delete with project"),
+    ("request_report_receipts", "install-local operator authorization/runtime evidence; must not export or delete with project"),
+    ("request_chains", "install-local operator authorization/runtime evidence; must not export or delete with project"),
     (
         "ci_logs_cache",
         "its run_id is a GitHub Actions run id, not a Cairn run; a refetchable cache of CI logs",
@@ -463,11 +466,7 @@ impl EventTally {
 
 /// Describe what an export of `project_key` would write, without reading any
 /// rows or touching `destination`.
-pub async fn plan_summary(
-    _owning_db: &LocalDb,
-    project_key: &str,
-    destination: &Path,
-) -> Result<String, String> {
+pub async fn plan_summary(project_key: &str, destination: &Path) -> Result<String, String> {
     validate_destination(destination)?;
     let plan = export_plan().map_err(|error| error.to_string())?;
     Ok(format!(
@@ -526,9 +525,9 @@ fn short_read<'s, T: Send + 'static>(
     async move { read.await.map_err(err)? }
 }
 
-/// The start-of-export description of one database: its schema version and
+/// The start-of-export description of the database: its schema version and
 /// how far its `events` rowids had reached.
-async fn describe(db: &LocalDb, label: &'static str) -> Result<Json, String> {
+async fn describe(db: &LocalDb) -> Result<Json, String> {
     let described_at_ms = now_ms();
     let ((schema, events_max_rowid), _) = short_read(db, |conn| {
         Box::pin(async move {
@@ -565,7 +564,7 @@ async fn describe(db: &LocalDb, label: &'static str) -> Result<Json, String> {
     })
     .await?;
     Ok(json!({
-        "database": label,
+        "database": DATABASE_LABEL,
         "described_at_ms": described_at_ms,
         "schema": schema,
         "events_max_rowid": events_max_rowid,
@@ -717,7 +716,7 @@ fn quoted(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-/// The project's identity, read from the database that owns its row.
+/// The project's identity, read from its row.
 struct ProjectRow {
     id: String,
     key: String,
@@ -756,19 +755,15 @@ type PageHookFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// Export every row `project_key` owns into `destination`.
 ///
-/// `owning_db` is the database that holds the project row (the team replica for
-/// a team project, the private database otherwise); `private_db` is always the
-/// per-install database. Takes owned handles so the caller can run it on a
-/// detached task that outlives a dropped request.
+/// Takes an owned handle so the caller can run it on a detached task that
+/// outlives a dropped request.
 pub async fn export_project(
-    private_db: Arc<LocalDb>,
-    owning_db: Arc<LocalDb>,
+    db: Arc<LocalDb>,
     project_key: String,
     destination: PathBuf,
 ) -> Result<ExportReport, String> {
     export_project_paged(
-        private_db,
-        owning_db,
+        db,
         project_key,
         destination,
         RECONSTRUCT_BATCH_ROWS,
@@ -778,8 +773,7 @@ pub async fn export_project(
 }
 
 async fn export_project_paged(
-    private_db: Arc<LocalDb>,
-    owning_db: Arc<LocalDb>,
+    db: Arc<LocalDb>,
     project_key: String,
     destination: PathBuf,
     page_rows: usize,
@@ -793,11 +787,11 @@ async fn export_project_paged(
     std::fs::create_dir_all(&tables_dir)
         .map_err(|error| format!("cannot create {}: {error}", tables_dir.display()))?;
 
-    let (db, label): (&LocalDb, &'static str) = (private_db.as_ref(), "private");
+    let db: &LocalDb = db.as_ref();
     let project = load_project(db, &project_key).await?;
     let canonical_key = cairn_uri::canonical_project(&project.key);
 
-    let databases = vec![describe(&private_db, "private").await?];
+    let databases = vec![describe(db).await?];
 
     // Phase 1: every table's membership, before any row is fetched.
     let mut resolved = Vec::with_capacity(plan.len());
@@ -806,7 +800,7 @@ async fn export_project_paged(
         let columns = read_columns(db, planned.table).await?;
         if columns.is_empty() {
             return Err(format!(
-                "{} has no columns in the {label} database",
+                "{} has no columns in the {DATABASE_LABEL} database",
                 planned.table
             ));
         }
@@ -825,7 +819,6 @@ async fn export_project_paged(
         );
         resolved.push(ResolvedTable {
             planned,
-            label,
             columns,
             queries,
             membership,
@@ -846,7 +839,7 @@ async fn export_project_paged(
     };
     for table in &resolved {
         let name = table.planned.table;
-        let written = export_table(db, &owning_db, table, &tables_dir, &mut events, &mut paging)
+        let written = export_table(db, table, &tables_dir, &mut events, &mut paging)
             .await
             .map_err(|error| format!("exporting {name}: {error}"))?;
         if written.vanished > 0 {
@@ -870,7 +863,7 @@ async fn export_project_paged(
         tables.push(json!({
             "table": name,
             "file": format!("tables/{name}.jsonl"),
-            "database": table.label,
+            "database": DATABASE_LABEL,
             "selected": table.membership.rows.len(),
             "rows": written.rows,
             "from_history_packs": written.archived,
@@ -894,12 +887,12 @@ async fn export_project_paged(
             "key": project.key,
             "id": project.id,
             "name": project.name,
-            "lineage": "private",
+            "lineage": DATABASE_LABEL,
         },
         "instance": {
             "hostname": hostname::get().ok().map(|name| name.to_string_lossy().into_owned()),
             "cairn_version": env!("CARGO_PKG_VERSION"),
-            "private_database": private_db.path().display().to_string(),
+            "private_database": db.path().display().to_string(),
         },
         "exported_at_ms": exported_at_ms,
         "finished_at_ms": finished_ms,
@@ -959,10 +952,9 @@ fn table_predicates(
     canonical_key: &str,
 ) -> Result<Vec<(String, Vec<Value>)>, String> {
     Ok(match &planned.selection {
-        Selection::Owned(spec) => vec![(
-            spec.local_where_sql(),
-            vec![Value::Text(project_id.to_string())],
-        )],
+        Selection::Owned(spec) => {
+            vec![(spec.where_sql(), vec![Value::Text(project_id.to_string())])]
+        }
         Selection::Keyed(predicates) => vec![(
             predicates
                 .iter()
@@ -1034,7 +1026,6 @@ struct Membership {
 /// A planned table resolved against this project.
 struct ResolvedTable<'p> {
     planned: &'p PlannedTable,
-    label: &'static str,
     columns: Vec<Column>,
     queries: Vec<(String, Vec<Value>)>,
     membership: Membership,
@@ -1077,7 +1068,7 @@ fn archived_selection(
     let spec = COPY_ORDER.iter().find(|spec| spec.table == "events")?;
     Some(ArchivedSelection {
         section,
-        runs_term: spec.local_where_sql(),
+        runs_term: spec.where_sql(),
         params: vec![Value::Text(project_id.to_string())],
     })
 }
@@ -1343,7 +1334,6 @@ enum PageRow {
 /// transaction has ended, and `events` rows are reconstructed only then.
 async fn export_table(
     db: &LocalDb,
-    owning_db: &LocalDb,
     table: &ResolvedTable<'_>,
     tables_dir: &Path,
     events: &mut EventTally,
@@ -1430,7 +1420,7 @@ async fn export_table(
                 (PageRow::Event(event), Some(writer)) => {
                     writer.push(*event);
                     if writer.is_full() {
-                        written.rows += writer.drain(owning_db, &mut sink, events).await?;
+                        written.rows += writer.drain(db, &mut sink, events).await?;
                     }
                 }
                 (PageRow::Plain(mut object), _) => {
@@ -1454,7 +1444,7 @@ async fn export_table(
             }
         }
         if let Some(writer) = writer.as_mut() {
-            written.rows += writer.drain(owning_db, &mut sink, events).await?;
+            written.rows += writer.drain(db, &mut sink, events).await?;
         }
         (paging.after_page)().await;
     }
@@ -1635,7 +1625,7 @@ impl EventWriter {
 
     async fn drain(
         &mut self,
-        owning_db: &LocalDb,
+        db: &LocalDb,
         sink: &mut JsonlSink,
         tally: &mut EventTally,
     ) -> Result<u64, String> {
@@ -1645,7 +1635,7 @@ impl EventWriter {
         let batch = std::mem::take(&mut self.batch);
         self.batch_bytes = 0;
         let (objects, stored): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
-        let reconstructed = reconstruct_events_reporting(owning_db, stored.clone()).await;
+        let reconstructed = reconstruct_events_reporting(db, stored.clone()).await;
         let count = objects.len() as u64;
         for ((mut object, stored), (event, outcome)) in
             objects.into_iter().zip(stored).zip(reconstructed)
@@ -1821,7 +1811,6 @@ mod tests {
         let planned = plan.iter().find(|entry| entry.table == "events").unwrap();
         let table = ResolvedTable {
             planned,
-            label: "private",
             columns: read_columns(&db, "events").await.unwrap(),
             queries: vec![(
                 "run_id IN (SELECT id FROM runs WHERE project_id = ?1)".to_string(),
@@ -1841,7 +1830,7 @@ mod tests {
             after_page: &mut hook,
         };
         let mut tally = EventTally::default();
-        export_table(&db, &db, &table, out.path(), &mut tally, &mut paging)
+        export_table(&db, &table, out.path(), &mut tally, &mut paging)
             .await
             .unwrap();
         assert_eq!(tally.rows, 9);
@@ -1937,7 +1926,7 @@ mod tests {
         let export = |dir: &'static str| {
             let (db, destination) = (db.clone(), out.path().join(dir));
             async move {
-                let report = export_project(db.clone(), db, "proj".into(), destination.clone())
+                let report = export_project(db, "proj".into(), destination.clone())
                     .await
                     .unwrap();
                 let manifest: Json = serde_json::from_str(
@@ -2067,7 +2056,7 @@ mod tests {
         .await
         .unwrap();
         let destination = out.path().join("export");
-        let error = export_project(db.clone(), db, "proj".into(), destination.clone())
+        let error = export_project(db, "proj".into(), destination.clone())
             .await
             .expect_err("an unreadable pack fails the export");
         assert!(error.contains("history pack not-a-stored-pack"), "{error}");
@@ -2127,7 +2116,6 @@ mod tests {
         rows.sort_unstable();
         let table = ResolvedTable {
             planned,
-            label: "private",
             columns: read_columns(&db, "issues").await.unwrap(),
             queries: vec![(
                 "project_id = ?1".to_string(),
@@ -2147,7 +2135,6 @@ mod tests {
             after_page: &mut hook,
         };
         let written = export_table(
-            &db,
             &db,
             &table,
             out.path(),
@@ -2277,7 +2264,7 @@ mod tests {
 
         let out = tempfile::tempdir().unwrap();
         let destination = out.path().join("export");
-        export_project(db.clone(), db, "delete".to_string(), destination.clone())
+        export_project(db.clone(), "delete".to_string(), destination.clone())
             .await
             .unwrap();
 

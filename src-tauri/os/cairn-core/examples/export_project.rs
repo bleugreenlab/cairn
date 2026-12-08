@@ -11,9 +11,6 @@
 //! production-copy probe has passed, a cairn-sized project belongs on a clone
 //! rather than the live instance.
 //!
-//! Private projects only: a team project's rows live in its team replica, which
-//! only the running app has open and routed.
-//!
 //! Usage:
 //!   cargo run -p cairn-core --example export_project --features internal-api -- \
 //!     <path-to-cairn.db> <project-key> <absolute-destination-dir>
@@ -61,14 +58,7 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    match export_project(
-        db.clone(),
-        db,
-        project_key.clone(),
-        PathBuf::from(destination),
-    )
-    .await
-    {
+    match export_project(db, project_key.clone(), PathBuf::from(destination)).await {
         Ok(report) => println!("{}", report.summary(project_key)),
         Err(error) => {
             eprintln!("export failed: {error}");

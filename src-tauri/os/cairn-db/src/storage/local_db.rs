@@ -760,8 +760,7 @@ pub struct LocalDb {
     /// or running TRUNCATE.
     checkpoint_lock: AsyncMutex<()>,
     /// Set only on the process's live database, by
-    /// [`Self::observe_checkpoints`]. Clones, team replicas and test handles
-    /// leave it unset and never write a lifecycle line.
+    /// [`Self::observe_checkpoints`]. Clones and test handles leave it unset and never write a lifecycle line.
     checkpoint_observer: OnceLock<CheckpointObserver>,
     /// Read transactions opened over this handle's life. Lets a test assert
     /// that an operation's transaction count is a constant rather than a
@@ -993,7 +992,7 @@ impl LocalDb {
     }
 
     /// Whether any history has been evicted. Loaded at initialization, never
-    /// queried by readers. False includes storeless team replicas.
+    /// queried by readers. False for a database with no history catalog.
     pub fn has_evicted_history(&self) -> bool {
         self.history_evicted.load(Ordering::Acquire)
     }
@@ -1013,7 +1012,8 @@ impl LocalDb {
 
     /// Initialization only. A fresh database acquires its capability after
     /// migrations; an existing private database loads its eviction fact once at
-    /// open. Content-store availability cannot identify a storeless team schema.
+    /// open. The capability is read from the schema (whether `history_tier`
+    /// exists), not inferred from whether a content store is installed.
     pub(crate) async fn initialize_history_capability(&self) -> DbResult<()> {
         if self.has_history_catalog() {
             return Ok(());
@@ -2142,8 +2142,7 @@ impl LocalDb {
     }
 
     /// Size in bytes of this database's logical log (`-log`) sidecar, or zero
-    /// when it has none (an in-memory database, or a synced replica, which does
-    /// not journal through MVCC).
+    /// when it has none (an in-memory database).
     ///
     /// This is the quantity a checkpoint folds back into the main database, and
     /// therefore the one number that says whether checkpointing is keeping up.
@@ -2168,7 +2167,7 @@ impl LocalDb {
     /// its own (see [`CheckpointObserver`] for the protocol). Idempotent.
     ///
     /// Only the process's live database is observed; its owner calls this once
-    /// at open, before any pass can run. A clone or replica stays unobserved,
+    /// at open, before any pass can run. A clone or test handle stays unobserved,
     /// so its folds never read as the live database's.
     ///
     /// The heartbeat samples the shared active pass rather than any one
@@ -7010,7 +7009,7 @@ mod tests {
     /// Observation is at the shared checkpoint boundary: an ordinary
     /// `checkpoint` call from anywhere reports a start and end naming its own
     /// call site, nothing follows `stopped`, and an unobserved handle (a clone,
-    /// a replica) writes nothing.
+    /// a test handle) writes nothing.
     #[tokio::test]
     async fn every_pass_on_an_observed_database_reports_its_call_site() {
         let unobserved = test_db().await.unwrap();

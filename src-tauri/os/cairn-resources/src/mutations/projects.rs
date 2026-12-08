@@ -423,10 +423,8 @@ async fn apply_project_action(
     }
     let destination = PathBuf::from(req_str(payload, &["path"], "path")?);
     resolve_project(orch, project_key).await?;
-    let owning_db = orch.db.for_project(project_key).await;
     if dry_run {
-        return cairn_core::projects::export::plan_summary(&owning_db, project_key, &destination)
-            .await;
+        return cairn_core::projects::export::plan_summary(project_key, &destination).await;
     }
     // Detached so the export runs to its manifest even if the request that
     // started it is dropped: an export of a large project outlives a socket
@@ -435,7 +433,6 @@ async fn apply_project_action(
     let key = project_key.to_string();
     let task = cairn_common::task::spawn(cairn_core::projects::export::export_project(
         orch.db.local.clone(),
-        owning_db,
         key.clone(),
         destination,
     ));

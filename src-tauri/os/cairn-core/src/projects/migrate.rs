@@ -28,12 +28,7 @@ pub(super) struct KeyAddressedSpec {
 /// `project_key` ones by that column, but a URI column is invisible to it by
 /// construction, which is how they survived project deletion;
 /// `channel_key_manifest_lists_uri_addressed_tables_explicitly` names those.
-///
-/// Every table here is private-lineage: its rows live in the per-install
-/// database whichever database owns the project row. That is why this sweep
-/// takes the private handle explicitly instead of riding the project graph's
-/// owning-database connection, just as `DbState::remove_project_route` deletes
-/// its route from `self.local`.
+/// They are swept in the same write transaction as the project's rows.
 ///
 /// Each predicate binds `?1` to the canonical lowercase project key.
 pub(super) const CHANNEL_KEY_ADDRESSED: &[KeyAddressedSpec] = &[
@@ -73,8 +68,8 @@ pub(super) const CHANNEL_KEY_ADDRESSED: &[KeyAddressedSpec] = &[
         sweep_where_sql: "project_key = ?1",
     },
     // The operator's trust in the project's library definitions. Trust is per
-    // checkout on this install, so a deleted or moved project carries none of
-    // it along.
+    // checkout on this install, so a deleted project leaves none of it behind
+    // and an export carries none of it along.
     KeyAddressedSpec {
         table: "project_library_trust",
         sweep_where_sql: "lower(project_key) = ?1",
@@ -112,18 +107,14 @@ impl OwnerSet {
             .iter()
             .find(|spec| spec.table == self.table())
             .expect("every OwnerSet names a COPY_ORDER table");
-        format!(
-            "SELECT id FROM {} WHERE {}",
-            self.table(),
-            spec.local_where_sql()
-        )
+        format!("SELECT id FROM {} WHERE {}", self.table(), spec.where_sql())
     }
 }
 
 /// The marker an owner-addressed clause leaves for its id set.
 const IDS_MARKER: &str = "{ids}";
 
-/// One OR'd term of a private entry's sweep predicate.
+/// One OR'd term of an owned entry's sweep predicate.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct OwnerClause {
     /// The id set this term addresses rows through, or `None` for a term that
@@ -136,13 +127,12 @@ pub(super) struct OwnerClause {
 /// How an entry selects the rows a project owns.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum SweepPredicate {
-    /// Binds `?1` = the project id and may subquery any table that lives in the
-    /// same database as the entry itself.
+    /// Binds `?1` = the project id and may subquery any table.
     Direct(&'static str),
-    /// OR'd clauses, each addressed through one shared-lineage id set. Written
-    /// once and expanded two ways — to subqueries when both lineages share a
-    /// database, to bound id lists when they do not — so the two paths cannot
-    /// drift apart.
+    /// OR'd clauses, each addressed through one [`OwnerSet`] and expanded to a
+    /// subquery over that set's own `COPY_ORDER` predicate, so an entry
+    /// reached through `threads`, `jobs`, `runs`, `sessions`, `prompts` or
+    /// `permission_requests` cannot disagree with the sweep of that table.
     Owned(&'static [OwnerClause]),
 }
 
@@ -176,22 +166,21 @@ macro_rules! project_runs {
 
 const PROJECT_EVENTS_WHERE: &str = concat!("run_id IN (", project_runs!(), ")");
 
-// One ownership manifest serves move-to-team, project deletion, and project
-// export (`super::export`, which reads each entry's sweep predicate as the
-// answer to "which of this table's rows does the project own"). Entries are
-// parent-before-child so copy can walk forward and deletion can walk in
-// reverse. Private-only tables have no copy predicate; mixed-scope tables may
-// copy a narrower replicated subset while sweeping every locally owned row.
+// One ownership manifest serves project deletion and project export
+// (`super::export`, which reads each entry's sweep predicate as the answer to
+// "which of this table's rows does the project own"). Entries are
+// parent-before-child so export can walk forward and deletion can walk in
+// reverse. Whether an entry is exported is decided by the export's own
+// `EXPORT_EXCLUDED` list, not here.
 pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     spec("projects", "id = ?1"),
-    delete_only("labels", "1 = 0"),
-    // Runner-local even when executions move to team storage.
-    delete_only("run_queue", "project_id = ?1"),
-    delete_only("queue_position_locks", "project_id = ?1"),
-    delete_only("queue_placement_jobs", "project_id = ?1"),
-    delete_only("queue_overrides", "project_id = ?1"),
-    delete_only("queue_comparisons", "project_id = ?1"),
-    delete_only("queue_placements", "project_id = ?1"),
+    spec("labels", "1 = 0"),
+    spec("run_queue", "project_id = ?1"),
+    spec("queue_position_locks", "project_id = ?1"),
+    spec("queue_placement_jobs", "project_id = ?1"),
+    spec("queue_overrides", "project_id = ?1"),
+    spec("queue_comparisons", "project_id = ?1"),
+    spec("queue_placements", "project_id = ?1"),
     spec("action_configs", "project_id = ?1"),
     spec("skill_configs", "project_id = ?1"),
     spec("threads", "project_id = ?1"),
@@ -213,10 +202,9 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     spec("main_incidents", "project_id = ?1"),
     spec("main_incident_evidence", "project_id = ?1"),
     spec("image_refs", "project_id = ?1"),
-    delete_only("attachments", "project_id = ?1 OR thread_id IN (SELECT id FROM threads WHERE project_id = ?1)"),
-    split_scope(
+    spec("attachments", "project_id = ?1 OR thread_id IN (SELECT id FROM threads WHERE project_id = ?1)"),
+    spec(
         "comments",
-        "issue_id IN (SELECT id FROM issues WHERE project_id = ?1)",
         "issue_id IN (SELECT id FROM issues WHERE project_id = ?1) OR thread_id IN (SELECT id FROM threads WHERE project_id = ?1)",
     ),
     spec("doc_references", "issue_id IN (SELECT id FROM issues WHERE project_id = ?1)"),
@@ -251,7 +239,7 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     // entry with its issue, a calls entry with its turn.
     spec("resolution_cleanups", concat!("(kind = 'issue' AND subject_id IN (SELECT id FROM issues WHERE project_id = ?1)) OR (kind = 'calls' AND subject_id IN (SELECT id FROM turns WHERE run_id IN (", project_runs!(), ") OR job_id IN (SELECT id FROM jobs WHERE ", project_jobs_where!(), ")))")),
     spec("provider_limit_holds", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1) OR execution_id IN (SELECT id FROM executions WHERE project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1))) OR run_id IN (SELECT id FROM runs WHERE project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1))"),
-    // Swept through the counted seams in `sweep_shared_half`, which keep the
+    // Swept through the counted seams in `sweep_project_rows`, which keep the
     // skyline watermarks exact in the transaction that removes the rows.
     spec("events", PROJECT_EVENTS_WHERE),
     spec("prompts", concat!("run_id IN (", project_runs!(), ") OR job_id IN (SELECT id FROM jobs WHERE ", project_jobs_where!(), ")")),
@@ -259,7 +247,7 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     // Messages to the operator before their delivery rows, which this sweep
     // reaches in reverse: a row of kind `operator` belongs to the project its
     // message does, whichever job sent it.
-    delete_only("operator_messages", "project_id = ?1"),
+    spec("operator_messages", "project_id = ?1"),
     owned("channel_outbound", &[owner(OwnerSet::Jobs, "job_id IN {ids}"), direct("binding_ref IN (SELECT 'operator:' || id FROM operator_messages WHERE project_id = ?1)")]),
     // Terminal ask rows whose prompt has already been pruned are intentionally
     // unreachable here. They are inert; live ask rows retain either their
@@ -278,19 +266,19 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     spec("message_streams", "run_id IN (SELECT id FROM runs WHERE project_id = ?1)"),
     spec("message_stream_chunks", "stream_id IN (SELECT id FROM message_streams WHERE run_id IN (SELECT id FROM runs WHERE project_id = ?1))"),
     spec("sessions", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1) OR chat_id IN (SELECT id FROM runs WHERE project_id = ?1)"),
-    delete_only("run_batch_adopted_outcomes", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
-    delete_only("run_batch_detached", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
-    delete_only("agent_waits", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1) OR run_id IN (SELECT id FROM runs WHERE project_id = ?1) OR session_id IN (SELECT id FROM sessions WHERE job_id IN (SELECT id FROM jobs WHERE project_id = ?1))"),
-    // Cache revisions belong to the source database clock. Destination event
-    // and vibe inserts build fresh summaries; never copy the cache or the
-    // FK-free watermark/journal tables. Source tombstones must survive sweeps
-    // so a later reuse of a session id cannot match an earlier watermark.
-    delete_only("session_skyline_cache", "session_id IN (SELECT id FROM sessions WHERE job_id IN (SELECT id FROM jobs WHERE project_id = ?1) OR chat_id IN (SELECT id FROM runs WHERE project_id = ?1))"),
+    spec("run_batch_adopted_outcomes", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
+    spec("run_batch_detached", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
+    spec("agent_waits", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1) OR run_id IN (SELECT id FROM runs WHERE project_id = ?1) OR session_id IN (SELECT id FROM sessions WHERE job_id IN (SELECT id FROM jobs WHERE project_id = ?1))"),
+    // Cache revisions belong to this database's clock, so the cache is swept
+    // but never exported. Its FK-free watermark and journal tables are not
+    // swept at all (`SWEEP_EXCLUDED`): their tombstones must survive so a
+    // later reuse of a session id cannot match an earlier watermark.
+    spec("session_skyline_cache", "session_id IN (SELECT id FROM sessions WHERE job_id IN (SELECT id FROM jobs WHERE project_id = ?1) OR chat_id IN (SELECT id FROM runs WHERE project_id = ?1))"),
     spec("resource_surfacings", "session_id IN (SELECT id FROM sessions WHERE job_id IN (SELECT id FROM jobs WHERE project_id = ?1))"),
     spec("execution_trigger_sources", "source_job_id IN (SELECT id FROM jobs WHERE project_id = ?1) OR triggered_execution_id IN (SELECT id FROM executions WHERE project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1))"),
     spec("merge_requests", "project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1) OR job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
-    delete_only("human_base_merge_policy_events", "project_id = ?1"),
-    delete_only("merge_attempt_events", "project_id = ?1 OR merge_request_id IN (SELECT id FROM merge_requests WHERE project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1) OR job_id IN (SELECT id FROM jobs WHERE project_id = ?1))"),
+    spec("human_base_merge_policy_events", "project_id = ?1"),
+    spec("merge_attempt_events", "project_id = ?1 OR merge_request_id IN (SELECT id FROM merge_requests WHERE project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1) OR job_id IN (SELECT id FROM jobs WHERE project_id = ?1))"),
     spec("action_runs", "project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1) OR execution_id IN (SELECT id FROM executions WHERE project_id = ?1) OR parent_job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
     spec("pr_publish_attempts", "action_run_id IN (SELECT id FROM action_runs WHERE project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1) OR execution_id IN (SELECT id FROM executions WHERE project_id = ?1) OR parent_job_id IN (SELECT id FROM jobs WHERE project_id = ?1))"),
     spec("pr_node_port_fires", "execution_id IN (SELECT id FROM executions WHERE project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1))"),
@@ -309,63 +297,62 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     // `messages`. Neither table references the other, so copying recipients
     // first is safe.
     spec("message_recipients", "recipient_job_id IN (SELECT id FROM jobs WHERE project_id = ?1) OR recipient_run_id IN (SELECT id FROM runs WHERE project_id = ?1)"),
-    split_scope(
+    spec(
         "messages",
-        "channel_id = ?1 OR channel_id IN (SELECT id FROM issues WHERE project_id = ?1) OR sender_run_id IN (SELECT id FROM runs WHERE project_id = ?1) OR id IN (SELECT message_id FROM message_recipients WHERE recipient_job_id IN (SELECT id FROM jobs WHERE project_id = ?1) OR recipient_run_id IN (SELECT id FROM runs WHERE project_id = ?1))",
         "channel_id = ?1 OR channel_id IN (SELECT id FROM issues WHERE project_id = ?1) OR channel_id IN (SELECT id FROM threads WHERE project_id = ?1) OR sender_run_id IN (SELECT id FROM runs WHERE project_id = ?1) OR id IN (SELECT message_id FROM message_recipients WHERE recipient_job_id IN (SELECT id FROM jobs WHERE project_id = ?1) OR recipient_run_id IN (SELECT id FROM runs WHERE project_id = ?1))",
     ),
     spec("queued_messages", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
     spec("search_outbox", "source_id = ?1 OR source_id IN (SELECT id FROM issues WHERE project_id = ?1) OR source_id IN (SELECT id FROM jobs WHERE project_id = ?1) OR source_id IN (SELECT id FROM runs WHERE project_id = ?1) OR source_id IN (SELECT id FROM events WHERE run_id IN (SELECT id FROM runs WHERE project_id = ?1))"),
-    delete_only("check_result_observations", "project_id = ?1"),
+    spec("check_result_observations", "project_id = ?1"),
     // Delete pending sources before observations so project removal bypasses their retention guard.
     spec("main_incident_sources", "project_id = ?1"),
-    delete_only("check_requests", "project_id = ?1"),
-    delete_only("check_test_results", "observation_id IN (SELECT id FROM check_result_observations WHERE project_id = ?1)"),
-    delete_only("check_observation_relabels", "project_id = ?1 OR observation_id IN (SELECT id FROM check_result_observations WHERE project_id = ?1)"),
-    delete_only("check_deferred_tests", "observation_id IN (SELECT id FROM check_result_observations WHERE project_id = ?1)"),
-    delete_only("check_observation_passes", "observation_id IN (SELECT id FROM check_result_observations WHERE project_id = ?1)"),
-    delete_only("check_test_roster", "project_id = ?1"),
-    delete_only("check_audit_findings", "observation_id IN (SELECT id FROM check_result_observations WHERE project_id = ?1)"),
-    delete_only("compile_facts", "project_id = ?1"),
-    delete_only("check_result_commit_aliases", "project_id = ?1 OR source_observation_id IN (SELECT id FROM check_result_observations WHERE project_id = ?1)"),
-    delete_only("check_result_cache", "project_id = ?1 OR source_observation_id IN (SELECT id FROM check_result_observations WHERE project_id = ?1)"),
-    delete_only("codemap_cache", "project_id = ?1"),
-    delete_only("jj_reconcile_intents", "project_id = ?1"),
-    delete_only("jj_reconcile_items", "intent_id IN (SELECT id FROM jj_reconcile_intents WHERE project_id = ?1)"),
-    delete_only("jj_reconcile_incoming_files", "intent_id IN (SELECT id FROM jj_reconcile_intents WHERE project_id = ?1)"),
-    delete_only("jj_reconcile_quarantines", "project_id = ?1"),
-    delete_only("branch_advance_acceptances", "project_id = ?1"),
-    delete_only("jj_branch_recoveries", "project_id = ?1"),
-    delete_only("branch_catch_up_modes", "project_id = ?1"),
-    delete_only("branch_catch_up_events", "project_id = ?1"),
-    delete_only("replay_cost_samples", "project_id = ?1"),
-    delete_only("replay_timeout_blockers", "project_id = ?1"),
-    delete_only("posts", "project_id = ?1"),
-    delete_only("camp_read_cursors", "camp_id IN (SELECT id FROM camps WHERE project_id = ?1)"),
-    delete_only("post_comments", "post_id IN (SELECT id FROM posts WHERE project_id = ?1)"),
-    delete_only("landing_allocations", "project_id = ?1"),
-    delete_only("service_log", "project_id = ?1"),
-    delete_only("service_schedules", "project_id = ?1"),
+    spec("check_requests", "project_id = ?1"),
+    spec("check_test_results", "observation_id IN (SELECT id FROM check_result_observations WHERE project_id = ?1)"),
+    spec("check_observation_relabels", "project_id = ?1 OR observation_id IN (SELECT id FROM check_result_observations WHERE project_id = ?1)"),
+    spec("check_deferred_tests", "observation_id IN (SELECT id FROM check_result_observations WHERE project_id = ?1)"),
+    spec("check_observation_passes", "observation_id IN (SELECT id FROM check_result_observations WHERE project_id = ?1)"),
+    spec("check_test_roster", "project_id = ?1"),
+    spec("check_audit_findings", "observation_id IN (SELECT id FROM check_result_observations WHERE project_id = ?1)"),
+    spec("compile_facts", "project_id = ?1"),
+    spec("check_result_commit_aliases", "project_id = ?1 OR source_observation_id IN (SELECT id FROM check_result_observations WHERE project_id = ?1)"),
+    spec("check_result_cache", "project_id = ?1 OR source_observation_id IN (SELECT id FROM check_result_observations WHERE project_id = ?1)"),
+    spec("codemap_cache", "project_id = ?1"),
+    spec("jj_reconcile_intents", "project_id = ?1"),
+    spec("jj_reconcile_items", "intent_id IN (SELECT id FROM jj_reconcile_intents WHERE project_id = ?1)"),
+    spec("jj_reconcile_incoming_files", "intent_id IN (SELECT id FROM jj_reconcile_intents WHERE project_id = ?1)"),
+    spec("jj_reconcile_quarantines", "project_id = ?1"),
+    spec("branch_advance_acceptances", "project_id = ?1"),
+    spec("jj_branch_recoveries", "project_id = ?1"),
+    spec("branch_catch_up_modes", "project_id = ?1"),
+    spec("branch_catch_up_events", "project_id = ?1"),
+    spec("replay_cost_samples", "project_id = ?1"),
+    spec("replay_timeout_blockers", "project_id = ?1"),
+    spec("posts", "project_id = ?1"),
+    spec("camp_read_cursors", "camp_id IN (SELECT id FROM camps WHERE project_id = ?1)"),
+    spec("post_comments", "post_id IN (SELECT id FROM posts WHERE project_id = ?1)"),
+    spec("landing_allocations", "project_id = ?1"),
+    spec("service_log", "project_id = ?1"),
+    spec("service_schedules", "project_id = ?1"),
     // Ledgers with no foreign key to what owns them, so no cascade reaches
     // them. They come last so the reverse walk clears them before the issues,
     // jobs, runs and sessions their predicates select through.
-    delete_only("config_disables", "project_id = ?1"),
-    delete_only("execution_queue", "project_id = ?1"),
-    delete_only("executor_preparation_refusals", "project_id = ?1"),
-    delete_only("held_publications", "project_id = ?1"),
-    delete_only("ingress_endpoints", "project_id = ?1"),
-    delete_only("ingress_events", "project_id = ?1"),
-    delete_only("project_learned_requirements", "project_id = ?1"),
-    delete_only("ref_store_maintenance", "project_id = ?1"),
-    delete_only("ref_store_samples", "project_id = ?1"),
-    delete_only("resource_notices", "project_id = ?1"),
-    delete_only("route_firings", "project_id = ?1"),
-    delete_only("execution_supersessions", "issue_id IN (SELECT id FROM issues WHERE project_id = ?1)"),
-    delete_only("job_file_activity", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
-    delete_only("job_presence", "project_id = ?1 OR job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
-    delete_only("tool_analytics_hourly", "project_id = ?1 OR run_id IN (SELECT id FROM runs WHERE project_id = ?1)"),
-    delete_only("run_activity_minutes", "run_id IN (SELECT id FROM runs WHERE project_id = ?1)"),
-    delete_only("token_forecast_labels", "issue_id IN (SELECT id FROM issues WHERE project_id = ?1)"),
+    spec("config_disables", "project_id = ?1"),
+    spec("execution_queue", "project_id = ?1"),
+    spec("executor_preparation_refusals", "project_id = ?1"),
+    spec("held_publications", "project_id = ?1"),
+    spec("ingress_endpoints", "project_id = ?1"),
+    spec("ingress_events", "project_id = ?1"),
+    spec("project_learned_requirements", "project_id = ?1"),
+    spec("ref_store_maintenance", "project_id = ?1"),
+    spec("ref_store_samples", "project_id = ?1"),
+    spec("resource_notices", "project_id = ?1"),
+    spec("route_firings", "project_id = ?1"),
+    spec("execution_supersessions", "issue_id IN (SELECT id FROM issues WHERE project_id = ?1)"),
+    spec("job_file_activity", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
+    spec("job_presence", "project_id = ?1 OR job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
+    spec("tool_analytics_hourly", "project_id = ?1 OR run_id IN (SELECT id FROM runs WHERE project_id = ?1)"),
+    spec("run_activity_minutes", "run_id IN (SELECT id FROM runs WHERE project_id = ?1)"),
+    spec("token_forecast_labels", "issue_id IN (SELECT id FROM issues WHERE project_id = ?1)"),
     owned("run_batch_requests", &[direct("project_id = ?1"), owner(OwnerSet::Jobs, "job_id IN {ids}")]),
     owned("fact_log", &[direct("project_id = ?1"), owner(OwnerSet::Jobs, "actor_job_id IN {ids}")]),
     owned("fact_log_wakes", &[direct("project_id = ?1"), owner(OwnerSet::Jobs, "job_id IN {ids}")]),
@@ -381,19 +368,19 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     // Install-local, so not exported (`EXPORT_EXCLUDED`), but nothing else
     // ever removes a deleted project's rows: dismissals have no TTL, and page
     // calls are pruned only per page on insert.
-    delete_only("operator_notification_dismissals", "project_id = ?1"),
-    delete_only("page_calls", "project_id = ?1"),
+    spec("operator_notification_dismissals", "project_id = ?1"),
+    spec("page_calls", "project_id = ?1"),
     // The archive catalog is a live root for content-store GC, so a deleted
     // project's catalog rows would pin its dead pack objects forever. A scope's
     // owner is an execution, or for a thread range the job that holds it.
-    delete_only("history_tier", concat!("(kind = 'execution' AND owner_id IN (SELECT id FROM executions WHERE project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1))) OR (kind = 'thread_range' AND owner_id IN (SELECT id FROM jobs WHERE ", project_jobs_where!(), "))")),
-    delete_only("history_tier_runs", concat!("run_id IN (", project_runs!(), ")")),
+    spec("history_tier", concat!("(kind = 'execution' AND owner_id IN (SELECT id FROM executions WHERE project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1))) OR (kind = 'thread_range' AND owner_id IN (SELECT id FROM jobs WHERE ", project_jobs_where!(), "))")),
+    spec("history_tier_runs", concat!("run_id IN (", project_runs!(), ")")),
     owned("history_tier_sessions", &[owner(OwnerSet::Sessions, "session_id IN {ids}")]),
     // Boot recovery and target state read publications globally, so a deleted
     // project's queued or running row would poison them. Legs after their
     // publication: their key to it has no delete action.
-    delete_only("publications", "project_id = ?1"),
-    delete_only("publication_legs", "publication_id IN (SELECT id FROM publications WHERE project_id = ?1)"),
+    spec("publications", "project_id = ?1"),
+    spec("publication_legs", "publication_id IN (SELECT id FROM publications WHERE project_id = ?1)"),
 ];
 
 /// Tables the sweep audits find project-owned (by an owner-id column or a
@@ -435,18 +422,8 @@ pub(super) const fn spec(table: &'static str, where_sql: &'static str) -> TableC
     }
 }
 
-pub(super) const fn delete_only(
-    table: &'static str,
-    sweep_where_sql: &'static str,
-) -> TableCopySpec {
-    TableCopySpec {
-        table,
-        sweep: SweepPredicate::Direct(sweep_where_sql),
-    }
-}
-
-/// A private-lineage entry whose rows are addressed through shared-lineage id
-/// sets.
+/// An entry whose rows are addressed through [`OwnerSet`] id sets, and
+/// optionally by project id directly.
 pub(super) const fn owned(table: &'static str, clauses: &'static [OwnerClause]) -> TableCopySpec {
     TableCopySpec {
         table,
@@ -466,21 +443,11 @@ pub(super) const fn direct(sql: &'static str) -> OwnerClause {
     OwnerClause { owner: None, sql }
 }
 
-const fn split_scope(
-    table: &'static str,
-    _copy_where_sql: &'static str,
-    sweep_where_sql: &'static str,
-) -> TableCopySpec {
-    TableCopySpec {
-        table,
-        sweep: SweepPredicate::Direct(sweep_where_sql),
-    }
-}
-
 impl TableCopySpec {
-    /// The predicate to use when this entry's rows and every id set it addresses
-    /// them through are in the same database.
-    pub(super) fn local_where_sql(&self) -> String {
+    /// The predicate selecting the rows of this entry the project owns,
+    /// binding `?1` to the project id. Owner clauses expand to a subquery over
+    /// their id set's own manifest predicate.
+    pub(super) fn where_sql(&self) -> String {
         match self.sweep {
             SweepPredicate::Direct(sql) => sql.to_string(),
             SweepPredicate::Owned(clauses) => clauses
@@ -533,7 +500,7 @@ async fn sweep_project_rows(
         if spec.table == "projects" || spec.table == "labels" {
             continue;
         }
-        let where_sql = spec.local_where_sql();
+        let where_sql = spec.where_sql();
         let bound = || vec![Value::Text(project_id.to_string())];
         let swept = match spec.table {
             "events" => crate::jobs::cleanup::delete_counted_events(conn, &where_sql, bound())
