@@ -1123,6 +1123,7 @@ impl LocalDb {
         self.gate
             .write_slots
             .forget_permits(MAX_IN_FLIGHT_POOLED_WRITES - ceiling);
+        self.gate.write_ceiling.store(ceiling, Ordering::Relaxed);
     }
 
     #[cfg(test)]
@@ -1166,6 +1167,54 @@ impl LocalDb {
     /// Pooled writes waiting for a slot right now.
     pub fn pooled_writes_waiting(&self) -> usize {
         self.gate.lock().waiting.len()
+    }
+
+    /// The write path as it stands: the oldest pooled write holding a
+    /// connection, how many hold one and how many wait for a slot, and the
+    /// logical log's size. [`WritePathSnapshot::stuck`] is the one judgement
+    /// of whether it is stuck.
+    ///
+    /// Only looks, like the slow-commit neighbourhood: it takes the gate's
+    /// lock briefly, never awaits and never opens a connection, so it answers
+    /// while every write slot is taken. It leaves the gate watch's
+    /// once-per-holder bookkeeping alone, which [`Self::overdue_holders`] and
+    /// [`Self::overdue_write_waiters`] both advance.
+    pub fn write_path(&self) -> WritePathSnapshot {
+        let now = Instant::now();
+        let (oldest_pooled_write, pooled_writes_held, pooled_writes_waiting, oldest_waiter_age) = {
+            let state = self.gate.lock();
+            let mut held = 0;
+            let mut oldest: Option<&LiveConnection> = None;
+            for live in state
+                .live
+                .values()
+                .filter(|live| live.kind == HolderKind::PooledWrite)
+            {
+                held += 1;
+                if oldest.is_none_or(|current| live.since < current.since) {
+                    oldest = Some(live);
+                }
+            }
+            let oldest = oldest.map(|live| HeldPooledWrite {
+                caller: live.caller,
+                statement: live.holder.statement(),
+                age: now.saturating_duration_since(live.since),
+            });
+            let oldest_waiter_age = state
+                .waiting
+                .values()
+                .map(|waiter| now.saturating_duration_since(waiter.since))
+                .max();
+            (oldest, held, state.waiting.len(), oldest_waiter_age)
+        };
+        WritePathSnapshot {
+            oldest_pooled_write,
+            pooled_writes_held,
+            pooled_writes_waiting,
+            oldest_waiter_age,
+            slots: self.gate.write_ceiling.load(Ordering::Relaxed),
+            logical_log_bytes: self.logical_log_bytes(),
+        }
     }
 
     /// Every connection held longer than `threshold`, each reported once and
@@ -2627,6 +2676,9 @@ pub(super) struct ConnectionGate {
     /// waiters in arrival order, so a slot that frees goes to the writer that
     /// has waited longest.
     write_slots: Arc<Semaphore>,
+    /// How many permits `write_slots` was built with, less any a test
+    /// withheld: the semaphore says only how many are free.
+    write_ceiling: AtomicUsize,
 }
 
 #[derive(Debug, Default)]
@@ -2652,6 +2704,125 @@ struct WriteWaiter {
 pub struct OverdueWriteWaiter {
     pub caller: Caller,
     pub age: Duration,
+}
+
+/// How long the oldest pooled write may hold its connection before the write
+/// path counts as stuck.
+///
+/// Over the seven days of runner logs from 12-02 to 12-09, no pooled write
+/// outside the two wedges of 12-08 was held this long (four pooled *reads*
+/// were, and reads do not count), while 16 were inside them (cairn/8702).
+pub const WRITE_HELD_STUCK: Duration = Duration::from_secs(60);
+
+/// How long the oldest pooled write may wait for a slot under
+/// [`MAX_IN_FLIGHT_POOLED_WRITES`] before the write path counts as stuck.
+///
+/// In the same seven days the ceiling was reached outside the wedges only on
+/// 12-05, by 39 slow commits each pending under two seconds; no waiter outside
+/// the wedges waited a minute (cairn/8702). Merely having waiters is ordinary
+/// load, so the bound is on the oldest wait, not on the count.
+pub const SLOT_WAIT_STUCK: Duration = Duration::from_secs(30);
+
+/// What [`LocalDb::write_path`] saw: who holds the oldest pooled write, how
+/// full the write slots are, and how big the logical log is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WritePathSnapshot {
+    /// The pooled write holding a connection longest, if any does.
+    pub oldest_pooled_write: Option<HeldPooledWrite>,
+    /// Pooled writes holding a connection, nested writes (which take no slot)
+    /// included.
+    pub pooled_writes_held: usize,
+    /// Pooled writes waiting for a slot.
+    pub pooled_writes_waiting: usize,
+    /// How long the longest-waiting of those has waited.
+    pub oldest_waiter_age: Option<Duration>,
+    /// The pooled-write ceiling, [`MAX_IN_FLIGHT_POOLED_WRITES`] outside tests.
+    pub slots: usize,
+    pub logical_log_bytes: u64,
+}
+
+/// The oldest pooled write in a [`WritePathSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldPooledWrite {
+    /// The source line that asked for the write.
+    pub caller: Caller,
+    /// The statement it last issued, as the gate watch names it.
+    pub statement: Arc<str>,
+    pub age: Duration,
+}
+
+/// Why [`WritePathSnapshot::stuck`] judged the write path stuck.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StuckReason {
+    /// The oldest pooled write has held its connection [`WRITE_HELD_STUCK`].
+    HeldTooLong,
+    /// The oldest slot waiter has waited [`SLOT_WAIT_STUCK`].
+    SlotWaitTooLong,
+}
+
+impl std::fmt::Display for StuckReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HeldTooLong => write!(
+                f,
+                "a pooled write held its connection {} s or more",
+                WRITE_HELD_STUCK.as_secs()
+            ),
+            Self::SlotWaitTooLong => write!(
+                f,
+                "a pooled write waited {} s or more for a slot",
+                SLOT_WAIT_STUCK.as_secs()
+            ),
+        }
+    }
+}
+
+impl WritePathSnapshot {
+    /// Whether the write path is stuck, and by which bound. The one
+    /// definition: everything that reports a stuck write path asks this.
+    pub fn stuck(&self) -> Option<StuckReason> {
+        if self
+            .oldest_pooled_write
+            .as_ref()
+            .is_some_and(|write| write.age >= WRITE_HELD_STUCK)
+        {
+            return Some(StuckReason::HeldTooLong);
+        }
+        if self
+            .oldest_waiter_age
+            .is_some_and(|age| age >= SLOT_WAIT_STUCK)
+        {
+            return Some(StuckReason::SlotWaitTooLong);
+        }
+        None
+    }
+
+    /// One sentence naming the oldest writer, the slot counts and the log,
+    /// e.g. `pooled write at queue.rs:1493 (INSERT …) held 61 s; 9 held, 0
+    /// waiting; log 501 MiB`.
+    pub fn describe(&self) -> String {
+        let oldest = match &self.oldest_pooled_write {
+            Some(write) => format!(
+                "pooled write at {}:{} ({}) held {} s",
+                write.caller.file(),
+                write.caller.line(),
+                write.statement,
+                write.age.as_secs()
+            ),
+            None => "no pooled write held".to_owned(),
+        };
+        let waited = self
+            .oldest_waiter_age
+            .map(|age| format!(", oldest waiting {} s", age.as_secs()))
+            .unwrap_or_default();
+        format!(
+            "{oldest}; {} of {} held, {} waiting{waited}; log {} MiB",
+            self.pooled_writes_held,
+            self.slots,
+            self.pooled_writes_waiting,
+            self.logical_log_bytes / (1024 * 1024)
+        )
+    }
 }
 
 tokio::task_local! {
@@ -2766,6 +2937,7 @@ impl ConnectionGate {
             drained: Notify::new(),
             checkpoint_in_engine: Arc::new(AtomicBool::new(false)),
             write_slots: Arc::new(Semaphore::new(MAX_IN_FLIGHT_POOLED_WRITES)),
+            write_ceiling: AtomicUsize::new(MAX_IN_FLIGHT_POOLED_WRITES),
         }
     }
 
@@ -6370,6 +6542,105 @@ mod tests {
             })
             .await
         })
+    }
+
+    /// The write-path snapshot names the oldest pooled write and counts the
+    /// held and the waiting, without advancing the gate watch's bookkeeping:
+    /// the watch still reports the same holder and waiter afterwards.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_write_path_snapshot_counts_without_marking_anything_reported() {
+        let db = Arc::new(test_db().await.unwrap().with_write_ceiling(2));
+        assert_eq!(
+            db.write_path(),
+            WritePathSnapshot {
+                oldest_pooled_write: None,
+                pooled_writes_held: 0,
+                pooled_writes_waiting: 0,
+                oldest_waiter_age: None,
+                slots: 2,
+                logical_log_bytes: db.logical_log_bytes(),
+            }
+        );
+        let release = Arc::new(Semaphore::new(0));
+        let first = parked_write(&db, &release, "w1");
+        until("the first write holds", || live_pooled_writes(&db) == 1).await;
+        sleep(Duration::from_millis(20)).await;
+        let rest = ["w2", "w3"].map(|id| parked_write(&db, &release, id));
+        until("two hold and one waits", || {
+            live_pooled_writes(&db) == 2 && db.pooled_writes_waiting() == 1
+        })
+        .await;
+        sleep(Duration::from_millis(20)).await;
+
+        let snapshot = db.write_path();
+        assert_eq!(snapshot.pooled_writes_held, 2);
+        assert_eq!(snapshot.pooled_writes_waiting, 1);
+        assert_eq!(snapshot.slots, 2);
+        let oldest = snapshot.oldest_pooled_write.clone().expect("a holder");
+        assert!(oldest.caller.file().ends_with("local_db.rs"));
+        assert!(
+            oldest.statement.contains("INSERT INTO counters"),
+            "{oldest:?}"
+        );
+        assert!(oldest.age >= Duration::from_millis(40), "{oldest:?}");
+        assert!(snapshot
+            .oldest_waiter_age
+            .is_some_and(|age| age >= Duration::from_millis(20)));
+        assert!(oldest.age > snapshot.oldest_waiter_age.unwrap());
+        assert_eq!(snapshot.stuck(), None);
+
+        assert!(db
+            .overdue_holders(Duration::ZERO, Duration::from_secs(600))
+            .iter()
+            .any(|holder| holder.kind == HolderKind::PooledWrite));
+        assert_eq!(
+            db.overdue_write_waiters(Duration::ZERO, Duration::from_secs(600))
+                .len(),
+            1
+        );
+
+        release.add_permits(3);
+        first.await.unwrap().unwrap();
+        for writer in rest {
+            writer.await.unwrap().unwrap();
+        }
+        assert_eq!(db.write_path().pooled_writes_held, 0);
+    }
+
+    /// `stuck` judges by the oldest holder's age first, then the oldest
+    /// waiter's, and by nothing else: full slots alone are load, not a stall.
+    #[test]
+    fn the_write_path_is_stuck_only_past_its_bounds() {
+        let holder = |secs: u64| HeldPooledWrite {
+            caller: Location::caller(),
+            statement: Arc::from("queue.rs:1493 INSERT"),
+            age: Duration::from_secs(secs),
+        };
+        let snapshot = |held: Option<u64>, waited: Option<u64>| WritePathSnapshot {
+            oldest_pooled_write: held.map(holder),
+            pooled_writes_held: 32,
+            pooled_writes_waiting: usize::from(waited.is_some()) * 5,
+            oldest_waiter_age: waited.map(Duration::from_secs),
+            slots: 32,
+            logical_log_bytes: 2 << 30,
+        };
+        assert_eq!(snapshot(Some(59), Some(29)).stuck(), None);
+        assert_eq!(snapshot(None, None).stuck(), None);
+        assert_eq!(
+            snapshot(Some(60), Some(45)).stuck(),
+            Some(StuckReason::HeldTooLong)
+        );
+        assert_eq!(
+            snapshot(Some(10), Some(30)).stuck(),
+            Some(StuckReason::SlotWaitTooLong)
+        );
+        let line = snapshot(Some(61), None).describe();
+        assert!(
+            line.contains(
+                "(queue.rs:1493 INSERT) held 61 s; 32 of 32 held, 0 waiting; log 2048 MiB"
+            ),
+            "{line}"
+        );
     }
 
     /// Past the ceiling a pooled write waits for a slot, holding no connection:

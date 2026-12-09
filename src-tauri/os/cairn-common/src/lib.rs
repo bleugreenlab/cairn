@@ -59,6 +59,7 @@ pub mod security;
 pub mod service;
 pub mod shell_words;
 pub mod skip_ledger;
+pub mod stack_sample;
 pub mod task;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_seal;

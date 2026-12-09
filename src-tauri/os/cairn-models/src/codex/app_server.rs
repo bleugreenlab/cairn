@@ -10,11 +10,12 @@ use serde_json::{json, Value};
 
 use cairn_platform::services::process::{ChildProcess, ProcessSpawner, SpawnConfig};
 
-use crate::codex::stack_sample::{PendingSample, PlatformSampler, StackSampler, SAMPLE_AFTER};
+use crate::codex::stack_sample::{PendingSample, SAMPLE_AFTER};
 use crate::interface::session::{InterruptCause, ServerReply};
 use crate::wire::codex_app_server::errors::{
     active_turn_id_from_mismatch, is_no_active_turn_error,
 };
+use cairn_common::stack_sample::{PlatformSampler, StackSampler};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -740,7 +741,7 @@ mod tests {
     }
 
     impl StackSampler for FakeSampler {
-        fn sample(&self, pid: u32, _limit: Duration) -> Result<String, String> {
+        fn sample(&self, pid: u32, _seconds: u32, _limit: Duration) -> Result<String, String> {
             self.pids.lock().unwrap().push(pid);
             thread::sleep(self.delay);
             self.outcome.clone()

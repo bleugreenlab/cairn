@@ -70,9 +70,11 @@ pub use feed::{FeedAck, FeedHome, FeedHomeKind, FeedPage, FEED_PAGE_DEFAULT, FEE
 pub use fold::{fold_if_due, FoldTally};
 pub use local_db::{
     db_set_paths, db_set_size, move_db_set, AdHocRead, Caller, CheckpointReport, DbCall,
-    DrainBudget, DrainReport, HolderActivity, HolderKind, LocalDb, MaintenanceRead, OverdueHolder,
-    OverdueWriteWaiter, RetryConfig, TrackedConnection, TrackedRows, CHECKPOINT_SLOW_AFTER,
-    CHECKPOINT_WEDGE_BACKSTOP, FOLD_AT_LOG_BYTES, READ_STATEMENT_BOUND,
+    DrainBudget, DrainReport, HeldPooledWrite, HolderActivity, HolderKind, LocalDb,
+    MaintenanceRead, OverdueHolder, OverdueWriteWaiter, RetryConfig, StuckReason,
+    TrackedConnection, TrackedRows, WritePathSnapshot, CHECKPOINT_SLOW_AFTER,
+    CHECKPOINT_WEDGE_BACKSTOP, FOLD_AT_LOG_BYTES, READ_STATEMENT_BOUND, SLOT_WAIT_STUCK,
+    WRITE_HELD_STUCK,
 };
 pub use migration::{
     integrity_sweep_due, integrity_sweep_since_last, repair_index_entry_drift, run_integrity_sweep,
