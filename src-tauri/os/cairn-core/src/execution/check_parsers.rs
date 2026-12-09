@@ -2349,6 +2349,30 @@ pub(crate) fn tail_chars(s: &str, max: usize) -> String {
     s.chars().skip(n - max).collect()
 }
 
+/// Bound single-line command echoes before they compete with diagnostics for
+/// the window. Preserve the suffix, which often carries the process exit code.
+fn abbreviated_lines(s: &str) -> std::borrow::Cow<'_, str> {
+    const LINE_CHARS: usize = 200;
+    if !s.lines().any(|line| line.chars().count() > LINE_CHARS) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut result = String::new();
+    for line in s.split_inclusive('\n') {
+        let content = line.strip_suffix('\n').unwrap_or(line);
+        if content.chars().count() > LINE_CHARS {
+            result.push_str(&head_chars(content, LINE_CHARS / 2));
+            result.push('…');
+            result.push_str(&tail_chars(content, LINE_CHARS - LINE_CHARS / 2 - 1));
+        } else {
+            result.push_str(content);
+        }
+        if line.ends_with('\n') {
+            result.push('\n');
+        }
+    }
+    std::borrow::Cow::Owned(result)
+}
+
 /// What stands between an anchored error and the tail it leads.
 const ANCHOR_ELISION: &str = "\n…\n";
 
@@ -2365,9 +2389,11 @@ const ANCHOR_ELISION: &str = "\n…\n";
 /// and for how long.
 ///
 /// Each anchor the window misses (the first `error[`/`error:` line with its
-/// `-->` location, and every `Summary [` line) leads verbatim in output order,
+/// diagnostic block, and every `Summary [` line) leads in output order,
 /// within half of `max`, then an elision mark, then the end-anchored remainder.
 pub(crate) fn anchored_tail(s: &str, max: usize) -> String {
+    let abbreviated = abbreviated_lines(s);
+    let s = abbreviated.as_ref();
     let total = s.chars().count();
     if total <= max {
         return s.to_string();
@@ -2447,6 +2473,8 @@ const STDERR_SECTION: &str = "\n\nstderr:\n";
 /// header text itself splits early, and both parts are still kept within the
 /// window.
 pub(crate) fn stream_tail(s: &str, max: usize) -> String {
+    let abbreviated = abbreviated_lines(s);
+    let s = abbreviated.as_ref();
     let total = s.chars().count();
     if total <= max {
         return s.to_string();
@@ -2502,8 +2530,8 @@ fn summary_spans(s: &str) -> Vec<(usize, usize)> {
         .collect()
 }
 
-/// The byte span of `s`'s first error line, through its `-->` location when
-/// one follows within two lines.
+/// The first error's diagnostic block, including source, note and help spans.
+/// A blank line or another top-level diagnostic ends the block.
 fn first_error_span(s: &str) -> Option<(usize, usize)> {
     let mut offset = 0;
     let mut lines = s.split_inclusive('\n').map(|line| {
@@ -2517,11 +2545,17 @@ fn first_error_span(s: &str) -> Option<(usize, usize)> {
         line.starts_with("error[") || line.starts_with("error:")
     })?;
     let mut end = start + first.len();
-    for (at, line) in lines.take(2) {
-        if strip_ansi(line).trim_start().starts_with("-->") {
-            end = at + line.len();
+    for (at, line) in lines {
+        let plain = strip_ansi(line);
+        if plain.trim().is_empty()
+            || plain.starts_with("error[")
+            || plain.starts_with("error:")
+            || plain.starts_with("warning[")
+            || plain.starts_with("warning:")
+        {
             break;
         }
+        end = at + line.len();
     }
     Some((start, end))
 }
@@ -3636,7 +3670,7 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out";
         assert!(excerpt.chars().count() <= 1_500, "{excerpt}");
         assert!(
             excerpt.starts_with(
-                "error[E0425]: cannot find value `turn_id` in this scope\n   --> os/cairn-core/src/execution/checks_main.rs:612:9\n…\n"
+                "error[E0425]: cannot find value `turn_id` in this scope\n   --> os/cairn-core/src/execution/checks_main.rs:612:9\n    |\n612 |         turn_id,\n    |         ^^^^^^^ not found in this scope\n…\n"
             ),
             "{excerpt}"
         );
@@ -3700,7 +3734,7 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out";
 
         // A build error and a Summary both above the window lead in output order.
         let both = format!(
-            "error[E0425]: cannot find value `x`\n   --> os/cairn-core/src/lib.rs:1:1\n{}     Summary [   1.000s] 1 test run: 1 passed\n{}",
+            "error[E0425]: cannot find value `x`\n   --> os/cairn-core/src/lib.rs:1:1\n\n{}     Summary [   1.000s] 1 test run: 1 passed\n{}",
             "noise\n".repeat(400),
             timeout_lines(100),
         );
@@ -3758,6 +3792,66 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out";
         let short = format!("ok{STDERR_SECTION}warn");
         assert_eq!(stream_tail(&short, 4_000), short);
         assert_eq!(stream_tail(&chatter, 300), anchored_tail(&chatter, 300));
+    }
+
+    #[test]
+    fn compile_blocked_tail_keeps_diagnostic_and_abbreviates_commands() {
+        let diagnostic = concat!(
+            "error: future cannot be sent between threads safely\n",
+            "   --> os/cairn-core/src/pr_data/actions/merge.rs:949:13\n",
+            "    |\n",
+            "949 |     spawn(async move { merge().await });\n",
+            "    |             ^^^^^^^^^^^^^^^^^^^^^^^^^ future is not Send\n",
+            "note: value is held across an await\n",
+            "   --> os/cairn-core/src/pr_data/actions/merge.rs:960:9\n",
+            "    |\n",
+            "958 |     let guard = state.lock();\n",
+            "    |         ----- has type MutexGuard which is not Send\n",
+            "960 |     merge().await;\n",
+            "    |             ^^^^^ await occurs here with guard still live\n",
+            "    = note: required by a bound in spawn\n",
+            "help: drop the guard before awaiting\n",
+            "    = help: move the lock into a separate scope\n",
+        );
+        let body = format!(
+            "nextest filter: {}\n{STDERR_SECTION}{}{diagnostic}\n{}cargo test --no-run --message-format json-render-diagnostics {} exited with code 101\nerror: script \"test:rust\" exited with code 101\n\nExit code: 101",
+            "binary_id(cairn-core) & test(merge) | ".repeat(100),
+            "   Compiling dependency v0.1.0\n".repeat(200),
+            "warning: unrelated warning\n\n".repeat(100),
+            "--package cairn-core --features test-utils ".repeat(60),
+        );
+        let kept = stream_tail(&body, 4_000);
+        assert!(kept.chars().count() <= 4_000, "{kept}");
+        assert!(kept.contains(diagnostic.trim_end()), "{kept}");
+        assert!(kept.contains("cargo test --no-run"), "{kept}");
+        assert!(kept.contains("exited with code 101"), "{kept}");
+        assert!(kept.ends_with("Exit code: 101"), "{kept}");
+        for boundary in [
+            "\n",
+            "warning: next diagnostic\n",
+            "error[E0308]: next error\n",
+        ] {
+            let text = format!("{diagnostic}{boundary}unrelated\n");
+            assert_eq!(first_error_span(&text), Some((0, diagnostic.len())));
+        }
+        let oversized = format!(
+            "{diagnostic}{}\n\n{}Exit code: 101",
+            "    = note: more detail\n".repeat(200),
+            "warning: unrelated\n".repeat(100),
+        );
+        let truncated = anchored_tail(&oversized, 1_000);
+        assert!(truncated.starts_with(&head_chars(diagnostic, 500)));
+        assert!(truncated.ends_with("Exit code: 101"));
+        assert!(truncated.chars().count() <= 1_000);
+        let unicode = format!("{} exited with code 101\n", "界".repeat(1_000));
+        let shortened = abbreviated_lines(&unicode);
+        assert_eq!(shortened.trim_end().chars().count(), 200);
+        assert!(shortened.starts_with("界"));
+        assert!(shortened.ends_with(" exited with code 101\n"));
+        assert!(
+            kept.lines().all(|line| line.chars().count() <= 200),
+            "{kept}"
+        );
     }
 
     #[test]
