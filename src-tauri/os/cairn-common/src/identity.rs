@@ -263,8 +263,12 @@ fn is_canonical_agent_home(node: &str) -> bool {
             | CairnResource::Task { .. }
             | CairnResource::ProjectService { .. },
         ) => true,
-        // The thread itself, one of its tasks, or a service the thread owns.
-        Some(CairnResource::Thread { path, .. }) => {
+        // The thread itself (top-level or a child, whose segment the outer
+        // parser leaves in `path`), one of its tasks, or a service it owns.
+        Some(resource @ CairnResource::Thread { .. }) => {
+            let Some((_, _, path)) = cairn_uri::thread_home_path(&resource) else {
+                return false;
+            };
             path.is_empty()
                 || matches!(path.as_slice(), [task, name] if task == "task" && !name.is_empty())
                 || matches!(path.as_slice(), [services, name] if services == "services" && !name.is_empty())
@@ -1760,5 +1764,24 @@ mod service_home_tests {
         }
         .validate_at(PrincipalPosition::AppearancePrincipal)
         .is_ok());
+    }
+
+    /// A child thread (tenet 1510), its tasks and its services are agent homes
+    /// as a top-level thread's are; nothing deeper is.
+    #[test]
+    fn a_child_thread_is_a_canonical_agent_home() {
+        for home in [
+            "cairn://p/cairn/execution/latency",
+            "cairn://p/cairn/execution/latency/task/explore",
+            "cairn://p/cairn/execution/latency/services/probe",
+        ] {
+            assert!(is_canonical_agent_home(home), "{home}");
+        }
+        for not_home in [
+            "cairn://p/cairn/execution/latency/db",
+            "cairn://p/cairn/execution/latency/grandchild",
+        ] {
+            assert!(!is_canonical_agent_home(not_home), "{not_home}");
+        }
     }
 }

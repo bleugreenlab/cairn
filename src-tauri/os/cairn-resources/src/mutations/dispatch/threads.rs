@@ -317,31 +317,126 @@ pub(super) async fn run_thread_home(
     Some(cairn_uri::build_thread_uri(&project, &home))
 }
 
+/// A child thread's line to its parent (tenet 1510): both addresses, and what
+/// delivering to the parent needs.
+pub(super) struct ReportingLine {
+    pub(super) child: String,
+    pub(super) parent: String,
+    parent_id: String,
+    project: String,
+}
+
+impl ReportingLine {
+    /// Deliver `content` to the parent as a message from the asking run,
+    /// through the one funnel every agent's append to a thread takes, so it
+    /// wakes the parent as a peer message and carries the child's provenance.
+    /// Returns the message's canonical URI.
+    pub(super) async fn send_to_parent(
+        &self,
+        orch: &Orchestrator,
+        request: &McpCallbackRequest,
+        content: &str,
+    ) -> Result<String, String> {
+        let id = cairn_core::internal::mcp::handlers::messages::append_thread_message(
+            orch,
+            request,
+            &self.project,
+            &self.parent_id,
+            content,
+        )
+        .await?;
+        let number = orch
+            .db
+            .for_project(&self.project)
+            .await
+            .query_opt_i64(
+                "SELECT number FROM messages WHERE id = ?1",
+                cairn_db::turso::params![id.as_str()],
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(match number {
+            Some(number) => cairn_core::internal::mcp::handlers::messages::message_uri(
+                &self.project,
+                number as u64,
+            ),
+            None => format!("{}/messages (message {id})", self.parent),
+        })
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes the reporting-line read fail, so a test can show that a read
+    /// error refuses the write instead of routing it to the operator.
+    pub(super) static REPORTING_LINE_READ_FAILS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 /// When the asking run is a child thread's session or one of its tasks
-/// (tenet 1510): the child's address and its parent's. A child reports to its
-/// parent, so the acts that reach the operator on a top-level thread's behalf
-/// are refused from it with this pair in the refusal.
+/// (tenet 1510): its line to its parent. A child reports to its parent, so the
+/// acts that reach the operator on a top-level thread's behalf (a
+/// `cairn://operator` claim, a tenet proposal) are carried to the parent as a
+/// message instead.
+///
+/// This chooses between two recipients, so it never falls to the more
+/// privileged one on an error: `Ok(None)` only when the run is proven not to
+/// belong to a child thread (no run, no owning thread, or a top-level one), and
+/// any failed read is an `Err` that refuses the write with nothing sent.
 pub(super) async fn child_reporting_line(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
-) -> Option<(String, String)> {
+) -> Result<Option<ReportingLine>, String> {
+    let unread = |error: String| {
+        format!(
+            "Refused: your reporting line could not be read ({error}), so it is not known whether this goes to the operator or to a parent thread. Nothing was sent; retry the write."
+        )
+    };
+    if request.run_id.as_deref().is_none_or(str::is_empty) {
+        return Ok(None);
+    }
     let (context, db) =
         cairn_core::internal::mcp::handlers::run_context::lookup_run_routed(&orch.db, request)
             .await
-            .ok()?;
-    let thread_id = owning_thread_id(&db, &context.job_id).await.ok()??;
+            .map_err(unread)?;
+    let Some(thread_id) = owning_thread_id(&db, &context.job_id)
+        .await
+        .map_err(unread)?
+    else {
+        return Ok(None);
+    };
+    #[cfg(test)]
+    if REPORTING_LINE_READ_FAILS.with(std::cell::Cell::get) {
+        return Err(unread("injected read failure".to_string()));
+    }
+    let Some(parent_id) = db
+        .query_opt_text(
+            "SELECT parent_thread_id FROM threads WHERE id = ?1 AND parent_thread_id IS NOT NULL",
+            (thread_id.clone(),),
+        )
+        .await
+        .map_err(|error| unread(error.to_string()))?
+    else {
+        return Ok(None);
+    };
+    let read_thread = thread_id.clone();
     let (project, home) = db
         .read(move |conn| {
-            let thread_id = thread_id.clone();
+            let thread_id = read_thread.clone();
             Box::pin(async move { cairn_db::lineage::home_for_thread_conn(conn, &thread_id).await })
         })
         .await
-        .ok()??;
-    let parent = home.parent_home()?;
-    Some((
-        cairn_uri::build_thread_uri(&project, &home),
-        cairn_uri::build_thread_uri(&project, &parent),
-    ))
+        .map_err(|error| unread(error.to_string()))?
+        .ok_or_else(|| unread(format!("child thread {thread_id} has no home")))?;
+    let parent = home
+        .parent_home()
+        .ok_or_else(|| unread(format!("child thread {thread_id} reads as top-level")))?;
+    Ok(Some(ReportingLine {
+        child: cairn_uri::build_thread_uri(&project, &home),
+        parent: cairn_uri::build_thread_uri(&project, &parent),
+        parent_id,
+        project,
+    }))
 }
 
 /// The thread a write acts for, by id and name, if it acts for one.

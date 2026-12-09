@@ -4,7 +4,10 @@
 //! whatever is being born or changed with it: base camp is established inside
 //! the project's bootstrap, and a camp is created together with its members.
 //!
-//! Base camp stores no members: its members are its project's open threads.
+//! Base camp stores no members: its members are its project's open top-level
+//! threads. A child thread reports to its parent, so a project-wide notice
+//! reaches the parent and never the child (tenet 1510); a child still hears a
+//! named camp it joined, since that membership is a stored row.
 //! A camp's members are camp-owned `wake_subscriptions` rows, one per subject,
 //! and the unique (camp, subject) index is what absorbs two concurrent adds of
 //! the same member.
@@ -254,7 +257,7 @@ pub async fn add_camp_member_conn(
 ) -> DbResult<MemberAdded> {
     if camp.is_base() {
         return Err(DbError::internal(
-            "base camp's members are every open thread of the project; they are not added",
+            "base camp's members are every open top-level thread of the project; they are not added",
         ));
     }
     if camp.is_archived() {
@@ -300,7 +303,7 @@ pub async fn add_camp_member_conn(
     Ok(MemberAdded::Added)
 }
 
-/// Leave a camp. Base camp cannot be left: every open thread is in it.
+/// Leave a camp. Base camp cannot be left: every open top-level thread is in it.
 pub async fn leave_camp_conn(
     conn: &TrackedConnection,
     camp: &Camp,
@@ -308,7 +311,7 @@ pub async fn leave_camp_conn(
 ) -> DbResult<bool> {
     if camp.is_base() {
         return Err(DbError::internal(
-            "base camp cannot be left; every open thread of the project is in it",
+            "base camp cannot be left; every open top-level thread of the project is in it",
         ));
     }
     let removed = conn
@@ -378,17 +381,20 @@ pub async fn set_camp_status_conn(
 /// Every member of a camp, longest standing first.
 ///
 /// Base camp's members are its project's open threads, since each was born.
-/// A camp's are its member rows, minus closed threads: a closed thread's row
-/// stays, dormant, so a reopened thread is a member again, but every census,
-/// count and recipient list reads through here and never sees it while it is
-/// closed.
+/// A camp's members. Base camp's are the project's open top-level threads:
+/// a child thread is never in it, so neither the census nor a queued
+/// receipt's revalidation (both of which read through here) delivers a
+/// project-wide notice to a child. A camp's are its member rows, minus closed
+/// threads: a closed thread's row stays, dormant, so a reopened thread is a
+/// member again, but every census, count and recipient list reads through
+/// here and never sees it while it is closed.
 pub async fn camp_members_conn(conn: &TrackedConnection, camp: &Camp) -> DbResult<Vec<CampMember>> {
     let mut members = Vec::new();
     if camp.is_base() {
         let mut rows = conn
             .query(
                 "SELECT id, created_at FROM threads
-                 WHERE project_id = ?1 AND status != 'closed'
+                 WHERE project_id = ?1 AND status != 'closed' AND parent_thread_id IS NULL
                  ORDER BY created_at, id",
                 params![camp.project_id.as_str()],
             )
@@ -439,7 +445,9 @@ pub async fn is_camp_member_conn(
         };
         let mut rows = conn
             .query(
-                "SELECT 1 FROM threads WHERE id = ?1 AND project_id = ?2 AND status != 'closed'",
+                "SELECT 1 FROM threads
+                 WHERE id = ?1 AND project_id = ?2 AND status != 'closed'
+                   AND parent_thread_id IS NULL",
                 params![thread_id, camp.project_id.as_str()],
             )
             .await?;
@@ -459,7 +467,7 @@ pub async fn is_camp_member_conn(
     Ok(rows.next().await?.is_some())
 }
 
-/// The active camps (never base camp, which every open thread is in) whose
+/// The active camps (never base camp, which every open top-level thread is in) whose
 /// members include `subject_key`, by title.
 pub async fn camps_for_member_conn(
     conn: &TrackedConnection,

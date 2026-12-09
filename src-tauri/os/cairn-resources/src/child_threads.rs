@@ -178,7 +178,7 @@ fn reporting_section(
          - Your parent's charter: {parent}\n\
          - Your headlines (`cairn:~/db/headlines`) are read by your parent, not the operator. Write them for it.\n\
          - A question you ask (`cairn:~/questions`, or a background ask) is asked of your parent, which answers it or raises it with the operator itself.\n\
-         - Do not message the operator (`cairn://operator`) or propose tenets (`cairn:@/tenets`): both are refused from a child thread. Send them to your parent as a message: append `{{content}}` to {parent_uri}.\n\
+         - A claim you append to `cairn://operator`, or a tenet you append to `cairn:@/tenets`, is delivered to your parent as a message instead: nothing reaches the operator's channels and no tenet is proposed. Your parent raises it with the operator, or proposes it, under its own authority. You may also simply append `{{content}}` to {parent_uri}.\n\
          - The operator may still open {child_uri} and talk to you directly; a message they type there is theirs, as in any thread.\n\
          - You have no child threads of your own. Repository changes are issues you file, branching from the base, as for any thread.\n",
         own = own.unwrap_or("(none written)"),

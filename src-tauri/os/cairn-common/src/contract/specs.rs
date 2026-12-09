@@ -1282,7 +1282,7 @@ pub(crate) const POST_SCOPE: KeySpec = KeySpec::new(
 pub(crate) const POST_CAMP: KeySpec = KeySpec::new(
     "camp",
     KeyType::Str,
-    "with scope:\"camp\" only: canonical camp URI of your own project (cairn://p/PROJECT/camps/SLUG); your thread must be a member; every open thread is in base camp",
+    "with scope:\"camp\" only: canonical camp URI of your own project (cairn://p/PROJECT/camps/SLUG); your thread must be a member; every open top-level thread is in base camp",
 );
 pub(crate) const FEED_ACK: KeySpec = KeySpec::new(
     "ack",

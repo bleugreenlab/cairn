@@ -394,13 +394,21 @@ async fn send(
             .map_err(|error| {
                 format!("Only a live agent node may send the operator a message: {error}")
             })?;
-    if let Some((child, parent)) = super::threads::child_reporting_line(orch, request).await {
-        return Err(format!(
-            "Refused: {child} is a child thread and reports to its parent, not the operator; send this to {parent} instead, as write({{changes:[{{target:\"{parent}\",mode:\"append\",payload:{{content:\"...\"}}}}]}})."
-        ));
-    }
     let content = bounded_text(payload, "content", true)?.expect("required");
     let default = bounded_text(payload, "default", false)?;
+    if let Some(line) = super::threads::child_reporting_line(orch, request).await? {
+        return claim_to_parent(
+            orch,
+            request,
+            &agent.home,
+            &line,
+            payload,
+            content,
+            default,
+            dry_run,
+        )
+        .await;
+    }
     let via_uri = payload
         .get("via")
         .and_then(serde_json::Value::as_str)
@@ -498,6 +506,72 @@ async fn send(
                 .headline
                 .as_deref()
                 .map(|headline| format!(", linked to {headline}"))
+                .unwrap_or_default()
+        ),
+        &adjusted,
+    ))
+}
+
+/// A child thread's claim (tenet 1510), carried to its parent instead of the
+/// operator: one message to the parent with the content, the default and the
+/// headline it links, from the child's own run. It comes before channel
+/// admission, so a child needs no phone channel to reach its parent, and it
+/// mints no operator message and no phone delivery; `via` is not consulted.
+#[allow(clippy::too_many_arguments)]
+async fn claim_to_parent(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    home: &str,
+    line: &super::threads::ReportingLine,
+    payload: &serde_json::Value,
+    content: &str,
+    default: Option<&str>,
+    dry_run: bool,
+) -> Result<String, String> {
+    let thread = sender_thread(orch, home).await?;
+    let headline = match payload.get("headline") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(headline_request(value, home, thread.as_ref()).await?),
+    };
+    if dry_run {
+        return Ok(format!(
+            "Would send this claim to your parent {} as a message, not to the operator: a child thread reports to its parent (tenet 1510).",
+            line.parent
+        ));
+    }
+    let (link, adjusted) = match headline {
+        None => (None, Vec::new()),
+        Some(HeadlineRequest::Existing(link)) => (Some(link), Vec::new()),
+        Some(HeadlineRequest::New {
+            line: text,
+            link,
+            until,
+        }) => {
+            let (link, adjusted) = write_headline(
+                orch,
+                thread.as_ref().expect("a new headline needs a thread"),
+                &text,
+                &link,
+                until.as_deref(),
+            )
+            .await?;
+            (Some(link), adjusted)
+        }
+    };
+    let mut message = format!(
+        "Claim for the operator from your child thread {}, delivered to you instead (tenet 1510): a child reports to its parent. Raise it with the operator yourself, in your own words, if it needs them.\n\n{}",
+        line.child,
+        operator_message::render(content, default)
+    );
+    if let Some(link) = &link {
+        message.push_str(&format!("\n\nHeadline: {}", link.uri));
+    }
+    let uri = line.send_to_parent(orch, request, &message).await?;
+    Ok(cairn_common::adjustment::with_summary(
+        format!(
+            "The operator was not told. A child thread reports to its parent (tenet 1510), so this claim went to your parent {} as {uri} instead, and your parent decides whether to raise it with the operator. `via` was replaced by that delivery; no operator message or phone delivery was made{}.",
+            line.parent,
+            link.map(|link| format!(", and it links {}", link.uri))
                 .unwrap_or_default()
         ),
         &adjusted,

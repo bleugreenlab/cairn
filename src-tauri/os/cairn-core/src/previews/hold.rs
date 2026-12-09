@@ -241,9 +241,10 @@ mod tests {
         let mut stale = current.clone();
         stale.ui_tree_hash = "stale".into();
         assert!(assess(true, "current", Some(&p), &[stale], false, false).is_err());
-        assert!(assess(true, "current", Some(&p), &[current.clone()], false, false).is_ok());
+        let captures = std::slice::from_ref(&current);
+        assert!(assess(true, "current", Some(&p), captures, false, false).is_ok());
         p.routes.clear();
-        assert!(assess(true, "current", Some(&p), &[current.clone()], false, false).is_err());
+        assert!(assess(true, "current", Some(&p), captures, false, false).is_err());
         assert!(assess(false, "current", None, &[], false, false).is_ok());
         p = preview();
         p.state = "failed".into();
@@ -259,14 +260,38 @@ mod tests {
             path: "/second".into(),
             label: "Second".into(),
         });
-        assert!(assess(true, "current", Some(&p), &[current.clone()], false, false).is_err());
+        assert!(assess(
+            true,
+            "current",
+            Some(&p),
+            std::slice::from_ref(&current),
+            false,
+            false
+        )
+        .is_err());
         p.routes.pop();
         p.state = "stopped".into();
-        assert!(assess(true, "current", Some(&p), &[current.clone()], false, false).is_ok());
+        assert!(assess(
+            true,
+            "current",
+            Some(&p),
+            std::slice::from_ref(&current),
+            false,
+            false
+        )
+        .is_ok());
         // A branch failure after a ready run holds despite its old captures.
         p.state = "failed".into();
         p.failure_attribution = Some("branch".into());
-        assert!(assess(true, "current", Some(&p), &[current.clone()], false, false).is_err());
+        assert!(assess(
+            true,
+            "current",
+            Some(&p),
+            std::slice::from_ref(&current),
+            false,
+            false
+        )
+        .is_err());
         p = preview();
         let mut commitless = current;
         commitless.commit_id = None;

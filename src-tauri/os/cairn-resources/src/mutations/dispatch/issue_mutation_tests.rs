@@ -1945,6 +1945,262 @@ async fn only_the_parent_thread_creates_its_child_threads() {
     assert_eq!(children().await, vec!["from-session", "from-task"]);
 }
 
+/// A child thread's claim to the operator and its tenet proposal are carried to
+/// its parent as messages from the child (tenet 1510): nothing reaches the
+/// operator's channels, `via` is not consulted, and no tenet is proposed.
+#[tokio::test]
+async fn a_child_threads_claim_and_tenet_proposal_reach_its_parent_instead() {
+    let orch = seeded_orch().await;
+    let (_number, _job, _issue_run) = seed_running_node(&orch).await;
+    let project_id: String = orch
+        .db
+        .local
+        .query_opt_text("SELECT project_id FROM jobs WHERE id = 'job-stop'", ())
+        .await
+        .unwrap()
+        .unwrap();
+    let (parent_id, _session, parent_run) =
+        seed_thread_session_run(&orch, &project_id, "execution").await;
+    apply_as_run(
+        &orch,
+        &change_item(
+            "cairn://p/cairn/execution/threads",
+            ChangeMode::Append,
+            Some(serde_json::json!({"name": "latency", "jurisdiction": "Latency metrics"})),
+        ),
+        &parent_run,
+    )
+    .await
+    .unwrap();
+    let child_id = orch
+        .db
+        .local
+        .query_opt_text(
+            "SELECT id FROM threads WHERE parent_thread_id = ?1",
+            (parent_id.clone(),),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let child_session = cairn_core::threads::ensure_thread_session(&orch.db.local, &child_id)
+        .await
+        .unwrap();
+    exec_sql(
+        &orch,
+        format!(
+            "INSERT INTO runs(id, project_id, job_id, status, created_at, updated_at) \
+             VALUES ('run-latency', '{project_id}', '{child_session}', 'live', 3, 3)"
+        ),
+    )
+    .await;
+    exec_sql(
+        &orch,
+        format!(
+            "INSERT INTO jobs(id, parent_job_id, project_id, status, node_name, uri_segment, \
+             created_at, updated_at) \
+             VALUES ('latency-task', '{child_session}', '{project_id}', 'running', 'Explore', 'explore', 3, 3)"
+        ),
+    )
+    .await;
+    exec_sql(
+        &orch,
+        format!(
+            "INSERT INTO runs(id, project_id, job_id, status, created_at, updated_at) \
+             VALUES ('run-latency-task', '{project_id}', 'latency-task', 'live', 3, 3)"
+        ),
+    )
+    .await;
+    let owner = cairn_core::internal::project_services::ServiceOwner::Thread {
+        id: child_id.clone(),
+        home: cairn_uri::ThreadHome::parse_child("execution", "latency").unwrap(),
+    };
+    let service_job = cairn_core::internal::project_services::rows::ensure_service_job(
+        &orch.db.local,
+        &project_id,
+        &owner,
+        "probe",
+    )
+    .await
+    .unwrap();
+    let service_run = cairn_core::internal::project_services::rows::mint_run(
+        &orch.db.local,
+        &project_id,
+        &service_job,
+    )
+    .await
+    .unwrap();
+
+    // Every attributable act from a child authenticates through
+    // `authenticated_agent`: its session, a task it spawned, and a service it
+    // owns are each a canonical agent home at the child's address.
+    for (run, home) in [
+        (
+            "run-latency",
+            "cairn://p/cairn/execution/latency".to_string(),
+        ),
+        (
+            "run-latency-task",
+            "cairn://p/cairn/execution/latency/task/explore".to_string(),
+        ),
+        (
+            service_run.as_str(),
+            "cairn://p/cairn/execution/latency/services/probe".to_string(),
+        ),
+    ] {
+        let request = McpCallbackRequest {
+            run_id: Some(run.to_string()),
+            tool: "write".into(),
+            ..Default::default()
+        };
+        let agent = cairn_core::internal::mcp::handlers::run_context::authenticated_agent(
+            &orch.db, &request,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{run} did not authenticate: {error}"));
+        assert_eq!(agent.home, home, "{run}");
+    }
+    let to_parent = || async {
+        orch.db
+            .local
+            .query_all(
+                "SELECT content FROM messages WHERE channel_id = ?1 ORDER BY created_at",
+                (parent_id.clone(),),
+                |row| cairn_core::internal::storage::RowExt::text(row, 0),
+            )
+            .await
+            .unwrap()
+    };
+    async fn count(orch: &Orchestrator, sql: &str) -> i64 {
+        orch.db
+            .local
+            .query_opt_i64(sql, ())
+            .await
+            .unwrap()
+            .unwrap_or(0)
+    }
+
+    // A failed reporting-line read refuses both acts with nothing sent: it
+    // never falls through to the operator or to a real proposal.
+    threads::REPORTING_LINE_READ_FAILS.with(|fails| fails.set(true));
+    for item in [
+        change_item(
+            "cairn://operator",
+            ChangeMode::Append,
+            Some(serde_json::json!({"content": "Unread line", "via": "cairn://channels/app"})),
+        ),
+        change_item(
+            "cairn://p/cairn/tenets",
+            ChangeMode::Append,
+            Some(serde_json::json!({"statement": "Unread lines are refused."})),
+        ),
+    ] {
+        let refused = apply_as_run(&orch, &item, "run-latency")
+            .await
+            .unwrap_err()
+            .error;
+        assert!(
+            refused.contains("reporting line could not be read")
+                && refused.contains("Nothing was sent"),
+            "{refused}"
+        );
+    }
+    threads::REPORTING_LINE_READ_FAILS.with(|fails| fails.set(false));
+    assert_eq!(
+        count(&orch, "SELECT COUNT(*) FROM operator_messages").await,
+        0
+    );
+    assert_eq!(count(&orch, "SELECT COUNT(*) FROM tenets").await, 0);
+    assert!(to_parent()
+        .await
+        .iter()
+        .all(|message| !message.contains("Unread line")));
+
+    let claimed = apply_as_run(
+        &orch,
+        &change_item(
+            "cairn://operator",
+            ChangeMode::Append,
+            Some(serde_json::json!({
+                "content": "p99 regressed 40% on the merge route",
+                "default": "I keep watching it",
+                "via": "cairn://channels/imessage"
+            })),
+        ),
+        "run-latency",
+    )
+    .await
+    .unwrap();
+    assert!(
+        claimed.starts_with("The operator was not told.")
+            && claimed.contains(
+                "went to your parent cairn://p/cairn/execution as cairn://p/cairn/messages/"
+            )
+            && claimed.contains("`via` was replaced"),
+        "{claimed}"
+    );
+    let from_task = apply_as_run(
+        &orch,
+        &change_item(
+            "cairn://operator",
+            ChangeMode::Append,
+            Some(serde_json::json!({
+                "content": "The probe found a second slow route",
+                "via": "cairn://channels/app"
+            })),
+        ),
+        "run-latency-task",
+    )
+    .await
+    .unwrap();
+    assert!(
+        from_task.starts_with("The operator was not told."),
+        "a child's task reports to the parent too: {from_task}"
+    );
+    assert_eq!(
+        count(&orch, "SELECT COUNT(*) FROM operator_messages").await,
+        0
+    );
+    let delivered = to_parent().await;
+    assert!(
+        delivered.iter().any(
+            |message| message.contains("p99 regressed 40% on the merge route")
+                && message.contains("I keep watching it")
+                && message.contains("cairn://p/cairn/execution/latency")
+        ),
+        "{delivered:?}"
+    );
+
+    let proposed = apply_as_run(
+        &orch,
+        &change_item(
+            "cairn://p/cairn/tenets",
+            ChangeMode::Append,
+            Some(serde_json::json!({
+                "statement": "Latency budgets are set per route.",
+                "rationale": "One budget hides the slow route.",
+                "supersedes": [12]
+            })),
+        ),
+        "run-latency",
+    )
+    .await
+    .unwrap();
+    assert!(
+        proposed.starts_with("Sent proposal to parent; no tenet was proposed."),
+        "{proposed}"
+    );
+    assert_eq!(count(&orch, "SELECT COUNT(*) FROM tenets").await, 0);
+    let delivered = to_parent().await;
+    assert!(
+        delivered.iter().any(
+            |message| message.contains("Latency budgets are set per route.")
+                && message.contains("One budget hides the slow route.")
+                && message.contains("cairn://p/cairn/tenets/12")
+        ),
+        "{delivered:?}"
+    );
+}
+
 /// The inference is a default, not a rule: a thread that names a parent gets
 /// the parent it named, whether that is another thread or an issue.
 #[tokio::test]

@@ -914,6 +914,69 @@ mod tests {
         assert!(revalidate("waker", vec![reached("c1")]).await.is_empty());
     }
 
+    /// A child thread is not in base camp: the census offers it nothing for a
+    /// base-camp fact, and a queued base-camp reason is withdrawn at delivery
+    /// while its explicit reason stands. A named camp it joined still reaches
+    /// it at the camp's level.
+    #[tokio::test]
+    async fn a_child_thread_hears_no_base_camp_notice_but_keeps_what_it_asked_for() {
+        let db = fixture().await;
+        db.execute_script(
+            "INSERT INTO threads(id,project_id,name,status,attention,parent_thread_id,created_at,updated_at) VALUES('kid','p','kid','active','none','lead',2,2);
+             INSERT INTO jobs(id,project_id,thread_id,uri_segment,status,created_at,updated_at) VALUES('kid-session','p','kid','thread','idle',2,2);
+             INSERT INTO wake_subscriptions(id,source_kind,camp_id,subject_key,subject_json,created_at,updated_at) VALUES('ck','camp','c1','kid','{}',2,2);",
+        )
+        .await
+        .unwrap();
+        let census = resolve(&db, &addressing("b")).await;
+        assert!(
+            census
+                .iter()
+                .all(|(recipient, _)| *recipient != thread("kid")),
+            "a base-camp fact never reaches a child: {census:?}"
+        );
+        assert!(
+            census.contains(&(thread("lead"), Wake::Passive)),
+            "its parent still hears it"
+        );
+        assert!(
+            resolve(&db, &addressing("c1"))
+                .await
+                .contains(&(thread("kid"), Wake::Wake)),
+            "a named camp the child joined still wakes it"
+        );
+
+        let queued = vec![
+            Reached {
+                reason: Reason::Camp { camp: "b".into() },
+                level: Wake::Passive,
+            },
+            Reached {
+                reason: Reason::Addressed {
+                    field: "mentions".into(),
+                },
+                level: Wake::Wake,
+            },
+        ];
+        let kept = db
+            .read(move |conn| {
+                let queued = queued.clone();
+                Box::pin(async move { revalidate_reasons_conn(conn, &thread("kid"), queued).await })
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            kept,
+            vec![Reached {
+                reason: Reason::Addressed {
+                    field: "mentions".into()
+                },
+                level: Wake::Wake,
+            }],
+            "only the implicit base-camp reason is withdrawn"
+        );
+    }
+
     /// A receipt queued before cairn/7002, rewritten by its migration, keeps
     /// the role field it was stored with; it still reads as a camp reason.
     #[test]
