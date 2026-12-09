@@ -5585,6 +5585,157 @@ mod camps_conversations_migration_tests {
             Some("delivered|-")
         );
     }
+
+    /// The `queue_placements_plain_rowid` rebuild keeps every placement with
+    /// its `sequence`, the same columns, both UNIQUE constraints and every
+    /// index, and leaves the table out of `sqlite_sequence`: a placement
+    /// insert neither reads nor writes the row every AUTOINCREMENT table shares.
+    #[tokio::test]
+    async fn queue_placements_plain_rowid_conserves_placements_and_leaves_sqlite_sequence() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = LocalDb::open_unsynced_for_test(temp.path().join("placement-rowid.turso.db"))
+            .await
+            .unwrap();
+        let name = "queue_placements_plain_rowid";
+        let before = TURSO_MIGRATIONS
+            .iter()
+            .take_while(|migration| migration.name() != name)
+            .copied()
+            .collect::<Vec<_>>();
+        let target = TURSO_MIGRATIONS
+            .iter()
+            .find(|migration| migration.name() == name)
+            .copied()
+            .expect("queue_placements_plain_rowid is in the private lineage");
+        MigrationRunner::new(before).run(&db).await.unwrap();
+
+        // Gapped explicit sequences, every column set or left to its default,
+        // two NULL application keys, an archived row and an allocated one.
+        db.execute_script(
+            "INSERT INTO queue_placements(sequence, id, project_id, owner_key, execution_id,
+               membership_id, job_id, generation, status, context_version, scorer, scorer_version,
+               reason, application_key, applied_at, created_at, payload, terminal_at, archive_hash)
+             VALUES (3, 'p-applied', 'prj', 'thread:t', 'e1', 'm1', 'j1', 2, 'applied', 'v2',
+                     'pairwise', 1, 'Ranked by pairwise v1', 'j1:e1', 40, 30, '{\"rank\":2}', NULL, NULL),
+                    (7, 'p-archived', 'prj', 'thread:t', 'e1', 'm0', 'j0', 1, 'applied', 'v1',
+                     'demand', 1, 'demand', 'demand:e1', 20, 10, '{}', 50, 'hash-1'),
+                    (12, 'p-provisional', 'prj', 'thread:t', 'e2', 'm2', 'j2', 0, 'provisional', '',
+                     'pairwise', 1, '', NULL, NULL, 60, '{\"forecast\":{}}', NULL, NULL);
+             INSERT INTO queue_placements(id) VALUES ('p-defaults');",
+        )
+        .await
+        .unwrap();
+        let sequenced = "SELECT COUNT(*) FROM sqlite_sequence WHERE name = 'queue_placements'";
+        assert_eq!(count(&db, sequenced).await, 1, "AUTOINCREMENT before");
+
+        let rows = "SELECT json_array(sequence, id, project_id, owner_key, execution_id,
+                      membership_id, job_id, generation, status, context_version, scorer,
+                      scorer_version, reason, application_key, applied_at, created_at, payload,
+                      terminal_at, archive_hash)
+                      FROM queue_placements ORDER BY sequence";
+        let columns = "SELECT json_array(cid, name, type, \"notnull\", dflt_value, pk)
+                         FROM pragma_table_info('queue_placements') ORDER BY cid";
+        let indexes = "SELECT name || '|' || COALESCE(sql, '-') FROM sqlite_master
+                         WHERE type = 'index' AND tbl_name = 'queue_placements' ORDER BY name";
+        let triggers = "SELECT COUNT(*) FROM sqlite_master
+                          WHERE type = 'trigger' AND tbl_name = 'queue_placements'";
+        let all = |sql: &'static str| {
+            let db = &db;
+            async move { db.query_all(sql, (), |row| row.text(0)).await.unwrap() }
+        };
+        let (rows_before, columns_before, indexes_before) =
+            (all(rows).await, all(columns).await, all(indexes).await);
+        assert_eq!(rows_before.len(), 4);
+        assert_eq!(count(&db, triggers).await, 0);
+
+        MigrationRunner::new(vec![target]).run(&db).await.unwrap();
+
+        assert_eq!(
+            all(rows).await,
+            rows_before,
+            "every row and sequence survives"
+        );
+        assert_eq!(all(columns).await, columns_before, "same columns");
+        assert_eq!(all(indexes).await, indexes_before, "same indexes");
+        assert_eq!(count(&db, triggers).await, 0);
+        assert_eq!(
+            indexes_before
+                .iter()
+                .filter(|index| index.starts_with("idx_"))
+                .count(),
+            7,
+            "{indexes_before:?}"
+        );
+        let table_sql = text(
+            &db,
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'queue_placements'",
+        )
+        .await
+        .unwrap();
+        assert!(
+            !table_sql.to_uppercase().contains("AUTOINCREMENT"),
+            "{table_sql}"
+        );
+        assert_eq!(
+            count(&db, sequenced).await,
+            0,
+            "the rebuild leaves no counter"
+        );
+
+        for duplicate in [
+            "INSERT INTO queue_placements(id) VALUES ('p-applied')",
+            "INSERT INTO queue_placements(id, application_key) VALUES ('p-dup-key', 'j1:e1')",
+        ] {
+            assert!(db.execute_script(duplicate).await.is_err(), "{duplicate}");
+        }
+        db.execute_script(
+            "INSERT INTO queue_placements(id) VALUES ('p-new');
+             INSERT OR IGNORE INTO queue_placements(id) VALUES ('p-new');",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            count(
+                &db,
+                "SELECT (SELECT sequence FROM queue_placements WHERE id = 'p-new')
+                      > (SELECT MAX(sequence) FROM queue_placements WHERE id <> 'p-new')"
+            )
+            .await,
+            1,
+            "a new placement sorts after every surviving one"
+        );
+        assert_eq!(count(&db, sequenced).await, 0, "inserts take no counter");
+        for (index, sql, ids) in [
+            (
+                "job",
+                "WHERE job_id = 'j1' AND status = 'applied'",
+                "p-applied",
+            ),
+            (
+                "membership",
+                "WHERE execution_id = 'e1'",
+                "p-applied,p-archived",
+            ),
+            (
+                "archive",
+                "WHERE terminal_at IS NULL AND archive_hash IS NULL AND id LIKE 'p-%'",
+                "p-applied,p-defaults,p-new,p-provisional",
+            ),
+        ] {
+            let found = db
+                .query_all(
+                    format!(
+                        "SELECT id FROM queue_placements INDEXED BY idx_queue_placements_{index}
+                           {sql} ORDER BY id"
+                    ),
+                    (),
+                    |row| row.text(0),
+                )
+                .await
+                .unwrap();
+            assert_eq!(found.join(","), ids, "idx_queue_placements_{index}");
+        }
+    }
 }
 
 /// cairn/7751: the production store recorded 0455 as applied while its three
