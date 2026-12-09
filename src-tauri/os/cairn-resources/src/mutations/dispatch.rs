@@ -32,6 +32,7 @@ mod issues;
 mod labels;
 mod mcp;
 mod messages;
+mod metrics;
 mod models;
 mod models_accounts;
 mod nodes;
@@ -625,6 +626,10 @@ pub async fn dispatch_resource_change_under_store(
         summary
     } else if let Some(summary) =
         off_frame(|| previews::dispatch(orch, request, index, item, dry_run, &resource)).await?
+    {
+        summary
+    } else if let Some(summary) =
+        off_frame(|| metrics::dispatch(orch, request, index, item, dry_run, &resource)).await?
     {
         summary
     } else if let Some(summary) =

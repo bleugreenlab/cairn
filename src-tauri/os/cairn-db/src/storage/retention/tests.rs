@@ -145,6 +145,7 @@ async fn every_selection_and_delete_seeks() {
         "idx_operator_notifications_prunable",
     )
     .await;
+    assert_seeks(&db, METRIC_READING_WALK, 2, "idx_metric_readings_at").await;
     for walk in [SETTLED_WAIT_WALK, UNSTAMPED_WAIT_WALK] {
         assert_seeks(&db, walk, 3, "idx_agent_waits_settled").await;
         let plan = query_plan(&db, walk, 3).await;
@@ -2832,6 +2833,20 @@ async fn seed_past_age(db: &LocalDb, eviction: Eviction) {
             .await
             .map(drop)
             .unwrap(),
+        Eviction::OldMetricReadings => {
+            seed_owners(db).await;
+            let observed = (NOW - METRIC_READING_AGE_S - DAY_S) * 1_000;
+            db.execute_script(format!(
+                "INSERT INTO metrics (id,project_id,name,owner_name,source_kind,created_by,created_at_ms,updated_at_ms)
+                     VALUES (1,'p','old.metric','gone','push','user',{observed},{observed});
+                 INSERT INTO metric_readings (metric_id,generation,status,at_ms,recorded_at_ms,value)
+                     VALUES (1,1,'ok',{observed},{observed},1.5);
+                 INSERT INTO metric_readings (metric_id,generation,status,at_ms,recorded_at_ms,started_at_ms)
+                     VALUES (1,1,'running',{observed},{observed},{observed});"
+            ))
+            .await
+            .unwrap();
+        }
         Eviction::ResolvedNotifications => db
             .execute(
                 "INSERT INTO operator_notifications (kind, source_id, project_id, at, cause_open, resolved_at)

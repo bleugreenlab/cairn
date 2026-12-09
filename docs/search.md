@@ -79,6 +79,7 @@ address given.
 | Fact log and route firings | `cairn://p/P/events/ID` | Never: one machine record per state change of things that are indexed. |
 | Wake subscriptions | `.../NODE/wakes` | Never: machine state. |
 | Todos | `.../NODE/todos` | Never: working lists written through tool calls, readable in the transcript. |
+| Metrics | `cairn://p/P/metrics/NAME` | Never: definitions are read by name and readings are numbers, both queryable in `cairn://db`. |
 | Terminal output | `.../NODE/terminal/SLUG` | Never: machine output, pruned a week after exit. |
 | Service logs and workflow records | `cairn://p/P/services/S/log` | Never: machine log lines. |
 | PR title and body | the node's `create-pr` artifact | Never: the same text is indexed as the artifact. |

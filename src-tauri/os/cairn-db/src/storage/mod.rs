@@ -32,6 +32,7 @@ pub mod authority;
 pub mod content_store;
 pub mod events;
 pub mod history_pack;
+pub mod metrics;
 pub mod migration_files;
 pub mod pipe_floor;
 pub mod plan_audit;

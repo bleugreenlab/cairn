@@ -23,6 +23,57 @@ pub async fn enter_query_only(conn: &crate::storage::TrackedConnection) {
     let _ = conn.execute("PRAGMA query_only = ON", ()).await;
 }
 
+/// An agent SQL read's rows as values rather than a rendering.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypedRows {
+    pub columns: Vec<String>,
+    /// The first `max_rows` rows.
+    pub rows: Vec<Vec<Value>>,
+    /// Whether another row followed them.
+    pub more: bool,
+}
+
+/// The typed form of an agent's `cairn://db?sql=` read: the same statement,
+/// on a query-only connection, under the same [`AdHocRead`] (the requester's
+/// bound and name, which the cut and the gate watch report). Apply the
+/// read-only policy first, as the renderer does; this only runs it. The read
+/// stops after `max_rows + 1` rows, so the snapshot closes as soon as the
+/// answer is known.
+pub async fn read_typed_rows(
+    db: &crate::storage::LocalDb,
+    read: crate::storage::AdHocRead,
+    sql: &str,
+    max_rows: usize,
+) -> crate::storage::DbResult<TypedRows> {
+    let sql = sql.trim().trim_end_matches(';').trim().to_string();
+    db.read_ad_hoc(read, move |conn| {
+        Box::pin(async move {
+            enter_query_only(conn).await;
+            let mut rows = conn.query(&sql, ()).await?;
+            let columns = rows.column_names();
+            let mut out = Vec::new();
+            let mut more = false;
+            while let Some(row) = rows.next().await? {
+                if out.len() == max_rows {
+                    more = true;
+                    break;
+                }
+                let mut values = Vec::with_capacity(row.column_count());
+                for index in 0..row.column_count() {
+                    values.push(row.get_value(index)?);
+                }
+                out.push(values);
+            }
+            Ok(TypedRows {
+                columns,
+                rows: out,
+                more,
+            })
+        })
+    })
+    .await
+}
+
 pub fn sql_value_to_json(value: Value) -> serde_json::Value {
     match value {
         Value::Null => serde_json::Value::Null,

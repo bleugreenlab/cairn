@@ -674,6 +674,16 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
         [PROJECT_SCOPE, project, "previews"] => Some(CairnResource::ProjectPreviews {
             project: canonical_project(project),
         }),
+        // Must precede the thread arm below: a literal `metrics` segment names
+        // the project's metrics collection, not a thread of that name. A
+        // metric name is one opaque segment; its dots are not path structure.
+        [PROJECT_SCOPE, project, "metrics"] => Some(CairnResource::ProjectMetrics {
+            project: canonical_project(project),
+        }),
+        [PROJECT_SCOPE, project, "metrics", name] => Some(CairnResource::ProjectMetric {
+            project: canonical_project(project),
+            name: (*name).to_string(),
+        }),
         [PROJECT_SCOPE, project, "threads"] => Some(CairnResource::ProjectThreads {
             project: canonical_project(project),
         }),
@@ -962,6 +972,17 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
         }
         [PROJECT_SCOPE, project, number, exec_seq, node_id, "preview"] => {
             Some(CairnResource::NodePreview {
+                project: canonical_project(project),
+                number: parse_positive_i32(number)?,
+                exec_seq: parse_positive_i32(exec_seq)?,
+                node_id: (*node_id).to_string(),
+            })
+        }
+        // An issue node owns no metrics, and neither does its task: both
+        // forms fold to the node, whose read explains where metrics live.
+        [PROJECT_SCOPE, project, number, exec_seq, node_id, "metrics"]
+        | [PROJECT_SCOPE, project, number, exec_seq, node_id, "task", _, "metrics"] => {
+            Some(CairnResource::NodeMetrics {
                 project: canonical_project(project),
                 number: parse_positive_i32(number)?,
                 exec_seq: parse_positive_i32(exec_seq)?,

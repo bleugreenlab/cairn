@@ -50,5 +50,6 @@ mod tenets;
 mod tenets_gate;
 mod wakes_conditions;
 mod wakes_measures;
+mod wakes_metrics;
 mod web_providers;
 mod workspace_bundle;

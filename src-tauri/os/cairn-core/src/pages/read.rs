@@ -293,6 +293,8 @@ pub const PAGE_APP_TABLES: &[&str] = &[
     "tenets",
     "posts",
     "artifacts",
+    "metrics",
+    "metric_readings",
 ];
 
 /// What a page reads instead of anything that is not rows, named in every

@@ -231,6 +231,7 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
         &["wake_subscriptions", "suppressed_wakes"],
     ),
     never("Todos", Reason::Derived, &["todos"]),
+    never("Metrics", Reason::Derived, &["metrics", "metric_readings"]),
     never(
         "Terminal output",
         Reason::Noise,

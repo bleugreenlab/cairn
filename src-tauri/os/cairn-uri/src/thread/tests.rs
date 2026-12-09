@@ -222,9 +222,16 @@ fn a_thread_addresses_every_resource_a_node_does() {
                 );
                 continue;
             }
+            // A thread owns metrics and an issue node does not, so the same
+            // segment names the thread's own collection, not the node's
+            // explanation of its absence.
+            let expected = match segment {
+                "metrics" => crate::ResourceKind::ThreadMetrics,
+                _ => node.kind(),
+            };
             assert_eq!(
                 delegated.expect("a mapped segment delegates").kind(),
-                node.kind(),
+                expected,
                 "a thread {level}'s {segment} must address what a node {level}'s {segment} does"
             );
             checked += 1;

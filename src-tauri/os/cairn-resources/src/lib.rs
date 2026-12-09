@@ -112,6 +112,7 @@ mod issue;
 mod labels;
 mod library_scope;
 mod messages;
+mod metrics;
 pub(crate) mod models;
 pub mod mutations;
 pub mod navigation;

@@ -175,6 +175,9 @@ pub fn paging(kind: ResourceKind) -> Paging {
         | K::Operator
         | K::ModelsClientMessages
         | K::NodeProgress
+        | K::ProjectMetrics
+        | K::ProjectMetric
+        | K::ThreadMetrics
         | K::ProjectPublicationLegLog => Paging::Limit,
         K::Logs
         | K::Request

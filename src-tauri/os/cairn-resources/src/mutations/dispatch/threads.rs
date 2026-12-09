@@ -474,7 +474,7 @@ async fn write_target_shape(scope: &WriteScope, table: &str) -> Result<TableShap
         .ok_or_else(|| cairn_core::internal::resource_support::sql_rows::no_table(&root, table))
 }
 
-async fn project_id(
+pub(super) async fn project_id(
     orch: &Orchestrator,
     project: &str,
 ) -> Result<(std::sync::Arc<cairn_db::storage::LocalDb>, String), String> {

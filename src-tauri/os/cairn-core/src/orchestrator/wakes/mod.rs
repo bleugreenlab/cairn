@@ -12,6 +12,7 @@ pub mod conditions;
 mod launch_admission;
 mod matching;
 pub mod measures;
+pub mod metrics;
 mod posts;
 mod provider_limits;
 mod rebuild;

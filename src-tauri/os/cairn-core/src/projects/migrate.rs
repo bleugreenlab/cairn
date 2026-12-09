@@ -190,6 +190,9 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     spec("tenet_ruling_imports", "project_id = ?1"),
     spec("tenet_evidence_events", "project_id = ?1"),
     spec("tenet_evidence", "project_id = ?1"),
+    // After threads: a metric names its owner thread (SET NULL on delete).
+    spec("metrics", "project_id = ?1"),
+    spec("metric_readings", "metric_id IN (SELECT id FROM metrics WHERE project_id = ?1)"),
     owned("thread_read_positions", &[owner(OwnerSet::Threads, "thread_id IN {ids}")]),
     owned("headline_read_cursors", &[owner(OwnerSet::Threads, "thread_id IN {ids}")]),
     owned("thread_services", &[owner(OwnerSet::Threads, "thread_id IN {ids}")]),

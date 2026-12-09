@@ -3931,6 +3931,19 @@ async fn render_resource_body(
             super::previews::read_project_previews(orch, &project, &params).await
         })
         .await?,
+        CairnResource::ProjectMetrics { project } => off_frame(|| async move {
+            super::metrics::read_project_metrics(orch, &project, &params).await
+        })
+        .await?,
+        CairnResource::ProjectMetric { project, name } => off_frame(|| async move {
+            super::metrics::read_metric(orch, &project, &name, &params).await
+        })
+        .await?,
+        CairnResource::ThreadMetrics { project, home } => off_frame(|| async move {
+            super::metrics::read_thread_metrics(orch, &project, &home, &params).await
+        })
+        .await?,
+        CairnResource::NodeMetrics { project, .. } => super::metrics::read_node_metrics(&project),
         CairnResource::NodeRebase {
             project,
             number,

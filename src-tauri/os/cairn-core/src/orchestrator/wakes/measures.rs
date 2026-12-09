@@ -1344,7 +1344,7 @@ pub fn describe_measure_state(measure: &WakeMeasure) -> String {
 /// A model-facing read on behalf of the thread's run, so the measurement is
 /// held to exactly what the thread's own `read` of the address would be: its
 /// search grant, the source's read-only bound, and a paged row limit.
-fn thread_read_request(run_id: &str) -> McpCallbackRequest {
+pub fn thread_read_request(run_id: &str) -> McpCallbackRequest {
     let mut payload = serde_json::json!({});
     cairn_common::protocol::stamp_callback_origin(
         &mut payload,

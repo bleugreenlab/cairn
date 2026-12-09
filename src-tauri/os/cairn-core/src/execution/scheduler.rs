@@ -462,11 +462,19 @@ async fn run_scheduler_loop(orch: Orchestrator) {
                 })
                 .map(|due| due.max(now.timestamp()))
                 .and_then(|due| DateTime::<Utc>::from_timestamp(due, 0));
+        // Metrics are admitted here and read by their own tasks, so a slow
+        // query never holds this loop (`wakes::metrics`).
+        let next_metric_due =
+            crate::orchestrator::wakes::metrics::next_metric_wake(&orch, now.timestamp_millis())
+                .await
+                .map(|due| due.max(now.timestamp_millis()))
+                .and_then(DateTime::<Utc>::from_timestamp_millis);
         let soonest = next_fires
             .iter()
             .map(|(_, fire)| *fire)
             .chain(next_wake_due)
             .chain(next_measure_due)
+            .chain(next_metric_due)
             .chain(provider_holds.iter().filter_map(|hold| {
                 hold.next_due_at()
                     .and_then(|at| DateTime::<Utc>::from_timestamp(at, 0))
@@ -482,6 +490,9 @@ async fn run_scheduler_loop(orch: Orchestrator) {
         let supply_changed = orch.supply_changed();
         let supply_woke = tokio::select! {
             _ = tokio::time::sleep(sleep_dur) => false,
+            // A metric defined or changed, an evaluation finished, or a
+            // budget freed: recompute rather than wait out the sleep.
+            _ = crate::orchestrator::wakes::metrics::scheduler_wake().notified() => false,
             _ = supply_changed.notified() => {
                 // One account change is usually several writes (a sign-in
                 // then its first usage reading), so they settle first and
@@ -578,6 +589,14 @@ async fn fire_due(
             log::error!("Failed to fire wake measures: {error}");
             retry_delay = MAX_SLEEP;
         }
+    }
+    let now_ms = wake.timestamp_millis();
+    if crate::orchestrator::wakes::metrics::next_metric_wake(orch, now_ms)
+        .await
+        .is_some_and(|due| due <= now_ms)
+        && !crate::orchestrator::wakes::metrics::fire_due_metrics(orch, now_ms).await
+    {
+        retry_delay = MAX_SLEEP;
     }
     for hold in provider_holds {
         if hold.due_at(wake.timestamp()).is_none() {

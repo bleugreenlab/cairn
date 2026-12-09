@@ -354,6 +354,8 @@ impl CairnResource {
             | Self::ProjectVcsBlame { .. }
             | Self::ProjectBrowserNetworkRequest { .. }
             | Self::ProjectPreviews { .. }
+            | Self::ProjectMetrics { .. }
+            | Self::ProjectMetric { .. }
             | Self::ProjectSymbols { .. }
             | Self::ProjectSearch { .. }
             | Self::ProjectReferences { .. }
@@ -417,6 +419,7 @@ impl CairnResource {
             | Self::ThreadDbTable { .. }
             | Self::ThreadDbRow { .. }
             | Self::ThreadServices { .. }
+            | Self::ThreadMetrics { .. }
             | Self::ThreadService { .. }
             | Self::ThreadServiceStatus { .. }
             | Self::ThreadServiceLog { .. } => self.read(),
@@ -618,6 +621,7 @@ impl CairnResource {
             | Self::NodeBrowserNetworkRequest { .. }
             | Self::NodeRebase { .. }
             | Self::NodePreview { .. }
+            | Self::NodeMetrics { .. }
             | Self::NodeTasks { .. }
             | Self::NodeCalls { .. }
             | Self::NodeWakes { .. }

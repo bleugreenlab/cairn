@@ -2528,6 +2528,8 @@ fn sample_resource(kind: cairn_uri::ResourceKind, mode: ChangeMode) -> CairnReso
         K::NodeRebase => "cairn://p/cairn/1/1/builder/rebase",
         K::NodePreview => "cairn://p/cairn/1/1/builder/preview",
         K::IssuePreview => "cairn://p/cairn/1/preview",
+        K::ProjectMetrics => "cairn://p/cairn/metrics",
+        K::ProjectMetric => "cairn://p/cairn/metrics/execution.queue-wait-p95",
         K::NodeArtifact => "cairn://p/cairn/1/1/builder/plan",
         K::NodePage => "cairn://p/cairn/1/1/builder/pages/board",
         K::NodeTerminal => "cairn://p/cairn/1/1/builder/terminal/dev",

@@ -212,6 +212,10 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
         ["services"] | ["task", _, "services"] => {
             return Ok(CairnResource::ThreadServices { project, home });
         }
+        // The metrics a thread owns, seen from its session and its tasks alike.
+        ["metrics"] | ["task", _, "metrics"] => {
+            return Ok(CairnResource::ThreadMetrics { project, home });
+        }
         ["services", service] | ["task", _, "services", service] => {
             return Ok(CairnResource::ThreadService {
                 project,

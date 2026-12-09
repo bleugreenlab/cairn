@@ -241,7 +241,7 @@ pub(crate) async fn thread_id_for_coordinate_conn(
 }
 
 /// The thread's live session job, if it has one.
-async fn live_session_job_id_conn(
+pub(crate) async fn live_session_job_id_conn(
     conn: &cairn_db::storage::TrackedConnection,
     thread_id: &str,
 ) -> crate::storage::DbResult<Option<String>> {

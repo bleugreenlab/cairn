@@ -101,6 +101,9 @@ impl CairnResource {
             | NodePreview { project, .. }
             | IssuePreview { project, .. }
             | ProjectPreviews { project }
+            | ProjectMetrics { project }
+            | ProjectMetric { project, .. }
+            | NodeMetrics { project, .. }
             | ProjectTerminal { project, .. }
             | ProjectBrowser { project, .. }
             | ProjectSkills { project, .. }
@@ -186,6 +189,7 @@ impl CairnResource {
             | Self::ThreadDbTable { project, .. }
             | Self::ThreadDbRow { project, .. }
             | Self::ThreadServices { project, .. }
+            | Self::ThreadMetrics { project, .. }
             | Self::ThreadService { project, .. }
             | Self::ThreadServiceStatus { project, .. }
             | Self::ThreadServiceLog { project, .. }
@@ -246,6 +250,9 @@ impl CairnResource {
             | Self::NodePreview { project, .. }
             | Self::IssuePreview { project, .. }
             | Self::ProjectPreviews { project }
+            | Self::ProjectMetrics { project }
+            | Self::ProjectMetric { project, .. }
+            | Self::NodeMetrics { project, .. }
             | Self::ProjectTerminal { project, .. }
             | Self::ProjectBrowser { project, .. }
             | Self::ProjectBrowserNetworkRequest { project, .. }
@@ -445,6 +452,7 @@ impl CairnResource {
             | Self::NodeDiff { number, .. }
             | Self::NodeRebase { number, .. }
             | Self::NodePreview { number, .. }
+            | Self::NodeMetrics { number, .. }
             | Self::IssuePreview { number, .. }
             | Self::NodeEras { number, .. }
             | Self::NodeEra { number, .. }
@@ -460,6 +468,7 @@ impl CairnResource {
             | Self::ThreadDbTable { .. }
             | Self::ThreadDbRow { .. }
             | Self::ThreadServices { .. }
+            | Self::ThreadMetrics { .. }
             | Self::ThreadService { .. }
             | Self::ThreadServiceStatus { .. }
             | Self::ThreadServiceLog { .. }
@@ -493,6 +502,8 @@ impl CairnResource {
             | Self::ProjectBrowser { .. }
             | Self::ProjectBrowserNetworkRequest { .. }
             | Self::ProjectPreviews { .. }
+            | Self::ProjectMetrics { .. }
+            | Self::ProjectMetric { .. }
             | Self::Packs
             | Self::Pack { .. }
             | Self::PackItem { .. }
@@ -670,6 +681,7 @@ impl CairnResource {
             | Self::NodeDiff { node_id, .. }
             | Self::NodeRebase { node_id, .. }
             | Self::NodePreview { node_id, .. }
+            | Self::NodeMetrics { node_id, .. }
             | Self::NodeEras { node_id, .. }
             | Self::NodeEra { node_id, .. }
             | Self::NodePages { node_id, .. }

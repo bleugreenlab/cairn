@@ -273,6 +273,12 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     // A few rows per install that takes a declared regenerable path, each a
     // few kilobytes at most (a failure keeps a 4,000-character output tail).
     evict("branch_regenerations", Eviction::SettledRegenerations).budget(16),
+    // Project metrics (cairn/8648): definitions are small and authored, kept
+    // with their project, retired ones included; their readings are kept at
+    // full resolution for a year of observed time, about 105,000 rows a year
+    // for one metric read every five minutes.
+    owned("metrics", "projects").budget(16),
+    evict("metric_readings", Eviction::OldMetricReadings).budget(256),
     // Durable measurement history keeps the since-recording health count true.
     owned("replay_comparisons", "projects"),
     // Pruned by their own owners.
@@ -911,6 +917,10 @@ const WATCHDOG_ROUTINE_AGE_S: i64 = 7 * DAY_S;
 /// The notification center shows a resolved entry for seven days after its
 /// cause resolved; past that no read returns it.
 const RESOLVED_NOTIFICATION_AGE_S: i64 = 7 * DAY_S;
+/// A metric reading is kept at full resolution for a year of observed time
+/// (`metric_readings.at_ms`); a criterion window older than that has no
+/// evidence left to judge.
+pub const METRIC_READING_AGE_S: i64 = 365 * DAY_S;
 /// An ad-hoc compile identity not run for this long is forgotten: its next
 /// run stands on its class prior again and measures itself once.
 const AD_HOC_PROFILE_AGE_S: i64 = 30 * DAY_S;
@@ -1035,6 +1045,11 @@ pub(crate) const WATCHDOG_WALK: &str = "SELECT rowid FROM codex_watchdog_lifecyc
 pub(crate) const RESOLVED_NOTIFICATION_WALK: &str = "SELECT rowid FROM operator_notifications \
      WHERE resolved_at IS NOT NULL AND cause_open = 0 AND owed_until IS NULL \
      AND resolved_at < ?1 ORDER BY resolved_at LIMIT ?2";
+
+/// Metric readings observed before the cutoff, oldest first, on the observed
+/// time index. A `running` attempt is never deleted: recovery finalizes it.
+pub(crate) const METRIC_READING_WALK: &str = "SELECT id FROM metric_readings \
+     WHERE at_ms < ?1 AND status <> 'running' ORDER BY at_ms, id LIMIT ?2";
 
 /// Ad-hoc identities' profiles last updated before the cutoff, as a seek on
 /// the primary key's `(identity_version, command_identity)` prefix.
@@ -1198,6 +1213,9 @@ pub enum Eviction {
     /// center's seven days ago. An open entry, and a failure a recovery still
     /// owes a successor, are never deleted, whatever their age.
     ResolvedNotifications,
+    /// `metric_readings` observed more than [`METRIC_READING_AGE_S`] ago,
+    /// successful and failed alike; a running attempt is never deleted.
+    OldMetricReadings,
     /// `run_queue` rows whose execution, in this database, stopped being live
     /// (superseded, withdrawn, or its issue merged or closed) more than an hour
     /// ago. The queue drops these itself; this rule is the bound when no pass
@@ -1244,7 +1262,7 @@ pub enum Eviction {
 impl Eviction {
     /// The initial order before budget-driven rotation. Watchdog evidence gets
     /// the first runtime turn rather than waiting behind payload-heavy journals.
-    pub const ALL: [Eviction; 20] = [
+    pub const ALL: [Eviction; 21] = [
         Eviction::WatchdogLifecycle,
         Eviction::DoneOutbox,
         Eviction::TerminalStreams,
@@ -1256,6 +1274,7 @@ impl Eviction {
         Eviction::SettledQueueEntries,
         Eviction::AdHocCommandProfiles,
         Eviction::ResolvedNotifications,
+        Eviction::OldMetricReadings,
         Eviction::FinishedRunQueueEntries,
         Eviction::GoneResolutionCleanups,
         Eviction::EndedPinMoves,
@@ -1280,6 +1299,7 @@ impl Eviction {
             Eviction::SettledQueueEntries => "settled_queue_entries",
             Eviction::AdHocCommandProfiles => "ad_hoc_command_profiles",
             Eviction::ResolvedNotifications => "resolved_notifications",
+            Eviction::OldMetricReadings => "old_metric_readings",
             Eviction::FinishedRunQueueEntries => "finished_run_queue_entries",
             Eviction::GoneResolutionCleanups => "gone_resolution_cleanups",
             Eviction::EndedPinMoves => "ended_pin_moves",
@@ -1310,6 +1330,7 @@ impl Eviction {
                 &["command_resource_profiles", "command_duration_profiles"]
             }
             Eviction::ResolvedNotifications => &["operator_notifications"],
+            Eviction::OldMetricReadings => &["metric_readings"],
             Eviction::FinishedRunQueueEntries => &["run_queue"],
             Eviction::GoneResolutionCleanups => &["resolution_cleanups"],
             Eviction::EndedPinMoves => &["inference_pin_moves"],
@@ -1394,6 +1415,7 @@ impl Eviction {
             Eviction::SettledQueueEntries => select_settled_queue_entries(db, now, cursor).await?,
             Eviction::AdHocCommandProfiles => select_ad_hoc_profiles(db, now).await?,
             Eviction::ResolvedNotifications => select_resolved_notifications(db, now).await?,
+            Eviction::OldMetricReadings => select_old_metric_readings(db, now).await?,
             Eviction::FinishedRunQueueEntries => {
                 let cutoff = now - FINISHED_RUN_QUEUE_AGE_S;
                 select_flagged(db, "run_queue", RUN_QUEUE_WALK, cutoff, cursor).await?
@@ -2097,6 +2119,21 @@ async fn select_resolved_notifications(db: &LocalDb, now: i64) -> DbResult<Selec
     Ok(Selection {
         done: rowids.len() < PAGE_ROWS,
         deletes: vec![("operator_notifications", rowids)],
+        ..Selection::default()
+    })
+}
+
+/// `now` is seconds; `metric_readings.at_ms` is milliseconds.
+async fn select_old_metric_readings(db: &LocalDb, now: i64) -> DbResult<Selection> {
+    let cutoff_ms = (now - METRIC_READING_AGE_S).saturating_mul(1_000);
+    let rowids = db
+        .query_all(METRIC_READING_WALK, (cutoff_ms, PAGE_ROWS as i64), |row| {
+            row.i64(0)
+        })
+        .await?;
+    Ok(Selection {
+        done: rowids.len() < PAGE_ROWS,
+        deletes: vec![("metric_readings", rowids)],
         ..Selection::default()
     })
 }

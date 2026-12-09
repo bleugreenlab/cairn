@@ -50,6 +50,7 @@ pub const RESERVED_NODE_SEGMENTS: &[&str] = &[
     "rebase",
     "preview",
     "db",
+    "metrics",
     // Retired surfaces (tenet 1313): reserved so an address under them is
     // refused with the service shape that replaced them, never read as an
     // artifact type-name.
@@ -456,6 +457,13 @@ pub enum CairnResource {
     /// The services a thread owns: processes the runner supervises from
     /// packages the thread wrote, rather than from the repository.
     ThreadServices {
+        project: String,
+        #[cfg_attr(feature = "serde", serde(rename = "name"))]
+        home: ThreadHome,
+    },
+    /// The metrics a thread owns: a view of the project's metrics collection
+    /// filtered to this thread's. A thread's tasks see their thread's metrics.
+    ThreadMetrics {
         project: String,
         #[cfg_attr(feature = "serde", serde(rename = "name"))]
         home: ThreadHome,
@@ -948,6 +956,25 @@ pub enum CairnResource {
     /// Every preview a project has, live or as it last stood.
     ProjectPreviews {
         project: String,
+    },
+    /// The project's metrics: named, owned numbers Cairn reads on a schedule.
+    ProjectMetrics {
+        project: String,
+    },
+    /// One project metric. `name` is a single opaque path segment that may
+    /// carry dots and hyphens (`execution.queue-wait-p95`).
+    ProjectMetric {
+        project: String,
+        name: String,
+    },
+    /// `metrics` under an issue node (or its task, which folds to the node).
+    /// An issue node owns no metrics; this address exists so `cairn:~/metrics`
+    /// from a node reads an explanation rather than an artifact named metrics.
+    NodeMetrics {
+        project: String,
+        number: i32,
+        exec_seq: i32,
+        node_id: String,
     },
     ProjectTerminal {
         project: String,
@@ -1544,6 +1571,9 @@ impl CairnResource {
             Self::ProjectPreviews { .. } => ResourceKind::ProjectPreviews,
             Self::IssuePreview { .. } => ResourceKind::IssuePreview,
             Self::NodePreview { .. } => ResourceKind::NodePreview,
+            Self::ProjectMetrics { .. } => ResourceKind::ProjectMetrics,
+            Self::ProjectMetric { .. } => ResourceKind::ProjectMetric,
+            Self::NodeMetrics { .. } => ResourceKind::NodeMetrics,
             Self::Issue { .. } => ResourceKind::Issue,
             Self::ProjectThreads { .. } => ResourceKind::ProjectThreads,
             Self::Thread { .. } => ResourceKind::Thread,
@@ -1553,6 +1583,7 @@ impl CairnResource {
             Self::ThreadDbTable { .. } => ResourceKind::ThreadDbTable,
             Self::ThreadDbRow { .. } => ResourceKind::ThreadDbRow,
             Self::ThreadServices { .. } => ResourceKind::ThreadServices,
+            Self::ThreadMetrics { .. } => ResourceKind::ThreadMetrics,
             Self::ThreadService { .. } => ResourceKind::ThreadService,
             Self::ThreadServiceStatus { .. } => ResourceKind::ThreadServiceStatus,
             Self::ThreadServiceLog { .. } => ResourceKind::ThreadServiceLog,

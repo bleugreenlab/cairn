@@ -2285,6 +2285,7 @@ fn project_parser_literals_are_reserved_thread_names() {
         "images",
         "issues",
         "messages",
+        "metrics",
         "publish",
         "recipes",
         "references",
@@ -2303,6 +2304,55 @@ fn project_parser_literals_are_reserved_thread_names() {
             "project parser literal must be reserved for thread names: {literal}"
         );
     }
+}
+
+#[test]
+fn metrics_addresses_parse_at_project_thread_and_node_level() {
+    let uri = "cairn://p/cairn/metrics/execution.queue-wait-p95";
+    let metric = parse_uri(uri).unwrap();
+    assert_eq!(
+        metric,
+        CairnResource::ProjectMetric {
+            project: "cairn".into(),
+            name: "execution.queue-wait-p95".into(),
+        }
+    );
+    assert_eq!(metric.to_uri(), uri);
+    assert_eq!(
+        parse_uri("cairn://p/cairn/metrics").unwrap().kind(),
+        ResourceKind::ProjectMetrics
+    );
+
+    for uri in [
+        "cairn://p/cairn/harness/metrics",
+        "cairn://p/cairn/harness/task/x/metrics",
+    ] {
+        let thread = crate::delegate_thread_descendant(parse_uri(uri).unwrap()).unwrap();
+        assert_eq!(
+            thread,
+            CairnResource::ThreadMetrics {
+                project: "cairn".into(),
+                home: crate::types::ThreadHome::top("harness"),
+            },
+            "{uri}"
+        );
+    }
+
+    let node = CairnResource::NodeMetrics {
+        project: "cairn".into(),
+        number: 1,
+        exec_seq: 1,
+        node_id: "builder".into(),
+    };
+    for uri in [
+        "cairn://p/cairn/1/1/builder/metrics",
+        "cairn://p/cairn/1/1/builder/task/t/metrics",
+    ] {
+        assert_eq!(parse_uri(uri).unwrap(), node, "{uri}");
+    }
+    assert_eq!(node.to_uri(), "cairn://p/cairn/1/1/builder/metrics");
+
+    assert!(crate::thread_name::validate_thread_name("metrics").is_err());
 }
 
 #[test]

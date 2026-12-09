@@ -718,7 +718,35 @@ fn classify_page_call(
     }
 }
 
+/// Whether `change` pushes one reading to a metric of the run's project: the
+/// one write a thread's service may make beyond a call's own records, on its
+/// own account (its timers) as well as inside a call. Only syntactic here;
+/// the metric dispatch accepts it only when the service's owning thread owns
+/// the metric, and refuses a project service.
+fn metric_push(run: &ServiceRun, change: &Value) -> bool {
+    matches!(run.owner, super::ServiceOwner::Thread { .. })
+        && change.get("mode").and_then(Value::as_str) == Some("append")
+        && change
+            .get("target")
+            .and_then(Value::as_str)
+            .and_then(|target| project_resource(run, target))
+            .is_some_and(|resource| matches!(resource, CairnResource::ProjectMetric { .. }))
+}
+
+/// Whether every change of a `write` pushes a metric reading.
+fn all_metric_pushes(run: &ServiceRun, payload: &Value) -> bool {
+    payload
+        .get("changes")
+        .and_then(Value::as_array)
+        .is_some_and(|changes| {
+            !changes.is_empty() && changes.iter().all(|change| metric_push(run, change))
+        })
+}
+
 fn classify_standing(run: &ServiceRun, tool: &str, payload: &Value) -> Result<(), String> {
+    if tool == "write" && all_metric_pushes(run, payload) {
+        return Ok(());
+    }
     let home = run.home();
     let outside = |what: String| {
         format!(
@@ -867,11 +895,12 @@ fn classify_delegated(
             for change in &changes {
                 let target = change.get("target").and_then(Value::as_str).unwrap_or("");
                 let mode = change.get("mode").and_then(Value::as_str).unwrap_or("");
-                let allowed = project_resource(run, target).is_some_and(|resource| {
-                    writable(&resource, mode)
-                        || own_thread
-                            .is_some_and(|thread| thread_db_writable(&resource, thread, mode))
-                });
+                let allowed = metric_push(run, change)
+                    || project_resource(run, target).is_some_and(|resource| {
+                        writable(&resource, mode)
+                            || own_thread
+                                .is_some_and(|thread| thread_db_writable(&resource, thread, mode))
+                    });
                 if !allowed {
                     return Err(refused(format!(
                         "`{mode}` `{target}`: a call writes only comments, messages, and the calling thread's database"
@@ -1070,6 +1099,64 @@ mod tests {
             &json!({"changes": [{"target": "cairn://p/cairn/spanish/db/rows", "mode": "create"}]})
         )
         .is_err());
+    }
+
+    /// A thread's service may push a reading to a metric of its project, on
+    /// its own account or inside its thread's call, and nothing more there:
+    /// no definition, patch or other project's metric, and a project service
+    /// not at all. Whether its thread owns the metric is the dispatch's check.
+    #[test]
+    fn a_thread_service_may_push_metric_readings_and_nothing_else_of_metrics() {
+        let write = |run: &ServiceRun, target: &str, mode: &str| {
+            classify(
+                run,
+                "write",
+                &json!({"changes": [{"target": target, "mode": mode, "payload": {"value": 1}}]}),
+            )
+        };
+        let mut standing = run(ServiceRunRole::Standing);
+        standing.owner = spanish();
+        standing.service = "tutor".into();
+        let mut owner_call = run(ServiceRunRole::Delegated {
+            caller_kind: CallerKind::Schedule,
+            acting_for: "cairn://p/cairn/spanish".into(),
+            scope: DelegatedScope::Owner {
+                thread: "spanish".into(),
+            },
+        });
+        owner_call.owner = spanish();
+        for thread_service in [&standing, &owner_call] {
+            assert!(write(
+                thread_service,
+                "cairn:@/metrics/cloudflare.errors",
+                "append"
+            )
+            .is_ok());
+            assert!(write(thread_service, "cairn://p/cairn/metrics/x", "append").is_ok());
+            for (target, mode) in [
+                ("cairn:@/metrics/x", "patch"),
+                ("cairn:@/metrics", "append"),
+                ("cairn://p/other/metrics/x", "append"),
+            ] {
+                assert!(
+                    write(thread_service, target, mode).is_err(),
+                    "{mode} {target}"
+                );
+            }
+        }
+        // A push beside any other write is judged as that write.
+        let mixed = classify(
+            &standing,
+            "write",
+            &json!({"changes": [
+                {"target": "cairn:@/metrics/x", "mode": "append"},
+                {"target": "cairn://p/cairn/12/comments", "mode": "append"}
+            ]}),
+        );
+        assert!(mixed.is_err());
+        let project_standing = run(ServiceRunRole::Standing);
+        assert!(write(&project_standing, "cairn:@/metrics/x", "append").is_err());
+        assert!(write(&delegated(), "cairn:@/metrics/x", "append").is_err());
     }
 
     fn delegated() -> ServiceRun {

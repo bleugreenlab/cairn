@@ -391,6 +391,14 @@ pub fn build_project_previews_uri(project: &str) -> String {
     format!("{}/previews", build_project_uri(project))
 }
 
+pub fn build_project_metrics_uri(project: &str) -> String {
+    format!("{}/metrics", build_project_uri(project))
+}
+
+pub fn build_project_metric_uri(project: &str, name: &str) -> String {
+    format!("{}/{name}", build_project_metrics_uri(project))
+}
+
 pub fn build_issue_executions_uri(project: &str, number: i32) -> String {
     format!("{}/executions", build_issue_uri(project, number))
 }
@@ -587,6 +595,10 @@ fn build_node_diff_uri(project: &str, number: i32, exec_seq: i32, node_id: &str)
 
 pub fn build_node_preview_uri(project: &str, number: i32, exec_seq: i32, node_id: &str) -> String {
     build_node_subresource_uri(project, number, exec_seq, node_id, "preview")
+}
+
+pub fn build_node_metrics_uri(project: &str, number: i32, exec_seq: i32, node_id: &str) -> String {
+    build_node_subresource_uri(project, number, exec_seq, node_id, "metrics")
 }
 
 pub fn build_node_terminal_uri(
@@ -1226,6 +1238,11 @@ pub fn build_thread_services_uri(project: &str, home: &ThreadHome) -> String {
     format!("{}/services", build_thread_uri(project, home))
 }
 
+/// The metrics a thread owns, a filtered view of the project's collection.
+pub fn build_thread_metrics_uri(project: &str, home: &ThreadHome) -> String {
+    format!("{}/metrics", build_thread_uri(project, home))
+}
+
 /// One thread-owned service, and the home its runs act under.
 pub fn build_thread_service_uri(project: &str, home: &ThreadHome, service: &str) -> String {
     format!("{}/{service}", build_thread_services_uri(project, home))
@@ -1465,6 +1482,7 @@ impl CairnResource {
                 pk,
             ),
             Self::ThreadServices { project, home } => build_thread_services_uri(project, home),
+            Self::ThreadMetrics { project, home } => build_thread_metrics_uri(project, home),
             Self::ThreadService {
                 project,
                 home,
@@ -1862,6 +1880,14 @@ impl CairnResource {
             } => build_node_preview_uri(project, *number, *exec_seq, node_id),
             Self::IssuePreview { project, number } => build_issue_preview_uri(project, *number),
             Self::ProjectPreviews { project } => build_project_previews_uri(project),
+            Self::ProjectMetrics { project } => build_project_metrics_uri(project),
+            Self::ProjectMetric { project, name } => build_project_metric_uri(project, name),
+            Self::NodeMetrics {
+                project,
+                number,
+                exec_seq,
+                node_id,
+            } => build_node_metrics_uri(project, *number, *exec_seq, node_id),
             Self::ProjectTerminal { project, slug } => build_project_terminal_uri(project, slug),
             Self::ProjectBrowser { project, slug } => build_project_browser_uri(project, slug),
             Self::ProjectBrowserNetworkRequest {

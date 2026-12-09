@@ -297,6 +297,10 @@ const OPERATIONAL: &[&str] = &[
     "pr_publish_attempts",
     "prepared_ordinary_launches",
     "prepared_runtime_calls",
+    // A copied definition would be read on schedule by the preview's runner
+    // and alert its copied threads.
+    "metric_readings",
+    "metrics",
     "preview_captures",
     "preview_events",
     "previews",

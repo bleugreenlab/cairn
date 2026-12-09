@@ -3910,6 +3910,7 @@ impl Orchestrator {
             // each delivery can launch a thread's turn.
             crate::orchestrator::wakes::evaluate_pending_rebuild_wakes(&orch).await;
             crate::orchestrator::wakes::measures::validate_pending_measures_at_boot(&orch).await;
+            crate::orchestrator::wakes::metrics::validate_pending_metrics_at_boot(&orch).await;
         });
     }
 

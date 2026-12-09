@@ -19,6 +19,7 @@ mod globals;
 mod inference;
 mod issues;
 mod jobs;
+mod metrics;
 mod models;
 mod nodes;
 mod operator;
@@ -194,6 +195,10 @@ pub const RESOURCE_CONTRACTS: &[ResourceContract] = &[
     previews::PROJECT_PREVIEWS_CONTRACT,
     previews::ISSUE_PREVIEW_CONTRACT,
     previews::NODE_PREVIEW_CONTRACT,
+    metrics::PROJECT_METRICS_CONTRACT,
+    metrics::PROJECT_METRIC_CONTRACT,
+    metrics::THREAD_METRICS_CONTRACT,
+    metrics::NODE_METRICS_CONTRACT,
     issues::ISSUE_CONTRACT,
     issues::PROJECT_THREADS_CONTRACT,
     issues::THREAD_CONTRACT,
