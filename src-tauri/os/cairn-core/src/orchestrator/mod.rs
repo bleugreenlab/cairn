@@ -822,6 +822,7 @@ impl OrchestratorBuilder {
             agent_memory: Arc::default(),
             startup_readiness: self.startup_readiness,
             host_network: self.host_network,
+            start_attempts: Arc::default(),
             restart_resume_pass_over: Arc::default(),
             fleet,
             object_plane: Arc::new(crate::orchestrator::object_plane::ObjectPlaneState::default()),
@@ -1560,6 +1561,10 @@ pub struct Orchestrator {
     /// admission holds network-dependent launches on. See
     /// [`crate::services::host_network`].
     pub host_network: Arc<crate::services::host_network::HostNetwork>,
+    /// How far each start through ordinary admission got: its handshake, and
+    /// whether its input reached the provider. See
+    /// [`crate::backends::start_attempt`].
+    pub(crate) start_attempts: Arc<crate::backends::start_attempt::StartAttempts>,
     /// Whether this process's boot resume pass has finished, however it
     /// finished. It never reopens. A host that runs no pass never sets it, so it
     /// never reports a resume as having not taken.

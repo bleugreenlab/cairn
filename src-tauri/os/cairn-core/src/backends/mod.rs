@@ -44,6 +44,7 @@ pub(crate) mod retention;
 pub(crate) mod rewind_checkpoint;
 mod run_state;
 pub(crate) use run_state::is_task_spawned_run;
+pub(crate) mod start_attempt;
 
 #[cfg(any(test, feature = "test-utils"))]
 pub(crate) fn transition_recording_run_to_live(

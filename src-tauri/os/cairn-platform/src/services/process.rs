@@ -158,6 +158,23 @@ pub trait ChildProcess: Send {
     }
 }
 
+/// Kill `child` and wait, at most `bound`, for the kernel to reap it. Answers
+/// whether it was reaped: only then is the process provably gone, rather than
+/// signalled and perhaps still holding what it had open.
+pub fn kill_and_reap(child: &mut dyn ChildProcess, bound: std::time::Duration) -> bool {
+    let _ = child.kill();
+    let deadline = std::time::Instant::now() + bound;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            _ => return false,
+        }
+    }
+}
+
 /// RAII guard that SIGKILLs an inline command's process group if it is dropped
 /// while still armed.
 ///

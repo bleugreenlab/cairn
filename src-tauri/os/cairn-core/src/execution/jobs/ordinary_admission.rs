@@ -6,6 +6,10 @@ use crate::storage::RowExt;
 use std::sync::Arc;
 
 use super::private_lane::WORKSPACE;
+
+mod host_offline;
+pub(super) use host_offline::launch_owed_successors;
+
 const OWNER: &str = "ordinary-session-promoter";
 
 /// The lease owner this boot's promoter stamps on private rows. The boot id
@@ -749,6 +753,7 @@ fn defer_stateless_start(
                     &error,
                     TurnDelivery::Unknown,
                     deferred.launch_claim.take(),
+                    None,
                 );
             }
             return;
@@ -772,6 +777,7 @@ fn defer_stateless_start(
                 &error,
                 TurnDelivery::Unknown,
                 deferred.launch_claim.take(),
+                None,
             );
         }
         // Dropping `deferred` releases its launch claim, now that the process
@@ -1019,9 +1025,14 @@ fn start_leased(
     let session_id = snapshot.session_id.clone();
     let job_id = snapshot.job_id.clone();
     let turn_id = snapshot.turn_id.clone();
+    // The exact launch, which a successor replays if this start is cut off by
+    // this machine's outage.
+    let replay = snapshot.clone();
     let mut registration = None;
     let mut delivery = TurnDelivery::Unknown;
+    orch.start_attempts.open(&run_id);
     let result = start_leased_inner(orch, &lease, snapshot, &mut registration, &mut delivery);
+    let attempt = orch.start_attempts.take(&run_id);
     if let Err(error) = &result {
         let launch_lock = orch.job_launch_lock(&job_id);
         let launch_guard = launch_lock
@@ -1037,7 +1048,19 @@ fn start_leased(
                 .capture_turn_owner_for_identity(identity)
                 .is_some_and(|owner| owner.turn_id() != turn_id)
         });
-        if !newer_turn {
+        // A process that registered got past its handshake, so only a start
+        // whose process never did can have been cut off by an outage.
+        let outage = (!newer_turn && registration.is_none())
+            .then(|| {
+                attempt
+                    .as_ref()
+                    .and_then(|attempt| host_offline::attributable_outage(orch, attempt))
+            })
+            .flatten();
+        // A start the outage may take keeps its lease until the transition
+        // answers, so the lease is journalled for what actually happened and
+        // covers the run while the transition writes.
+        if !newer_turn && outage.is_none() {
             // Journal only the lease this launch held. Never take a claim from
             // the current run-id pointer: it may belong to a replacement.
             let state = if registration.is_some() {
@@ -1055,6 +1078,28 @@ fn start_leased(
             }
         }
         drop(launch_guard);
+        if let (Some(episode), Some(attempt)) = (outage.as_deref(), attempt.as_ref()) {
+            let owed = host_offline::owe_successor(orch, &replay, episode, error, attempt)
+                .unwrap_or_else(|owe_error| {
+                    log::warn!(
+                        "could not owe run {run_id} a successor after this machine's outage: {owe_error}"
+                    );
+                    false
+                });
+            let state = if owed { "cancelled" } else { "failed" };
+            if let Err(finish_error) = finish(orch, &lease, state, Some(error)) {
+                if !owed {
+                    return Err(format!(
+                        "{error}; additionally failed to terminalize admission lease: {finish_error}"
+                    ));
+                }
+                log::warn!("ordinary admission {run_id} lease was not journalled after its outage: {finish_error}");
+            }
+            if owed {
+                host_offline::launch_owed_successor(orch, &run_id);
+                return Ok(false);
+            }
+        }
         terminalize_failed_start(
             orch,
             &run_id,
@@ -1064,9 +1109,32 @@ fn start_leased(
             error,
             delivery,
             None,
+            attempt.as_ref(),
         );
     }
     result
+}
+
+fn session_start_of(start: crate::storage::PreparedSessionStart) -> crate::backends::SessionStart {
+    match start {
+        crate::storage::PreparedSessionStart::New { session_id } => {
+            crate::backends::SessionStart::New { session_id }
+        }
+        crate::storage::PreparedSessionStart::Resume {
+            session_id,
+            backend_id,
+        } => crate::backends::SessionStart::Resume {
+            session_id,
+            backend_id,
+        },
+        crate::storage::PreparedSessionStart::Fork {
+            session_id,
+            source_backend_id,
+        } => crate::backends::SessionStart::Fork {
+            session_id,
+            source_backend_id,
+        },
+    }
 }
 
 /// Fail a launch whose start failed after its source was told admission owns
@@ -1084,7 +1152,10 @@ fn terminalize_failed_start(
     error: &str,
     delivery: TurnDelivery,
     launch_claim: Option<crate::orchestrator::JobLaunchClaim>,
+    attempt: Option<&crate::backends::start_attempt::StartAttempt>,
 ) {
+    let start_phase = attempt.map(|attempt| attempt.phase.as_str());
+    let handshake_started_at = attempt.and_then(|attempt| attempt.handshake_started_at);
     let launch_lock = orch.job_launch_lock(job_id);
     let launch_guard = launch_lock
         .lock()
@@ -1143,9 +1214,17 @@ fn terminalize_failed_start(
                     if !preserve_run {
                         conn.execute(
                             "UPDATE runs SET status='crashed',error_message=?1,exit_reason='session_start_failed',
-                             exited_at=?2,updated_at=?2 WHERE id=?3 AND status IN ('starting','live')
+                             exited_at=?2,updated_at=?2,start_phase=?5,handshake_started_at=?6
+                             WHERE id=?3 AND status IN ('starting','live')
                              AND NOT EXISTS (SELECT 1 FROM turns WHERE run_id=?3 AND id!=?4 AND state IN ('pending','running'))",
-                            cairn_db::turso::params![error.as_str(), now, run_id.as_str(), turn_id.as_str()],
+                            cairn_db::turso::params![
+                                error.as_str(),
+                                now,
+                                run_id.as_str(),
+                                turn_id.as_str(),
+                                start_phase,
+                                handshake_started_at
+                            ],
                         ).await?;
                     }
                     Ok(())
@@ -1286,25 +1365,7 @@ fn start_leased_inner(
     }
     transition(orch, lease, "leased", "starting")?;
     let prompt = snapshot.prompt.clone();
-    let session_start = match snapshot.session_start {
-        crate::storage::PreparedSessionStart::New { session_id } => {
-            crate::backends::SessionStart::New { session_id }
-        }
-        crate::storage::PreparedSessionStart::Resume {
-            session_id,
-            backend_id,
-        } => crate::backends::SessionStart::Resume {
-            session_id,
-            backend_id,
-        },
-        crate::storage::PreparedSessionStart::Fork {
-            session_id,
-            source_backend_id,
-        } => crate::backends::SessionStart::Fork {
-            session_id,
-            source_backend_id,
-        },
-    };
+    let session_start = session_start_of(snapshot.session_start);
     let agent_config: Option<AgentConfig> = serde_json::from_value(snapshot.agent_config)
         .map_err(|e| format!("restore ordinary agent config: {e}"))?;
     let output: Option<OutputSchemaInfo> = snapshot
@@ -2640,6 +2701,29 @@ mod tests {
         n: u32,
         run_status: &str,
     ) {
+        queue_launch_with(
+            orch,
+            template,
+            n,
+            run_status,
+            crate::storage::PreparedSessionStart::New {
+                session_id: format!("s{n}"),
+            },
+            None,
+        )
+        .await;
+    }
+
+    /// [`queue_launch`] with the prepared launch's session start and pinned
+    /// account given; answers the launch it persisted.
+    async fn queue_launch_with(
+        orch: &Orchestrator,
+        template: &crate::storage::PreparedOrdinaryLaunch,
+        n: u32,
+        run_status: &str,
+        session_start: crate::storage::PreparedSessionStart,
+        provider_account_id: Option<&str>,
+    ) -> crate::storage::PreparedOrdinaryLaunch {
         orch.db.local.execute_script(format!("\
             INSERT INTO jobs(id,execution_id,recipe_node_id,issue_id,project_id,node_name,uri_segment,status,current_session_id,created_at,updated_at) VALUES('j{n}','e','builder{n}','i','p','Builder','builder{n}','running','s{n}',1,1);\
             INSERT INTO sessions(id,job_id,backend,status,sequence,created_at,updated_at) VALUES('s{n}','j{n}','claude','open',1,1,1);\
@@ -2654,12 +2738,12 @@ mod tests {
         launch.run_id = format!("r{n}");
         launch.session_id = format!("s{n}");
         launch.turn_id = format!("t{n}");
-        launch.session_start = crate::storage::PreparedSessionStart::New {
-            session_id: format!("s{n}"),
-        };
-        crate::storage::persist_prepared_ordinary_launch(&orch.db.local, launch)
+        launch.session_start = session_start;
+        launch.provider_account_id = provider_account_id.map(str::to_string);
+        crate::storage::persist_prepared_ordinary_launch(&orch.db.local, launch.clone())
             .await
             .unwrap();
+        launch
     }
 
     /// DDL cannot run inside the concurrent transactions `execute_script` opens.
@@ -6177,6 +6261,600 @@ mod tests {
             orch.process_state.has_process("cold"),
             Some(false),
             "no process is left registered"
+        );
+    }
+
+    /// How a [`CutOffBackend`] start of one run fails.
+    #[derive(Clone, Copy)]
+    enum Cutoff {
+        /// A handshake request timed out before any input; `reaped` is
+        /// whether the driver proved the process it started gone.
+        BeforeInput { reaped: bool },
+        /// The same timeout text, after the input was handed over.
+        AfterInput,
+        /// A refusal during the handshake (signed out, say).
+        Refused,
+    }
+
+    /// Each start's run, prompt, and session start (`new:<id>` or
+    /// `resume:<conversation>`).
+    type Seen = Arc<Mutex<Vec<(String, String, String)>>>;
+
+    /// A backend that marks its handshake and input boundary where the real
+    /// drivers do, fails the runs it is told to once each, and records every
+    /// start.
+    struct CutOffBackend {
+        cut: Arc<Mutex<std::collections::HashMap<String, Cutoff>>>,
+        seen: Seen,
+    }
+
+    const CUT_OFF_TIMEOUT: &str = "Antigravity ACP `session/new` timed out after 30s";
+
+    impl AgentBackend for CutOffBackend {
+        fn name(&self) -> &str {
+            "Claude"
+        }
+        fn is_available(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn discover_models(&self) -> Result<Vec<DiscoveredModel>, String> {
+            Ok(Vec::new())
+        }
+        fn serves(
+            &self,
+            _: &crate::orchestrator::Orchestrator,
+            _: Option<&str>,
+        ) -> Vec<cairn_models::types::catalog::ServedVerb> {
+            Vec::new()
+        }
+        fn start_session(
+            &self,
+            config: SessionConfig,
+            orch: &Orchestrator,
+            _admitted: crate::backends::Admitted,
+        ) -> Result<(), String> {
+            let run_id = config.run_id.clone();
+            let start = match &config.session_start {
+                crate::backends::SessionStart::New { session_id } => format!("new:{session_id}"),
+                crate::backends::SessionStart::Resume { backend_id, .. } => {
+                    format!("resume:{backend_id}")
+                }
+                _ => "other".to_string(),
+            };
+            self.seen
+                .lock()
+                .unwrap()
+                .push((run_id.clone(), config.prompt.clone(), start));
+            orch.start_attempts.handshake_began(&run_id);
+            let cut = self.cut.lock().unwrap().remove(&run_id);
+            match cut {
+                Some(Cutoff::BeforeInput { reaped }) => {
+                    orch.start_attempts.handshake_timed_out(&run_id, reaped);
+                    return Err(CUT_OFF_TIMEOUT.into());
+                }
+                Some(Cutoff::AfterInput) => {
+                    orch.start_attempts.delivering_input(&run_id);
+                    return Err(CUT_OFF_TIMEOUT.into());
+                }
+                Some(Cutoff::Refused) => return Err("Antigravity is signed out".into()),
+                None => {}
+            }
+            orch.start_attempts.delivering_input(&run_id);
+            orch.process_state
+                .register_process(
+                    run_id.clone(),
+                    crate::agent_process::process::RunHandle::test_handle(
+                        Some(config.session_start.session_id()),
+                        None,
+                    ),
+                )
+                .map_err(|error| error.to_string())?;
+            Ok(())
+        }
+        fn supports_resume(&self) -> bool {
+            true
+        }
+        fn supports_warm_processes(&self) -> bool {
+            true
+        }
+    }
+
+    fn install_cut_off(orch: &Orchestrator, cuts: &[(&str, Cutoff)]) -> (Seen, impl Sized) {
+        let cut = Arc::new(Mutex::new(
+            cuts.iter()
+                .map(|(run, cutoff)| (run.to_string(), *cutoff))
+                .collect::<std::collections::HashMap<_, _>>(),
+        ));
+        let seen = Seen::default();
+        let (held, recorded) = (cut.clone(), seen.clone());
+        let backend = crate::orchestrator::session::install_orchestrator_test_session_backend(
+            orch,
+            move || {
+                Box::new(CutOffBackend {
+                    cut: held.clone(),
+                    seen: recorded.clone(),
+                })
+            },
+        );
+        (seen, backend)
+    }
+
+    /// A run's status, exit reason and recorded start phase.
+    async fn run_end(orch: &Orchestrator, run: &str) -> (String, Option<String>, Option<String>) {
+        orch.db
+            .local
+            .query_one(
+                "SELECT status, exit_reason, start_phase FROM runs WHERE id=?1",
+                (run.to_string(),),
+                |row| Ok((row.text(0)?, row.opt_text(1)?, row.opt_text(2)?)),
+            )
+            .await
+            .unwrap()
+    }
+
+    /// The successor launched for `predecessor`'s cut-off start.
+    async fn successor_of(orch: &Orchestrator, predecessor: &str) -> Option<String> {
+        orch.db
+            .local
+            .query_opt(
+                "SELECT successor_run_id FROM host_offline_relaunches WHERE predecessor_run_id=?1 AND state='launched'",
+                (predecessor.to_string(),),
+                |row| row.text(0),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn runs_of(orch: &Orchestrator, job: &str) -> String {
+        text(
+            orch,
+            &format!("SELECT CAST(COUNT(*) AS TEXT) FROM runs WHERE job_id='{job}'"),
+        )
+        .await
+    }
+
+    async fn provider_holds(orch: &Orchestrator) -> String {
+        text(
+            orch,
+            "SELECT CAST(COUNT(*) AS TEXT) FROM provider_limit_holds",
+        )
+        .await
+    }
+
+    /// Promote until `run` has left `starting`.
+    async fn promote_until_settled(orch: &Orchestrator, run: &str) {
+        for _ in 0..200 {
+            let promoting = orch.clone();
+            tokio::task::spawn_blocking(move || promote_and_settle(&promoting))
+                .await
+                .unwrap();
+            if run_end(orch, run).await.0 != "starting" {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("{run} never settled");
+    }
+
+    /// cairn/8733: a start whose handshake times out before its input while
+    /// this machine has no route ends `host_offline`, not failed. Its turn
+    /// stays pending on one successor, which waits for the route and then
+    /// sends the same input once, on a new conversation as the failed New
+    /// would have. No provider hold is armed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_start_cut_off_by_an_outage_waits_and_its_successor_replays_it_once() {
+        let (orch, snapshot) = empty_lane_fixture("host-offline-cut-off.db", roomy_gc()).await;
+        queue_launch(&orch, &snapshot, 1, "starting").await;
+        let (seen, _backend) =
+            install_cut_off(&orch, &[("r1", Cutoff::BeforeInput { reaped: true })]);
+        let hold = go_offline(&orch).await;
+        promote_until_settled(&orch, "r1").await;
+
+        assert_eq!(
+            run_end(&orch, "r1").await,
+            (
+                "exited".into(),
+                Some("host_offline".into()),
+                Some("handshake".into())
+            )
+        );
+        let successor = successor_of(&orch, "r1")
+            .await
+            .expect("one successor is owed and launched");
+        assert_eq!(
+            text(
+                &orch,
+                "SELECT state || ':' || run_id FROM turns WHERE id='t1'"
+            )
+            .await,
+            format!("pending:{successor}"),
+            "the turn and its input moved to the successor"
+        );
+        assert_eq!(
+            text(&orch, "SELECT status FROM jobs WHERE id='j1'").await,
+            "running"
+        );
+        let request = format!("ordinary-admission:{successor}");
+        assert_eq!(request_state(&orch, &request).await.0, "queued");
+        assert_eq!(
+            wait_episode(&orch, &request).await,
+            Some(hold.episode_id.clone()),
+            "the successor waits for the route like any held launch"
+        );
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "nothing starts while offline"
+        );
+        assert_eq!(
+            orch.process_state.has_process("r1"),
+            Some(false),
+            "no output of the cut-off start has a process to land through"
+        );
+
+        come_back(&orch).await;
+        until_state(&orch, &request, &["active"]).await;
+        settle(&orch).await;
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "the successor started once: {seen:?}");
+        assert_eq!(seen[1].0, successor);
+        assert_eq!(seen[1].1, seen[0].1, "the same input, sent once");
+        assert_eq!(seen[1].2, "new:s1", "a failed New opens a new conversation");
+        assert_eq!(
+            text(&orch, "SELECT state FROM turns WHERE id='t1'").await,
+            "running"
+        );
+        assert_eq!(provider_holds(&orch).await, "0");
+    }
+
+    /// cairn/8733: the outage takes a failure only when the start ended in its
+    /// handshake on a timeout, with its process reaped, and a confirmed outage
+    /// overlapped it. Online (an outage long over), after the input, with the
+    /// process unproven gone, or on a refusal, the start fails as before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn only_a_reaped_timeout_before_input_during_an_outage_is_the_hosts() {
+        let (orch, snapshot) = empty_lane_fixture("host-offline-attribution.db", roomy_gc()).await;
+        crate::storage::host_network::begin_host_network_episode(
+            &orch.db.local,
+            "past",
+            crate::services::host_network::LOCAL_HOST,
+            100,
+            "no_route",
+        )
+        .await
+        .unwrap();
+        crate::storage::host_network::end_host_network_episode(
+            &orch.db.local,
+            "past",
+            200,
+            "route",
+        )
+        .await
+        .unwrap();
+        let (_seen, _backend) = install_cut_off(
+            &orch,
+            &[
+                ("r1", Cutoff::BeforeInput { reaped: true }),
+                ("r2", Cutoff::AfterInput),
+                ("r3", Cutoff::BeforeInput { reaped: false }),
+                ("r4", Cutoff::Refused),
+            ],
+        );
+        queue_launch(&orch, &snapshot, 1, "starting").await;
+        promote_until_settled(&orch, "r1").await;
+
+        go_offline(&orch).await;
+        for n in 2..=4 {
+            queue_launch(&orch, &snapshot, n, "starting").await;
+            promote_until_settled(&orch, &format!("r{n}")).await;
+        }
+        for (run, phase) in [
+            ("r1", "handshake"),
+            ("r2", "input_delivery"),
+            ("r3", "handshake"),
+            ("r4", "handshake"),
+        ] {
+            assert_eq!(
+                run_end(&orch, run).await,
+                (
+                    "crashed".into(),
+                    Some("session_start_failed".into()),
+                    Some(phase.into())
+                ),
+                "{run}"
+            );
+            assert_eq!(
+                text(
+                    &orch,
+                    &format!("SELECT state FROM turns WHERE run_id='{run}'")
+                )
+                .await,
+                "failed",
+                "{run}"
+            );
+        }
+        assert_eq!(
+            text(
+                &orch,
+                "SELECT CAST(COUNT(*) AS TEXT) FROM host_offline_relaunches"
+            )
+            .await,
+            "0"
+        );
+    }
+
+    /// cairn/8733: the debt is what launches the successor, once. Duplicate
+    /// wakes and promoter passes find it already launched. A debt left owed
+    /// (by a restart, or by a launch that failed and rolled its claim back) is
+    /// launched by the next promoter pass, with no restart, exactly once; one
+    /// whose turn was settled first launches nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_owed_successor_launches_once_and_never_after_its_turn_settled() {
+        let (orch, snapshot) = empty_lane_fixture("host-offline-owed.db", roomy_gc()).await;
+        let (_seen, _backend) =
+            install_cut_off(&orch, &[("r1", Cutoff::BeforeInput { reaped: true })]);
+        let hold = go_offline(&orch).await;
+        queue_launch(&orch, &snapshot, 1, "starting").await;
+        promote_until_settled(&orch, "r1").await;
+        assert!(successor_of(&orch, "r1").await.is_some());
+
+        let attempt = crate::backends::start_attempt::StartAttempt {
+            phase: crate::backends::start_attempt::StartPhase::Handshake,
+            handshake_started_at: Some(chrono::Utc::now().timestamp()),
+            handshake_timeout_reaped: Some(true),
+        };
+        let mut owed = Vec::new();
+        for n in [2, 3] {
+            let launch = queue_launch_with(
+                &orch,
+                &snapshot,
+                n,
+                "starting",
+                crate::storage::PreparedSessionStart::New {
+                    session_id: format!("s{n}"),
+                },
+                None,
+            )
+            .await;
+            owed.push(launch);
+        }
+        // Run 3's turn is stopped after its debt is written, before anything
+        // launched it.
+        let (debtor, episode) = (orch.clone(), hold.episode_id.clone());
+        tokio::task::spawn_blocking(move || {
+            for launch in &owed {
+                assert!(super::host_offline::owe_successor(
+                    &debtor,
+                    launch,
+                    &episode,
+                    CUT_OFF_TIMEOUT,
+                    &attempt
+                )
+                .unwrap());
+            }
+        })
+        .await
+        .unwrap();
+        orch.db
+            .local
+            .execute("UPDATE turns SET state='cancelled' WHERE id='t3'", ())
+            .await
+            .unwrap();
+
+        let recovering = orch.clone();
+        tokio::task::spawn_blocking(move || {
+            super::host_offline::launch_owed_successor(&recovering, "r1");
+            crate::execution::jobs::promote_private_lanes_for_test(&recovering);
+            crate::execution::jobs::promote_private_lanes_for_test(&recovering);
+        })
+        .await
+        .unwrap();
+        assert_eq!(runs_of(&orch, "j1").await, "2", "one successor for r1");
+        assert!(successor_of(&orch, "r2").await.is_some());
+        assert_eq!(runs_of(&orch, "j2").await, "2", "one successor for r2");
+        assert_eq!(
+            text(
+                &orch,
+                "SELECT state FROM host_offline_relaunches WHERE predecessor_run_id='r3'"
+            )
+            .await,
+            "abandoned"
+        );
+        assert_eq!(runs_of(&orch, "j3").await, "1", "nothing launched for r3");
+    }
+
+    /// cairn/8733: a debt whose stored launch no longer restores (its JSON, or
+    /// its agent config) is settled `failed` and its turn fails as an ordinary
+    /// failed start's does, its attention returned, with no successor run left
+    /// `starting`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_owed_launch_that_no_longer_restores_fails_its_turn() {
+        let (orch, snapshot) = empty_lane_fixture("host-offline-unrestorable.db", roomy_gc()).await;
+        let hold = go_offline(&orch).await;
+        let attempt = crate::backends::start_attempt::StartAttempt {
+            phase: crate::backends::start_attempt::StartPhase::Handshake,
+            handshake_started_at: Some(chrono::Utc::now().timestamp()),
+            handshake_timeout_reaped: Some(true),
+        };
+        let mut owed = Vec::new();
+        for n in [1, 2] {
+            owed.push(
+                queue_launch_with(
+                    &orch,
+                    &snapshot,
+                    n,
+                    "starting",
+                    crate::storage::PreparedSessionStart::New {
+                        session_id: format!("s{n}"),
+                    },
+                    None,
+                )
+                .await,
+            );
+            brief(&orch, &format!("r{n}"), &format!("t{n}"), &format!("j{n}")).await;
+        }
+        let (debtor, episode) = (orch.clone(), hold.episode_id.clone());
+        tokio::task::spawn_blocking(move || {
+            for launch in &owed {
+                assert!(super::host_offline::owe_successor(
+                    &debtor,
+                    launch,
+                    &episode,
+                    CUT_OFF_TIMEOUT,
+                    &attempt
+                )
+                .unwrap());
+            }
+        })
+        .await
+        .unwrap();
+        orch.db
+            .local
+            .execute_script(
+                "UPDATE host_offline_relaunches SET launch_json='not json' WHERE predecessor_run_id='r1';
+                 UPDATE host_offline_relaunches SET launch_json=json_set(launch_json,'$.agent_config','no agent') WHERE predecessor_run_id='r2';",
+            )
+            .await
+            .unwrap();
+
+        let passing = orch.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::execution::jobs::promote_private_lanes_for_test(&passing);
+        })
+        .await
+        .unwrap();
+        for n in [1, 2] {
+            assert_eq!(
+                text(
+                    &orch,
+                    &format!("SELECT state || ':' || (failure LIKE '%no longer restores%') FROM host_offline_relaunches WHERE predecessor_run_id='r{n}'")
+                )
+                .await,
+                "failed:1",
+                "r{n}"
+            );
+            assert_eq!(
+                text(&orch, &format!("SELECT state FROM turns WHERE id='t{n}'")).await,
+                "failed",
+                "r{n}"
+            );
+            assert_eq!(
+                runs_of(&orch, &format!("j{n}")).await,
+                "1",
+                "no successor run for r{n}"
+            );
+            assert!(
+                delivery_returned(&orch, &format!("j{n}"), &format!("t{n}")).await,
+                "r{n}'s attention goes back to its queue"
+            );
+        }
+    }
+
+    /// cairn/8733: a cut-off Resume resumes the conversation Cairn persisted,
+    /// on an account routing resolves for it rather than one copied from the
+    /// predecessor's launch (which carried none), and an outage with a usage
+    /// probe failing in it leaves account health, usage windows and holds as
+    /// they were.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_cut_off_resume_resumes_its_conversation_and_touches_no_provider_state() {
+        let (orch, snapshot) = empty_lane_fixture("host-offline-resume.db", roomy_gc()).await;
+        std::fs::create_dir_all(&orch.config_dir).unwrap();
+        let account = orch
+            .add_account(
+                crate::credentials::ApiProvider::Anthropic,
+                "Claude".to_string(),
+                crate::credentials::ProviderAuth::ClaudeProfile { oauth: None },
+                None,
+            )
+            .unwrap();
+        let windows = vec![cairn_models::types::usage::ProviderUsageWindow {
+            id: "weekly".to_string(),
+            label: "Current week".to_string(),
+            scope: cairn_models::types::usage::ProviderUsageScope::Weekly,
+            scope_target: None,
+            used_percent: 20.0,
+            remaining_percent: 80.0,
+            resets_at: Some(i64::MAX),
+            reset_at_text: None,
+            window_duration_mins: None,
+        }];
+        orch.record_account_health(&account.id, windows.clone(), None)
+            .unwrap();
+        let health = |orch: &Orchestrator| {
+            orch.get_credential_store()
+                .unwrap()
+                .accounts
+                .into_iter()
+                .find(|candidate| candidate.id == account.id)
+                .unwrap()
+                .health
+                .unwrap()
+        };
+        let before = health(&orch);
+
+        queue_launch_with(
+            &orch,
+            &snapshot,
+            1,
+            "starting",
+            crate::storage::PreparedSessionStart::Resume {
+                session_id: "s1".into(),
+                backend_id: "conv-1".into(),
+            },
+            None,
+        )
+        .await;
+        let (seen, _backend) =
+            install_cut_off(&orch, &[("r1", Cutoff::BeforeInput { reaped: true })]);
+        go_offline(&orch).await;
+        promote_until_settled(&orch, "r1").await;
+        orch.apply_captured_account_usage(
+            &account.id,
+            cairn_models::types::usage::ProviderUsageSnapshot::error(
+                "claude",
+                "claude_usage_oauth",
+                "error sending request: network is unreachable",
+                None,
+            ),
+        )
+        .unwrap();
+
+        let successor = successor_of(&orch, "r1").await.expect("a successor");
+        let (start, account_pin) = orch
+            .db
+            .local
+            .query_one(
+                "SELECT session_start_json, provider_account_id FROM prepared_ordinary_launches WHERE run_id=?1",
+                (successor.clone(),),
+                |row| Ok((row.text(0)?, row.opt_text(1)?)),
+            )
+            .await
+            .unwrap();
+        assert!(start.contains("conv-1"), "{start}");
+        assert_eq!(
+            account_pin.as_deref(),
+            Some(account.id.as_str()),
+            "the successor's account is resolved by routing, not copied"
+        );
+        let after = health(&orch);
+        assert_eq!(after.windows, before.windows);
+        assert_eq!(after.blocked_until, before.blocked_until);
+        assert!(after.held.is_none());
+        assert_eq!(provider_holds(&orch).await, "0");
+
+        come_back(&orch).await;
+        until_state(
+            &orch,
+            &format!("ordinary-admission:{successor}"),
+            &["active"],
+        )
+        .await;
+        settle(&orch).await;
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert_eq!(
+            seen[1].2, "resume:conv-1",
+            "a failed Resume resumes the same conversation"
         );
     }
 }

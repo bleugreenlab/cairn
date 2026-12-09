@@ -95,6 +95,24 @@ pub async fn get_host_network_episode(
     .await
 }
 
+/// The latest episode of `host_id` that overlaps `from..=to` (unix seconds):
+/// begun by `to`, and open or ended no earlier than `from`.
+pub async fn host_network_episode_overlapping(
+    db: &LocalDb,
+    host_id: &str,
+    from: i64,
+    to: i64,
+) -> DbResult<Option<HostNetworkEpisode>> {
+    db.query_opt(
+        format!(
+            "SELECT {COLUMNS} FROM host_network_episodes WHERE host_id=?1 AND started_at<=?3 AND (ended_at IS NULL OR ended_at>=?2) ORDER BY started_at DESC, rowid DESC LIMIT 1"
+        ),
+        params![host_id.to_string(), from, to],
+        from_row,
+    )
+    .await
+}
+
 /// Open an episode for `host_id`, or return the one already open: the unique
 /// open-episode index makes a second open a conflict, never a second row.
 pub async fn begin_host_network_episode(
@@ -271,8 +289,9 @@ pub async fn return_lease_for_host_network(
 /// seconds, used only to label each day (a fixed offset: a reading that spans
 /// a daylight-saving change labels by the offset it declared). Every day is a
 /// row, a quiet one with zeros. The incident's baseline is eleven
-/// `session_start_failed` timeouts on 2026-12-08 PST; `host_offline` is not
-/// written until the in-flight start race is attributed (cairn/8733).
+/// `session_start_failed` timeouts on 2026-12-08 PST. A start that timed out
+/// in its handshake during a confirmed outage ends `host_offline` (cairn/8733)
+/// and is replayed, so the second column is what an outage still costs.
 pub const HOST_OFFLINE_DAILY_SQL: &str = "WITH RECURSIVE days(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM days WHERE n + 1 < ?2) \
  SELECT date(?1 + days.n * 86400 + ?3, 'unixepoch'), \
  (SELECT COUNT(*) FROM runs r WHERE r.exited_at >= ?1 + days.n * 86400 AND r.exited_at < ?1 + (days.n + 1) * 86400 \

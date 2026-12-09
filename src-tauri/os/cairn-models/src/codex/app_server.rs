@@ -19,6 +19,17 @@ use cairn_common::stack_sample::{PlatformSampler, StackSampler};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How a request the server never answered within its bound opens its error,
+/// whatever stack sample follows.
+const REQUEST_TIMED_OUT: &str = "codex app-server request timed out: ";
+
+/// Whether `error`, as a request returned it, is one the server never
+/// answered within the request's bound (as opposed to one it refused, or a
+/// server that closed).
+pub fn is_request_timeout(error: &str) -> bool {
+    error.starts_with(REQUEST_TIMED_OUT)
+}
+
 type PendingMap = HashMap<u64, Sender<Result<Value, String>>>;
 
 /// When a pending request's server is sampled, and when the request is
@@ -394,14 +405,18 @@ impl AppServerClient {
         method: &str,
         rx: &Receiver<Result<Value, String>>,
     ) -> Result<Result<Value, String>, String> {
-        let timed_out = || format!("codex app-server request timed out: {method}");
+        let timed_out = || format!("{REQUEST_TIMED_OUT}{method}");
         let RequestTimeouts {
             sample_after,
             give_up,
         } = self.timeouts;
         match rx.recv_timeout(sample_after) {
             Ok(response) => return Ok(response),
-            Err(RecvTimeoutError::Disconnected) => return Err(timed_out()),
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(format!(
+                    "codex app-server closed before answering: {method}"
+                ))
+            }
             Err(RecvTimeoutError::Timeout) => {}
         }
         let pid = self
@@ -525,6 +540,19 @@ impl AppServerClient {
         if let Ok(mut writer) = self.writer.try_lock() {
             let _ = writer.take();
         }
+    }
+
+    /// [`Self::shutdown`], then wait at most `bound` for the killed server to
+    /// be reaped. Answers whether it was: only then is the process provably
+    /// gone, so nothing else can start on what it held.
+    pub fn shutdown_and_reap(&self, bound: Duration) -> bool {
+        self.shutdown();
+        let Ok(mut child_guard) = self.child.lock() else {
+            return false;
+        };
+        child_guard.as_mut().is_some_and(|child| {
+            cairn_platform::services::process::kill_and_reap(child.as_mut(), bound)
+        })
     }
 
     /// Close the server's stdin and signal nothing: a server exits on EOF by
@@ -875,5 +903,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(client.log_dir, Some(PathBuf::from("/homes/codex/log")));
+    }
+
+    /// cairn/8733: only a request the server never answered reads as a
+    /// timeout, whatever stack sample follows; a server that closed does not.
+    #[test]
+    fn only_an_unanswered_request_reads_as_a_timeout() {
+        assert!(is_request_timeout(
+            "codex app-server request timed out: thread/start\nno stack sample was taken of pid 42"
+        ));
+        assert!(!is_request_timeout(
+            "codex app-server closed before answering: thread/start"
+        ));
+        assert!(!is_request_timeout("thread not found"));
     }
 }

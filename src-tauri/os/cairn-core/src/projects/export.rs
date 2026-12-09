@@ -172,6 +172,7 @@ const EXPORT_EXCLUDED: &[(&str, &str)] = &[
     ("preview_events", "the transition history of this runner's branch previews, which do not travel"),
     ("preview_captures", "this runner's record of which UI-tree hash its preview screenshots were taken at; the images travel as issue images"),
     ("run_queue", "runner-local membership and rank keys, not portable queue authority"),
+    ("host_offline_relaunches", "this runner's recovery debt for starts its own network outage cut off; the successor runs and turns travel"),
     ("queue_placement_jobs", "runner-local leases and throttle state; durable results are in placements"),
     ("queue_position_locks", "runner-local membership protection, not portable ordering authority"),
     ("session_skyline_cache", "derived skyline data stamped with the source database clock; rebuild from imported events and vibes"),

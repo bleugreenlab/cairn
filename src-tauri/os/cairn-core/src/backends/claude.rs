@@ -1699,6 +1699,11 @@ fn start_fresh(
         "claude",
         &prompt_segments,
     );
+    orch.start_attempts.handshake_began(&config.run_id);
+    if !config.bidirectional {
+        // A one-shot's prompt rides its spawn.
+        orch.start_attempts.delivering_input(&config.run_id);
+    }
     let opened = open_claude(orch, &open, prompt_segments, start_time).map_err(|failure| {
         if let OpenFailure::Spawn(reason) = &failure {
             insert_error_event(
@@ -1796,6 +1801,7 @@ fn attach_claude(
     if bidirectional {
         let mut guard = control.lock().map_err(|e| e.to_string())?;
         if let Some(control) = guard.as_mut() {
+            orch.start_attempts.delivering_input(&config.run_id);
             control.open_turn(first_input, config.opening_author)?;
             super::rewind_checkpoint::bind_delivered_turn(
                 &run_db,

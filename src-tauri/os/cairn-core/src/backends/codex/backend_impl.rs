@@ -36,10 +36,20 @@ use std::thread;
 /// runs shuts the server down instead.
 struct UnclaimedServer(Option<Arc<AppServerClient>>);
 
+/// How long a failed open waits for the server it killed to be reaped.
+const REAP_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl UnclaimedServer {
     /// The session's reader runs: the server is the session's to stop.
     fn claim(mut self) {
         self.0 = None;
+    }
+
+    /// Stop the server and answer whether it was reaped.
+    fn reap(mut self) -> bool {
+        self.0
+            .take()
+            .is_some_and(|client| client.shutdown_and_reap(REAP_BOUND))
     }
 }
 
@@ -411,6 +421,7 @@ impl AgentBackend for CodexBackend {
             &config.mcp,
             crate::mcp::run_bearer::BearerScope::Run(config.run_id.clone()),
         );
+        orch.start_attempts.handshake_began(&config.run_id);
         let client = runtime
             .codex
             .start_server(
@@ -502,15 +513,20 @@ impl AgentBackend for CodexBackend {
                 resume_fallback: Some(resume_fallback),
             }),
         };
-        let launched = runtime
-            .codex
-            .open(runtime.host.as_ref(), spec)
-            .map_err(|error| {
+        let launched = match runtime.codex.open(runtime.host.as_ref(), spec) {
+            Ok(launched) => launched,
+            Err(error) => {
                 if let SessionError::McpUnavailable(reason) = &error {
                     insert_error_event(orch, &config.run_id, session_id.as_deref(), reason);
                 }
-                error.to_string()
-            })?;
+                if let SessionError::HandshakeTimeout { .. } = &error {
+                    let reaped = unclaimed.reap();
+                    orch.start_attempts
+                        .handshake_timed_out(&config.run_id, reaped);
+                }
+                return Err(error.to_string());
+            }
+        };
         let thread_id = launched
             .facts
             .backend_session_id
@@ -537,6 +553,7 @@ impl AgentBackend for CodexBackend {
             &native_goal(&config),
             control.as_mut(),
         )?;
+        orch.start_attempts.delivering_input(&config.run_id);
         control.open_turn(
             &config.message_content.with_text(config.prompt.clone()),
             config.opening_author,

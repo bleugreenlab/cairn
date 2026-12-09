@@ -517,6 +517,13 @@ pub enum SessionError {
     Spawn(String),
     /// The process started but the conversation could not be opened.
     Protocol(String),
+    /// The process started, but a request of the opening handshake got no
+    /// answer within its bound, before the turn's input was sent. This is the
+    /// shape a lost network route leaves; whether one did is the caller's to
+    /// establish from evidence of its own. `process_reaped` says whether the
+    /// provider killed and reaped the process it started for this open; when
+    /// false, the process is the caller's to stop.
+    HandshakeTimeout { text: String, process_reaped: bool },
     /// The conversation opened, but the session's `cairn` MCP server did not
     /// attach to it.
     McpUnavailable(String),
@@ -536,7 +543,8 @@ impl fmt::Display for SessionError {
             | Self::Setup(text)
             | Self::Spawn(text)
             | Self::Protocol(text)
-            | Self::McpUnavailable(text) => f.write_str(text),
+            | Self::McpUnavailable(text)
+            | Self::HandshakeTimeout { text, .. } => f.write_str(text),
             Self::ProviderRefused { evidence, .. } => f.write_str(evidence),
         }
     }

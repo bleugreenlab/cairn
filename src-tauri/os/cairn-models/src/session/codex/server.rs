@@ -30,6 +30,20 @@ use crate::wire::codex_app_server::errors::is_missing_thread_error;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CodexAppServer;
 
+/// Why opening the thread failed. A thread request the server never answered
+/// is a handshake timeout, before any turn was sent; the server itself is the
+/// caller's, so it is not reaped here.
+fn thread_request_failed(error: String) -> SessionError {
+    if crate::codex::app_server::is_request_timeout(&error) {
+        SessionError::HandshakeTimeout {
+            text: error,
+            process_reaped: false,
+        }
+    } else {
+        SessionError::Protocol(error)
+    }
+}
+
 fn thread_id_of(response: &Value, what: &str) -> Result<String, SessionError> {
     response
         .get("thread")
@@ -226,7 +240,7 @@ impl SessionProvider for CodexAppServer {
                         }
                         let response = client
                             .send_request("thread/start", start_params())
-                            .map_err(SessionError::Protocol)?;
+                            .map_err(thread_request_failed)?;
                         log::info!(
                             "Codex session start fell back to thread/start for cairn_session_id={} after stale resume source_backend_id={}",
                             session_id,
@@ -235,7 +249,7 @@ impl SessionProvider for CodexAppServer {
                         rebuilt = true;
                         response
                     }
-                    Err(error) => return Err(SessionError::Protocol(error)),
+                    Err(error) => return Err(thread_request_failed(error)),
                 }
             }
             // Resume the thread and revert it before the replaced message's
@@ -323,11 +337,11 @@ impl SessionProvider for CodexAppServer {
                         }
                         let response = client
                             .send_request("thread/start", start_params())
-                            .map_err(SessionError::Protocol)?;
+                            .map_err(thread_request_failed)?;
                         rebuilt = true;
                         response
                     }
-                    Err(error) => return Err(SessionError::Protocol(error)),
+                    Err(error) => return Err(thread_request_failed(error)),
                 }
             }
             SessionStart::New { session_id } => {
@@ -337,7 +351,7 @@ impl SessionProvider for CodexAppServer {
                 );
                 let response = client
                     .send_request("thread/start", start_params())
-                    .map_err(SessionError::Protocol)?;
+                    .map_err(thread_request_failed)?;
                 log::info!(
                     "Codex session start dispatched thread/start for cairn_session_id={}",
                     session_id

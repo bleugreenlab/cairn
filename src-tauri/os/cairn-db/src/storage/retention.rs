@@ -493,6 +493,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
         "host_network_episodes",
         "one short row per confirmed outage of this machine's network route",
     ),
+    owned("host_offline_relaunches", "runs"),
     owned("prepared_runtime_calls", "runtime_admission_requests"),
     // A week of settled entries plus the live ones. Unmeasured since the
     // journal stopped repeating snapshots (cairn/7252): at 65-185k state rows

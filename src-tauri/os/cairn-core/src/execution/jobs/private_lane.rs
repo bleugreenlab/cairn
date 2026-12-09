@@ -1014,6 +1014,10 @@ pub async fn describe_job_launch(orch: &Orchestrator, job_id: &str) -> Option<St
 /// build, a closed browser) still wakes the queue, and so each lane's recorded
 /// budget stays fresh for the surfaces that read it.
 pub fn promote_private_lanes_blocking(orch: &Orchestrator) {
+    // Successors owed to starts this machine's outage cut off enter admission
+    // first, so a debt whose launch failed for a passing reason is retried on
+    // this pass and its row is promoted below.
+    super::ordinary_admission::launch_owed_successors(orch);
     let db = orch.db.local.clone();
     let lanes = match run_db(async move {
         db.query_all(

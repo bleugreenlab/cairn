@@ -84,6 +84,8 @@ const WARMUP_SETTLE_DELAY: Duration = Duration::from_millis(200);
 const WARMUP_CEILING: Duration = Duration::from_secs(3);
 const WARMUP_CANCEL_GRACE: Duration = Duration::from_millis(250);
 const CANCEL_SETTLE_WAIT: Duration = Duration::from_secs(5);
+/// How long a failed handshake waits for the process it killed to be reaped.
+const REAP_BOUND: Duration = Duration::from_secs(5);
 
 /// Everything one launch is, before anything is placed or started.
 #[derive(Debug)]
@@ -173,13 +175,15 @@ impl AgyCli {
     }
 }
 
-fn kill_child(process: &ProcessHandle) {
-    if let Ok(mut guard) = process.lock() {
-        if let Some(mut child) = guard.take() {
-            let _ = child.kill();
-            let _ = child.try_wait();
-        }
-    }
+/// Kill the process a failed handshake started, and answer whether it was
+/// reaped.
+fn kill_child(process: &ProcessHandle) -> bool {
+    let Ok(mut guard) = process.lock() else {
+        return false;
+    };
+    guard.take().is_some_and(|mut child| {
+        cairn_platform::services::process::kill_and_reap(child.as_mut(), REAP_BOUND)
+    })
 }
 
 fn classify_open_error(
@@ -187,6 +191,7 @@ fn classify_open_error(
     start: &AgyStart,
     error: AcpRpcError,
     stderr_tail: &str,
+    process_reaped: bool,
 ) -> SessionError {
     match error {
         AcpRpcError::Rpc(rpc_err) => {
@@ -220,7 +225,13 @@ fn classify_open_error(
                     evidence: stderr_tail.to_string(),
                 };
             }
-            SessionError::Protocol(other.to_string())
+            match other {
+                AcpRpcError::Timeout(text) => SessionError::HandshakeTimeout {
+                    text,
+                    process_reaped,
+                },
+                other => SessionError::Protocol(other.to_string()),
+            }
         }
     }
 }
@@ -281,12 +292,13 @@ impl SessionProvider for AgyCli {
         ) {
             let stderr_tail = client.stderr_text();
             client.close_stdin();
-            kill_child(&process);
+            let reaped = kill_child(&process);
             return Err(classify_open_error(
                 "initialize",
                 &launch.start,
                 err,
                 &stderr_tail,
+                reaped,
             ));
         }
 
@@ -309,12 +321,13 @@ impl SessionProvider for AgyCli {
             Err(err) => {
                 let stderr_tail = client.stderr_text();
                 client.close_stdin();
-                kill_child(&process);
+                let reaped = kill_child(&process);
                 return Err(classify_open_error(
                     open_method,
                     &launch.start,
                     err,
                     &stderr_tail,
+                    reaped,
                 ));
             }
         };
@@ -355,12 +368,13 @@ impl SessionProvider for AgyCli {
             ) {
                 let stderr_tail = client.stderr_text();
                 client.close_stdin();
-                kill_child(&process);
+                let reaped = kill_child(&process);
                 return Err(classify_open_error(
                     "session/set_config_option",
                     &launch.start,
                     err,
                     &stderr_tail,
+                    reaped,
                 ));
             }
         }
@@ -474,6 +488,16 @@ impl AgyControl {
             InputAuthor::Operator => content.text.clone(),
             InputAuthor::Cairn => format!("{RELAYED_LABEL}\n\n{}", content.text),
         })
+    }
+
+    /// Run the cold-start warm-up for `content` ahead of [`SessionControl::open_turn`],
+    /// which then sends the turn without warming again. The warm-up prompt is
+    /// cancelled and carries none of the turn's input, so a failure here is
+    /// still before the input reached agy; the caller marks that boundary
+    /// between the two calls.
+    pub fn warm_up(&mut self, content: &MessageContent, author: InputAuthor) -> Result<(), String> {
+        let _ = Self::format_prompt_text(content, author)?;
+        self.run_warmup()
     }
 
     /// Run the cold-start cancelled `.` warm-up once so `agy` spawns

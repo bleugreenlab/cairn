@@ -112,8 +112,58 @@ impl ChildProcess for MockChild {
     }
 
     fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
-        Ok(None)
+        // A killed process exits, as a real one does.
+        Ok(self
+            .killed
+            .load(Ordering::SeqCst)
+            .then(std::process::ExitStatus::default))
     }
+}
+
+/// cairn/8733: a handshake request agy never answered is a typed timeout,
+/// carrying whether the process was reaped; an exit is not a timeout, and a
+/// refusal agy wrote to stderr outranks the timeout's shape.
+#[test]
+fn a_handshake_timeout_is_typed_and_a_refusal_still_wins() {
+    let text = "Antigravity ACP `session/resume` timed out after 30s";
+    let resume = AgyStart::Resume {
+        conversation_id: "conv".to_string(),
+    };
+    for reaped in [true, false] {
+        assert_eq!(
+            classify_open_error(
+                "session/resume",
+                &resume,
+                AcpRpcError::Timeout(text.to_string()),
+                "",
+                reaped
+            ),
+            SessionError::HandshakeTimeout {
+                text: text.to_string(),
+                process_reaped: reaped,
+            }
+        );
+    }
+    assert!(matches!(
+        classify_open_error(
+            "session/new",
+            &AgyStart::New,
+            AcpRpcError::Closed("Antigravity exited while answering `session/new`".to_string()),
+            "",
+            true
+        ),
+        SessionError::Protocol(_)
+    ));
+    assert!(matches!(
+        classify_open_error(
+            "session/new",
+            &AgyStart::New,
+            AcpRpcError::Timeout(text.to_string()),
+            "Authentication required",
+            true
+        ),
+        SessionError::ProviderRefused { .. }
+    ));
 }
 
 type ServerHandlerFn =

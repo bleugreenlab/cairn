@@ -716,7 +716,7 @@ impl Orchestrator {
         });
     }
 
-    fn apply_captured_account_usage(
+    pub(crate) fn apply_captured_account_usage(
         &self,
         account_id: &str,
         snapshot: cairn_models::types::usage::ProviderUsageSnapshot,

@@ -252,6 +252,7 @@ impl AgentBackend for AgyBackend {
 
         let runtime = orch.models_runtime();
         let root = orch.run_bearers.pending_root(&config.mcp, scope);
+        orch.start_attempts.handshake_began(&run_id);
         let launched = match runtime.agy.open(runtime.host.as_ref(), spec) {
             Ok(launched) => launched,
             Err(SessionError::ProviderRefused { refusal, evidence }) => {
@@ -313,6 +314,10 @@ impl AgentBackend for AgyBackend {
                 return Ok(());
             }
             Err(error) => {
+                if let SessionError::HandshakeTimeout { process_reaped, .. } = &error {
+                    orch.start_attempts
+                        .handshake_timed_out(&run_id, *process_reaped);
+                }
                 let message = match &error {
                     SessionError::Spawn(reason) => format!("Failed to start Antigravity: {reason}"),
                     other => other.to_string(),
@@ -352,6 +357,15 @@ impl AgentBackend for AgyBackend {
         {
             let mut guard = control.lock().map_err(|error| error.to_string())?;
             if let Some(control) = guard.as_mut() {
+                // The cancelled warm-up carries none of the turn: the input
+                // boundary is the real `session/prompt` after it.
+                if let Some(agy) = control
+                    .as_any_mut()
+                    .downcast_mut::<cairn_models::session::agy::AgyControl>()
+                {
+                    agy.warm_up(&config.message_content, config.opening_author)?;
+                }
+                orch.start_attempts.delivering_input(&run_id);
                 control.open_turn(&config.message_content, config.opening_author)?;
             }
         }
