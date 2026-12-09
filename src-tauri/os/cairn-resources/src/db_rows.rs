@@ -119,6 +119,72 @@ fn fit_headline_line(
     }
 }
 
+fn closed_journal_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "event" | "decision" | "lesson" | "practice" | "reference"
+    )
+}
+
+fn fold_journal_outcome(
+    shape: &TableShape,
+    columns: &mut [(String, Value)],
+    location: &str,
+    adjustments: &mut Vec<Adjustment>,
+) {
+    if !shape.table.eq_ignore_ascii_case("journal") {
+        return;
+    }
+    let Some(kind) = columns
+        .iter()
+        .find_map(|(name, value)| match (name.as_str(), value) {
+            ("kind", Value::Text(kind)) if closed_journal_kind(kind) => Some(kind.clone()),
+            _ => None,
+        })
+    else {
+        return;
+    };
+    let outcome = columns
+        .iter()
+        .find_map(|(name, value)| match (name.as_str(), value) {
+            ("resolution", Value::Text(text)) => Some(text.clone()),
+            _ => None,
+        });
+    let has_time = columns
+        .iter()
+        .any(|(name, value)| name == "resolved_at" && *value != Value::Null);
+    if outcome.is_none() && !has_time {
+        return;
+    }
+    if let Some(outcome) = outcome {
+        let Some((_, Value::Text(note))) = columns.iter_mut().find(|(name, _)| name == "note")
+        else {
+            return;
+        };
+        note.push_str("\n\nOutcome: ");
+        note.push_str(&outcome);
+        if let Some((_, value)) = columns.iter_mut().find(|(name, _)| name == "resolution") {
+            *value = Value::Null;
+        }
+    }
+    if let Some((_, value)) = columns.iter_mut().find(|(name, _)| name == "resolved_at") {
+        *value = Value::Null;
+    }
+    adjustments.push(Adjustment::new(
+        location,
+        "`resolution` / `resolved_at`",
+        "`resolution` folded into `note`, `resolved_at` dropped",
+        match kind.as_str() {
+            "event" => "event rows are complete when written",
+            "decision" => "decision rows are complete when written",
+            "lesson" => "lesson rows are complete when written",
+            "practice" => "practice rows are complete when written",
+            "reference" => "reference rows are complete when written",
+            _ => unreachable!(),
+        },
+    ));
+}
+
 /// A quoted value for a refusal, cut so a long one cannot bury the fix.
 fn quoted_excerpt(text: &str) -> String {
     const MAX_CHARS: usize = 80;
@@ -440,6 +506,7 @@ pub(crate) fn payload_columns(
     }
     adjustments.extend(mapped);
     fit_headline_line(shape, &mut columns, location, adjustments);
+    fold_journal_outcome(shape, &mut columns, location, adjustments);
     Ok(columns)
 }
 
@@ -781,6 +848,74 @@ pub(crate) struct ResolvedRowPatch {
 /// patch and one UPDATE writes them all or none. Columns chosen by searching
 /// the row's text are reported in `adjustments`.
 pub(crate) async fn resolve_row_patch(
+    db: &LocalDb,
+    shape: &TableShape,
+    pk: &Column,
+    pk_text: &str,
+    row_uri: &str,
+    payload: serde_json::Map<String, serde_json::Value>,
+    adjustments: &mut Vec<Adjustment>,
+) -> Result<ResolvedRowPatch, String> {
+    let mut patch =
+        resolve_row_text_patch(db, shape, pk, pk_text, row_uri, payload, adjustments).await?;
+    if !shape.table.eq_ignore_ascii_case("journal") {
+        return Ok(patch);
+    }
+    let mut effective = serde_json::Map::new();
+    for (key, value) in &patch.columns {
+        let column = shape.column(key).or_else(|| shape.mapped_column(key));
+        if let Some(column) = column {
+            effective.insert(column.name.clone(), value.clone());
+        }
+    }
+    if !["kind", "resolution", "resolved_at"]
+        .iter()
+        .any(|name| effective.contains_key(*name))
+    {
+        return Ok(patch);
+    }
+    let supplied = effective.clone();
+    let (sql, values) = select_row_sql(shape, pk, pk_text);
+    let fetched = db
+        .read(move |conn| Box::pin(async move { fetch(conn, &sql, values).await }))
+        .await
+        .map_err(|error| {
+            format!(
+                "Reading {row_uri} failed: {}",
+                cairn_core::threads::db_store::sanitize_error(error)
+            )
+        })?;
+    let Some(row) = fetched.rows.first() else {
+        return Ok(patch);
+    };
+    let current = row_object(&fetched.columns, row);
+    for name in ["kind", "note", "resolution", "resolved_at"] {
+        if !effective.contains_key(name) {
+            if let Some(value) = current.get(name) {
+                effective.insert(name.to_string(), value.clone());
+            }
+        }
+    }
+    if effective
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(closed_journal_kind)
+        && (effective.get("resolution").is_some_and(|v| !v.is_null())
+            || effective.get("resolved_at").is_some_and(|v| !v.is_null()))
+    {
+        // Retain the original payload so key mappings are still reported once.
+        for name in ["kind", "note", "resolution", "resolved_at"] {
+            if !supplied.contains_key(name) {
+                if let Some(value) = effective.get(name) {
+                    patch.columns.insert(name.to_string(), value.clone());
+                }
+            }
+        }
+    }
+    Ok(patch)
+}
+
+async fn resolve_row_text_patch(
     db: &LocalDb,
     shape: &TableShape,
     pk: &Column,

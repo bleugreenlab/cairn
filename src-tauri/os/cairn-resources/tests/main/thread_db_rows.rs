@@ -1392,3 +1392,106 @@ async fn address_strings_become_json_arrays_on_insert_upsert_and_patch() {
         "{document}"
     );
 }
+
+#[tokio::test]
+async fn closed_journal_outcomes_are_kept_in_notes_only_for_structured_writes() {
+    let fixture = fixture().await;
+    let journal = format!("{}/journal", root());
+    let time = "2026-12-09T00:42:00Z";
+    for (id, bulk) in [(1, false), (2, true)] {
+        let row = json!({"kind":"decision", "note":"Chose it.", "resolution":"Measured it.", "resolved_at":time});
+        let payload = if bulk { json!({"rows":[row]}) } else { row };
+        let result = write(&fixture, &journal, "append", Some(payload)).await;
+        assert_eq!(result.matches("Adjusted:").count(), 1, "{result}");
+        assert!(
+            result.contains("`resolution` folded into `note`, `resolved_at` dropped"),
+            "{result}"
+        );
+        assert!(
+            result.contains("decision rows are complete when written"),
+            "{result}"
+        );
+        let document = json_document(
+            &common::read_resource(&fixture.orch, format!("{journal}/{id}?format=json")).await,
+        );
+        assert_eq!(
+            document["row"]["note"],
+            "Chose it.\n\nOutcome: Measured it."
+        );
+        assert!(document["row"]["resolution"].is_null(), "{document}");
+        assert!(document["row"]["resolved_at"].is_null(), "{document}");
+    }
+    write(
+        &fixture,
+        &journal,
+        "append",
+        Some(json!({"kind":"lesson", "note":"Learned it."})),
+    )
+    .await;
+    for (id, payload, expected) in [
+        (
+            3,
+            json!({"resolution":"Verified it."}),
+            "Learned it.\n\nOutcome: Verified it.",
+        ),
+        (
+            3,
+            json!({"resolved_at":time}),
+            "Learned it.\n\nOutcome: Verified it.",
+        ),
+    ] {
+        let result = write(&fixture, &format!("{journal}/{id}"), "patch", Some(payload)).await;
+        assert_eq!(result.matches("Adjusted:").count(), 1, "{result}");
+        assert!(
+            result.contains("lesson rows are complete when written"),
+            "{result}"
+        );
+        let document = json_document(
+            &common::read_resource(&fixture.orch, format!("{journal}/{id}?format=json")).await,
+        );
+        assert_eq!(document["row"]["note"], expected);
+        assert!(document["row"]["resolution"].is_null(), "{document}");
+        assert!(document["row"]["resolved_at"].is_null(), "{document}");
+    }
+    let result = write(
+        &fixture,
+        &journal,
+        "append",
+        Some(json!({
+            "kind":"watch", "note":"Watched it.", "resolution":"Done.", "resolved_at":time
+        })),
+    )
+    .await;
+    assert!(!result.contains("Adjusted:"), "{result}");
+    let document = json_document(
+        &common::read_resource(&fixture.orch, format!("{journal}/4?format=json")).await,
+    );
+    assert_eq!(document["row"]["note"], "Watched it.");
+    assert_eq!(document["row"]["resolution"], "Done.");
+    assert_eq!(document["row"]["resolved_at"], time);
+    let result = write(
+        &fixture,
+        &format!("{journal}/4"),
+        "patch",
+        Some(json!({"kind":"decision"})),
+    )
+    .await;
+    assert_eq!(result.matches("Adjusted:").count(), 1, "{result}");
+    let document = json_document(
+        &common::read_resource(&fixture.orch, format!("{journal}/4?format=json")).await,
+    );
+    assert_eq!(document["row"]["note"], "Watched it.\n\nOutcome: Done.");
+    assert!(document["row"]["resolution"].is_null(), "{document}");
+    assert!(document["row"]["resolved_at"].is_null(), "{document}");
+    let refused = sql(
+        &fixture,
+        "INSERT INTO journal(kind,note,resolution) VALUES ('decision','Raw.','Outcome.')",
+    )
+    .await;
+    assert!(refused.contains("journal.resolution"), "{refused}");
+    assert!(
+        refused.contains("row breaks a rule of its table"),
+        "{refused}"
+    );
+    assert!(!refused.contains("Adjusted:"), "{refused}");
+}
