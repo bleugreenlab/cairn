@@ -309,17 +309,29 @@ fn move_into_parent(
             describe_value(value)
         ));
     }
+    let true_is_empty = parent.nested.is_some_and(|nested| nested.true_is_empty);
     let sent = std::iter::once(parent.key)
         .chain(parent.aliases.iter().copied())
         .find(|name| map.contains_key(*name));
     match sent.and_then(|name| map.get(name)) {
         Some(Value::Object(inner)) if field.satisfied_by(inner.keys().map(String::as_str)) => {
             return Some(format!(
-                "`{key}` collides with `{path}`; send only one value"
+                "`{key}` is sent both at the top level and as `{path}`; keep `{path}` and drop \
+                 the top-level `{key}`"
             ));
         }
         Some(Value::Object(_)) => {}
+        Some(Value::Bool(true)) if true_is_empty => {}
         None | Some(Value::Null) if absent_is_empty => {}
+        None | Some(Value::Null) => {
+            return Some(format!(
+                "`{key}` belongs to `{parent}`, and this payload sends no `{parent}`; sending \
+                 `{parent}` is a choice of its own, so it is never added for a key. Send it \
+                 inside: `{}`",
+                object_shape(parent, field),
+                parent = parent.key,
+            ));
+        }
         _ => {
             return Some(format!(
                 "`{key}` is not a key here; it belongs in `{path}`, inside the `{}` object",
@@ -331,7 +343,7 @@ fn move_into_parent(
     let slot = map
         .entry(sent.unwrap_or(parent.key))
         .or_insert_with(|| Value::Object(Default::default()));
-    if slot.is_null() {
+    if !slot.is_object() {
         *slot = Value::Object(Default::default());
     }
     slot.as_object_mut()
@@ -344,6 +356,30 @@ fn move_into_parent(
         "the one object this action takes it in",
     ));
     None
+}
+
+/// The object `parent` with `field` inside it, led by the object's first other
+/// key, e.g. `execution:{recipe:…, after:[…]}`.
+fn object_shape(parent: &KeySpec, field: &KeySpec) -> String {
+    let placeholder = |ty: KeyType| match ty {
+        KeyType::Array(_) => "[…]",
+        KeyType::Object => "{…}",
+        KeyType::Str => "\"…\"",
+        _ => "…",
+    };
+    let lead = parent
+        .nested
+        .iter()
+        .flat_map(|nested| nested.keys.iter())
+        .find(|other| other.key != field.key)
+        .map(|other| format!("{}:{}, ", other.key, placeholder(other.ty)))
+        .unwrap_or_default();
+    format!(
+        "{}:{{{lead}{}:{}}}",
+        parent.key,
+        field.key,
+        placeholder(field.ty)
+    )
 }
 
 fn normalize_into(
@@ -1012,34 +1048,60 @@ mod tests {
             "Adjusted: `changes[0].payload.after` `after` \u{2192} `execution.after` (the one object this action takes it in)."
         );
 
-        // Sending `execution` starts a run, so it is never created for a key.
-        for execution in [None, Some(json!(true))] {
-            let mut sent = json!({"title": "t", "after": after});
-            if let Some(execution) = &execution {
-                sent["execution"] = execution.clone();
-            }
-            let (outcome, payload) = normalize(
-                ResourceKind::ProjectIssues,
-                ChangeMode::Append,
-                sent.clone(),
-            );
-            let error = outcome.unwrap_err();
-            assert!(
-                error.contains("it belongs in `execution.after`, inside the `execution` object"),
-                "{error}"
-            );
-            assert_eq!(payload, sent);
-        }
+        // `execution: true` is the empty execution object, so the key has one
+        // home there too.
+        let (outcome, payload) = normalize(
+            ResourceKind::ProjectIssues,
+            ChangeMode::Append,
+            json!({"title": "t", "execution": true, "after": after}),
+        );
+        assert_eq!(outcome.unwrap().len(), 1);
+        assert_eq!(
+            payload,
+            json!({"title": "t", "execution": {"after": after}})
+        );
 
-        // Already inside: two values, not one.
+        // Sending `execution` starts a run, so it is never created for a key;
+        // the refusal shows the shape to send instead.
+        let sent = json!({"title": "t", "after": after});
+        let (outcome, payload) = normalize(
+            ResourceKind::ProjectIssues,
+            ChangeMode::Append,
+            sent.clone(),
+        );
+        let error = outcome.unwrap_err();
+        assert!(
+            error.contains("`after` belongs to `execution`, and this payload sends no `execution`"),
+            "{error}"
+        );
+        assert!(
+            error.contains("`execution:{recipe:\"…\", after:[…]}`"),
+            "{error}"
+        );
+        assert_eq!(payload, sent);
+
+        // An execution that is not an object or `true` has no slot for it.
+        let sent = json!({"title": "t", "execution": false, "after": after});
+        let (outcome, payload) = normalize(
+            ResourceKind::ProjectIssues,
+            ChangeMode::Append,
+            sent.clone(),
+        );
+        assert!(outcome
+            .unwrap_err()
+            .contains("it belongs in `execution.after`, inside the `execution` object"));
+        assert_eq!(payload, sent);
+
+        // Already inside: two values, and the refusal names the one to keep.
         let (outcome, _) = normalize(
             ResourceKind::ProjectIssues,
             ChangeMode::Append,
             json!({"title": "t", "execution": {"after": after}, "after": after}),
         );
-        assert!(outcome
-            .unwrap_err()
-            .contains("`after` collides with `execution.after`"));
+        assert!(outcome.unwrap_err().contains(
+            "`after` is sent both at the top level and as `execution.after`; keep \
+             `execution.after` and drop the top-level `after`"
+        ));
 
         // A value of the wrong type stays refused, naming where it belongs.
         let (outcome, _) = normalize(

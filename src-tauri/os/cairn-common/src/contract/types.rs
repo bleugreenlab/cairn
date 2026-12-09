@@ -216,6 +216,9 @@ pub struct NestedKeys {
     /// issue filing's `execution` starts a run), so a key is moved into it
     /// only when the caller sent it.
     pub absent_is_empty: bool,
+    /// Whether `true` sent for the object is shorthand for an empty one (an
+    /// issue filing's `execution: true`), so a key can be moved into it.
+    pub true_is_empty: bool,
 }
 
 impl KeySpec {
@@ -239,8 +242,23 @@ impl KeySpec {
             nested: Some(NestedKeys {
                 keys,
                 absent_is_empty,
+                true_is_empty: false,
             }),
             ..self
+        }
+    }
+
+    /// Declare that `true` for this object means an empty one.
+    pub(crate) const fn with_true_as_empty(self) -> Self {
+        match self.nested {
+            Some(nested) => Self {
+                nested: Some(NestedKeys {
+                    true_is_empty: true,
+                    ..nested
+                }),
+                ..self
+            },
+            None => self,
         }
     }
 

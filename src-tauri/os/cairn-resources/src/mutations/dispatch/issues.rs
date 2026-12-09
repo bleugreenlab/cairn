@@ -821,6 +821,43 @@ async fn confirm_report_for_done(
     .map_err(|error| error.to_string())
 }
 
+/// The keys inside an issue filing's `execution` the contract does not declare,
+/// refused: one dropped silently would start the work without the gate, branch
+/// or overrides the caller meant. `place` is left to its own refusal.
+fn unknown_execution_keys_refusal(
+    execution: &serde_json::Map<String, serde_json::Value>,
+) -> Option<String> {
+    let declared: Vec<&str> =
+        cairn_core::internal::resource_support::payload_keys::candidate_specs(
+            cairn_uri::ResourceKind::ProjectIssues,
+            ChangeMode::Append,
+        )
+        .iter()
+        .flat_map(|spec| spec.optional.iter())
+        .filter(|spec| spec.key == "execution")
+        .filter_map(|spec| spec.nested.as_ref())
+        .flat_map(|nested| nested.keys.iter())
+        .flat_map(|spec| std::iter::once(spec.key).chain(spec.aliases.iter().copied()))
+        .collect();
+    let unknown: Vec<String> = execution
+        .keys()
+        .filter(|key| key.as_str() != "place" && !declared.contains(&key.as_str()))
+        .map(
+            |key| match cairn_common::adjustment::nearest(key, &declared) {
+                Some(meant) => format!("`{key}` (did you mean `{meant}`?)"),
+                None => format!("`{key}`"),
+            },
+        )
+        .collect();
+    (!unknown.is_empty()).then(|| {
+        format!(
+            "payload.execution has no key {}; it takes {}. Nothing was applied.",
+            unknown.join(", "),
+            declared.join(", ")
+        )
+    })
+}
+
 fn parse_create_execution_spec(
     index: usize,
     item: &ChangeItem,
@@ -865,6 +902,9 @@ fn parse_create_execution_spec(
             item,
             super::executions::RETIRED_EXECUTION_BACKEND.replace("payload.", "payload.execution."),
         ));
+    }
+    if let Some(refusal) = unknown_execution_keys_refusal(obj) {
+        return Err(build_failure(index, item, refusal));
     }
     Ok(Some(issues::CreateExecutionSpec {
         principal: None,

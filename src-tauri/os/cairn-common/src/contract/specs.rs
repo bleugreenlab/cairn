@@ -324,7 +324,8 @@ pub(crate) const EXECUTION: KeySpec = KeySpec::new(
         AFTER_GATES,
     ],
     false,
-);
+)
+.with_true_as_empty();
 /// `after:` gates, shared verbatim by the executions-collection append, the
 /// issue-create `execution` block, and the execution patch — one grammar,
 /// described once.
