@@ -293,10 +293,37 @@ pub(crate) const REFERENCE_REFRESH: KeySpec = KeySpec::new(
     "when true, refresh the git reference after patching",
 );
 pub(crate) const TITLE: KeySpec = KeySpec::new("title", KeyType::Str, "");
+/// The executions-collection append's own keys, shared by the issue-create
+/// `execution` block.
+pub(crate) const EXECUTION_RECIPE: KeySpec = KeySpec::new(
+    "recipe",
+    KeyType::Str,
+    "recipe id to run exactly; omit and Cairn chooses (defaultRecipe). Discover ids via cairn://recipes",
+);
+pub(crate) const EXECUTION_BRANCH: KeySpec = KeySpec::new(
+    "branch",
+    KeyType::Str,
+    "new|base — where this execution's work lands; defaults to new (mint a branch and ship a PR). Only a recipe that declares the target accepts it",
+);
+pub(crate) const EXECUTION_CONTINUITY: KeySpec = KeySpec::new(
+    "continuity",
+    KeyType::Str,
+    "what this execution does with committed work earlier executions of this issue left on their branches. Defaults to auto: carry the latest valid committed head forward when exactly one exists, and refuse (naming the candidates) when several unrelated heads make 'latest' undefined. `clean` starts at the base branch and supersedes prior work; a node URI, branch name, or commit id from a refusal adopts that one. An explicit node URI can also carry a branch-bearing head from another issue in the same project. Either explicit form binds later retries too, so a head one execution sets aside is not reinstated by the next",
+);
 pub(crate) const EXECUTION: KeySpec = KeySpec::new(
     "execution",
     KeyType::Object,
     "true | {recipe?, branch?, continuity?, overrides?, after?} to also start an execution once the issue is created; omit to create only. With no recipe Cairn chooses: the workspace setting defaultRecipe until a measured chooser exists, refused (and no issue created) when it is unset; a named recipe is run exactly. The reply carries the resolution: the recipe and what decided it, what the recipe ends in (`publishes a PR`, or the artifact it hands off) with the pack recipe `report` as the alternative for a result that should not become a PR and the project's recipes collection as where to define another shape, one line per agent step with its allotment and what it would pick `now:` (each step selects at its own launch, so this is a prediction, not a lock; a single-model allotment is exact), and the URIs to change a step live or re-run on another recipe. `overrides` takes the same launch deltas the executions collection does, so a child can be created with review already off in one call. `after` takes the same gate clauses the executions collection does: the execution is filed HELD and starts only once every gate is satisfied",
+)
+.with_nested(
+    &[
+        EXECUTION_RECIPE,
+        EXECUTION_BRANCH,
+        EXECUTION_CONTINUITY,
+        LAUNCH_OVERRIDES,
+        AFTER_GATES,
+    ],
+    false,
 );
 /// `after:` gates, shared verbatim by the executions-collection append, the
 /// issue-create `execution` block, and the execution patch — one grammar,

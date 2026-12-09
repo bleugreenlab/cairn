@@ -64,7 +64,7 @@ pub trait ResourcePort: Send + Sync {
         orch: &Orchestrator,
         request: &McpCallbackRequest,
         items: &mut [ChangeItem],
-    ) -> Result<Vec<(usize, Adjustment)>, Vec<ResourceMutationFailure>>;
+    ) -> (Vec<(usize, Adjustment)>, Vec<ResourceMutationFailure>);
     /// Dispatch one resource change. `held_store` is the store guard a caller
     /// already holds for the project it writes; the store lock is not reentrant.
     async fn dispatch_change(

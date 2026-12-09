@@ -200,6 +200,22 @@ pub struct KeySpec {
     pub aliases: &'static [&'static str],
     pub ty: KeyType,
     note: &'static str,
+    /// The keys of an object-typed key, where the contract declares them. Only
+    /// declared so a key sent one level too high can be moved into the one
+    /// object it belongs to; the handler still validates the interior.
+    pub nested: Option<NestedKeys>,
+}
+
+/// The declared interior of an object-typed payload key.
+#[derive(Debug, Clone, Copy)]
+pub struct NestedKeys {
+    /// Every key the object accepts.
+    pub keys: &'static [KeySpec],
+    /// Whether a payload without the object means the same as one with an
+    /// empty object. When false, sending the object is itself a choice (an
+    /// issue filing's `execution` starts a run), so a key is moved into it
+    /// only when the caller sent it.
+    pub absent_is_empty: bool,
 }
 
 impl KeySpec {
@@ -213,6 +229,18 @@ impl KeySpec {
             aliases: &[],
             ty,
             note,
+            nested: None,
+        }
+    }
+
+    /// Declare the keys this object-typed key accepts inside it.
+    pub(crate) const fn with_nested(self, keys: &'static [KeySpec], absent_is_empty: bool) -> Self {
+        Self {
+            nested: Some(NestedKeys {
+                keys,
+                absent_is_empty,
+            }),
+            ..self
         }
     }
 
@@ -227,6 +255,7 @@ impl KeySpec {
             aliases,
             ty,
             note,
+            nested: None,
         }
     }
 

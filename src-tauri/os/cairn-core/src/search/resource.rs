@@ -982,7 +982,15 @@ async fn ranked(
     // One place past the page says whether more follow; a read with no limit
     // wants every place.
     let wanted = limit.map(|limit| offset.saturating_add(limit).saturating_add(1));
-    let semantic = params.iter().any(|p| p.key == "semantic");
+    let semantic = cairn_common::query::parse_flag(
+        params
+            .iter()
+            .rev()
+            .find(|p| p.key == "semantic")
+            .map(|p| p.value.as_str()),
+        "semantic",
+    )?
+    .unwrap_or(false);
     let args = FilterArgs::parse(
         params
             .iter()

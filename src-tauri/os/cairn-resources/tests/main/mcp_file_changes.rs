@@ -1534,6 +1534,59 @@ async fn a_thread_still_writes_resources() {
     );
 }
 
+/// `atomic` defaults to false, so an item whose payload key has no meaning is
+/// refused on its own and its valid sibling applies; under `atomic` the write
+/// stops at that item, as it does at any failure.
+#[tokio::test]
+async fn an_unknown_payload_key_refuses_only_its_own_item() {
+    let Some(repo) = ChangeTestRepo::try_new().await else {
+        eprintln!("skipping: jj not resolvable");
+        return;
+    };
+    let batch = |atomic: bool| {
+        json!({
+            "atomic": atomic,
+            "changes": [
+                {"target": "cairn://p/chg/messages", "mode": "append", "payload": {"content": format!("the valid sibling, atomic {atomic}")}},
+                {"target": "cairn://p/chg/messages", "mode": "append", "payload": {"content": "x", "zzqx": 1}},
+                {"target": "cairn://p/chg/messages", "mode": "append", "payload": {"content": format!("after the refusal, atomic {atomic}")}}
+            ]
+        })
+    };
+
+    let report = repo.change_report(batch(false)).await;
+    let applied: Vec<u64> = report["applied"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|change| change["index"].as_u64().unwrap())
+        .collect();
+    assert_eq!(applied, [0, 2], "{report:?}");
+    let failures = report["failures"].as_array().unwrap();
+    assert_eq!(failures.len(), 1, "{report:?}");
+    assert_eq!(failures[0]["index"], 1);
+    assert!(
+        failures[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("`zzqx` has no known meaning"),
+        "{report:?}"
+    );
+
+    let report = repo.change_report(batch(true)).await;
+    assert_eq!(report["applied"].as_array().unwrap().len(), 1, "{report:?}");
+    assert_eq!(failure_count(&report), 2, "{report:?}");
+    assert_eq!(
+        count_rows(
+            &repo.orch.db.local,
+            "SELECT COUNT(*) FROM messages WHERE content LIKE 'after the refusal%'"
+        )
+        .await,
+        1,
+        "only the non-atomic write reached the item after the refusal"
+    );
+}
+
 /// The incident shape: a patch that inserts a block *before* an anchor and
 /// re-emits the anchor verbatim inside `new_string`. Such a patch is not
 /// idempotent — after it applies its `old_string` is still present, so a second

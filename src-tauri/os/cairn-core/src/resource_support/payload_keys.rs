@@ -2,7 +2,7 @@
 
 use crate::mcp::types::{ChangeItem, ChangeMode};
 use cairn_common::adjustment::Adjustment;
-use cairn_common::contract::{contract_for, describe_value, KeyType, MutationSpec};
+use cairn_common::contract::{contract_for, describe_value, KeySpec, KeyType, MutationSpec};
 use cairn_uri::ResourceKind;
 
 /// Keys a mutation no longer reads but still accepts, unadvertised, because
@@ -231,12 +231,136 @@ fn fit_declared_scalar(
     }
 }
 
+/// A mode the resource does not have that can mean only one it does.
+fn mode_meant(kind: ResourceKind, mode: ChangeMode) -> Option<(ChangeMode, &'static str)> {
+    match (kind, mode) {
+        (ResourceKind::JobTodos, ChangeMode::Create) => Some((
+            ChangeMode::Replace,
+            "a todo list is written whole; creating it is replacing it",
+        )),
+        _ => None,
+    }
+}
+
+/// Whether `value` is wholly of type `ty`: not null, and for a list of one
+/// declared item type, every item of it. Stricter than [`KeyType::admits`],
+/// because a key is moved on this evidence alone.
+fn fits_whole(ty: KeyType, value: &serde_json::Value) -> bool {
+    if value.is_null() || !ty.admits(value) {
+        return false;
+    }
+    match (ty, value) {
+        (KeyType::Array(item), serde_json::Value::Array(items)) if *item != KeyType::Any => items
+            .iter()
+            .all(|entry| !entry.is_null() && item.admits(entry)),
+        _ => true,
+    }
+}
+
+/// Every key these specs declare, once each.
+fn declared_keys(specs: &[&'static MutationSpec]) -> Vec<&'static KeySpec> {
+    let mut keys: Vec<&'static KeySpec> = specs
+        .iter()
+        .flat_map(|spec| spec.required.iter().chain(spec.optional.iter()))
+        .collect();
+    keys.sort_by_key(|spec| spec.key);
+    keys.dedup_by_key(|spec| spec.key);
+    keys
+}
+
+/// The one object key of this action whose declared interior accepts `key`,
+/// with that interior key. `None` when no object does, or more than one.
+fn nested_home(
+    key: &str,
+    specs: &[&'static MutationSpec],
+) -> Option<(&'static KeySpec, &'static KeySpec, bool)> {
+    let homes: Vec<_> = declared_keys(specs)
+        .into_iter()
+        .filter_map(|parent| {
+            let nested = parent.nested.as_ref()?;
+            let field = nested
+                .keys
+                .iter()
+                .find(|field| field.key == key || field.aliases.contains(&key))?;
+            Some((parent, field, nested.absent_is_empty))
+        })
+        .collect();
+    match homes.as_slice() {
+        [home] => Some(*home),
+        _ => None,
+    }
+}
+
+/// Move a top-level `key` into the one object it belongs to, or say why not.
+fn move_into_parent(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    (parent, field, absent_is_empty): (&'static KeySpec, &'static KeySpec, bool),
+    location: &str,
+    adjustments: &mut Vec<Adjustment>,
+) -> Option<String> {
+    use serde_json::Value;
+    let path = format!("{}.{}", parent.key, field.key);
+    let value = map.get(key).expect("key exists");
+    if !fits_whole(field.ty, value) {
+        return Some(format!(
+            "`{key}` is not a key here; it belongs in `{path}`, which takes {}, and you sent {}",
+            field.ty.describe(),
+            describe_value(value)
+        ));
+    }
+    let sent = std::iter::once(parent.key)
+        .chain(parent.aliases.iter().copied())
+        .find(|name| map.contains_key(*name));
+    match sent.and_then(|name| map.get(name)) {
+        Some(Value::Object(inner)) if field.satisfied_by(inner.keys().map(String::as_str)) => {
+            return Some(format!(
+                "`{key}` collides with `{path}`; send only one value"
+            ));
+        }
+        Some(Value::Object(_)) => {}
+        None | Some(Value::Null) if absent_is_empty => {}
+        _ => {
+            return Some(format!(
+                "`{key}` is not a key here; it belongs in `{path}`, inside the `{}` object",
+                parent.key
+            ));
+        }
+    }
+    let value = map.remove(key).expect("key exists");
+    let slot = map
+        .entry(sent.unwrap_or(parent.key))
+        .or_insert_with(|| Value::Object(Default::default()));
+    if slot.is_null() {
+        *slot = Value::Object(Default::default());
+    }
+    slot.as_object_mut()
+        .expect("the parent is an object")
+        .insert(field.key.to_string(), value);
+    adjustments.push(Adjustment::new(
+        format!("{location}.{key}"),
+        format!("`{key}`"),
+        format!("`{path}`"),
+        "the one object this action takes it in",
+    ));
+    None
+}
+
 fn normalize_into(
     index: usize,
     item: &mut ChangeItem,
     kind: ResourceKind,
     adjustments: &mut Vec<Adjustment>,
 ) -> Result<(), String> {
+    if let Some((mode, why)) = mode_meant(kind, item.mode) {
+        adjustments.push(Adjustment::new(
+            format!("changes[{index}].mode"),
+            format!("`{}`", item.mode.as_str()),
+            format!("`{}`", mode.as_str()),
+            why,
+        ));
+        item.mode = mode;
+    }
     let specs = candidate_specs(kind, item.mode);
     if specs.is_empty() {
         return Ok(());
@@ -359,6 +483,11 @@ fn normalize_into(
                 }
             }
         }
+        // A key of exactly one of this action's objects, sent beside it.
+        if let Some(home) = nested_home(&key, &specs) {
+            errors.extend(move_into_parent(map, &key, home, &location, adjustments));
+            continue;
+        }
         match nearest_payload_key(&key, &known, &specs) {
             Some(meant)
                 if !specs
@@ -411,10 +540,33 @@ fn normalize_into(
             Some(meant) => errors.push(format!(
                 "`{key}` collides with `{meant}`; send only one value"
             )),
-            None => errors.push(match cairn_common::adjustment::nearest(&key, &known) {
-                Some(meant) => format!("`{key}` has no unique meaning (did you mean `{meant}`?)"),
-                None => format!("`{key}` has no known meaning"),
-            }),
+            None => {
+                // The payload's only key, holding a list or object wholly of
+                // the type of the one key this action accepts, can mean only
+                // that key. A scalar is not moved: under an unfamiliar name it
+                // may be a setting this resource does not have.
+                let declared = declared_keys(&specs);
+                let [only] = declared.as_slice() else {
+                    errors.push(unknown_key_error(&key, &known));
+                    continue;
+                };
+                let lone = map.len() == 1
+                    && map
+                        .get(&key)
+                        .is_some_and(|v| (v.is_array() || v.is_object()) && fits_whole(only.ty, v));
+                if !lone {
+                    errors.push(unknown_key_error(&key, &known));
+                    continue;
+                }
+                let value = map.remove(&key).expect("key exists");
+                map.insert(only.key.to_string(), value);
+                adjustments.push(Adjustment::new(
+                    location.as_str(),
+                    format!("`{key}`"),
+                    format!("`{}`", only.key),
+                    "the one key this action accepts",
+                ));
+            }
         }
     }
     if errors.is_empty() && value_errors.is_empty() {
@@ -457,6 +609,13 @@ fn normalize_into(
             parts.join(" "),
             specs[0].example
         ))
+    }
+}
+
+fn unknown_key_error(key: &str, known: &[&str]) -> String {
+    match cairn_common::adjustment::nearest(key, known) {
+        Some(meant) => format!("`{key}` has no unique meaning (did you mean `{meant}`?)"),
+        None => format!("`{key}` has no known meaning"),
     }
 }
 
@@ -777,6 +936,136 @@ mod tests {
         assert!(
             error.contains("Adjusted: `changes[0].payload.statuss` `statuss` \u{2192} `status`"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn a_lone_key_holding_a_fitting_list_is_the_one_key_the_action_accepts() {
+        let todos = json!([{"content": "a", "status": "pending"}]);
+        for mode in [ChangeMode::Replace, ChangeMode::Append] {
+            let (outcome, payload) =
+                normalize(ResourceKind::JobTodos, mode, json!({"items": todos}));
+            assert_eq!(payload, json!({"todos": todos}));
+            assert_eq!(
+                cairn_common::adjustment::render(&outcome.unwrap()),
+                "Adjusted: `changes[0].payload` `items` \u{2192} `todos` (the one key this action accepts)."
+            );
+        }
+        // Another resource's single-key action, holding an object.
+        let (outcome, payload) = normalize(
+            ResourceKind::InferenceProfile,
+            ChangeMode::Patch,
+            json!({"on": {"pool": "halo"}}),
+        );
+        assert_eq!(outcome.unwrap().len(), 1);
+        assert_eq!(payload, json!({"verify": {"pool": "halo"}}));
+    }
+
+    #[test]
+    fn a_lone_key_that_does_not_fit_the_one_key_is_refused() {
+        for items in [
+            json!("buy milk"),
+            json!(["buy milk"]),
+            json!({"content": "a"}),
+            json!(null),
+        ] {
+            let (outcome, payload) = normalize(
+                ResourceKind::JobTodos,
+                ChangeMode::Replace,
+                json!({"items": items}),
+            );
+            let error = outcome.unwrap_err();
+            assert!(error.contains("`items` has no known meaning"), "{error}");
+            assert_eq!(payload, json!({"items": items}));
+        }
+    }
+
+    #[test]
+    fn create_on_todos_is_carried_out_as_replace() {
+        let mut item = ChangeItem {
+            target: String::new(),
+            mode: ChangeMode::Create,
+            payload: Some(json!({"todos": [{"content": "a", "status": "pending"}]})),
+        };
+        let adjustments = normalize_payload_keys(0, &mut item, ResourceKind::JobTodos).unwrap();
+        assert_eq!(item.mode, ChangeMode::Replace);
+        assert_eq!(
+            cairn_common::adjustment::render(&adjustments),
+            "Adjusted: `changes[0].mode` `create` \u{2192} `replace` (a todo list is written whole; creating it is replacing it)."
+        );
+    }
+
+    #[test]
+    fn a_key_of_the_one_object_that_takes_it_moves_into_that_object() {
+        let after = json!([{"fact": "issue_resolution", "issue": "cairn://p/cairn/8648", "resolution": "merged"}]);
+        let (outcome, payload) = normalize(
+            ResourceKind::ProjectIssues,
+            ChangeMode::Append,
+            json!({"title": "t", "execution": {"recipe": "planbuild"}, "after": after}),
+        );
+        assert_eq!(
+            payload,
+            json!({"title": "t", "execution": {"recipe": "planbuild", "after": after}})
+        );
+        assert_eq!(
+            cairn_common::adjustment::render(&outcome.unwrap()),
+            "Adjusted: `changes[0].payload.after` `after` \u{2192} `execution.after` (the one object this action takes it in)."
+        );
+
+        // Sending `execution` starts a run, so it is never created for a key.
+        for execution in [None, Some(json!(true))] {
+            let mut sent = json!({"title": "t", "after": after});
+            if let Some(execution) = &execution {
+                sent["execution"] = execution.clone();
+            }
+            let (outcome, payload) = normalize(
+                ResourceKind::ProjectIssues,
+                ChangeMode::Append,
+                sent.clone(),
+            );
+            let error = outcome.unwrap_err();
+            assert!(
+                error.contains("it belongs in `execution.after`, inside the `execution` object"),
+                "{error}"
+            );
+            assert_eq!(payload, sent);
+        }
+
+        // Already inside: two values, not one.
+        let (outcome, _) = normalize(
+            ResourceKind::ProjectIssues,
+            ChangeMode::Append,
+            json!({"title": "t", "execution": {"after": after}, "after": after}),
+        );
+        assert!(outcome
+            .unwrap_err()
+            .contains("`after` collides with `execution.after`"));
+
+        // A value of the wrong type stays refused, naming where it belongs.
+        let (outcome, _) = normalize(
+            ResourceKind::ProjectIssues,
+            ChangeMode::Append,
+            json!({"title": "t", "execution": {}, "after": "when 8648 merges"}),
+        );
+        assert!(outcome.unwrap_err().contains(
+            "it belongs in `execution.after`, which takes an array of objects, and you sent a string"
+        ));
+    }
+
+    #[test]
+    fn a_nested_key_whose_object_may_be_absent_creates_it() {
+        let (outcome, payload) = normalize(
+            ResourceKind::Requests,
+            ChangeMode::Append,
+            json!({"kind": "rebuild", "rationale": "r", "commits": ["3a1fc654"]}),
+        );
+        assert_eq!(
+            payload,
+            json!({"kind": "rebuild", "rationale": "r", "requirements": {"commits": ["3a1fc654"]}})
+        );
+        assert_eq!(
+            cairn_common::adjustment::render(&outcome.unwrap()),
+            "Adjusted: `changes[0].payload.commits` `commits` \u{2192} `requirements.commits` (the one object this action takes it in)."
         );
     }
 

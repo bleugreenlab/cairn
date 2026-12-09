@@ -351,20 +351,20 @@ pub(super) fn gate_resource_change(
 
 use cairn_common::adjustment::Adjustment;
 
-/// Resolve every resource payload before a batch can perform any effects.
-/// Work on a copy so a refused batch cannot leave partially normalized input.
+/// Resolve every resource payload to the one form it can mean, before a batch
+/// performs any effects. An item that has no such form is left as sent and
+/// returned as its failure, so the write refuses that item alone.
 pub(crate) async fn normalize_resource_payloads(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     items: &mut [ChangeItem],
-) -> Result<
+) -> (
     Vec<(usize, Adjustment)>,
     Vec<cairn_core::internal::resource_support::values::ResourceMutationFailure>,
-> {
-    let mut normalized = items.to_vec();
+) {
     let mut adjustments = Vec::new();
     let mut failures = Vec::new();
-    for (index, item) in normalized.iter_mut().enumerate() {
+    for (index, item) in items.iter_mut().enumerate() {
         if item.target.starts_with("file:") {
             continue;
         }
@@ -372,17 +372,16 @@ pub(crate) async fn normalize_resource_payloads(
             Ok(resource) => resource,
             Err(_) => continue,
         };
-        match normalize_payload_keys(index, item, resource.kind()) {
-            Ok(changes) => adjustments.extend(changes.into_iter().map(|a| (index, a))),
+        let mut normalized = item.clone();
+        match normalize_payload_keys(index, &mut normalized, resource.kind()) {
+            Ok(changes) => {
+                *item = normalized;
+                adjustments.extend(changes.into_iter().map(|a| (index, a)));
+            }
             Err(error) => failures.push(build_failure(index, item, error)),
         }
     }
-    if failures.is_empty() {
-        items.clone_from_slice(&normalized);
-        Ok(adjustments)
-    } else {
-        Err(failures)
-    }
+    (adjustments, failures)
 }
 
 /// Every resource whose writes choose a model through `models`, the allotment.

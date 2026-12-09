@@ -64,7 +64,7 @@ impl ResourcePort for ResourcesHost {
         orch: &Orchestrator,
         request: &McpCallbackRequest,
         items: &mut [ChangeItem],
-    ) -> Result<Vec<(usize, Adjustment)>, Vec<ResourceMutationFailure>> {
+    ) -> (Vec<(usize, Adjustment)>, Vec<ResourceMutationFailure>) {
         crate::mutations::normalize_resource_payloads(orch, request, items).await
     }
 

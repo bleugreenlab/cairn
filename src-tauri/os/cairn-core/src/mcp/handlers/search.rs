@@ -1396,28 +1396,8 @@ fn grep_opt_u32(value: Option<&str>, key: &str) -> Result<Option<u32>, String> {
         .transpose()
 }
 
-/// A read modifier that is a bare flag (`?only_matching`): present or absent,
-/// never carrying a value.
-fn grep_bare_flag(value: Option<&str>, key: &str) -> Result<Option<bool>, String> {
-    match value {
-        None => Ok(None),
-        Some("") => Ok(Some(true)),
-        Some(value) => Err(format!(
-            "'{key}' is a bare flag: write `?{key}` with no value (got '{key}={value}')"
-        )),
-    }
-}
-
 fn grep_opt_bool(value: Option<&str>, key: &str) -> Result<Option<bool>, String> {
-    value
-        .map(|value| match value {
-            "" | "true" | "1" => Ok(true),
-            "false" | "0" => Ok(false),
-            _ => Err(format!(
-                "Invalid boolean for query parameter '{key}': {value}"
-            )),
-        })
-        .transpose()
+    cairn_common::query::parse_flag(value, key)
 }
 
 /// Build a [`GrepPayload`] from the shared grep modifier params (`context`,
@@ -1455,7 +1435,7 @@ pub(crate) fn build_grep_payload(
         },
         multiline: grep_opt_bool(grep_query_value(params, "multiline"), "multiline")?,
         line_window: None,
-        only_matching: grep_bare_flag(grep_query_value(params, "only_matching"), "only_matching")?,
+        only_matching: grep_opt_bool(grep_query_value(params, "only_matching"), "only_matching")?,
         lines_unaddressable: false,
         whole_lines: false,
     })
@@ -2108,9 +2088,22 @@ mod tests {
             "{}",
             window.body
         );
-        // A bare flag takes no value.
-        extract.push(qp("only_matching", "true"));
-        body_grep_payload(&extract, false).unwrap_err();
+        // The flag is bare, or one of true|false|1|0; anything else is refused
+        // naming those forms.
+        for (value, expected) in [
+            ("true", Some(true)),
+            ("1", Some(true)),
+            ("false", Some(false)),
+            ("0", Some(false)),
+        ] {
+            let mut params = license.to_vec();
+            params.push(qp("only_matching", value));
+            let payload = body_grep_payload(&params, false).unwrap().unwrap();
+            assert_eq!(payload.only_matching, expected, "{value}");
+        }
+        extract.push(qp("only_matching", "maybe"));
+        let error = body_grep_payload(&extract, false).unwrap_err();
+        assert!(error.contains("`only_matching=true|false|1|0`"), "{error}");
 
         // Where `offset` pages records, the note does not promise a line read.
         let payload = body_grep_payload_with(&license, false, true)

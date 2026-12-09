@@ -38,7 +38,8 @@ pub(crate) const REQUESTS_CONTRACT: ResourceContract = ResourceContract {
             KeySpec::new("waiting", KeyType::Array(&KeyType::Str), "canonical issue or thread URIs; defaults to your issue or thread"),
             KeySpec::new("wait", KeyType::Bool, "whether this call holds for the outcome; default true for fenced_command"),
             KeySpec::new("target", KeyType::Str, "rebuild and lift_drain only: kind-specific target"),
-            KeySpec::new("requirements", KeyType::Object, "{commits:[...]} for rebuild"),
+            KeySpec::new("requirements", KeyType::Object, "{commits:[...]} for rebuild")
+                .with_nested(&[KeySpec::new("commits", KeyType::Array(&KeyType::Str), "")], true),
         ],
         label: "file or join an operator request",
         example: r#"write({changes:[{target:"cairn://requests",mode:"append",payload:{kind:"fenced_command",command:"gh auth status",rationale:"Check which account gh is signed in as"}}]})"#,

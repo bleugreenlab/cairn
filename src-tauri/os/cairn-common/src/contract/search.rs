@@ -105,7 +105,7 @@ macro_rules! search_projections {
             },
             ProjectionSpec {
                 key: "semantic",
-                values: "bare flag with q=: also match by meaning; about 1 s slower",
+                values: "flag (bare or =true|false|1|0) with q=: also match by meaning; about 1 s slower",
             },
             $($extra,)*
         ]

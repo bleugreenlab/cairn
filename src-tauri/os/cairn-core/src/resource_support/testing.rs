@@ -73,7 +73,7 @@ impl ResourcePort for Tripwire {
         _: &Orchestrator,
         _: &McpCallbackRequest,
         _: &mut [ChangeItem],
-    ) -> Result<Vec<(usize, Adjustment)>, Vec<ResourceMutationFailure>> {
+    ) -> (Vec<(usize, Adjustment)>, Vec<ResourceMutationFailure>) {
         tripped("normalize_payloads")
     }
     async fn dispatch_change(

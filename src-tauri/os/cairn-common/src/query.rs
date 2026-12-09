@@ -139,22 +139,35 @@ pub const READ_MODIFIERS: &[(&str, &str, bool)] = &[
     ("context", "N", false),
     ("head_limit", "N", false),
     ("head_offset", "N", false),
-    ("only_matching", "flag", false),
+    ("only_matching", "bool", false),
     ("offset", "signed", false),
     ("limit", "N", false),
     ("output_mode", "content|files_with_matches|count", false),
     ("glob", "glob", true),
     ("branch", "text", true),
     ("type", "text", true),
-    ("outline", "flag", true),
+    ("outline", "bool", true),
     ("ast", "text", true),
     ("char_offset", "N", true),
     ("issue_history", "true|verbose", true),
 ];
 
+/// A flag's value: bare (`?only_matching`), `true` or `1`, is the flag set;
+/// `false` or `0` is the flag absent. Every read flag parses through this, so
+/// what one flag accepts every flag accepts.
+pub fn parse_flag(value: Option<&str>, key: &str) -> Result<Option<bool>, String> {
+    match value {
+        None => Ok(None),
+        Some("" | "true" | "1") => Ok(Some(true)),
+        Some("false" | "0") => Ok(Some(false)),
+        Some(other) => Err(format!(
+            "'{key}' is a flag: write `?{key}`, or `{key}=true|false|1|0` (got '{key}={other}')"
+        )),
+    }
+}
+
 pub fn read_modifier_label(key: &str, grammar: &str) -> String {
     match grammar {
-        "flag" => key.to_string(),
         "bool" => format!("{key}[=true|false|1|0]"),
         "signed" | "N" => format!("{key}=N"),
         "text" | "glob" => format!("{key}=VALUE"),
@@ -203,8 +216,7 @@ fn normalize_read_modifiers(
                 break;
             }
             let valid = match *grammar {
-                "flag" => !token.contains('='),
-                "bool" => matches!(suffix, "" | "true" | "false" | "1" | "0"),
+                "bool" => parse_flag(Some(suffix), key).is_ok(),
                 "N" => suffix.parse::<u32>().is_ok(),
                 "signed" => suffix.parse::<i64>().is_ok(),
                 "text" => !suffix.is_empty(),
@@ -773,6 +785,29 @@ mod tests {
         assert_eq!(
             committed, live,
             "generated query keys are stale: missing {missing:?}; extra {extra:?}. Run bun run gen:query-keys"
+        );
+    }
+
+    #[test]
+    fn every_flag_takes_bare_or_one_of_four_values() {
+        for (value, expected) in [
+            (None, None),
+            (Some(""), Some(true)),
+            (Some("true"), Some(true)),
+            (Some("1"), Some(true)),
+            (Some("false"), Some(false)),
+            (Some("0"), Some(false)),
+        ] {
+            assert_eq!(parse_flag(value, "outline"), Ok(expected), "{value:?}");
+        }
+        let error = parse_flag(Some("maybe"), "only_matching").unwrap_err();
+        assert!(error.contains("`only_matching=true|false|1|0`"), "{error}");
+        for (key, grammar, _) in READ_MODIFIERS {
+            assert_ne!(*grammar, "flag", "{key} must share the one flag grammar");
+        }
+        assert_eq!(
+            read_modifier_label("only_matching", "bool"),
+            "only_matching[=true|false|1|0]"
         );
     }
 

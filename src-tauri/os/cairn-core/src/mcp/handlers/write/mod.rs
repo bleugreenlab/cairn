@@ -371,39 +371,28 @@ async fn serve_write(
 ) -> String {
     // A write whose items can each mean exactly one thing is carried out in
     // that form, and the report names what was changed on the way in.
+    // An item whose keys have no single meaning is refused on its own, where
+    // the batch reaches it, exactly as any other item failure is.
     let mut normalized = request.payload.clone();
     let mut adjustments = cairn_common::change_validation::normalize_change_value(&mut normalized);
+    let mut refused = Vec::new();
     if let Some(raw_items) = normalized.get("changes").cloned() {
         if let Ok(mut items) =
             serde_json::from_value::<Vec<crate::mcp::types::ChangeItem>>(raw_items)
         {
-            match orch
+            let (mapped, failures) = orch
                 .resources()
                 .normalize_payloads(orch, request, &mut items)
-                .await
-            {
-                Ok(mapped) => {
-                    adjustments.extend(mapped);
-                    normalized["changes"] =
-                        serde_json::to_value(items).expect("change items serialize");
-                }
-                Err(failures) => {
-                    let mut failures: Vec<_> = failures
-                        .into_iter()
-                        .map(|failure| types::resource_failure(failure).failure)
-                        .collect();
-                    report_unreported_items(
-                        &items,
-                        &[],
-                        &mut failures,
-                        "Not applied: this batch has unresolved payload keys. Nothing was applied.",
-                    );
-                    return attach_adjustments(
-                        change_report_json(Vec::new(), failures, None, false),
-                        &adjustments,
-                    );
-                }
+                .await;
+            if !mapped.is_empty() {
+                adjustments.extend(mapped);
+                normalized["changes"] =
+                    serde_json::to_value(items).expect("change items serialize");
             }
+            refused = failures
+                .into_iter()
+                .map(|failure| types::resource_failure(failure).failure)
+                .collect();
         }
     }
     let adjusted_request;
@@ -416,7 +405,7 @@ async fn serve_write(
         };
         &adjusted_request
     };
-    let report = serve_one_step(orch, request, expected_hashes).await;
+    let report = serve_one_step(orch, request, expected_hashes, &refused).await;
     attach_adjustments(report, &adjustments)
 }
 
@@ -426,9 +415,11 @@ async fn serve_one_step(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     expected_hashes: &[types::TargetHash],
+    refused: &[ChangeFailure],
 ) -> String {
     let mut drained = Vec::new();
-    let report = handle_write_under_barrier(orch, request, &mut drained, expected_hashes).await;
+    let report =
+        handle_write_under_barrier(orch, request, &mut drained, expected_hashes, refused).await;
     if drained.is_empty() {
         report
     } else {
@@ -1023,6 +1014,7 @@ async fn handle_write_under_barrier(
     request: &McpCallbackRequest,
     drained: &mut Vec<super::run::held::Drained>,
     expected_hashes: &[types::TargetHash],
+    refused: &[ChangeFailure],
 ) -> String {
     let mut epoch = ReplayEpoch::Locked;
     // Off this frame: the attempt carries every preparation and sealing state
@@ -1038,6 +1030,7 @@ async fn handle_write_under_barrier(
                 epoch,
                 0,
                 expected_hashes,
+                refused,
             )
         })
     }
@@ -1085,6 +1078,7 @@ async fn handle_write_under_barrier(
             epoch,
             0,
             expected_hashes,
+            refused,
         )
     })
     .await
@@ -1242,6 +1236,7 @@ fn preparation_failure(payload: &ChangePayload, error: String) -> String {
 /// held work, or a replay record at its seal re-enters here locked: nothing it
 /// did before that point is visible, so the locked attempt produces exactly
 /// the report a fully locked write would have.
+#[allow(clippy::too_many_arguments)]
 async fn handle_write_attempt(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -1250,6 +1245,9 @@ async fn handle_write_attempt(
     epoch: &mut ReplayEpoch,
     preparation_attempt: u32,
     expected_hashes: &[types::TargetHash],
+    // Items whose payload keys could not be resolved, refused where the batch
+    // reaches them.
+    refused: &[ChangeFailure],
 ) -> String {
     // Authoritative validation gate, shared with cairn-cmd's pre-flight check so
     // the contract and error text are identical everywhere. Collects every
@@ -1876,6 +1874,7 @@ async fn handle_write_attempt(
                         epoch,
                         preparation_attempt + 1,
                         expected_hashes,
+                        refused,
                     ))
                     .await;
                 }
@@ -1954,6 +1953,7 @@ async fn handle_write_attempt(
                         epoch,
                         preparation_attempt,
                         expected_hashes,
+                        refused,
                     ))
                     .await;
                 }
@@ -2003,6 +2003,7 @@ async fn handle_write_attempt(
                             epoch,
                             preparation_attempt + 1,
                             expected_hashes,
+                            refused,
                         ))
                         .await;
                     }
@@ -2073,6 +2074,7 @@ async fn handle_write_attempt(
                     epoch,
                     preparation_attempt + 1,
                     expected_hashes,
+                    refused,
                 ))
                 .await;
             }
@@ -2102,6 +2104,7 @@ async fn handle_write_attempt(
                 epoch,
                 preparation_attempt + 1,
                 expected_hashes,
+                refused,
             ))
             .await;
         }
@@ -2192,7 +2195,10 @@ async fn handle_write_attempt(
             .changes
             .iter()
             .enumerate()
-            .filter(|(_, item)| blocking_append_kind(item).is_some())
+            .filter(|(index, item)| {
+                blocking_append_kind(item).is_some()
+                    && !refused.iter().any(|failure| failure.index == *index)
+            })
             .map(|(index, _)| index)
             .collect();
         let blocking_kind = match validate_blocking_group(&payload.changes, &blocking_indices) {
@@ -2326,6 +2332,18 @@ async fn handle_write_attempt(
                     .await;
                 }
                 failures.push(failure);
+                index += 1;
+                continue;
+            }
+            if let Some(failure) = refused.iter().find(|failure| failure.index == index) {
+                if atomic {
+                    return settle_claim(
+                        &mut resource_progress,
+                        atomic_stop_report(&payload.changes, applied, failure.clone(), commit),
+                    )
+                    .await;
+                }
+                failures.push(failure.clone());
                 index += 1;
                 continue;
             }
@@ -2764,6 +2782,7 @@ async fn handle_write_attempt(
                     epoch,
                     preparation_attempt + 1,
                     expected_hashes,
+                    refused,
                 ))
                 .await;
             }

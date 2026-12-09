@@ -377,21 +377,9 @@ pub(crate) const ISSUE_EXECUTIONS_CONTRACT: ResourceContract =
             mode: ChangeMode::Append,
             required: &[],
             optional: &[
-                KeySpec::new(
-                    "recipe",
-                    KeyType::Str,
-                    "recipe id to run exactly; omit and Cairn chooses (defaultRecipe). Discover ids via cairn://recipes",
-                ),
-                KeySpec::new(
-                    "branch",
-                    KeyType::Str,
-                    "new|base — where this execution's work lands; defaults to new (mint a branch and ship a PR). Only a recipe that declares the target accepts it",
-                ),
-                KeySpec::new(
-                    "continuity",
-                    KeyType::Str,
-                    "what this execution does with committed work earlier executions of this issue left on their branches. Defaults to auto: carry the latest valid committed head forward when exactly one exists, and refuse (naming the candidates) when several unrelated heads make 'latest' undefined. `clean` starts at the base branch and supersedes prior work; a node URI, branch name, or commit id from a refusal adopts that one. An explicit node URI can also carry a branch-bearing head from another issue in the same project. Either explicit form binds later retries too, so a head one execution sets aside is not reinstated by the next",
-                ),
+                EXECUTION_RECIPE,
+                EXECUTION_BRANCH,
+                EXECUTION_CONTINUITY,
                 KeySpec::new(
                     "lifecycle",
                     KeyType::Str,
