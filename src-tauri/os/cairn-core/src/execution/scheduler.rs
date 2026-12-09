@@ -18,7 +18,6 @@
 //!   no separate marker table or migration.
 
 use cairn_config::library::LibraryRoots;
-use std::path::PathBuf;
 
 use chrono::{DateTime, Datelike, Days, Duration, LocalResult, NaiveDate, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
@@ -46,8 +45,6 @@ struct ScheduledRecipe {
     project_id: String,
     /// Owning project key — resolves the issue-creation owning database.
     project_key: String,
-    /// Repo path of the owning project, used to reload the recipe at fire time.
-    project_path: PathBuf,
     schedule_config: ScheduleConfig,
 }
 
@@ -292,11 +289,17 @@ async fn load_scheduled_recipes(orch: &Orchestrator) -> Vec<ScheduledRecipe> {
     }
 
     // Per-project scheduled recipes: one issue + execution per fire.
-    for (project_id, project_key, repo_path) in load_projects(&orch.db.local).await {
-        let project_path = PathBuf::from(&repo_path);
-        let Ok(proj_recipes) =
-            config_recipes::list_recipes(&LibraryRoots::at(config_dir, Some(&project_path)))
-        else {
+    for (project_id, project_key) in load_projects(&orch.db.local).await {
+        // One project whose source cannot be resolved loses its schedules, not
+        // every other project's.
+        let roots = match orch.library_roots_async(Some(&project_id)).await {
+            Ok(roots) => roots,
+            Err(error) => {
+                log::warn!("scheduler: skipping project {project_id}'s scheduled recipes: {error}");
+                continue;
+            }
+        };
+        let Ok(proj_recipes) = config_recipes::list_recipes(&roots) else {
             continue;
         };
         for recipe_result in proj_recipes {
@@ -317,7 +320,6 @@ async fn load_scheduled_recipes(orch: &Orchestrator) -> Vec<ScheduledRecipe> {
                 name: fr.recipe.name,
                 project_id: project_id.clone(),
                 project_key: project_key.clone(),
-                project_path: project_path.clone(),
                 schedule_config,
             });
         }
@@ -337,16 +339,14 @@ fn schedule_config_of(nodes: &[RecipeNode]) -> Option<ScheduleConfig> {
     })
 }
 
-/// Read `(id, key, repo_path)` for every project in the private database.
-async fn load_projects(db: &LocalDb) -> Vec<(String, String, String)> {
+/// Read `(id, key)` for every project in the private database.
+async fn load_projects(db: &LocalDb) -> Vec<(String, String)> {
     db.read(|conn| {
         Box::pin(async move {
-            let mut rows = conn
-                .query("SELECT id, key, repo_path FROM projects", ())
-                .await?;
+            let mut rows = conn.query("SELECT id, key FROM projects", ()).await?;
             let mut projects = Vec::new();
             while let Some(row) = rows.next().await? {
-                projects.push((row.text(0)?, row.text(1)?, row.text(2)?));
+                projects.push((row.text(0)?, row.text(1)?));
             }
             Ok(projects)
         })
@@ -606,10 +606,8 @@ async fn fire_scheduled_recipe(
     // Re-verify the recipe still schedules — it may have been edited during the
     // bounded sleep. A recipe whose trigger changed (or which vanished) is
     // silently dropped this cycle; the next load reflects the edit.
-    match config_recipes::get_recipe(
-        &LibraryRoots::at(&orch.config_dir, Some(&recipe.project_path)),
-        &recipe.id,
-    ) {
+    let roots = orch.library_roots_async(Some(&recipe.project_id)).await?;
+    match config_recipes::get_recipe(&roots, &recipe.id) {
         Ok(Some(fr)) if fr.recipe.trigger == RecipeTrigger::Schedule => {}
         Ok(_) => return Ok(()),
         Err(e) => return Err(format!("failed to reload recipe '{}': {e}", recipe.id)),
@@ -887,7 +885,7 @@ edges:
     const BUILD_AGENT_MD: &str =
         "---\nname: Build\ndescription: builds\ntools: mcp__cairn__read\nmodels: [md]\n---\nDo work.\n";
 
-    fn orchestrator_with_config(db: LocalDb, config_dir: PathBuf) -> Orchestrator {
+    fn orchestrator_with_config(db: LocalDb, config_dir: std::path::PathBuf) -> Orchestrator {
         use crate::db::DbState;
         use crate::orchestrator::OrchestratorBuilder;
         use crate::services::testing::TestServicesBuilder;
@@ -955,7 +953,6 @@ edges:
             name: id.to_string(),
             project_id: project_id.to_string(),
             project_key: key.to_string(),
-            project_path: PathBuf::new(),
             schedule_config: daily_config(),
         }
     }
@@ -1104,7 +1101,6 @@ edges:
             name: "Nightly".to_string(),
             project_id: "p".to_string(),
             project_key: "proj".to_string(),
-            project_path: project_dir.clone(),
             schedule_config: daily_config(),
         };
 

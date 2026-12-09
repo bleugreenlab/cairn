@@ -3,10 +3,13 @@
 //! Every library kind with a bare address (`cairn://agents/<name>` and its
 //! siblings) resolves through the one algorithm here, over three layers:
 //!
-//! 1. the project's `.cairn/<kind>/`, only once the operator has trusted the
-//!    project; from then on every definition there is in force as it stands,
-//!    whatever authority it carries. The same trust puts the commands the
-//!    project's `config.yaml` declares in force ([`trust::is_trusted`]);
+//! 1. the selected project definitions root. For InTree, the checkout's
+//!    `.cairn/<kind>/`, only once the operator has trusted the project; from
+//!    then on every definition there is in force as it stands, whatever
+//!    authority it carries, and the same trust puts the commands the project's
+//!    `config.yaml` declares in force ([`trust::is_trusted`]). For Workspace, a
+//!    committed store view's `<kind>/`, trusted by construction. Both retain
+//!    the project's identity;
 //! 2. the workspace's `<config_dir>/<kind>/`;
 //! 3. installed packs, read where they are installed
 //!    (`<config_dir>/packs/<id>/<kind>/`).
@@ -240,8 +243,10 @@ impl ProjectTrust {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProjectLayer {
     pub key: String,
-    /// The project's checkout; its definitions live under `.cairn/`.
+    /// The project's checkout identity, independent of where definitions live.
     pub path: PathBuf,
+    /// The selected definitions directory, pinned to a committed view for Workspace.
+    pub definitions_root: PathBuf,
     pub trust: ProjectTrust,
 }
 
@@ -552,14 +557,21 @@ impl LibraryRoots {
         self
     }
 
-    /// The roots a call site resolves through: the workspace at `config_dir`,
-    /// its packs, and the project checked out at `project_path` with the trust
-    /// the operator recorded for it. A project the registry does not know is
-    /// untrusted, so a miss fails closed.
+    /// An explicitly InTree fixture. Production callers must resolve the owning
+    /// project's selected source before constructing its library layer.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn at(config_dir: impl AsRef<Path>, project_path: Option<impl AsRef<Path>>) -> Self {
         let roots = Self::workspace(config_dir);
         match project_path {
-            Some(path) => roots.with_project(crate::project_source::library_root(path.as_ref())),
+            Some(path) => {
+                let path = path.as_ref();
+                let identity = trust::project_layer(path);
+                roots.with_project(crate::project_source::library_root(
+                    &crate::project_source::ProjectConfigSource::InTree { checkout: path },
+                    &identity.key,
+                    path,
+                ))
+            }
             None => roots,
         }
     }
@@ -567,7 +579,7 @@ impl LibraryRoots {
     fn project_dir(&self, kind: LibraryKind) -> Option<PathBuf> {
         self.project
             .as_ref()
-            .map(|p| crate::project_source::library_kind_dir(&p.path, kind.dir()))
+            .map(|p| p.definitions_root.join(kind.dir()))
     }
 
     /// The directory a writer puts `kind` in for a definite layer. A pack is
@@ -594,7 +606,11 @@ impl LibraryRoots {
     fn project_relative(&self, path: &Path) -> String {
         self.project
             .as_ref()
-            .and_then(|p| path.strip_prefix(&p.path).ok())
+            .and_then(|p| {
+                path.strip_prefix(&p.path)
+                    .or_else(|_| path.strip_prefix(&p.definitions_root))
+                    .ok()
+            })
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/")
@@ -626,7 +642,7 @@ impl LibraryRoots {
         kind: LibraryKind,
         item: &T,
     ) -> Option<ResolveError> {
-        let root = crate::project_source::library_dir(&self.project.as_ref()?.path);
+        let root = &self.project.as_ref()?.definitions_root;
         let name = item.library_id();
         self.project_gate(kind, name, &root.join(kind.item_rel_path(name)))
             .err()
@@ -982,8 +998,7 @@ pub fn pack_layers(config_dir: &Path) -> Vec<PackLayer> {
 }
 
 /// Every path whose metadata moves when what [`LibraryRoots::list`] would read
-/// for `kind` moves, under the roots `LibraryRoots::at(config_dir,
-/// project_path)` builds.
+/// for `kind` moves, under the explicitly selected definition roots.
 ///
 /// That is each layer's kind directory (project, workspace, and every pack
 /// directory present), its entries, and each entry directory's own entries (a
@@ -998,18 +1013,16 @@ pub fn pack_layers(config_dir: &Path) -> Vec<PackLayer> {
 /// Project trust is not a file, so it is not among these: a cache of a listing
 /// keys by it instead. The list is sorted, so two calls over an unchanged tree
 /// return the same paths in the same order.
-pub fn list_inputs(
-    config_dir: &Path,
-    project_path: Option<&Path>,
-    kind: LibraryKind,
-) -> Vec<PathBuf> {
-    let (mut inputs, pack_dirs) = pack_inputs(config_dir);
-    let mut layers: Vec<PathBuf> = project_path
-        .map(|project| crate::project_source::library_kind_dir(project, kind.dir()))
+pub fn list_inputs(roots: &LibraryRoots, kind: LibraryKind) -> Vec<PathBuf> {
+    let (mut inputs, _) = pack_inputs(&roots.workspace);
+    let mut layers: Vec<PathBuf> = roots
+        .project
+        .as_ref()
+        .map(|project| project.definitions_root.join(kind.dir()))
         .into_iter()
         .collect();
-    layers.push(config_dir.join(kind.dir()));
-    layers.extend(pack_dirs.iter().map(|dir| dir.join(kind.dir())));
+    layers.push(roots.workspace.join(kind.dir()));
+    layers.extend(roots.packs.iter().map(|pack| pack.root.join(kind.dir())));
     for layer in layers {
         inputs.push(layer.clone());
         for entry in sorted_entries(&layer) {
@@ -1149,6 +1162,7 @@ pub mod trust {
             Some(entry) => ProjectLayer {
                 key: entry.key,
                 path: path.to_path_buf(),
+                definitions_root: crate::project_source::library_dir(path),
                 trust: entry.trust,
             },
             None => ProjectLayer {
@@ -1157,6 +1171,7 @@ pub mod trust {
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_default(),
                 path: path.to_path_buf(),
+                definitions_root: crate::project_source::library_dir(path),
                 trust: ProjectTrust::Untrusted,
             },
         }
@@ -1227,6 +1242,7 @@ pub mod test_support {
         ProjectLayer {
             key: key.to_string(),
             path: path.to_path_buf(),
+            definitions_root: crate::project_source::library_dir(path),
             trust,
         }
     }

@@ -6,16 +6,14 @@ use super::*;
 fn ensure_agent_snapshot(
     snapshot: &mut ExecutionSnapshot,
     agent_id: &str,
-    config_dir: &Path,
-    project_path: Option<&Path>,
+    roots: &cairn_config::library::LibraryRoots,
 ) -> Result<(), String> {
     if let std::collections::hash_map::Entry::Vacant(entry) =
         snapshot.agents.entry(agent_id.to_string())
     {
         // Loud: a missing agent fails materialization visibly rather than
         // degrading to a placeholder.
-        let roots = cairn_config::library::LibraryRoots::at(config_dir, project_path);
-        let file_agent = config_agents::get_agent(&roots, entry.key())
+        let file_agent = config_agents::get_agent(roots, entry.key())
             .map_err(|e| format!("Failed to load agent '{agent_id}': {e}"))?
             .ok_or_else(|| {
                 format!("Agent config not found during delegation expansion: {agent_id}")
@@ -98,8 +96,6 @@ pub fn expand_delegated_packets(
 ) -> Result<HashSet<String>, String> {
     let mut snapshot = load_execution_snapshot(db.clone(), execution_id)?;
     let mut packets = load_packets(db, execution_id)?;
-    let project_path = load_project_repo_path(db.clone(), &snapshot.trigger_context.project_id)?
-        .map(PathBuf::from);
     let pending_packet_ids: Vec<String> = packets
         .iter()
         .filter(|packet| packet.status == DelegatedStatus::Pending)
@@ -110,6 +106,9 @@ pub fn expand_delegated_packets(
         return Ok(HashSet::new());
     }
 
+    let roots = runtime
+        .host
+        .project_library_roots(db, &snapshot.trigger_context.project_id)?;
     let mut new_agent_node_ids = HashSet::new();
     let mut materialized = Vec::new();
 
@@ -120,12 +119,7 @@ pub fn expand_delegated_packets(
             .ok_or_else(|| format!("Delegated packet missing: {packet_id}"))?;
         let packet_view = packets[packet_index].clone();
 
-        ensure_agent_snapshot(
-            &mut snapshot,
-            &packet_view.agent_config_id,
-            &runtime.config_dir,
-            project_path.as_deref(),
-        )?;
+        ensure_agent_snapshot(&mut snapshot, &packet_view.agent_config_id, &roots)?;
 
         let trigger_id = format!("delegated-{}-trigger", packet_view.id);
         let context_id = format!("delegated-{}-context", packet_view.id);
@@ -235,8 +229,13 @@ pub fn expand_delegated_packets(
         return Ok(HashSet::new());
     }
 
-    let created_jobs =
-        create_jobs_for_new_nodes(db.clone(), execution_id, &new_agent_node_ids, &snapshot)?;
+    let created_jobs = create_jobs_for_new_nodes(
+        db.clone(),
+        runtime.host.project_default_branches(),
+        execution_id,
+        &new_agent_node_ids,
+        &snapshot,
+    )?;
     assign_delegated_job_metadata(db, &created_jobs, &packets)?;
 
     let job_by_node: HashMap<String, String> = created_jobs

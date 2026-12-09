@@ -120,17 +120,22 @@ impl Fleet {
         }
     }
 
-    /// A project's placement requirements for a caller asking the eligibility
-    /// question before a request exists: what its checkout at `project_path`
-    /// declares, with the capabilities this runner learned it needs, which is
-    /// the set preparation stamps on its requests. So the machines a check
-    /// lane's scopes, occupancy and wait count are the ones it can be placed on.
+    /// Selected configuration requirements plus learned capabilities, for
+    /// eligibility before a request exists. The checkout is only the code
+    /// population root. This is the set preparation stamps on each request.
     pub(crate) fn project_requirements_at(
         &self,
+        db: &crate::storage::LocalDb,
+        home: &Path,
         project_id: &str,
         project_path: &Path,
     ) -> ProjectPlacementRequirements {
-        let mut requirements = declared_project_requirements_at(project_path);
+        let mut requirements =
+            crate::config::project_source_context::ProjectSourceContext::load_in_blocking(
+                db, home, project_id,
+            )
+            .map(|context| declared_project_requirements_at(&context.source(), project_path))
+            .unwrap_or_default();
         requirements
             .capabilities
             .extend(self.learned_requirements.capabilities(project_id));

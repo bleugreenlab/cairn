@@ -52,11 +52,12 @@ impl ResourcePort for ResourcesHost {
         request: &McpCallbackRequest,
         changes: &[ChangeItem],
         preview: bool,
+        refused: &[usize],
     ) -> Result<
         Option<cairn_core::internal::resource_support::values::ResourceFilePlan>,
         ResourceMutationFailure,
     > {
-        crate::mutations::library_plan::plan(orch, request, changes, preview).await
+        crate::mutations::library_plan::plan(orch, request, changes, preview, refused).await
     }
 
     async fn normalize_payloads(

@@ -1,6 +1,5 @@
 use super::*;
 use crate::models::{ConfirmPolicy, OutputSchemaInfo};
-use cairn_config::library::LibraryRoots;
 
 // ============================================================================
 // create_call_run
@@ -51,23 +50,14 @@ pub(crate) fn prepare_call_run(
         .clone()
         .or_else(|| parent_job.execution_id.clone());
 
-    let project_path = run_db(load_project_path(orch.db.clone(), project_id.clone()))?;
-
     // ---- Load agent config from files (mirrors create_child_task) --------
-    // The same root the call's snapshot entry is resolved from below.
-    let config_dir = orch.config_dir.clone();
+    // The same source the call's snapshot entry is resolved from below.
+    let roots = orch.library_roots(Some(&project_id))?;
     let mut agent_config: AgentConfig = {
-        let file_agent = match config_agents::get_agent(
-            &LibraryRoots::at(&config_dir, project_path.as_deref()),
-            &input.subagent_type,
-        ) {
+        let file_agent = match config_agents::get_agent(&roots, &input.subagent_type) {
             Ok(Some(agent)) => agent,
             Ok(None) => {
-                let agents = config_agents::list_agents(&LibraryRoots::at(
-                    &config_dir,
-                    project_path.as_deref(),
-                ))
-                .unwrap_or_default();
+                let agents = config_agents::list_agents(&roots).unwrap_or_default();
                 let mut found = None;
                 for result in agents {
                     if let ConfigResult::Ok(agent) = result {
@@ -165,7 +155,6 @@ pub(crate) fn prepare_call_run(
             task_index: input.task_index,
             now,
         },
-        project_path.as_deref(),
     ))?;
 
     orch.store_job_selection(&job_id, &record)?;
@@ -1344,8 +1333,7 @@ pub fn restart_call(orch: &Orchestrator, call_job_id: &str) -> Result<(), String
         return Ok(());
     }
 
-    let project_path = run_db(load_project_path(orch.db.clone(), job.project_id.clone()))?;
-    let mut agent_config = load_agent_config(orch, &job, project_path.as_deref())?
+    let mut agent_config = load_agent_config(orch, &job)?
         .ok_or_else(|| format!("Could not reconstruct agent config for call {call_job_id}"))?;
     let selected_model = job.model.as_deref().map(Model::new);
     // CAIRN-2550: the original call may have been rerouted to OpenRouter by the

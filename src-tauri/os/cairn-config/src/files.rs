@@ -54,9 +54,11 @@ fn git_commit_paths_with_identity(
         .then(|| String::from_utf8_lossy(&head.stdout).trim().to_string())
 }
 
-/// Direct settings editors have no review branch. Refuse a versioned project's
-/// files before persistence rather than creating a foreign default-branch commit.
-/// Unversioned directories have no branch to advance.
+/// Direct InTree settings editors have no review branch. After selecting the
+/// project source, pass its checkout here only for an InTree file write; Workspace
+/// store transactions do not advance a code branch and do not use this guard.
+/// Refuse versioned checkout files before persistence rather than creating a
+/// foreign default-branch commit. Unversioned directories have no branch to advance.
 pub fn ensure_project_config_write_allowed(project_path: Option<&Path>) -> Result<(), String> {
     if let Some(path) = project_path {
         // A missing/broken Git executable must not turn a versioned checkout

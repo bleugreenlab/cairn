@@ -315,26 +315,37 @@ pub struct SaveWorkflowSpec<'a> {
     pub layer: &'a Origin,
 }
 
-/// Write a workflow package (`workflow.yaml` + the script entry) to the resolved
-/// scope root. The manifest is validated through [`parse_workflow_manifest`]
-/// BEFORE anything is written, so an invalid args schema is a save error rather
-/// than a corrupt package on disk (a re-save of an existing package is never left
-/// half-written). Returns the package directory path.
-pub fn save_workflow(roots: &LibraryRoots, spec: &SaveWorkflowSpec) -> Result<PathBuf, String> {
+/// A plain single path component: no separators, not empty, not `.`/`..`. Both
+/// a workflow id (its package directory) and its script entry must be one, so a
+/// save can never address a path outside the package.
+pub(crate) fn is_plain_component(value: &str) -> bool {
+    !value.is_empty()
+        && value != "."
+        && !value.contains('/')
+        && !value.contains('\\')
+        && !value.contains("..")
+}
+
+/// Validate a save and render the package's files as `(package-relative file
+/// name, contents)` pairs: the manifest first, then the script entry. The
+/// manifest round-trips through [`parse_workflow_manifest`] here, so every
+/// persistence path (a filesystem layer or a project config store transaction)
+/// rejects exactly what the loader would, before anything is written.
+pub fn workflow_package_files(spec: &SaveWorkflowSpec) -> Result<Vec<(String, String)>, String> {
     if spec.id.trim().is_empty() {
         return Err("Workflow id must not be empty".to_string());
     }
-    // The script must live inside the package dir: reject path separators and the
-    // parent-dir escape so a save can never write outside the package.
+    if !is_plain_component(spec.id) {
+        return Err(format!("Workflow id must be a plain name: {}", spec.id));
+    }
     let script = if spec.script.trim().is_empty() {
         DEFAULT_SCRIPT
     } else {
         spec.script.trim()
     };
-    if script.contains('/') || script.contains('\\') || script.contains("..") {
+    if !is_plain_component(script) {
         return Err(format!("Script entry must be a plain filename: {script}"));
     }
-
     if let Origin::Pack { id: pack } = spec.layer {
         return Err(library::pack_edit_refusal(
             LibraryKind::Workflow,
@@ -342,10 +353,6 @@ pub fn save_workflow(roots: &LibraryRoots, spec: &SaveWorkflowSpec) -> Result<Pa
             pack,
         ));
     }
-    let workflows_dir = roots
-        .layer_dir(LibraryKind::Workflow, spec.layer)
-        .ok_or("Project path required for project-scoped workflow")?;
-    let dir = workflows_dir.join(spec.id);
 
     let manifest_out = WorkflowManifestOut {
         name: spec.name,
@@ -357,17 +364,32 @@ pub fn save_workflow(roots: &LibraryRoots, spec: &SaveWorkflowSpec) -> Result<Pa
     };
     let yaml = serde_yaml::to_string(&manifest_out)
         .map_err(|e| format!("Failed to serialize {MANIFEST_FILE}: {e}"))?;
-
-    // Round-trip through the shared load/validation path before writing.
     parse_workflow_manifest(&yaml)?;
+
+    Ok(vec![
+        (MANIFEST_FILE.to_string(), yaml),
+        (script.to_string(), spec.script_content.to_string()),
+    ])
+}
+
+/// Write a workflow package (`workflow.yaml` + the script entry) to the resolved
+/// scope root. Everything is validated by [`workflow_package_files`] BEFORE
+/// anything is written, so an invalid args schema is a save error rather than a
+/// corrupt package on disk (a re-save of an existing package is never left
+/// half-written). Returns the package directory path.
+pub fn save_workflow(roots: &LibraryRoots, spec: &SaveWorkflowSpec) -> Result<PathBuf, String> {
+    let files = workflow_package_files(spec)?;
+    let workflows_dir = roots
+        .layer_dir(LibraryKind::Workflow, spec.layer)
+        .ok_or("Project path required for project-scoped workflow")?;
+    let dir = workflows_dir.join(spec.id);
 
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("Failed to create workflow directory: {e}"))?;
-    std::fs::write(dir.join(MANIFEST_FILE), yaml)
-        .map_err(|e| format!("Failed to write {MANIFEST_FILE}: {e}"))?;
-    std::fs::write(dir.join(script), spec.script_content)
-        .map_err(|e| format!("Failed to write script {script}: {e}"))?;
-
+    for (name, content) in files {
+        std::fs::write(dir.join(&name), content)
+            .map_err(|e| format!("Failed to write {name}: {e}"))?;
+    }
     Ok(dir)
 }
 
@@ -431,6 +453,51 @@ pub fn delete_workflow(
 pub fn copy_workflow_package(source_dir: &Path, dest_dir: &Path) -> Result<(), String> {
     copy_dir_recursive(source_dir, dest_dir)
         .map_err(|e| format!("Failed to copy workflow package: {e}"))
+}
+
+/// Every regular file in a workflow package as `(package-relative '/'-joined
+/// path, bytes)`, sorted by path. A symlink anywhere in the package is refused
+/// rather than followed: these bytes are committed into another layer, and
+/// following a link would let a package smuggle in files from outside itself.
+pub fn read_package_files(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) -> Result<(), String> {
+        let entries = std::fs::read_dir(dir)
+            .map_err(|e| format!("Failed to read workflow package {}: {e}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("Failed to read workflow package: {e}"))?;
+            let path = entry.path();
+            let file_type = entry
+                .file_type()
+                .map_err(|e| format!("Failed to stat {}: {e}", path.display()))?;
+            if file_type.is_symlink() {
+                return Err(format!(
+                    "Workflow package contains a symlink, which cannot be copied: {}",
+                    path.display()
+                ));
+            }
+            if file_type.is_dir() {
+                walk(root, &path, out)?;
+                continue;
+            }
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|e| format!("Workflow package path escaped its root: {e}"))?;
+            let rel = rel
+                .components()
+                .map(|c| c.as_os_str().to_str().map(str::to_string))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| format!("Workflow package path is not UTF-8: {}", path.display()))?
+                .join("/");
+            let bytes = std::fs::read(&path)
+                .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+            out.push((rel, bytes));
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out)?;
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -810,6 +877,42 @@ mod tests {
         assert!(cfg.join("workflows").join("gone").exists());
         delete_workflow(&LibraryRoots::workspace(cfg), "gone", None).unwrap();
         assert!(!cfg.join("workflows").join("gone").exists());
+    }
+
+    #[test]
+    fn package_files_refuse_ids_that_leave_the_package() {
+        for id in ["..", "a/b", "a\\b", "."] {
+            let spec = SaveWorkflowSpec {
+                id,
+                name: "X",
+                description: "",
+                script: DEFAULT_SCRIPT,
+                branch: WorkflowBranchMode::None,
+                args_schema: None,
+                output: None,
+                script_content: "x",
+                layer: &Origin::Workspace,
+            };
+            assert!(workflow_package_files(&spec).is_err(), "{id}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_package_files_refuses_symlinks() {
+        let temp = tempdir().unwrap();
+        let src = temp.path().join("src");
+        std::fs::create_dir_all(src.join("lib")).unwrap();
+        std::fs::write(src.join(MANIFEST_FILE), "name: S\n").unwrap();
+        std::fs::write(src.join("lib/util.ts"), "u").unwrap();
+        let files = read_package_files(&src).unwrap();
+        let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, vec!["lib/util.ts", MANIFEST_FILE]);
+
+        let secret = temp.path().join("secret");
+        std::fs::write(&secret, "s").unwrap();
+        std::os::unix::fs::symlink(&secret, src.join("main.ts")).unwrap();
+        assert!(read_package_files(&src).is_err());
     }
 
     #[test]

@@ -530,6 +530,9 @@ mod transition_order_tests {
             Box::pin(async move {
                 sweep::release_conn(
                     conn,
+                    &*crate::execution::creation::project_default_branches(
+                        &cairn_common::paths::cairn_home(),
+                    ),
                     &id,
                     100,
                     &ReleaseCause::Override {

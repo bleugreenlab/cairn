@@ -505,6 +505,7 @@ pub(super) async fn preview_change(
     request: &McpCallbackRequest,
     payload: &ChangePayload,
     effects: &super::file_mutations::ItemFileEffects,
+    store: Option<&crate::resource_support::values::ResourceStorePlan>,
 ) -> String {
     if payload
         .changes
@@ -548,6 +549,10 @@ pub(super) async fn preview_change(
     if !effects.is_empty() {
         target_hashes
             .push(crate::resource_support::values::resource_file_effects_hash(effects).into());
+    }
+    // A store plan binds both the store commit it was made on and its bytes.
+    if let Some(plan) = store {
+        target_hashes.push(plan.effects_hash().into());
     }
     let mut index = 0;
 
@@ -668,6 +673,14 @@ pub(super) async fn preview_change(
                 .unwrap_or_else(|e| format!("Failed to serialize change report: {e}"));
             }
         };
+
+        // A Workspace library item's planned effects are the whole answer: the
+        // dry-run dispatcher would consult the checkout, not the store.
+        if let Some(plan) = store.filter(|plan| plan.mutations.contains_key(&index)) {
+            applied.push(super::workspace_store::planned(index, item, plan).into());
+            index += 1;
+            continue;
+        }
 
         if family == TargetFamily::Resource {
             match orch
@@ -962,17 +975,42 @@ pub(super) async fn handle_apply_change(
     // The transcript stores the resource call, while preview hashes name its
     // lowered files. Re-plan into a separate view for loading and hashing
     // those files; the apply itself is handed the original resource items so
-    // its own planning re-derives their typed file effects.
-    let mut lowered_payload = original_payload.clone();
+    // its own planning re-derives their typed file effects. That planning runs
+    // on the normalized items (a string `"true"` the planner would refuse is
+    // already a boolean) and leaves out the ones normalization refused, so
+    // this view is planned the same way or a valid preview fails to apply.
+    let stored_value = match serde_json::to_value(&original_payload) {
+        Ok(value) => value,
+        Err(error) => {
+            return Some(format!(
+                "Failed to serialize stored preview payload: {error}"
+            ))
+        }
+    };
+    let normalized = super::normalize_write(orch, request, &stored_value).await;
+    let mut lowered_payload: ChangePayload = match serde_json::from_value(normalized.payload) {
+        Ok(payload) => payload,
+        Err(error) => return Some(format!("Stored preview payload is invalid: {error}")),
+    };
+    let refused: Vec<usize> = normalized
+        .refused
+        .iter()
+        .map(|failure| failure.index)
+        .collect();
     super::home_targets::resolve(orch, request, &mut lowered_payload.changes).await;
     let mut effects_hash = None;
+    let mut store_hash = None;
     match orch
         .resources()
-        .plan_file_changes(orch, request, &lowered_payload.changes, false)
+        .plan_file_changes(orch, request, &lowered_payload.changes, false, &refused)
         .await
     {
         Ok(Some(plan)) => {
             effects_hash = Some(super::types::TargetHash::from(plan.effects_hash()));
+            store_hash = plan
+                .workspace
+                .as_ref()
+                .map(|store| super::types::TargetHash::from(store.effects_hash()));
             lowered_payload.changes = plan.changes;
         }
         Ok(None) => {}
@@ -1016,6 +1054,10 @@ pub(super) async fn handle_apply_change(
             effects_hash
                 .clone()
                 .ok_or_else(|| "no project library effects are planned any more".to_string())
+        } else if expected.kind == crate::resource_support::values::WORKSPACE_EFFECTS_KIND {
+            store_hash.clone().ok_or_else(|| {
+                "no Workspace configuration effects are planned any more".to_string()
+            })
         } else if expected.kind == "file" {
             hash_preview_target(
                 &snapshot,

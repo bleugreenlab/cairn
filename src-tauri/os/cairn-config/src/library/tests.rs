@@ -266,3 +266,51 @@ fn the_registry_supplies_trust_and_an_unknown_path_is_untrusted() {
         .is_trusted());
     trust::remove(&f.project);
 }
+
+#[test]
+fn committed_project_definitions_do_not_consult_checkout_or_grant_it_trust() {
+    let f = Fixture::new();
+    let committed = f._temp.path().join("committed");
+    write_item(&project_root(&f.project), KIND, "planted", "tree|shell");
+    write_item(&committed, KIND, "stored", "store|shell");
+    struct Snapshot(PathBuf);
+    impl crate::project_source::WorkspaceSnapshotAccess for Snapshot {
+        fn project_id(&self) -> &str {
+            "stable-project"
+        }
+        fn sha(&self) -> &str {
+            "committed-sha"
+        }
+        fn definitions_root(&self) -> &Path {
+            &self.0
+        }
+        fn file(&self, _: &str) -> Result<Option<Vec<u8>>, String> {
+            panic!("library root selection must not read config bytes")
+        }
+    }
+    let snapshot = Snapshot(committed.clone());
+    let source = crate::project_source::ProjectConfigSource::Workspace {
+        snapshot: &snapshot,
+    };
+    let layer = crate::project_source::library_root(&source, "demo", &f.project);
+    assert_eq!(layer.path, f.project);
+    assert_eq!(layer.definitions_root, committed);
+    assert_eq!(layer.trust, ProjectTrust::Trusted);
+    let roots = LibraryRoots::workspace(&f.workspace).with_project(layer);
+    let found = roots
+        .resolve(KIND, &LibraryRef::Bare("stored".into()), load)
+        .unwrap();
+    assert_eq!(found.item.prose, "store");
+    assert_eq!(found.origin, Origin::Project { key: "demo".into() });
+    assert_eq!(found.origin.label(), "@");
+    assert!(roots
+        .resolve(KIND, &LibraryRef::Bare("planted".into()), load)
+        .is_err());
+    let inputs = list_inputs(&roots, KIND);
+    assert!(inputs.contains(&committed.join("agents/stored.md")));
+    assert!(!inputs.iter().any(|path| path.starts_with(&f.project)));
+    assert_eq!(
+        trust::project_layer(&f.project).trust,
+        ProjectTrust::Untrusted
+    );
+}

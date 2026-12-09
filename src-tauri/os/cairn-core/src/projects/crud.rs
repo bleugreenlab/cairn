@@ -1,3 +1,4 @@
+use crate::config::project_source_context::ConfigSourceKind;
 use crate::db_records::DbProject;
 use crate::error::CairnError;
 use crate::models::CreateProject;
@@ -25,14 +26,98 @@ pub struct StoreInit<'a> {
 /// - Creates `.cairn/config.yaml`.
 /// - Skips filesystem setup for remote project bookmarks.
 ///
+/// `device_id` is the installation identity a rollback's deletion records as
+/// the actor of the endorsements it releases.
 pub async fn create(
+    db: &LocalDb,
+    clock: &dyn Clock,
+    input: CreateProject,
+    projects_dir: Option<&Path>,
+    store_init: Option<StoreInit<'_>>,
+    device_id: &str,
+) -> Result<DbProject, CairnError> {
+    create_with_source(
+        db,
+        clock,
+        input,
+        projects_dir,
+        store_init,
+        NewConfigSource::InTree,
+        device_id,
+    )
+    .await
+}
+
+/// The effective default branch an in-tree project created at `checkout` is
+/// born with: the checkout's declared `defaultBranch`, else `fallback`, else
+/// `main`. Creation and the create mutation's pre-flight both answer it here,
+/// so a requested default is refused against the value the row would store.
+pub fn in_tree_creation_default(checkout: &Path, fallback: Option<&str>) -> String {
+    crate::config::project_settings::effective_default_branch(
+        Some(&crate::config::project_source::ProjectConfigSource::InTree { checkout }),
+        fallback,
+    )
+}
+
+/// Where a new project's configuration will live.
+#[derive(Clone, Copy)]
+enum NewConfigSource<'a> {
+    InTree,
+    Workspace {
+        home: &'a Path,
+        creator: &'a cairn_common::identity::PrincipalRef,
+    },
+}
+
+/// [`create`] for a project whose configuration lives in the workspace store
+/// at `<home>/project-config/<project-id>/` instead of its checkout's `.cairn/`.
+///
+/// The store is initialized with an empty commit authored by `creator`, the
+/// authenticated principal creating the project. No `.cairn/config.yaml` is
+/// written into the checkout, and none there is ever read, including for the
+/// initial default branch. A store failure rolls the row back; the store
+/// directory, if one was begun, is retained like every store.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_with_workspace_config(
+    db: &LocalDb,
+    clock: &dyn Clock,
+    input: CreateProject,
+    projects_dir: Option<&Path>,
+    store_init: Option<StoreInit<'_>>,
+    home: &Path,
+    creator: &cairn_common::identity::PrincipalRef,
+    device_id: &str,
+) -> Result<DbProject, CairnError> {
+    if input.repo_path.is_empty() && projects_dir.is_none() {
+        return Err(CairnError::Internal(
+            "a workspace-configured project needs a checkout to populate code from".to_string(),
+        ));
+    }
+    create_with_source(
+        db,
+        clock,
+        input,
+        projects_dir,
+        store_init,
+        NewConfigSource::Workspace { home, creator },
+        device_id,
+    )
+    .await
+}
+
+async fn create_with_source(
     db: &LocalDb,
     clock: &dyn Clock,
     mut input: CreateProject,
     projects_dir: Option<&Path>,
     store_init: Option<StoreInit<'_>>,
+    source: NewConfigSource<'_>,
     device_id: &str,
 ) -> Result<DbProject, CairnError> {
+    let source_kind = match source {
+        NewConfigSource::InTree => ConfigSourceKind::InTree,
+        NewConfigSource::Workspace { .. } => ConfigSourceKind::Workspace,
+    };
     input.key = cairn_uri::canonical_project(&input.key);
     if db
         .query_opt_text(
@@ -75,12 +160,17 @@ pub async fn create(
     // Establish that the row can be inserted before mutating a user-selected
     // folder. The default is part of that same insert, so creation cannot fail
     // later with a durable row left behind; it is the effective default, so a
-    // repository that declares one is mirrored from the first write.
-    let initial_default = crate::config::project_settings::effective_default_branch(
-        (!input.repo_path.is_empty()).then(|| Path::new(&input.repo_path)),
-        detected_branch.as_deref(),
-    );
-    let db_project = create_db_with_default_branch(db, clock, &input, &initial_default).await?;
+    // repository that declares one is mirrored from the first write. A
+    // Workspace project's store is born empty, so it declares none, and its
+    // checkout's `.cairn/` is never consulted.
+    let initial_default = if source_kind == ConfigSourceKind::InTree && !input.repo_path.is_empty()
+    {
+        in_tree_creation_default(Path::new(&input.repo_path), detected_branch.as_deref())
+    } else {
+        crate::config::project_settings::effective_default_branch(None, detected_branch.as_deref())
+    };
+    let db_project =
+        create_db_with_default_branch(db, clock, &input, &initial_default, source_kind).await?;
 
     if !input.repo_path.is_empty() {
         let repo_path = Path::new(&input.repo_path);
@@ -97,7 +187,7 @@ pub async fn create(
             return Err(error);
         }
 
-        if let Err(error) = ensure_project_repository(repo_path) {
+        if let Err(error) = ensure_project_repository(repo_path, source_kind) {
             if let Err(rollback_error) = delete_db(db, &db_project.id, device_id).await {
                 return Err(CairnError::Internal(format!(
                     "{error}; additionally failed to roll back project row: {rollback_error}"
@@ -130,6 +220,35 @@ pub async fn create(
                     repo_path.display()
                 )));
             }
+        }
+    }
+
+    if let NewConfigSource::Workspace { home, creator } = source {
+        let home = home.to_path_buf();
+        let creator = creator.clone();
+        let project_id = db_project.id.clone();
+        let initialized = tokio::task::spawn_blocking(move || {
+            crate::config::project_config_store::ProjectConfigStore::initialize(
+                &home,
+                &project_id,
+                &creator,
+            )
+            .map(|_| ())
+        })
+        .await
+        .map_err(|error| format!("workspace config store initialization task failed: {error}"))
+        .and_then(|result| result);
+        if let Err(error) = initialized {
+            if let Err(rollback_error) = delete_db(db, &db_project.id, device_id).await {
+                return Err(CairnError::Internal(format!(
+                    "failed to initialize the workspace config store for project {}: {error}; additionally failed to roll back project row: {rollback_error}",
+                    db_project.key
+                )));
+            }
+            return Err(CairnError::Internal(format!(
+                "failed to initialize the workspace config store for project {}: {error}. The project row was rolled back",
+                db_project.key
+            )));
         }
     }
 
@@ -215,7 +334,14 @@ pub(crate) async fn reconcile_project_repositories(db: &LocalDb) {
         if !repo_path.exists() || repo_path.join(".git").exists() {
             continue;
         }
-        match ensure_project_repository(repo_path) {
+        let source = match ConfigSourceKind::parse(&project.config_source) {
+            Ok(source) => source,
+            Err(e) => {
+                log::warn!("repository repair: skipping project {}: {e}", project.id);
+                continue;
+            }
+        };
+        match ensure_project_repository(repo_path, source) {
             Ok(()) => log::info!(
                 "repository repair: initialized project {} at {}",
                 project.id,
@@ -316,16 +442,20 @@ fn is_disposable_execution_storage(canonical: &Path, config: &Path) -> bool {
             .any(|component| matches!(component, Component::Normal(name) if name == "build-slots"))
 }
 
-/// Make the selected folder a self-contained project repository with a usable HEAD.
-fn ensure_project_repository(repo_path: &Path) -> Result<(), CairnError> {
+/// Make the selected folder a self-contained project repository with a usable
+/// HEAD. Only an in-tree project gets a default `.cairn/config.yaml`; a
+/// Workspace project's configuration lives in its store.
+fn ensure_project_repository(repo_path: &Path, source: ConfigSourceKind) -> Result<(), CairnError> {
     if !repo_path.join(".git").exists() {
         // Inspect the selected root rather than rev-parse: a folder nested in a
         // parent repository is still its own Cairn project boundary.
         run_git(&["init", "-b", "main"], repo_path)?;
     }
 
-    crate::config::project_settings::create_default_project_config(repo_path)
-        .map_err(CairnError::Internal)?;
+    if source == ConfigSourceKind::InTree {
+        crate::config::project_settings::create_default_project_config(repo_path)
+            .map_err(CairnError::Internal)?;
+    }
     ensure_initial_commit(repo_path)
 }
 
@@ -487,7 +617,7 @@ pub async fn create_db(
     clock: &dyn Clock,
     input: &CreateProject,
 ) -> Result<DbProject, CairnError> {
-    create_db_with_default_branch(db, clock, input, "main").await
+    create_db_with_default_branch(db, clock, input, "main", ConfigSourceKind::InTree).await
 }
 
 async fn create_db_with_default_branch(
@@ -495,6 +625,7 @@ async fn create_db_with_default_branch(
     clock: &dyn Clock,
     input: &CreateProject,
     default_branch: &str,
+    config_source: ConfigSourceKind,
 ) -> Result<DbProject, CairnError> {
     let now = clock.now() as i32;
     let id = input.id.clone().unwrap_or_else(ids::mint_local);
@@ -518,9 +649,9 @@ async fn create_db_with_default_branch(
                 "INSERT INTO projects(
                     id, workspace_id, name, key, repo_path, repository_id, context, docs_enabled,
                     default_branch, next_issue_number, created_at, updated_at,
-                    is_workspace
+                    is_workspace, config_source
                  )
-                 VALUES (?1, 'default', ?2, ?3, ?4, ?5, '', 1, ?6, 1, ?7, ?8, 0)",
+                 VALUES (?1, 'default', ?2, ?3, ?4, ?5, '', 1, ?6, 1, ?7, ?8, 0, ?9)",
                 (
                     id.as_str(),
                     name.as_str(),
@@ -530,6 +661,7 @@ async fn create_db_with_default_branch(
                     default_branch.as_str(),
                     now,
                     now,
+                    config_source.as_str(),
                 ),
             )
             .await?;
@@ -597,7 +729,7 @@ fn projects_select(_db: &LocalDb, tail: &str) -> String {
         "SELECT id, workspace_id, name, key, repo_path, context, docs_enabled,
                 default_branch, next_issue_number, created_at, updated_at,
                 ci_commands, setup_commands, terminal_commands, config,
-                hidden, is_workspace, human_base_merge_policy
+                hidden, is_workspace, human_base_merge_policy, config_source
          FROM projects {tail}"
     )
 }
@@ -801,8 +933,25 @@ pub(crate) async fn reconcile_default_branches(orch: &crate::orchestrator::Orche
             continue;
         }
         let stored = project.default_branch.unwrap_or_default();
-        let declared = crate::config::project_settings::load_project_settings_read_only(repo_path)
-            .default_branch;
+        let context = match crate::config::project_source_context::ProjectSourceContext::load_in(
+            db,
+            &orch.config_dir,
+            &project.id,
+        )
+        .await
+        {
+            Ok(context) => context,
+            Err(e) => {
+                log::warn!(
+                    "default-branch backfill: skipping project {}: {e}",
+                    project.id
+                );
+                continue;
+            }
+        };
+        let declared =
+            crate::config::project_settings::load_project_settings_read_only(&context.source())
+                .default_branch;
         let target = match declared {
             Some(declared) => declared,
             None => {
@@ -940,6 +1089,7 @@ fn db_project_from_row(row: &cairn_db::turso::Row) -> Result<DbProject, DbError>
         hidden: row.i64(15)? as i32,
         is_workspace: row.i64(16)? as i32,
         human_base_merge_policy: row.text(17)?,
+        config_source: row.text(18)?,
     })
 }
 

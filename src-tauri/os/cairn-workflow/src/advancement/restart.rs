@@ -37,6 +37,7 @@ pub struct RestartNodeOutcome {
 /// job — all in one transaction so a partial restart is never observable.
 async fn restart_node_conn(
     conn: &cairn_db::storage::TrackedConnection,
+    defaults: &dyn ProjectDefaultBranches,
     execution_id: &str,
     recipe_node_id: &str,
 ) -> DbResult<RestartNodeOutcome> {
@@ -68,7 +69,7 @@ async fn restart_node_conn(
     let reconcile = reconcile_removed_nodes_conn(conn, execution_id, &target).await?;
     // Materialize one fresh pending job for the same node from the edited snapshot.
     let created_jobs =
-        create_jobs_for_new_nodes_conn(conn, execution_id, &target, &snapshot).await?;
+        create_jobs_for_new_nodes_conn(conn, defaults, execution_id, &target, &snapshot).await?;
 
     Ok(RestartNodeOutcome {
         reconcile,
@@ -101,6 +102,7 @@ async fn canonical_fence_for_execution(
 /// Blocking wrapper over [`restart_node_conn`] for host command paths.
 pub fn restart_node(
     db: Arc<LocalDb>,
+    defaults: Arc<dyn ProjectDefaultBranches>,
     execution_id: &str,
     recipe_node_id: &str,
 ) -> Result<RestartNodeOutcome, String> {
@@ -108,9 +110,12 @@ pub fn restart_node(
     let recipe_node_id = recipe_node_id.to_string();
     run_advancement_db(async move {
         db.write(|conn| {
+            let defaults = defaults.clone();
             let execution_id = execution_id.clone();
             let recipe_node_id = recipe_node_id.clone();
-            Box::pin(async move { restart_node_conn(conn, &execution_id, &recipe_node_id).await })
+            Box::pin(async move {
+                restart_node_conn(conn, &*defaults, &execution_id, &recipe_node_id).await
+            })
         })
         .await
         .map_err(|e| e.to_string())
@@ -299,7 +304,9 @@ mod tests {
                 )
                 .await?;
 
-                let outcome = restart_node_conn(conn, "exec-1", "work").await.unwrap();
+                let outcome = restart_node_conn(conn, &*in_tree_defaults(), "exec-1", "work")
+                    .await
+                    .unwrap();
 
                 // Old attempt archived, its transcript preserved.
                 assert_eq!(
@@ -370,7 +377,9 @@ mod tests {
                     10,
                 )
                 .await;
-                restart_node_conn(conn, "exec-1", "busy").await.unwrap_err();
+                restart_node_conn(conn, &*in_tree_defaults(), "exec-1", "busy")
+                    .await
+                    .unwrap_err();
                 // No fresh job created; the running job is untouched.
                 assert_eq!(jobs_for_node(conn, "busy").await.len(), 1);
                 assert_eq!(
@@ -451,7 +460,7 @@ mod tests {
                 let before = recompute_job_status_conn(conn, "job-down").await?;
                 assert_eq!(before, JobStatus::Failed, "down cascades off failed up");
 
-                let restarted = restart_node_conn(conn, "exec-1", "up").await?;
+                let restarted = restart_node_conn(conn, &*in_tree_defaults(), "exec-1", "up").await?;
                 assert_eq!(restarted.reconcile.cancelled_job_ids, vec!["job-up"]);
                 assert_eq!(restarted.created_jobs.len(), 1);
                 assert_eq!(

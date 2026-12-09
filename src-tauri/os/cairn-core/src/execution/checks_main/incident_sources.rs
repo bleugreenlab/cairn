@@ -64,16 +64,26 @@ pub(super) async fn retry(orch: &Orchestrator, db: &LocalDb) {
         }
     };
     for source in sources {
+        if !crate::execution::checks::check_execution_enabled(
+            db,
+            &orch.config_dir,
+            &source.project_id,
+        )
+        .await
+        .unwrap_or(false)
+        {
+            continue;
+        }
         match prepare(orch, db, &source).await {
             Ok((note, _)) => {
                 if filing_notice_due(orch, &source.project_id, &note, now_ms()) {
-                    let notify = failure_notify(db, &source).await;
+                    let notify = failure_notify(orch, db, &source).await;
                     deliver(orch, db, &source.project_id, &notify, &note).await;
                 }
             }
             Err(error) => {
                 let message = preparation_failed(db, &source, &error).await;
-                let notify = failure_notify(db, &source).await;
+                let notify = failure_notify(orch, db, &source).await;
                 if filing_notice_due(orch, &source.project_id, &message, now_ms()) {
                     deliver(orch, db, &source.project_id, &notify, &message).await;
                 }
@@ -156,7 +166,7 @@ async fn preparation_failed(db: &LocalDb, source: &IncidentSource, error: &str) 
 
 // Routing a preparation error is not classifying the observation. In particular,
 // a current checkout may supply a recipient, never a replacement lane verdict.
-async fn failure_notify(db: &LocalDb, source: &IncidentSource) -> String {
+async fn failure_notify(orch: &Orchestrator, db: &LocalDb, source: &IncidentSource) -> String {
     if let Some(notify) = &source.draft.notify {
         return notify.clone();
     }
@@ -169,7 +179,15 @@ async fn failure_notify(db: &LocalDb, source: &IncidentSource) -> String {
     {
         let repo = PathBuf::from(repo_path);
         if let Some(commit) = &source.draft.commit_sha {
-            if let Ok(loaded) = load_checks_contract_at_commit_detailed(&repo, commit).await {
+            if let Ok(loaded) = load_checks_contract_at_commit_detailed(
+                db,
+                &orch.config_dir,
+                &source.project_id,
+                &repo,
+                commit,
+            )
+            .await
+            {
                 if let Some(cadence) = loaded
                     .contract
                     .checks
@@ -180,8 +198,19 @@ async fn failure_notify(db: &LocalDb, source: &IncidentSource) -> String {
                 }
             }
         }
+        let Ok(context) = crate::config::project_source_context::ProjectSourceContext::load(
+            db,
+            &source.project_id,
+        )
+        .await
+        else {
+            return "testing".into();
+        };
+        if context.is_workspace() {
+            return "testing".into();
+        }
         let current = tokio::task::spawn_blocking(move || {
-            crate::config::project_settings::load_checks_contract(&repo)
+            crate::config::project_settings::load_checks_contract(&context.source())
         })
         .await;
         if let Ok(Some(contract)) = current {
@@ -207,6 +236,11 @@ async fn prepare(
     db: &LocalDb,
     source: &IncidentSource,
 ) -> Result<(String, bool), String> {
+    if !crate::execution::checks::check_execution_enabled(db, &orch.config_dir, &source.project_id)
+        .await?
+    {
+        return Err(crate::execution::checks::WORKSPACE_CHECKS_DISABLED.into());
+    }
     let draft = &source.draft;
     let (key, repo_path) = db
         .query_one(
@@ -227,6 +261,9 @@ async fn prepare(
         ),
         _ => {
             let loaded = load_checks_contract_at_commit_detailed(
+                db,
+                &orch.config_dir,
+                &source.project_id,
                 Path::new(&repo_path),
                 draft
                     .commit_sha

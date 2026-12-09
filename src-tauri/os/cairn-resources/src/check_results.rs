@@ -470,6 +470,16 @@ pub(super) async fn read_project_check_results_page(
     let query = parse_query(params, limits)?;
     let db = orch.db.for_project(project).await;
     let project_id = project_id_by_key(&db, project).await?;
+    let context = cairn_core::config::project_source_context::ProjectSourceContext::load_in(
+        &db,
+        &orch.config_dir,
+        &project_id,
+    )
+    .await?;
+    if context.is_workspace() {
+        return Err("Workspace check execution and verdicts are unavailable in S2; stored definitions remain editable settings. S3 will add Workspace verdict provenance.".into());
+    }
+
     let resolution = resolve_for_read(orch, request, revision)
         .await
         .map_err(|error| format!("Unable to resolve requested revision '{revision}': {error}"))?;
@@ -479,7 +489,7 @@ pub(super) async fn read_project_check_results_page(
     let mut query = query;
     if query.environment == "current" {
         let config = match cairn_core::config::project_source::resolve(
-            &cairn_core::config::project_source::ProjectConfigSource::InTree { checkout: &resolution.object_repository_path },
+            &context.source(),
             cairn_core::config::project_source::Revision::At {
                 commit: &resolution.commit_id,
                 reader: &cairn_core::config::tree_readers::ObjectRepoTree { repo: resolution.object_repository_path.clone() },

@@ -97,7 +97,7 @@
 //! bounded and always ends in a wave that runs — see [`WAVE_SETTLE_CEILING_MS`]
 //! for why deferral may never become suppression.
 
-use crate::config::project_source::{resolve, ProjectConfigSource, Revision};
+use crate::config::project_source::{resolve, Revision};
 use crate::config::tree_readers::JjStoreTree;
 use std::collections::BTreeSet;
 use std::io::{Read, Seek, SeekFrom};
@@ -1917,6 +1917,17 @@ async fn run_turn_end_checks_inner(
             "job coordinates are unavailable",
         ));
     };
+    if !crate::execution::checks::check_execution_enabled(
+        &owning_db,
+        &orch.config_dir,
+        &coords.project_id,
+    )
+    .await?
+    {
+        return Ok(TurnEndDisposition::Skipped(
+            crate::execution::checks::WORKSPACE_CHECKS_DISABLED,
+        ));
+    }
     // Nothing that follows is owed if this wave may not launch: its verdicts
     // would validate a tree nobody will review again. Asked again immediately
     // before submission, because
@@ -1985,7 +1996,15 @@ async fn run_turn_end_checks_inner(
     // `.cairn/config.yaml` edit governs its own cadence and no sibling's
     // (CAIRN-3333).
     let (checks, extra_inputs, unsupported, budgets, defined_by_commit) =
-        match load_checks_contract_at_commit(&repo_root, &sealed_commit).await {
+        match load_checks_contract_at_commit(
+            &owning_db,
+            &orch.config_dir,
+            &coords.project_id,
+            &repo_root,
+            &sealed_commit,
+        )
+        .await
+        {
             Some(loaded) if !loaded.contract.checks.is_empty() => (
                 loaded.contract.checks,
                 loaded.contract.extra_inputs,
@@ -2074,11 +2093,15 @@ async fn run_turn_end_checks_inner(
     let config_jj = jj.clone();
     let config_repository = logical_repository.clone();
     let config_tip = target_head.clone();
+    let config_context = crate::config::project_source_context::ProjectSourceContext::load_in(
+        &owning_db,
+        &orch.config_dir,
+        &coords.project_id,
+    )
+    .await?;
     let owed = tokio::task::spawn_blocking(move || {
         resolve(
-            &ProjectConfigSource::InTree {
-                checkout: &config_repository,
-            },
+            &config_context.source(),
             Revision::At {
                 commit: &config_tip,
                 reader: &JjStoreTree {

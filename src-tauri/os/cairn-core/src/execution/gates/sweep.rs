@@ -612,12 +612,16 @@ async fn release_in(
     cause: ReleaseCause,
     now: i64,
 ) -> Result<ReleaseOutcome, String> {
+    let defaults = crate::execution::creation::project_default_branches(&orch.config_dir);
     let execution = execution_id.to_string();
     let outcome = db
         .write(|conn| {
+            let defaults = defaults.clone();
             let execution_id = execution.clone();
             let cause = cause.clone();
-            Box::pin(async move { release_conn(conn, &execution_id, now, &cause).await })
+            Box::pin(
+                async move { release_conn(conn, &*defaults, &execution_id, now, &cause).await },
+            )
         })
         .await
         .map_err(|error| format!("failed to release execution {execution_id}: {error}"))?;
@@ -721,6 +725,7 @@ pub(crate) enum ConnRelease {
 /// against the other's committed result.
 pub(crate) async fn release_conn(
     conn: &crate::storage::TrackedConnection,
+    defaults: &dyn cairn_workflow::advancement::ProjectDefaultBranches,
     execution_id: &str,
     now: i64,
     cause: &ReleaseCause,
@@ -813,7 +818,8 @@ pub(crate) async fn release_conn(
         .await?;
     }
 
-    crate::execution::advancement::create_jobs_for_execution_conn(conn, execution_id).await?;
+    crate::execution::advancement::create_jobs_for_execution_conn(conn, defaults, execution_id)
+        .await?;
     crate::transitions::outcome::recompute_execution_status_conn(conn, execution_id).await?;
     if let Some(issue_id) = issue_id.as_deref() {
         crate::transitions::outcome::recompute_issue_status_conn(conn, issue_id).await?;

@@ -1417,9 +1417,12 @@ async fn dirty_checkout_cannot_change_a_sealed_check_coordinate() {
                     ..
                 },
             defined_by_commit,
-        } = load_checks_contract_at_commit_detailed(repo, commit)
-            .await
-            .unwrap_or_else(|error| panic!("{}", error.manual_diagnostic(commit)));
+        } = checks_contract_at_commit_detailed(
+            &ProjectConfigSource::InTree { checkout: repo },
+            repo,
+            commit,
+        )
+        .unwrap_or_else(|error| panic!("{}", error.manual_diagnostic(commit)));
         let tree_hash = crate::jj::logical_tree_hash(jj, repo, commit).unwrap();
         let entries = crate::jj::tree_entries(jj, repo, commit).ok();
         let blobs = TreeBlobs {
@@ -1589,9 +1592,12 @@ async fn manual_selector_check_executes_its_whole_suite_with_nonzero_tests() {
                 ..
             },
         defined_by_commit,
-    } = load_checks_contract_at_commit(&repo, &commit)
-        .await
-        .expect("the commit declares the selector check");
+    } = checks_contract_at_commit(
+        &ProjectConfigSource::InTree { checkout: &repo },
+        &repo,
+        &commit,
+    )
+    .expect("the commit declares the selector check");
     let tree_hash = crate::jj::logical_tree_hash(&jj, &repo, &commit).unwrap();
     let entries = crate::jj::tree_entries(&jj, &repo, &commit).ok();
     let blobs = TreeBlobs {
@@ -3216,8 +3222,12 @@ fn a_commit_declares_its_own_checks_and_only_its_own() {
         (&commit_a, "check-a", "check-b"),
         (&commit_b, "check-b", "check-a"),
     ] {
-        let loaded = checks_contract_at_commit(&repo, commit)
-            .unwrap_or_else(|| panic!("commit {commit} declares {own}"));
+        let loaded = checks_contract_at_commit(
+            &ProjectConfigSource::InTree { checkout: &repo },
+            &repo,
+            commit,
+        )
+        .unwrap_or_else(|| panic!("commit {commit} declares {own}"));
         assert_eq!(
             loaded.defined_by_commit, *commit,
             "the contract records the commit that declared it"
@@ -3253,9 +3263,17 @@ fn a_sibling_commit_neither_reads_nor_feeds_the_project_projection() {
     let temp = tempfile::tempdir().unwrap();
     let (repo, _commit_a, commit_b) = sibling_definitions(&temp);
 
-    checks_contract_at_commit(&repo, &commit_b).unwrap();
+    checks_contract_at_commit(
+        &ProjectConfigSource::InTree { checkout: &repo },
+        &repo,
+        &commit_b,
+    )
+    .unwrap();
 
-    let project = crate::config::project_settings::load_checks_contract(&repo)
+    let project =
+        crate::config::project_settings::load_checks_contract(&ProjectConfigSource::InTree {
+            checkout: &repo,
+        })
         .expect("the project checkout declares checks");
     assert!(
         project.checks.contains_key("check-a"),
@@ -3284,16 +3302,30 @@ fn adding_and_removing_a_check_takes_effect_only_from_its_own_commit() {
     let removed = commit_at(&repo, "remove check-a");
 
     assert!(
-        checks_contract_at_commit(&repo, &before).is_none(),
+        checks_contract_at_commit(
+            &ProjectConfigSource::InTree { checkout: &repo },
+            &repo,
+            &before
+        )
+        .is_none(),
         "a later addition cannot reach back to an earlier commit"
     );
-    assert!(checks_contract_at_commit(&repo, &added)
-        .unwrap()
-        .contract
-        .checks
-        .contains_key("check-a"));
+    assert!(checks_contract_at_commit(
+        &ProjectConfigSource::InTree { checkout: &repo },
+        &repo,
+        &added
+    )
+    .unwrap()
+    .contract
+    .checks
+    .contains_key("check-a"));
     assert!(
-        checks_contract_at_commit(&repo, &removed).is_none(),
+        checks_contract_at_commit(
+            &ProjectConfigSource::InTree { checkout: &repo },
+            &repo,
+            &removed
+        )
+        .is_none(),
         "the removal takes effect at the commit that carries it"
     );
 }
@@ -3326,25 +3358,46 @@ fn detailed_commit_config_outcomes_preserve_their_diagnostics() {
     let unreadable_selector = commit_at(&repo, "unreadable selector");
 
     assert!(matches!(
-        checks_contract_at_commit_detailed(&repo, &missing),
+        checks_contract_at_commit_detailed(
+            &ProjectConfigSource::InTree { checkout: &repo },
+            &repo,
+            &missing
+        ),
         Err(CommitChecksContractError::Missing)
     ));
     assert!(matches!(
-        checks_contract_at_commit_detailed(&repo, &checkless),
+        checks_contract_at_commit_detailed(
+            &ProjectConfigSource::InTree { checkout: &repo },
+            &repo,
+            &checkless
+        ),
         Err(CommitChecksContractError::NoChecks)
     ));
     assert!(matches!(
-        checks_contract_at_commit_detailed(&repo, &invalid_utf8),
+        checks_contract_at_commit_detailed(
+            &ProjectConfigSource::InTree { checkout: &repo },
+            &repo,
+            &invalid_utf8
+        ),
         Err(CommitChecksContractError::InvalidUtf8(_))
     ));
 
-    let error = checks_contract_at_commit_detailed(&repo, &malformed).unwrap_err();
+    let error = checks_contract_at_commit_detailed(
+        &ProjectConfigSource::InTree { checkout: &repo },
+        &repo,
+        &malformed,
+    )
+    .unwrap_err();
     assert!(matches!(&error, CommitChecksContractError::Parse(_)));
 
     // A selector this build cannot read costs only its own check: the
     // commit's contract loads, with that check set aside and named.
-    let sealed = checks_contract_at_commit_detailed(&repo, &unreadable_selector)
-        .expect("an unreadable selector does not fail the commit's contract");
+    let sealed = checks_contract_at_commit_detailed(
+        &ProjectConfigSource::InTree { checkout: &repo },
+        &repo,
+        &unreadable_selector,
+    )
+    .expect("an unreadable selector does not fail the commit's contract");
     assert!(sealed.contract.checks.is_empty());
     assert_eq!(sealed.contract.unsupported.len(), 1);
     let strict = &sealed.contract.unsupported["strict"];
@@ -3353,12 +3406,32 @@ fn detailed_commit_config_outcomes_preserve_their_diagnostics() {
     assert!(strict.known.is_empty());
 
     let unreadable = "0000000000000000000000000000000000000000";
-    let error = checks_contract_at_commit_detailed(&repo, unreadable).unwrap_err();
+    let error = checks_contract_at_commit_detailed(
+        &ProjectConfigSource::InTree { checkout: &repo },
+        &repo,
+        unreadable,
+    )
+    .unwrap_err();
     assert!(matches!(&error, CommitChecksContractError::Read(_)));
 
-    assert!(checks_contract_at_commit(&repo, &invalid_utf8).is_none());
-    assert!(checks_contract_at_commit(&repo, &malformed).is_none());
-    assert!(checks_contract_at_commit(&repo, &unreadable_selector).is_some());
+    assert!(checks_contract_at_commit(
+        &ProjectConfigSource::InTree { checkout: &repo },
+        &repo,
+        &invalid_utf8
+    )
+    .is_none());
+    assert!(checks_contract_at_commit(
+        &ProjectConfigSource::InTree { checkout: &repo },
+        &repo,
+        &malformed
+    )
+    .is_none());
+    assert!(checks_contract_at_commit(
+        &ProjectConfigSource::InTree { checkout: &repo },
+        &repo,
+        &unreadable_selector
+    )
+    .is_some());
 }
 
 // --- passing-baseline delta selection ---------------------------------
@@ -11196,4 +11269,57 @@ fn complete_genuine_verdicts_reuse_but_infrastructure_never_does() {
         )
         .reusable
     );
+}
+
+/// S2 must refuse both stored definitions and planted code-tree checks before
+/// consulting either set of bytes. The invalid repository/commit makes tree
+/// access observable as a different error; snapshot access panics outright.
+#[test]
+fn workspace_has_no_executable_contract_before_any_config_read() {
+    struct UnreadSnapshot;
+    impl crate::config::project_source::WorkspaceSnapshotAccess for UnreadSnapshot {
+        fn project_id(&self) -> &str {
+            "workspace-project"
+        }
+        fn sha(&self) -> &str {
+            "store-head"
+        }
+        fn file(&self, _: &str) -> Result<Option<Vec<u8>>, String> {
+            panic!("S2 check acquisition must not read Workspace definitions")
+        }
+        fn definitions_root(&self) -> &Path {
+            panic!("no library reads for check acquisition")
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let (repo, planted, _) = sibling_definitions(&temp);
+    let source = ProjectConfigSource::Workspace {
+        snapshot: &UnreadSnapshot,
+    };
+    assert!(matches!(
+        checks_contract_at_commit_detailed(&source, &repo, &planted),
+        Err(CommitChecksContractError::WorkspaceDisabled)
+    ));
+    assert!(checks_contract_at_commit(&source, &repo, &planted).is_none());
+    let error = checks_contract_at_commit_detailed(
+        &source,
+        Path::new("/unreadable-check-object-store"),
+        "not-a-commit",
+    )
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        CommitChecksContractError::WorkspaceDisabled
+    ));
+    assert!(error
+        .manual_diagnostic("not-a-commit")
+        .contains("unavailable in S2"));
+    // The identical planted tree remains executable for an explicitly InTree project.
+    let in_tree = checks_contract_at_commit(
+        &ProjectConfigSource::InTree { checkout: &repo },
+        &repo,
+        &planted,
+    )
+    .unwrap();
+    assert!(in_tree.contract.checks.contains_key("check-a"));
 }

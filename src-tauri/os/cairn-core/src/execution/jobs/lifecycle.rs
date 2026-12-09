@@ -1938,9 +1938,7 @@ pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, 
     // prepared so the session opens on the chosen provider. A launch nothing
     // can serve now holds; its refusal still returns, and the seam that would
     // fail the start records it on the hold instead.
-    if let Err(refusal) =
-        node_selection::select_job_model(orch, &owning_db, &job, Some(Path::new(&repo_path)))
-    {
+    if let Err(refusal) = node_selection::select_job_model(orch, &owning_db, &job) {
         if let crate::execution::model_selection::SelectionRefusal::NoSupply(capacity) = &refusal {
             super::hold_refused_launch(
                 &owning_db,
@@ -1963,10 +1961,7 @@ pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, 
     ))?;
 
     // ---- Agent config ---------------------------------------------------
-    let project_path = Some(PathBuf::from(repo_path.clone()));
-
-    let agent_config =
-        super::config_loading::load_launch_agent_config(orch, &mut job, project_path.as_deref())?;
+    let agent_config = super::config_loading::load_launch_agent_config(orch, &mut job)?;
     log::info!("[prepare_job] job {job_id}: loaded agent config");
 
     // ---- Create session + run record --------------------------------------
@@ -3492,7 +3487,7 @@ fn continue_job_launch_locked_inner(
     // derives its selection from `jobs.model`. A recipe node chose at its
     // cold start.
     if job.recipe_node_id.is_none() {
-        node_selection::select_job_model(orch, &owning_db, &job, project_path.as_deref())?;
+        node_selection::select_job_model(orch, &owning_db, &job)?;
     }
     if job.model.is_none() {
         job.model = run_db(load_job(
@@ -3507,7 +3502,6 @@ fn continue_job_launch_locked_inner(
     job.execution_id = run_db_borrowed(ensure_host_agent_snapshot(
         orch,
         &job,
-        project_path.as_deref(),
         SnapshotFreshness::for_job(&job),
     ))?;
     emit_resume_step(
@@ -3518,8 +3512,7 @@ fn continue_job_launch_locked_inner(
     );
 
     let step_started = std::time::Instant::now();
-    let agent_config =
-        super::config_loading::load_launch_agent_config(orch, &mut job, project_path.as_deref())?;
+    let agent_config = super::config_loading::load_launch_agent_config(orch, &mut job)?;
     emit_resume_step("resume_step_agent_config", step_started, resume_id, job_id);
     crate::scratch::ensure_job_scratch_dir(job_id, None);
 
@@ -4288,7 +4281,7 @@ fn continue_job_launch_locked_inner(
         .iter()
         .any(|notice| notice.origin.is_owed_result());
     let trigger = resolve_resume_trigger(message, has_queued || carries_batch_result, has_pushes);
-    let base_prompt = resolve_skill_slash_command(orch, &trigger.message, project_path.as_deref());
+    let base_prompt = resolve_skill_slash_command(orch, &trigger.message, &job.project_id)?;
     if !side_channel_notices.is_empty() {
         crate::messages::transcript::insert_side_channel_events_sync(
             orch,

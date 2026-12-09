@@ -1168,6 +1168,15 @@ pub(super) async fn bounded_candidate_is_due(
         return Ok(false);
     };
     let repo_root = std::path::PathBuf::from(&coords.repository_path);
+    let config = crate::config::project_source_context::ProjectSourceContext::load_in(
+        &db,
+        &orch.config_dir,
+        &coords.project_id,
+    )
+    .await?;
+    if crate::execution::checks::ensure_check_execution_source(&config.source()).is_err() {
+        return Ok(false);
+    }
     let store_dir = crate::jj::project_store_dir(&orch.config_dir, &repo_root);
     let logical_repository = if crate::jj::is_jj_dir(&store_dir) {
         store_dir
@@ -1201,17 +1210,24 @@ pub(super) async fn bounded_candidate_is_due(
     }
     // Read from the project repository, as the turn-end wave reads it: the
     // managed store is not a git object database of its own.
-    let loaded =
-        crate::execution::checks::load_checks_contract_at_commit(&repo_root, &sealed_commit).await;
+    let loaded = crate::execution::checks::load_checks_contract_at_commit(
+        &db,
+        &orch.config_dir,
+        &coords.project_id,
+        &repo_root,
+        &sealed_commit,
+    )
+    .await;
     let check = loaded
         .as_ref()
         .and_then(|loaded| loaded.contract.checks.get(&candidate.check_name));
     if candidate.failure_kind
         == crate::execution::checks::CheckFailureKind::ConfigUnreadable.as_str()
     {
-        // Read where preparation reads it: the project checkout.
+        // Read the selected live policy, as execution preparation does.
         return Ok(check.is_some()
-            && crate::config::project_settings::load_execution_project_policy(&repo_root).is_ok());
+            && crate::config::project_settings::load_execution_project_policy(&config.source())
+                .is_ok());
     }
     if candidate.failure_kind == crate::execution::checks::CheckFailureKind::NotPlaceable.as_str() {
         // A check the commit no longer declares has nothing for a wave to run.

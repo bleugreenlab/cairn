@@ -182,7 +182,6 @@ pub async fn create_issue_in_project(
         Some(spec) => Some(
             resolve_create_recipe(
                 orch,
-                &owning_db,
                 &ctx.project_id,
                 &title,
                 description.as_deref(),
@@ -277,7 +276,6 @@ pub async fn create_issue_in_project(
 #[allow(clippy::too_many_arguments)]
 async fn resolve_create_recipe(
     orch: &Orchestrator,
-    owning_db: &LocalDb,
     project_id: &str,
     title: &str,
     description: Option<&str>,
@@ -291,10 +289,8 @@ async fn resolve_create_recipe(
         labels: labels.map(<[String]>::to_vec).unwrap_or_default(),
         parent: parent_uri.map(str::to_string),
     };
-    crate::execution::recipe_resolution::resolve_execution_recipe(
-        orch, owning_db, project_id, &facts, recipe,
-    )
-    .await
+    crate::execution::recipe_resolution::resolve_execution_recipe(orch, project_id, &facts, recipe)
+        .await
 }
 
 /// What an issue create's `execution` would resolve to, for a dry run.
@@ -311,7 +307,6 @@ pub async fn preview_create_recipe(
     let ctx = lookup_project_by_key(&owning_db, project_key).await?;
     resolve_create_recipe(
         orch,
-        &owning_db,
         &ctx.project_id,
         title,
         description,

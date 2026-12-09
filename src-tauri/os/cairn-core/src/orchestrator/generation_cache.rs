@@ -369,7 +369,7 @@ impl ProjectionInvalidatingEmitter {
         // A project's checkout path is the one database fact a context listing
         // keeps; its file inputs are stamped, not announced.
         if table == "projects" {
-            self.context_lists.forget_project_paths();
+            self.context_lists.forget_project_sources();
         }
         self.note_pending_delivery_input(table, payload);
         let project_id = payload

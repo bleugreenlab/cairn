@@ -2,6 +2,7 @@
 //!
 //! Mirrors the agent pattern for skills — workspace vs project scope resolution.
 
+use cairn_common::identity::PrincipalRef;
 use cairn_config::library::{LibraryRoots, Origin};
 use std::path::{Path, PathBuf};
 
@@ -9,6 +10,7 @@ use crate::config::{skills as config_skills, slugify, ConfigResult};
 use crate::models::{CreateSkillConfig, SkillConfig, UpdateSkillConfig};
 
 use super::config_resource::{self, merge_optional, ConfigResource};
+use super::config_store_write::ProjectWrite;
 use super::Orchestrator;
 
 /// Convert a file skill to the API model.
@@ -46,41 +48,24 @@ impl ConfigResource for SkillResource {
     const LIBRARY_KIND: cairn_config::library::LibraryKind =
         cairn_config::library::LibraryKind::Skill;
 
-    fn list_files(
-        config_dir: &Path,
-        project_path: Option<&Path>,
-    ) -> Result<Vec<ConfigResult<Self::File>>, String> {
-        config_skills::list_skills(&LibraryRoots::at(config_dir, project_path))
+    fn list_files(roots: &LibraryRoots) -> Result<Vec<ConfigResult<Self::File>>, String> {
+        config_skills::list_skills(roots)
     }
 
-    fn get_file(
-        config_dir: &Path,
-        id: &str,
-        project_path: Option<&Path>,
-    ) -> Result<Option<Self::File>, String> {
-        config_skills::get_skill(&LibraryRoots::at(config_dir, project_path), id)
+    fn get_file(roots: &LibraryRoots, id: &str) -> Result<Option<Self::File>, String> {
+        config_skills::get_skill(roots, id)
     }
 
     fn save_file(
-        config_dir: &Path,
+        roots: &LibraryRoots,
         file: &Self::File,
-        project_path: Option<&Path>,
         layer: Option<&Origin>,
     ) -> Result<PathBuf, String> {
-        config_skills::save_skill(
-            &LibraryRoots::at(config_dir, project_path),
-            file,
-            layer,
-            None,
-        )
+        config_skills::save_skill(roots, file, layer, None)
     }
 
-    fn delete_file(
-        config_dir: &Path,
-        id: &str,
-        project_path: Option<&Path>,
-    ) -> Result<Option<PathBuf>, String> {
-        config_skills::delete_skill(&LibraryRoots::at(config_dir, project_path), id, None)
+    fn delete_file(roots: &LibraryRoots, id: &str) -> Result<Option<PathBuf>, String> {
+        config_skills::delete_skill(roots, id, None)
     }
 
     fn file_origin(file: &Self::File) -> Origin {
@@ -216,13 +201,12 @@ impl ConfigResource for SkillResource {
         }
     }
 
-    fn target_exists(scope_root: &Path, id: &str, is_project_scoped: bool) -> bool {
-        let root = if is_project_scoped {
-            cairn_config::project_source::library_dir(scope_root)
-        } else {
-            scope_root.to_path_buf()
-        };
-        root.join(Self::SUBDIR).join(id).join("SKILL.md").exists()
+    fn target_exists(layer_root: &Path, id: &str) -> bool {
+        layer_root
+            .join(Self::SUBDIR)
+            .join(id)
+            .join("SKILL.md")
+            .exists()
     }
 
     fn build_scoped_copy(
@@ -290,9 +274,14 @@ impl Orchestrator {
         config_resource::get_config::<SkillResource>(self, id, project_id)
     }
 
-    /// Create a new skill configuration.
-    pub fn create_skill_config(&self, input: CreateSkillConfig) -> Result<SkillConfig, String> {
-        config_resource::create_config::<SkillResource>(self, input)
+    /// Create a new skill configuration. `principal` authors the store commit
+    /// when the target project keeps its config in Cairn's store.
+    pub fn create_skill_config(
+        &self,
+        input: CreateSkillConfig,
+        principal: Option<&PrincipalRef>,
+    ) -> Result<SkillConfig, String> {
+        config_resource::create_config::<SkillResource>(self, input, principal)
     }
 
     /// Update an existing skill configuration.
@@ -302,8 +291,16 @@ impl Orchestrator {
         input: UpdateSkillConfig,
         target_project_id: Option<&str>,
         workspace_id: Option<&str>,
+        principal: Option<&PrincipalRef>,
     ) -> Result<SkillConfig, String> {
-        self.update_skill_config_in_layer(id, input, target_project_id, workspace_id, None)
+        self.update_skill_config_in_layer(
+            id,
+            input,
+            target_project_id,
+            workspace_id,
+            None,
+            principal,
+        )
     }
 
     /// Update a skill, saving an edit to a pack's skill as the user's own
@@ -315,6 +312,7 @@ impl Orchestrator {
         target_project_id: Option<&str>,
         workspace_id: Option<&str>,
         target_layer: Option<&str>,
+        principal: Option<&PrincipalRef>,
     ) -> Result<SkillConfig, String> {
         config_resource::update_config::<SkillResource>(
             self,
@@ -323,6 +321,7 @@ impl Orchestrator {
             target_project_id,
             workspace_id,
             target_layer,
+            principal,
         )
     }
 
@@ -332,8 +331,15 @@ impl Orchestrator {
         id: &str,
         project_id: Option<&str>,
         workspace_id: Option<&str>,
+        principal: Option<&PrincipalRef>,
     ) -> Result<(), String> {
-        config_resource::delete_config::<SkillResource>(self, id, project_id, workspace_id)
+        config_resource::delete_config::<SkillResource>(
+            self,
+            id,
+            project_id,
+            workspace_id,
+            principal,
+        )
     }
 
     /// Preview a local portable `.skill` archive.
@@ -356,9 +362,10 @@ impl Orchestrator {
         &self,
         path: &Path,
         project_id: Option<&str>,
+        principal: Option<&PrincipalRef>,
     ) -> Result<SkillConfig, String> {
         let fetched = self.preview_skill_archive(path)?;
-        self.install_fetched_skill_package(fetched, project_id)
+        self.install_fetched_skill_package(fetched, project_id, principal)
     }
 
     /// Export the resolved installed package to an exact user-selected `.skill` path.
@@ -377,14 +384,13 @@ impl Orchestrator {
         {
             return Err("Export destination must use the .skill extension".into());
         }
-        let config_root = match workspace_id {
-            Some(workspace_id) => self.workspace_write_root(workspace_id)?,
-            None => self.config_dir.clone(),
+        let roots = match (project_id, workspace_id) {
+            (Some(pid), _) => self.library_roots(Some(pid))?,
+            (None, Some(ws)) => LibraryRoots::workspace(self.workspace_write_root(ws)?),
+            (None, None) => LibraryRoots::workspace(&self.config_dir),
         };
-        let project_path = project_id.map(|pid| self.project_path(pid)).transpose()?;
-        let skill =
-            config_skills::get_skill(&LibraryRoots::at(&config_root, project_path.as_deref()), id)?
-                .ok_or_else(|| format!("Skill '{id}' was not found in the selected scope"))?;
+        let skill = config_skills::get_skill(&roots, id)?
+            .ok_or_else(|| format!("Skill '{id}' was not found in the selected scope"))?;
         let bytes = crate::config::skill_archive::build_skill_archive(&skill.id, &skill.dir_path)?;
         std::fs::write(destination, bytes)
             .map_err(|e| format!("Failed to write .skill archive: {e}"))
@@ -394,17 +400,19 @@ impl Orchestrator {
         &self,
         fetched: crate::config::skill_package::FetchedSkill,
         project_id: Option<&str>,
+        principal: Option<&PrincipalRef>,
     ) -> Result<SkillConfig, String> {
-        let project_path: Option<std::path::PathBuf> = if let Some(pid) = project_id {
-            Some(self.project_path(pid)?)
-        } else {
-            None
-        };
+        // A project install lands in the project's selected source: its
+        // checkout, or a staged copy of its config store that commits the
+        // whole package at once.
+        let project = project_id
+            .map(|pid| self.project_write(pid, principal))
+            .transpose()?;
 
         let installed_dir = crate::config::skill_package::install_fetched_skill(
             &fetched,
             &self.config_dir,
-            project_path.as_deref(),
+            project.as_ref().and_then(ProjectWrite::project_path),
         )?;
 
         // Derive the final skill ID from the installed directory name
@@ -413,6 +421,11 @@ impl Orchestrator {
             .and_then(|n| n.to_str())
             .unwrap_or(&fetched.skill_id)
             .to_string();
+
+        if let Some(ProjectWrite::Store(staging)) = project {
+            config_resource::check_staged::<SkillResource>(&staging, &final_id)?;
+            staging.commit(self, &format!("cairn: create skill {final_id}"))?;
+        }
 
         let _ = self.services.emitter.emit(
             "config-changed",
@@ -450,6 +463,7 @@ impl Orchestrator {
         target_id: &str,
         target_project_id: Option<&str>,
         target_workspace_id: Option<&str>,
+        principal: Option<&PrincipalRef>,
     ) -> Result<SkillConfig, String> {
         config_resource::copy_config::<SkillResource>(
             self,
@@ -458,6 +472,7 @@ impl Orchestrator {
             target_id,
             target_project_id,
             target_workspace_id,
+            principal,
         )
     }
 

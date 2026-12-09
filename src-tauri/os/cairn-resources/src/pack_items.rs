@@ -17,6 +17,7 @@ use cairn_config::library::{
 use cairn_uri::build_pack_uri;
 
 use super::packs::{pack_catalog, PackCatalog, PackCatalogEntry, PackItemState};
+use crate::library_scope::LibraryScope;
 use cairn_core::config::machine_services::MachineServiceSnapshot;
 use cairn_core::config::pack;
 use cairn_core::config::recipes::FileRecipe;
@@ -24,9 +25,7 @@ use cairn_core::config::{
     agents as config_agents, recipes as config_recipes, responses as config_responses,
     routes as config_routes, skills as config_skills, workflows as config_workflows,
 };
-use cairn_core::internal::mcp::handlers::skills_resources::{
-    current_run_project, render_skill, SkillScopeUri,
-};
+use cairn_core::internal::mcp::handlers::skills_resources::{render_skill, SkillScopeUri};
 use cairn_core::internal::mcp::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::{DecisionDiagnostic, Orchestrator};
 use cairn_core::internal::resource_support::library_listing::{item_link, links, origin_lines};
@@ -38,21 +37,17 @@ pub(crate) async fn read_pack_item(
     kind: LibraryKind,
     name: &str,
 ) -> Result<String, String> {
-    let (project_key, project_path) = match current_run_project(orch, request).await {
-        Some((key, path)) => (Some(key), path),
-        None => (None, None),
-    };
+    let scope = LibraryScope::resolve(orch, request, None).await?;
     let catalog = pack_catalog(
         &orch.config_dir,
         &orch.library,
         &MachineServiceSnapshot::capture(orch),
     );
-    let roots = LibraryRoots::at(&orch.config_dir, project_path.as_deref());
     let read = PackItemRead {
-        roots: &roots,
+        roots: &scope.roots,
         catalog: &catalog,
         shipped_root: shipped_root(&orch.config_dir, pack_id),
-        project_key: project_key.as_deref(),
+        project_key: scope.project_key(),
         pack_id,
         kind,
         name,

@@ -9,13 +9,12 @@
 //! crosses the host boundary is returned as an effect.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::advancement::{
     advance_execution_impl, create_jobs_for_new_nodes, find_ready_condition_nodes,
-    load_execution_snapshot, load_job, load_nodes_from_execution, load_project_repo_path,
-    run_advancement_db,
+    load_execution_snapshot, load_job, load_nodes_from_execution, run_advancement_db,
 };
 use crate::checkpoint_cache::normalize_command;
 use crate::db_records::{DbJob, DbRecipeNode};

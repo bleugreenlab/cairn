@@ -3,6 +3,7 @@
 //! File-based recipe management: workspace-scoped (`~/.cairn/recipes/`) vs
 //! project-scoped (`[project]/.cairn/recipes/`).
 
+use cairn_common::identity::PrincipalRef;
 use cairn_config::library::{LibraryRoots, Origin};
 use std::path::{Path, PathBuf};
 
@@ -12,6 +13,7 @@ use crate::models::{
 };
 
 use super::config_resource::{self, merge_optional, ConfigResource};
+use super::config_store_write::ProjectWrite;
 use super::Orchestrator;
 
 /// Convert a file recipe to the API model.
@@ -60,36 +62,24 @@ impl ConfigResource for RecipeResource {
     const GET_SEARCHES_ALL_PROJECTS: bool = false;
     const UPDATE_SEARCHES_ALL_PROJECTS: bool = false;
 
-    fn list_files(
-        config_dir: &Path,
-        project_path: Option<&Path>,
-    ) -> Result<Vec<ConfigResult<Self::File>>, String> {
-        config_recipes::list_recipes(&LibraryRoots::at(config_dir, project_path))
+    fn list_files(roots: &LibraryRoots) -> Result<Vec<ConfigResult<Self::File>>, String> {
+        config_recipes::list_recipes(roots)
     }
 
-    fn get_file(
-        config_dir: &Path,
-        id: &str,
-        project_path: Option<&Path>,
-    ) -> Result<Option<Self::File>, String> {
-        config_recipes::get_recipe(&LibraryRoots::at(config_dir, project_path), id)
+    fn get_file(roots: &LibraryRoots, id: &str) -> Result<Option<Self::File>, String> {
+        config_recipes::get_recipe(roots, id)
     }
 
     fn save_file(
-        config_dir: &Path,
+        roots: &LibraryRoots,
         file: &Self::File,
-        project_path: Option<&Path>,
         layer: Option<&Origin>,
     ) -> Result<PathBuf, String> {
-        config_recipes::save_recipe(&LibraryRoots::at(config_dir, project_path), file, layer)
+        config_recipes::save_recipe(roots, file, layer)
     }
 
-    fn delete_file(
-        config_dir: &Path,
-        id: &str,
-        project_path: Option<&Path>,
-    ) -> Result<Option<PathBuf>, String> {
-        config_recipes::delete_recipe(&LibraryRoots::at(config_dir, project_path), id, None)
+    fn delete_file(roots: &LibraryRoots, id: &str) -> Result<Option<PathBuf>, String> {
+        config_recipes::delete_recipe(roots, id, None)
     }
 
     fn file_origin(file: &Self::File) -> Origin {
@@ -233,13 +223,8 @@ impl ConfigResource for RecipeResource {
         }
     }
 
-    fn target_exists(scope_root: &Path, id: &str, is_project_scoped: bool) -> bool {
-        let root = if is_project_scoped {
-            cairn_config::project_source::library_dir(scope_root)
-        } else {
-            scope_root.to_path_buf()
-        };
-        let dir = root.join(Self::SUBDIR);
+    fn target_exists(layer_root: &Path, id: &str) -> bool {
+        let dir = layer_root.join(Self::SUBDIR);
         ["yaml", "yml"]
             .into_iter()
             .any(|ext| dir.join(format!("{}.{}", id, ext)).exists())
@@ -284,40 +269,51 @@ struct RecipeChangeEvent<'a> {
 }
 
 impl Orchestrator {
+    /// Save `recipe` into `project`'s library layer, or the workspace layer at
+    /// `config_root` when there is no project.
     fn save_recipe_change(
         &self,
         config_root: &Path,
         recipe: Recipe,
-        project_path: Option<&Path>,
+        project: Option<ProjectWrite>,
         event: RecipeChangeEvent<'_>,
     ) -> Result<Recipe, String> {
-        crate::config::ensure_project_config_write_allowed(project_path)?;
+        crate::config::ensure_project_config_write_allowed(
+            project.as_ref().and_then(ProjectWrite::reviewed_checkout),
+        )?;
+        let workspace_roots = LibraryRoots::workspace(config_root);
+        let roots = project
+            .as_ref()
+            .map_or(&workspace_roots, ProjectWrite::roots);
         let file_recipe = config_recipes::FileRecipe {
             recipe: recipe.clone(),
             bundles: Vec::new(),
-            origin: config_resource::scope_origin(project_path),
+            origin: config_resource::scope_origin(roots),
             file_path: PathBuf::new(),
         };
-        let saved_path = config_recipes::save_recipe(
-            &LibraryRoots::at(config_root, project_path),
-            &file_recipe,
-            None,
-        )?;
+        let saved_path = config_recipes::save_recipe(roots, &file_recipe, None)?;
         let action = if event.config_action == "created" {
             "create"
         } else {
             "update"
         };
-        // Mirror create/update/delete: offer the resolved workspace root as the
-        // push target so a team-workspace duplicate/import pushes the shared
-        // config repo, while personal-workspace and project writes stay
-        // commit-only. commit_and_maybe_push pushes only if that repo committed
-        // AND has a remote.
-        crate::config::commit_and_maybe_push(
-            std::slice::from_ref(&saved_path),
-            &format!("cairn: {action} recipe {}", event.event_id),
-            Some(config_root),
-        );
+        let message = format!("cairn: {action} recipe {}", event.event_id);
+        match project {
+            Some(ProjectWrite::Store(staging)) => {
+                config_resource::check_staged::<RecipeResource>(&staging, &recipe.id)?;
+                staging.commit(self, &message)?;
+            }
+            // Mirror create/update/delete: offer the resolved workspace root as
+            // the push target so a team-workspace duplicate/import pushes the
+            // shared config repo, while personal-workspace and project writes
+            // stay commit-only. commit_and_maybe_push pushes only if that repo
+            // committed AND has a remote.
+            _ => crate::config::commit_and_maybe_push(
+                std::slice::from_ref(&saved_path),
+                &message,
+                Some(config_root),
+            ),
+        }
 
         config_resource::emit_config_change::<RecipeResource>(
             self,
@@ -347,9 +343,14 @@ impl Orchestrator {
         config_resource::get_config::<RecipeResource>(self, recipe_id, project_id)
     }
 
-    /// Create a new recipe.
-    pub fn create_recipe(&self, input: CreateRecipe) -> Result<Recipe, String> {
-        config_resource::create_config::<RecipeResource>(self, input)
+    /// Create a new recipe. `principal` authors the store commit when the
+    /// target project keeps its config in Cairn's store.
+    pub fn create_recipe(
+        &self,
+        input: CreateRecipe,
+        principal: Option<&PrincipalRef>,
+    ) -> Result<Recipe, String> {
+        config_resource::create_config::<RecipeResource>(self, input, principal)
     }
 
     /// Update an existing recipe.
@@ -359,8 +360,9 @@ impl Orchestrator {
         input: UpdateRecipe,
         project_id: Option<&str>,
         workspace_id: Option<&str>,
+        principal: Option<&PrincipalRef>,
     ) -> Result<Recipe, String> {
-        self.update_recipe_in_layer(recipe_id, input, project_id, workspace_id, None)
+        self.update_recipe_in_layer(recipe_id, input, project_id, workspace_id, None, principal)
     }
 
     /// Update a recipe, saving an edit to a pack's recipe as the user's own
@@ -372,6 +374,7 @@ impl Orchestrator {
         project_id: Option<&str>,
         workspace_id: Option<&str>,
         target_layer: Option<&str>,
+        principal: Option<&PrincipalRef>,
     ) -> Result<Recipe, String> {
         config_resource::update_config::<RecipeResource>(
             self,
@@ -380,6 +383,7 @@ impl Orchestrator {
             project_id,
             workspace_id,
             target_layer,
+            principal,
         )
     }
 
@@ -389,8 +393,15 @@ impl Orchestrator {
         recipe_id: &str,
         project_id: Option<&str>,
         workspace_id: Option<&str>,
+        principal: Option<&PrincipalRef>,
     ) -> Result<(), String> {
-        config_resource::delete_config::<RecipeResource>(self, recipe_id, project_id, workspace_id)
+        config_resource::delete_config::<RecipeResource>(
+            self,
+            recipe_id,
+            project_id,
+            workspace_id,
+            principal,
+        )
     }
 
     /// List recipes for a project context with workspace→project shadowing.
@@ -420,6 +431,7 @@ impl Orchestrator {
         target_id: &str,
         target_project_id: Option<&str>,
         target_workspace_id: Option<&str>,
+        principal: Option<&PrincipalRef>,
     ) -> Result<Recipe, String> {
         config_resource::copy_config::<RecipeResource>(
             self,
@@ -428,6 +440,7 @@ impl Orchestrator {
             target_id,
             target_project_id,
             target_workspace_id,
+            principal,
         )
     }
 
@@ -439,8 +452,9 @@ impl Orchestrator {
         recipe_id: &str,
         project_id: Option<&str>,
         workspace_id: Option<&str>,
+        principal: Option<&PrincipalRef>,
     ) -> Result<(), String> {
-        self.delete_recipe(recipe_id, project_id, workspace_id)
+        self.delete_recipe(recipe_id, project_id, workspace_id, principal)
     }
 
     /// Duplicate a recipe with a new name. `workspace_id` resolves the read/write
@@ -453,16 +467,12 @@ impl Orchestrator {
         new_name: &str,
         project_id: Option<&str>,
         workspace_id: Option<&str>,
+        principal: Option<&PrincipalRef>,
     ) -> Result<Recipe, String> {
-        let project_path: Option<PathBuf> = if let Some(pid) = project_id {
-            Some(self.project_path(pid)?)
-        } else {
-            None
-        };
-        // Project-scoped duplicates keep `config_dir` as the base (project_path
-        // drives the location); a workspace-scoped duplicate resolves the team
-        // clone, fail-closed.
-        let config_root: PathBuf = if project_path.is_some() {
+        // Project-scoped duplicates keep `config_dir` as the base (the
+        // project's roots drive the location); a workspace-scoped duplicate
+        // resolves the team clone, fail-closed.
+        let config_root: PathBuf = if project_id.is_some() {
             self.config_dir.clone()
         } else {
             match workspace_id {
@@ -470,12 +480,13 @@ impl Orchestrator {
                 None => self.config_dir.clone(),
             }
         };
+        let roots = match project_id {
+            Some(pid) => self.library_roots(Some(pid))?,
+            None => LibraryRoots::workspace(&config_root),
+        };
 
-        let existing = config_recipes::get_recipe(
-            &LibraryRoots::at(&config_root, project_path.as_deref()),
-            recipe_id,
-        )?
-        .ok_or_else(|| format!("Recipe not found: {}", recipe_id))?;
+        let existing = config_recipes::get_recipe(&roots, recipe_id)?
+            .ok_or_else(|| format!("Recipe not found: {}", recipe_id))?;
 
         let new_id = slugify(new_name);
         let now = chrono::Utc::now().timestamp();
@@ -491,15 +502,14 @@ impl Orchestrator {
 
         // The copy lands in the layer the duplicate was asked for, never
         // inside a pack the source may have come from.
-        let target_project = if existing.is_project_scoped() {
-            project_path.as_deref()
-        } else {
-            None
+        let target = match project_id {
+            Some(pid) if existing.is_project_scoped() => Some(self.project_write(pid, principal)?),
+            _ => None,
         };
         self.save_recipe_change(
             &config_root,
             new_recipe,
-            target_project,
+            target,
             RecipeChangeEvent {
                 event_id: &new_id,
                 config_action: "created",
@@ -528,21 +538,13 @@ impl Orchestrator {
         project_id: Option<&str>,
         workspace_id: Option<&str>,
     ) -> Result<String, String> {
-        let project_path: Option<PathBuf> =
-            project_id.map(|pid| self.project_path(pid)).transpose()?;
-        let read_root: PathBuf = if project_path.is_some() {
-            self.config_dir.clone()
-        } else {
-            match workspace_id {
-                Some(ws) => self.workspace_write_root(ws)?,
-                None => self.config_dir.clone(),
-            }
+        let roots = match (project_id, workspace_id) {
+            (Some(pid), _) => self.library_roots(Some(pid))?,
+            (None, Some(ws)) => LibraryRoots::workspace(self.workspace_write_root(ws)?),
+            (None, None) => LibraryRoots::workspace(&self.config_dir),
         };
-        let file_recipe = config_recipes::get_recipe(
-            &LibraryRoots::at(&read_root, project_path.as_deref()),
-            recipe_id,
-        )?
-        .ok_or_else(|| format!("Recipe '{}' not found", recipe_id))?;
+        let file_recipe = config_recipes::get_recipe(&roots, recipe_id)?
+            .ok_or_else(|| format!("Recipe '{}' not found", recipe_id))?;
 
         let file: RecipeFile = file_recipe.recipe.into();
         match format.to_lowercase().as_str() {
@@ -559,6 +561,7 @@ impl Orchestrator {
         format: &str,
         workspace_id: Option<String>,
         project_id: Option<String>,
+        principal: Option<&PrincipalRef>,
     ) -> Result<Recipe, String> {
         let recipe_file: RecipeFile = match format.to_lowercase().as_str() {
             "yaml" | "yml" => RecipeFile::from_yaml(content)?,
@@ -571,16 +574,11 @@ impl Orchestrator {
             return Err(format!("Invalid recipe: {}", validation.errors.join(", ")));
         }
 
-        let project_path: Option<PathBuf> = if let Some(ref pid) = project_id {
-            Some(self.project_path(pid)?)
-        } else {
-            None
-        };
         // The workspace root the import writes into, fail-closed: personal
         // `~/.cairn` for "default"/None, a team clone for a team-workspace id.
-        // Project-scoped imports keep config_dir as the base (project_path drives
-        // the location).
-        let config_root: PathBuf = if project_path.is_some() {
+        // Project-scoped imports keep config_dir as the base (the project's
+        // roots drive the location).
+        let config_root: PathBuf = if project_id.is_some() {
             self.config_dir.clone()
         } else {
             match workspace_id.as_deref() {
@@ -589,6 +587,10 @@ impl Orchestrator {
             }
         };
 
+        let project = project_id
+            .as_deref()
+            .map(|pid| self.project_write(pid, principal))
+            .transpose()?;
         let mut recipe = recipe_file.into_recipe(workspace_id.clone(), project_id.clone());
         let id = slugify(&recipe.name);
         recipe.id = id.clone();
@@ -596,7 +598,7 @@ impl Orchestrator {
         self.save_recipe_change(
             &config_root,
             recipe,
-            project_path.as_deref(),
+            project,
             RecipeChangeEvent {
                 event_id: &id,
                 config_action: "created",
@@ -763,7 +765,7 @@ edges:
             ),
             "{problem}"
         );
-        orch.import_recipe(LEGACY_AI_CONDITION, "yaml", None, None)
+        orch.import_recipe(LEGACY_AI_CONDITION, "yaml", None, None, None)
             .unwrap_err();
         let nodes = crate::models::RecipeFile::from_yaml(LEGACY_AI_CONDITION)
             .unwrap()

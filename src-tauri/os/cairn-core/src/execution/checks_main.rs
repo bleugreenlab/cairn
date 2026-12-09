@@ -1046,7 +1046,7 @@ fn arm(
                     level,
                     "main cadence pass for project {project_id} failed: {cause}"
                 );
-                announce_pass_failure(&orch, &project_id, &repo_path, &scope, &cause).await;
+                announce_pass_failure(&orch, &project_id, &scope, &cause).await;
             }
             let next = orch
                 .main_cadence
@@ -1289,7 +1289,15 @@ async fn adoption_tip(
         &orch.main_cadence,
         &claim.project_id,
         &claim.commit_sha,
-        || load_checks_contract_at_commit_detailed(Path::new(&repo_path), &claim.commit_sha),
+        || {
+            load_checks_contract_at_commit_detailed(
+                &db,
+                &orch.config_dir,
+                &claim.project_id,
+                Path::new(&repo_path),
+                &claim.commit_sha,
+            )
+        },
     )
     .await?;
     let lane = declared
@@ -1833,8 +1841,11 @@ impl From<String> for PassFailure {
 /// Whether the project checkout declares any cadence lane in `scope`. This is
 /// only the gate for whether a pass has anything to do; once the head
 /// resolves, the tip's contract decides which lanes run.
-fn checkout_declares_lanes(repo_root: &Path, scope: &LaneScope) -> bool {
-    crate::config::project_settings::load_checks(repo_root).is_some_and(|checks| {
+fn checkout_declares_lanes(
+    source: &crate::config::project_source::ProjectConfigSource<'_>,
+    scope: &LaneScope,
+) -> bool {
+    crate::config::project_settings::load_checks(source).is_some_and(|checks| {
         cadence_lanes(&checks)
             .iter()
             .any(|lane| scope.includes(lane))
@@ -1905,9 +1916,21 @@ async fn run_pass(
     trigger: Trigger,
     scope: &LaneScope,
 ) -> Result<(), PassFailure> {
+    let source_db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let context = crate::config::project_source_context::ProjectSourceContext::load_in(
+        &source_db,
+        &orch.config_dir,
+        project_id,
+    )
+    .await?;
+    if context.is_workspace() {
+        return Ok(());
+    }
     let repo_root = PathBuf::from(repo_path);
     let repository = crate::jj::project_store_dir(&orch.config_dir, &repo_root);
-    let checkout_declares = checkout_declares_lanes(&repo_root, scope);
+    let checkout_declares = checkout_declares_lanes(&context.source(), scope);
     if nothing_to_attest(checkout_declares, &repository) {
         return Ok(());
     }
@@ -1948,7 +1971,13 @@ async fn run_pass(
         return Ok(());
     };
     let declared = tip_lanes(&orch.main_cadence, project_id, &commit, || {
-        load_checks_contract_at_commit_detailed(&repo_root, &commit)
+        load_checks_contract_at_commit_detailed(
+            &db,
+            &orch.config_dir,
+            project_id,
+            &repo_root,
+            &commit,
+        )
     })
     .await?;
     if declared.is_empty() {
@@ -3835,11 +3864,26 @@ async fn announce_lane_death(orch: &Orchestrator, tip: &Tip, lane: &CadenceLane,
 async fn announce_pass_failure(
     orch: &Orchestrator,
     project_id: &str,
-    repo_path: &str,
     scope: &LaneScope,
     cause: &str,
 ) {
-    let Some(checks) = crate::config::project_settings::load_checks(Path::new(repo_path)) else {
+    let Ok(db) = crate::execution::routing::owning_db_for_project(&orch.db, project_id).await
+    else {
+        return;
+    };
+    let Ok(context) = crate::config::project_source_context::ProjectSourceContext::load_in(
+        &db,
+        &orch.config_dir,
+        project_id,
+    )
+    .await
+    else {
+        return;
+    };
+    if context.is_workspace() {
+        return;
+    }
+    let Some(checks) = crate::config::project_settings::load_checks(&context.source()) else {
         return;
     };
     let lanes: Vec<CadenceLane> = cadence_lanes(&checks)
@@ -3849,10 +3893,6 @@ async fn announce_pass_failure(
     if lanes.is_empty() {
         return;
     }
-    let Ok(db) = crate::execution::routing::owning_db_for_project(&orch.db, project_id).await
-    else {
-        return;
-    };
     let Ok(project_key) = project_key(&db, project_id).await else {
         return;
     };
@@ -8048,7 +8088,12 @@ mod tests {
     async fn a_checkout_with_no_cadence_lane_is_nothing_to_attest() {
         let checkout = tempfile::tempdir().unwrap();
         let missing_store = checkout.path().join("jj-stores/absent");
-        let declares = checkout_declares_lanes(checkout.path(), &LaneScope::All);
+        let declares = checkout_declares_lanes(
+            &crate::config::project_source::ProjectConfigSource::InTree {
+                checkout: checkout.path(),
+            },
+            &LaneScope::All,
+        );
         assert!(!declares, "no config declares no lane");
         assert!(nothing_to_attest(declares, &missing_store));
         assert!(

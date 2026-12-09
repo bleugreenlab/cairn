@@ -297,26 +297,26 @@ pub async fn open_in_project(local: &LocalDb, project_id: &str) -> DbResult<Vec<
         .await
 }
 
-/// The project's configured ceiling, read from its `.cairn/config.yaml`.
+/// The project's configured ceiling, read from its selected config source.
+///
+/// A project whose source cannot be resolved gets the default ceiling; the
+/// resolution failure is logged rather than guessed into a checkout read.
 pub async fn ceiling_bytes(orch: &Orchestrator, project_id: &str) -> u64 {
-    // The runner's own projects table names every project's checkout on this
-    // machine, team-routed or not (the object routes resolve it the same way).
-    let repo_path = orch
-        .db
-        .local
-        .query_text(
-            "SELECT repo_path FROM projects WHERE id = ?1",
-            (project_id.to_owned(),),
-        )
-        .await
-        .ok()
-        .flatten()
-        .filter(|path| !path.is_empty());
-    let settings = repo_path.map(|path| {
-        crate::config::project_settings::load_project_settings_read_only(std::path::Path::new(
-            &path,
-        ))
-    });
+    let settings = match crate::config::project_source_context::ProjectSourceContext::load_in(
+        &orch.db.local,
+        &orch.config_dir,
+        project_id,
+    )
+    .await
+    {
+        Ok(context) => Some(
+            crate::config::project_settings::load_project_settings_read_only(&context.source()),
+        ),
+        Err(error) => {
+            log::warn!("scratch ceiling for project {project_id} uses the default: {error}");
+            None
+        }
+    };
     cairn_config::project_settings::ScratchSettings::ceiling_bytes(
         settings
             .as_ref()

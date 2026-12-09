@@ -162,12 +162,13 @@ impl Orchestrator {
         }
         // A project's tier overrides convert in memory whenever they are read
         // (`effective_models`), against the workspace grid, which retiring
-        // archives rather than loses. A project's repository is never written
-        // to: these are the notes its conversion would give.
+        // archives rather than loses. A project's config source is never
+        // written to: these are the notes its conversion would give.
         let workspace_grid = settings::workspace_legacy_grid(&self.config_dir)?;
-        for (project_id, project_path) in self.local_project_paths() {
+        for project in self.local_project_sources() {
+            let project_id = &project.project_id;
             let file =
-                cairn_config::project_settings::load_project_settings_read_only(&project_path);
+                cairn_config::project_settings::load_project_settings_read_only(&project.source());
             if file.models.is_some() {
                 continue;
             }
@@ -210,8 +211,12 @@ impl Orchestrator {
         Ok(migrated)
     }
 
-    /// Every project with a checkout on this machine, by id.
-    fn local_project_paths(&self) -> Vec<(String, std::path::PathBuf)> {
+    /// The resolved config source of every project with a checkout on this
+    /// machine. A project whose source cannot be resolved is skipped with its
+    /// reason logged, never read from its checkout by default.
+    fn local_project_sources(
+        &self,
+    ) -> Vec<crate::config::project_source_context::ProjectSourceContext> {
         let db = self.db.local.clone();
         let projects = cairn_db::storage::run_db_blocking(move || async move {
             crate::projects::crud::list_db(&db)
@@ -222,8 +227,20 @@ impl Orchestrator {
         projects
             .into_iter()
             .filter_map(|project| {
-                let path = self.project_path(&project.id).ok()?;
-                path.exists().then_some((project.id, path))
+                let context =
+                    crate::config::project_source_context::ProjectSourceContext::load_in_blocking(
+                        &self.db.local,
+                        &self.config_dir,
+                        &project.id,
+                    )
+                    .inspect_err(|error| {
+                        log::debug!(
+                            "model tier conversion skips project {}: {error}",
+                            project.id
+                        )
+                    })
+                    .ok()?;
+                context.checkout.exists().then_some(context)
             })
             .collect()
     }

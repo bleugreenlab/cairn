@@ -1004,7 +1004,6 @@ pub(crate) async fn insert_child_with_agent_snapshot(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
     input: ChildInsert,
-    project_path: Option<&Path>,
 ) -> Result<Option<String>, String> {
     let Some(execution_id) = input.execution_id.clone() else {
         // No execution to add to: the host this creates is seeded with the
@@ -1012,15 +1011,14 @@ pub(crate) async fn insert_child_with_agent_snapshot(
         let job_id = input.job_id.clone();
         insert_child_job_session_run(db.clone(), input).await?;
         let job = load_job(db, job_id, "Child job not found").await?;
-        return ensure_host_agent_snapshot(orch, &job, project_path, SnapshotFreshness::Frozen)
-            .await;
+        return ensure_host_agent_snapshot(orch, &job, SnapshotFreshness::Frozen).await;
     };
     ensure_execution_agent_snapshot(
         orch,
         &execution_id,
         &input.agent_config_id,
         input.model.as_deref(),
-        project_path,
+        &input.project_id,
         SnapshotFreshness::Frozen,
     )
     .await
@@ -1571,7 +1569,7 @@ mod child_agent_snapshot_tests {
         let builder = load_job(fx.db.clone(), "b".into(), "builder")
             .await
             .unwrap();
-        ensure_host_agent_snapshot(&fx.orch, &builder, None, SnapshotFreshness::Frozen)
+        ensure_host_agent_snapshot(&fx.orch, &builder, SnapshotFreshness::Frozen)
             .await
             .unwrap();
     }
@@ -1593,7 +1591,7 @@ mod child_agent_snapshot_tests {
         let thread = load_job(fx.db.clone(), "ts".into(), "thread")
             .await
             .unwrap();
-        ensure_host_agent_snapshot(&fx.orch, &thread, None, SnapshotFreshness::for_job(&thread))
+        ensure_host_agent_snapshot(&fx.orch, &thread, SnapshotFreshness::for_job(&thread))
             .await
             .unwrap()
             .expect("a thread host")
@@ -1765,7 +1763,6 @@ mod child_agent_snapshot_tests {
             &fx.orch,
             fx.db.clone(),
             child("c", "b", Some("e"), Some("i"), Some(BRANCH), "rescuer"),
-            None,
         )
         .await
         .unwrap();
@@ -1796,7 +1793,6 @@ mod child_agent_snapshot_tests {
             &fx.orch,
             fx.db.clone(),
             child("c", "ts", Some(&host), None, None, "auditor"),
-            None,
         )
         .await
         .unwrap();
@@ -1828,7 +1824,6 @@ mod child_agent_snapshot_tests {
             &fx.orch,
             fx.db.clone(),
             child("c", "b", Some("e"), Some("i"), Some(BRANCH), "ghost"),
-            None,
         )
         .await
         .expect_err("an agent with no definition has nothing to snapshot");

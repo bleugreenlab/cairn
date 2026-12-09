@@ -35,6 +35,7 @@ use cairn_common::identity::PrincipalRef;
 use serde::Serialize;
 
 use crate::config::library::{self, LibraryRoots, ProjectLayer, ProjectTrust};
+use crate::config::project_source_context::{ConfigSourceKind, ProjectSourceContext};
 use crate::config::{project_definitions, ProjectDefinition};
 use crate::db::DbState;
 use crate::storage::{LocalDb, RowExt};
@@ -75,10 +76,11 @@ pub struct DeclaredCommands {
     pub entries: Vec<String>,
 }
 
-/// Every command the checkout at `path` declares, read whole whatever its
-/// trust: this is what trusting would put in force.
-fn declared_commands(path: &Path) -> Vec<DeclaredCommands> {
-    let config = crate::config::project_settings::load_project_settings_read_only(path);
+/// Every command the project's selected source declares, read whole whatever
+/// its trust: this is what trusting would put in force.
+fn declared_commands(context: &ProjectSourceContext) -> Vec<DeclaredCommands> {
+    let config =
+        crate::config::project_settings::load_project_settings_read_only(&context.source());
     let named = |entries: Vec<(String, String)>| {
         let mut entries: Vec<String> = entries
             .into_iter()
@@ -142,7 +144,7 @@ fn declared_commands(path: &Path) -> Vec<DeclaredCommands> {
     .collect::<Vec<_>>();
     declared.push((
         crate::config::project_source::tree_rel("services"),
-        declared_services(path),
+        declared_services(&context.checkout),
     ));
     declared
         .into_iter()
@@ -324,8 +326,40 @@ fn roots_for(
     LibraryRoots::workspace(config_dir).with_project(ProjectLayer {
         key: key.to_string(),
         path: PathBuf::from(path),
+        definitions_root: crate::config::project_source::library_dir(Path::new(path)),
         trust,
     })
+}
+
+/// Workspace trust is inherent to the selected source, not a checkout grant.
+/// Check the stored selector separately so an InTree project without a local
+/// checkout retains its existing empty status instead of failing context loading.
+async fn workspace_context(
+    dbs: &DbState,
+    config_dir: &Path,
+    project_id: &str,
+) -> Result<Option<ProjectSourceContext>, String> {
+    let db = crate::projects::crud::owning_db(dbs, project_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let value = db
+        .query_opt_text(
+            "SELECT config_source FROM projects WHERE id = ?1",
+            (project_id.to_string(),),
+        )
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("project {project_id} not found"))?;
+    match ConfigSourceKind::parse(&value)? {
+        ConfigSourceKind::InTree => Ok(None),
+        ConfigSourceKind::Workspace => ProjectSourceContext::load_in(&db, config_dir, project_id)
+            .await
+            .map(Some),
+    }
+}
+
+fn workspace_trust_refusal() -> String {
+    "Workspace-held project definitions are trusted by construction. Checkout trust cannot be granted or revoked through this source; no checkout trust record was changed.".into()
 }
 
 /// The project's trust and every definition it holds, for the operator to
@@ -335,16 +369,34 @@ pub async fn status(
     config_dir: &Path,
     project_id: &str,
 ) -> Result<ProjectLibraryStatus, String> {
+    if let Some(context) = workspace_context(dbs, config_dir, project_id).await? {
+        let roots = crate::config::library_roots::roots(config_dir, Some(&context));
+        return Ok(ProjectLibraryStatus {
+            project_id: project_id.to_string(),
+            project_key: context.project_key,
+            path: Some(context.checkout.to_string_lossy().into_owned()),
+            trusted: true,
+            trusted_at_ms: None,
+            definitions: project_definitions(&roots),
+            // Its commands are in force by construction: trusting adds none.
+            configuration: Vec::new(),
+        });
+    }
     let (key, path) = project_checkout(dbs, project_id).await?;
     let record = load(&dbs.local, project_id).await?;
     let definitions = match &path {
         Some(path) => project_definitions(&roots_for(config_dir, &key, path, record.as_ref())),
         None => Vec::new(),
     };
-    let configuration = path
-        .as_deref()
-        .map(|path| declared_commands(Path::new(path)))
-        .unwrap_or_default();
+    let configuration = match &path {
+        Some(_) => {
+            let db = crate::projects::crud::owning_db(dbs, project_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            declared_commands(&ProjectSourceContext::load_in(&db, config_dir, project_id).await?)
+        }
+        None => Vec::new(),
+    };
     let trusted = match (&record, &path) {
         (Some(record), Some(path)) => same_path(&record.project_path, path),
         _ => false,
@@ -372,6 +424,12 @@ pub async fn trust(
     project_id: &str,
     operator: &PrincipalRef,
 ) -> Result<ProjectLibraryStatus, String> {
+    if workspace_context(dbs, config_dir, project_id)
+        .await?
+        .is_some()
+    {
+        return Err(workspace_trust_refusal());
+    }
     let (key, path) = project_checkout(dbs, project_id).await?;
     let path = path.ok_or_else(|| {
         format!("{key} has no checkout on this machine, so there is nothing to trust")
@@ -418,6 +476,12 @@ pub async fn revoke(
     project_id: &str,
     operator: &PrincipalRef,
 ) -> Result<ProjectLibraryStatus, String> {
+    if workspace_context(dbs, config_dir, project_id)
+        .await?
+        .is_some()
+    {
+        return Err(workspace_trust_refusal());
+    }
     if let Some(record) = load(&dbs.local, project_id).await? {
         delete_rows(&dbs.local, project_id).await?;
         crate::authorization::journal_project_library_act(

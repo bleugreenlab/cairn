@@ -1161,6 +1161,18 @@ pub(crate) async fn failed_lane_lines(
     let Ok(Some((project_id, Some(branch)))) = found else {
         return Vec::new();
     };
+    let Ok(context) = crate::config::project_source_context::ProjectSourceContext::load_in(
+        &db,
+        &orch.config_dir,
+        &project_id,
+    )
+    .await
+    else {
+        return Vec::new();
+    };
+    if context.is_workspace() {
+        return Vec::new();
+    }
     let standing = match standing_failures(orch, &db, &project_id, &branch).await {
         Ok(standing) if !standing.is_empty() => standing,
         _ => return Vec::new(),
@@ -1171,15 +1183,13 @@ pub(crate) async fn failed_lane_lines(
         .collect();
     let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let contracts = tokio::task::spawn_blocking(move || {
-        use crate::config::project_source::{resolve, ProjectConfigSource, Revision};
+        use crate::config::project_source::{resolve, Revision};
         use crate::config::tree_readers::JjStoreTree;
 
         sources
             .into_iter()
             .filter_map(|(store, commit)| {
-                let source = ProjectConfigSource::InTree {
-                    checkout: Path::new(&store),
-                };
+                let source = context.source();
                 let reader = JjStoreTree {
                     jj: &jj,
                     store: Path::new(&store),
@@ -2053,18 +2063,43 @@ impl RegenerationRunner for FleetRunner {
     }
 }
 
-async fn run_in_fleet(orch: &Orchestrator, job: &RegenerationJob) -> BatchOutcome {
-    // The rule's commands are the project's own declaration, which an
-    // untrusted project does not have in force.
-    if !crate::config::library::trust::is_trusted(&job.repository) {
-        return BatchOutcome::NotRun {
-            reason: crate::config::library::untrusted_config_reason(
-                &job.repository,
-                "Its regeneration rule",
-            ),
+/// Why the project's regeneration rule is not in force, or `None` when it is.
+///
+/// The rule's commands are the declaration of the project's selected config
+/// source: an untrusted InTree checkout has none in force, while a Workspace
+/// store's are trusted by construction whatever the checkout's trust. A source
+/// that cannot be resolved refuses rather than falling back to the checkout.
+async fn regeneration_refusal(db: &LocalDb, home: &Path, project_id: &str) -> Option<String> {
+    let config =
+        match crate::config::project_source_context::ProjectSourceContext::load_in(
+            db, home, project_id,
+        )
+        .await
+        {
+            Ok(config) => config,
+            Err(error) => {
+                return Some(format!(
+                    "its regeneration rule did not run: the project's config source is unavailable: {error}"
+                ))
+            }
         };
-    }
+    crate::config::project_settings::untrusted_checkout(&config.source()).map(|checkout| {
+        crate::config::library::untrusted_config_reason(checkout, "Its regeneration rule")
+    })
+}
+
+async fn run_in_fleet(orch: &Orchestrator, job: &RegenerationJob) -> BatchOutcome {
     let row = &job.row;
+    let refusal =
+        match crate::execution::routing::owning_db_for_project(&orch.db, &row.project_id).await {
+            Ok(db) => regeneration_refusal(&db, &orch.config_dir, &row.project_id).await,
+            Err(error) => Some(format!(
+                "its regeneration rule did not run: the project's database is unavailable: {error}"
+            )),
+        };
+    if let Some(reason) = refusal {
+        return BatchOutcome::NotRun { reason };
+    }
     let requester = batch_job_id(row.id);
     let head = row.installed_head.clone();
     let timeout_ms = u64::try_from(row.command_timeout().as_millis()).unwrap_or(u64::MAX);
@@ -2275,6 +2310,48 @@ mod tests {
         record_install(db, PROJECT, Path::new("/s"), BRANCH, &paired, "h", "b")
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_regeneration_rule_is_gated_by_the_selected_source_not_the_checkout() {
+        let db = db("regenerate-selected-source.db").await;
+        let home = tempfile::tempdir().unwrap();
+        // Nothing recorded trust for the checkout `/r`.
+        let in_tree = regeneration_refusal(&db, home.path(), PROJECT).await;
+        assert!(
+            in_tree
+                .as_deref()
+                .is_some_and(|reason| reason.contains("/r has not been trusted")),
+            "an untrusted in-tree checkout keeps its rule out of force: {in_tree:?}"
+        );
+
+        db.execute(
+            "UPDATE projects SET config_source = 'workspace' WHERE id = ?1",
+            params![PROJECT],
+        )
+        .await
+        .unwrap();
+        let storeless = regeneration_refusal(&db, home.path(), PROJECT).await;
+        assert!(
+            storeless
+                .as_deref()
+                .is_some_and(|reason| reason.contains("config source is unavailable")),
+            "a Workspace project without its store refuses: {storeless:?}"
+        );
+
+        crate::config::project_config_store::ProjectConfigStore::initialize(
+            home.path(),
+            PROJECT,
+            &cairn_common::identity::PrincipalRef::Machine {
+                device_id: "test-device".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            regeneration_refusal(&db, home.path(), PROJECT).await,
+            None,
+            "a Workspace store's rule is in force over an untrusted checkout"
+        );
     }
 
     #[tokio::test]

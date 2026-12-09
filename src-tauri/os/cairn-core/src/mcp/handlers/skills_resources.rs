@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 
 use crate::resource_support::library_listing::{links, render_collection};
 
+use crate::config::library_roots;
+use crate::config::project_source_context::ProjectSourceContext;
 use crate::config::skills::FileSkill;
 use crate::config::{skills as config_skills, ConfigResult};
 use crate::mcp::types::McpCallbackRequest;
@@ -76,6 +78,43 @@ pub async fn project_path_by_key(
         .ok_or_else(|| format!("Project '{key}' has no repository path"))
 }
 
+/// The config source of the current run's project, or `None` outside a run.
+/// A run whose project source cannot be resolved is an error, never the
+/// workspace alone.
+pub(crate) async fn current_run_source(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+) -> Result<Option<ProjectSourceContext>, String> {
+    let Ok((ctx, _)) = super::run_context::lookup_run_routed(&orch.db, request).await else {
+        return Ok(None);
+    };
+    ProjectSourceContext::load_in(&orch.db.local, &orch.config_dir, &ctx.project_id)
+        .await
+        .map(Some)
+}
+
+/// The config source of the project `project_key` names.
+pub(crate) async fn project_source_by_key(
+    orch: &Orchestrator,
+    project_key: &str,
+) -> Result<ProjectSourceContext, String> {
+    let id = super::run_context::project_id_by_key(&orch.db.local, project_key).await?;
+    ProjectSourceContext::load_in(&orch.db.local, &orch.config_dir, &id).await
+}
+
+/// The source a skill scope resolves through: the explicit project's, else
+/// the current run's.
+async fn scope_source(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    explicit_project: Option<&str>,
+) -> Result<Option<ProjectSourceContext>, String> {
+    match explicit_project {
+        Some(project) => project_source_by_key(orch, project).await.map(Some),
+        None => current_run_source(orch, request).await,
+    }
+}
+
 /// Resolve a skill for a given scope.
 ///
 /// Contextual scope (no explicit project) resolves project-first then workspace,
@@ -84,21 +123,19 @@ pub async fn project_path_by_key(
 /// lives — silently editing/deleting the shared workspace skill instead would have
 /// a blast radius across every project.
 pub fn resolve_skill_for_scope(
-    config_dir: &Path,
+    roots: &LibraryRoots,
     skill_id: &str,
     explicit_project: bool,
-    project_path: Option<&Path>,
 ) -> Result<Option<FileSkill>, String> {
-    let roots = LibraryRoots::at(config_dir, project_path);
     if !explicit_project {
-        return config_skills::get_skill(&roots, skill_id);
+        return config_skills::get_skill(roots, skill_id);
     }
     // Reject the workspace fallthrough: only the project's own definition
     // counts, and it is behind the project's trust gate.
     let Some(layer) = roots.project_origin() else {
         return Ok(None);
     };
-    match config_skills::resolve_skill_in(&roots, &layer, skill_id) {
+    match config_skills::resolve_skill_in(roots, &layer, skill_id) {
         Ok(resolved) => Ok(Some(resolved.item)),
         Err(error) if error.is_not_found() => Ok(None),
         Err(error) => Err(error.to_string()),
@@ -137,32 +174,14 @@ pub(crate) async fn resolve_skill_script_path(
         ));
     }
 
-    let project_path: Option<PathBuf> = if let Some(project) = &explicit_project {
-        let base = project_path_by_key(orch, project).await?;
-        Some(base)
-    } else {
-        match super::run_context::lookup_run(&orch.db.local, request).await {
-            Ok(ctx) => {
-                let base = super::run_context::project_path(&orch.db.local, &ctx.project_id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(PathBuf::from);
-                base
-            }
-            Err(_) => None,
-        }
-    };
-
+    let source = scope_source(orch, request, explicit_project.as_deref()).await?;
     let skill = resolve_skill_for_scope(
-        &orch.config_dir,
+        &library_roots::roots(&orch.config_dir, source.as_ref()),
         &skill_id,
         explicit_project.is_some(),
-        project_path.as_deref(),
     )?
     .ok_or_else(|| format!("Skill not found: {skill_id}"))?;
-    let policy =
-        crate::config::contextual_packages::load_contextual_packages(project_path.as_deref());
+    let policy = library_roots::contextual_packages(source.as_ref());
     if !policy.is_selected(
         crate::config::contextual_packages::ContextualPackageKind::Skill,
         &skill.id,
@@ -220,40 +239,21 @@ pub async fn read_skills_collection(
     request: &McpCallbackRequest,
     explicit_project: Option<&str>,
 ) -> Result<String, String> {
-    // Resolve project context: explicit project key + id + path, or current run.
-    let (_project_id, project_key, project_path) = if let Some(project) = explicit_project {
-        match project_path_by_key(orch, project).await {
-            Ok(base) => {
-                let id = super::run_context::project_id_by_key(&orch.db.local, project)
-                    .await
-                    .ok();
-                (id, Some(cairn_uri::canonical_project(project)), Some(base))
-            }
-            Err(e) => return Err(e),
-        }
-    } else {
-        match super::run_context::lookup_run(&orch.db.local, request).await {
-            Ok(ctx) => {
-                let base = super::run_context::project_path(&orch.db.local, &ctx.project_id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(PathBuf::from);
-                (Some(ctx.project_id), Some(ctx.project_key), base)
-            }
-            Err(_) => (None, None, None),
-        }
+    // Resolve project context: the explicit project, or the current run's.
+    let source = scope_source(orch, request, explicit_project).await?;
+    let project_key = match explicit_project {
+        Some(project) => Some(cairn_uri::canonical_project(project)),
+        None => source.as_ref().map(|source| source.project_key.clone()),
     };
 
-    let rows = match config_skills::list_skill_rows(&LibraryRoots::at(
+    let rows = match config_skills::list_skill_rows(&library_roots::roots(
         &orch.config_dir,
-        project_path.as_deref(),
+        source.as_ref(),
     )) {
         Ok(rows) => rows,
         Err(e) => return Err(format!("Error listing skills: {e}")),
     };
-    let policy =
-        crate::config::contextual_packages::load_contextual_packages(project_path.as_deref());
+    let policy = library_roots::contextual_packages(source.as_ref());
     let mut out = render_rows(
         rows,
         project_key.as_deref(),
@@ -280,35 +280,11 @@ pub async fn read_skill(
     path: &[String],
     explicit_project: Option<&str>,
 ) -> Result<String, String> {
-    let (_project_id, project_path) = if let Some(project) = explicit_project {
-        match project_path_by_key(orch, project).await {
-            Ok(base) => {
-                let id = super::run_context::project_id_by_key(&orch.db.local, project)
-                    .await
-                    .ok();
-                (id, Some(base))
-            }
-            Err(e) => return Err(e),
-        }
-    } else {
-        match super::run_context::lookup_run(&orch.db.local, request).await {
-            Ok(ctx) => {
-                let base = super::run_context::project_path(&orch.db.local, &ctx.project_id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(PathBuf::from);
-                (Some(ctx.project_id), base)
-            }
-            Err(_) => (None, None),
-        }
-    };
-
+    let source = scope_source(orch, request, explicit_project).await?;
     let skill = match resolve_skill_for_scope(
-        &orch.config_dir,
+        &library_roots::roots(&orch.config_dir, source.as_ref()),
         skill_id,
         explicit_project.is_some(),
-        project_path.as_deref(),
     ) {
         Ok(Some(skill)) => skill,
         Ok(None) => {
@@ -325,8 +301,7 @@ pub async fn read_skill(
         Err(e) => return Err(format!("Error loading skill: {e}")),
     };
 
-    let policy =
-        crate::config::contextual_packages::load_contextual_packages(project_path.as_deref());
+    let policy = library_roots::contextual_packages(source.as_ref());
     if !policy.is_selected(
         crate::config::contextual_packages::ContextualPackageKind::Skill,
         &skill.id,
@@ -557,12 +532,12 @@ mod tests {
 
     /// Render the collection directly from listed rows, bypassing run-context
     /// resolution (which needs a DB). Mirrors `read_skills_collection`'s body.
-    fn render(config_dir: &Path, project_path: Option<&Path>) -> String {
+    fn render(config_dir: &Path, source: Option<&ProjectSourceContext>) -> String {
         render_rows(
-            config_skills::list_skill_rows(&LibraryRoots::at(config_dir, project_path)).unwrap(),
+            config_skills::list_skill_rows(&library_roots::roots(config_dir, source)).unwrap(),
             Some("cairn"),
             false,
-            &crate::config::contextual_packages::load_contextual_packages(project_path),
+            &library_roots::contextual_packages(source),
         )
     }
 
@@ -576,7 +551,13 @@ mod tests {
         write_project_skill(&project_dir, "shared", "Project Version");
         crate::config::trust_for_test(&project_dir, "cairn");
 
-        let rendered = render(&config_dir, Some(&project_dir));
+        let source = ProjectSourceContext {
+            project_id: "p".into(),
+            project_key: "cairn".into(),
+            checkout: project_dir.clone(),
+            workspace: None,
+        };
+        let rendered = render(&config_dir, Some(&source));
         // Project version wins and links project-scoped.
         assert!(rendered.contains("cairn://p/cairn/skills/shared"));
         assert!(

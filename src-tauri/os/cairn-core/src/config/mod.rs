@@ -1,7 +1,9 @@
-//! File-based configuration reading.
+//! Project and workspace configuration.
 //!
-//! This module reads recipes, agents, and skills directly from files.
-//! Files are the source of truth - the database only stores runtime state (executions, jobs, etc.).
+//! The project's database row selects its configuration source. The canonical
+//! `project_source` reader resolves either live/immutable InTree content or a
+//! pinned commit in the Workspace project store. Library readers receive the
+//! selected definitions root separately from the checkout used to populate code.
 //!
 //! ## File Structure
 //!
@@ -16,7 +18,7 @@
 //!     └── my-skill.md
 //! ```
 //!
-//! Project-level configs (stored in project directory, can be version-controlled):
+//! InTree project-level configs (with the project's existing trust policy):
 //! ```text
 //! [project-dir]/.cairn/
 //! ├── recipes/
@@ -26,6 +28,11 @@
 //! └── skills/
 //!     └── project-skill.md
 //! ```
+//!
+//! Workspace-held project configs use `<cairn-home>/project-config/<stable-id>/`.
+//! Its Git root contains `config.yaml` and the definition directories directly,
+//! not another `.cairn/`. Readers use retained, commit-specific materialized views;
+//! writes publish attributed child commits without touching the code checkout.
 //!
 //! ## ID = Filename
 //!
@@ -40,13 +47,16 @@ pub mod credential_witness;
 pub mod dev_commands;
 pub mod keybinds;
 pub mod keychain_read;
+pub mod library_roots;
 pub mod machine_services;
 pub mod mcp_import;
 pub mod mcp_servers;
 pub mod mcp_setup;
 pub mod mcp_tools;
 pub mod pack;
+pub mod project_config_store;
 pub mod project_settings;
+pub mod project_source_context;
 pub mod recipes;
 pub mod responses;
 pub mod routes;
@@ -132,17 +142,16 @@ pub fn slugify(name: &str) -> String {
 /// This loads recipes from YAML files rather than the database, since files
 /// are the source of truth for recipe configuration.
 pub(crate) fn get_recipe_from_files(
-    config_dir: &std::path::Path,
-    project_path: Option<&std::path::Path>,
+    roots: &LibraryRoots,
     recipe_id: &str,
 ) -> Result<crate::models::Recipe, String> {
     log::info!(
-        "get_recipe_from_files: loading recipe_id={} from project_path={:?}",
+        "get_recipe_from_files: loading recipe_id={} from selected project layer={:?}",
         recipe_id,
-        project_path
+        roots.project
     );
 
-    let file_recipe = recipes::get_recipe(&LibraryRoots::at(config_dir, project_path), recipe_id)?
+    let file_recipe = recipes::get_recipe(roots, recipe_id)?
         .ok_or_else(|| format!("Recipe not found: {}", recipe_id))?;
 
     log::info!(
@@ -207,11 +216,9 @@ pub async fn get_recipe_as_snapshot(
     use crate::models::{AgentSnapshot, RecipeNodeType, RecipeSnapshot};
     use std::collections::HashMap;
 
-    // Get project path for file-based config lookup
-    let project_path = get_project_path(db, project_id).await?;
-
-    // Load the recipe from files
-    let recipe = get_recipe_from_files(config_dir, Some(&project_path), recipe_id)?;
+    // Pin one source snapshot for the recipe and every referenced agent.
+    let roots = library_roots::load(db, config_dir, Some(project_id)).await?;
+    let recipe = get_recipe_from_files(&roots, recipe_id)?;
 
     // Build recipe snapshot
     let recipe_snapshot = RecipeSnapshot {
@@ -242,10 +249,7 @@ pub async fn get_recipe_as_snapshot(
             continue;
         }
 
-        if let Ok(Some(file_agent)) = agents::get_agent(
-            &LibraryRoots::at(config_dir, Some(&project_path)),
-            &agent_id,
-        ) {
+        if let Ok(Some(file_agent)) = agents::get_agent(&roots, &agent_id) {
             agents.insert(agent_id.clone(), file_agent.snapshot());
         }
     }

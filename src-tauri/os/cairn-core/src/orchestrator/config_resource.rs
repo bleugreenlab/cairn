@@ -8,21 +8,69 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use cairn_config::file_memo::FileMemo;
-use cairn_config::library::{self, LibraryKind, Origin};
+use cairn_config::library::{self, LibraryKind, LibraryRoots, Origin};
 
+use cairn_common::identity::PrincipalRef;
+
+use crate::config::library_roots;
+use crate::config::project_source_context::ProjectSourceContext;
 use crate::config::ConfigResult;
 use crate::storage::{run_db_blocking, RowExt};
 
+use super::config_store_write::{ProjectWrite, StoreStaging};
 use super::Orchestrator;
 
-/// The layer a write scoped by `project_path` lands in: that project's, or
-/// the workspace's when there is none.
-pub(crate) fn scope_origin(project_path: Option<&Path>) -> Origin {
-    match project_path {
-        Some(path) => Origin::Project {
-            key: cairn_config::library::trust::project_layer(path).key,
-        },
-        None => Origin::Workspace,
+/// The layer a write into `roots` lands in: its project's, or the workspace's
+/// when it has none.
+pub(crate) fn scope_origin(roots: &LibraryRoots) -> Origin {
+    roots.project_origin().unwrap_or(Origin::Workspace)
+}
+
+/// Refuse a staged store edit whose result the loader cannot read back as
+/// the project's own `id`, before anything is committed.
+pub(crate) fn check_staged<R: ConfigResource>(
+    staging: &StoreStaging,
+    id: &str,
+) -> Result<(), String> {
+    match R::get_file(staging.roots(), id)? {
+        Some(file) if R::file_origin(&file).is_project() => Ok(()),
+        _ => Err(format!(
+            "{} `{id}` does not load from the edited project config, so it was not committed; no project config was changed.",
+            title_case(R::ENTITY_TYPE)
+        )),
+    }
+}
+
+/// The project's own `id` as the staging copy holds it, so an edit rewrites
+/// the staged file rather than the immutable view it was read from.
+fn restage<R: ConfigResource>(staging: &StoreStaging, id: &str) -> Result<R::File, String> {
+    R::get_file(staging.roots(), id)?
+        .filter(|file| R::file_origin(file).is_project())
+        .ok_or_else(|| {
+            format!(
+                "{} not found in the project's config store: {id}",
+                title_case(R::ENTITY_TYPE)
+            )
+        })
+}
+
+/// `id` as a store commit just published it, read through a freshly resolved
+/// source so what a write returns comes from the new committed view rather
+/// than the staging copy it was planned in.
+fn committed<R: ConfigResource>(
+    orch: &Orchestrator,
+    project_id: Option<&str>,
+    id: &str,
+) -> Result<R::File, String> {
+    R::get_file(&orch.library_roots(project_id)?, id)?
+        .ok_or_else(|| format!("`{id}` was committed but does not resolve"))
+}
+
+/// The workspace root a workspace-scoped write for `workspace_id` targets.
+fn workspace_root(orch: &Orchestrator, workspace_id: Option<&str>) -> Result<PathBuf, String> {
+    match workspace_id {
+        Some(ws) => orch.workspace_write_root(ws),
+        None => Ok(orch.config_dir.clone()),
     }
 }
 
@@ -78,26 +126,43 @@ impl Orchestrator {
         })
     }
 
-    /// Resolve project_id → repo path across every open database. A team
-    /// project's `projects` row lives in its team replica, not the private DB,
-    /// so this routes through `owning_db` to find whichever open database holds
-    /// the row (CAIRN-2194); a private-only read returned `Project not found`
-    /// for a team project, which emptied the recipe/agent/skill pickers.
-    pub(crate) fn project_path(&self, project_id: &str) -> Result<PathBuf, String> {
-        let dbs = self.db.clone();
-        let project_id = project_id.to_string();
-        let missing_id = project_id.clone();
-        let path = run_db_blocking(move || async move {
-            let db = crate::projects::crud::owning_db(&dbs, &project_id)
-                .await
-                .map_err(|e| e.to_string())?;
-            crate::projects::crud::repo_path(&db, &project_id)
-                .await
-                .map_err(|e| e.to_string())
-        })?;
+    /// The project's selected config source, resolved from its row.
+    pub fn project_source_context(&self, project_id: &str) -> Result<ProjectSourceContext, String> {
+        let db = &self.db.local;
+        let home = &self.config_dir;
+        run_db_blocking(|| ProjectSourceContext::load_in(db, home, project_id))
+    }
 
-        path.map(PathBuf::from)
-            .ok_or_else(|| format!("Project not found: {}", missing_id))
+    /// The library roots `project_id` resolves through (its selected source),
+    /// or the workspace alone for `None`.
+    pub fn library_roots(&self, project_id: Option<&str>) -> Result<LibraryRoots, String> {
+        library_roots::load_blocking(&self.db.local, &self.config_dir, project_id)
+    }
+
+    /// [`Self::library_roots`] from async code.
+    pub async fn library_roots_async(
+        &self,
+        project_id: Option<&str>,
+    ) -> Result<LibraryRoots, String> {
+        library_roots::load(&self.db.local, &self.config_dir, project_id).await
+    }
+
+    /// Every project's (id, roots), in project-list order. A project whose
+    /// source cannot be resolved is left out with a warning rather than
+    /// emptying every other project's listing; it never falls back to its
+    /// checkout.
+    pub fn all_project_library_roots(&self) -> Result<Vec<(String, LibraryRoots)>, String> {
+        Ok(self
+            .all_project_paths()?
+            .into_iter()
+            .filter_map(|(id, _)| match self.library_roots(Some(&id)) {
+                Ok(roots) => Some((id, roots)),
+                Err(error) => {
+                    log::warn!("Skipping project {id}'s library: {error}");
+                    None
+                }
+            })
+            .collect())
     }
 
     /// Resolve the on-disk root a workspace-scoped config WRITE targets.
@@ -189,36 +254,24 @@ pub(crate) trait ConfigResource {
     const GET_SEARCHES_ALL_PROJECTS: bool = true;
     const UPDATE_SEARCHES_ALL_PROJECTS: bool = true;
 
-    fn list_files(
-        config_dir: &Path,
-        project_path: Option<&Path>,
-    ) -> Result<Vec<ConfigResult<Self::File>>, String>;
+    fn list_files(roots: &LibraryRoots) -> Result<Vec<ConfigResult<Self::File>>, String>;
     /// Files outside the library layers that `list_files` also reads, so a
     /// cached listing goes stale when one of them changes.
     fn extra_list_inputs(_config_dir: &Path) -> Vec<PathBuf> {
         Vec::new()
     }
-    fn get_file(
-        config_dir: &Path,
-        id: &str,
-        project_path: Option<&Path>,
-    ) -> Result<Option<Self::File>, String>;
+    fn get_file(roots: &LibraryRoots, id: &str) -> Result<Option<Self::File>, String>;
     /// Write `file` into `layer`, or the layer its origin names when `layer`
     /// is `None` (a pack's own item then accepts only what that kind allows
     /// without a layer, such as an agent's pins). A pack item saved with a
     /// layer becomes a definition in that layer, in front of the pack's.
     fn save_file(
-        config_dir: &Path,
+        roots: &LibraryRoots,
         file: &Self::File,
-        project_path: Option<&Path>,
         layer: Option<&Origin>,
     ) -> Result<PathBuf, String>;
     /// Delete what `id` resolves to; returns the path that changed.
-    fn delete_file(
-        config_dir: &Path,
-        id: &str,
-        project_path: Option<&Path>,
-    ) -> Result<Option<PathBuf>, String>;
+    fn delete_file(roots: &LibraryRoots, id: &str) -> Result<Option<PathBuf>, String>;
     fn file_origin(file: &Self::File) -> Origin;
 
     /// Refuse a file the workspace could not run, before it is written.
@@ -268,7 +321,9 @@ pub(crate) trait ConfigResource {
     ) -> Self::File;
     fn cleanup_after_scope_change(existing: &Self::File, dest_path: &Path);
 
-    fn target_exists(scope_root: &Path, id: &str, is_project_scoped: bool) -> bool;
+    /// Whether `id` is already defined in the layer whose kind directories
+    /// sit directly under `layer_root`.
+    fn target_exists(layer_root: &Path, id: &str) -> bool;
     fn build_scoped_copy(
         source: &Self::File,
         id: &str,
@@ -397,7 +452,7 @@ fn list_configs_with_invalid<R: ConfigResource>(
     let now = now_timestamp();
 
     if workspace_id.is_none() && project_id.is_none() {
-        for result in R::list_files(&orch.config_dir, None)? {
+        for result in R::list_files(&LibraryRoots::workspace(&orch.config_dir))? {
             match result {
                 ConfigResult::Ok(file) => {
                     if !R::file_is_project_scoped(&file) {
@@ -415,8 +470,8 @@ fn list_configs_with_invalid<R: ConfigResource>(
             }
         }
 
-        for (pid, project_path) in orch.all_project_paths()? {
-            for result in R::list_files(&orch.config_dir, Some(&project_path))? {
+        for (pid, roots) in orch.all_project_library_roots()? {
+            for result in R::list_files(&roots)? {
                 match result {
                     ConfigResult::Ok(file) => {
                         if R::file_is_project_scoped(&file) {
@@ -427,7 +482,7 @@ fn list_configs_with_invalid<R: ConfigResource>(
                         // `list_files` returns the project dir AND the workspace
                         // dir, so only record errors actually under this project
                         // to avoid re-recording workspace files once per project.
-                        if path.starts_with(&project_path) {
+                        if in_project_layer(&roots, &path) {
                             record_invalid::<R>(&path, error, Some(pid.clone()), &mut invalid);
                         }
                     }
@@ -435,19 +490,17 @@ fn list_configs_with_invalid<R: ConfigResource>(
             }
         }
     } else {
-        let project_path: Option<PathBuf> =
-            project_id.map(|pid| orch.project_path(pid)).transpose()?;
         // Resolve the workspace list base with the same fail-closed semantics as
         // the write path: a team-workspace `workspace_id` lists from that team's
         // machine-local clone, not the personal `~/.cairn`, so team-authored
         // configs surface under the Team Workspace scope and personal configs are
         // never mislabeled as team-scoped. `"default"` and the project-only
         // filter keep `config_dir` (workspace_write_root("default") == config_dir).
-        let list_root = match (workspace_id, project_id) {
-            (Some(ws), None) => orch.workspace_write_root(ws)?,
-            _ => orch.config_dir.clone(),
+        let roots = match (workspace_id, project_id) {
+            (Some(ws), None) => LibraryRoots::workspace(orch.workspace_write_root(ws)?),
+            _ => orch.library_roots(project_id)?,
         };
-        for result in R::list_files(&list_root, project_path.as_deref())? {
+        for result in R::list_files(&roots)? {
             match result {
                 ConfigResult::Ok(file) => {
                     let include = match (workspace_id, project_id) {
@@ -468,10 +521,7 @@ fn list_configs_with_invalid<R: ConfigResource>(
                 ConfigResult::Err { path, error } => {
                     // Mirror the Ok scope filter: a file under the project dir is
                     // project-scoped, otherwise it is the workspace copy.
-                    let is_project_err = project_path
-                        .as_deref()
-                        .map(|pp| path.starts_with(pp))
-                        .unwrap_or(false);
+                    let is_project_err = in_project_layer(&roots, &path);
                     let include = match (workspace_id, project_id) {
                         (Some(_), None) => !is_project_err,
                         (None, Some(_)) => is_project_err,
@@ -493,20 +543,28 @@ fn list_configs_with_invalid<R: ConfigResource>(
     Ok((all_configs, invalid))
 }
 
+/// Whether `path`, a file a listing of `roots` read, is in its project layer.
+fn in_project_layer(roots: &LibraryRoots, path: &Path) -> bool {
+    roots
+        .project
+        .as_ref()
+        .is_some_and(|project| path.starts_with(&project.definitions_root))
+}
+
 pub(crate) fn get_config<R: ConfigResource>(
     orch: &Orchestrator,
     id: &str,
     project_id: Option<&str>,
 ) -> Result<Option<R::Config>, String> {
     let now = now_timestamp();
+    let workspace = LibraryRoots::workspace(&orch.config_dir);
     if let Some(pid) = project_id {
-        let project_path = orch.project_path(pid)?;
-        if let Some(f) = R::get_file(&orch.config_dir, id, Some(&project_path))? {
+        if let Some(f) = R::get_file(&orch.library_roots(Some(pid))?, id)? {
             if R::file_is_project_scoped(&f) {
                 return Ok(Some(R::to_config(f, None, Some(pid.to_string()), now)));
             }
         }
-        if let Some(f) = R::get_file(&orch.config_dir, id, None)? {
+        if let Some(f) = R::get_file(&workspace, id)? {
             if !R::file_is_project_scoped(&f) {
                 return Ok(Some(R::to_config(
                     f,
@@ -519,7 +577,7 @@ pub(crate) fn get_config<R: ConfigResource>(
         return Ok(None);
     }
 
-    if let Some(file) = R::get_file(&orch.config_dir, id, None)? {
+    if let Some(file) = R::get_file(&workspace, id)? {
         if !R::file_is_project_scoped(&file) {
             return Ok(Some(R::to_config(
                 file,
@@ -531,8 +589,8 @@ pub(crate) fn get_config<R: ConfigResource>(
     }
 
     if R::GET_SEARCHES_ALL_PROJECTS {
-        for (pid, project_path) in orch.all_project_paths()? {
-            if let Some(file) = R::get_file(&orch.config_dir, id, Some(&project_path))? {
+        for (pid, roots) in orch.all_project_library_roots()? {
+            if let Some(file) = R::get_file(&roots, id)? {
                 if R::file_is_project_scoped(&file) {
                     return Ok(Some(R::to_config(file, None, Some(pid), now)));
                 }
@@ -546,47 +604,58 @@ pub(crate) fn get_config<R: ConfigResource>(
 pub(crate) fn create_config<R: ConfigResource>(
     orch: &Orchestrator,
     input: R::CreateInput,
+    principal: Option<&PrincipalRef>,
 ) -> Result<R::Config, String> {
     let (workspace_id, project_id) = R::create_input_scopes(&input);
     if workspace_id.is_none() == project_id.is_none() {
         return Err("Exactly one of workspace_id or project_id must be set".to_string());
     }
 
-    let project_path: Option<PathBuf> = project_id
-        .as_deref()
-        .map(|pid| orch.project_path(pid))
-        .transpose()?;
-    let is_project_scoped = project_path.is_some();
     // The workspace root a workspace-scoped create writes into: personal
     // `~/.cairn` for `"default"`, or a team's machine-local clone for a
     // team-workspace id (fail-closed). Project-scoped creates keep `config_dir`
-    // as the base — `project_path` drives their on-disk location — so the
+    // as the base — the project's roots drive their on-disk location — so the
     // resolved root only diverges for a team-workspace author.
-    let write_root: PathBuf = match &workspace_id {
-        Some(ws) => orch.workspace_write_root(ws)?,
-        None => orch.config_dir.clone(),
-    };
+    let write_root = workspace_root(orch, workspace_id.as_deref())?;
+    let project = project_id
+        .as_deref()
+        .map(|pid| orch.project_write(pid, principal))
+        .transpose()?;
+    let workspace_roots = LibraryRoots::workspace(&write_root);
+    let roots = project
+        .as_ref()
+        .map_or(&workspace_roots, ProjectWrite::roots);
     let id = R::create_id(&input);
     let now = now_timestamp();
-    let origin = if is_project_scoped {
-        scope_origin(project_path.as_deref())
-    } else {
-        Origin::Workspace
-    };
+    let origin = scope_origin(roots);
     let file = R::build_create_file(input, id.clone(), origin, now);
     R::check_before_save(orch, &file, project_id.as_deref())?;
 
-    crate::config::ensure_project_config_write_allowed(project_path.as_deref())?;
-    let dest_path = R::save_file(&write_root, &file, project_path.as_deref(), None)?;
-    // Offer the resolved write root as the push target; commit_and_maybe_push
-    // only pushes when that repo actually received one of these commits AND has a
-    // remote, so a project-scoped create and a personal-workspace create stay
-    // commit-only while a team-workspace create pushes the shared config repo.
-    crate::config::commit_and_maybe_push(
-        &R::stage_paths(&write_root, &dest_path),
-        &config_commit_message::<R>("create", &id),
-        Some(write_root.as_path()),
-    );
+    crate::config::ensure_project_config_write_allowed(
+        project.as_ref().and_then(ProjectWrite::reviewed_checkout),
+    )?;
+    let dest_path = R::save_file(roots, &file, None)?;
+    let message = config_commit_message::<R>("create", &id);
+    let file = match project {
+        Some(ProjectWrite::Store(staging)) => {
+            check_staged::<R>(&staging, &id)?;
+            staging.commit(orch, &message)?;
+            committed::<R>(orch, project_id.as_deref(), &id)?
+        }
+        // Offer the resolved write root as the push target; commit_and_maybe_push
+        // only pushes when that repo actually received one of these commits AND
+        // has a remote, so a project-scoped create and a personal-workspace
+        // create stay commit-only while a team-workspace create pushes the
+        // shared config repo.
+        _ => {
+            crate::config::commit_and_maybe_push(
+                &R::stage_paths(&write_root, &dest_path),
+                &message,
+                Some(write_root.as_path()),
+            );
+            file
+        }
+    };
 
     emit_config_change::<R>(orch, "created", &id);
     emit_db_change::<R>(orch, "insert");
@@ -601,8 +670,10 @@ pub(crate) fn update_config<R: ConfigResource>(
     target_project_id: Option<&str>,
     workspace_id: Option<&str>,
     target_layer: Option<&str>,
+    principal: Option<&PrincipalRef>,
 ) -> Result<R::Config, String> {
-    let existing = find_for_update::<R>(orch, id, target_project_id, workspace_id)?;
+    let (existing, existing_project) =
+        find_for_update::<R>(orch, id, target_project_id, workspace_id)?;
     if let Some(layer) = target_layer {
         return save_pack_item_in_layer::<R>(
             orch,
@@ -612,66 +683,189 @@ pub(crate) fn update_config<R: ConfigResource>(
             target_project_id,
             workspace_id,
             layer,
+            principal,
         );
     }
     let (new_is_project_scoped, new_project_id) =
         R::update_scope(&existing, &input, target_project_id);
     let scope_changing = new_is_project_scoped != R::file_is_project_scoped(&existing);
 
-    let new_project_path: Option<PathBuf> = if new_is_project_scoped {
-        if let Some(pid) = new_project_id.as_deref().or(target_project_id) {
-            Some(orch.project_path(pid)?)
-        } else if scope_changing {
-            return Err("Project ID required when changing to project scope".to_string());
-        } else {
-            None
+    let target_pid: Option<String> = if new_is_project_scoped {
+        match new_project_id.as_deref().or(target_project_id) {
+            Some(pid) => Some(pid.to_string()),
+            None if scope_changing => {
+                return Err("Project ID required when changing to project scope".to_string())
+            }
+            None => None,
         }
     } else {
         None
     };
+    let project = target_pid
+        .as_deref()
+        .map(|pid| orch.project_write(pid, principal))
+        .transpose()?;
+
+    // A project definition held in a config store is edited in a staged copy:
+    // the target's own staging when it stays in that project, else a staging
+    // of the store it is leaving, committed alongside.
+    let existing_is_project = R::file_origin(&existing).is_project();
+    let mut source: Option<StoreStaging> = None;
+    let existing = match (existing_is_project, existing_project.as_deref(), &project) {
+        (true, Some(pid), Some(ProjectWrite::Store(staging)))
+            if target_pid.as_deref() == Some(pid) =>
+        {
+            restage::<R>(staging, id)?
+        }
+        (true, Some(pid), _) if target_pid.as_deref() != Some(pid) => {
+            match orch.project_write(pid, principal)? {
+                ProjectWrite::Store(staging) => {
+                    let staged = restage::<R>(&staging, id)?;
+                    source = Some(staging);
+                    staged
+                }
+                ProjectWrite::InTree(_) => existing,
+            }
+        }
+        _ => existing,
+    };
 
     // The workspace root a workspace-scoped update writes into. Project-scoped
-    // updates keep `config_dir` as the base (`new_project_path` drives their
+    // updates keep `config_dir` as the base (the project's roots drive their
     // location); a team-workspace update resolves the team clone, fail-closed.
     let write_base: PathBuf = if new_is_project_scoped {
         orch.config_dir.clone()
     } else {
-        match workspace_id {
-            Some(ws) => orch.workspace_write_root(ws)?,
-            None => orch.config_dir.clone(),
-        }
+        workspace_root(orch, workspace_id)?
     };
+    let workspace_roots = LibraryRoots::workspace(&write_base);
+    let roots = project
+        .as_ref()
+        .map_or(&workspace_roots, ProjectWrite::roots);
+
+    // Moves that cannot be made atomic are refused before any effect: a
+    // definition held in one project's store cannot move into a project
+    // (two stores, or a store and a checkout, commit separately), and a move
+    // out of a store never replaces a workspace definition, so the only
+    // rollback a refused store commit needs is removing the copy made here.
+    let moves_source = scope_changing && R::file_origin(&existing).pack_id().is_none();
+    if source.is_some() && project.is_some() {
+        return Err(format!(
+            "{} `{id}` is held in another project's config store; moving a definition between projects is not supported. Nothing was changed.",
+            title_case(R::ENTITY_TYPE)
+        ));
+    }
+    if source.is_some() && moves_source && R::target_exists(&write_base, id) {
+        return Err(format!(
+            "{} `{id}` already exists in the workspace; moving the project's definition there would replace it. Nothing was changed.",
+            title_case(R::ENTITY_TYPE)
+        ));
+    }
 
     let now = now_timestamp();
     let new_origin = if scope_changing {
-        scope_origin(new_project_path.as_deref())
+        scope_origin(roots)
     } else {
         R::file_origin(&existing)
     };
-    crate::config::ensure_project_config_write_allowed(new_project_path.as_deref())?;
-    if R::file_origin(&existing).is_project() {
+    crate::config::ensure_project_config_write_allowed(
+        project.as_ref().and_then(ProjectWrite::reviewed_checkout),
+    )?;
+    if existing_is_project {
+        library_roots::refuse_store_view_path(&orch.config_dir, &R::primary_path(&existing))?;
         crate::config::ensure_project_config_write_allowed(R::primary_path(&existing).parent())?;
     }
-    let file = R::build_update_file(&existing, input, id, new_origin, scope_changing, now);
+    let mut file = R::build_update_file(&existing, input, id, new_origin, scope_changing, now);
     R::check_before_save(orch, &file, new_project_id.as_deref())?;
-    let dest_path = R::save_file(&write_base, &file, new_project_path.as_deref(), None)?;
+    let dest_path = R::save_file(roots, &file, None)?;
 
-    let mut commit_targets = R::stage_paths(&write_base, &dest_path);
-    if scope_changing && R::file_origin(&existing).pack_id().is_none() {
-        R::cleanup_after_scope_change(&existing, &dest_path);
-        // The old-scope file was just removed; stage that path too so its
-        // deletion commits in whichever repo (workspace or project) held it.
-        commit_targets.extend(R::stage_paths(&write_base, &R::primary_path(&existing)));
+    let message = config_commit_message::<R>("update", id);
+    match (project, source) {
+        (Some(ProjectWrite::Store(target)), _) => {
+            // Into a store: the package travels with the staged copy, and the
+            // workspace original is removed only after the store commit, so a
+            // refused commit loses nothing.
+            if moves_source {
+                R::post_save_copy(&existing, &dest_path)?;
+            }
+            check_staged::<R>(&target, id)?;
+            target.commit(orch, &message)?;
+            file = committed::<R>(orch, target_pid.as_deref(), id)?;
+            if moves_source {
+                let source_root = workspace_root(orch, workspace_id)?;
+                match R::delete_file(&LibraryRoots::workspace(&source_root), id) {
+                    Ok(Some(changed)) => crate::config::commit_and_maybe_push(
+                        &R::stage_paths(&source_root, &changed),
+                        &message,
+                        Some(source_root.as_path()),
+                    ),
+                    Ok(None) => {}
+                    Err(error) => {
+                        return Err(format!(
+                            "{} `{id}` was committed to the project's config store, but its workspace original could not be removed ({error}); both copies now exist, so remove the workspace one by hand.",
+                            title_case(R::ENTITY_TYPE)
+                        ))
+                    }
+                }
+            }
+        }
+        (_, Some(source)) => {
+            // An edit of a store definition found without its project, or a
+            // move out of a store into the workspace. A move copies the
+            // package fallibly into the workspace copy (checked absent above),
+            // confirms that copy loads, and only then deletes the staged
+            // original; any failure before the store commit takes the
+            // workspace copy back and leaves the store unchanged.
+            let prepared = if moves_source {
+                (|| {
+                    R::post_save_copy(&existing, &dest_path)?;
+                    match R::get_file(&workspace_roots, id)? {
+                        Some(copy) if matches!(R::file_origin(&copy), Origin::Workspace) => {}
+                        _ => return Err(format!("the workspace copy of `{id}` does not load")),
+                    }
+                    R::delete_file(source.roots(), id)?;
+                    Ok(())
+                })()
+            } else {
+                Ok(())
+            };
+            if let Err(error) = prepared.and_then(|()| source.commit(orch, &message).map(drop)) {
+                if moves_source {
+                    if let Err(undo) = R::delete_file(&workspace_roots, id) {
+                        return Err(format!(
+                            "{error}. The new workspace copy of `{id}` could not be taken back ({undo}) and remains beside the unchanged project definition."
+                        ));
+                    }
+                }
+                return Err(error);
+            }
+            if moves_source {
+                crate::config::commit_and_maybe_push(
+                    &R::stage_paths(&write_base, &dest_path),
+                    &message,
+                    Some(write_base.as_path()),
+                );
+            }
+        }
+        (_, None) => {
+            let mut commit_targets = R::stage_paths(&write_base, &dest_path);
+            if moves_source {
+                R::cleanup_after_scope_change(&existing, &dest_path);
+                // The old-scope file was just removed; stage that path too so its
+                // deletion commits in whichever repo (workspace or project) held it.
+                commit_targets.extend(R::stage_paths(&write_base, &R::primary_path(&existing)));
+            }
+            // Offer the resolved write root as the push target: a team-workspace
+            // update pushes the shared config repo, while personal-workspace and
+            // project updates stay commit-only. commit_and_maybe_push pushes only
+            // if that repo actually committed AND has a remote.
+            crate::config::commit_and_maybe_push(
+                &commit_targets,
+                &message,
+                Some(write_base.as_path()),
+            );
+        }
     }
-    // Offer the resolved write root as the push target: a team-workspace update
-    // pushes the shared config repo, while personal-workspace and project updates
-    // stay commit-only. commit_and_maybe_push pushes only if that repo actually
-    // committed AND has a remote.
-    crate::config::commit_and_maybe_push(
-        &commit_targets,
-        &config_commit_message::<R>("update", id),
-        Some(write_base.as_path()),
-    );
 
     emit_config_change::<R>(orch, "modified", id);
     emit_db_change::<R>(orch, "update");
@@ -688,6 +882,7 @@ pub(crate) fn update_config<R: ConfigResource>(
 /// (`workspace` or `project`), in front of the pack's, which is left as the
 /// pack shipped it. The editor asks which layer when a save would change more
 /// than a pin.
+#[allow(clippy::too_many_arguments)]
 fn save_pack_item_in_layer<R: ConfigResource>(
     orch: &Orchestrator,
     id: &str,
@@ -696,6 +891,7 @@ fn save_pack_item_in_layer<R: ConfigResource>(
     target_project_id: Option<&str>,
     workspace_id: Option<&str>,
     layer: &str,
+    principal: Option<&PrincipalRef>,
 ) -> Result<R::Config, String> {
     let existing_origin = R::file_origin(&existing);
     if existing_origin.pack_id().is_none() {
@@ -704,13 +900,15 @@ fn save_pack_item_in_layer<R: ConfigResource>(
             existing_origin.label()
         ));
     }
-    let (origin, project_path, project_id) = match layer {
-        "workspace" => (Origin::Workspace, None, None),
+    let (project, project_id) = match layer {
+        "workspace" => (None, None),
         "project" => {
             let pid =
                 target_project_id.ok_or("Saving as this project's definition needs the project")?;
-            let path = orch.project_path(pid)?;
-            (scope_origin(Some(&path)), Some(path), Some(pid.to_string()))
+            (
+                Some(orch.project_write(pid, principal)?),
+                Some(pid.to_string()),
+            )
         }
         other => {
             return Err(format!(
@@ -718,23 +916,37 @@ fn save_pack_item_in_layer<R: ConfigResource>(
             ))
         }
     };
-    let write_base = match (&origin, workspace_id) {
-        (Origin::Workspace, Some(ws)) => orch.workspace_write_root(ws)?,
-        _ => orch.config_dir.clone(),
+    let write_base = match project {
+        None => workspace_root(orch, workspace_id)?,
+        Some(_) => orch.config_dir.clone(),
     };
+    let workspace_roots = LibraryRoots::workspace(&write_base);
+    let roots = project
+        .as_ref()
+        .map_or(&workspace_roots, ProjectWrite::roots);
+    let origin = scope_origin(roots);
     let now = now_timestamp();
     let file = R::build_update_file(&existing, input, id, existing_origin, false, now);
     R::check_before_save(orch, &file, project_id.as_deref())?;
-    crate::config::ensure_project_config_write_allowed(project_path.as_deref())?;
-    let dest_path = R::save_file(&write_base, &file, project_path.as_deref(), Some(&origin))?;
-    crate::config::commit_and_maybe_push(
-        &R::stage_paths(&write_base, &dest_path),
-        &config_commit_message::<R>("update", id),
-        Some(write_base.as_path()),
-    );
+    crate::config::ensure_project_config_write_allowed(
+        project.as_ref().and_then(ProjectWrite::reviewed_checkout),
+    )?;
+    let dest_path = R::save_file(roots, &file, Some(&origin))?;
+    let message = config_commit_message::<R>("update", id);
+    match project {
+        Some(ProjectWrite::Store(staging)) => {
+            check_staged::<R>(&staging, id)?;
+            staging.commit(orch, &message)?;
+        }
+        _ => crate::config::commit_and_maybe_push(
+            &R::stage_paths(&write_base, &dest_path),
+            &message,
+            Some(write_base.as_path()),
+        ),
+    }
     emit_config_change::<R>(orch, "modified", id);
     emit_db_change::<R>(orch, "update");
-    let saved = R::get_file(&orch.config_dir, id, project_path.as_deref())?
+    let saved = R::get_file(&orch.library_roots(project_id.as_deref())?, id)?
         .ok_or_else(|| format!("`{id}` was saved but does not resolve"))?;
     let workspace = project_id
         .is_none()
@@ -747,36 +959,44 @@ pub(crate) fn delete_config<R: ConfigResource>(
     id: &str,
     project_id: Option<&str>,
     workspace_id: Option<&str>,
+    principal: Option<&PrincipalRef>,
 ) -> Result<(), String> {
-    let project_path: Option<PathBuf> = project_id.map(|pid| orch.project_path(pid)).transpose()?;
-
     // Capture the on-disk path before deleting so we can stage exactly it. A
-    // project-scoped delete reads/writes under `config_dir` + `project_path`; a
-    // workspace-scoped delete targets the resolved workspace root (personal
-    // `~/.cairn` or a team clone), which is also its commit/push root.
-    let (delete_root, delete_project) = match &project_path {
-        Some(pp) => (orch.config_dir.clone(), Some(pp.as_path())),
-        None => {
-            let ws_root = match workspace_id {
-                Some(ws) => orch.workspace_write_root(ws)?,
-                None => orch.config_dir.clone(),
-            };
-            (ws_root, None)
-        }
+    // project-scoped delete reads/writes under `config_dir` + the project's
+    // roots; a workspace-scoped delete targets the resolved workspace root
+    // (personal `~/.cairn` or a team clone), which is also its commit/push root.
+    let (delete_root, project) = match project_id {
+        Some(pid) => (
+            orch.config_dir.clone(),
+            Some(orch.project_write(pid, principal)?),
+        ),
+        None => (workspace_root(orch, workspace_id)?, None),
     };
-    if let Some(existing) = R::get_file(&delete_root, id, delete_project)? {
-        if R::file_origin(&existing).is_project() {
+    let workspace_roots = LibraryRoots::workspace(&delete_root);
+    let roots = project
+        .as_ref()
+        .map_or(&workspace_roots, ProjectWrite::roots);
+    let existing_is_project = match R::get_file(roots, id)? {
+        Some(existing) if R::file_origin(&existing).is_project() => {
             crate::config::ensure_project_config_write_allowed(
                 R::primary_path(&existing).parent(),
             )?;
+            true
         }
-    }
-    if let Some(changed) = R::delete_file(&delete_root, id, delete_project)? {
-        crate::config::commit_and_maybe_push(
-            &R::stage_paths(&delete_root, &changed),
-            &config_commit_message::<R>("delete", id),
-            Some(delete_root.as_path()),
-        );
+        _ => false,
+    };
+    if let Some(changed) = R::delete_file(roots, id)? {
+        let message = config_commit_message::<R>("delete", id);
+        match project {
+            Some(ProjectWrite::Store(staging)) if existing_is_project => {
+                staging.commit(orch, &message)?;
+            }
+            _ => crate::config::commit_and_maybe_push(
+                &R::stage_paths(&delete_root, &changed),
+                &message,
+                Some(delete_root.as_path()),
+            ),
+        }
     }
 
     emit_config_change::<R>(orch, "removed", id);
@@ -795,7 +1015,7 @@ pub(crate) fn delete_config<R: ConfigResource>(
 pub(crate) fn migrate_contextual_disables_blocking(
     orch: &Orchestrator,
     project_id: &str,
-    project_path: &Path,
+    source: &ProjectSourceContext,
 ) -> Result<usize, String> {
     let cache = &orch.context_lists;
     if cache.migrated_lock().contains(project_id) {
@@ -803,20 +1023,20 @@ pub(crate) fn migrate_contextual_disables_blocking(
     }
     #[cfg(test)]
     cache.migrations.fetch_add(1, Ordering::Relaxed);
-    let db = orch.db.local.clone();
-    let id = project_id.to_string();
-    let path = project_path.to_path_buf();
-    let moved = run_db_blocking(move || async move {
-        crate::config_disables::migrate_contextual_disables(&db, &id, &path).await
+    let db = &orch.db.local;
+    let moved = run_db_blocking(|| {
+        crate::config_disables::migrate_contextual_disables(db, project_id, source)
     })?;
     cache.migrated_lock().insert(project_id.to_string());
     Ok(moved)
 }
 
-/// What a context listing is kept under: the resource kind, the project, and
-/// the project's trust and layer key as the resolver sees them. Trust lives in
-/// memory rather than in a file, so it is part of the key instead of a stamp.
-type ContextListKey = (&'static str, String, bool, String);
+/// What a context listing is kept under: the resource kind, the project, the
+/// project's trust and layer key as the resolver sees them, and its definitions
+/// root. Trust lives in memory rather than in a file, so it is part of the key
+/// instead of a stamp; a store-backed project's root names the commit its view
+/// was published for, so a store commit is a new key.
+type ContextListKey = (&'static str, String, bool, String, PathBuf);
 
 /// A context listing that misses the cache and takes at least this long is
 /// logged at Info with its phases; a faster one at Debug.
@@ -828,55 +1048,65 @@ const SLOW_CONTEXT_LIST: Duration = Duration::from_millis(250);
 /// and parses every definition, which the pickers and trigger evaluation asked
 /// for many times a minute. Each answer is kept until a stat of one of the
 /// paths it was read from changes ([`library::list_inputs`], the resource's
-/// [`ConfigResource::extra_list_inputs`], the project's `.cairn/config.yaml`
-/// and the pack install records the contextual policy reads), or the
-/// project's trust changes. So every way a definition moves invalidates it by
-/// construction: a save through Cairn, a pin, a pack install, a trust grant,
-/// a hand edit, or a `git` merge into the checkout. A file modified within
+/// [`ConfigResource::extra_list_inputs`], an in-tree project's
+/// `.cairn/config.yaml` and the pack install records the contextual policy
+/// reads), or the project's trust or definitions root changes. So every way a
+/// definition moves invalidates it by construction: a save through Cairn, a
+/// pin, a pack install, a trust grant, a hand edit, a `git` merge into the
+/// checkout, or a commit to the project's config store. A file modified within
 /// [`cairn_config::file_memo::STAMP_SETTLE`] is read afresh until it settles.
 ///
-/// The project's checkout path is a database fact rather than a file. It is
-/// kept here too and forgotten whenever a `projects` row changes, which the
-/// post-commit `db-change` decorator
-/// (`generation_cache::ProjectionInvalidatingEmitter`) reports.
+/// An in-tree project's source (its checkout) is a database fact rather than a
+/// file. It is kept here too and forgotten whenever a `projects` row changes,
+/// which the post-commit `db-change` decorator
+/// (`generation_cache::ProjectionInvalidatingEmitter`) reports. A store-backed
+/// source pins the store's current commit, which moves without a row change,
+/// so it is resolved afresh on every listing and never kept.
 #[derive(Default)]
 pub(crate) struct ContextListCache {
-    project_paths: Mutex<HashMap<String, PathBuf>>,
+    sources: Mutex<HashMap<String, ProjectSourceContext>>,
     /// Advanced on every forget, so a lookup that raced one is not kept.
-    project_paths_generation: AtomicU64,
+    sources_generation: AtomicU64,
     /// Projects whose legacy contextual disables this process has migrated.
     migrated: Mutex<HashSet<String>>,
     lists: FileMemo<ContextListKey, Arc<dyn Any + Send + Sync>>,
     #[cfg(test)]
-    path_lookups: AtomicU64,
+    source_lookups: AtomicU64,
     #[cfg(test)]
     migrations: AtomicU64,
 }
 
 impl ContextListCache {
-    /// A `projects` row changed: a checkout may have moved, or a project gone.
-    pub(crate) fn forget_project_paths(&self) {
-        let mut paths = lock(&self.project_paths);
-        self.project_paths_generation.fetch_add(1, Ordering::AcqRel);
-        paths.clear();
+    /// A `projects` row changed: a checkout or source may have moved, or a
+    /// project gone.
+    pub(crate) fn forget_project_sources(&self) {
+        let mut sources = lock(&self.sources);
+        self.sources_generation.fetch_add(1, Ordering::AcqRel);
+        sources.clear();
     }
 
-    fn project_path(&self, orch: &Orchestrator, project_id: &str) -> Result<PathBuf, String> {
+    fn source(
+        &self,
+        orch: &Orchestrator,
+        project_id: &str,
+    ) -> Result<ProjectSourceContext, String> {
         let generation = {
-            let paths = lock(&self.project_paths);
-            if let Some(path) = paths.get(project_id) {
-                return Ok(path.clone());
+            let sources = lock(&self.sources);
+            if let Some(source) = sources.get(project_id) {
+                return Ok(source.clone());
             }
-            self.project_paths_generation.load(Ordering::Acquire)
+            self.sources_generation.load(Ordering::Acquire)
         };
         #[cfg(test)]
-        self.path_lookups.fetch_add(1, Ordering::Relaxed);
-        let path = orch.project_path(project_id)?;
-        let mut paths = lock(&self.project_paths);
-        if self.project_paths_generation.load(Ordering::Acquire) == generation {
-            paths.insert(project_id.to_string(), path.clone());
+        self.source_lookups.fetch_add(1, Ordering::Relaxed);
+        let source = orch.project_source_context(project_id)?;
+        if !source.is_workspace() {
+            let mut sources = lock(&self.sources);
+            if self.sources_generation.load(Ordering::Acquire) == generation {
+                sources.insert(project_id.to_string(), source.clone());
+            }
         }
-        Ok(path)
+        Ok(source)
     }
 
     fn migrated_lock(&self) -> MutexGuard<'_, HashSet<String>> {
@@ -902,16 +1132,21 @@ where
 {
     let started = Instant::now();
     let cache = &orch.context_lists;
-    let project_path = cache.project_path(orch, project_id)?;
-    migrate_contextual_disables_blocking(orch, project_id, &project_path)?;
+    let source = cache.source(orch, project_id)?;
+    migrate_contextual_disables_blocking(orch, project_id, &source)?;
+    let roots = library_roots::roots(&orch.config_dir, Some(&source));
     let resolved = started.elapsed();
 
-    let layer = library::trust::project_layer(&project_path);
-    let mut inputs = library::list_inputs(&orch.config_dir, Some(&project_path), R::LIBRARY_KIND);
+    let layer = library_roots::project_layer(&source);
+    let mut inputs = library::list_inputs(&roots, R::LIBRARY_KIND);
     inputs.extend(R::extra_list_inputs(&orch.config_dir));
-    inputs.push(crate::config::project_source::live_config_path(
-        &project_path,
-    ));
+    // A store-backed project's config.yaml is inside its committed view, whose
+    // root is part of the key.
+    if !source.is_workspace() {
+        inputs.push(crate::config::project_source::live_config_path(
+            &source.checkout,
+        ));
+    }
     // The contextual policy names packs by the locks under the personal home
     // (`load_contextual_packages`), which is `config_dir` outside tests.
     inputs.extend(library::pack_install_inputs(
@@ -924,9 +1159,10 @@ where
         project_id.to_string(),
         layer.trust.is_trusted(),
         layer.key,
+        layer.definitions_root,
     );
     let listed = cache.lists.get(key, &inputs, || {
-        let configs = compute_context_list::<R>(orch, project_id, &project_path)?;
+        let configs = compute_context_list::<R>(project_id, &roots, &source)?;
         let total = started.elapsed();
         let level = if total >= SLOW_CONTEXT_LIST {
             log::Level::Info
@@ -955,12 +1191,12 @@ where
 /// trusted, else the workspace's and the packs'. Every definition carries the
 /// scope it came from, so the workspace layer needs no walk of its own.
 fn compute_context_list<R: ConfigResource>(
-    orch: &Orchestrator,
     project_id: &str,
-    project_path: &Path,
+    roots: &LibraryRoots,
+    source: &ProjectSourceContext,
 ) -> Result<Vec<R::Config>, String> {
     let walk = Instant::now();
-    let files = R::list_files(&orch.config_dir, Some(project_path))?;
+    let files = R::list_files(roots)?;
     let walk_ms = walk.elapsed().as_millis();
 
     let now = now_timestamp();
@@ -986,7 +1222,7 @@ fn compute_context_list<R: ConfigResource>(
     forget_warned(&loaded);
 
     let policy_started = Instant::now();
-    let policy = crate::config::contextual_packages::load_contextual_packages(Some(project_path));
+    let policy = library_roots::contextual_packages(Some(source));
     let mut configs: Vec<R::Config> = listed
         .into_iter()
         .filter_map(|(config, bundles)| {
@@ -1004,15 +1240,17 @@ fn compute_context_list<R: ConfigResource>(
     Ok(configs)
 }
 
+/// The definition an update edits, and the project whose roots resolved it
+/// (`None` when it was found in the workspace).
 fn find_for_update<R: ConfigResource>(
     orch: &Orchestrator,
     id: &str,
     target_project_id: Option<&str>,
     workspace_id: Option<&str>,
-) -> Result<R::File, String> {
+) -> Result<(R::File, Option<String>), String> {
     if let Some(pid) = target_project_id {
-        let project_path = orch.project_path(pid)?;
-        return R::get_file(&orch.config_dir, id, Some(&project_path))?
+        return R::get_file(&orch.library_roots(Some(pid))?, id)?
+            .map(|file| (file, Some(pid.to_string())))
             .ok_or_else(|| format!("{} not found: {}", title_case(R::ENTITY_TYPE), id));
     }
 
@@ -1023,14 +1261,14 @@ fn find_for_update<R: ConfigResource>(
         Some(ws) => orch.workspace_write_root(ws)?,
         None => orch.config_dir.clone(),
     };
-    if let Some(file) = R::get_file(&ws_root, id, None)? {
-        return Ok(file);
+    if let Some(file) = R::get_file(&LibraryRoots::workspace(&ws_root), id)? {
+        return Ok((file, None));
     }
 
     if R::UPDATE_SEARCHES_ALL_PROJECTS {
-        for (_pid, project_path) in orch.all_project_paths()? {
-            if let Some(file) = R::get_file(&orch.config_dir, id, Some(&project_path))? {
-                return Ok(file);
+        for (pid, roots) in orch.all_project_library_roots()? {
+            if let Some(file) = R::get_file(&roots, id)? {
+                return Ok((file, Some(pid)));
             }
         }
     }
@@ -1052,49 +1290,51 @@ pub(crate) fn copy_config<R: ConfigResource>(
     target_id: &str,
     target_project_id: Option<&str>,
     target_workspace_id: Option<&str>,
+    principal: Option<&PrincipalRef>,
 ) -> Result<R::Config, String> {
-    let source_project_path: Option<PathBuf> = source_project_id
-        .map(|pid| orch.project_path(pid))
-        .transpose()?;
     // get_file resolves project-first-then-workspace, so an inherited workspace
     // source is found when the source project hasn't redefined it.
-    let source = R::get_file(&orch.config_dir, source_id, source_project_path.as_deref())?
+    let source = R::get_file(&orch.library_roots(source_project_id)?, source_id)?
         .ok_or_else(|| format!("{} not found: {}", title_case(R::ENTITY_TYPE), source_id))?;
 
-    // Resolve the target's on-disk base and scope. A project target writes under
-    // `config_dir` + the project path; a workspace target writes into the
+    // Resolve the target's on-disk base and scope. A project target writes
+    // through the project's selected source; a workspace target writes into the
     // resolved workspace root — personal `~/.cairn` for `"default"`/`None` or a
     // team's machine-local clone (fail-closed) for a team-workspace id.
-    let (save_base, target_project_path, workspace_id, project_id_string, is_project_scoped) =
-        match target_project_id {
-            Some(pid) => (
-                orch.config_dir.clone(),
-                Some(orch.project_path(pid)?),
+    let (save_base, project, workspace_id, project_id_string) = match target_project_id {
+        Some(pid) => (
+            orch.config_dir.clone(),
+            Some(orch.project_write(pid, principal)?),
+            None,
+            Some(pid.to_string()),
+        ),
+        None => {
+            let ws = target_workspace_id.unwrap_or("default");
+            (
+                orch.workspace_write_root(ws)?,
                 None,
-                Some(pid.to_string()),
-                true,
-            ),
-            None => {
-                let ws = target_workspace_id.unwrap_or("default");
-                (
-                    orch.workspace_write_root(ws)?,
-                    None,
-                    Some(ws.to_string()),
-                    None,
-                    false,
-                )
-            }
-        };
+                Some(ws.to_string()),
+                None,
+            )
+        }
+    };
+    let workspace_roots = LibraryRoots::workspace(&save_base);
+    let roots = project
+        .as_ref()
+        .map_or(&workspace_roots, ProjectWrite::roots);
 
-    // The existence check root: the project repo for a project target, else the
+    // The target layer's own directory: the project's selected definitions
+    // root (a staged store copy, or the checkout's `.cairn`), else the
     // workspace root itself.
-    let exists_root = target_project_path.as_deref().unwrap_or(&save_base);
-    if R::target_exists(exists_root, target_id, is_project_scoped) {
+    let layer_root = roots.project.as_ref().map_or(save_base.as_path(), |layer| {
+        layer.definitions_root.as_path()
+    });
+    if R::target_exists(layer_root, target_id) {
         return Err(format!(
             "{} '{}' already exists at {}",
             title_case(R::ENTITY_TYPE),
             target_id,
-            if is_project_scoped {
+            if project.is_some() {
                 "this project"
             } else {
                 "workspace scope"
@@ -1103,11 +1343,7 @@ pub(crate) fn copy_config<R: ConfigResource>(
     }
 
     let now = now_timestamp();
-    let origin = if is_project_scoped {
-        scope_origin(target_project_path.as_deref())
-    } else {
-        Origin::Workspace
-    };
+    let origin = scope_origin(roots);
     let file = R::build_scoped_copy(
         &source,
         target_id,
@@ -1116,14 +1352,27 @@ pub(crate) fn copy_config<R: ConfigResource>(
         project_id_string.clone(),
         now,
     );
-    crate::config::ensure_project_config_write_allowed(target_project_path.as_deref())?;
-    let dest_path = R::save_file(&save_base, &file, target_project_path.as_deref(), None)?;
+    crate::config::ensure_project_config_write_allowed(
+        project.as_ref().and_then(ProjectWrite::reviewed_checkout),
+    )?;
+    let dest_path = R::save_file(roots, &file, None)?;
     R::post_save_copy(&source, &dest_path)?;
-    crate::config::commit_and_maybe_push(
-        &R::stage_paths(&save_base, &dest_path),
-        &config_commit_message::<R>("create", target_id),
-        Some(save_base.as_path()),
-    );
+    let message = config_commit_message::<R>("create", target_id);
+    let file = match project {
+        Some(ProjectWrite::Store(staging)) => {
+            check_staged::<R>(&staging, target_id)?;
+            staging.commit(orch, &message)?;
+            committed::<R>(orch, project_id_string.as_deref(), target_id)?
+        }
+        _ => {
+            crate::config::commit_and_maybe_push(
+                &R::stage_paths(&save_base, &dest_path),
+                &message,
+                Some(save_base.as_path()),
+            );
+            file
+        }
+    };
 
     emit_config_change::<R>(orch, "created", target_id);
     emit_db_change::<R>(orch, "insert");
@@ -1303,20 +1552,23 @@ mod tests {
         )
         .build();
 
-        orch.create_agent_config(CreateAgentConfig {
-            id: "planner".to_string(),
-            name: "Planner".to_string(),
-            description: "Plans things".to_string(),
-            prompt: "Plan.".to_string(),
-            models: Vec::new(),
-            workspace_id: Some("default".to_string()),
-            project_id: None,
-            skills: None,
-            fence: None,
-            sandbox: None,
-            on_escape: None,
-            icon: None,
-        })
+        orch.create_agent_config(
+            CreateAgentConfig {
+                id: "planner".to_string(),
+                name: "Planner".to_string(),
+                description: "Plans things".to_string(),
+                prompt: "Plan.".to_string(),
+                models: Vec::new(),
+                workspace_id: Some("default".to_string()),
+                project_id: None,
+                skills: None,
+                fence: None,
+                sandbox: None,
+                on_escape: None,
+                icon: None,
+            },
+            None,
+        )
         .unwrap();
         let status = porcelain(&config_dir);
         assert!(
@@ -1336,11 +1588,13 @@ mod tests {
             },
             None,
             None,
+            None,
         )
         .unwrap();
         assert!(porcelain(&config_dir).contains("settings.yaml"));
 
-        orch.delete_agent_config("planner", None, None).unwrap();
+        orch.delete_agent_config("planner", None, None, None)
+            .unwrap();
         let status = porcelain(&config_dir);
         assert!(
             status.contains("settings.yaml") && !status.contains("planner.md"),
@@ -1424,7 +1678,7 @@ mod tests {
         let db = LocalDb::open_migrated_for_test(root.join("test.db"))
             .await
             .unwrap();
-        // Register the project so orch.project_path("project") resolves to its repo.
+        // Register the project so its selected source resolves to this checkout.
         let repo_path = project_repo.to_str().unwrap().to_string();
         db.write(move |conn| {
             let repo_path = repo_path.clone();
@@ -1449,20 +1703,23 @@ mod tests {
         )
         .build();
 
-        orch.create_agent_config(CreateAgentConfig {
-            id: "planner".to_string(),
-            name: "Planner".to_string(),
-            description: "Plans things".to_string(),
-            prompt: "Plan.".to_string(),
-            models: Vec::new(),
-            workspace_id: Some("default".to_string()),
-            project_id: None,
-            skills: None,
-            fence: None,
-            sandbox: None,
-            on_escape: None,
-            icon: None,
-        })
+        orch.create_agent_config(
+            CreateAgentConfig {
+                id: "planner".to_string(),
+                name: "Planner".to_string(),
+                description: "Plans things".to_string(),
+                prompt: "Plan.".to_string(),
+                models: Vec::new(),
+                workspace_id: Some("default".to_string()),
+                project_id: None,
+                skills: None,
+                fence: None,
+                sandbox: None,
+                on_escape: None,
+                icon: None,
+            },
+            None,
+        )
         .unwrap();
 
         let source = config_dir.join("agents/planner.md");
@@ -1488,6 +1745,7 @@ mod tests {
                     ..Default::default()
                 },
                 Some("project"),
+                None,
                 None,
             )
             .unwrap_err();
@@ -1644,11 +1902,11 @@ mod tests {
             }
             let cache = &f.orch.context_lists;
             assert_eq!(f.fills(), 2, "one walk per kind");
-            assert_eq!(cache.path_lookups.load(Ordering::Relaxed), 1);
+            assert_eq!(cache.source_lookups.load(Ordering::Relaxed), 1);
             assert_eq!(cache.migrations.load(Ordering::Relaxed), 1);
 
-            // A projects row may have moved the checkout, so the path is
-            // looked up again. Nothing the listing read changed, so it is not
+            // A projects row may have moved the checkout or source, so the
+            // source is looked up again. Nothing the listing read changed, so it is not
             // walked again, and the project stays migrated.
             f.orch
                 .services
@@ -1659,7 +1917,7 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(f.agent_ids(), ["local", "planner"]);
-            assert_eq!(cache.path_lookups.load(Ordering::Relaxed), 2);
+            assert_eq!(cache.source_lookups.load(Ordering::Relaxed), 2);
             assert_eq!(f.fills(), 2);
             assert_eq!(cache.migrations.load(Ordering::Relaxed), 1);
         }
@@ -1672,26 +1930,29 @@ mod tests {
 
             f.warm();
             f.orch
-                .create_agent_config(CreateAgentConfig {
-                    id: "helper".to_string(),
-                    name: "Helper".to_string(),
-                    description: "Helps".to_string(),
-                    prompt: "Help.".to_string(),
-                    models: Vec::new(),
-                    workspace_id: Some("default".to_string()),
-                    project_id: None,
-                    skills: None,
-                    fence: None,
-                    sandbox: None,
-                    on_escape: None,
-                    icon: None,
-                })
+                .create_agent_config(
+                    CreateAgentConfig {
+                        id: "helper".to_string(),
+                        name: "Helper".to_string(),
+                        description: "Helps".to_string(),
+                        prompt: "Help.".to_string(),
+                        models: Vec::new(),
+                        workspace_id: Some("default".to_string()),
+                        project_id: None,
+                        skills: None,
+                        fence: None,
+                        sandbox: None,
+                        on_escape: None,
+                        icon: None,
+                    },
+                    None,
+                )
                 .unwrap();
             assert!(f.agent_ids().contains(&"helper".to_string()), "created");
 
             f.warm();
             f.orch
-                .delete_agent_config("helper", None, Some("default"))
+                .delete_agent_config("helper", None, Some("default"), None)
                 .unwrap();
             assert!(!f.agent_ids().contains(&"helper".to_string()), "deleted");
 
@@ -1711,8 +1972,11 @@ mod tests {
             assert_eq!(planner.icon.as_deref(), Some("rocket"), "pinned");
 
             f.warm();
+            let source = crate::config::project_source::ProjectConfigSource::InTree {
+                checkout: &f.project,
+            };
             let mut settings =
-                crate::config::project_settings::load_project_settings_read_only(&f.project);
+                crate::config::project_settings::load_project_settings_read_only(&source);
             settings
                 .contextual_packages
                 .get_or_insert_default()
@@ -1720,7 +1984,7 @@ mod tests {
                     kind: crate::config::contextual_packages::ContextualPackageKind::Agent,
                     id: "planner".to_string(),
                 });
-            crate::config::project_settings::save_project_settings(&f.project, &settings).unwrap();
+            crate::config::project_settings::save_project_settings(&source, &settings).unwrap();
             assert_eq!(f.agent_ids(), ["local"], "disabled by the project");
 
             f.warm();

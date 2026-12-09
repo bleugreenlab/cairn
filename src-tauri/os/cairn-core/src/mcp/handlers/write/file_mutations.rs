@@ -12,7 +12,6 @@ use crate::mcp::text_match;
 use crate::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use crate::orchestrator::Orchestrator;
 use crate::storage::RowExt;
-use cairn_config::library::LibraryRoots;
 use cairn_db::turso::params;
 use cairn_vcs::PublicationIdentity;
 use serde::Deserialize;
@@ -360,9 +359,8 @@ async fn get_agent_commit_prefix_async(
                 let mut rows = conn
                     .query(
                         "
-                        SELECT j.agent_config_id, j.project_id, p.repo_path
+                        SELECT j.agent_config_id, j.project_id
                         FROM jobs j
-                        JOIN projects p ON j.project_id = p.id
                         WHERE j.id = ?1
                         LIMIT 1
                         ",
@@ -372,21 +370,19 @@ async fn get_agent_commit_prefix_async(
 
                 rows.next()
                     .await?
-                    .map(|row| Ok((row.opt_text(0)?, row.text(1)?, row.text(2)?)))
+                    .map(|row| Ok((row.opt_text(0)?, row.text(1)?)))
                     .transpose()
             })
         })
         .await
         .map_err(|e| e.to_string())?;
 
-    let Some((Some(agent_id), _project_id, repo_path)) = job_data else {
+    let Some((Some(agent_id), project_id)) = job_data else {
         return Ok(String::new());
     };
 
-    match config_agents::get_agent(
-        &LibraryRoots::at(&orch.config_dir, Some(std::path::Path::new(&repo_path))),
-        &agent_id,
-    ) {
+    let roots = orch.library_roots_async(Some(&project_id)).await?;
+    match config_agents::get_agent(&roots, &agent_id) {
         Ok(Some(agent)) => Ok(format!("[{}] ", agent.name)),
         _ => Ok(String::new()),
     }

@@ -221,6 +221,55 @@ async fn repointing_a_project_clears_its_trust_and_journals_both_paths() {
     assert!(actor.unwrap().contains("desk-2"));
 }
 
+#[tokio::test]
+async fn workspace_status_is_trusted_without_granting_checkout_trust() {
+    use crate::config::project_config_store::{ProjectConfigStore, StoreEffect};
+    let fx = fixture().await;
+    fx.write_agent("md", "planted");
+    let store = ProjectConfigStore::initialize(&fx.workspace, PROJECT, &operator()).unwrap();
+    let original = store.snapshot().unwrap();
+    store
+        .transaction(
+            original.sha(),
+            &operator(),
+            "store definition",
+            &[StoreEffect::Write {
+                path: "agents/stored.md".into(),
+                bytes: agent("md", "stored").into_bytes(),
+            }],
+        )
+        .unwrap();
+    fx.dbs
+        .local
+        .execute(
+            "UPDATE projects SET config_source = 'workspace' WHERE id = ?1",
+            (PROJECT,),
+        )
+        .await
+        .unwrap();
+    refresh(&fx.dbs, None).await.unwrap();
+    let current = fx.status().await;
+    assert!(current.trusted);
+    assert_eq!(current.trusted_at_ms, None);
+    assert_eq!(current.definitions.len(), 1);
+    assert_eq!(current.definitions[0].name, "stored");
+    assert_eq!(current.definitions[0].status, "active");
+    assert!(trust(&fx.dbs, &fx.workspace, PROJECT, &operator())
+        .await
+        .unwrap_err()
+        .contains("trusted by construction"));
+    assert!(revoke(&fx.dbs, &fx.workspace, PROJECT, &operator())
+        .await
+        .unwrap_err()
+        .contains("trusted by construction"));
+    assert!(load_all(&fx.dbs.local).await.unwrap().is_empty());
+    assert!(fx.journal().await.is_empty());
+    assert_eq!(
+        library::trust::project_layer(&fx.repo).trust,
+        ProjectTrust::Untrusted
+    );
+}
+
 fn git(repo: &Path, args: &[&str]) -> String {
     let output = std::process::Command::new("git")
         .args([
@@ -259,12 +308,20 @@ async fn an_untrusted_checkouts_setup_command_and_check_run_only_once_it_is_trus
     refresh(&fx.dbs, None).await.unwrap();
 
     let setup = || {
-        crate::config::project_settings::load_execution_project_policy(&fx.repo)
-            .unwrap()
-            .setup_commands
+        crate::config::project_settings::load_execution_project_policy(
+            &crate::config::project_source::ProjectConfigSource::InTree { checkout: &fx.repo },
+        )
+        .unwrap()
+        .setup_commands
     };
-    let checks =
-        || crate::execution::checks::checks_contract_at_commit(&fx.repo, &head).map(|c| c.contract);
+    let checks = || {
+        crate::execution::checks::checks_contract_at_commit(
+            &crate::config::project_source::ProjectConfigSource::InTree { checkout: &fx.repo },
+            &fx.repo,
+            &head,
+        )
+        .map(|c| c.contract)
+    };
 
     assert!(setup().is_empty(), "no setup command runs untrusted");
     assert!(checks().is_none(), "no check runs untrusted");

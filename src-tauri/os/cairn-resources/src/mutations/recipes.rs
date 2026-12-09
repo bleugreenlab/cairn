@@ -90,8 +90,7 @@ pub(super) async fn apply_recipe_create(
         return Err("Could not derive recipe id from payload.id or the recipe name".to_string());
     }
 
-    let project_path = super::scope_project_path(orch, request, explicit_project).await?;
-    let roots = LibraryRoots::at(&orch.config_dir, project_path.as_deref());
+    let roots = super::scope_roots(orch, request, explicit_project).await?;
     let layer = super::write_layer(payload, &roots, explicit_project)?.unwrap_or(Origin::Workspace);
     if recipe_file_exists(&roots, &id, &layer) {
         return Err(format!("Recipe already exists: {id}"));
@@ -141,8 +140,7 @@ pub(super) async fn apply_recipe_patch(
     recipe_id: &str,
     explicit_project: Option<&str>,
 ) -> Result<String, String> {
-    let project_path = super::scope_project_path(orch, request, explicit_project).await?;
-    let roots = LibraryRoots::at(&orch.config_dir, project_path.as_deref());
+    let roots = super::scope_roots(orch, request, explicit_project).await?;
     // Confirm the recipe exists in the addressed scope before overwriting.
     let existing = addressed_recipe(&roots, recipe_id, explicit_project)?;
     let target = super::write_layer(payload, &roots, explicit_project)?
@@ -235,8 +233,7 @@ pub(super) async fn apply_recipe_delete(
     recipe_id: &str,
     explicit_project: Option<&str>,
 ) -> Result<String, String> {
-    let project_path = super::scope_project_path(orch, request, explicit_project).await?;
-    let roots = LibraryRoots::at(&orch.config_dir, project_path.as_deref());
+    let roots = super::scope_roots(orch, request, explicit_project).await?;
     let existing = addressed_recipe(&roots, recipe_id, explicit_project)?;
     let changed = config_recipes::delete_recipe(&roots, recipe_id, Some(&existing.origin))?
         .ok_or_else(|| not_found(recipe_id, explicit_project))?;

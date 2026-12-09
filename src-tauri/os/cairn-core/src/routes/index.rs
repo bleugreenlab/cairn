@@ -18,7 +18,8 @@
 //! A count or rowid fingerprint is not enough: a rebuild deletes and reinserts
 //! rows, and an edit that keeps the clause count can reuse the same rowids.
 
-use cairn_config::library::LibraryRoots;
+use crate::config::library_roots;
+use crate::config::project_source_context::ProjectSourceContext;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -150,6 +151,9 @@ pub(crate) type ThreadConsumers = HashMap<String, Vec<ThreadConsumer>>;
 /// consumers was parsed from, and the check that it still applies.
 type SubscriptionFingerprint = Vec<(String, String)>;
 type CachedThreads = (SubscriptionFingerprint, Arc<ThreadConsumers>);
+/// A project id and the definitions root its source resolved to; `None` for
+/// a project-less fact.
+type RouteCacheKey = Option<(String, PathBuf)>;
 
 struct Cached<T> {
     generation: u64,
@@ -171,7 +175,10 @@ impl<T> Cached<T> {
 #[derive(Default)]
 pub struct TriggerIndex {
     generation: AtomicU64,
-    routes: Mutex<HashMap<Option<PathBuf>, Cached<RouteSet>>>,
+    /// Keyed by project id and the definitions root its source resolved to: a
+    /// workspace project's root names the store commit it pinned, so a new
+    /// commit is a new key rather than a stale hit.
+    routes: Mutex<HashMap<RouteCacheKey, Cached<RouteSet>>>,
     threads: tokio::sync::Mutex<Option<CachedThreads>>,
 }
 
@@ -180,18 +187,24 @@ impl TriggerIndex {
         self.generation.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// The route set for a fact's project (`None` for a project-less fact):
-    /// project routes shadow workspace routes, exactly as
-    /// `config::routes::list_routes` decides. `now` is unix seconds on the
-    /// orchestrator's clock and decides whether a cached set has expired.
+    /// The route set for a fact's project, read through the config source
+    /// `project` selects (`None` for a project-less fact): project routes
+    /// shadow workspace routes, exactly as `config::routes::list_routes`
+    /// decides. `now` is unix seconds on the orchestrator's clock and decides
+    /// whether a cached set has expired.
     pub fn routes(
         &self,
         config_dir: &Path,
-        project_path: Option<&Path>,
+        project: Option<&ProjectSourceContext>,
         now: i64,
     ) -> Result<Arc<RouteSet>, String> {
         let generation = self.generation.load(Ordering::SeqCst);
-        let key = project_path.map(Path::to_owned);
+        let key = project.map(|project| {
+            (
+                project.project_id.clone(),
+                library_roots::project_layer(project).definitions_root,
+            )
+        });
         if let Some(set) = self
             .routes
             .lock()
@@ -202,7 +215,7 @@ impl TriggerIndex {
             return Ok(set);
         }
         let set = Arc::new(RouteSet::build(crate::config::routes::list_routes(
-            &LibraryRoots::at(config_dir, project_path),
+            &library_roots::roots(config_dir, project),
         )?));
         self.routes.lock().expect("route index poisoned").insert(
             key,

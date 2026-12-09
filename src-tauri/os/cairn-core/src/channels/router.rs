@@ -12829,14 +12829,17 @@ mod tests {
         let row = channel_message_rows(&_db).await.pop().unwrap();
         let fields: std::collections::BTreeMap<String, serde_json::Value> =
             serde_json::from_value(row.fields).unwrap();
+        let project = crate::config::project_source_context::ProjectSourceContext::load_in(
+            &_db,
+            &orch.config_dir,
+            "p",
+        )
+        .await
+        .unwrap();
         let set = orch
             .fact_log
             .index
-            .routes(
-                &orch.config_dir,
-                Some(std::path::Path::new("/tmp/cairn")),
-                orch.services.clock.now(),
-            )
+            .routes(&orch.config_dir, Some(&project), orch.services.clock.now())
             .unwrap();
         let matched = set
             .routes_for("channel_message")

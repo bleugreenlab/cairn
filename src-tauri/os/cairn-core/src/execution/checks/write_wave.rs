@@ -1419,6 +1419,19 @@ pub(super) async fn drive_write_wave(
     let owning_db = crate::execution::routing::owning_db_for_job(&orch.db, &run_context.job_id)
         .await
         .ok()?;
+    let project_id = owning_db
+        .query_text(
+            "SELECT project_id FROM jobs WHERE id = ?1",
+            (run_context.job_id.clone(),),
+        )
+        .await
+        .ok()??;
+    if !check_execution_enabled(&owning_db, &orch.config_dir, &project_id)
+        .await
+        .ok()?
+    {
+        return None;
+    }
     let job_id = run_context.job_id.clone();
     let repo_path = owning_db
         .query_text(
@@ -1473,7 +1486,14 @@ pub(super) async fn drive_write_wave(
                 ..
             },
         defined_by_commit,
-    } = load_checks_contract_at_commit(&logical.object_repository_path, &logical.commit_id).await?;
+    } = load_checks_contract_at_commit(
+        &owning_db,
+        &orch.config_dir,
+        &project_id,
+        &logical.object_repository_path,
+        &logical.commit_id,
+    )
+    .await?;
     if checks.is_empty() {
         return None;
     }

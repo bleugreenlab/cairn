@@ -5615,8 +5615,8 @@ mod tests {
             (
                 "rebase.rs",
                 "render_summary",
-                1,
-                "parser diagnostics inside a known conflict summary",
+                2,
+                "parser diagnostics and unavailable optional collision policy inside a known conflict summary",
             ),
             (
                 "diff.rs",

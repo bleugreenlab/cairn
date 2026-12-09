@@ -351,7 +351,8 @@ pub async fn landing_readiness(
     .refuse_merge();
 
     let repo_path = &merge_context.mr.repo_path;
-    let resolved_default = resolve_project_default_branch(repo_path, &merge_context.default_branch);
+    let resolved_default =
+        resolve_project_default_branch(orch, project_id, &merge_context.default_branch).await?;
     let crosses_base = merge_context.target_branch == resolved_default;
     let base_gate = match load_stored_base_merge_policy(&db, project_id).await {
         Ok(stored) => enforce_human_base_merge_policy(

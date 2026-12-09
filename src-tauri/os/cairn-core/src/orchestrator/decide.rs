@@ -1671,16 +1671,19 @@ edges:
     }
 
     fn create(orch: &Orchestrator, recipe: Recipe) -> Result<Recipe, String> {
-        orch.create_recipe(CreateRecipe {
-            name: recipe.name,
-            description: None,
-            trigger: None,
-            workspace_id: Some("default".into()),
-            project_id: None,
-            is_system: None,
-            nodes: Some(recipe.nodes),
-            edges: Some(recipe.edges),
-        })
+        orch.create_recipe(
+            CreateRecipe {
+                name: recipe.name,
+                description: None,
+                trigger: None,
+                workspace_id: Some("default".into()),
+                project_id: None,
+                is_system: None,
+                nodes: Some(recipe.nodes),
+                edges: Some(recipe.edges),
+            },
+            None,
+        )
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1765,6 +1768,7 @@ edges:
                 },
                 None,
                 Some("default"),
+                None,
             )
             .unwrap_err();
         assert!(refused.contains("at most 20"), "{refused}");

@@ -85,11 +85,17 @@ pub async fn enable_config(
 
 /// Move legacy skill/recipe/agent disables into the repository-owned project policy.
 /// Rows are deleted only after the config save succeeds; action rows are untouched.
+/// Store-backed projects began after contextual disables moved into project
+/// settings, and a store write is an attributed transaction this background
+/// step has no author for, so they are left as they are.
 pub async fn migrate_contextual_disables(
     db: &LocalDb,
     project_id: &str,
-    project_path: &std::path::Path,
+    source: &crate::config::project_source_context::ProjectSourceContext,
 ) -> Result<usize, String> {
+    if source.is_workspace() {
+        return Ok(0);
+    }
     let rows = list_disabled_configs(db, project_id).await?;
     let contextual: Vec<_> = rows
         .into_iter()
@@ -99,7 +105,7 @@ pub async fn migrate_contextual_disables(
         return Ok(0);
     }
 
-    crate::config::project_settings::mutate_project_settings(project_path, |settings| {
+    crate::config::project_settings::mutate_project_settings(&source.source(), |settings| {
         let policy = settings.contextual_packages.get_or_insert_default();
         for row in &contextual {
             let kind = match row.entity_type.as_str() {
@@ -218,22 +224,28 @@ mod tests {
         disable_config(&db, "p", "skill", "ui").await.unwrap();
         disable_config(&db, "p", "agent", "review").await.unwrap();
         disable_config(&db, "p", "action", "deploy").await.unwrap();
+        let source = crate::config::project_source_context::ProjectSourceContext {
+            project_id: "p".into(),
+            project_key: "p".into(),
+            checkout: project.path().to_path_buf(),
+            workspace: None,
+        };
 
         assert_eq!(
-            migrate_contextual_disables(&db, "p", project.path())
+            migrate_contextual_disables(&db, "p", &source)
                 .await
                 .unwrap(),
             2
         );
         assert_eq!(
-            migrate_contextual_disables(&db, "p", project.path())
+            migrate_contextual_disables(&db, "p", &source)
                 .await
                 .unwrap(),
             0
         );
 
         let settings =
-            crate::config::project_settings::load_project_settings_read_only(project.path());
+            crate::config::project_settings::load_project_settings_read_only(&source.source());
         let disabled = settings.contextual_packages.unwrap().disabled;
         assert_eq!(disabled.len(), 2);
         let remaining = list_disabled_configs(&db, "p").await.unwrap();

@@ -1,5 +1,7 @@
 use super::*;
 use crate::storage::RowExt;
+
+mod workspace_source;
 use cairn_common::executor_protocol::{
     AllocatorState, LivenessRefreshBlocked, LivenessRefreshPhase, RemoteConnectionPhase,
     LIVENESS_REFRESH_BOUND_MS,

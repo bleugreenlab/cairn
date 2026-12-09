@@ -13,7 +13,7 @@
 pub use cairn_workflow::effects::types::WakeCause;
 
 use crate::agent_process::stream::TranscriptEvent;
-use crate::config::{self, agents as config_agents, ConfigResult};
+use crate::config::{agents as config_agents, ConfigResult};
 use crate::db_records::{db_job_from_row, DbJob, DbRecipeNode, JOB_COLUMNS};
 use crate::execution::step_behavior::resolve_node_behavior;
 use crate::models::{

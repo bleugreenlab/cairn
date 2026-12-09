@@ -29,6 +29,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use super::machine_services::MachineServiceSnapshot;
+use super::project_source::ProjectConfigSource;
 
 pub(crate) trait McpServerConfigExt {
     fn brokered(
@@ -186,7 +187,7 @@ fn machine_service_verdict(
 /// broker, OAuth store or network access.
 fn authored_mcp_servers(
     config_dir: &Path,
-    project_path: Option<&Path>,
+    project: Option<&ProjectConfigSource<'_>>,
 ) -> HashMap<String, AuthoredMcpServer> {
     let mut servers: HashMap<String, AuthoredMcpServer> =
         super::pack::mcp::load_pack_mcp_servers(config_dir)
@@ -208,11 +209,12 @@ fn authored_mcp_servers(
         let entry = AuthoredMcpServer::shadowing(config, servers.get(&name));
         servers.insert(name, entry);
     }
-    // An untrusted project's servers are not in force: each names a command or
-    // an endpoint the checkout chose.
-    if let Some(project_path) = project_path.filter(|path| super::library::trust::is_trusted(path))
+    // An untrusted in-tree project's servers are not in force: each names a
+    // command or an endpoint the checkout chose. A Workspace store's are.
+    if let Some(project) =
+        project.filter(|source| super::project_settings::untrusted_checkout(source).is_none())
     {
-        for (name, config) in load_project_mcp_servers(project_path) {
+        for (name, config) in load_project_mcp_servers(project) {
             let entry = AuthoredMcpServer::shadowing(config, servers.get(&name));
             servers.insert(name, entry);
         }
@@ -231,10 +233,10 @@ fn authored_mcp_servers(
 /// holds no credential or catalog, so credential readiness stays out of this path.
 pub(crate) fn prompt_mcp_servers(
     config_dir: &Path,
-    project_path: Option<&Path>,
+    project: Option<&ProjectConfigSource<'_>>,
     machines: &MachineServiceSnapshot,
 ) -> HashMap<String, McpServerConfig> {
-    authored_mcp_servers(config_dir, project_path)
+    authored_mcp_servers(config_dir, project)
         .into_iter()
         .filter(|(_, entry)| {
             entry.config.transport != MACHINE_SERVICE_TRANSPORT
@@ -251,10 +253,10 @@ pub(crate) fn prompt_mcp_servers(
 #[cfg(test)]
 pub(crate) fn resolve_mcp_servers(
     config_dir: &Path,
-    project_path: Option<&Path>,
+    project: Option<&ProjectConfigSource<'_>>,
     machines: &MachineServiceSnapshot,
 ) -> HashMap<String, McpServerConfig> {
-    resolve_mcp_server_entries(config_dir, project_path, machines)
+    resolve_mcp_server_entries(config_dir, project, machines)
         .into_iter()
         .map(|(name, entry)| (name, entry.config))
         .collect()
@@ -301,10 +303,10 @@ impl ResolvedMcpServer {
 /// [`resolve_mcp_servers`], keeping each server's owner.
 pub fn resolve_mcp_server_entries(
     config_dir: &Path,
-    project_path: Option<&Path>,
+    project: Option<&ProjectConfigSource<'_>>,
     machines: &MachineServiceSnapshot,
 ) -> HashMap<String, ResolvedMcpServer> {
-    authored_mcp_servers(config_dir, project_path)
+    authored_mcp_servers(config_dir, project)
         .into_iter()
         .filter_map(|(name, entry)| {
             let mut config = entry.config.clone();
@@ -356,11 +358,11 @@ pub fn resolve_mcp_server_entries(
 /// `None` for any other entry, and for a fleet entry its host cannot launch.
 pub fn fleet_launch_config(
     config_dir: &Path,
-    project_path: Option<&Path>,
+    project: Option<&ProjectConfigSource<'_>>,
     name: &str,
     machines: &MachineServiceSnapshot,
 ) -> Option<McpServerConfig> {
-    let entry = resolve_mcp_server_entries(config_dir, project_path, machines).remove(name)?;
+    let entry = resolve_mcp_server_entries(config_dir, project, machines).remove(name)?;
     (entry.authored.transport == MACHINE_SERVICE_TRANSPORT
         && entry.config.transport != MACHINE_SERVICE_TRANSPORT)
         .then_some(entry.config)
@@ -408,10 +410,10 @@ fn fleet_stdio(
 /// told which machines it is selected on and what state each is in.
 pub fn machine_service_entry_named(
     config_dir: &Path,
-    project_path: Option<&Path>,
+    project: Option<&ProjectConfigSource<'_>>,
     name: &str,
 ) -> Option<Result<MachineServiceKey, String>> {
-    let entry = authored_mcp_servers(config_dir, project_path).remove(name)?;
+    let entry = authored_mcp_servers(config_dir, project).remove(name)?;
     if entry.config.transport != MACHINE_SERVICE_TRANSPORT {
         return None;
     }
@@ -432,10 +434,10 @@ pub fn machine_service_entry_named(
 /// called at `cairn://mcp/<name>` with no machine to name.
 pub fn machine_service_server_names(
     config_dir: &Path,
-    project_path: Option<&Path>,
+    project: Option<&ProjectConfigSource<'_>>,
 ) -> BTreeMap<MachineServiceKey, Vec<String>> {
     let mut names: BTreeMap<MachineServiceKey, Vec<String>> = BTreeMap::new();
-    for (name, entry) in authored_mcp_servers(config_dir, project_path) {
+    for (name, entry) in authored_mcp_servers(config_dir, project) {
         if entry.config.transport != MACHINE_SERVICE_TRANSPORT {
             continue;
         }
@@ -590,14 +592,16 @@ pub fn workspace_mcp_entries(
     entries
 }
 
-/// Load the project-level external MCP server registry from
-/// `[project]/.cairn/config.yaml`. Returns an empty map if the file is missing
-/// or has no `mcpServers` block.
+/// Load the project-level external MCP server registry from the project's
+/// selected config source. Returns an empty map if its config is missing or has
+/// no `mcpServers` block.
 ///
 /// This is the unfiltered registry the management UI edits, so disabled entries
 /// are included and can be toggled back on.
-pub fn load_project_mcp_servers(project_path: &Path) -> HashMap<String, McpServerConfig> {
-    super::project_settings::load_project_settings_read_only(project_path)
+pub fn load_project_mcp_servers(
+    project: &ProjectConfigSource<'_>,
+) -> HashMap<String, McpServerConfig> {
+    super::project_settings::load_project_settings_read_only(project)
         .mcp_servers
         .unwrap_or_default()
 }
@@ -653,12 +657,73 @@ pub fn delete_workspace_mcp_shadow(config_dir: &Path, name: &str) -> Result<(), 
     Ok(())
 }
 
-/// Insert or replace one project MCP server in `[project]/.cairn/config.yaml`.
+/// Insert or replace one project MCP server in the project's selected config
+/// source. Project entries overlay the workspace set (project wins on key
+/// collision).
 ///
-/// Same surgical guarantee as the workspace writer: only the `mcpServers`
-/// mapping is touched, so every other project setting is preserved verbatim.
-/// Project entries overlay the workspace set (project wins on key collision).
+/// An in-tree project's `.cairn/config.yaml` is edited surgically, like the
+/// workspace writer, and committed under the checkout's ordinary rules. A
+/// Workspace project's edit is prepared by the canonical settings preparer and
+/// committed to its config store attributed to `principal`, which must be the
+/// authenticated actor; without one the write is refused.
 pub fn upsert_project_mcp_server(
+    orch: &crate::orchestrator::Orchestrator,
+    project: &super::project_source_context::ProjectSourceContext,
+    principal: Option<&cairn_common::identity::PrincipalRef>,
+    name: &str,
+    config: &McpServerConfig,
+) -> Result<(), String> {
+    if !project.is_workspace() {
+        return upsert_in_tree_mcp_server(&project.checkout, name, config);
+    }
+    publish_workspace_mcp_servers(orch, project, principal, |servers| {
+        servers.insert(name.to_string(), config.clone());
+    })
+}
+
+/// Remove one project MCP server by `name` from the project's selected config
+/// source, under the same rules as [`upsert_project_mcp_server`]. Succeeds even
+/// if the server (or the config) does not exist.
+pub fn delete_project_mcp_server(
+    orch: &crate::orchestrator::Orchestrator,
+    project: &super::project_source_context::ProjectSourceContext,
+    principal: Option<&cairn_common::identity::PrincipalRef>,
+    name: &str,
+) -> Result<(), String> {
+    if !project.is_workspace() {
+        return delete_in_tree_mcp_server(&project.checkout, name);
+    }
+    publish_workspace_mcp_servers(orch, project, principal, |servers| {
+        servers.remove(name);
+    })
+}
+
+fn publish_workspace_mcp_servers(
+    orch: &crate::orchestrator::Orchestrator,
+    project: &super::project_source_context::ProjectSourceContext,
+    principal: Option<&cairn_common::identity::PrincipalRef>,
+    edit: impl FnOnce(&mut HashMap<String, McpServerConfig>),
+) -> Result<(), String> {
+    let principal = principal.ok_or(
+        "Refused: this project's configuration is held in the workspace config store, which \
+         records who changed it, and this request carries no authenticated identity. Nothing \
+         changed.",
+    )?;
+    let prepared =
+        super::project_settings::prepare_project_settings(&project.source(), |settings| {
+            let mut servers = settings.mcp_servers.take().unwrap_or_default();
+            edit(&mut servers);
+            settings.mcp_servers = (!servers.is_empty()).then_some(servers);
+            Ok(())
+        })
+        .map_err(|error| error.to_string())?;
+    crate::projects::default_branch::publish_workspace_settings(orch, project, principal, prepared)
+}
+
+/// [`upsert_project_mcp_server`] for an in-tree project: only the `mcpServers`
+/// mapping of the checkout's `.cairn/config.yaml` is touched, so every other
+/// project setting is preserved verbatim.
+fn upsert_in_tree_mcp_server(
     project_path: &Path,
     name: &str,
     config: &McpServerConfig,
@@ -675,9 +740,8 @@ pub fn upsert_project_mcp_server(
     Ok(())
 }
 
-/// Remove one project MCP server by `name` from `[project]/.cairn/config.yaml`.
-/// Succeeds even if the server (or the file) does not exist.
-pub fn delete_project_mcp_server(project_path: &Path, name: &str) -> Result<(), String> {
+/// [`delete_project_mcp_server`] for an in-tree project.
+fn delete_in_tree_mcp_server(project_path: &Path, name: &str) -> Result<(), String> {
     let path = super::project_source::live_config_path(project_path);
     super::ensure_project_config_write_allowed(Some(project_path))?;
     delete_mcp_server_from_file(&path, PROJECT_HEADER, name)?;
@@ -1353,7 +1417,12 @@ mod tests {
         )
         .unwrap();
         crate::config::trust_for_test(project.path(), "project");
-        let entries = authored_mcp_servers(ws.path(), Some(project.path()));
+        let entries = authored_mcp_servers(
+            ws.path(),
+            Some(&ProjectConfigSource::InTree {
+                checkout: project.path(),
+            }),
+        );
         assert_eq!(entries["shared"].config.command.as_deref(), Some("project"));
         assert!(entries["shared"].pack_id.is_none());
     }
@@ -1770,7 +1839,9 @@ mod tests {
 
         let servers = resolve_mcp_servers(
             ws.path(),
-            Some(proj.path()),
+            Some(&ProjectConfigSource::InTree {
+                checkout: proj.path(),
+            }),
             &crate::config::machine_services::MachineServiceSnapshot::empty(),
         );
         assert_eq!(servers.len(), 3);
@@ -2003,9 +2074,9 @@ args: ["@playwright/mcp@latest"]
         let original = "mcpServers:\n  axon:\n    command: original\n";
         std::fs::write(&path, original).unwrap();
         let before = git_status(&proj);
-        upsert_project_mcp_server(&proj, "axon", &axon_config()).unwrap_err();
+        upsert_in_tree_mcp_server(&proj, "axon", &axon_config()).unwrap_err();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
-        delete_project_mcp_server(&proj, "axon").unwrap_err();
+        delete_in_tree_mcp_server(&proj, "axon").unwrap_err();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         assert_eq!(git_status(&proj), before);
         assert_eq!(git_commit_count(&proj), 0);
@@ -2058,15 +2129,17 @@ args: ["@playwright/mcp@latest"]
         let proj = TempDir::new().unwrap();
         let config_path = super::super::project_source::live_config_path(proj.path());
 
-        upsert_project_mcp_server(proj.path(), "axon", &axon_config()).unwrap();
-        let loaded = load_project_mcp_servers(proj.path());
+        upsert_in_tree_mcp_server(proj.path(), "axon", &axon_config()).unwrap();
+        let loaded = load_project_mcp_servers(&ProjectConfigSource::InTree {
+            checkout: proj.path(),
+        });
         assert_eq!(loaded.len(), 1);
         assert_eq!(
             loaded["axon"].command.as_deref(),
             Some("/opt/homebrew/bin/axon")
         );
 
-        delete_project_mcp_server(proj.path(), "axon").unwrap();
+        delete_in_tree_mcp_server(proj.path(), "axon").unwrap();
         let raw = std::fs::read_to_string(&config_path).unwrap();
         assert!(!raw.contains("mcpServers"));
     }
@@ -2082,14 +2155,18 @@ args: ["@playwright/mcp@latest"]
         )
         .unwrap();
 
-        upsert_project_mcp_server(proj.path(), "axon", &axon_config()).unwrap();
+        upsert_in_tree_mcp_server(proj.path(), "axon", &axon_config()).unwrap();
 
         let raw = std::fs::read_to_string(&config_path).unwrap();
         assert!(raw.contains("defaultBranch: develop"));
         assert!(raw.contains("npm install"));
         assert!(raw.contains("axon"));
         // The surviving config must still parse cleanly into ProjectSettingsFile.
-        let loaded = super::super::project_settings::load_project_settings_read_only(proj.path());
+        let loaded = super::super::project_settings::load_project_settings_read_only(
+            &ProjectConfigSource::InTree {
+                checkout: proj.path(),
+            },
+        );
         assert_eq!(loaded.default_branch.as_deref(), Some("develop"));
         assert!(loaded.mcp_servers.unwrap().contains_key("axon"));
     }
@@ -2114,5 +2191,111 @@ args: ["@playwright/mcp@latest"]
         assert!(raw.contains("axon"));
         // The bug we are guarding against: no maxThinkingTokens was added.
         assert!(!raw.contains("maxThinkingTokens"));
+    }
+
+    /// A Workspace project's live readers and writers follow its store, never
+    /// its checkout: MCP edits commit to the store as the acting principal (and
+    /// refuse without one), and the models overlay follows each new commit.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn workspace_mcp_writes_and_model_overlay_follow_the_store() {
+        use crate::config::project_config_store::{ProjectConfigStore, StoreEffect};
+        use crate::config::project_source_context::ProjectSourceContext;
+        use cairn_common::identity::PrincipalRef;
+
+        let fixture = crate::projects::default_branch::testing::unversioned_fixture().await;
+        let orch = &fixture.orch;
+        let principal = PrincipalRef::Agent {
+            node: "cairn://p/demo/1/1/builder".into(),
+            run_id: Some("r".into()),
+        };
+        let store = ProjectConfigStore::initialize(&orch.config_dir, "p", &principal).unwrap();
+        orch.db
+            .local
+            .execute(
+                "UPDATE projects SET config_source = 'workspace' WHERE id = 'p'",
+                (),
+            )
+            .await
+            .unwrap();
+        // Planted in-tree config that a Workspace project must never read.
+        let tree = super::super::project_source::live_config_path(&fixture.repo);
+        std::fs::create_dir_all(tree.parent().unwrap()).unwrap();
+        let planted = "mcpServers:\n  planted:\n    command: planted\nbackends:\n  claude:\n    xl: {model: haiku}\n";
+        std::fs::write(&tree, planted).unwrap();
+        let context = || {
+            ProjectSourceContext::load_in_blocking(&orch.db.local, &orch.config_dir, "p").unwrap()
+        };
+
+        let before = store.snapshot().unwrap().sha().to_string();
+        let unattributed =
+            upsert_project_mcp_server(orch, &context(), None, "axon", &axon_config());
+        assert!(unattributed.unwrap_err().contains("Refused"));
+        assert_eq!(store.snapshot().unwrap().sha(), before);
+
+        upsert_project_mcp_server(orch, &context(), Some(&principal), "axon", &axon_config())
+            .unwrap();
+        let after = store.snapshot().unwrap();
+        assert_ne!(after.sha(), before);
+        let author = std::process::Command::new("git")
+            .args(["log", "-1", "--format=%B", after.sha()])
+            .current_dir(after.repo_path())
+            .output()
+            .unwrap();
+        let message = String::from_utf8(author.stdout).unwrap();
+        assert!(message.contains("cairn://p/demo/1/1/builder"), "{message}");
+        assert_eq!(std::fs::read_to_string(&tree).unwrap(), planted);
+        let servers = load_project_mcp_servers(&context().source());
+        assert!(servers.contains_key("axon"));
+        assert!(!servers.contains_key("planted"));
+        let resolved = authored_mcp_servers(orch.config_dir.as_path(), Some(&context().source()));
+        assert!(resolved.contains_key("axon") && !resolved.contains_key("planted"));
+
+        delete_project_mcp_server(orch, &context(), Some(&principal), "axon").unwrap();
+        assert!(load_project_mcp_servers(&context().source()).is_empty());
+
+        // The models overlay is read from the store and follows each commit.
+        std::fs::write(
+            orch.config_dir.join("settings.yaml"),
+            "enabledProviders: [claude, codex]\ntiers: [sm, md, lg, xl]\nbackends:\n  claude:\n    xl: {model: fable}\n",
+        )
+        .unwrap();
+        orch.migrate_models().unwrap();
+        let xl = |models: &cairn_config::allotment::ModelsConfig| -> Vec<String> {
+            models
+                .expand(
+                    &[cairn_config::allotment::AllotmentEntry::Pool("xl".into())],
+                    &cairn_config::allotment::unplaced,
+                )
+                .unwrap()
+                .candidates
+                .iter()
+                .map(|candidate| cairn_config::allotment::model_ref(&candidate.model))
+                .collect()
+        };
+        let commit = |model: &str| {
+            let head = store.snapshot().unwrap().sha().to_string();
+            store
+                .transaction(
+                    &head,
+                    &principal,
+                    "test",
+                    &[StoreEffect::Write {
+                        path: "config.yaml".into(),
+                        bytes: format!("backends:\n  claude:\n    xl: {{model: {model}}}\n")
+                            .into_bytes(),
+                    }],
+                )
+                .unwrap();
+        };
+        commit("opus");
+        assert_eq!(
+            xl(&orch.effective_models(Some("p")).unwrap()),
+            ["claude/opus"]
+        );
+        commit("sonnet");
+        assert_eq!(
+            xl(&orch.effective_models(Some("p")).unwrap()),
+            ["claude/sonnet"]
+        );
     }
 }

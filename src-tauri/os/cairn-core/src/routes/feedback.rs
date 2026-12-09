@@ -579,10 +579,10 @@ pub async fn current_routes(
     fact: &FactRow,
     now: i64,
 ) -> Result<std::sync::Arc<super::index::RouteSet>, String> {
-    let path = super::worker::project_path(orch, fact.project_id.as_deref()).await;
+    let source = super::worker::project_source(orch, fact.project_id.as_deref()).await?;
     orch.fact_log
         .index
-        .routes(&orch.config_dir, path.as_deref(), now)
+        .routes(&orch.config_dir, source.as_ref(), now)
 }
 
 fn feedback_firings(

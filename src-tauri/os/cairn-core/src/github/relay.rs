@@ -238,6 +238,7 @@ async fn handle_branch_push(
     if crate::projects::remote::is_default_branch_push(&push.git_ref, &push.default_branch) {
         let outcome = crate::projects::remote::pull_project_on_default_branch_push(
             &orch.db.local,
+            &orch.config_dir,
             orch.services.git.as_ref(),
             &push.repository,
             &push.git_ref,

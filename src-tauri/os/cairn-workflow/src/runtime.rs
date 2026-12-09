@@ -9,11 +9,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use cairn_platform::services::emitter::EventEmitter;
-use std::{
-    collections::HashSet,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{collections::HashSet, path::Path, sync::Arc};
 
 /// The entity whose durable state determines the database for an operation.
 pub enum WorkflowOwner<'a> {
@@ -78,6 +74,17 @@ pub trait WorkflowHost: Send + Sync {
     async fn databases(&self) -> Vec<Arc<LocalDb>>;
     fn claimed_launch_job_ids(&self) -> HashSet<String>;
     fn resolve_coordinate(&self, repository: &Path, branch: &str) -> Result<String, String>;
+    /// Resolves the project default a minted job falls back to, through the
+    /// configuration source the project selects.
+    fn project_default_branches(&self) -> Arc<dyn crate::advancement::ProjectDefaultBranches>;
+    /// Pin the selected project library view for one delegation expansion.
+    /// The host resolves the owning source; the workflow never infers it from a checkout.
+    fn project_library_roots(
+        &self,
+        db: &LocalDb,
+        project_id: &str,
+    ) -> Result<cairn_config::library::LibraryRoots, String>;
+
     fn job_head(&self, job_id: &str) -> Result<String, String>;
     /// The revision a PR action would publish (its handoff artifact version,
     /// branch and logical head). Resolving the head is a jj call, so this is
@@ -180,7 +187,6 @@ pub struct WorkflowRuntime {
     pub permits: EffectPermits,
     pub(crate) private_db: Arc<LocalDb>,
     pub(crate) emitter: Arc<dyn EventEmitter>,
-    pub(crate) config_dir: PathBuf,
     pub(crate) effect_tx: Option<tokio::sync::mpsc::UnboundedSender<WorkflowEffect>>,
 }
 
@@ -189,7 +195,6 @@ impl WorkflowRuntime {
         host: Arc<dyn WorkflowHost>,
         private_db: Arc<LocalDb>,
         emitter: Arc<dyn EventEmitter>,
-        config_dir: PathBuf,
         effect_tx: Option<tokio::sync::mpsc::UnboundedSender<WorkflowEffect>>,
         permits: EffectPermits,
     ) -> Self {
@@ -198,7 +203,6 @@ impl WorkflowRuntime {
             host,
             private_db,
             emitter,
-            config_dir,
             effect_tx,
         }
     }

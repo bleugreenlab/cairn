@@ -196,7 +196,12 @@ async fn resolve_start(
     let context = project_context(orch, project_id).await?;
     let commit = resolve_commit(&context, request.commit.as_deref()).await?;
     let live_targets = if request.kind.as_deref().unwrap_or("executor") == "executor" {
-        live_targets_at(&context.store_dir, &commit).await?
+        live_targets_at(
+            config_source(orch, project_id).await?,
+            &context.store_dir,
+            &commit,
+        )
+        .await?
     } else {
         Vec::new()
     };
@@ -320,15 +325,37 @@ fn require_on_default_branch(
     }
 }
 
-/// The live targets `commit` declares (`publish.liveTargets`), validated.
-/// No config, or no `publish` section, declares none.
-async fn live_targets_at(store_dir: &std::path::Path, commit: &str) -> Result<Vec<String>, String> {
+/// The project's selected config source. One that cannot be selected is an
+/// error, never a read of the built commit's tree in its place.
+async fn config_source(
+    orch: &Orchestrator,
+    project_id: &str,
+) -> Result<crate::config::project_source_context::ProjectSourceContext, String> {
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    crate::config::project_source_context::ProjectSourceContext::load_in(
+        &db,
+        &orch.config_dir,
+        project_id,
+    )
+    .await
+    .map_err(|error| format!("the project's config source could not be selected: {error}"))
+}
+
+/// The live targets (`publish.liveTargets`, validated) that `config` governs
+/// for `commit`: that commit's tree for an in-tree project, the config store's
+/// pinned HEAD for a workspace-held one. No config, or no `publish` section,
+/// declares none.
+async fn live_targets_at(
+    config: crate::config::project_source_context::ProjectSourceContext,
+    store_dir: &std::path::Path,
+    commit: &str,
+) -> Result<Vec<String>, String> {
     let (store_dir, commit) = (store_dir.to_path_buf(), commit.to_string());
     let bytes = tokio::task::spawn_blocking(move || {
         crate::config::project_source::resolve(
-            &crate::config::project_source::ProjectConfigSource::InTree {
-                checkout: &store_dir,
-            },
+            &config.source(),
             crate::config::project_source::Revision::At {
                 commit: &commit,
                 reader: &crate::config::tree_readers::ObjectRepoTree {
@@ -380,13 +407,15 @@ async fn start_on_merge(orch: &Orchestrator, project_id: &str) -> Result<(), Str
     {
         return Ok(());
     }
-    // A publication runs the commit's own scripts, so a merge starts none for
-    // an untrusted project.
-    if !crate::config::library::trust::is_trusted(std::path::Path::new(&context.repository)) {
+    // The live targets that make a merge run the commit's scripts are the
+    // config source's declaration: an untrusted in-tree project declares none
+    // in force, while a Workspace store's are trusted by construction.
+    let config = config_source(orch, project_id).await?;
+    if crate::config::project_settings::untrusted_checkout(&config.source()).is_some() {
         return Ok(());
     }
     let commit = resolve_commit(&context, None).await?;
-    let live_targets = live_targets_at(&context.store_dir, &commit).await?;
+    let live_targets = live_targets_at(config, &context.store_dir, &commit).await?;
     if !merge_starts_a_publication(&live_targets) {
         return Ok(());
     }
@@ -1746,8 +1775,14 @@ mod tests {
             std::path::PathBuf::from("../../../../repository/.git"),
         ] {
             std::fs::write(backend.join("git_target"), target.to_str().unwrap()).unwrap();
+            let in_tree = crate::config::project_source_context::ProjectSourceContext {
+                project_id: "project-1".into(),
+                project_key: "P".into(),
+                checkout: repo.clone(),
+                workspace: None,
+            };
             assert_eq!(
-                live_targets_at(&store, &commit).await.unwrap(),
+                live_targets_at(in_tree, &store, &commit).await.unwrap(),
                 ["x86_64-unknown-linux-gnu"]
             );
         }

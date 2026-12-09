@@ -1391,10 +1391,14 @@ async fn project_default_branch(orch: &Orchestrator, project_id: &str) -> Option
     let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .ok()?;
-    crate::orchestrator::base_advance::load_project_default_branch(&db, project_id)
-        .await
-        .ok()
-        .flatten()
+    crate::orchestrator::base_advance::load_project_default_branch(
+        &db,
+        &orch.config_dir,
+        project_id,
+    )
+    .await
+    .ok()
+    .flatten()
 }
 
 // ---------------------------------------------------------------------------

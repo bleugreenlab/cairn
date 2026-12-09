@@ -1505,6 +1505,17 @@ async fn check_verdict_coordinate(
 ) -> Option<CheckVerdictCoordinate> {
     let (project_id, repository, branch, integration_target) =
         gated_ref(ctx, issue_uri).await.ok().flatten()?;
+    let source_db = ctx.db_for_issue(issue_uri).await;
+    if !crate::execution::checks::check_execution_enabled(
+        &source_db,
+        &ctx.orch().config_dir,
+        &project_id,
+    )
+    .await
+    .ok()?
+    {
+        return None;
+    }
     let repository = PathBuf::from(repository);
     let jj_binary_path = ctx.orch().jj_binary_path.clone();
     let config_dir = ctx.orch().config_dir.clone();
@@ -1531,7 +1542,14 @@ async fn check_verdict_coordinate(
                 ..
             },
         ..
-    } = load_checks_contract_at_commit(&repository, &commit).await?;
+    } = load_checks_contract_at_commit(
+        &source_db,
+        &ctx.orch().config_dir,
+        &project_id,
+        &repository,
+        &commit,
+    )
+    .await?;
     let check = checks.get(check_name)?;
 
     let jj = JjEnv::resolve(&jj_binary_path, &config_dir);

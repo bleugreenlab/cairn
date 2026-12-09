@@ -135,11 +135,22 @@ pub(crate) fn lint_baseline(
         transport.missing = Some(why);
         transport
     };
+    let context = match crate::config::project_source_context::ProjectSourceContext::load_blocking(
+        &db, project_id,
+    ) {
+        Ok(context) => context,
+        Err(error) => return missing(transport, error),
+    };
+    if let Err(error) = crate::execution::checks::ensure_check_execution_source(&context.source()) {
+        return missing(transport, error.manual_diagnostic(source.base));
+    }
     match logical_tree_hash(source.jj, source.repository, source.base) {
         Ok(tree) => transport.tree = tree,
         Err(error) => return missing(transport, format!("the base tree is unreadable: {error}")),
     }
-    let Some(contract) = checks_contract_at_commit(source.object_repository, source.base) else {
+    let Some(contract) =
+        checks_contract_at_commit(&context.source(), source.object_repository, source.base)
+    else {
         return missing(
             transport,
             "the base declares no readable checks contract".to_string(),

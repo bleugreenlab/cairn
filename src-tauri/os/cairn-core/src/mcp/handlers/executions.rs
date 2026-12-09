@@ -172,7 +172,6 @@ pub async fn resolve_filing(
     let facts = crate::execution::recipe_resolution::issue_facts(&owning_db, &issue_id).await?;
     let resolution = crate::execution::recipe_resolution::resolve_execution_recipe(
         orch,
-        &owning_db,
         &project_id,
         &facts,
         named,

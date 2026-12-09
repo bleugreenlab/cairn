@@ -21,6 +21,9 @@ async fn change_default(
         &fixture.repo,
         change,
         held,
+        Some(&PrincipalRef::Machine {
+            device_id: "test".into(),
+        }),
         timeout,
         |config| {
             config.setup_commands = Some(vec!["echo changed".to_string()]);
@@ -171,6 +174,9 @@ async fn versioned_noop_config_allows_database_default_transition() {
                 config: ConfigDefault::FollowIfDeclared,
             }),
             None,
+            Some(&PrincipalRef::Machine {
+                device_id: "test".into(),
+            }),
             Duration::from_secs(5),
             |_| Ok(()),
         )

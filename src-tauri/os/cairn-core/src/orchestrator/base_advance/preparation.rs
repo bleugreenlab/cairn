@@ -323,6 +323,9 @@ pub(crate) struct BaseRelationship {
     pub(crate) target_override: Option<String>,
     /// The branch actually prepared onto.
     pub(crate) base_branch: String,
+    /// The Cairn home the project's config source was selected under, so a
+    /// revalidation selects it from the same one.
+    pub(crate) home: PathBuf,
 }
 
 impl BaseRelationship {
@@ -520,6 +523,7 @@ impl PreparedBranch {
         };
         let relationship = load_relationship(
             db,
+            &prepared.home,
             &self.project_id,
             &self.branch,
             Some(&prepared.owner_job_id),
@@ -1741,6 +1745,7 @@ pub(crate) async fn settle_branch_acceptances(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn record_publication_checkpoint(
     db: &LocalDb,
+    home: &Path,
     guard: &JjStoreGuard,
     reservation: &crate::orchestrator::BranchReservation,
     project_id: &str,
@@ -1755,7 +1760,7 @@ pub(crate) async fn record_publication_checkpoint(
     }
     // Enforced, not left to callers: an integration base never resets
     // claims, and only a managed branch (one with a live owner) has them.
-    if load_project_default_branch(db, project_id)
+    if load_project_default_branch(db, home, project_id)
         .await?
         .as_deref()
         == Some(branch)
@@ -4279,6 +4284,7 @@ impl Context<'_> {
     async fn relationship(&self) -> Result<BaseRelationship, PreparationRefusal> {
         load_relationship(
             self.db,
+            &self.orch.config_dir,
             &self.request.project_id,
             &self.request.branch,
             self.request.owner_job_id.as_deref(),
@@ -5187,8 +5193,29 @@ impl Context<'_> {
         let plain_conflict = diagnostic.condition == crate::jj::ConflictCondition::ContentConflict
             && diagnostic.validation.is_none()
             && diagnostic.scaffolding.is_none();
+        // One selected config source for both readings of the base's
+        // declarations. One that cannot be selected declares nothing, as an
+        // unreadable config does: the conflict stands.
+        let config = match crate::config::project_source_context::ProjectSourceContext::load_in(
+            self.db,
+            &self.orch.config_dir,
+            &self.request.project_id,
+        )
+        .await
+        {
+            Ok(config) => Arc::new(config),
+            Err(error) => {
+                log::warn!(
+                    "the config source of project {} could not be selected, so no declared \
+                     settlement applies at {}: {error}",
+                    self.request.project_id,
+                    coordinate.base
+                );
+                return Ok(SettleOutcome::None);
+            }
+        };
         let regenerable = if plain_conflict && !paths.is_empty() {
-            self.regenerate_rules_at(coordinate)
+            self.regenerate_rules_at(coordinate, config.clone())
                 .await
                 .filter(|rules| paths.iter().any(|path| rules.covers(path)))
                 .map(|rules| {
@@ -5218,7 +5245,7 @@ impl Context<'_> {
         }
         Ok(
             match self
-                .declared_plan(coordinate, diagnostic, regenerable.clone())
+                .declared_plan(coordinate, diagnostic, regenerable.clone(), config)
                 .await?
             {
                 DeclaredOutcome::Plan(_) if regenerable.is_some() && !actionable => {
@@ -5240,13 +5267,19 @@ impl Context<'_> {
     async fn regenerate_rules_at(
         &self,
         coordinate: &crate::jj::AdvanceCoordinate,
+        config: Arc<crate::config::project_source_context::ProjectSourceContext>,
     ) -> Option<crate::orchestrator::landing::RegenerateRules> {
         let budget = self.compute_allowance(self.compute_budget);
         let jj = budget.scope(&self.jj.at_operation(&coordinate.operation));
         let (store, base) = (self.store.clone(), coordinate.base.clone());
         let read = tokio::task::spawn_blocking(move || {
             crate::orchestrator::landing::RegenerateRules::from_settings(
-                &crate::orchestrator::landing::landing_settings_at(&jj, &store, &base),
+                &crate::orchestrator::landing::landing_settings_at(
+                    &config.source(),
+                    &jj,
+                    &store,
+                    &base,
+                ),
             )
         });
         let result = match budget.duration() {
@@ -5282,6 +5315,7 @@ impl Context<'_> {
         coordinate: &crate::jj::AdvanceCoordinate,
         diagnostic: &crate::jj::ConflictDiagnostic,
         regenerable: Option<Arc<RegenerablePlan>>,
+        config: Arc<crate::config::project_source_context::ProjectSourceContext>,
     ) -> Result<DeclaredOutcome, PreparationRefusal> {
         use crate::orchestrator::conflict_session::{bounded_store_assessment, AssessmentScope};
         // An unreadable session must not silently drop the basis the plan
@@ -5317,7 +5351,12 @@ impl Context<'_> {
                 let baseline =
                     super::replay_baseline_at(jj, &store, &branch, session.as_ref(), &head, &base)?
                         .unwrap_or_else(|| super::ReplayBaseline::fork_only(&fork));
-                let rules = crate::orchestrator::landing::merge_rules_at(jj, &store, &base);
+                let rules = crate::orchestrator::landing::merge_rules_at(
+                    &config.source(),
+                    jj,
+                    &store,
+                    &base,
+                );
                 let regenerated = |path: &str| {
                     regenerable
                         .as_ref()
@@ -6150,6 +6189,7 @@ fn normalized(name: Option<String>) -> Option<String> {
 /// Read the relationship from the owner's declaration and the project default.
 pub(crate) async fn load_relationship(
     db: &LocalDb,
+    home: &Path,
     project_id: &str,
     branch: &str,
     owner_job_id: Option<&str>,
@@ -6185,7 +6225,7 @@ pub(crate) async fn load_relationship(
             bases,
         });
     }
-    let project_default = load_project_default_branch(db, project_id)
+    let project_default = load_project_default_branch(db, home, project_id)
         .await
         .map_err(PreparationRefusal::Repository)?
         .ok_or_else(|| PreparationRefusal::Unresolved {
@@ -6207,6 +6247,7 @@ pub(crate) async fn load_relationship(
             project_default,
             target_override: None,
             base_branch: target,
+            home: home.to_path_buf(),
         });
     }
     let target_override = normalized(target_override.map(str::to_string));
@@ -6226,6 +6267,7 @@ pub(crate) async fn load_relationship(
         project_default,
         target_override,
         base_branch,
+        home: home.to_path_buf(),
     })
 }
 

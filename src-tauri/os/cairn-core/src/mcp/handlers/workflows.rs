@@ -11,7 +11,7 @@ use crate::execution::delegation::{spawn_workflow_packets, SpawnWorkflowPacketsI
 use crate::execution::jobs::CallBranchPolicy;
 use crate::mcp::handlers::comments_artifacts::validate_against_schema;
 use crate::mcp::handlers::run::{claim_batch_tool_use_id, RunItem};
-use crate::mcp::handlers::skills_resources::{current_run_project, project_path_by_key};
+use crate::mcp::handlers::skills_resources::{current_run_source, project_source_by_key};
 use crate::mcp::handlers::tool_use_correlation::Claim;
 use crate::mcp::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
@@ -44,17 +44,18 @@ pub(crate) async fn invoke_workflow(
     workflow_id: String,
     item: &RunItem,
 ) -> String {
-    let project_path = match project.as_deref() {
-        Some(key) => match project_path_by_key(orch, key).await {
-            Ok(path) => Some(path),
+    let source = match project.as_deref() {
+        Some(key) => match project_source_by_key(orch, key).await {
+            Ok(source) => Some(source),
             Err(e) => return format!("Project `{key}` not found: {e}"),
         },
-        None => current_run_project(orch, request)
-            .await
-            .and_then(|(_, path)| path),
+        None => match current_run_source(orch, request).await {
+            Ok(source) => source,
+            Err(e) => return format!("Could not resolve this project's config source: {e}"),
+        },
     };
 
-    let roots = cairn_config::library::LibraryRoots::at(&orch.config_dir, project_path.as_deref());
+    let roots = crate::config::library_roots::roots(&orch.config_dir, source.as_ref());
     let workflow = match get_workflow(&roots, &workflow_id) {
         Ok(Some(workflow)) => workflow,
         Ok(None) => return format!("Workflow not found: {workflow_id}"),

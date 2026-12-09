@@ -333,9 +333,90 @@ pub struct ResourceFilePlan {
     /// One file carrier per original caller item. Carriers enumerate the paths
     /// for authorization and hashing; mutations below carry the prepared bytes.
     pub changes: Vec<crate::mcp::types::ChangeItem>,
+    /// The checkout head the in-tree effects were planned against; empty when
+    /// the plan carries only store effects.
     pub commit_id: String,
+    /// In-tree checkout effects, keyed by original item index.
+    pub mutations: std::collections::BTreeMap<usize, Vec<ResourceFileMutation>>,
+    /// Effects bound for a Workspace project's configuration store. Its indices
+    /// keep their original resource items in `changes`: they are published as
+    /// one store transaction, never as checkout files.
+    pub workspace: Option<ResourceStorePlan>,
+}
+
+/// Library effects planned against one immutable configuration-store commit.
+/// Paths are store-relative (`skills/x/SKILL.md`, never under `.cairn/`).
+pub struct ResourceStorePlan {
+    pub project_id: String,
+    /// The store commit the effects were planned against; publication is
+    /// refused if the store has moved since.
+    pub sha: String,
     pub mutations: std::collections::BTreeMap<usize, Vec<ResourceFileMutation>>,
 }
+
+impl ResourceStorePlan {
+    /// Bind a preview to the planned store commit and every synthesized byte, so
+    /// an apply after any store change, or with different effects, is stale.
+    pub fn effects_hash(&self) -> ResourceTargetHash {
+        use sha2::{Digest, Sha256};
+        // Hash under tree-relative names so provenance timestamps are treated
+        // as volatile exactly as they are for in-tree effects.
+        let tree_relative = self
+            .mutations
+            .iter()
+            .map(|(index, files)| {
+                let files = files
+                    .iter()
+                    .map(|file| ResourceFileMutation {
+                        path: cairn_config::project_source::tree_rel(&file.path),
+                        before: None,
+                        after: file.after.clone(),
+                    })
+                    .collect();
+                (*index, files)
+            })
+            .collect();
+        let effects = resource_file_effects_hash(&tree_relative);
+        let mut hash = Sha256::new();
+        for part in [
+            "workspace-effects",
+            self.project_id.as_str(),
+            self.sha.as_str(),
+            effects.hash.as_str(),
+        ] {
+            hash.update((part.len() as u64).to_le_bytes());
+            hash.update(part.as_bytes());
+        }
+        ResourceTargetHash {
+            target: format!("workspace-effects:{}", self.project_id),
+            kind: WORKSPACE_EFFECTS_KIND.into(),
+            exists: true,
+            hash: format!("{:x}", hash.finalize()),
+        }
+    }
+
+    /// Every planned effect in item order, as one store transaction applies it:
+    /// a later item's bytes for a path supersede an earlier one's.
+    pub fn store_effects(&self) -> Vec<crate::config::project_config_store::StoreEffect> {
+        use crate::config::project_config_store::StoreEffect;
+        self.mutations
+            .values()
+            .flatten()
+            .map(|file| match &file.after {
+                Some(bytes) => StoreEffect::Write {
+                    path: file.path.clone(),
+                    bytes: bytes.clone(),
+                },
+                None => StoreEffect::Delete {
+                    path: file.path.clone(),
+                },
+            })
+            .collect()
+    }
+}
+
+/// The preview hash kind that binds a Workspace library plan.
+pub const WORKSPACE_EFFECTS_KIND: &str = "workspace-effects";
 
 /// One file effect synthesized by a resource authoring operation. Its expected
 /// bytes belong to the in-flight logical view immediately before this item.

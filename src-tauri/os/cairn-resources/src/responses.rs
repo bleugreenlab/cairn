@@ -1,12 +1,9 @@
-use cairn_config::library::LibraryRoots;
+use crate::library_scope::LibraryScope;
 use cairn_core::config::{responses as cfg, ConfigResult};
-use cairn_core::internal::mcp::{
-    handlers::skills_resources::{current_run_project, project_path_by_key},
-    types::McpCallbackRequest,
-};
+use cairn_core::internal::mcp::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_uri::*;
-use std::{collections::BTreeMap, path::PathBuf};
+use std::collections::BTreeMap;
 async fn history_scope(o: &Orchestrator, project: Option<&str>) -> Result<String, String> {
     let Some(project) = project else {
         return Ok("workspace".into());
@@ -22,33 +19,14 @@ async fn history_scope(o: &Orchestrator, project: Option<&str>) -> Result<String
             .ok_or_else(|| format!("Project not found: {project}"))?;
     Ok(format!("project:{id}"))
 }
-async fn scope(
-    o: &Orchestrator,
-    r: &McpCallbackRequest,
-    p: Option<&str>,
-) -> Result<(Option<String>, Option<PathBuf>), String> {
-    if let Some(k) = p {
-        Ok((
-            Some(cairn_uri::canonical_project(k)),
-            Some(project_path_by_key(o, k).await?),
-        ))
-    } else {
-        Ok(match current_run_project(o, r).await {
-            Some((k, p)) => (Some(k), p),
-            None => (None, None),
-        })
-    }
-}
 pub(crate) async fn collection(
     o: &Orchestrator,
     r: &McpCallbackRequest,
     p: Option<&str>,
 ) -> Result<String, String> {
-    let (k, path) = match scope(o, r, p).await {
-        Ok(x) => x,
-        Err(e) => return Err(e),
-    };
-    let list = match cfg::list_responses(&LibraryRoots::at(&o.config_dir, path.as_deref())) {
+    let scope = LibraryScope::resolve(o, r, p).await?;
+    let k = scope.project_key().map(str::to_owned);
+    let list = match cfg::list_responses(&scope.roots) {
         Ok(x) => x,
         Err(e) => return Err(e),
     };
@@ -141,11 +119,9 @@ pub(crate) async fn member(
     id: &str,
     p: Option<&str>,
 ) -> Result<String, String> {
-    let (k, path) = match scope(o, r, p).await {
-        Ok(x) => x,
-        Err(e) => return Err(e),
-    };
-    let x = match cfg::get_response(&LibraryRoots::at(&o.config_dir, path.as_deref()), id) {
+    let scope = LibraryScope::resolve(o, r, p).await?;
+    let k = scope.project_key().map(str::to_owned);
+    let x = match cfg::get_response(&scope.roots, id) {
         Ok(Some(x)) if p.is_none() || x.is_project_scoped() => x,
         Ok(_) => return Err(format!("Response not found: {id}")),
         Err(e) => return Err(e),

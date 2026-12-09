@@ -1258,8 +1258,8 @@ pub(crate) const PS_ACCOUNT_OVERRIDES: KeySpec = KeySpec::with_aliases(
 );
 pub(crate) const PS_REFERENCES: KeySpec = KeySpec::new(
     "references",
-    KeyType::Object,
-    "{add[{name, git|path, description?, branch?}], remove[names], refresh[names]}",
+    KeyType::Any,
+    "{add[{name, git|path, description?, branch?}], remove[names], refresh[names]}; Workspace also accepts a complete reference array or null reset",
 );
 
 // --- posts ---

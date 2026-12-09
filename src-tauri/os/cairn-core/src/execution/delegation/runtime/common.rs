@@ -97,17 +97,6 @@ pub(super) async fn select_optional_text(
     .await
 }
 
-pub(super) async fn project_repo_path(db: &LocalDb, project_id: &str) -> Option<String> {
-    select_optional_text(
-        db,
-        "SELECT repo_path FROM projects WHERE id = ?1",
-        project_id,
-    )
-    .await
-    .ok()
-    .flatten()
-}
-
 /// Resolve just the caller's node job_id from authenticated run identity.
 /// Exposed at crate visibility so
 /// the blocking-append router can compare the caller against each task append's
@@ -199,13 +188,9 @@ pub(super) async fn ensure_task_execution_context(
     // it is seeded with the host's OWN agent — so the fence walk never lands on a
     // snapshot missing the agent that is running. Delegated agents join this same
     // map later through the entry API and will not clobber it.
-    let project_path = project_repo_path(&db, &job.project_id)
-        .await
-        .map(std::path::PathBuf::from);
     crate::execution::jobs::ensure_host_agent_snapshot(
         orch,
         &job,
-        project_path.as_deref(),
         crate::execution::jobs::SnapshotFreshness::for_job(&job),
     )
     .await?

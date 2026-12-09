@@ -102,14 +102,22 @@ pub struct SetCatchUpMode<'a> {
 /// The same declared base used by demand catch-up preparation.
 pub async fn base_branch(
     db: &LocalDb,
+    home: &Path,
     project_id: &str,
     branch: &str,
     job_id: &str,
 ) -> Result<String, String> {
-    super::base_advance::preparation::load_relationship(db, project_id, branch, Some(job_id), None)
-        .await
-        .map(|relationship| relationship.base_branch)
-        .map_err(|error| error.to_string())
+    super::base_advance::preparation::load_relationship(
+        db,
+        home,
+        project_id,
+        branch,
+        Some(job_id),
+        None,
+    )
+    .await
+    .map(|relationship| relationship.base_branch)
+    .map_err(|error| error.to_string())
 }
 
 fn glob_matcher(pattern: &str) -> Result<globset::GlobMatcher, String> {

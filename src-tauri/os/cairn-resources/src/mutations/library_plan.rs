@@ -92,12 +92,13 @@ pub(crate) async fn plan(
     request: &McpCallbackRequest,
     changes: &[ChangeItem],
     preview: bool,
+    refused: &[usize],
 ) -> Result<Option<ResourceFilePlan>, ResourceMutationFailure> {
-    if request.run_id.is_none() {
-        return Ok(None);
-    }
     let mut addressed = Vec::new();
     for (index, item) in changes.iter().enumerate() {
+        if refused.contains(&index) {
+            continue;
+        }
         let Some(resource) = cairn_uri::parse_uri(&item.target) else {
             continue;
         };
@@ -122,14 +123,30 @@ pub(crate) async fn plan(
     }
     let fail = |index, error| super::build_failure(index, &changes[index], error);
     let index = addressed[0].0;
-    let (run, db) = run_context::lookup_run_routed(&orch.db, request)
-        .await
-        .map_err(|e| fail(index, e))?;
+    let (run, db, project_id, project_key) = if request.run_id.is_some() {
+        let (run, db) = run_context::lookup_run_routed(&orch.db, request)
+            .await
+            .map_err(|e| fail(index, e))?;
+        let id = run.project_id.clone();
+        let key = run.project_key.clone();
+        (Some(run), db, id, key)
+    } else {
+        let Some(project) = addressed
+            .iter()
+            .find_map(|(_, _, project, _)| project.as_deref())
+        else {
+            return Ok(None);
+        };
+        let (db, id, _, _) = super::projects::resolve_project(orch, project)
+            .await
+            .map_err(|e| fail(index, e))?;
+        (None, db, id, project.to_string())
+    };
     for (index, _, project, _) in &addressed {
         if project.as_ref().is_some_and(|p| {
-            cairn_uri::canonical_project(p) != cairn_uri::canonical_project(&run.project_key)
+            cairn_uri::canonical_project(p) != cairn_uri::canonical_project(&project_key)
         }) {
-            return Err(fail(*index,format!("Project library writes must match the caller's project ({}). Use a child issue / branch in the target project, or the workspace layer.",run.project_key)));
+            return Err(fail(*index,format!("Project library writes must match the caller's project ({}). Use a child issue / branch in the target project, or the workspace layer.",project_key)));
         }
     }
     let needs_project = addressed.iter().any(|(index, _, project, _)| {
@@ -142,29 +159,47 @@ pub(crate) async fn plan(
                 == Some("project")
     });
     if !needs_project
-        && (addressed
+        && addressed
             .iter()
             .all(|(index, _, _, _)| changes[*index].mode == ChangeMode::Create)
-            || cairn_core::internal::mcp::handlers::skills_resources::current_run_project(
-                orch, request,
-            )
-            .await
-            .and_then(|(_, path)| path)
-            .is_none())
     {
         return Ok(None);
     }
-    let resolution = branch::resolve_current_for_read(orch, request)
-        .await
-        .map_err(|e| fail(index, e))?;
-    let mut bytes = cairn_core::internal::mcp::handlers::write::library_planning_files(
-        &resolution,
-        request,
-        changes,
+    let context = cairn_core::config::project_source_context::ProjectSourceContext::load_in(
+        &db,
+        &orch.config_dir,
+        &project_id,
     )
-    .map_err(|e| fail(index, e))?
-    .into_iter()
-    .collect::<BTreeMap<_, _>>();
+    .await
+    .map_err(|e| fail(index, e))?;
+    if run.is_none() && !context.is_workspace() {
+        return Ok(None);
+    }
+    let resolution = if context.is_workspace() {
+        None
+    } else {
+        Some(
+            branch::resolve_current_for_read(orch, request)
+                .await
+                .map_err(|e| fail(index, e))?,
+        )
+    };
+    let mut bytes = if let Some(snapshot) = &context.workspace {
+        snapshot
+            .files()
+            .iter()
+            .map(|(path, bytes)| (cairn_config::project_source::tree_rel(path), bytes.clone()))
+            .collect()
+    } else {
+        cairn_core::internal::mcp::handlers::write::library_planning_files(
+            resolution.as_ref().expect("InTree resolution"),
+            request,
+            changes,
+        )
+        .map_err(|e| fail(index, e))?
+        .into_iter()
+        .collect::<BTreeMap<_, _>>()
+    };
     let mut files = bytes
         .iter()
         .map(|(path, bytes)| {
@@ -180,7 +215,7 @@ pub(crate) async fn plan(
     let mut preceding = 0;
     for (index, kind, project, id) in addressed {
         for earlier in &changes[preceding..index] {
-            if earlier.target.starts_with("file:") {
+            if !context.is_workspace() && earlier.target.starts_with("file:") {
                 // Failed edits leave the view unchanged; the normal interpreter
                 // reports them at their original position during publication.
                 if cairn_core::internal::mcp::handlers::write::advance_file_planning_bytes(
@@ -229,16 +264,26 @@ pub(crate) async fn plan(
         if !project_write {
             continue;
         }
-        if !preview {
+        if !preview && !context.is_workspace() {
             let own = db
                 .query_opt_text(
                     "SELECT branch FROM jobs WHERE id = ?1 AND project_id = ?2",
-                    (run.job_id.clone(), run.project_id.clone()),
+                    (
+                        run.as_ref().expect("InTree agent").job_id.clone(),
+                        project_id.clone(),
+                    ),
                 )
                 .await
                 .map_err(|e| fail(index, e.to_string()))?;
             if own.as_deref().is_none_or(|b| b.trim().is_empty())
-                || own.as_deref() == Some(resolution.default_branch.as_str())
+                || own.as_deref()
+                    == Some(
+                        resolution
+                            .as_ref()
+                            .expect("InTree resolution")
+                            .default_branch
+                            .as_str(),
+                    )
             {
                 return Err(fail(index,"Project library writes require a job with its own branch. Create a child issue / branch so the definition arrives by review, or use the workspace layer. To validate without persistence, use preview:true.".to_string()));
             }
@@ -270,7 +315,7 @@ pub(crate) async fn plan(
         } else {
             plan_other(
                 orch,
-                &run.project_key,
+                &project_key,
                 kind,
                 item.mode,
                 id.as_deref(),
@@ -301,7 +346,7 @@ pub(crate) async fn plan(
             let old = files.get(&meta_path).map(String::as_str);
             let source_issue = super::payload_str(payload, "sourceIssue", &[])
                 .map(str::to_owned)
-                .or_else(|| run.issue_key());
+                .or_else(|| run.as_ref().and_then(|run| run.issue_key()));
             let content = cairn_core::config::skills::render_skill_meta(
                 old,
                 cairn_core::config::skills::SkillMetaUpdate {
@@ -341,7 +386,14 @@ pub(crate) async fn plan(
             }
         }
         mutations.insert(index, effects);
-        replacements.push((index, vec![carrier]));
+        replacements.push((
+            index,
+            if context.is_workspace() {
+                vec![item.clone()]
+            } else {
+                vec![carrier]
+            },
+        ));
     }
     if replacements.is_empty() {
         return Ok(None);
@@ -349,10 +401,31 @@ pub(crate) async fn plan(
     for (index, planned) in replacements.into_iter().rev() {
         lowered.splice(index..=index, planned);
     }
+    let workspace = if let Some(snapshot) = &context.workspace {
+        for effects in mutations.values_mut() {
+            for effect in effects {
+                effect.path = effect
+                    .path
+                    .strip_prefix(&format!("{}/", cairn_config::project_source::PROJECT_DIR))
+                    .ok_or_else(|| fail(index, "Library effect outside definitions root".into()))?
+                    .to_string();
+            }
+        }
+        Some(
+            cairn_core::internal::resource_support::values::ResourceStorePlan {
+                project_id,
+                sha: snapshot.sha().to_string(),
+                mutations: std::mem::take(&mut mutations),
+            },
+        )
+    } else {
+        None
+    };
     Ok(Some(ResourceFilePlan {
         changes: lowered,
-        commit_id: resolution.commit_id,
+        commit_id: resolution.map(|r| r.commit_id).unwrap_or_default(),
         mutations,
+        workspace,
     }))
 }
 async fn plan_other(
@@ -466,21 +539,22 @@ pub(super) async fn refuse_direct(
         .as_ref()
         .and_then(|p| p.get("layer"))
         .and_then(|v| v.as_str());
-    let project_path = super::scope_project_path(orch, request, project).await?;
-    let implicit = id.zip(project_path.as_ref()).is_some_and(|(id, root)| {
-        let path = cairn_config::project_source::library_dir(root).join(kind.item_rel_path(id));
+    let scope = crate::library_scope::LibraryScope::resolve(orch, request, project).await?;
+    let directory = scope
+        .roots
+        .project_origin()
+        .and_then(|origin| scope.roots.layer_dir(kind, &origin));
+    let implicit = id.zip(directory.as_ref()).is_some_and(|(id, dir)| {
+        let relative = kind.item_rel_path(id);
+        let tail = relative
+            .split_once('/')
+            .map_or(relative.as_str(), |(_, tail)| tail);
+        let path = dir.join(tail);
         path.exists()
             || path.with_extension("yml").exists()
-            || (kind == LibraryKind::Skill
-                && cairn_config::project_source::library_kind_dir(root, "skills")
-                    .join(format!("{id}.md"))
-                    .exists())
+            || (kind == LibraryKind::Skill && dir.join(format!("{id}.md")).exists())
             || (kind == LibraryKind::Recipe
-                && std::fs::read_dir(cairn_config::project_source::library_kind_dir(
-                    root, "recipes",
-                ))
-                .ok()
-                .is_some_and(|entries| {
+                && std::fs::read_dir(dir).ok().is_some_and(|entries| {
                     entries.flatten().any(|entry| {
                         let path = entry.path();
                         path.file_stem()
@@ -488,8 +562,8 @@ pub(super) async fn refuse_direct(
                             .is_some_and(|stem| stem.eq_ignore_ascii_case(id))
                             && path
                                 .extension()
-                                .and_then(|extension| extension.to_str())
-                                .is_some_and(|extension| matches!(extension, "yaml" | "yml"))
+                                .and_then(|ext| ext.to_str())
+                                .is_some_and(|ext| matches!(ext, "yaml" | "yml"))
                     })
                 }))
     });
@@ -497,10 +571,22 @@ pub(super) async fn refuse_direct(
         || layer == Some("project")
         || (layer != Some("workspace") && item.mode != ChangeMode::Create && implicit)
     {
+        if scope
+            .source
+            .as_ref()
+            .is_some_and(|source| source.is_workspace())
+        {
+            return Err("Workspace project library writes must publish through their attributed store transaction; no definition was changed.".into());
+        }
         if request.run_id.is_some() {
             return Err("Project library writes must flow through write's logical branch transaction. Use a child issue / branch, or the workspace layer; use preview:true to validate without persistence.".into());
         }
-        cairn_core::config::ensure_project_config_write_allowed(project_path.as_deref())?;
+        cairn_core::config::ensure_project_config_write_allowed(
+            scope
+                .source
+                .as_ref()
+                .map(|source| source.checkout.as_path()),
+        )?;
     }
     Ok(())
 }
@@ -676,6 +762,124 @@ fn skill_package_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn workspace_library_plan_is_ordered_branchless_and_preview_only() {
+        use cairn_common::identity::PrincipalRef;
+        use cairn_core::config::project_config_store::ProjectConfigStore;
+        use cairn_core::internal::{
+            db::DbState,
+            orchestrator::OrchestratorBuilder,
+            services::{testing::TestServicesBuilder, RealClock},
+            storage::{LocalDb, SearchIndex},
+        };
+        use std::sync::Arc;
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let checkout = temp.path().join("checkout");
+        std::fs::create_dir_all(checkout.join(".cairn/agents")).unwrap();
+        std::fs::write(
+            checkout.join(".cairn/agents/stored.md"),
+            "planted checkout bytes",
+        )
+        .unwrap();
+        let db = Arc::new(
+            LocalDb::open_migrated_for_test(temp.path().join("library.db"))
+                .await
+                .unwrap(),
+        );
+        let project = cairn_core::projects::crud::create_db(
+            &db,
+            &RealClock,
+            &cairn_core::models::CreateProject {
+                id: None,
+                name: "Library".into(),
+                key: "library".into(),
+                repo_path: checkout.to_string_lossy().into_owned(),
+            },
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "UPDATE projects SET config_source = 'workspace' WHERE id = ?1",
+            (project.id.clone(),),
+        )
+        .await
+        .unwrap();
+        let store = ProjectConfigStore::initialize(
+            &home,
+            &project.id,
+            &PrincipalRef::Machine {
+                device_id: "library-test".into(),
+            },
+        )
+        .unwrap();
+        let before = store.snapshot().unwrap().sha().to_string();
+        let state = Arc::new(DbState::new(
+            db,
+            Arc::new(SearchIndex::open_or_create(temp.path().join("search")).unwrap()),
+        ));
+        let orch = OrchestratorBuilder::new(
+            state,
+            Arc::new(TestServicesBuilder::new().build()),
+            home,
+            Arc::new(crate::ResourcesHost),
+        )
+        .build();
+        let request = McpCallbackRequest {
+            cwd: checkout.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let changes = vec![
+            ChangeItem {
+                target: "cairn://p/library/agents".into(),
+                mode: ChangeMode::Create,
+                payload: Some(
+                    serde_json::json!({"name":"Stored", "description":"Stored fixture", "prompt":"first"}),
+                ),
+            },
+            ChangeItem {
+                target: "cairn://p/library/agents/stored".into(),
+                mode: ChangeMode::Patch,
+                payload: Some(serde_json::json!({"prompt":"second"})),
+            },
+        ];
+        let prepared = plan(&orch, &request, &changes, true, &[])
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(prepared.mutations.is_empty());
+        assert!(prepared.commit_id.is_empty());
+        assert!(prepared
+            .changes
+            .iter()
+            .all(|item| !item.target.starts_with("file:")));
+        let workspace = prepared.workspace.unwrap();
+        assert_eq!(workspace.sha, before);
+        assert_eq!(workspace.mutations[&0][0].path, "agents/stored.md");
+        assert_eq!(
+            workspace.mutations[&1][0].before,
+            workspace.mutations[&0][0].after
+        );
+        assert!(
+            String::from_utf8(workspace.mutations[&1][0].after.clone().unwrap())
+                .unwrap()
+                .contains("second")
+        );
+        for item in &changes {
+            let resource = cairn_uri::parse_uri(&item.target).unwrap();
+            let error = refuse_direct(&orch, &request, &resource, item)
+                .await
+                .unwrap_err();
+            assert!(error.contains("attributed store transaction"), "{error}");
+        }
+        assert_eq!(store.snapshot().unwrap().sha(), before);
+        assert_eq!(
+            std::fs::read_to_string(checkout.join(".cairn/agents/stored.md")).unwrap(),
+            "planted checkout bytes"
+        );
+    }
+
     #[test]
     fn skill_definition_and_metadata_share_one_file_carrier() {
         let package = tempfile::tempdir().unwrap();

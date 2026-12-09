@@ -7,14 +7,11 @@
 //! informational note rather than a mutation, because recipes own no mutation and
 //! the collection is not tied to a specific issue.
 
-use cairn_config::library::{self, LibraryKind, LibraryRoots, Listed};
-use std::path::PathBuf;
+use cairn_config::library::{self, LibraryKind, Listed};
 
+use crate::library_scope::LibraryScope;
 use cairn_core::config::recipes::{self as config_recipes, FileRecipe};
 use cairn_core::config::ConfigResult;
-use cairn_core::internal::mcp::handlers::skills_resources::{
-    current_run_project, project_path_by_key,
-};
 use cairn_core::internal::mcp::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::library_listing::{
@@ -51,50 +48,21 @@ fn render_rows(
     )
 }
 
-/// Resolve the project key + repo path for the requested scope.
-///
-/// Explicit project: key→path (error surfaced). Contextual: current run project,
-/// falling back to `(None, None)` when no run context resolves — matching the
-/// skills collection's behavior.
-async fn resolve_scope(
-    orch: &Orchestrator,
-    request: &McpCallbackRequest,
-    explicit_project: Option<&str>,
-) -> Result<(Option<String>, Option<PathBuf>), String> {
-    if let Some(project) = explicit_project {
-        let path = project_path_by_key(orch, project).await?;
-        Ok((Some(cairn_uri::canonical_project(project)), Some(path)))
-    } else {
-        match current_run_project(orch, request).await {
-            Some((key, path)) => Ok((Some(key), path)),
-            None => Ok((None, None)),
-        }
-    }
-}
-
 /// Render the recipes collection (workspace + project, project shadows workspace by id).
 pub(crate) async fn read_recipes_collection(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     explicit_project: Option<&str>,
 ) -> Result<String, String> {
-    let (project_key, project_path) = match resolve_scope(orch, request, explicit_project).await {
-        Ok(scope) => scope,
-        Err(e) => return Err(e),
-    };
-
-    let rows = match config_recipes::list_recipe_rows(&LibraryRoots::at(
-        &orch.config_dir,
-        project_path.as_deref(),
-    )) {
+    let scope = LibraryScope::resolve(orch, request, explicit_project).await?;
+    let rows = match config_recipes::list_recipe_rows(&scope.roots) {
         Ok(rows) => rows,
         Err(e) => return Err(format!("Error listing recipes: {e}")),
     };
-    let policy =
-        cairn_core::config::contextual_packages::load_contextual_packages(project_path.as_deref());
+    let policy = scope.contextual_packages();
     Ok(render_rows(
         rows,
-        project_key.as_deref(),
+        scope.project_key(),
         explicit_project.is_some(),
         &policy,
     ))
@@ -111,15 +79,8 @@ pub(crate) async fn read_recipe(
     recipe_id: &str,
     explicit_project: Option<&str>,
 ) -> Result<String, String> {
-    let (project_key, project_path) = match resolve_scope(orch, request, explicit_project).await {
-        Ok(scope) => scope,
-        Err(e) => return Err(e),
-    };
-
-    let resolved = match config_recipes::resolve_recipe(
-        &LibraryRoots::at(&orch.config_dir, project_path.as_deref()),
-        recipe_id,
-    ) {
+    let scope = LibraryScope::resolve(orch, request, explicit_project).await?;
+    let resolved = match config_recipes::resolve_recipe(&scope.roots, recipe_id) {
         Ok(resolved) => resolved,
         Err(error) if error.is_not_found() => return Err(not_found(recipe_id, explicit_project)),
         // Untrusted, colliding or unreadable: the refusal names
@@ -133,8 +94,7 @@ pub(crate) async fn read_recipe(
         return Err(not_found(recipe_id, explicit_project));
     }
     let recipe = &resolved.item;
-    let policy =
-        cairn_core::config::contextual_packages::load_contextual_packages(project_path.as_deref());
+    let policy = scope.contextual_packages();
     if !policy.is_selected(
         cairn_core::config::contextual_packages::ContextualPackageKind::Recipe,
         recipe_id,
@@ -147,20 +107,7 @@ pub(crate) async fn read_recipe(
         Ok(source) => source,
         Err(e) => return Err(format!("Error reading recipe source: {e}")),
     };
-    let project_id = match project_key.as_deref() {
-        Some(key) => orch
-            .db
-            .local
-            .query_text(
-                "SELECT id FROM projects WHERE UPPER(key) = UPPER(?1) LIMIT 1",
-                (key.to_string(),),
-            )
-            .await
-            .ok()
-            .flatten(),
-        None => None,
-    };
-    let diagnostics = orch.decision_diagnostics(&recipe.recipe.nodes, project_id.as_deref());
+    let diagnostics = orch.decision_diagnostics(&recipe.recipe.nodes, scope.project_id());
     Ok(render_recipe_full_source(&resolved, &source, &diagnostics))
 }
 

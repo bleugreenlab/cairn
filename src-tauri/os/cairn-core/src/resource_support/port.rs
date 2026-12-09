@@ -49,12 +49,14 @@ pub trait ResourcePort: Send + Sync {
     // ── writes ─────────────────────────────────────────────
     /// Plan file-backed resource writes without persisting anything. The engine
     /// publishes the returned relative file edits through its normal transaction.
+    /// `refused` items were already refused on their own and are never planned.
     async fn plan_file_changes(
         &self,
         _orch: &Orchestrator,
         _request: &McpCallbackRequest,
         _changes: &[ChangeItem],
         _preview: bool,
+        _refused: &[usize],
     ) -> Result<Option<super::values::ResourceFilePlan>, ResourceMutationFailure> {
         Ok(None)
     }

@@ -112,9 +112,9 @@ pub fn normalize_bundles(values: &mut Vec<String>) -> Result<(), String> {
 }
 
 pub fn load_contextual_packages(
-    project_path: Option<&std::path::Path>,
+    source: Option<&crate::project_source::ProjectConfigSource<'_>>,
 ) -> ContextualPackagesConfig {
-    let mut config: ContextualPackagesConfig = project_path
+    let mut config: ContextualPackagesConfig = source
         .map(super::project_settings::load_project_settings_read_only)
         .and_then(|settings| settings.contextual_packages)
         .unwrap_or_default();

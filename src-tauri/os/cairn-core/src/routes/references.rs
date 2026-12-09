@@ -14,16 +14,16 @@
 use super::definition::Bindable;
 use super::{ArgumentBinding, RouteDefinition, RouteGraph, RouteNodeConfig, RouteSink};
 use crate::orchestrator::Orchestrator;
-use cairn_config::library::LibraryRoots;
 use cairn_uri::{parse_uri, CairnResource};
-use std::path::Path;
 
+/// Validate references against `project_id`'s selected config source, or the
+/// workspace alone for `None`.
 pub async fn validate_references(
     orch: &Orchestrator,
     route: &RouteDefinition,
-    project_path: Option<&Path>,
+    project_id: Option<&str>,
 ) -> Result<(), String> {
-    let roots = LibraryRoots::at(&orch.config_dir, project_path);
+    let roots = orch.library_roots_async(project_id).await?;
     validate_references_with(
         orch,
         route,

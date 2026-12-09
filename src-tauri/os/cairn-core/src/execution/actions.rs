@@ -612,8 +612,12 @@ struct EffectivePrBase {
     substituted: bool,
 }
 
-async fn project_default_branch(db: &LocalDb, project_id: &str) -> Result<String, String> {
-    crate::orchestrator::base_advance::load_project_default_branch(db, project_id)
+async fn project_default_branch(
+    db: &LocalDb,
+    home: &std::path::Path,
+    project_id: &str,
+) -> Result<String, String> {
+    crate::orchestrator::base_advance::load_project_default_branch(db, home, project_id)
         .await?
         .ok_or_else(|| format!("Project {project_id} has no integration default"))
 }
@@ -626,7 +630,7 @@ async fn resolve_effective_pr_base(
     has_remote: bool,
     recorded_base: Option<&str>,
 ) -> Result<EffectivePrBase, String> {
-    let default_branch = project_default_branch(db, project_id).await?;
+    let default_branch = project_default_branch(db, &vcs.config_dir, project_id).await?;
     let Some(recorded_base) = recorded_base.map(str::trim).filter(|base| !base.is_empty()) else {
         return Ok(EffectivePrBase {
             branch: default_branch,

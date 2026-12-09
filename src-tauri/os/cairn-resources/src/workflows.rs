@@ -6,17 +6,13 @@
 //! project collection is project-only. Read-only: workflows are invoked as a
 //! `run` target, not mutated through resource writes.
 
-use cairn_config::library::LibraryRoots;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 
 use cairn_db::models::OutputSchema;
 
+use crate::library_scope::LibraryScope;
 use cairn_core::config::workflows::{self as config_workflows, FileWorkflow};
 use cairn_core::config::ConfigResult;
-use cairn_core::internal::mcp::handlers::skills_resources::{
-    current_run_project, project_path_by_key,
-};
 use cairn_core::internal::mcp::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_uri::{build_project_workflow_uri, build_workflow_uri};
@@ -41,38 +37,15 @@ fn workflow_link(workflow: &FileWorkflow, project_key: Option<&str>) -> String {
     }
 }
 
-/// Resolve the project key + repo path for the requested scope. Mirrors agents.
-async fn resolve_scope(
-    orch: &Orchestrator,
-    request: &McpCallbackRequest,
-    explicit_project: Option<&str>,
-) -> Result<(Option<String>, Option<PathBuf>), String> {
-    if let Some(project) = explicit_project {
-        let path = project_path_by_key(orch, project).await?;
-        Ok((Some(cairn_uri::canonical_project(project)), Some(path)))
-    } else {
-        match current_run_project(orch, request).await {
-            Some((key, path)) => Ok((Some(key), path)),
-            None => Ok((None, None)),
-        }
-    }
-}
-
 /// Render the workflows collection (project shadows workspace by id).
 pub(crate) async fn read_workflows_collection(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     explicit_project: Option<&str>,
 ) -> Result<String, String> {
-    let (project_key, project_path) = match resolve_scope(orch, request, explicit_project).await {
-        Ok(scope) => scope,
-        Err(e) => return Err(e),
-    };
-
-    let workflows = match config_workflows::list_workflows(&LibraryRoots::at(
-        &orch.config_dir,
-        project_path.as_deref(),
-    )) {
+    let scope = LibraryScope::resolve(orch, request, explicit_project).await?;
+    let project_key = scope.project_key();
+    let workflows = match config_workflows::list_workflows(&scope.roots) {
         Ok(workflows) => workflows,
         Err(e) => return Err(format!("Error listing workflows: {e}")),
     };
@@ -86,7 +59,7 @@ pub(crate) async fn read_workflows_collection(
         }
     }
 
-    let header = match project_key.as_deref() {
+    let header = match project_key {
         Some(key) => format!("# Workflows — {key} context\n\n"),
         None => "# Workflows — workspace\n\n".to_string(),
     };
@@ -100,7 +73,7 @@ pub(crate) async fn read_workflows_collection(
             out.push_str(&format!(
                 "- [{}]({}) [{}] — {}\n",
                 workflow.id,
-                workflow_link(workflow, project_key.as_deref()),
+                workflow_link(workflow, project_key),
                 scope_label(workflow),
                 workflow.name,
             ));
@@ -118,15 +91,8 @@ pub(crate) async fn read_workflow(
     workflow_id: &str,
     explicit_project: Option<&str>,
 ) -> Result<String, String> {
-    let (_, project_path) = match resolve_scope(orch, request, explicit_project).await {
-        Ok(scope) => scope,
-        Err(e) => return Err(e),
-    };
-
-    let workflow = match config_workflows::get_workflow(
-        &LibraryRoots::at(&orch.config_dir, project_path.as_deref()),
-        workflow_id,
-    ) {
+    let scope = LibraryScope::resolve(orch, request, explicit_project).await?;
+    let workflow = match config_workflows::get_workflow(&scope.roots, workflow_id) {
         Ok(Some(workflow)) => workflow,
         Ok(None) => return Err(not_found(workflow_id, explicit_project)),
         Err(e) => return Err(format!("Error loading workflow: {e}")),

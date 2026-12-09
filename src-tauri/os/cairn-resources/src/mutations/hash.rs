@@ -42,14 +42,9 @@ async fn hash_skill_target(
         _ => return Ok(None),
     };
 
-    let project_path =
-        super::scope_project_path(orch, request, explicit_project.as_deref()).await?;
-    let skill = skills_resources::resolve_skill_for_scope(
-        &orch.config_dir,
-        &skill_id,
-        explicit_project.is_some(),
-        project_path.as_deref(),
-    )?;
+    let roots = super::scope_roots(orch, request, explicit_project.as_deref()).await?;
+    let skill =
+        skills_resources::resolve_skill_for_scope(&roots, &skill_id, explicit_project.is_some())?;
     let exists = skill.is_some();
     let value = match skill {
         Some(skill) => serde_json::json!({

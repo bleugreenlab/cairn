@@ -15,6 +15,10 @@
 //! a new cadence together with the code that reads it, which is the ordinary
 //! way a cadence is added. The judgement itself is cairn-config's
 //! [`judge_landing_config`]; this module reads the three sides and words it.
+//!
+//! Only an in-tree project's config travels with a landing. A workspace-held
+//! project's config lives in its config store, so a `.cairn/config.yaml` in
+//! the landed tree is inert content and is never read here.
 
 use std::path::{Path, PathBuf};
 
@@ -24,6 +28,8 @@ use crate::config::project_settings::{
 };
 
 use super::context::LandingSubject;
+use crate::config::project_source_context::ProjectSourceContext;
+use crate::orchestrator::Orchestrator;
 
 use crate::config::project_source::{resolve, ProjectConfigSource, Revision, CONFIG_REL_PATH};
 use crate::config::tree_readers::ObjectRepoTree;
@@ -42,10 +48,26 @@ use crate::config::tree_readers::ObjectRepoTree;
 /// target: nothing is resolved through jj (whose loader may settle
 /// operations), and only the two exact commits are read, through Git.
 pub(super) async fn preflight_landing_config(
+    orch: &Orchestrator,
     merge_context: &LandingSubject,
     target_tip: &str,
     landing: &str,
 ) -> Result<Option<String>, String> {
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, &merge_context.project_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let config = ProjectSourceContext::load_in(&db, &orch.config_dir, &merge_context.project_id)
+        .await
+        .map_err(|error| {
+            format!(
+                "Refusing to merge `{}` into `{}`: the project's config source could not be \
+                 selected, so whether the landing changes its config is unknown: {error}",
+                merge_context.source_branch, merge_context.target_branch
+            )
+        })?;
+    if config.is_workspace() {
+        return Ok(None);
+    }
     let repository = PathBuf::from(&merge_context.repo_path);
     let (source, target) = (
         merge_context.source_branch.clone(),
@@ -54,7 +76,7 @@ pub(super) async fn preflight_landing_config(
     let judgement = {
         let (target_tip, landing) = (target_tip.to_string(), landing.to_string());
         tokio::task::spawn_blocking(move || {
-            let sides = ConfigSides::read(&repository, &target_tip, &landing)?;
+            let sides = ConfigSides::read(&config.source(), &repository, &target_tip, &landing)?;
             Some(judge_landing_config(
                 sides.fork.as_deref(),
                 sides.target.as_deref(),
@@ -88,12 +110,17 @@ struct ConfigSides {
 }
 
 impl ConfigSides {
-    fn read(repository: &Path, target_tip: &str, head: &str) -> Option<Self> {
+    fn read(
+        config: &ProjectConfigSource<'_>,
+        repository: &Path,
+        target_tip: &str,
+        head: &str,
+    ) -> Option<Self> {
         // The managed store shares the project repository's objects, so its
         // commits are read there.
         let read = |commit: &str| {
             resolve(
-                &ProjectConfigSource::InTree { checkout: repository },
+                config,
                 Revision::At { commit, reader: &ObjectRepoTree { repo: repository.to_path_buf() } },
             ).map(|resolved| resolved.bytes)
             .map_err(|error| {

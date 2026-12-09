@@ -16,8 +16,21 @@ pub trait TreeReader {
     fn file_at(&self, commit: &str, rel_path: &str) -> Result<Option<Vec<u8>>, String>;
 }
 
+/// Immutable access injected by core. It never reads the code checkout.
+pub trait WorkspaceSnapshotAccess: Send + Sync {
+    fn project_id(&self) -> &str;
+    fn sha(&self) -> &str;
+    fn file(&self, path: &str) -> Result<Option<Vec<u8>>, String>;
+    fn definitions_root(&self) -> &Path;
+}
+
 pub enum ProjectConfigSource<'a> {
-    InTree { checkout: &'a Path },
+    InTree {
+        checkout: &'a Path,
+    },
+    Workspace {
+        snapshot: &'a dyn WorkspaceSnapshotAccess,
+    },
 }
 
 pub enum Revision<'a> {
@@ -32,6 +45,7 @@ pub enum Revision<'a> {
 pub enum ConfigRevision {
     InTreeCommit(String),
     InTreeCheckout,
+    WorkspaceCommit { project_id: String, sha: String },
 }
 
 pub struct Resolved {
@@ -52,9 +66,20 @@ impl std::fmt::Display for ResolveError {
 impl std::error::Error for ResolveError {}
 
 pub fn resolve(src: &ProjectConfigSource<'_>, rev: Revision<'_>) -> Result<Resolved, ResolveError> {
+    let checkout = match src {
+        ProjectConfigSource::Workspace { snapshot } => {
+            return Ok(Resolved {
+                bytes: snapshot.file("config.yaml").map_err(ResolveError)?,
+                governing: ConfigRevision::WorkspaceCommit {
+                    project_id: snapshot.project_id().to_owned(),
+                    sha: snapshot.sha().to_owned(),
+                },
+            });
+        }
+        ProjectConfigSource::InTree { checkout } => checkout,
+    };
     match rev {
         Revision::Live => {
-            let ProjectConfigSource::InTree { checkout } = src;
             let bytes = match std::fs::read(live_config_path(checkout)) {
                 Ok(bytes) => Some(bytes),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -86,9 +111,22 @@ pub fn library_kind_dir(checkout: &Path, kind_dir: &str) -> PathBuf {
     library_dir(checkout).join(kind_dir)
 }
 
-/// Preserve the registry's identity and trust; this helper adds no trust gate.
-pub fn library_root(checkout: &Path) -> ProjectLayer {
-    library::trust::project_layer(checkout)
+/// Select the definitions root separately from the registered checkout identity.
+/// InTree retains the registry's trust; Workspace is committed managed content.
+pub fn library_root(
+    source: &ProjectConfigSource<'_>,
+    project_key: &str,
+    checkout_identity: &Path,
+) -> ProjectLayer {
+    match source {
+        ProjectConfigSource::InTree { checkout } => library::trust::project_layer(checkout),
+        ProjectConfigSource::Workspace { snapshot } => ProjectLayer {
+            key: project_key.to_owned(),
+            path: checkout_identity.to_owned(),
+            definitions_root: snapshot.definitions_root().to_owned(),
+            trust: library::ProjectTrust::Trusted,
+        },
+    }
 }
 
 pub fn tree_rel(sub: &str) -> String {
@@ -98,6 +136,79 @@ pub fn tree_rel(sub: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_pins_provenance_for_live_and_code_revisions() {
+        struct Snapshot {
+            bytes: Option<Vec<u8>>,
+            fail: bool,
+        }
+        impl WorkspaceSnapshotAccess for Snapshot {
+            fn project_id(&self) -> &str {
+                "stable-project"
+            }
+            fn sha(&self) -> &str {
+                "pinned-store-commit"
+            }
+            fn definitions_root(&self) -> &Path {
+                Path::new("/unused")
+            }
+            fn file(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
+                assert_eq!(path, "config.yaml");
+                if self.fail {
+                    Err("corrupt store".into())
+                } else {
+                    Ok(self.bytes.clone())
+                }
+            }
+        }
+        struct Forbidden;
+        impl TreeReader for Forbidden {
+            fn file_at(&self, _: &str, _: &str) -> Result<Option<Vec<u8>>, String> {
+                panic!("Workspace resolver consulted the code repository")
+            }
+        }
+        for bytes in [None, Some(vec![0xff, 0x01])] {
+            let snapshot = Snapshot {
+                bytes: bytes.clone(),
+                fail: false,
+            };
+            let source = ProjectConfigSource::Workspace {
+                snapshot: &snapshot,
+            };
+            for revision in [
+                Revision::Live,
+                Revision::At {
+                    commit: "code-sha",
+                    reader: &Forbidden,
+                },
+            ] {
+                let resolved = resolve(&source, revision).unwrap();
+                assert_eq!(resolved.bytes, bytes);
+                assert_eq!(
+                    resolved.governing,
+                    ConfigRevision::WorkspaceCommit {
+                        project_id: "stable-project".into(),
+                        sha: "pinned-store-commit".into()
+                    }
+                );
+            }
+        }
+        let broken = Snapshot {
+            bytes: None,
+            fail: true,
+        };
+        assert_eq!(
+            resolve(
+                &ProjectConfigSource::Workspace { snapshot: &broken },
+                Revision::Live
+            )
+            .err()
+            .unwrap()
+            .to_string(),
+            "corrupt store"
+        );
+    }
 
     #[test]
     fn live_keeps_checkout_provenance_without_requiring_a_commit() {

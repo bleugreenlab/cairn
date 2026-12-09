@@ -150,7 +150,7 @@ pub(crate) async fn branch_owner(
             if candidate != store_key {
                 continue;
             }
-            let is_default = load_project_default_branch(&db, &project_id)
+            let is_default = load_project_default_branch(&db, &orch.config_dir, &project_id)
                 .await?
                 .as_deref()
                 == Some(branch);
@@ -605,6 +605,7 @@ impl Publisher<'_> {
                     Ok(()) if exact && self.owner.managed => {
                         if let Err(error) = preparation::record_publication_checkpoint(
                             &self.owner.db,
+                            &self.orch.config_dir,
                             &guard,
                             self.reservation,
                             &self.owner.project_id,
@@ -1143,6 +1144,7 @@ fn plan_resolution_carry(
     session: &crate::orchestrator::conflict_session::ConflictSession,
     destination: &str,
     live_tip: &str,
+    config: &crate::config::project_source::ProjectConfigSource<'_>,
 ) -> Result<CarryPlan, String> {
     use crate::jj::{Carried, CarriedContent};
 
@@ -1170,7 +1172,7 @@ fn plan_resolution_carry(
             .or_default()
             .push(path);
     }
-    let rules = crate::orchestrator::landing::merge_rules_at(jj, store, destination);
+    let rules = crate::orchestrator::landing::merge_rules_at(config, jj, store, destination);
     let mut carried = Vec::new();
     let mut refused = Vec::new();
     for (resolved_against, paths) in groups {
@@ -3016,7 +3018,7 @@ pub(crate) async fn follow_base_advance(
     // the fold and fails for the merge, which is why nearly every merge left the
     // bookmark to conflict. Reconcile before the sibling gate, and fetch first so
     // the commit origin holds is actually in the store to reconcile onto.
-    if branch_is_project_default(db, project_id, base_branch).await {
+    if branch_is_project_default(db, &orch.config_dir, project_id, base_branch).await {
         let repo = Path::new(repo_path);
         if project_has_origin(orch, repo) {
             let record = crate::orchestrator::base_branch_sync::FetchRecord {
@@ -3184,7 +3186,7 @@ async fn reconcile_store_default_bookmark_with_budget(
     ctx: &str,
     budget: crate::jj::ComputeBudget,
 ) -> Result<(), String> {
-    if !branch_is_project_default(db, project_id, branch).await {
+    if !branch_is_project_default(db, &orch.config_dir, project_id, branch).await {
         log::debug!(
             "{ctx}: `{branch}` is not project {project_id}'s default branch; not reconciling it onto origin"
         );
@@ -4845,8 +4847,13 @@ pub(super) async fn load_on_branch_jobs(
 /// has not seen, and must never be reset onto origin. An unreadable project row
 /// answers `false` — declining to reconcile is always safe, resetting the wrong
 /// branch is not.
-async fn branch_is_project_default(db: &LocalDb, project_id: &str, branch: &str) -> bool {
-    match load_project_default_branch(db, project_id).await {
+async fn branch_is_project_default(
+    db: &LocalDb,
+    home: &Path,
+    project_id: &str,
+    branch: &str,
+) -> bool {
+    match load_project_default_branch(db, home, project_id).await {
         Ok(Some(default_branch)) => default_branch == branch,
         Ok(None) => false,
         Err(error) => {
@@ -4860,35 +4867,48 @@ async fn branch_is_project_default(db: &LocalDb, project_id: &str, branch: &str)
 
 pub async fn load_project_default_branch(
     db: &LocalDb,
+    home: &Path,
     project_id: &str,
 ) -> Result<Option<String>, String> {
-    let project_id = project_id.to_string();
-    db.read(|conn| {
-        let project_id = project_id.clone();
-        Box::pin(async move {
-            let mut rows = conn
-                .query(
-                    "SELECT repo_path, default_branch FROM projects WHERE id = ?1",
-                    params![project_id.as_str()],
-                )
-                .await?;
-            match rows.next().await? {
-                Some(row) => {
-                    let repo_path = row.opt_text(0)?;
-                    let stored = row.opt_text(1)?;
-                    Ok(Some(
-                        crate::config::project_settings::effective_default_branch(
-                            repo_path.as_deref().map(Path::new),
-                            stored.as_deref(),
-                        ),
-                    ))
+    let id = project_id.to_string();
+    let row = db
+        .read(|conn| {
+            let project_id = id.clone();
+            Box::pin(async move {
+                let mut rows = conn
+                    .query(
+                        "SELECT repo_path, default_branch FROM projects WHERE id = ?1",
+                        params![project_id.as_str()],
+                    )
+                    .await?;
+                match rows.next().await? {
+                    Some(row) => Ok(Some((row.opt_text(0)?, row.opt_text(1)?))),
+                    None => Ok(None),
                 }
-                None => Ok(None),
-            }
+            })
         })
-    })
-    .await
-    .map_err(|error| error.to_string())
+        .await
+        .map_err(|error| error.to_string())?;
+    let Some((repo_path, stored)) = row else {
+        return Ok(None);
+    };
+    // A project with no checkout on this machine names no config; one with a
+    // checkout reads its selected source, never an assumed tree.
+    let config = match repo_path.filter(|path| !path.trim().is_empty()) {
+        Some(_) => Some(
+            crate::config::project_source_context::ProjectSourceContext::load_in(
+                db, home, project_id,
+            )
+            .await?,
+        ),
+        None => None,
+    };
+    Ok(Some(
+        crate::config::project_settings::effective_default_branch(
+            config.as_ref().map(|config| config.source()).as_ref(),
+            stored.as_deref(),
+        ),
+    ))
 }
 
 /// The git-backed checkout path for a project (the source of the jj-managed
@@ -5007,7 +5027,7 @@ mod tests {
         std::fs::create_dir_all(&store).unwrap();
 
         assert_eq!(
-            load_project_default_branch(&orch.db.local, "proj-1")
+            load_project_default_branch(&orch.db.local, &orch.config_dir, "proj-1")
                 .await
                 .unwrap()
                 .as_deref(),
@@ -7374,11 +7394,41 @@ mod tests {
         let db = migrated_db().await;
         seed_base_advance_fixture(&db).await;
 
-        assert!(branch_is_project_default(&db, "proj-1", "main").await);
-        assert!(!branch_is_project_default(&db, "proj-1", "integration").await);
-        assert!(!branch_is_project_default(&db, "proj-1", "agent/cairn-1-builder-0").await);
         assert!(
-            !branch_is_project_default(&db, "no-such-project", "main").await,
+            branch_is_project_default(
+                &db,
+                std::path::Path::new("/unused-cairn-home"),
+                "proj-1",
+                "main"
+            )
+            .await
+        );
+        assert!(
+            !branch_is_project_default(
+                &db,
+                std::path::Path::new("/unused-cairn-home"),
+                "proj-1",
+                "integration"
+            )
+            .await
+        );
+        assert!(
+            !branch_is_project_default(
+                &db,
+                std::path::Path::new("/unused-cairn-home"),
+                "proj-1",
+                "agent/cairn-1-builder-0"
+            )
+            .await
+        );
+        assert!(
+            !branch_is_project_default(
+                &db,
+                std::path::Path::new("/unused-cairn-home"),
+                "no-such-project",
+                "main"
+            )
+            .await,
             "an unreadable project must decline to reconcile rather than guess"
         );
     }
@@ -7617,7 +7667,14 @@ mod real_store_collision_tests {
                 &fx.store,
                 &diagnostic,
                 &ReplayBaseline::fork_only(diagnostic.base.as_deref().unwrap()),
-                &crate::orchestrator::landing::merge_rules_at(&fx.jj, &fx.store, "main"),
+                &crate::orchestrator::landing::merge_rules_at(
+                    &crate::config::project_source::ProjectConfigSource::InTree {
+                        checkout: &fx.store,
+                    },
+                    &fx.jj,
+                    &fx.store,
+                    "main",
+                ),
                 &|_| false,
             )
             .unwrap()
@@ -7696,7 +7753,14 @@ mod real_store_collision_tests {
             &fx.store,
             &diagnostic,
             &ReplayBaseline::fork_only(diagnostic.base.as_deref().unwrap()),
-            &crate::orchestrator::landing::merge_rules_at(&fx.jj, &fx.store, "main"),
+            &crate::orchestrator::landing::merge_rules_at(
+                &crate::config::project_source::ProjectConfigSource::InTree {
+                    checkout: &fx.store,
+                },
+                &fx.jj,
+                &fx.store,
+                "main",
+            ),
             &|_| false,
         )
         .unwrap()
@@ -7807,7 +7871,10 @@ mod real_store_collision_tests {
             !route.contains(&format!("view=merged&file={added}")),
             "{route}"
         );
-        let plan = plan_resolution_carry(&fx.jj, &fx.store, &session, &theirs, &tip)
+        let in_tree = crate::config::project_source::ProjectConfigSource::InTree {
+            checkout: &fx.store,
+        };
+        let plan = plan_resolution_carry(&fx.jj, &fx.store, &session, &theirs, &tip, &in_tree)
             .expect("one path's missing fork version never aborts the plan");
         assert_eq!(
             plan.refused
@@ -7841,7 +7908,8 @@ mod real_store_collision_tests {
         };
         assert_eq!(stated.newly_attested, vec![added.to_string()]);
         session.resolution_basis.extend(stated.attested);
-        let plan = plan_resolution_carry(&fx.jj, &fx.store, &session, &theirs, &tip).unwrap();
+        let plan =
+            plan_resolution_carry(&fx.jj, &fx.store, &session, &theirs, &tip, &in_tree).unwrap();
         assert!(plan.refused.is_empty(), "{}", plan.describe_refusals());
         let snapshot = crate::jj::capture_branch_advance(&fx.store, branch, "main").unwrap();
         let candidate = crate::jj::compute_branch_advance(

@@ -3419,12 +3419,20 @@ impl Fleet {
         // Owned, so it no longer borrows the request it may have come from.
         let project_path = project_path.to_string();
         let project_path = project_path.as_str();
-        // Resolve setup from the primary checkout, from the canonical project configuration;
-        // the requested commit may contain an older project configuration. This hot path is
-        // deliberately fallible and side-effect free: it must neither migrate config nor run
-        // a command after invalid setup policy was defaulted away.
+        // Policy identity is independent of the code population root. Relative populate
+        // inputs still belong to the checkout, never to the local configuration store.
+        let context = crate::config::project_source_context::ProjectSourceContext::load_in(
+            &orch.db.local,
+            &orch.config_dir,
+            &request.project_id,
+        )
+        .await
+        .map_err(|error| CellOutcome::Unavailable {
+            reason: CellUnavailableReason::Preparation,
+            diagnostic: project_config_refusal(&error),
+        })?;
         let project_policy =
-            crate::config::project_settings::load_execution_project_policy(Path::new(project_path))
+            crate::config::project_settings::load_execution_project_policy(&context.source())
                 .map_err(|error| CellOutcome::Unavailable {
                     reason: CellUnavailableReason::Preparation,
                     diagnostic: project_config_refusal(&error),

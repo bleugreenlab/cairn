@@ -115,24 +115,6 @@ pub(crate) async fn freeze(
     Ok(target)
 }
 
-/// The repository path of a project, by id.
-async fn project_path(orch: &Orchestrator, project_id: &str) -> Result<std::path::PathBuf, String> {
-    for db in orch.db.all_dbs().await {
-        let found = db
-            .query_opt(
-                "SELECT repo_path FROM projects WHERE id=?1".to_string(),
-                (project_id.to_string(),),
-                |row| crate::storage::RowExt::text(row, 0),
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        if let Some(path) = found {
-            return Ok(std::path::PathBuf::from(path));
-        }
-    }
-    Err(format!("No project {project_id} exists on this install"))
-}
-
 /// The MCP server a consumer names, with the credential key it resolves under:
 /// a workspace server for a workspace slot, the project's own for a project
 /// slot.
@@ -149,10 +131,16 @@ async fn mcp_server(
             .map(|config| (credential_key(server, None), config))
             .ok_or_else(|| format!("No workspace MCP server is named `{server}`")),
         SlotScope::Project { project_id } => {
-            let path = project_path(orch, project_id).await?;
-            mcp_servers::load_project_mcp_servers(&path)
+            let project = crate::config::project_source_context::ProjectSourceContext::load_in(
+                &orch.db.local,
+                &orch.config_dir,
+                project_id,
+            )
+            .await?;
+            // Credentials stay keyed by checkout, whichever source declares the server.
+            mcp_servers::load_project_mcp_servers(&project.source())
                 .remove(server)
-                .map(|config| (credential_key(server, Some(&path)), config))
+                .map(|config| (credential_key(server, Some(&project.checkout)), config))
                 .ok_or_else(|| {
                     format!("Project {project_id} configures no MCP server named `{server}`")
                 })

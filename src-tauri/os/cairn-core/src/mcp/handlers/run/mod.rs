@@ -1844,17 +1844,24 @@ async fn exact_request_coordinate(
     let db = crate::execution::routing::owning_db_for_project(&orch.db, &target.project_id)
         .await
         .map_err(|error| format!("the project's database is unavailable: {error}"))?;
-    let (repo_path, stored_default) = db
+    let stored_default = db
         .query_opt(
-            "SELECT repo_path, default_branch FROM projects WHERE id = ?1",
+            "SELECT default_branch FROM projects WHERE id = ?1",
             cairn_db::turso::params![target.project_id.as_str()],
-            |row| Ok((row.text(0)?, row.opt_text(1)?)),
+            |row| row.opt_text(0),
         )
         .await
         .map_err(|error| format!("the project is unreadable: {error}"))?
         .ok_or_else(|| format!("project {} is gone", target.project_id))?;
+    let config = crate::config::project_source_context::ProjectSourceContext::load_in(
+        &db,
+        &orch.config_dir,
+        &target.project_id,
+    )
+    .await
+    .map_err(|error| format!("the project's config source could not be selected: {error}"))?;
     let default_branch = crate::config::project_settings::effective_default_branch(
-        Some(Path::new(&repo_path)),
+        Some(&config.source()),
         stored_default.as_deref(),
     );
     let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);

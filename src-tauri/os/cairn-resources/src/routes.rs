@@ -1,31 +1,10 @@
+use crate::library_scope::LibraryScope;
 use cairn_common::query::QueryParam;
-use cairn_config::library::LibraryRoots;
 use cairn_core::config::{routes as cfg, ConfigResult};
-use cairn_core::internal::mcp::{
-    handlers::skills_resources::{current_run_project, project_path_by_key},
-    types::McpCallbackRequest,
-};
+use cairn_core::internal::mcp::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::routes::{RouteDefinition, RouteNodeConfig, RouteSink};
 use cairn_uri::*;
-use std::path::PathBuf;
-async fn scope(
-    o: &Orchestrator,
-    r: &McpCallbackRequest,
-    p: Option<&str>,
-) -> Result<(Option<String>, Option<PathBuf>), String> {
-    if let Some(k) = p {
-        Ok((
-            Some(cairn_uri::canonical_project(k)),
-            Some(project_path_by_key(o, k).await?),
-        ))
-    } else {
-        Ok(match current_run_project(o, r).await {
-            Some((k, p)) => (Some(k), p),
-            None => (None, None),
-        })
-    }
-}
 async fn scope_key(o: &Orchestrator, p: Option<&str>) -> Result<String, String> {
     let Some(p) = p else {
         return Ok("workspace".into());
@@ -69,11 +48,8 @@ pub(crate) async fn collection(
     p: Option<&str>,
     params: &[QueryParam],
 ) -> Result<String, String> {
-    let (k, path) = match scope(o, r, p).await {
-        Ok(x) => x,
-        Err(e) => return Err(e),
-    };
-    let roots = LibraryRoots::at(&o.config_dir, path.as_deref());
+    let LibraryScope { source, roots } = LibraryScope::resolve(o, r, p).await?;
+    let k = source.map(|source| source.project_key);
     let rows = match if p.is_some() {
         cfg::list_project_routes(&roots)
     } else {
@@ -205,11 +181,8 @@ pub(crate) async fn member(
     id: &str,
     p: Option<&str>,
 ) -> Result<String, String> {
-    let (k, path) = match scope(o, r, p).await {
-        Ok(x) => x,
-        Err(e) => return Err(e),
-    };
-    let roots = LibraryRoots::at(&o.config_dir, path.as_deref());
+    let LibraryScope { source, roots } = LibraryScope::resolve(o, r, p).await?;
+    let k = source.map(|source| source.project_key);
     let route = if p.is_some() {
         cfg::get_project_route(&roots, id)
     } else {
@@ -229,12 +202,9 @@ pub(crate) async fn member(
     }
 }
 pub(crate) async fn history(o: &Orchestrator, id: &str, p: Option<&str>) -> Result<String, String> {
-    if let Some(project) = p {
-        let path = match project_path_by_key(o, project).await {
-            Ok(path) => path,
-            Err(error) => return Err(error),
-        };
-        match cfg::get_project_route(&LibraryRoots::at(&o.config_dir, Some(&path)), id) {
+    if p.is_some() {
+        let scope = LibraryScope::for_project(o, p).await?;
+        match cfg::get_project_route(&scope.roots, id) {
             Ok(Some(_)) => {}
             Ok(None) => return Err(format!("Route not found: {id}")),
             Err(error) => return Err(error),
@@ -267,12 +237,9 @@ pub(crate) async fn entry(
     seq: i64,
     p: Option<&str>,
 ) -> Result<String, String> {
-    if let Some(project) = p {
-        let path = match project_path_by_key(o, project).await {
-            Ok(path) => path,
-            Err(error) => return Err(error),
-        };
-        match cfg::get_project_route(&LibraryRoots::at(&o.config_dir, Some(&path)), id) {
+    if p.is_some() {
+        let scope = LibraryScope::for_project(o, p).await?;
+        match cfg::get_project_route(&scope.roots, id) {
             Ok(Some(_)) => {}
             Ok(None) => return Err(format!("Route not found: {id}")),
             Err(error) => return Err(error),

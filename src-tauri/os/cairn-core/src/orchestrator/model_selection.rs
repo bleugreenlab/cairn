@@ -9,12 +9,12 @@
 
 use cairn_config::library::LibraryRoots;
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use cairn_config::allotment::{
     model_ref, parse_allotment, AllotmentEntry, ModelsConfig, PoolKind, Rung,
 };
 use cairn_config::project_settings::{convert_project_tiers, load_project_settings_read_only};
+use cairn_config::project_source::ProjectConfigSource;
 use cairn_config::settings::{
     convert_settings_tiers, get_settings_path, load_settings_file, RETIRED_GRID_FILE,
 };
@@ -316,28 +316,41 @@ impl Orchestrator {
     /// writes, so a preview never reads an empty ladder.
     ///
     /// Every launch, held-launch probe and preview asks this, so the answer is
-    /// kept per checkout until `settings.yaml`, the retired tier grid or the
-    /// project's `.cairn/config.yaml` changes on disk.
+    /// kept per project config file until `settings.yaml`, the retired tier
+    /// grid or that file changes. An in-tree project's file is its checkout's
+    /// live `.cairn/config.yaml`; a Workspace project's is the published view of
+    /// its current store commit, so each new commit is a new entry.
     pub fn effective_models(&self, project_id: Option<&str>) -> Result<ModelsConfig, String> {
-        let project_path = project_id.map(|id| self.project_path(id)).transpose()?;
+        let project = project_id
+            .map(|id| {
+                crate::config::project_source_context::ProjectSourceContext::load_in_blocking(
+                    &self.db.local,
+                    &self.config_dir,
+                    id,
+                )
+            })
+            .transpose()?;
+        let source = project.as_ref().map(|project| project.source());
+        let project_config = source
+            .as_ref()
+            .map(cairn_config::project_settings::source_config_path);
         let mut files = vec![
             get_settings_path(&self.config_dir),
             self.config_dir.join(RETIRED_GRID_FILE),
             self.config_dir
                 .join(cairn_config::settings::RETIRED_LEVELS_FILE),
         ];
-        files.extend(
-            project_path
-                .as_deref()
-                .map(cairn_config::project_source::live_config_path),
-        );
-        self.models_memo.get(project_path.clone(), &files, || {
-            self.read_effective_models(project_path.as_deref())
+        files.extend(project_config.clone());
+        self.models_memo.get(project_config, &files, || {
+            self.read_effective_models(source.as_ref())
         })
     }
 
     /// [`Self::effective_models`] read from the files themselves.
-    fn read_effective_models(&self, project_path: Option<&Path>) -> Result<ModelsConfig, String> {
+    fn read_effective_models(
+        &self,
+        project: Option<&ProjectConfigSource<'_>>,
+    ) -> Result<ModelsConfig, String> {
         let settings = self.get_settings();
         // Until the one-time conversion has written `models` (it runs at
         // startup), the file's tier grid is converted here the same way.
@@ -346,8 +359,8 @@ impl Orchestrator {
             Some(models) => models.clone(),
             None => convert_settings_tiers(&workspace_file(), &settings.enabled_providers).models,
         };
-        if let Some(project_path) = project_path {
-            let file = load_project_settings_read_only(project_path);
+        if let Some(project) = project {
+            let file = load_project_settings_read_only(project);
             let overlay = match &file.models {
                 Some(overlay) => Some(overlay.clone()),
                 None => convert_project_tiers(
@@ -420,14 +433,12 @@ impl Orchestrator {
         }
         // A project's listing also returns the workspace's responses, so
         // each scope keeps only its own files.
-        let mut scopes = vec![(None, None)];
-        for (project_id, path) in self.all_project_paths()? {
-            scopes.push((Some(project_id), Some(path)));
+        let mut scopes = vec![(None, LibraryRoots::workspace(&self.config_dir))];
+        for (project_id, roots) in self.all_project_library_roots()? {
+            scopes.push((Some(project_id), roots));
         }
-        for (project_id, path) in scopes {
-            for listed in
-                responses::list_responses(&LibraryRoots::at(&self.config_dir, path.as_deref()))?
-            {
+        for (project_id, roots) in scopes {
+            for listed in responses::list_responses(&roots)? {
                 let ConfigResult::Ok(file) = listed else {
                     continue;
                 };

@@ -292,8 +292,8 @@ pub trait SourceProvider: Send + Sync {
     }
 }
 
-/// The production sources: a project's default-branch tip, and a thread's
-/// own store.
+/// The production sources: the project's selected committed configuration
+/// source, a thread's own store, or an installed pack.
 pub(crate) struct OwnerSources;
 
 #[async_trait]
@@ -306,8 +306,29 @@ impl SourceProvider for OwnerSources {
     ) -> Result<Arc<dyn ServiceSource>, String> {
         match owner {
             ServiceOwner::Project => {
-                let source = super::declaration::BaseTipSource::resolve(orch, project_id).await?;
-                Ok(Arc::new(source))
+                let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let context = crate::config::project_source_context::ProjectSourceContext::load_in(
+                    &db,
+                    &orch.config_dir,
+                    project_id,
+                )
+                .await?;
+                if let Some(snapshot) = context.workspace {
+                    let repo = snapshot.repo_path().to_path_buf();
+                    let sha = snapshot.sha().to_string();
+                    let source = tokio::task::spawn_blocking(move || {
+                        super::declaration::WorkspaceSource::at_commit(repo, sha)
+                    })
+                    .await
+                    .map_err(|error| error.to_string())??;
+                    Ok(Arc::new(source))
+                } else {
+                    let source =
+                        super::declaration::BaseTipSource::resolve(orch, project_id).await?;
+                    Ok(Arc::new(source))
+                }
             }
             ServiceOwner::Thread { .. } => {
                 let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
@@ -543,10 +564,16 @@ fn cell_key(project_id: &str, owner: &ServiceOwner, service: &str) -> CellKey {
     )
 }
 
+/// One reconciliation lock per `(project, owner)`.
+type SourceApplyLocks = HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
+
 pub struct ServiceSupervisor {
     host: RwLock<Arc<dyn ServiceHost>>,
     sources: RwLock<Arc<dyn SourceProvider>>,
     cells: StdMutex<HashMap<CellKey, Arc<Cell>>>,
+    /// Lock before pinning a source so overlapping notifications cannot publish
+    /// an older snapshot after a newer reconciliation for the same owner.
+    source_apply: StdMutex<SourceApplyLocks>,
     /// Set when the project pass of runner start begins, after the startup
     /// catch-up has brought every base tip current. Until then a project
     /// service's scheduled occurrence is deferred, not run from a stale tip.
@@ -561,6 +588,7 @@ impl Default for ServiceSupervisor {
             host: RwLock::new(Arc::new(super::host::LeaseHost::default())),
             sources: RwLock::new(Arc::new(OwnerSources)),
             cells: StdMutex::default(),
+            source_apply: StdMutex::default(),
             projects_current: AtomicBool::new(false),
             machine_apply: tokio::sync::Mutex::new(()),
         }
@@ -808,12 +836,16 @@ async fn end_run(orch: &Orchestrator, project_id: &str, run_id: &str, reason: &s
 
 async fn default_branch(orch: &Orchestrator, project_id: &str) -> String {
     match crate::execution::routing::owning_db_for_project(&orch.db, project_id).await {
-        Ok(db) => crate::orchestrator::base_advance::load_project_default_branch(&db, project_id)
-            .await
-            .ok()
-            .flatten()
-            .filter(|branch| !branch.is_empty())
-            .unwrap_or_else(|| "main".to_string()),
+        Ok(db) => crate::orchestrator::base_advance::load_project_default_branch(
+            &db,
+            &orch.config_dir,
+            project_id,
+        )
+        .await
+        .ok()
+        .flatten()
+        .filter(|branch| !branch.is_empty())
+        .unwrap_or_else(|| "main".to_string()),
         Err(_) => "main".to_string(),
     }
 }
@@ -2058,6 +2090,14 @@ pub(crate) async fn apply_source(
     reason: &str,
     deploy: Option<&str>,
 ) {
+    let apply_lock = supervisor(orch)
+        .source_apply
+        .lock()
+        .unwrap()
+        .entry((project_id.to_string(), owner.key().to_string()))
+        .or_default()
+        .clone();
+    let _apply = apply_lock.lock().await;
     let source = match supervisor(orch)
         .sources()
         .open(orch, project_id, owner)
@@ -2584,6 +2624,21 @@ pub async fn declarations(
     .map_err(|error| error.to_string())?
 }
 
+/// A Workspace store commit was published; reconcile without waiting for a code merge.
+pub fn note_config_commit(orch: &Orchestrator, project_id: &str) {
+    let (orch, project_id) = (orch.clone(), project_id.to_string());
+    cairn_common::task::spawn(async move {
+        apply_source(
+            &orch,
+            &project_id,
+            &ServiceOwner::Project,
+            "config commit",
+            None,
+        )
+        .await;
+    });
+}
+
 /// The project's base branch advanced; apply its new tip.
 pub(crate) fn note_base_advance(orch: &Orchestrator, project_id: &str) {
     let (orch, project_id) = (orch.clone(), project_id.to_string());
@@ -2703,9 +2758,27 @@ pub(crate) async fn start_project_launch_services(orch: &Orchestrator) {
         return;
     }
     for (project_id, repo_path) in project_repositories(orch).await {
-        // A project whose checkout was moved or deleted is an ordinary state,
-        // not a fault to report on every boot; its services wait for it.
-        if !tokio::fs::try_exists(&repo_path).await.unwrap_or(false) {
+        let context =
+            match crate::execution::routing::owning_db_for_project(&orch.db, &project_id).await {
+                Ok(db) => {
+                    crate::config::project_source_context::ProjectSourceContext::load_in(
+                        &db,
+                        &orch.config_dir,
+                        &project_id,
+                    )
+                    .await
+                }
+                Err(error) => Err(error.to_string()),
+            };
+        let context = match context {
+            Ok(context) => context,
+            Err(error) => {
+                tracing::warn!(%error, project_id, "could not resolve project service source at boot");
+                continue;
+            }
+        };
+        // Only InTree services need the registered checkout's object store.
+        if !context.is_workspace() && !tokio::fs::try_exists(&repo_path).await.unwrap_or(false) {
             tracing::debug!(
                 project_id,
                 repo_path,

@@ -1703,9 +1703,10 @@ pub mod testing {
         presence: Presence,
         context: RouteContext<'_>,
     ) -> Result<Vec<ChannelSubmission>, String> {
+        let source = crate::routes::worker::project_source(orch, context.project_id).await?;
         let routes = orch.fact_log.index.routes(
             &orch.config_dir,
-            context.project_path,
+            source.as_ref(),
             orch.services.clock.now(),
         )?;
         let mut submissions = Vec::new();

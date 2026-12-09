@@ -1209,22 +1209,31 @@ pub(crate) async fn ambient_consuming_routes(
     conversation: &str,
     project: &str,
 ) -> Result<Vec<String>, String> {
-    let project_path = orch
+    let project_id = orch
         .db
         .for_project(project)
         .await
         .query_opt_text(
-            "SELECT repo_path FROM projects WHERE lower(key) = ?1",
+            "SELECT id FROM projects WHERE lower(key) = ?1",
             (cairn_uri::canonical_project(project),),
         )
         .await
-        .map_err(|error| error.to_string())?
-        .map(std::path::PathBuf::from);
-    let routes = orch.fact_log.index.routes(
-        &orch.config_dir,
-        project_path.as_deref(),
-        orch.services.clock.now(),
-    )?;
+        .map_err(|error| error.to_string())?;
+    let source = match project_id {
+        Some(id) => Some(
+            crate::config::project_source_context::ProjectSourceContext::load_in(
+                &orch.db.local,
+                &orch.config_dir,
+                &id,
+            )
+            .await?,
+        ),
+        None => None,
+    };
+    let routes =
+        orch.fact_log
+            .index
+            .routes(&orch.config_dir, source.as_ref(), orch.services.clock.now())?;
     let fields = std::collections::BTreeMap::from([
         (
             "project".to_string(),

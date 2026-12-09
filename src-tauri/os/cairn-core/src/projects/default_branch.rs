@@ -20,9 +20,14 @@
 use std::path::Path;
 use std::time::Duration;
 
-use crate::config::project_settings::{mutate_project_settings, ProjectSettingsFile};
+use crate::config::project_config_store::{ProjectConfigStore, StoreEffect};
+use crate::config::project_settings::{
+    mutate_project_settings, prepare_project_settings, PreparedProjectSettings, ProjectSettingsFile,
+};
+use crate::config::project_source_context::ProjectSourceContext;
 use crate::orchestrator::{JjStoreGuard, Orchestrator, StoreLockClass};
 use crate::storage::LocalDb;
+use cairn_common::identity::PrincipalRef;
 
 /// How the config file's `defaultBranch` follows a default change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +95,7 @@ async fn store_witness<'a>(
 /// `held` is the guard the caller already holds, if any; a write batch passes
 /// the guard it holds for its own store. Settings changes that leave the
 /// default alone take no guard.
+#[allow(clippy::too_many_arguments)]
 pub async fn write_project_settings<T>(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -97,6 +103,7 @@ pub async fn write_project_settings<T>(
     repo_path: &Path,
     default_branch: Option<DefaultBranchChange<'_>>,
     held: Option<&JjStoreGuard>,
+    principal: Option<&PrincipalRef>,
     mutate: impl FnOnce(&mut ProjectSettingsFile) -> Result<T, String>,
 ) -> Result<T, String> {
     write_project_settings_within(
@@ -106,6 +113,7 @@ pub async fn write_project_settings<T>(
         repo_path,
         default_branch,
         held,
+        principal,
         crate::mcp::vcs::STORE_LOCK_TIMEOUT,
         mutate,
     )
@@ -120,6 +128,7 @@ async fn write_project_settings_within<T>(
     repo_path: &Path,
     default_branch: Option<DefaultBranchChange<'_>>,
     held: Option<&JjStoreGuard>,
+    principal: Option<&PrincipalRef>,
     timeout: Duration,
     mutate: impl FnOnce(&mut ProjectSettingsFile) -> Result<T, String>,
 ) -> Result<T, String> {
@@ -127,7 +136,8 @@ async fn write_project_settings_within<T>(
         Some(_) => Some(store_witness(orch, repo_path, held, timeout).await?),
         None => None,
     };
-    let output = mutate_project_settings(repo_path, |config| {
+    let context = ProjectSourceContext::load_in(db, &orch.config_dir, project_id).await?;
+    let change_settings = |config: &mut ProjectSettingsFile| {
         let output = mutate(config)?;
         if let Some(change) = default_branch {
             if change.config == ConfigDefault::Declare || config.default_branch.is_some() {
@@ -135,8 +145,20 @@ async fn write_project_settings_within<T>(
             }
         }
         Ok(output)
-    })
-    .map_err(|error| error.to_string())?;
+    };
+    let output = if context.workspace.is_some() {
+        let prepared = prepare_project_settings(&context.source(), change_settings)
+            .map_err(|error| error.to_string())?;
+        publish_workspace_settings(
+            orch,
+            &context,
+            principal.ok_or("Workspace settings write requires an authenticated principal")?,
+            prepared,
+        )?
+    } else {
+        mutate_project_settings(&context.source(), change_settings)
+            .map_err(|error| error.to_string())?
+    };
     if let (Some(change), Some(witness)) = (default_branch, witness.as_ref()) {
         crate::projects::crud::set_default_branch_db(
             db,
@@ -145,7 +167,114 @@ async fn write_project_settings_within<T>(
             change.branch,
         )
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| format!("Settings were persisted, but default-branch database synchronization failed: {error}"))?;
+    }
+    Ok(output)
+}
+
+/// Publish already-validated settings bytes against the exact selected snapshot.
+/// A stale snapshot is refused; callers must re-read and re-plan, never overwrite.
+pub fn publish_workspace_settings<T>(
+    orch: &Orchestrator,
+    context: &ProjectSourceContext,
+    principal: &PrincipalRef,
+    prepared: PreparedProjectSettings<T>,
+) -> Result<T, String> {
+    let snapshot = context
+        .workspace
+        .as_ref()
+        .ok_or("expected Workspace settings source")?;
+    let effects: Vec<_> = prepared
+        .bytes
+        .into_iter()
+        .map(|bytes| StoreEffect::Write {
+            path: "config.yaml".into(),
+            bytes,
+        })
+        .collect();
+    // Empty effects still validate the pinned snapshot before callers perform
+    // dependent side effects, including default-branch database synchronization.
+    let published = ProjectConfigStore::open(&orch.config_dir, &context.project_id)?.transaction(
+        snapshot.sha(),
+        principal,
+        "Update project settings",
+        &effects,
+    )?;
+    if published.sha() != snapshot.sha() {
+        crate::project_services::supervisor::note_config_commit(orch, &context.project_id);
+        // A secret-slot card binds the MCP server configuration it shows.
+        crate::operator_requests::republish::signal(
+            crate::operator_requests::republish::FactsInput::SecretSlots,
+        );
+        let _ = orch.services.emitter.emit(
+            "config-changed",
+            serde_json::json!({"entity_type":"project_settings", "project_id":context.project_id}),
+        );
+    }
+    Ok(prepared.output)
+}
+
+/// A Workspace document patch and its effective default are synchronized under
+/// the same code-store guard used by ordinary default changes.
+pub async fn write_workspace_settings_document<T>(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    context: &ProjectSourceContext,
+    principal: &PrincipalRef,
+    held: Option<&JjStoreGuard>,
+    changes_default: bool,
+    prepare: impl FnOnce() -> Result<PreparedProjectSettings<T>, String>,
+) -> Result<T, String> {
+    let witness = if changes_default {
+        Some(
+            store_witness(
+                orch,
+                &context.checkout,
+                held,
+                crate::mcp::vcs::STORE_LOCK_TIMEOUT,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    let prepared = prepare()?;
+    let branch = if changes_default {
+        let stored = crate::projects::crud::get_db(db, &context.project_id)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or("project no longer exists")?
+            .default_branch;
+        let settings = match &prepared.bytes {
+            Some(bytes) => {
+                crate::config::project_settings::parse_project_settings(
+                    std::str::from_utf8(bytes).map_err(|error| error.to_string())?,
+                )?
+                .0
+            }
+            None => {
+                match crate::config::project_settings::load_project_settings_strict(
+                    &context.source(),
+                ) {
+                    Ok((settings, _)) => settings,
+                    Err(crate::config::project_settings::ProjectConfigError::Missing {
+                        ..
+                    }) => ProjectSettingsFile::default(),
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
+        };
+        Some(crate::config::project_settings::resolve_default_branch(
+            &settings,
+            stored.as_deref(),
+        ))
+    } else {
+        None
+    };
+    let output = publish_workspace_settings(orch, context, principal, prepared)?;
+    if let (Some(branch), Some(witness)) = (branch, witness) {
+        crate::projects::crud::set_default_branch_db(db, witness.guard(), &context.project_id, &branch).await
+            .map_err(|error| format!("Settings were committed, but default-branch database synchronization failed: {error}"))?;
     }
     Ok(output)
 }
@@ -186,7 +315,12 @@ pub mod testing {
         }
 
         pub fn declared_default(&self) -> Option<String> {
-            load_project_settings_read_only(&self.repo).default_branch
+            load_project_settings_read_only(
+                &cairn_config::project_source::ProjectConfigSource::InTree {
+                    checkout: &self.repo,
+                },
+            )
+            .default_branch
         }
     }
 

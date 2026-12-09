@@ -2,12 +2,13 @@
 //! `.cairn/config.yaml`), as `fenced_command` resolves, freezes, rechecks and
 //! lands them.
 //!
-//! A declaration is executable text from the repository, so it is read only at
-//! the default branch's tip: changing it means landing a change on that
-//! branch, under the project's own landing path. The act binds the commit it
-//! was read from and the digest of the declaration, and every recheck reads
-//! the tip again. A declaration that changed since the card was shown is a
-//! different act and is refused.
+//! A declaration is executable text, so it is read only from the project's
+//! governing config: for an in-tree project the default branch's tip, so
+//! changing it means landing a change on that branch under the project's own
+//! landing path; for a workspace-held project the config store's current HEAD,
+//! never a tree. The act binds the default branch's tip and the digest of the
+//! declaration, and every recheck reads the declaration again. A declaration
+//! that changed since the card was shown is a different act and is refused.
 //!
 //! A `lands` act runs at the tip standing when it is claimed (a card may wait
 //! for hours while the branch moves), so what it binds is the declaration and
@@ -36,9 +37,8 @@ use crate::config::project_settings::{
 use crate::orchestrator::Orchestrator;
 use crate::storage::RowExt;
 
-use crate::config::project_source::{
-    resolve as resolve_project_config, ProjectConfigSource, Revision, CONFIG_REL_PATH,
-};
+use crate::config::project_source::{resolve as resolve_project_config, Revision, CONFIG_REL_PATH};
+use crate::config::project_source_context::ProjectSourceContext;
 use crate::config::tree_readers::JjStoreTree;
 
 /// The trailer naming the act a declared command's sealed commit performs.
@@ -142,52 +142,84 @@ pub(crate) async fn default_tip(
     orch: &Orchestrator,
     project_id: &str,
 ) -> Result<DefaultTip, String> {
+    let config = config_source(orch, project_id).await?;
+    default_tip_in(orch, &config).await
+}
+
+/// [`default_tip`] under an already selected config source, so a caller that
+/// also reads a declaration sees the one snapshot that chose the branch.
+async fn default_tip_in(
+    orch: &Orchestrator,
+    config: &ProjectSourceContext,
+) -> Result<DefaultTip, String> {
+    let project_id = config.project_id.as_str();
     let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| format!("the project's database is unavailable: {error}"))?;
-    let (repo_path, stored_default) = db
+    let stored_default = db
         .query_opt(
-            "SELECT repo_path, default_branch FROM projects WHERE id = ?1",
+            "SELECT default_branch FROM projects WHERE id = ?1",
             params![project_id],
-            |row| Ok((row.text(0)?, row.opt_text(1)?)),
+            |row| row.opt_text(0),
         )
         .await
         .map_err(|error| format!("the project is unreadable: {error}"))?
         .ok_or_else(|| format!("project {project_id} is gone"))?;
-    // Declarations are executable text from the repository: an untrusted
-    // project declares none in force.
-    if !crate::config::library::trust::is_trusted(Path::new(&repo_path)) {
+    // Declarations are executable text: an untrusted in-tree project declares
+    // none in force; a Workspace store's are trusted by construction.
+    let source = config.source();
+    if let Some(checkout) = crate::config::project_settings::untrusted_checkout(&source) {
         return Err(crate::config::library::untrusted_config_reason(
-            Path::new(&repo_path),
+            checkout,
             "Its approved commands",
         ));
     }
     let branch = crate::config::project_settings::effective_default_branch(
-        Some(Path::new(&repo_path)),
+        Some(&config.source()),
         stored_default.as_deref(),
     );
-    let store = crate::jj::project_store_dir(&orch.config_dir, Path::new(&repo_path));
+    let store = crate::jj::project_store_dir(&orch.config_dir, &config.checkout);
     let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let tip = crate::jj::bookmark_commit_checked(&jj, &store, &branch)?
         .ok_or_else(|| format!("the default branch `{branch}` is not in the project's store"))?;
     Ok(DefaultTip { store, branch, tip })
 }
 
-/// The declaration `name` at `commit`.
+/// The project's selected config source. One that cannot be selected is an
+/// error, never a read of the default branch's tree in its place.
+async fn config_source(
+    orch: &Orchestrator,
+    project_id: &str,
+) -> Result<ProjectSourceContext, String> {
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
+        .await
+        .map_err(|error| format!("the project's database is unavailable: {error}"))?;
+    ProjectSourceContext::load_in(&db, &orch.config_dir, project_id)
+        .await
+        .map_err(|error| {
+            format!("the project's config source, which declares approvedCommands, could not be selected: {error}")
+        })
+}
+
+/// The declaration `name` that `config` governs at the default branch's
+/// `commit`: that commit's tree for an in-tree project, the config store's
+/// pinned HEAD for a workspace-held one.
 fn declaration_at(
+    config: &ProjectSourceContext,
     jj: &crate::jj::JjEnv,
     store: &Path,
     commit: &str,
     name: &str,
 ) -> Result<ApprovedCommandSpec, String> {
+    let declared_at = match &config.workspace {
+        Some(snapshot) => format!("the project's config store at {}", short(snapshot.sha())),
+        None => format!("main@{}", short(commit)),
+    };
     let absent = || {
-        format!(
-            "main@{} declares no approved command `{name}` (approvedCommands in {CONFIG_REL_PATH})",
-            short(commit)
-        )
+        format!("{declared_at} declares no approved command `{name}` (approvedCommands in {CONFIG_REL_PATH})")
     };
     let text = resolve_project_config(
-        &ProjectConfigSource::InTree { checkout: store },
+        &config.source(),
         Revision::At {
             commit,
             reader: &JjStoreTree { jj, store },
@@ -203,7 +235,7 @@ fn declaration_at(
     })?
     .ok_or_else(absent)?;
     let (settings, _) = parse_project_settings(&text)
-        .map_err(|error| format!("main@{}'s project config: {error}", short(commit)))?;
+        .map_err(|error| format!("{declared_at}'s project config: {error}"))?;
     settings
         .approved_commands
         .and_then(|mut commands| commands.remove(name))
@@ -435,9 +467,10 @@ pub(crate) async fn freeze(
     let project_id = crate::mcp::handlers::branch::resolve_current_for_read(orch, request)
         .await?
         .project_id;
-    let tip = default_tip(orch, &project_id).await?;
+    let config = config_source(orch, &project_id).await?;
+    let tip = default_tip_in(orch, &config).await?;
     let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-    let spec = declaration_at(&jj, &tip.store, &tip.tip, &target.declared)?;
+    let spec = declaration_at(&config, &jj, &tip.store, &tip.tip, &target.declared)?;
     let resolved = resolve(
         &target.declared,
         &spec,
@@ -692,7 +725,8 @@ pub(crate) async fn recheck(
     act: &FencedCommandAct,
     declared: &DeclaredAct,
 ) -> Result<Standing, String> {
-    let tip = default_tip(orch, &act.project_id).await?;
+    let config = config_source(orch, &act.project_id).await?;
+    let tip = default_tip_in(orch, &config).await?;
     if let Some(lands) = &declared.lands {
         if let Some(commit) = adopted_commit(
             &tip.store,
@@ -705,7 +739,7 @@ pub(crate) async fn recheck(
         }
     }
     let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-    let spec = declaration_at(&jj, &tip.store, &tip.tip, &declared.name)
+    let spec = declaration_at(&config, &jj, &tip.store, &tip.tip, &declared.name)
         .map_err(|error| format!("{DECLARATION_CHANGED}: {error}"))?;
     if declaration_digest(&spec)? != declared.declaration_digest {
         return Err(DECLARATION_CHANGED.to_string());

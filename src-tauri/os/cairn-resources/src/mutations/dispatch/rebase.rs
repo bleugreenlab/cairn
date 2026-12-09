@@ -575,6 +575,7 @@ async fn resolve_catch_up(
     let reviewed_through = if setting.mode == "merge" {
         let base = cairn_core::internal::orchestrator::catch_up::base_branch(
             &db,
+            &orch.config_dir,
             &project_id,
             &branch,
             &rows.job_id,
@@ -881,6 +882,7 @@ async fn mark_reviewed(
     let who = writer(orch, request, &rows.job_id).await?;
     let base_branch = cairn_core::internal::orchestrator::catch_up::base_branch(
         db,
+        &orch.config_dir,
         &project_id,
         branch,
         &rows.job_id,

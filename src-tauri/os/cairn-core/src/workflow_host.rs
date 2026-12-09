@@ -21,7 +21,6 @@ pub fn runtime(orch: &Orchestrator) -> WorkflowRuntime {
         Arc::new(CoreWorkflowHost(orch.clone())),
         orch.db.local.clone(),
         orch.services.emitter.clone(),
-        orch.config_dir.clone(),
         orch.effect_tx.clone(),
         orch.effect_permits.clone(),
     )
@@ -87,6 +86,18 @@ impl WorkflowHost for CoreWorkflowHost {
     }
     fn claimed_launch_job_ids(&self) -> HashSet<String> {
         self.0.claimed_launch_job_ids()
+    }
+    fn project_default_branches(
+        &self,
+    ) -> Arc<dyn cairn_workflow::advancement::ProjectDefaultBranches> {
+        crate::execution::creation::project_default_branches(&self.0.config_dir)
+    }
+    fn project_library_roots(
+        &self,
+        db: &LocalDb,
+        project_id: &str,
+    ) -> Result<cairn_config::library::LibraryRoots, String> {
+        crate::config::library_roots::load_blocking(db, &self.0.config_dir, Some(project_id))
     }
     fn resolve_coordinate(&self, repository: &Path, branch: &str) -> Result<String, String> {
         // DAG reduction calls this synchronously while advancing a checkpoint

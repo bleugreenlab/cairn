@@ -81,9 +81,9 @@ fn rust_files(root: &Path, directory: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// A source file's lines with each test module's body blanked, so line numbers
-/// still match the file. A test module is an inline `mod` gated `#[cfg(test)]`,
-/// or gated `#[cfg(any(test, feature = "test-utils"))]`: a crate's fixtures
+/// A source file's lines with each test-only item's body blanked, so line numbers
+/// still match the file. Test-only items are gated `#[cfg(test)]`,
+/// or `#[cfg(any(test, feature = "test-utils"))]`: a crate's fixtures
 /// shared with its dependents' tests. Braces are counted naively, which a
 /// brace inside a string literal can mislead; the cost is a missed line, never
 /// a false refusal of production code outside a test module.
@@ -104,21 +104,14 @@ fn production_lines(source: &str) -> Vec<&str> {
         }) else {
             break;
         };
-        let text = lines[module].trim_start();
-        let is_inline_module = ["mod ", "pub(crate) mod ", "pub mod "]
-            .iter()
-            .any(|visibility| text.starts_with(visibility))
-            && !text.trim_end().ends_with(';');
-        if !is_inline_module {
-            index = module;
-            continue;
-        }
         let mut depth = 0_i64;
+        let mut opened = false;
         let mut end = module;
         for (at, line) in lines.iter().enumerate().skip(module) {
+            opened |= line.contains('{');
             depth += line.matches('{').count() as i64 - line.matches('}').count() as i64;
             end = at;
-            if depth <= 0 && line.contains('}') {
+            if (opened && depth <= 0) || (!opened && line.trim_end().ends_with(';')) {
                 break;
             }
         }
@@ -371,4 +364,122 @@ let quote = '"'; let after_quote = ".cairn/config.yaml";
         findings.iter().map(|f| f.line).collect::<Vec<_>>(),
         vec![1, 3, 11, 12]
     );
+}
+
+/// Path spelling alone cannot prove source isolation: a caller can use the
+/// canonical helpers while silently manufacturing InTree from a checkout.
+fn source_routing_findings(relative: &str, source: &str) -> Vec<String> {
+    let lines = production_lines(source);
+    let compact: String = lines
+        .iter()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .flat_map(|line| line.chars().filter(|c| !c.is_whitespace()))
+        .collect();
+    let mut findings = Vec::new();
+    let selection_boundary = matches!(
+        relative,
+        "os/cairn-config/src/project_source.rs"
+            | "os/cairn-core/src/config/project_source_context.rs"
+            | "os/cairn-core/src/projects/crud.rs"
+    );
+    let constructor = compact
+        .match_indices("ProjectConfigSource::InTree{checkout:")
+        .any(|(start, _)| {
+            let after = compact[start..]
+                .split_once('}')
+                .map(|(_, after)| after)
+                .unwrap_or("");
+            // Binding a selected variant is not choosing it: allow match arms and
+            // destructuring assignments, while still catching value constructors.
+            !(after.starts_with("=>") || (after.starts_with('=') && !after.starts_with("==")))
+        });
+    if !selection_boundary && constructor {
+        findings.push(format!(
+            "{relative}: constructs InTree instead of receiving the selected source"
+        ));
+    }
+    if compact.contains("LibraryRoots::at(") {
+        findings.push(format!(
+            "{relative}: path-only library discovery discards project source identity"
+        ));
+    }
+    if relative == "os/cairn-config/src/project_settings.rs" {
+        for name in [
+            "load_project_settings_strict",
+            "load_project_settings_read_only",
+            "load_execution_project_policy",
+            "load_setup_commands",
+            "load_terminal_commands",
+            "load_checks",
+            "load_checks_contract",
+        ] {
+            if let Some((_, signature)) = compact.split_once(&format!("pubfn{name}(")) {
+                let signature = signature.split(')').next().unwrap_or(signature);
+                if signature.contains("&Path") {
+                    findings.push(format!(
+                        "{relative}: {name} accepts a path instead of an explicit source"
+                    ));
+                }
+            }
+        }
+    }
+    findings
+}
+
+#[test]
+fn production_callers_preserve_selected_source_identity() {
+    let root = src_tauri();
+    let mut files = Vec::new();
+    rust_files(&root, &root, &mut files);
+    let mut findings = Vec::new();
+    for file in files {
+        let relative = file
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let source = std::fs::read_to_string(&file).unwrap();
+        findings.extend(source_routing_findings(&relative, &source));
+    }
+    assert!(
+        findings.is_empty(),
+        "project source bypasses:\n{}",
+        findings.join("\n")
+    );
+}
+
+#[test]
+fn routing_guard_catches_bypasses_without_literal_project_paths() {
+    let bypass = "let source = ProjectConfigSource::InTree { checkout: repo };";
+    assert_eq!(
+        source_routing_findings("os/cairn-core/src/consumer.rs", bypass).len(),
+        1
+    );
+    assert!(
+        source_routing_findings("os/cairn-core/src/config/project_source_context.rs", bypass)
+            .is_empty()
+    );
+    assert!(source_routing_findings(
+        "os/cairn-config/src/project_settings.rs",
+        "let ProjectConfigSource::InTree { checkout: path } = source else { return; };"
+    )
+    .is_empty());
+    assert!(source_routing_findings(
+        "os/cairn-config/src/project_settings.rs",
+        "match source { ProjectConfigSource::InTree { checkout: path } => use_path(path) }"
+    )
+    .is_empty());
+    assert_eq!(
+        source_routing_findings(
+            "os/cairn-resources/src/consumer.rs",
+            "let roots = LibraryRoots::at(home, Some(repo));"
+        )
+        .len(),
+        1
+    );
+    assert!(source_routing_findings(
+        "os/cairn-core/src/consumer.rs",
+        "#[cfg(test)]\nmod tests { let source = ProjectConfigSource::InTree { checkout: repo }; }"
+    )
+    .is_empty());
 }

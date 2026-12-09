@@ -37,9 +37,11 @@ pub use actions::{
 };
 pub use core::advance_execution_impl;
 pub use inputs::{format_resolved_inputs, ArtifactInputSource, InputDelivery, ResolvedInput};
+#[cfg(test)]
+pub(crate) use job_creation::testing::in_tree_defaults;
 pub use job_creation::{
     create_jobs_for_execution, create_jobs_for_execution_conn, create_jobs_for_new_nodes,
-    create_jobs_for_new_nodes_conn,
+    create_jobs_for_new_nodes_conn, ProjectDefaultBranchRow, ProjectDefaultBranches,
 };
 pub use persistence::{load_job, load_project_repo_path, run_advancement_db};
 pub use readiness::{

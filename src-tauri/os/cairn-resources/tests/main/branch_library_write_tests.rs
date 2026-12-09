@@ -180,6 +180,8 @@ async fn project_recipe_writes_are_branch_transactions_and_threads_cannot_publis
         .join(".cairn/recipes/thread-only.yaml")
         .exists());
     assert_main_untouched();
+    exercise_workspace_library_writes(&repo).await;
+    assert_main_untouched();
 }
 
 async fn exercise_skill_bytes(repo: &ChangeTestRepo) {
@@ -345,4 +347,316 @@ async fn record_branch_write_call(db: &LocalDb, tool_use_id: &str, payload: &ser
          VALUES (?1, 'run-change', 'session-change', (SELECT COALESCE(MAX(sequence), 0) + 1 FROM events WHERE run_id = 'run-change'), 1, 'assistant', ?2, 1, 'turn-change')",
         params![format!("event-{tool_use_id}"), data],
     ).await.unwrap();
+}
+
+// Reuse the branch fixture and its authenticated branchless thread to exercise
+// the production write handler without adding another jj store setup.
+async fn exercise_workspace_library_writes(repo: &ChangeTestRepo) {
+    use cairn_common::identity::PrincipalRef;
+    use cairn_core::config::project_config_store::ProjectConfigStore;
+    let project_id = repo
+        .orch
+        .db
+        .local
+        .query_opt_text("SELECT id FROM projects WHERE UPPER(key) = 'CHG'", ())
+        .await
+        .unwrap()
+        .unwrap();
+    let creator = PrincipalRef::Machine {
+        device_id: "workspace-library-fixture".into(),
+    };
+    let store = ProjectConfigStore::initialize(repo.config.path(), &project_id, &creator).unwrap();
+    repo.orch
+        .db
+        .local
+        .execute(
+            "UPDATE projects SET config_source = 'workspace' WHERE id = ?1",
+            (project_id.clone(),),
+        )
+        .await
+        .unwrap();
+    let before = store.snapshot().unwrap().sha().to_string();
+    let code_before = repo.branch_head();
+    let recipe = include_str!("../../../../packs/core/recipes/report.yaml");
+    let payload = json!({"changes":[
+        {"target":"cairn://p/chg/recipes", "mode":"create", "payload":{"id":"workspace-only","content":recipe}},
+        {"target":"cairn://p/chg/recipes/workspace-only", "mode":"patch", "payload":{"old_string":"\nname: Report\n","new_string":"\nname: Workspace report\n"}},
+        {"target":"cairn://p/chg/skills/binary-skill", "mode":"patch", "payload":{"description":"Stored inherited skill"}}
+    ], "commit_msg":"Workspace library atomic group"});
+    let mut preview_payload = payload.clone();
+    preview_payload["preview"] = json!(true);
+    record_branch_write_call(&repo.orch.db.local, "workspace-preview", &preview_payload).await;
+    let preview = repo
+        .change_report_as_tool_use("workspace-preview", preview_payload)
+        .await;
+    assert_successful_change(&preview, 3);
+    assert_eq!(store.snapshot().unwrap().sha(), before);
+    assert_eq!(repo.branch_head(), code_before);
+    persist_preview_result(repo, "workspace-preview", &preview).await;
+    let applied = repo
+        .change_report(json!({"changes":[{"target":preview["apply_uri"],"mode":"apply"}]}))
+        .await;
+    assert_successful_change(&applied, 3);
+    let snapshot = store.snapshot().unwrap();
+    assert_ne!(snapshot.sha(), before);
+    for item in applied["applied"].as_array().unwrap() {
+        assert_eq!(item["data"]["configSource"], "workspace");
+        assert_eq!(item["data"]["storeCommit"], snapshot.sha());
+    }
+    assert!(String::from_utf8(
+        snapshot
+            .file("recipes/workspace-only.yaml")
+            .unwrap()
+            .unwrap()
+    )
+    .unwrap()
+    .contains("name: Workspace report"));
+    assert!(snapshot
+        .file("skills/binary-skill/SKILL.md")
+        .unwrap()
+        .is_some());
+    assert!(snapshot
+        .file("skills/binary-skill/.meta.json")
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        snapshot
+            .file("skills/binary-skill/assets/image.bin")
+            .unwrap()
+            .unwrap(),
+        [0, 0xff, 0x80, b'\n', 0x42]
+    );
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(snapshot.repo_path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    assert_eq!(git(&["rev-parse", &format!("{}^", snapshot.sha())]), before);
+    let home = cairn_core::internal::mcp::handlers::run_context::lookup_home_uri_by_run_id(
+        &repo.orch.db.local,
+        "run-change",
+    )
+    .await
+    .unwrap();
+    let author = PrincipalRef::Agent {
+        node: home,
+        run_id: Some("run-change".into()),
+    };
+    let principal_trailer = format!(
+        "Cairn-Principal: {}",
+        serde_json::to_string(&author).unwrap()
+    );
+    assert!(git(&["show", "-s", "--format=%B", snapshot.sha()]).contains(&principal_trailer));
+    assert_eq!(
+        git(&["show", "-s", "--format=%an", snapshot.sha()]),
+        "Cairn agent"
+    );
+    assert_eq!(repo.branch_head(), code_before);
+    assert!(!repo.logical_exists(".cairn/recipes/workspace-only.yaml"));
+    assert!(!repo
+        .project
+        .path()
+        .join(".cairn/recipes/workspace-only.yaml")
+        .exists());
+    assert!(!repo
+        .project
+        .path()
+        .join(".cairn/skills/binary-skill")
+        .exists());
+
+    // A planted checkout name must not redirect a bare workspace-layer patch
+    // into the project's branch refusal or become the mutation's input.
+    let planted = repo.project.path().join(".cairn/recipes/global-only.yaml");
+    std::fs::create_dir_all(planted.parent().unwrap()).unwrap();
+    std::fs::write(&planted, "planted checkout bytes").unwrap();
+    let global = repo.config.path().join("recipes/global-only.yaml");
+    std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+    std::fs::write(&global, recipe).unwrap();
+    let global_patch = repo
+        .change_report(json!({"changes":[{
+            "target":"cairn://recipes/global-only", "mode":"patch",
+            "payload":{"old_string":"\nname: Report\n","new_string":"\nname: Global patched\n"}
+        }]}))
+        .await;
+    assert_successful_change(&global_patch, 1);
+    assert!(std::fs::read_to_string(&global)
+        .unwrap()
+        .contains("name: Global patched"));
+    assert_eq!(
+        std::fs::read_to_string(&planted).unwrap(),
+        "planted checkout bytes"
+    );
+    assert_eq!(store.snapshot().unwrap().sha(), snapshot.sha());
+    std::fs::remove_file(planted).unwrap();
+
+    let interleaved = repo.change_report(json!({"changes":[
+        {"target":"cairn://p/chg/recipes/workspace-only","mode":"patch","payload":{"old_string":"name: Workspace report","new_string":"name: A"}},
+        {"target":"cairn://p/chg","mode":"patch","payload":{"name":"Must not run"}},
+        {"target":"cairn://p/chg/recipes/workspace-only","mode":"patch","payload":{"old_string":"name: A","new_string":"name: B"}}
+    ], "atomic":true})).await;
+    assert!(
+        interleaved["applied"].as_array().unwrap().is_empty(),
+        "{interleaved}"
+    );
+    assert_eq!(failure_count(&interleaved), 3, "{interleaved}");
+    assert!(
+        interleaved["failures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|failure| failure["index"] == 1
+                && failure["error"]
+                    .as_str()
+                    .is_some_and(|error| error.contains("between project library items"))),
+        "{interleaved}"
+    );
+    assert_eq!(store.snapshot().unwrap().sha(), snapshot.sha());
+
+    // A preview that reaches a refused item is a failed preview: it reports the
+    // refusal and registers nothing to apply, so no apply carries that item.
+    let refused = json!({"preview":true,"changes":[
+        {"target":"cairn://p/chg/recipes/workspace-only","mode":"patch","payload":{"old_string":"name: Workspace report","new_string":"name: Mixed"}},
+        {"target":"cairn://p/chg/recipes/workspace-only","mode":"patch","payload":{"old_string":"name: Mixed","new_string":"name: Refused","zzqx":1}}
+    ]});
+    record_branch_write_call(&repo.orch.db.local, "refused-preview", &refused).await;
+    let refused_preview = repo
+        .change_report_as_tool_use("refused-preview", refused)
+        .await;
+    persist_preview_result(repo, "refused-preview", &refused_preview).await;
+    assert!(refused_preview["apply_uri"].is_null(), "{refused_preview}");
+    assert_eq!(
+        refused_preview["failures"][0]["index"], 1,
+        "{refused_preview}"
+    );
+    assert_eq!(store.snapshot().unwrap().sha(), snapshot.sha());
+
+    // Applying a preview plans the normalized items its write will: the
+    // string `"true"` becomes the boolean the library planner requires.
+    let mixed = json!({"preview":true,"changes":[
+        {"target":"cairn://p/chg/recipes/workspace-only","mode":"patch","payload":{"old_string":"name: Workspace report","new_string":"name: Mixed","replace_all":"true"}}
+    ]});
+    record_branch_write_call(&repo.orch.db.local, "mixed-preview", &mixed).await;
+    let mixed_preview = repo.change_report_as_tool_use("mixed-preview", mixed).await;
+    assert_successful_change(&mixed_preview, 1);
+    assert_eq!(store.snapshot().unwrap().sha(), snapshot.sha());
+    persist_preview_result(repo, "mixed-preview", &mixed_preview).await;
+    let mixed_applied = repo
+        .change_report(json!({"changes":[{"target":mixed_preview["apply_uri"],"mode":"apply"}]}))
+        .await;
+    assert_successful_change(&mixed_applied, 1);
+    let after_mixed = store.snapshot().unwrap();
+    assert_ne!(after_mixed.sha(), snapshot.sha());
+    let mixed_recipe = String::from_utf8(
+        after_mixed
+            .file("recipes/workspace-only.yaml")
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(mixed_recipe.contains("name: Mixed"), "{mixed_recipe}");
+    assert!(!mixed_recipe.contains("name: Refused"), "{mixed_recipe}");
+
+    let deleted = repo
+        .change_report(
+            json!({"changes":[{"target":"cairn://p/chg/skills/binary-skill","mode":"delete"}]}),
+        )
+        .await;
+    assert_successful_change(&deleted, 1);
+    let after_delete = store.snapshot().unwrap();
+    assert!(!after_delete
+        .files()
+        .keys()
+        .any(|path| path.starts_with("skills/binary-skill/")));
+    assert_eq!(repo.branch_head(), code_before);
+
+    // Exercise the Settings editor's separate staging path in the same fixture.
+    let created = repo
+        .orch
+        .create_skill_config(
+            cairn_core::models::CreateSkillConfig {
+                id: Some("generic-created".into()),
+                name: "Generic created".into(),
+                description: "Staged editor create".into(),
+                prompt: "Original".into(),
+                allowed_tools: None,
+                workspace_id: None,
+                project_id: Some(project_id.clone()),
+            },
+            Some(&author),
+        )
+        .unwrap();
+    assert_eq!(created.project_id.as_deref(), Some(project_id.as_str()));
+    let after_create = store.snapshot().unwrap();
+    assert_ne!(after_create.sha(), after_delete.sha());
+    assert!(after_create
+        .file("skills/generic-created/SKILL.md")
+        .unwrap()
+        .is_some());
+    repo.orch
+        .copy_skill_config(
+            "binary-skill",
+            None,
+            "generic-binary",
+            Some(&project_id),
+            None,
+            Some(&author),
+        )
+        .unwrap();
+    let after_copy = store.snapshot().unwrap();
+    assert_eq!(
+        after_copy
+            .file("skills/generic-binary/assets/image.bin")
+            .unwrap()
+            .unwrap(),
+        [0, 0xff, 0x80, b'\n', 0x42]
+    );
+    let updated = repo
+        .orch
+        .update_skill_config(
+            "generic-binary",
+            cairn_core::models::UpdateSkillConfig {
+                prompt: Some("Updated through staged editor".into()),
+                ..Default::default()
+            },
+            Some(&project_id),
+            None,
+            Some(&author),
+        )
+        .unwrap();
+    assert_eq!(updated.prompt, "Updated through staged editor");
+    let after_update = store.snapshot().unwrap();
+    assert_ne!(after_update.sha(), after_copy.sha());
+    assert_eq!(
+        after_update
+            .file("skills/generic-binary/assets/image.bin")
+            .unwrap()
+            .unwrap(),
+        [0, 0xff, 0x80, b'\n', 0x42]
+    );
+    repo.orch
+        .delete_skill_config("generic-binary", Some(&project_id), None, Some(&author))
+        .unwrap();
+    repo.orch
+        .delete_skill_config("generic-created", Some(&project_id), None, Some(&author))
+        .unwrap();
+    let after_generic_delete = store.snapshot().unwrap();
+    assert!(!after_generic_delete
+        .files()
+        .keys()
+        .any(|path| path.starts_with("skills/generic-")));
+    assert!(!repo
+        .project
+        .path()
+        .join(".cairn/skills/generic-binary")
+        .exists());
+    assert!(!repo
+        .project
+        .path()
+        .join(".cairn/skills/generic-created")
+        .exists());
+    assert_eq!(repo.branch_head(), code_before);
 }

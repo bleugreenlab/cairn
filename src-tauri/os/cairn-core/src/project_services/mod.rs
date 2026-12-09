@@ -32,8 +32,8 @@ pub(crate) const SERVICE_START_MODE: &str = "service";
 /// is the same for both.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServiceOwner {
-    /// Declared in the project's repository, `.cairn/services/<id>/` at the
-    /// base-branch tip.
+    /// Declared in the project's selected config source: `.cairn/services/<id>/`
+    /// at the InTree base tip, or `services/<id>/` at Workspace store HEAD.
     Project,
     /// Written by one thread at `cairn:~/services/<name>`. `id` keys every
     /// record the service has; `name` is the thread's address, for its home.

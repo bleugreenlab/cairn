@@ -518,9 +518,18 @@ impl NodeCheckStatusCache {
     /// absence can be a read that failed.
     async fn contract_at_commit(
         &self,
+        db: &LocalDb,
+        home: &Path,
+        project_id: &str,
         object_repository: &Path,
         commit: &str,
     ) -> Option<Arc<ChecksContract>> {
+        if !crate::execution::checks::check_execution_enabled(db, home, project_id)
+            .await
+            .ok()?
+        {
+            return None;
+        }
         if let Some(contract) = self
             .contracts
             .lock()
@@ -530,7 +539,7 @@ impl NodeCheckStatusCache {
             return Some(contract);
         }
         let contract = Arc::new(
-            load_checks_contract_at_commit(object_repository, commit)
+            load_checks_contract_at_commit(db, home, project_id, object_repository, commit)
                 .await?
                 .contract,
         );
@@ -1203,6 +1212,23 @@ pub async fn node_check_statuses(
     orch: &Orchestrator,
     job_id: &str,
 ) -> Option<Vec<NodeCheckStatus>> {
+    let source_db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
+        .await
+        .ok()?;
+    let source_coords = resolve_job_coords(&source_db, job_id)
+        .await
+        .ok()
+        .flatten()?;
+    if !crate::execution::checks::check_execution_enabled(
+        &source_db,
+        &orch.config_dir,
+        &source_coords.project_id,
+    )
+    .await
+    .ok()?
+    {
+        return Some(Vec::new());
+    }
     // Retirement changes the coordinate being answered: the live branch may
     // already be gone, and its cached applicability is not evidence about the
     // last recorded head. Both the page and wait must read that head directly.
@@ -1250,12 +1276,14 @@ pub(crate) async fn current_base_conflict(orch: &Orchestrator, job_id: &str) -> 
     let coords = resolve_job_coords(&db, job_id).await.ok().flatten()?;
     let base_branch = match coords.base_branch.filter(|base| !base.trim().is_empty()) {
         Some(base) => base,
-        None => {
-            crate::orchestrator::base_advance::load_project_default_branch(&db, &coords.project_id)
-                .await
-                .ok()
-                .flatten()?
-        }
+        None => crate::orchestrator::base_advance::load_project_default_branch(
+            &db,
+            &orch.config_dir,
+            &coords.project_id,
+        )
+        .await
+        .ok()
+        .flatten()?,
     };
     let store = crate::jj::project_store_dir(&orch.config_dir, Path::new(&coords.repository_path));
     // All DB reads above have released their connections before store work.
@@ -1457,7 +1485,13 @@ async fn live_statuses(
         clock.lap("logical_head");
         let contract = orch
             .node_check_status_cache
-            .contract_at_commit(Path::new(&coords.repository_path), &logical_head)
+            .contract_at_commit(
+                db,
+                &orch.config_dir,
+                &coords.project_id,
+                Path::new(&coords.repository_path),
+                &logical_head,
+            )
             .await?;
         clock.lap("contract");
         let handoff =
@@ -1740,7 +1774,13 @@ pub(crate) async fn declared_and_applicable_at(
 ) -> Option<(HashMap<String, CheckCommand>, Option<HashSet<String>>)> {
     let contract = orch
         .node_check_status_cache
-        .contract_at_commit(Path::new(&coords.repository_path), head)
+        .contract_at_commit(
+            db,
+            &orch.config_dir,
+            &coords.project_id,
+            Path::new(&coords.repository_path),
+            head,
+        )
         .await?;
     let base =
         crate::diff::live_job_branch_range(db, job_id, &orch.jj_binary_path, &orch.config_dir)
@@ -1767,10 +1807,19 @@ pub(crate) async fn applicable_names_at(
     head: &str,
     base: &str,
 ) -> Option<HashSet<String>> {
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, &coords.project_id)
+        .await
+        .ok()?;
     let project_root = std::path::PathBuf::from(&coords.repository_path);
     let contract = orch
         .node_check_status_cache
-        .contract_at_commit(&project_root, head)
+        .contract_at_commit(
+            &db,
+            &orch.config_dir,
+            &coords.project_id,
+            &project_root,
+            head,
+        )
         .await?;
     let repository = crate::jj::project_store_dir(&orch.config_dir, &project_root);
     let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
@@ -1903,6 +1952,12 @@ pub(crate) async fn node_check_statuses_at_head(
         .await
         .ok()?;
     let coords = resolve_job_coords(&db, job_id).await.ok().flatten()?;
+    if !crate::execution::checks::check_execution_enabled(&db, &orch.config_dir, &coords.project_id)
+        .await
+        .ok()?
+    {
+        return Some(Vec::new());
+    }
     let cadence = WaveCadence::of(orch, job_id);
     let wave = orch
         .turn_end_check_runtime_status(job_id)
@@ -1991,7 +2046,13 @@ async fn statuses_at_range(
     // that its own suite never selected (CAIRN-3333).
     let contract = orch
         .node_check_status_cache
-        .contract_at_commit(&project_root, &logical_head)
+        .contract_at_commit(
+            db,
+            &orch.config_dir,
+            &coords.project_id,
+            &project_root,
+            &logical_head,
+        )
         .await?;
     clock.lap("contract");
     if contract.checks.is_empty() {

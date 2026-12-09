@@ -620,8 +620,19 @@ async fn run_posture(
     let accepted = crate::config::settings::load_accepted_fence_commands(&orch.config_dir)
         .remove(project_id)
         .unwrap_or_default();
-    let terminals =
-        crate::config::project_settings::load_terminal_commands(std::path::Path::new(&repository));
+    let terminals = match crate::config::project_source_context::ProjectSourceContext::load_in(
+        &orch.db.local,
+        &orch.config_dir,
+        project_id,
+    )
+    .await
+    {
+        Ok(context) => crate::config::project_settings::load_terminal_commands(&context.source()),
+        Err(error) => {
+            log::warn!("project {project_id}'s terminal shortcuts are unavailable: {error}");
+            Vec::new()
+        }
+    };
     let classified = cairn_common::shell_words::command_for_classification(command);
     if crate::config::dev_commands::resolve_carveouts(&classified, &terminals, &accepted).unconfined
     {

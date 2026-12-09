@@ -342,7 +342,19 @@ async fn render_node_rebase(
         RebaseView::Summary => {
             let standing = load_live_standing(orch, &rows, &view, &branch, &session).await;
             let placed = replay_scope(orch, &db, &rows, &branch).await;
+            let config = match rows.project_id() {
+                Some(project_id) => {
+                    cairn_core::config::project_source_context::ProjectSourceContext::load_in(
+                        &db,
+                        &orch.config_dir,
+                        project_id,
+                    )
+                    .await
+                }
+                None => Err("Conflict session has no owning project".to_string()),
+            };
             Ok(render_summary(
+                &config,
                 placed,
                 orch,
                 project,
@@ -1030,6 +1042,7 @@ async fn catch_up_section(
     let stamp = |at: i64| cairn_core::internal::clock::stamp(at).unwrap_or_else(|| at.to_string());
     let pending = cairn_core::internal::orchestrator::catch_up::base_branch(
         db,
+        &orch.config_dir,
         project_id,
         branch,
         &rows.job_id,
@@ -1793,6 +1806,7 @@ async fn replay_scope(
 
 #[allow(clippy::too_many_arguments)]
 fn render_summary(
+    config: &Result<cairn_core::config::project_source_context::ProjectSourceContext, String>,
     placed: ReplayScope,
     orch: &Orchestrator,
     project: &str,
@@ -1980,7 +1994,10 @@ fn render_summary(
         } else {
             exact
                 .as_ref()
-                .map(|jj| collision_section(jj, &session_store, session))
+                .map(|jj| match config {
+                    Ok(config) => collision_section(&config.source(), jj, &session_store, session),
+                    Err(error) => format!("\nNumbered collision policy unavailable: {error}\n"),
+                })
                 .unwrap_or_default()
         },
         conflicting_table = file_table(
@@ -2554,6 +2571,7 @@ fn detect_number_collisions(
 
 /// Render the collision section, probing the store for what each side added.
 fn collision_section(
+    config: &cairn_core::config::project_source::ProjectConfigSource<'_>,
     jj: &cairn_core::internal::jj::JjEnv,
     store: &std::path::Path,
     session: &ConflictSession,
@@ -2621,7 +2639,9 @@ fn collision_section(
     // The directories whose numbers the landing binds, as the destination
     // declares them.
     let bound: BTreeSet<String> = cairn_core::internal::orchestrator::landing::identifier_rules(
-        &cairn_core::internal::orchestrator::landing::landing_settings_at(jj, store, theirs),
+        &cairn_core::internal::orchestrator::landing::landing_settings_at(
+            config, jj, store, theirs,
+        ),
     )
     .unwrap_or_default()
     .into_iter()

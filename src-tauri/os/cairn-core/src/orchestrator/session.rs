@@ -10,7 +10,6 @@ use crate::agent_process::stream::TranscriptEvent;
 use crate::backends::{self, SessionConfig, SessionStart};
 use crate::identity::CredentialStoreExt;
 use crate::models::Model;
-use cairn_config::library::LibraryRoots;
 use cairn_models::wire::claude_stream::ClaudeEvent;
 use cairn_session::agent_process::stream::TranscriptJson;
 
@@ -1608,6 +1607,32 @@ fn build_project_checks_section(
     Some(out)
 }
 
+/// The `## Project checks` section for a project whose configuration is held in
+/// the workspace store. Such checks are stored settings only: no cadence, check
+/// request or gate runs them yet, so the section says so instead of promising
+/// verdicts an agent would otherwise wait for.
+fn build_workspace_checks_section(
+    checks: &std::collections::HashMap<String, crate::config::project_settings::CheckCommand>,
+) -> Option<String> {
+    if checks.is_empty() {
+        return None;
+    }
+    let mut entries: Vec<_> = checks.iter().collect();
+    entries.sort_by_key(|(name, _)| *name);
+    let mut out = String::from("## Project checks\n\n");
+    out.push_str(
+        "This project's configuration is held in the workspace config store, and checks \
+         declared there do not execute yet: no write, review, main or handoff cadence, check \
+         request or gate runs them, so no verdict will be appended to your tool results or wake \
+         you. They are listed for reference; where a change needs evidence, run the relevant \
+         command yourself and cite its output.\n\n",
+    );
+    for (name, check) in entries {
+        out.push_str(&format!("- **{}**: `{}`\n", name, check.command));
+    }
+    Some(out)
+}
+
 fn build_available_terminals_section(
     terminal_commands: &[crate::models::TerminalCommand],
 ) -> Option<String> {
@@ -2583,20 +2608,25 @@ pub fn start_agent_session(
     let process_residence = process_residence.to_string_lossy().to_string();
     log::info!("Session home URI: {}", home_uri);
 
-    if let (Some(project_id), Some(project_path)) = (
-        db_context.project_id.as_deref(),
-        db_context.project_path.as_deref(),
-    ) {
+    // The session's library and contextual policy come from the project's
+    // selected config source, resolved once for the whole launch.
+    let project_source = db_context
+        .project_id
+        .as_deref()
+        .map(|project_id| orch.project_source_context(project_id))
+        .transpose()?;
+    if let Some(source) = &project_source {
         super::config_resource::migrate_contextual_disables_blocking(
             orch,
-            project_id,
-            project_path,
+            &source.project_id,
+            source,
         )?;
     }
+    let session_library =
+        crate::config::library_roots::roots(&orch.config_dir, project_source.as_ref());
     let contextual_ready = std::time::Instant::now();
-    let contextual_policy = crate::config::contextual_packages::load_contextual_packages(
-        db_context.project_path.as_deref(),
-    );
+    let contextual_policy =
+        crate::config::library_roots::contextual_packages(project_source.as_ref());
 
     // Compose and shadow once, then apply the same selected agent set to both
     // MCP initialization and the Available Agents prompt roster. The session's
@@ -2606,12 +2636,7 @@ pub fn start_agent_session(
         use crate::config::contextual_packages::ContextualPackageKind;
         use crate::config::{agents as config_agents, ConfigResult};
         let mut by_id = std::collections::BTreeMap::new();
-        for result in config_agents::list_agents(&LibraryRoots::at(
-            &orch.config_dir,
-            db_context.project_path.as_deref(),
-        ))
-        .unwrap_or_default()
-        {
+        for result in config_agents::list_agents(&session_library).unwrap_or_default() {
             if let ConfigResult::Ok(agent) = result {
                 by_id.entry(agent.id.clone()).or_insert(agent);
             }
@@ -2737,11 +2762,7 @@ pub fn start_agent_session(
 
         // Get list of available skills from files
         let available_skills_for_prompt: Vec<(String, String, String)> = {
-            let skills = config_skills::list_skills(&LibraryRoots::at(
-                &orch.config_dir,
-                project_path_for_prompt.as_deref(),
-            ))
-            .unwrap_or_default();
+            let skills = config_skills::list_skills(&session_library).unwrap_or_default();
             let mut by_id = std::collections::BTreeMap::new();
             for result in skills {
                 if let ConfigResult::Ok(skill) = result {
@@ -2908,9 +2929,26 @@ pub fn start_agent_session(
             // Only locally configured server identity belongs in the trusted
             // prompt. Remote tool metadata is discovered through MCP resource
             // reads, never through the catalog store during prompt assembly.
+            // One resolved source (one pinned snapshot for a Workspace project)
+            // feeds every project-config section of this prompt. A project whose
+            // source cannot be resolved contributes none, never a checkout guess.
+            let project_source = db_context.project_id.as_deref().and_then(|project_id| {
+                crate::config::project_source_context::ProjectSourceContext::load_in_blocking(
+                    &orch.db.local,
+                    &orch.config_dir,
+                    project_id,
+                )
+                .inspect_err(|error| {
+                    log::warn!(
+                        "run {run_id}: project {project_id}'s config sections are omitted: {error}"
+                    )
+                })
+                .ok()
+            });
+            let source = project_source.as_ref().map(|project| project.source());
             let mcp_servers = crate::config::mcp_servers::prompt_mcp_servers(
                 &orch.config_dir,
-                project_path_for_prompt.as_deref(),
+                source.as_ref(),
                 &crate::config::machine_services::MachineServiceSnapshot::capture(orch),
             );
             if let Some(section) =
@@ -2924,15 +2962,24 @@ pub fn start_agent_session(
 
             // Inject project-config-derived sections: available terminals and
             // project references. Both read from the same loaded project config,
-            // as it is in force: an untrusted project suggests no command.
-            if let Some(ref project_path) = project_path_for_prompt {
+            // as it is in force: an untrusted in-tree project suggests no command.
+            if let Some(source) = source.as_ref() {
                 let proj_config =
-                    crate::config::project_settings::load_project_settings_in_force(project_path);
+                    crate::config::project_settings::load_project_settings_in_force(source);
+                let workspace_held = matches!(
+                    source,
+                    crate::config::project_source::ProjectConfigSource::Workspace { .. }
+                );
 
                 // A reading role never commits, so the check cadence and the
                 // project's shortcut terminals are not its concern.
                 if let Some(checks) = proj_config.checks.as_ref().filter(|_| authoring) {
-                    if let Some(section) = build_project_checks_section(checks) {
+                    let section = if workspace_held {
+                        build_workspace_checks_section(checks)
+                    } else {
+                        build_project_checks_section(checks)
+                    };
+                    if let Some(section) = section {
                         if !content.is_empty() {
                             content.push_str("\n\n");
                         }
@@ -3416,6 +3463,21 @@ mod tests {
         let section = build_project_checks_section(&checks).unwrap();
         assert!(section.contains("**frontend**: `vitest run`"));
         assert!(section.contains("**rust**: `cargo test {targets}`"));
+
+        // Workspace-held checks do not run yet: the section lists them but
+        // promises no cadence, verdict or check request an agent would wait on.
+        let held = build_workspace_checks_section(&checks).unwrap();
+        assert!(held.contains("**frontend**: `vitest run`"));
+        assert!(held.contains("do not execute yet"));
+        for promise in [
+            "Trust the cadence",
+            "cairn:~/checks",
+            "policy:",
+            "wakes this session",
+        ] {
+            assert!(!held.contains(promise), "{promise}");
+        }
+        assert!(build_workspace_checks_section(&Default::default()).is_none());
     }
 
     #[test]
@@ -4821,7 +4883,7 @@ mod tests {
         let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
         let prompt_for = |run_id: &str, session_id: &str, agent_id: &str| {
             let agent = cairn_config::agents::get_agent(
-                &LibraryRoots::workspace(&orch.config_dir),
+                &cairn_config::library::LibraryRoots::workspace(&orch.config_dir),
                 agent_id,
             )
             .unwrap()

@@ -175,18 +175,49 @@ impl DeclaredChecks {
                 .await
                 .ok()
                 .and_then(|(path, _key)| path);
-        let source = main_repo
+        let checkout = main_repo
             .as_deref()
             .map(std::path::Path::new)
             .unwrap_or_else(|| std::path::Path::new(cwd));
-        Self::read(source)
+        let (checks, scripts) =
+            match crate::config::project_source_context::ProjectSourceContext::load_in(
+                &orch.db.local,
+                &orch.config_dir,
+                project_id,
+            )
+            .await
+            {
+                // Checks held in the workspace store do not run in this version,
+                // so they sanction no unconfined command either, and a Workspace
+                // project's code tree declares nothing: its package.json scripts
+                // are not read.
+                Ok(context) if context.is_workspace() => Default::default(),
+                Ok(context) => (
+                    crate::config::project_settings::load_checks(
+                        &context.source_for_checkout(checkout),
+                    )
+                    .unwrap_or_default(),
+                    crate::config::check_exemption::load_project_scripts(checkout),
+                ),
+                // Without a resolved source nothing is known to be declared, so
+                // the checkout's scripts are not read either.
+                Err(error) => {
+                    log::warn!("project {project_id}'s declared checks are unavailable: {error}");
+                    Default::default()
+                }
+            };
+        Self { checks, scripts }
     }
 
-    /// The declarations at `source`, which the caller has already established
-    /// is a trusted checkout.
+    /// The declarations of an in-tree checkout at `source`, which the caller
+    /// has already established is trusted.
+    #[cfg(test)]
     pub(crate) fn read(source: &std::path::Path) -> Self {
         Self {
-            checks: crate::config::project_settings::load_checks(source).unwrap_or_default(),
+            checks: crate::config::project_settings::load_checks(
+                &crate::config::project_source::ProjectConfigSource::InTree { checkout: source },
+            )
+            .unwrap_or_default(),
             scripts: crate::config::check_exemption::load_project_scripts(source),
         }
     }
@@ -429,17 +460,40 @@ async fn resolve_run_confinement_for(
             let accepted = crate::config::settings::load_accepted_fence_commands(&orch.config_dir)
                 .remove(project_id)
                 .unwrap_or_default();
-            // Shortcuts come from the project's canonical checkout, like the
-            // declared checks above, so a branch cannot declare its own and
-            // an untrusted project declares none.
+            // Shortcuts come from the project's canonical source, like the
+            // declared checks above, so a branch cannot declare its own and an
+            // untrusted in-tree project declares none: the primary checkout
+            // (this run's `cwd` only when the repository is unresolved) for an
+            // in-tree project, the pinned store snapshot for a Workspace one. A
+            // project whose source cannot be resolved has no shortcuts, so
+            // stays fenced.
             let main_repo =
                 crate::projects::crud::resolve_local_repo_path_and_key(&orch.db, project_id)
                     .await
                     .ok()
                     .and_then(|(path, _key)| path);
-            let project_terminals = crate::config::project_settings::load_terminal_commands(
-                std::path::Path::new(main_repo.as_deref().unwrap_or(cwd)),
-            );
+            let checkout = main_repo
+                .as_deref()
+                .map(std::path::Path::new)
+                .unwrap_or_else(|| std::path::Path::new(cwd));
+            let project_terminals =
+                match crate::config::project_source_context::ProjectSourceContext::load_in(
+                    &orch.db.local,
+                    &orch.config_dir,
+                    project_id,
+                )
+                .await
+                {
+                    Ok(context) => crate::config::project_settings::load_terminal_commands(
+                        &context.source_for_checkout(checkout),
+                    ),
+                    Err(error) => {
+                        log::warn!(
+                            "project {project_id}'s terminal shortcuts are unavailable: {error}"
+                        );
+                        Vec::new()
+                    }
+                };
             crate::config::dev_commands::resolve_carveouts(command, &project_terminals, &accepted)
                 .unconfined
         }

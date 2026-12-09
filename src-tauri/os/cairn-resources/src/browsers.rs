@@ -21,8 +21,8 @@ use cairn_core::browser_network::{BrowserNetworkEntry, BrowserNetworkRecord, Cap
 use cairn_core::browsers::{
     capture_browser_png, ensure_open_browser, find_browser_by_scope_and_slug,
     find_most_recently_active_open_browser, get_browser, open_webview_for_read, BridgeFormat,
-    BridgeRequest, BridgeResponse, BrowserCommand, BrowserNavEvent, BrowserScope, ConsoleEntry,
-    InteractiveElement, JobBrowser, NavPhase, STATUS_OPEN,
+    BridgeRequest, BridgeResponse, BrowserCommand, BrowserScope, ConsoleEntry, InteractiveElement,
+    JobBrowser, STATUS_OPEN,
 };
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::storage::{DbError, DbResult, LocalDb, RowExt};
@@ -1561,7 +1561,9 @@ fn format_browser_header(browser: &cairn_core::browsers::JobBrowser) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core::browsers::{insert_browser, BrowserScope, JobBrowser};
+    use cairn_core::browsers::{
+        insert_browser, BrowserNavEvent, BrowserScope, JobBrowser, NavPhase,
+    };
     use cairn_core::internal::db::DbState;
     use cairn_core::internal::orchestrator::OrchestratorBuilder;
     use cairn_core::internal::services::testing::TestServicesBuilder;

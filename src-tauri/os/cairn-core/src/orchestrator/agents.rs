@@ -3,6 +3,7 @@
 //! Consolidates scope resolution logic for agent configs:
 //! workspace-scoped (`~/.cairn/agents/`) vs project-scoped (`[project]/.cairn/agents/`).
 
+use cairn_common::identity::PrincipalRef;
 use cairn_config::library::{LibraryRoots, Origin};
 use std::path::{Path, PathBuf};
 
@@ -53,11 +54,8 @@ impl ConfigResource for AgentResource {
     const LIBRARY_KIND: cairn_config::library::LibraryKind =
         cairn_config::library::LibraryKind::Agent;
 
-    fn list_files(
-        config_dir: &Path,
-        project_path: Option<&Path>,
-    ) -> Result<Vec<ConfigResult<Self::File>>, String> {
-        config_agents::list_agents(&LibraryRoots::at(config_dir, project_path))
+    fn list_files(roots: &LibraryRoots) -> Result<Vec<ConfigResult<Self::File>>, String> {
+        config_agents::list_agents(roots)
     }
 
     /// Listing applies the user's pins over whichever layer an agent came from.
@@ -65,29 +63,20 @@ impl ConfigResource for AgentResource {
         vec![cairn_config::agent_pins::pins_path(config_dir)]
     }
 
-    fn get_file(
-        config_dir: &Path,
-        id: &str,
-        project_path: Option<&Path>,
-    ) -> Result<Option<Self::File>, String> {
-        config_agents::get_agent(&LibraryRoots::at(config_dir, project_path), id)
+    fn get_file(roots: &LibraryRoots, id: &str) -> Result<Option<Self::File>, String> {
+        config_agents::get_agent(roots, id)
     }
 
     fn save_file(
-        config_dir: &Path,
+        roots: &LibraryRoots,
         file: &Self::File,
-        project_path: Option<&Path>,
         layer: Option<&Origin>,
     ) -> Result<PathBuf, String> {
-        config_agents::save_agent(&LibraryRoots::at(config_dir, project_path), file, layer)
+        config_agents::save_agent(roots, file, layer)
     }
 
-    fn delete_file(
-        config_dir: &Path,
-        id: &str,
-        project_path: Option<&Path>,
-    ) -> Result<Option<PathBuf>, String> {
-        config_agents::delete_agent(&LibraryRoots::at(config_dir, project_path), id, None)
+    fn delete_file(roots: &LibraryRoots, id: &str) -> Result<Option<PathBuf>, String> {
+        config_agents::delete_agent(roots, id, None)
     }
 
     fn file_origin(file: &Self::File) -> Origin {
@@ -222,13 +211,11 @@ impl ConfigResource for AgentResource {
         }
     }
 
-    fn target_exists(scope_root: &Path, id: &str, is_project_scoped: bool) -> bool {
-        let root = if is_project_scoped {
-            cairn_config::project_source::library_dir(scope_root)
-        } else {
-            scope_root.to_path_buf()
-        };
-        root.join(Self::SUBDIR).join(format!("{}.md", id)).exists()
+    fn target_exists(layer_root: &Path, id: &str) -> bool {
+        layer_root
+            .join(Self::SUBDIR)
+            .join(format!("{}.md", id))
+            .exists()
     }
 
     fn build_scoped_copy(
@@ -294,9 +281,14 @@ impl Orchestrator {
         config_resource::get_config::<AgentResource>(self, id, project_id)
     }
 
-    /// Create a new agent configuration.
-    pub fn create_agent_config(&self, input: CreateAgentConfig) -> Result<AgentConfig, String> {
-        config_resource::create_config::<AgentResource>(self, input)
+    /// Create a new agent configuration. `principal` authors the store commit
+    /// when the target project keeps its config in Cairn's store.
+    pub fn create_agent_config(
+        &self,
+        input: CreateAgentConfig,
+        principal: Option<&PrincipalRef>,
+    ) -> Result<AgentConfig, String> {
+        config_resource::create_config::<AgentResource>(self, input, principal)
     }
 
     /// Update an existing agent configuration.
@@ -306,8 +298,16 @@ impl Orchestrator {
         input: UpdateAgentConfig,
         target_project_id: Option<&str>,
         workspace_id: Option<&str>,
+        principal: Option<&PrincipalRef>,
     ) -> Result<AgentConfig, String> {
-        self.update_agent_config_in_layer(id, input, target_project_id, workspace_id, None)
+        self.update_agent_config_in_layer(
+            id,
+            input,
+            target_project_id,
+            workspace_id,
+            None,
+            principal,
+        )
     }
 
     /// Update an agent, saving an edit to a pack's agent as the user's own
@@ -319,6 +319,7 @@ impl Orchestrator {
         target_project_id: Option<&str>,
         workspace_id: Option<&str>,
         target_layer: Option<&str>,
+        principal: Option<&PrincipalRef>,
     ) -> Result<AgentConfig, String> {
         config_resource::update_config::<AgentResource>(
             self,
@@ -327,6 +328,7 @@ impl Orchestrator {
             target_project_id,
             workspace_id,
             target_layer,
+            principal,
         )
     }
 
@@ -336,8 +338,15 @@ impl Orchestrator {
         id: &str,
         project_id: Option<&str>,
         workspace_id: Option<&str>,
+        principal: Option<&PrincipalRef>,
     ) -> Result<(), String> {
-        config_resource::delete_config::<AgentResource>(self, id, project_id, workspace_id)
+        config_resource::delete_config::<AgentResource>(
+            self,
+            id,
+            project_id,
+            workspace_id,
+            principal,
+        )
     }
 
     /// List agents for a project context with workspace→project shadowing.
@@ -353,6 +362,7 @@ impl Orchestrator {
         target_id: &str,
         target_project_id: Option<&str>,
         target_workspace_id: Option<&str>,
+        principal: Option<&PrincipalRef>,
     ) -> Result<AgentConfig, String> {
         config_resource::copy_config::<AgentResource>(
             self,
@@ -361,6 +371,7 @@ impl Orchestrator {
             target_id,
             target_project_id,
             target_workspace_id,
+            principal,
         )
     }
 }
@@ -432,20 +443,23 @@ mod tests {
         std::fs::create_dir_all(config_dir.path().join("agents")).unwrap();
         let orch = build_orch(config_dir.path().to_path_buf()).await;
 
-        orch.create_agent_config(CreateAgentConfig {
-            id: "my-agent".to_string(),
-            name: "My Agent".to_string(),
-            description: "desc".to_string(),
-            prompt: "prompt".to_string(),
-            models: vec![cairn_config::allotment::AllotmentEntry::Pool("xl".into())],
-            workspace_id: Some("default".to_string()),
-            project_id: None,
-            skills: None,
-            fence: None,
-            on_escape: None,
-            sandbox: None,
-            icon: None,
-        })
+        orch.create_agent_config(
+            CreateAgentConfig {
+                id: "my-agent".to_string(),
+                name: "My Agent".to_string(),
+                description: "desc".to_string(),
+                prompt: "prompt".to_string(),
+                models: vec![cairn_config::allotment::AllotmentEntry::Pool("xl".into())],
+                workspace_id: Some("default".to_string()),
+                project_id: None,
+                skills: None,
+                fence: None,
+                on_escape: None,
+                sandbox: None,
+                icon: None,
+            },
+            None,
+        )
         .unwrap();
 
         let valid = orch.list_agent_configs(None, None).unwrap();
@@ -530,6 +544,7 @@ mod tests {
             editor_pin_update(&build, "claude/opus", Some("hammer")),
             None,
             Some("default"),
+            None,
         )
         .unwrap();
 
@@ -554,7 +569,7 @@ mod tests {
         // A body edit of the pack's agent is refused without a layer.
         let mut edit = editor_pin_update(&updated, "claude/opus", Some("hammer"));
         edit.prompt = Some("My own prompt.".to_string());
-        orch.update_agent_config("build", edit, None, Some("default"))
+        orch.update_agent_config("build", edit, None, Some("default"), None)
             .unwrap_err();
         assert!(file().contains("Prompt v2."));
 
@@ -564,6 +579,7 @@ mod tests {
             editor_pin_update(&updated, "lg", None),
             None,
             Some("default"),
+            None,
         )
         .unwrap();
         let unpinned = orch.get_agent_config("build", None).unwrap().unwrap();
@@ -577,7 +593,14 @@ mod tests {
         let mut edit = editor_pin_update(&unpinned, "lg", None);
         edit.prompt = Some("My own prompt.".to_string());
         let mine = orch
-            .update_agent_config_in_layer("build", edit, None, Some("default"), Some("workspace"))
+            .update_agent_config_in_layer(
+                "build",
+                edit,
+                None,
+                Some("default"),
+                Some("workspace"),
+                None,
+            )
             .unwrap();
         assert!(mine.prompt.contains("My own prompt."));
         assert!(std::fs::read_to_string(home.join("agents/build.md"))
@@ -597,6 +620,7 @@ mod tests {
             None,
             Some("default"),
             Some("workspace"),
+            None,
         )
         .unwrap_err();
     }
@@ -646,14 +670,16 @@ mod tests {
             kind: crate::config::contextual_packages::ContextualPackageKind::Agent,
             id: "planner".to_string(),
         };
+        let source = crate::config::project_source::ProjectConfigSource::InTree {
+            checkout: project_dir.path(),
+        };
         let mut settings =
-            crate::config::project_settings::load_project_settings_read_only(project_dir.path());
+            crate::config::project_settings::load_project_settings_read_only(&source);
         settings
             .contextual_packages
             .get_or_insert_default()
             .disable(package_ref.clone());
-        crate::config::project_settings::save_project_settings(project_dir.path(), &settings)
-            .unwrap();
+        crate::config::project_settings::save_project_settings(&source, &settings).unwrap();
         assert!(!orch
             .list_agents_for_context("p1")
             .unwrap()
@@ -661,13 +687,12 @@ mod tests {
             .any(|a| a.id == "planner"));
 
         let mut settings =
-            crate::config::project_settings::load_project_settings_read_only(project_dir.path());
+            crate::config::project_settings::load_project_settings_read_only(&source);
         settings
             .contextual_packages
             .get_or_insert_default()
             .remove_disabled(&package_ref);
-        crate::config::project_settings::save_project_settings(project_dir.path(), &settings)
-            .unwrap();
+        crate::config::project_settings::save_project_settings(&source, &settings).unwrap();
         assert!(orch
             .list_agents_for_context("p1")
             .unwrap()

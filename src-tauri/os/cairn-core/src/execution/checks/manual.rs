@@ -412,6 +412,9 @@ pub(super) async fn resolve_manual_check_contract_snapshot(
         .await
         .map_err(|error| error.to_string())?;
     let row = load_manual_job_row(&db, job_id).await?;
+    if !check_execution_enabled(&db, &orch.config_dir, &row.project_id).await? {
+        return Err(WORKSPACE_CHECKS_DISABLED.to_string().into());
+    }
     // Capture the coordinate FIRST: the captured commit supplies the content to
     // check AND the definition to check it with, and nothing after this point
     // resolves the requested name again.
@@ -557,9 +560,15 @@ pub(crate) async fn resolve_check_contract_at_commit(
                 budgets: _,
             },
         defined_by_commit,
-    } = load_checks_contract_at_commit_detailed(&repository, &commit)
-        .await
-        .map_err(|error| error.manual_diagnostic(&commit))?;
+    } = load_checks_contract_at_commit_detailed(
+        &db,
+        &orch.config_dir,
+        &project_id,
+        &repository,
+        &commit,
+    )
+    .await
+    .map_err(|error| error.manual_diagnostic(&commit))?;
     assert_eq!(
         defined_by_commit, commit,
         "a manual check must be defined by the commit it evaluates"
@@ -1630,6 +1639,9 @@ pub(crate) async fn execute_adopted_check_item(
     claim: &crate::storage::check_lane_adoptions::Claim,
     item_index: usize,
 ) -> Result<ManualConfiguredCheckResult, String> {
+    if !check_execution_enabled(&db, &orch.config_dir, &claim.project_id).await? {
+        return Err(WORKSPACE_CHECKS_DISABLED.into());
+    }
     let value = claim.recording_plans.get(item_index).ok_or_else(|| {
         format!(
             "request {} has no recording contract for item {item_index}",
@@ -1861,6 +1873,9 @@ pub(crate) async fn execute_check_contract(
     retry: bool,
     progress: ManualCheckProgress,
 ) -> Result<ManualConfiguredCheckResult, String> {
+    if !check_execution_enabled(&db, &orch.config_dir, &contract.context.project_id).await? {
+        return Err(WORKSPACE_CHECKS_DISABLED.into());
+    }
     if let Some(adopt) = &producer.adopt {
         let claim = orch
             .fleet

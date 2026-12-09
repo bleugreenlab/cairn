@@ -18,6 +18,7 @@ pub mod build_services;
 pub mod catch_up;
 mod claude_credentials;
 pub mod config_resource;
+mod config_store_write;
 pub mod conflict_session;
 pub(crate) mod conflict_wake;
 pub mod custom_providers;
@@ -1845,8 +1846,8 @@ pub struct Orchestrator {
     /// The workspace settings, until `settings.yaml` changes. See
     /// [`Self::get_settings`].
     settings_memo: Arc<cairn_config::file_memo::FileMemo<(), crate::models::Settings>>,
-    /// The pools and ladder each project checkout selects within (`None`: the
-    /// workspace's), until a file they derive from changes. See
+    /// The pools and ladder each project config file selects within (`None`:
+    /// the workspace's), until a file they derive from changes. See
     /// [`Self::effective_models`].
     pub models_memo: Arc<
         cairn_config::file_memo::FileMemo<Option<PathBuf>, cairn_config::allotment::ModelsConfig>,

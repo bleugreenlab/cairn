@@ -199,6 +199,7 @@ async fn file(
             let base =
                 cairn_core::internal::orchestrator::base_advance::load_project_default_branch(
                     &db,
+                    &orch.config_dir,
                     &project_id,
                 )
                 .await

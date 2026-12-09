@@ -8,6 +8,7 @@ mod preview;
 #[cfg_attr(feature = "test-utils", doc(hidden))]
 pub mod replay;
 mod types;
+mod workspace_store;
 
 use self::file_mutations::{
     apply_logical_file_batch, apply_prepared_logical, finalize_file_commit,
@@ -395,12 +396,51 @@ async fn serve_write(
     request: &McpCallbackRequest,
     expected_hashes: &[types::TargetHash],
 ) -> String {
-    // A write whose items can each mean exactly one thing is carried out in
-    // that form, and the report names what was changed on the way in.
-    // An item whose keys have no single meaning is refused on its own, where
-    // the batch reaches it, exactly as any other item failure is.
     let delivery_input = request.payload.clone();
-    let mut normalized = request.payload.clone();
+    let NormalizedWrite {
+        payload,
+        adjustments,
+        refused,
+    } = normalize_write(orch, request, &request.payload).await;
+    let adjusted_request;
+    let request = if adjustments.is_empty() {
+        request
+    } else {
+        adjusted_request = McpCallbackRequest {
+            payload,
+            ..request.clone()
+        };
+        &adjusted_request
+    };
+    let report = replay::DELIVERY_INPUT
+        .scope(
+            delivery_input,
+            serve_one_step(orch, request, expected_hashes, &refused),
+        )
+        .await;
+    attach_adjustments(report, &adjustments)
+}
+
+/// A write's payload in the form it is carried out.
+struct NormalizedWrite {
+    /// The payload as normalized; the original whenever nothing was adjusted.
+    payload: serde_json::Value,
+    adjustments: Vec<(usize, cairn_common::adjustment::Adjustment)>,
+    /// Items refused on their own, which are never planned.
+    refused: Vec<ChangeFailure>,
+}
+
+/// A write whose items can each mean exactly one thing is carried out in that
+/// form, and the report names what was changed on the way in. An item whose
+/// keys have no single meaning is refused on its own, where the batch reaches
+/// it, exactly as any other item failure is. Applying a stored preview plans
+/// through this too, so it hashes exactly the items its write will plan.
+async fn normalize_write(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    payload: &serde_json::Value,
+) -> NormalizedWrite {
+    let mut normalized = payload.clone();
     let mut adjustments = cairn_common::change_validation::normalize_change_value(&mut normalized);
     let mut refused = Vec::new();
     if let Some(raw_items) = normalized.get("changes").cloned() {
@@ -422,23 +462,15 @@ async fn serve_write(
                 .collect();
         }
     }
-    let adjusted_request;
-    let request = if adjustments.is_empty() {
-        request
-    } else {
-        adjusted_request = McpCallbackRequest {
-            payload: normalized,
-            ..request.clone()
-        };
-        &adjusted_request
-    };
-    let report = replay::DELIVERY_INPUT
-        .scope(
-            delivery_input,
-            serve_one_step(orch, request, expected_hashes, &refused),
-        )
-        .await;
-    attach_adjustments(report, &adjustments)
+    NormalizedWrite {
+        payload: if adjustments.is_empty() {
+            payload.clone()
+        } else {
+            normalized
+        },
+        adjustments,
+        refused,
+    }
 }
 
 /// One write under its commit barrier, with the held commits it drained
@@ -1192,11 +1224,13 @@ async fn prepare_current_write(
         .or_else(|| declared.filter(|name| !name.trim().is_empty()))
     {
         Some(branch) => branch.trim().to_string(),
-        None => {
-            crate::orchestrator::base_advance::load_project_default_branch(&db, &run.project_id)
-                .await?
-                .ok_or_else(|| "the publication project has no integration target".to_string())?
-        }
+        None => crate::orchestrator::base_advance::load_project_default_branch(
+            &db,
+            &orch.config_dir,
+            &run.project_id,
+        )
+        .await?
+        .ok_or_else(|| "the publication project has no integration target".to_string())?,
     };
     let mut preparation = PreparationRequest::new(
         run.project_id,
@@ -1264,6 +1298,18 @@ fn preparation_failure(payload: &ChangePayload, error: String) -> String {
     )
 }
 
+/// Whether a batch's commit lands on a branch, and so answers to the
+/// direct-to-base posture. A batch whose only commit goes to a Workspace
+/// configuration store names a message for that store and touches no branch.
+fn commits_to_branch(
+    has_message: bool,
+    preview: bool,
+    has_file_targets: bool,
+    store_bound: bool,
+) -> bool {
+    has_message && !preview && (has_file_targets || !store_bound)
+}
+
 /// One attempt at the write. An optimistic attempt that meets a moved head,
 /// held work, or a replay record at its seal re-enters here locked: nothing it
 /// did before that point is visible, so the locked attempt produces exactly
@@ -1318,6 +1364,11 @@ async fn handle_write_attempt(
     // [`home_targets`].
     let home_targets = home_targets::resolve(orch, request, &mut payload.changes).await;
 
+    // An item refused at normalization still carries the keys that had no
+    // meaning, so it is never planned: a planning error of its own would refuse
+    // its valid siblings, and planned bytes of its own would publish with the
+    // Workspace store group or lie beneath the library items after it.
+    let refused_indices: Vec<usize> = refused.iter().map(|failure| failure.index).collect();
     let library_plan = match orch
         .resources()
         .plan_file_changes(
@@ -1325,6 +1376,7 @@ async fn handle_write_attempt(
             request,
             &payload.changes,
             payload.preview.unwrap_or(false),
+            &refused_indices,
         )
         .await
     {
@@ -1338,11 +1390,19 @@ async fn handle_write_attempt(
                     if let Ok(Some(report)) =
                         replay::recorded_report_checked(&orch.db.local, &call).await
                     {
-                        if serde_json::from_str::<serde_json::Value>(&report)
-                            .ok()
+                        let parsed = serde_json::from_str::<serde_json::Value>(&report).ok();
+                        if parsed
+                            .as_ref()
                             .is_some_and(|report| !report["commit"].is_null())
                         {
                             return replay::answer_file_replay(&orch.db.local, &call).await;
+                        }
+                        // A settled store publication supersedes the error the
+                        // same way: its effects already landed in the store.
+                        if !replay::is_pending(&report)
+                            && parsed.as_ref().is_some_and(workspace_store::published)
+                        {
+                            return replay::mark_as_replay(&report);
                         }
                     }
                 }
@@ -1350,15 +1410,47 @@ async fn handle_write_attempt(
             return deny_change(&payload.changes, failure.index, failure.error);
         }
     };
-    let library_plan_commit = library_plan.as_ref().map(|plan| plan.commit_id.clone());
+    // Only an in-tree plan is bound to a checkout head.
+    let library_plan_commit = library_plan
+        .as_ref()
+        .filter(|plan| plan.workspace.is_none())
+        .map(|plan| plan.commit_id.clone());
     // Planner-prepared bytes per original item; the carriers that replace
     // those items only name their paths.
     let mut file_effects = file_mutations::ItemFileEffects::new();
+    // A Workspace project's library effects. Their items stay resource items,
+    // published together through one store transaction (see `workspace_store`).
+    let mut store_plan = None;
     if let Some(plan) = library_plan {
         payload.changes = plan.changes;
         file_effects = plan.mutations;
-        if payload.commit_msg.is_none() && !payload.preview.unwrap_or(false) {
+        if plan.workspace.is_none()
+            && payload.commit_msg.is_none()
+            && !payload.preview.unwrap_or(false)
+        {
             payload.commit_msg = Some("Edit project library definitions".to_string());
+        }
+        store_plan = plan.workspace;
+    }
+    if let Some(plan) = store_plan.as_ref() {
+        // A refused item between Workspace items has no effect, so the group
+        // publishes around it. An atomic batch must stop at it, which the
+        // group's one publication cannot do once it landed the items after it;
+        // that batch is refused on the item's own failure, before anything.
+        let passable: &[usize] = if payload.atomic.unwrap_or(false) {
+            &[]
+        } else {
+            &refused_indices
+        };
+        if let Some(index) = workspace_store::interleaved_index(plan, passable) {
+            let error = refused
+                .iter()
+                .find(|failure| failure.index == index)
+                .map_or_else(
+                    || workspace_store::interleaved_refusal(index),
+                    |failure| failure.error.clone(),
+                );
+            return deny_change(&payload.changes, index, error);
         }
     }
 
@@ -1390,7 +1482,12 @@ async fn handle_write_attempt(
 
     // Direct-to-base remains forbidden: a thread's commit would land on the
     // default branch with no pull request.
-    if payload.commit_msg.is_some() && !payload.preview.unwrap_or(false) {
+    if commits_to_branch(
+        payload.commit_msg.is_some(),
+        payload.preview.unwrap_or(false),
+        has_file_targets,
+        store_plan.is_some(),
+    ) {
         if let Some(refusal) =
             crate::mcp::handlers::run_context::commit_posture_refusal(&orch.db, request).await
         {
@@ -1414,11 +1511,17 @@ async fn handle_write_attempt(
             .iter()
             .any(|item| item.mode == ChangeMode::Rename)
     {
-        return off_frame(|| preview_change(orch, request, &payload, &file_effects)).await;
+        return off_frame(|| {
+            preview_change(orch, request, &payload, &file_effects, store_plan.as_ref())
+        })
+        .await;
     }
 
     if payload.preview.unwrap_or(false) {
-        return off_frame(|| preview_change(orch, request, &payload, &file_effects)).await;
+        return off_frame(|| {
+            preview_change(orch, request, &payload, &file_effects, store_plan.as_ref())
+        })
+        .await;
     }
 
     // Targets are canonical now, and preview/apply have selected the actual
@@ -2140,6 +2243,44 @@ async fn handle_write_attempt(
             ))
             .await;
         }
+        // The same holds for the configuration store: a plan made on a store
+        // commit that has since moved is re-planned, before any claim or effect.
+        if let Some(plan) = store_plan.as_ref() {
+            match workspace_store::current_sha(orch, &plan.project_id).await {
+                Ok(sha) if sha == plan.sha => {}
+                Ok(_) if preparation_attempt + 1 < PREPARATION_ATTEMPTS => {
+                    drop(write_store_guard);
+                    drop(write_reservation);
+                    *epoch = ReplayEpoch::Checked;
+                    return Box::pin(handle_write_attempt(
+                        orch,
+                        request,
+                        drained,
+                        WriteLocking::Locked,
+                        epoch,
+                        preparation_attempt + 1,
+                        expected_hashes,
+                        refused,
+                    ))
+                    .await;
+                }
+                Ok(_) => {
+                    return preparation_failure(
+                        &payload,
+                        format!(
+                            "The project's Workspace configuration kept changing across \
+                             {PREPARATION_ATTEMPTS} planning attempts; nothing was published."
+                        ),
+                    );
+                }
+                Err(error) => {
+                    return preparation_failure(
+                        &payload,
+                        format!("Read the project's Workspace configuration: {error}"),
+                    );
+                }
+            }
+        }
         let mut logical_snapshot = std::collections::HashMap::new();
         if revert_commit.is_none() {
             if let Some(resolution) = logical_resolution.as_ref() {
@@ -2186,11 +2327,19 @@ async fn handle_write_attempt(
         for expected in expected_hashes.iter().filter(|hash| {
             matches!(
                 hash.kind.as_str(),
-                "file" | "logical-tree" | "resource-effects"
+                "file"
+                    | "logical-tree"
+                    | "resource-effects"
+                    | crate::resource_support::values::WORKSPACE_EFFECTS_KIND
             )
         }) {
             let actual = if expected.kind == "logical-tree" {
                 Ok(logical_snapshot::hash_namespace(&logical_snapshot))
+            } else if expected.kind == crate::resource_support::values::WORKSPACE_EFFECTS_KIND {
+                store_plan
+                    .as_ref()
+                    .map(|plan| plan.effects_hash().into())
+                    .ok_or_else(|| "no Workspace configuration effects are planned".to_string())
             } else if expected.kind == "resource-effects" {
                 // This attempt's own plan, so a source that moved after the
                 // preview cannot publish bytes the preview never showed.
@@ -2341,6 +2490,7 @@ async fn handle_write_attempt(
             String,
             crate::pr_data::actions::DeferredPrSync,
         )> = Vec::new();
+        let mut store_publication = workspace_store::StorePublication::default();
         let mut index = 0;
 
         while index < payload.changes.len() {
@@ -2526,6 +2676,12 @@ async fn handle_write_attempt(
                     index += 1;
                     continue;
                 }
+                // Reported with the batch's one store publication: nothing of
+                // it is left to dispatch, or for a Stop to land before.
+                if store_publication.reported(index) {
+                    index += 1;
+                    continue;
+                }
                 #[cfg(feature = "test-utils")]
                 if let Some(call) = write_call.as_ref().filter(|_| resource_progress.is_some()) {
                     replay::hold_resource_item(call, index, replay::ItemPhase::BeforeDispatch)
@@ -2567,56 +2723,78 @@ async fn handle_write_attempt(
                     .await;
                 }
                 // A batch with file targets holds its store guard through here; a
-                // resource item on that store runs under it.
-                let dispatched = off_frame(|| {
-                    orch.resources().dispatch_change(
-                        orch,
-                        request,
-                        index,
-                        item,
-                        false,
-                        write_store_guard.as_ref(),
-                    )
-                })
-                .await;
+                // resource item on that store runs under it. A Workspace library
+                // item is never dispatched: the first one publishes the batch's
+                // whole store plan and reports every Workspace item's outcome.
+                let store_item = store_plan
+                    .as_ref()
+                    .filter(|plan| plan.mutations.contains_key(&index));
+                let outcomes = match store_item {
+                    Some(plan) => {
+                        store_publication
+                            .publish(
+                                orch,
+                                request,
+                                plan,
+                                &payload.changes,
+                                payload.commit_msg.as_deref(),
+                            )
+                            .await
+                    }
+                    None => vec![
+                        off_frame(|| {
+                            orch.resources().dispatch_change(
+                                orch,
+                                request,
+                                index,
+                                item,
+                                false,
+                                write_store_guard.as_ref(),
+                            )
+                        })
+                        .await,
+                    ],
+                };
                 #[cfg(feature = "test-utils")]
                 if let Some(call) = write_call.as_ref().filter(|_| resource_progress.is_some()) {
                     replay::hold_resource_item(call, index, replay::ItemPhase::AfterDispatch).await;
                 }
-                match dispatched {
-                    Ok(change) => {
-                        if let Some(deferral) = change.deferred_pr_sync.clone() {
-                            deferred_pr_syncs.push((
-                                change.index,
-                                change.target.clone(),
-                                change.mode.clone(),
-                                deferral,
-                            ));
+                for dispatched in outcomes {
+                    match dispatched {
+                        Ok(change) => {
+                            if let Some(deferral) = change.deferred_pr_sync.clone() {
+                                deferred_pr_syncs.push((
+                                    change.index,
+                                    change.target.clone(),
+                                    change.mode.clone(),
+                                    deferral,
+                                ));
+                            }
+                            applied.push(change.into());
                         }
-                        applied.push(change.into());
-                    }
-                    Err(mut failure) => {
-                        failure.error = home_targets.annotate(index, failure.error);
-                        let IndexedFailure {
-                            failure,
-                            commit: failure_commit,
-                        } = *resource_failure(failure);
-                        if atomic {
-                            return settle_claim(
-                                &mut resource_progress,
-                                atomic_stop_report(
-                                    &payload.changes,
-                                    applied,
-                                    failure,
-                                    failure_commit.or(commit),
-                                ),
-                            )
-                            .await;
+                        Err(mut failure) => {
+                            failure.error = home_targets.annotate(failure.index, failure.error);
+                            let IndexedFailure {
+                                failure,
+                                commit: failure_commit,
+                            } = *resource_failure(failure);
+                            if atomic {
+                                return settle_claim(
+                                    &mut resource_progress,
+                                    atomic_stop_report(
+                                        &payload.changes,
+                                        applied,
+                                        failure,
+                                        failure_commit.or(commit),
+                                    ),
+                                )
+                                .await;
+                            }
+                            if let Some(failure_commit) = failure_commit {
+                                commit = Some(failure_commit);
+                            }
+                            failures.push(failure);
                         }
-                        if let Some(failure_commit) = failure_commit {
-                            commit = Some(failure_commit);
-                        }
-                        failures.push(failure);
                     }
                 }
                 if let Some(progress) = resource_progress.as_mut() {
@@ -4470,4 +4648,23 @@ pub fn library_planning_files(
         }
     }
     Ok(files.into_iter().collect())
+}
+
+#[cfg(test)]
+mod commit_posture_tests {
+    use super::commits_to_branch;
+
+    #[test]
+    fn only_a_branch_commit_answers_to_the_direct_to_base_posture() {
+        // A store-only Workspace batch names its store commit's message.
+        assert!(!commits_to_branch(true, false, false, true));
+        // Ordinary and in-tree library batches keep the existing check,
+        // including a resource-only batch that passes a message.
+        assert!(commits_to_branch(true, false, true, false));
+        assert!(commits_to_branch(true, false, false, false));
+        // A store plan beside checkout file edits still commits to the branch.
+        assert!(commits_to_branch(true, false, true, true));
+        assert!(!commits_to_branch(true, true, true, false));
+        assert!(!commits_to_branch(false, false, true, false));
+    }
 }

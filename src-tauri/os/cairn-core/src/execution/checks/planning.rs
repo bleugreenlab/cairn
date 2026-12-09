@@ -661,9 +661,12 @@ pub(crate) async fn plan_infra_scopes(
     };
     // The same requirements preparation stamps on the request, so the machines
     // these scopes count are the machines the lane can actually be placed on.
-    let project_requirements = orch
-        .fleet
-        .project_requirements_at(inputs.project_id, std::path::Path::new(inputs.repository));
+    let project_requirements = orch.fleet.project_requirements_at(
+        &orch.db.local,
+        &orch.config_dir,
+        inputs.project_id,
+        std::path::Path::new(inputs.repository),
+    );
     placements
         .iter()
         .map(|placement| {
@@ -741,9 +744,12 @@ pub(crate) fn review_placement_occupancy(
         repository_id: project_id.to_string(),
         absolute_path: repository.to_string(),
     };
-    let project_requirements = orch
-        .fleet
-        .project_requirements_at(project_id, Path::new(repository));
+    let project_requirements = orch.fleet.project_requirements_at(
+        &orch.db.local,
+        &orch.config_dir,
+        project_id,
+        Path::new(repository),
+    );
     orch.fleet.occupancy_for(crate::fleet::PlacementScope {
         project_id,
         repository: &locator,
@@ -875,8 +881,8 @@ pub(crate) fn refuse_unplaceable_items(
 /// Remove every cell item while the project's canonical execution policy does
 /// not load, returning each one's refusal by index.
 ///
-/// Preparation reads that policy from the project checkout before it places
-/// anything, and refuses every request in the project while it fails. Asked
+/// Preparation reads the selected project's policy before it places anything,
+/// and refuses every request in the project while it fails. Asked
 /// here first, the refusal is known for what it is, a file this build cannot
 /// read rather than a machine, so it is recorded as its own outcome and moves
 /// no infrastructure streak. Like [`refuse_unplaceable_items`] it is re-asked
@@ -890,19 +896,26 @@ pub(super) async fn refuse_items_under_unreadable_config(
     if items.is_empty() {
         return HashMap::new();
     }
-    // Without a local checkout there is no canonical policy to read here, and
-    // preparation answers for itself.
-    let Ok((Some(project_path), _)) =
-        crate::projects::crud::resolve_local_repo_path_and_key(&orch.db, project_id).await
-    else {
+    let policy = async {
+        let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
+            .await
+            .map_err(|error| format!("Cannot resolve check project database: {error}"))?;
+        let context = crate::config::project_source_context::ProjectSourceContext::load_in(
+            &db,
+            &orch.config_dir,
+            project_id,
+        )
+        .await?;
+        ensure_check_execution_source(&context.source())
+            .map_err(|error| error.manual_diagnostic("unresolved"))?;
+        crate::config::project_settings::load_execution_project_policy(&context.source())
+            .map_err(|error| crate::fleet::project_config_refusal(&error))?;
+        Ok::<(), String>(())
+    }
+    .await;
+    let Err(refusal) = policy else {
         return HashMap::new();
     };
-    let Err(error) = crate::config::project_settings::load_execution_project_policy(
-        std::path::Path::new(&project_path),
-    ) else {
-        return HashMap::new();
-    };
-    let refusal = crate::fleet::project_config_refusal(&error);
     items
         .drain(..)
         .map(|item| {
@@ -957,9 +970,12 @@ impl CheckPatience {
         };
         // Scoped by the avoid set as well as the selector: a group must never be
         // told it is waiting on machines that could not take it anyway.
-        let project_requirements = orch
-            .fleet
-            .project_requirements_at(&batch.project_id, std::path::Path::new(&batch.repository));
+        let project_requirements = orch.fleet.project_requirements_at(
+            &orch.db.local,
+            &orch.config_dir,
+            &batch.project_id,
+            std::path::Path::new(&batch.repository),
+        );
         GroupWait::from_occupancy(orch.fleet.occupancy_for(crate::fleet::PlacementScope {
             project_id: &batch.project_id,
             repository: &repository,
@@ -3710,7 +3726,14 @@ pub(super) async fn run_prospective_tree_checks(
                 ..
             },
         defined_by_commit,
-    }) = load_checks_contract_at_commit(Path::new(repository), commit_id).await
+    }) = load_checks_contract_at_commit(
+        &result_db,
+        &orch.config_dir,
+        project_id,
+        Path::new(repository),
+        commit_id,
+    )
+    .await
     else {
         return Ok(Vec::new());
     };

@@ -1121,8 +1121,12 @@ async fn a_builder_commits_and_repairs_main_while_the_project_config_does_not_pa
 
     // The broken file has to be what placement actually reads, or everything
     // below passes for the wrong reason.
-    cairn_core::config::project_settings::load_execution_project_policy(repo.project.path())
-        .expect_err("the primary checkout's config must refuse placement");
+    cairn_core::config::project_settings::load_execution_project_policy(
+        &cairn_config::project_source::ProjectConfigSource::InTree {
+            checkout: repo.project.path(),
+        },
+    )
+    .expect_err("the primary checkout's config must refuse placement");
     assert_eq!(repo.read(".cairn/config.yaml"), UNPARSEABLE);
 
     let raw = tokio::time::timeout(

@@ -7369,6 +7369,12 @@ pub struct LearnedResourceEstimate {
 /// was set, from the snapshot it already receives. No frame, field or variant
 /// changes, and an older executor simply reports no lock holder.
 ///
+/// cairn/8582 does not move the number. Project configuration source selection
+/// changes only the runner's acquisition of policy and service package bytes.
+/// Older executors still receive the same ExecutorConfig setup commands and
+/// checkout-relative population inputs, and the same service runtime assets.
+/// They never receive a configuration-store path or need to interpret its history.
+///
 /// cairn/8620 does not move the number. The runner now judges whether a
 /// completion was built from nothing by its command class as well: only a
 /// Rust compile is held to `BuildJobProcesses::speaks_for_a_typical_job`, so a

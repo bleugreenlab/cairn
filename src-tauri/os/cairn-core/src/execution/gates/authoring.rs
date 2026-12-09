@@ -642,10 +642,12 @@ async fn write_gates(
         .await
         .map_err(|error| error.to_string())?;
     let now = orch.services.clock.now();
+    let defaults = crate::execution::creation::project_default_branches(&orch.config_dir);
     let (execution, gates_owned, label_owned) =
         (execution_id.to_string(), gates.to_vec(), label.to_string());
     let (released, reheld_issue) = db
         .write(|conn| {
+            let defaults = defaults.clone();
             let execution_id = execution.clone();
             let gates = gates_owned.clone();
             let label = label_owned.clone();
@@ -777,6 +779,7 @@ async fn write_gates(
                 if gates.is_empty() {
                     let released = super::sweep::release_conn(
                         conn,
+                        &*defaults,
                         &execution_id,
                         now,
                         &super::sweep::ReleaseCause::GatesRemoved,

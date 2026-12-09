@@ -372,7 +372,6 @@ fn settle(
 /// Resolve the recipe an execution create for `issue` starts in `project_id`.
 pub(crate) async fn resolve_execution_recipe(
     orch: &Orchestrator,
-    db: &LocalDb,
     project_id: &str,
     issue: &IssueFacts,
     named: Option<&str>,
@@ -393,9 +392,7 @@ pub(crate) async fn resolve_execution_recipe(
             description: recipe.description,
         })
         .collect();
-    let named =
-        crate::execution::recipe::resolve_filed_recipe_id(&orch.config_dir, db, project_id, named)
-            .await?;
+    let named = crate::execution::recipe::resolve_filed_recipe_id(orch, project_id, named).await?;
     let verdict = match orch.recipe_chooser() {
         Some(installed) => Some((
             installed
@@ -409,24 +406,17 @@ pub(crate) async fn resolve_execution_recipe(
         )),
         None => None,
     };
-    let project_path = match named {
+    let source = match named {
         Some(_) => None,
-        None => crate::execution::recipe::project_repo_path(db, project_id)
-            .await?
-            .map(std::path::PathBuf::from),
+        None => Some(crate::execution::recipe::project_source_for_recipe(orch, project_id).await?),
     };
     let default = orch.get_settings().default_recipe;
     settle(named, candidates, verdict, default, |id| {
-        let project_path = project_path
-            .as_deref()
-            .ok_or_else(|| format!("project {project_id} has no checkout"))?;
-        crate::execution::recipe::get_selected_recipe(
-            &orch.config_dir,
-            project_path,
-            project_id,
-            id,
-        )
-        .map(|recipe| recipe.id)
+        let source = source
+            .as_ref()
+            .ok_or_else(|| format!("project {project_id} has no resolved config source"))?;
+        crate::execution::recipe::get_selected_recipe(&orch.config_dir, source, id)
+            .map(|recipe| recipe.id)
     })
 }
 

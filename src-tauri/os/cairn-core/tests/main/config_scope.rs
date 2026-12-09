@@ -148,6 +148,7 @@ impl ConfigKind {
                 target_id,
                 target_project_id,
                 None,
+                None,
             )),
             ConfigKind::Skill => normalize_config_result(ctx.orch.copy_skill_config(
                 source_id,
@@ -155,12 +156,14 @@ impl ConfigKind {
                 target_id,
                 target_project_id,
                 None,
+                None,
             )),
             ConfigKind::Recipe => normalize_config_result(ctx.orch.copy_recipe_config(
                 source_id,
                 source_project_id,
                 target_id,
                 target_project_id,
+                None,
                 None,
             )),
         }

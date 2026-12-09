@@ -110,6 +110,7 @@ mod inference_run;
 pub(crate) use inference_run::stage_said as inference_run_stage_said;
 mod issue;
 mod labels;
+mod library_scope;
 mod messages;
 pub(crate) mod models;
 pub mod mutations;

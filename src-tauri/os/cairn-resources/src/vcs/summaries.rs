@@ -35,23 +35,42 @@ pub(crate) async fn branch_summaries(
         BranchSummaryScope::Issue(_) => "Branches",
         BranchSummaryScope::Thread(..) => "Child branches",
     };
-    let loaded = read_resource(db, move |conn| {
+    let loaded = async {
+        let (project_id, repo_path, stored_default) = read_resource(db, move |conn| {
+            Box::pin(async move {
+                let mut projects = conn.query(
+                    "SELECT id, repo_path, default_branch FROM projects WHERE key = ?1 LIMIT 1",
+                    params![project],
+                ).await.map_err(|e| e.to_string())?;
+                let Some(row) = projects.next().await.map_err(|e| e.to_string())? else {
+                    return Err("project not found".to_string());
+                };
+                Ok((
+                    row.text(0).map_err(|e| e.to_string())?,
+                    row.opt_text(1).map_err(|e| e.to_string())?,
+                    row.opt_text(2).map_err(|e| e.to_string())?,
+                ))
+            })
+        }).await?;
+        // Read outside the database read: the selected source may be a
+        // workspace config store, and no read connection waits on it.
+        let config = match repo_path.as_deref().filter(|path| !path.trim().is_empty()) {
+            Some(_) => Some(
+                cairn_core::config::project_source_context::ProjectSourceContext::load_in(
+                    db,
+                    &orch.config_dir,
+                    &project_id,
+                )
+                .await?,
+            ),
+            None => None,
+        };
+        let default_branch = cairn_core::config::project_settings::effective_default_branch(
+            config.as_ref().map(|config| config.source()).as_ref(),
+            stored_default.as_deref(),
+        );
+        read_resource(db, move |conn| {
         Box::pin(async move {
-            let mut projects = conn.query(
-                "SELECT id, repo_path, default_branch FROM projects WHERE key = ?1 LIMIT 1",
-                params![project],
-            ).await.map_err(|e| e.to_string())?;
-            let Some(row) = projects.next().await.map_err(|e| e.to_string())? else {
-                return Err("project not found".to_string());
-            };
-            let project_id = row.text(0).map_err(|e| e.to_string())?;
-            let repo_path = row.opt_text(1).map_err(|e| e.to_string())?;
-            let stored_default = row.opt_text(2).map_err(|e| e.to_string())?;
-            let default_branch = cairn_core::config::project_settings::effective_default_branch(
-                repo_path.as_deref().map(std::path::Path::new),
-                stored_default.as_deref(),
-            );
-            drop(projects);
             let (predicate, selector) = match scope {
                 BranchSummaryScope::Issue(number) => ("i.number = CAST(?2 AS INTEGER)".to_string(), number.to_string()),
                 BranchSummaryScope::Thread(name, selection) => (
@@ -81,7 +100,9 @@ pub(crate) async fn branch_summaries(
             }
             Ok((project_id, repo_path, branches))
         })
-    }).await;
+        }).await
+    }
+    .await;
     let (project_id, repo_path, rows) = match loaded {
         Ok(loaded) => loaded,
         Err(error) => {

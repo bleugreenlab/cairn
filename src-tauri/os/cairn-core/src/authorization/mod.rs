@@ -125,6 +125,40 @@ pub async fn resolve_actor(
     })
 }
 
+/// The principal a store-authoring mutation (a Workspace project config commit)
+/// is attributed to, taken only from the request's authenticated context: the
+/// verified actor behind an operator's row write, or the calling agent's node
+/// and run. A request carrying neither is refused rather than attributed to
+/// this installation, and payload-supplied author text is never consulted.
+pub async fn mutation_principal(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+) -> Result<cairn_common::identity::PrincipalRef, String> {
+    use cairn_common::identity::{PrincipalPosition, PrincipalRef};
+    let principal = if let Some(origin) = request.row_write_origin() {
+        origin.actor.clone()
+    } else {
+        let run_id = request.run_id.as_deref().ok_or(
+            "Refused: this change commits to the project's configuration store, which records \
+             who made it, and the request carries no authenticated run or operator identity. \
+             Nothing changed: send it from an agent's run, or make the change in the app.",
+        )?;
+        let node = crate::mcp::handlers::run_context::lookup_home_uri_routed(&orch.db, request)
+            .await
+            .map_err(|error| {
+                format!("Refused: the calling run's identity could not be resolved: {error}")
+            })?;
+        PrincipalRef::Agent {
+            node,
+            run_id: Some(run_id.to_string()),
+        }
+    };
+    principal
+        .validate_at(PrincipalPosition::DecisionActor)
+        .map_err(|error| format!("Refused: the acting principal is not valid: {error}"))?;
+    Ok(principal)
+}
+
 /// The actor behind an operator's row write: the verified principal, acting
 /// through its instrument (a page version, or the database browser), with no
 /// run and no lifetime anchors.

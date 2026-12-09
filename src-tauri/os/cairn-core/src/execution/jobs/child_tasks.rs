@@ -1,5 +1,4 @@
 use super::*;
-use cairn_config::library::LibraryRoots;
 
 // ============================================================================
 // create_child_task
@@ -34,24 +33,15 @@ pub fn create_child_task(
     let thread_id = parent_job.thread_id.clone();
     let execution_id = parent_job.execution_id.clone();
 
-    let project_path = run_db(load_project_path(orch.db.clone(), project_id.clone()))?;
-
     // ---- Load agent config from files -----------------------------------
-    // The same root the child's snapshot entry is resolved from below.
-    let config_dir = orch.config_dir.clone();
+    // The same source the child's snapshot entry is resolved from below.
+    let roots = orch.library_roots(Some(&project_id))?;
     let mut agent_config: AgentConfig = {
-        let file_agent = match config_agents::get_agent(
-            &LibraryRoots::at(&config_dir, project_path.as_deref()),
-            &input.subagent_type,
-        ) {
+        let file_agent = match config_agents::get_agent(&roots, &input.subagent_type) {
             Ok(Some(agent)) => agent,
             Ok(None) => {
                 // Fall back to searching by name
-                let agents = config_agents::list_agents(&LibraryRoots::at(
-                    &config_dir,
-                    project_path.as_deref(),
-                ))
-                .unwrap_or_default();
+                let agents = config_agents::list_agents(&roots).unwrap_or_default();
                 let mut found = None;
                 for result in agents {
                     if let ConfigResult::Ok(agent) = result {
@@ -132,7 +122,6 @@ pub fn create_child_task(
             task_index: None,
             now,
         },
-        project_path.as_deref(),
     ))?;
 
     orch.store_job_selection(&job_id, &record)?;

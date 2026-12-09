@@ -652,6 +652,7 @@ async fn checkpoint_publication(
         }
         if let Err(error) = record_publication_checkpoint(
             &db,
+            &orch.config_dir,
             guard,
             reservation,
             project,
@@ -1024,6 +1025,7 @@ pub(super) async fn land_on_default(
         // land with a notice.
         let preflight = super::merge_metrics::time(super::merge_metrics::Phase::ConfigPreflight);
         let config_notice = super::config_preflight::preflight_landing_config(
+            orch,
             merge_context,
             &prospect.prepared.base_commit,
             &prospect.merge.commit_id,
@@ -1185,7 +1187,10 @@ pub(crate) async fn land_request_commit(
                 .to_string(),
         )
     })?;
-    let default_branch = super::merge::resolve_project_default_branch(&repo_path, &stored_default);
+    let default_branch =
+        super::merge::resolve_project_default_branch(orch, project_id, &stored_default)
+            .await
+            .map_err(failed)?;
     let subject = LandingSubject {
         project_id: project_id.to_string(),
         repo_path: repo_path.clone(),
@@ -1324,11 +1329,13 @@ async fn after_default_landing(
 ) {
     super::merge::reconcile_project_checkout(
         orch,
+        &subject.project_id,
         &subject.repo_path,
         stored_default,
         &subject.target_branch,
         super::merge::CheckoutReconciliation::RepairLocalFold,
-    );
+    )
+    .await;
     let advance = crate::orchestrator::base_advance::BaseAdvance {
         project_id: &subject.project_id,
         base_branch: &subject.target_branch,
@@ -1876,7 +1883,23 @@ async fn build_prospect(
         )
         .await?;
     }
+    let config = {
+        let db =
+            crate::execution::routing::owning_db_for_project(&orch.db, &merge_context.project_id)
+                .await
+                .map_err(|error| error.to_string())?;
+        crate::config::project_source_context::ProjectSourceContext::load_in(
+            &db,
+            &orch.config_dir,
+            &merge_context.project_id,
+        )
+        .await
+        .map_err(|error| {
+            format!("the project's config source, which declares its landing rules, could not be selected: {error}")
+        })?
+    };
     let rules = landing::identifier_rules(&landing::landing_settings_at(
+        &config.source(),
         &store.jj,
         &store.path,
         &target_tip,
@@ -2404,6 +2427,7 @@ impl LandingWorld for GatedLanding<'_> {
         // Judged on the merge result the approval binds; execute lands exactly
         // that tree or refuses.
         self.config_notice = super::config_preflight::preflight_landing_config(
+            self.orch,
             &self.merge_context,
             &prospect.prepared.base_commit,
             &prospect.merge.commit_id,

@@ -30,12 +30,13 @@ use crate::storage::{LocalDb, RowExt};
 
 use super::context::MergeMrContext;
 
-use crate::config::project_source::{
-    resolve as resolve_project_config, ProjectConfigSource, Revision,
-};
+use crate::config::project_source::{resolve as resolve_project_config, Revision};
+use crate::config::project_source_context::ProjectSourceContext;
 use crate::config::tree_readers::JjStoreTree;
 
-/// The `pinBumps` and `checks` sections of the merge TARGET's config.
+/// The `pinBumps` and `checks` sections of the merge TARGET's governing config:
+/// the target tip's tree for an in-tree project, the config store's HEAD for a
+/// workspace-held one.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct BaseGateConfig {
     pub pin_bumps: BTreeMap<String, PinBumpSpec>,
@@ -843,6 +844,41 @@ fn base_gate_config(text: Option<String>) -> Result<BaseGateConfig, String> {
     })
 }
 
+/// The gate config `source` governs at the target `tip`. A pin bump is admitted
+/// only on check verdicts, and a workspace-held project has no executable
+/// checks in S2: verdicts recorded at a code commit carry the tree's
+/// provenance, not the store's. So it is refused here, before its stored
+/// definitions (still readable settings) are read, and no historical verdict
+/// can satisfy it.
+fn read_base_gate_config(
+    source: &crate::config::project_source::ProjectConfigSource<'_>,
+    tip: &str,
+    reader: &dyn crate::config::project_source::TreeReader,
+) -> Result<BaseGateConfig, String> {
+    crate::execution::checks::ensure_check_execution_source(source).map_err(|_| {
+        format!(
+            "a pin bump is verified by project checks: {}",
+            crate::execution::checks::WORKSPACE_CHECKS_DISABLED
+        )
+    })?;
+    resolve_project_config(
+        source,
+        Revision::At {
+            commit: tip,
+            reader,
+        },
+    )
+    .map_err(|error| error.to_string())
+    .and_then(|resolved| {
+        resolved
+            .bytes
+            .map(String::from_utf8)
+            .transpose()
+            .map_err(|error| error.to_string())
+    })
+    .and_then(base_gate_config)
+}
+
 /// Read everything [`evaluate`] needs from the shared jj store and the verdict
 /// tables. Never fails: each fallible read is carried as a `Result` for the
 /// evaluator to report at the step that needs it.
@@ -881,26 +917,21 @@ pub(crate) async fn collect_inputs(
         }
         (Err(error), _) | (_, Err(error)) => Err(error.clone()),
     };
+    let config = ProjectSourceContext::load_in(db, &orch.config_dir, &merge_context.project_id)
+        .await
+        .map_err(|error| format!("the project's config source could not be selected: {error}"));
+    // A refused base config leaves nothing matched, so no pin and no verdict is
+    // collected for it below.
     let base_config = target_tip.clone().and_then(|tip| {
-        resolve_project_config(
-            &ProjectConfigSource::InTree { checkout: &store },
-            Revision::At {
-                commit: &tip,
-                reader: &JjStoreTree {
-                    jj: &jj,
-                    store: &store,
-                },
+        let config = config.as_ref().map_err(Clone::clone)?;
+        read_base_gate_config(
+            &config.source(),
+            &tip,
+            &JjStoreTree {
+                jj: &jj,
+                store: &store,
             },
         )
-        .map_err(|error| error.to_string())
-        .and_then(|resolved| {
-            resolved
-                .bytes
-                .map(String::from_utf8)
-                .transpose()
-                .map_err(|error| error.to_string())
-        })
-        .and_then(base_gate_config)
     });
 
     let matched = match (&changed_files, &base_config) {
@@ -1092,6 +1123,46 @@ pinBumps:
             }
         }
         inputs
+    }
+
+    #[test]
+    fn a_workspace_project_cannot_admit_a_pin_bump_on_historical_verdicts() {
+        struct Store;
+        impl crate::config::project_source::WorkspaceSnapshotAccess for Store {
+            fn project_id(&self) -> &str {
+                "project-1"
+            }
+            fn sha(&self) -> &str {
+                "store-head"
+            }
+            fn file(&self, _: &str) -> Result<Option<Vec<u8>>, String> {
+                panic!("a refused Workspace gate reads no stored config")
+            }
+            fn definitions_root(&self) -> &Path {
+                Path::new("/unused")
+            }
+        }
+        struct Tree;
+        impl crate::config::project_source::TreeReader for Tree {
+            fn file_at(&self, _: &str, _: &str) -> Result<Option<Vec<u8>>, String> {
+                panic!("a Workspace gate never reads the code tree's config")
+            }
+        }
+        let source =
+            crate::config::project_source::ProjectConfigSource::Workspace { snapshot: &Store };
+        let base_config = read_base_gate_config(&source, TIP, &Tree);
+        let error = base_config.clone().unwrap_err();
+        assert!(
+            error.contains(crate::execution::checks::WORKSPACE_CHECKS_DISABLED),
+            "{error}"
+        );
+        // Every other input is the admissible bump, all green at the head.
+        let mut workspace = inputs();
+        workspace.base_config = base_config;
+        assert!(matches!(
+            refuse(workspace),
+            PinBumpRefusal::EvidenceUnavailable { error: refused, .. } if refused == error
+        ));
     }
 
     #[test]

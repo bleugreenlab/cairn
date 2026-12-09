@@ -32,7 +32,9 @@ use std::collections::HashMap;
 /// the very connection that run's calls use.
 pub struct McpCaller {
     session_key: String,
-    project_path: Option<std::path::PathBuf>,
+    /// The run's project config source. Its checkout also scopes project
+    /// credentials and catalogs, which are keyed by checkout, not by source.
+    project: Option<crate::config::project_source_context::ProjectSourceContext>,
     project_id: Option<String>,
     project_servers: HashMap<String, McpServerConfig>,
     servers: HashMap<String, ResolvedMcpServer>,
@@ -50,22 +52,20 @@ impl McpCaller {
             .as_ref()
             .map(|c| c.job_id.clone())
             .unwrap_or_else(|| request.cwd.clone());
-        let project_path = match run_context.as_ref() {
-            Some(ctx) => crate::config::get_project_path(&orch.db.local, &ctx.project_id)
-                .await
-                .ok(),
+        let project = match run_context.as_ref() {
+            Some(ctx) => run_project_source(orch, &ctx.project_id).await,
             None => None,
         };
-        let project_servers = project_path
-            .as_deref()
+        let source = project.as_ref().map(|project| project.source());
+        let project_servers = source
+            .as_ref()
             .map(load_project_mcp_servers)
             .unwrap_or_default();
         let machines = MachineServiceSnapshot::capture(orch);
-        let servers =
-            resolve_mcp_server_entries(&orch.config_dir, project_path.as_deref(), &machines);
+        let servers = resolve_mcp_server_entries(&orch.config_dir, source.as_ref(), &machines);
         Self {
             session_key,
-            project_path,
+            project,
             project_id: run_context.map(|ctx| ctx.project_id),
             project_servers,
             servers,
@@ -77,7 +77,7 @@ impl McpCaller {
         ReadContext {
             config_dir,
             session_key: &self.session_key,
-            project_path: self.project_path.as_deref(),
+            project: self.project.as_ref(),
             project_id: self.project_id.as_deref(),
             project_servers: &self.project_servers,
             machines: &self.machines,
@@ -100,6 +100,24 @@ impl McpCaller {
     }
 }
 
+/// The run's project config source, or none when it cannot be resolved: the
+/// run then sees workspace servers only, never a guessed checkout's config.
+pub(crate) async fn run_project_source(
+    orch: &Orchestrator,
+    project_id: &str,
+) -> Option<crate::config::project_source_context::ProjectSourceContext> {
+    crate::config::project_source_context::ProjectSourceContext::load_in(
+        &orch.db.local,
+        &orch.config_dir,
+        project_id,
+    )
+    .await
+    .inspect_err(|error| {
+        log::warn!("MCP servers of project {project_id} are unavailable to this run: {error}")
+    })
+    .ok()
+}
+
 /// Handle `read cairn://mcp...`.
 pub async fn handle_mcp_read(
     orch: &Orchestrator,
@@ -112,9 +130,10 @@ pub async fn handle_mcp_read(
     // A machine service is described from its instance set, which needs no
     // gateway connection and is shown whether or not a machine has it ready.
     if let Some(server) = server.as_deref() {
+        let source = caller.project.as_ref().map(|project| project.source());
         if let Some(entry) = crate::config::mcp_servers::machine_service_entry_named(
             &orch.config_dir,
-            caller.project_path.as_deref(),
+            source.as_ref(),
             server,
         ) {
             let key = match entry {
@@ -199,7 +218,7 @@ pub async fn handle_mcp_read(
 struct ReadContext<'a> {
     config_dir: &'a std::path::Path,
     session_key: &'a str,
-    project_path: Option<&'a std::path::Path>,
+    project: Option<&'a crate::config::project_source_context::ProjectSourceContext>,
     project_id: Option<&'a str>,
     project_servers: &'a HashMap<String, McpServerConfig>,
     machines: &'a MachineServiceSnapshot,
@@ -211,7 +230,8 @@ impl<'a> ReadContext<'a> {
         'a: 't,
     {
         let project_scope = self
-            .project_path
+            .project
+            .map(|project| project.checkout.as_path())
             .filter(|_| self.project_servers.contains_key(name));
         DiscoveryTarget {
             name,
@@ -544,7 +564,8 @@ fn publish(
         .as_deref()
         .ok_or("the connection reported no negotiated protocol version")?;
     let guard = crate::config::credential_witness::acquire()?;
-    let registry = resolve_mcp_server_entries(read.config_dir, read.project_path, read.machines);
+    let source = read.project.map(|project| project.source());
+    let registry = resolve_mcp_server_entries(read.config_dir, source.as_ref(), read.machines);
     let current = registry
         .get(target.name)
         .ok_or("it was removed while its catalog was being fetched")?;
@@ -1351,7 +1372,7 @@ mod tests {
                 ReadContext {
                     config_dir: self.dir.path(),
                     session_key: "session",
-                    project_path: None,
+                    project: None,
                     project_id: Some("project"),
                     project_servers: &self.projects,
                     machines: &NO_MACHINES,

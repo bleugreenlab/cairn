@@ -529,11 +529,13 @@ pub async fn reconcile_after_merge(
     //    stretched behind a GitHub round-trip.
     reconcile_project_checkout(
         &orch,
+        &ctx.project_id,
         &repo_path,
         &default_branch,
         &target_branch,
         checkout_reconciliation,
-    );
+    )
+    .await;
 
     let file_change_job_id = match resolve_file_change_job_id(&db, &owner_id).await {
         Ok(job_id) => job_id,
@@ -653,14 +655,22 @@ pub async fn reconcile_after_merge(
 /// moves the main checkout; a child→integration merge never does, and
 /// resetting there only races unrelated work. Shared by every landing on the
 /// default branch, a pull request's or an operator request's.
-pub(super) fn reconcile_project_checkout(
+pub(super) async fn reconcile_project_checkout(
     orch: &Orchestrator,
+    project_id: &str,
     repo_path: &str,
     stored_default: &str,
     target_branch: &str,
     checkout_reconciliation: CheckoutReconciliation,
 ) {
-    let resolved_default_branch = resolve_project_default_branch(repo_path, stored_default);
+    let resolved_default_branch =
+        match resolve_project_default_branch(orch, project_id, stored_default).await {
+            Ok(branch) => branch,
+            Err(error) => {
+                log::warn!("Skipping main checkout reconcile after merge: {error}");
+                return;
+            }
+        };
     if should_reconcile_main_checkout_after_merge(target_branch, &resolved_default_branch) {
         let git = &*orch.services.git;
         let pull = checkout_reconciliation.pulls_remote();
@@ -726,12 +736,29 @@ fn default_landing_method(
 /// value. Mirrors how worktree creation resolves the default, so the merge
 /// routing and the post-merge checkout reconcile can never disagree with where
 /// worktrees were based — stopping short of trusting the raw DB column the merge
-/// used to read directly.
-pub(super) fn resolve_project_default_branch(repo_path: &str, stored_default: &str) -> String {
-    crate::config::project_settings::effective_default_branch(
-        Some(Path::new(repo_path)),
-        Some(stored_default),
+/// used to read directly. The config is the project's selected source; one
+/// that cannot be selected is an error, never the checkout's tree in its place.
+pub(super) async fn resolve_project_default_branch(
+    orch: &Orchestrator,
+    project_id: &str,
+    stored_default: &str,
+) -> Result<String, String> {
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let config = crate::config::project_source_context::ProjectSourceContext::load_in(
+        &db,
+        &orch.config_dir,
+        project_id,
     )
+    .await
+    .map_err(|error| {
+        format!("the project's config source, which may name its default branch, could not be selected: {error}")
+    })?;
+    Ok(crate::config::project_settings::effective_default_branch(
+        Some(&config.source()),
+        Some(stored_default),
+    ))
 }
 
 /// Whether this merge is a remote pull request's landing on the default branch,
@@ -1033,8 +1060,12 @@ async fn merge_pr_for_job_past_barrier(
     // cleanly-rebased sibling is pushed immediately, so origin's PR head tracks
     // the local rebased tip rather than lagging a stale pre-rebase commit.
     let gate_started = std::time::Instant::now();
-    let resolved_default =
-        resolve_project_default_branch(&repo_path, &merge_context.default_branch);
+    let resolved_default = resolve_project_default_branch(
+        orch,
+        &merge_context.project_id,
+        &merge_context.default_branch,
+    )
+    .await?;
     let stored_policy = load_stored_base_merge_policy(&db, &merge_context.project_id).await?;
     let policy = HumanBaseMergePolicyReadState::from_stored(&stored_policy);
     let crosses_base = merge_context.target_branch == resolved_default;

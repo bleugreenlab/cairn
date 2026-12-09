@@ -1,17 +1,13 @@
 use cairn_config::library::{self, LibraryKind, LibraryRoots, Origin};
 use cairn_core::internal::mcp::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
-use std::path::PathBuf;
 
-async fn project_path(o: &Orchestrator, p: Option<&str>) -> Result<Option<PathBuf>, String> {
-    match p {
-        Some(key) => {
-            cairn_core::internal::mcp::handlers::skills_resources::project_path_by_key(o, key)
-                .await
-                .map(Some)
-        }
-        None => Ok(None),
-    }
+/// The roots a response write addresses: the explicit project's selected
+/// source, else the workspace alone.
+async fn scope_roots(o: &Orchestrator, p: Option<&str>) -> Result<LibraryRoots, String> {
+    Ok(crate::library_scope::LibraryScope::for_project(o, p)
+        .await?
+        .roots)
 }
 fn reject(r: &McpCallbackRequest, id: &str, p: Option<&str>) -> Result<(), String> {
     if p.is_some() && r.run_id.is_some() {
@@ -19,21 +15,6 @@ fn reject(r: &McpCallbackRequest, id: &str, p: Option<&str>) -> Result<(), Strin
     } else {
         Ok(())
     }
-}
-async fn root(
-    o: &Orchestrator,
-    _r: &McpCallbackRequest,
-    p: Option<&str>,
-) -> Result<PathBuf, String> {
-    Ok(if let Some(k) = p {
-        cairn_config::project_source::library_kind_dir(
-            &cairn_core::internal::mcp::handlers::skills_resources::project_path_by_key(o, k)
-                .await?,
-            "responses",
-        )
-    } else {
-        o.config_dir.join("responses")
-    })
 }
 pub(super) fn markdown(
     payload: &serde_json::Value,
@@ -81,7 +62,12 @@ pub(super) async fn create(
         super::payload_trimmed_non_empty_str(pay, "name", &[]).ok_or("payload.name is required")?;
     let id = cairn_core::config::slugify(name);
     reject(r, &id, p)?;
-    let path = root(o, r, p).await?.join(format!("{id}.md"));
+    let roots = scope_roots(o, p).await?;
+    let layer = roots.project_origin().unwrap_or(Origin::Workspace);
+    let path = roots
+        .layer_dir(LibraryKind::Response, &layer)
+        .ok_or("a response layer has a directory")?
+        .join(format!("{id}.md"));
     if path.exists() {
         return Err(format!("Response already exists: {id}"));
     }
@@ -98,7 +84,7 @@ pub(super) async fn patch(
     p: Option<&str>,
 ) -> Result<String, String> {
     reject(r, id, p)?;
-    let roots = LibraryRoots::at(&o.config_dir, project_path(o, p).await?.as_deref());
+    let roots = scope_roots(o, p).await?;
     let resolved = match p {
         Some(_) => match roots.project_origin() {
             Some(layer) => cairn_core::config::responses::resolve_response_in(&roots, &layer, id),
@@ -135,8 +121,7 @@ pub(super) async fn delete(
     p: Option<&str>,
 ) -> Result<String, String> {
     reject(r, id, p)?;
-    let project = project_path(o, p).await?;
-    let roots = LibraryRoots::at(&o.config_dir, project.as_deref());
+    let roots = scope_roots(o, p).await?;
     // An explicit project deletes only the project's own file; otherwise the
     // definition the id resolves to goes: a local file outright, or a pack's
     // own response recorded as removed from its pack.
@@ -144,7 +129,7 @@ pub(super) async fn delete(
     let changed = cairn_core::config::responses::delete_response(&roots, id, layer.as_ref())?
         .ok_or_else(|| format!("Response not found: {id}"))?;
     cairn_core::config::commit_config_paths(&[changed], &format!("cairn: delete response {id}"));
-    if project.is_none() {
+    if p.is_none() {
         o.emit_pack_registry_change();
     }
     Ok(format!("Deleted response '{id}'"))

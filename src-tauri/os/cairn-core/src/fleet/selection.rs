@@ -1522,14 +1522,14 @@ pub(crate) fn project_config_refusal(error: &str) -> String {
     )
 }
 
-/// A project's placement requirements as its checkout at `project_path`
-/// declares them, for a caller asking the eligibility question before a
-/// request exists. A policy that cannot be read requires nothing here: the
-/// request itself is refused at preparation with that error.
+/// The selected configuration's placement requirements, for eligibility before
+/// a request exists. `project_path` remains the code population root. A policy
+/// that cannot be read requires nothing here; preparation refuses the request.
 pub(super) fn declared_project_requirements_at(
+    source: &crate::config::project_source::ProjectConfigSource<'_>,
     project_path: &Path,
 ) -> ProjectPlacementRequirements {
-    crate::config::project_settings::load_execution_project_policy(project_path)
+    crate::config::project_settings::load_execution_project_policy(source)
         .map(|policy| {
             project_placement_requirements(&policy.setup_commands, &policy.requires, project_path)
         })

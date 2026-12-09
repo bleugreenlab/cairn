@@ -517,6 +517,7 @@ fn write_check_planning_infrastructure_failure(error: &str) -> String {
 pub(crate) enum CommitChecksContractError {
     Missing,
     NoChecks,
+    WorkspaceDisabled,
     /// The project is untrusted, so no check it declares is in force; the
     /// payload is the checkout, for the reason the refusal gives.
     Untrusted(std::path::PathBuf),
@@ -529,6 +530,7 @@ pub(crate) enum CommitChecksContractError {
 impl CommitChecksContractError {
     pub(crate) fn manual_diagnostic(&self, commit: &str) -> String {
         match self {
+            Self::WorkspaceDisabled => WORKSPACE_CHECKS_DISABLED.to_string(),
             Self::Missing | Self::NoChecks => {
                 format!("commit {commit} declares no configured checks")
             }
@@ -1615,9 +1617,13 @@ pub(crate) struct CommitChecksContract {
 /// force at any commit, so every cadence, manual run and gate that reads a
 /// contract here finds none to run.
 fn checks_contract_at_commit_detailed(
+    source: &ProjectConfigSource<'_>,
     object_repository: &Path,
     commit: &str,
 ) -> Result<CommitChecksContract, CommitChecksContractError> {
+    // A Workspace source is refused before any tree or trust read: its checks
+    // do not run in this version, whatever the checkout's trust.
+    ensure_check_execution_source(source)?;
     if !crate::config::library::trust::is_trusted(object_repository) {
         return Err(CommitChecksContractError::Untrusted(
             object_repository.to_path_buf(),
@@ -1626,11 +1632,8 @@ fn checks_contract_at_commit_detailed(
     let reader = ObjectRepoTree {
         repo: object_repository.to_path_buf(),
     };
-    let source = ProjectConfigSource::InTree {
-        checkout: object_repository,
-    };
     let bytes = match resolve(
-        &source,
+        source,
         Revision::At {
             commit,
             reader: &reader,
@@ -1671,10 +1674,11 @@ pub(crate) fn parse_commit_checks_contract(
 /// Automatic cadences intentionally treat every invalid or absent commit config
 /// as selecting no checks. Manual runs use the detailed loader below instead.
 pub(crate) fn checks_contract_at_commit(
+    source: &ProjectConfigSource<'_>,
     object_repository: &Path,
     commit: &str,
 ) -> Option<CommitChecksContract> {
-    checks_contract_at_commit_detailed(object_repository, commit)
+    checks_contract_at_commit_detailed(source, object_repository, commit)
         .map_err(|error| {
             log::warn!(
                 "checks: {}; no checks are selected for it",
@@ -1684,31 +1688,63 @@ pub(crate) fn checks_contract_at_commit(
         .ok()
 }
 
+/// Workspace definitions remain settings, not executable contracts, until their
+/// provenance can be recorded independently from the evaluated code commit.
+pub(crate) const WORKSPACE_CHECKS_DISABLED: &str =
+    "Workspace check execution is unavailable in S2; stored definitions remain editable settings. S3 will add Workspace verdict provenance.";
+
+pub(crate) fn ensure_check_execution_source(
+    source: &ProjectConfigSource<'_>,
+) -> Result<(), CommitChecksContractError> {
+    match source {
+        ProjectConfigSource::InTree { .. } => Ok(()),
+        ProjectConfigSource::Workspace { .. } => Err(CommitChecksContractError::WorkspaceDisabled),
+    }
+}
+
+pub(crate) async fn check_execution_enabled(
+    db: &LocalDb,
+    home: &Path,
+    project_id: &str,
+) -> Result<bool, String> {
+    let context =
+        crate::config::project_source_context::ProjectSourceContext::load_in(db, home, project_id)
+            .await?;
+    Ok(ensure_check_execution_source(&context.source()).is_ok())
+}
+
 pub(crate) async fn load_checks_contract_at_commit_detailed(
+    db: &LocalDb,
+    home: &Path,
+    project_id: &str,
     object_repository: &Path,
     commit: &str,
 ) -> Result<CommitChecksContract, CommitChecksContractError> {
+    let context =
+        crate::config::project_source_context::ProjectSourceContext::load_in(db, home, project_id)
+            .await
+            .map_err(CommitChecksContractError::Read)?;
+    ensure_check_execution_source(&context.source())?;
     let object_repository = object_repository.to_path_buf();
     let commit = commit.to_string();
     tokio::task::spawn_blocking(move || {
-        checks_contract_at_commit_detailed(&object_repository, &commit)
+        checks_contract_at_commit_detailed(&context.source(), &object_repository, &commit)
     })
     .await
     .map_err(|error| CommitChecksContractError::BlockingTask(error.to_string()))?
 }
 
-/// [`checks_contract_at_commit`] off the async caller's runtime thread. The read
-/// touches the object database, which is filesystem work.
 pub(crate) async fn load_checks_contract_at_commit(
+    db: &LocalDb,
+    home: &Path,
+    project_id: &str,
     object_repository: &Path,
     commit: &str,
 ) -> Option<CommitChecksContract> {
-    let object_repository = object_repository.to_path_buf();
-    let commit = commit.to_string();
-    tokio::task::spawn_blocking(move || checks_contract_at_commit(&object_repository, &commit))
+    load_checks_contract_at_commit_detailed(db, home, project_id, object_repository, commit)
         .await
+        .map_err(|error| log::debug!("checks: {}", error.manual_diagnostic(commit)))
         .ok()
-        .flatten()
 }
 
 /// The subset of planned checks that both apply to the change set AND run at the

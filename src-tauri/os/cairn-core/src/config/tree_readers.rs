@@ -1,4 +1,5 @@
-//! Commit-tree adapters retain the object store chosen by each caller.
+//! InTree commit adapters retain the object store chosen by each caller.
+//! Workspace resolution uses an already pinned snapshot and never calls these.
 use std::path::{Path, PathBuf};
 
 use cairn_config::project_source::TreeReader;

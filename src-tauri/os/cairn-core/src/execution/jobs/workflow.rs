@@ -14,7 +14,6 @@
 //! SAME run_id so the journal replays completed calls.
 #![allow(dead_code)]
 
-use cairn_config::library::LibraryRoots;
 use std::path::{Path, PathBuf};
 
 use super::turns::create_initial_turn_db;
@@ -911,7 +910,7 @@ pub async fn launch_standalone_workflow(
     let owning = crate::projects::crud::owning_db(&orch.db, project_id)
         .await
         .map_err(|e| e.to_string())?;
-    let (project_key, repo_path, stored_default_branch) = {
+    let (project_key, stored_default_branch) = {
         let project_id = project_id.to_string();
         owning
             .read(move |conn| {
@@ -919,12 +918,12 @@ pub async fn launch_standalone_workflow(
                 Box::pin(async move {
                     let mut rows = conn
                         .query(
-                            "SELECT key, repo_path, default_branch FROM projects WHERE id = ?1 LIMIT 1",
+                            "SELECT key, default_branch FROM projects WHERE id = ?1 LIMIT 1",
                             (project_id.as_str(),),
                         )
                         .await?;
                     match rows.next().await? {
-                        Some(row) => Ok((row.text(0)?, row.opt_text(1)?, row.opt_text(2)?)),
+                        Some(row) => Ok((row.text(0)?, row.opt_text(1)?)),
                         None => Err(crate::storage::DbError::Row(format!(
                             "Project not found: {project_id}"
                         ))),
@@ -934,7 +933,6 @@ pub async fn launch_standalone_workflow(
             .await
             .map_err(|e| e.to_string())?
     };
-    let project_path = repo_path.map(std::path::PathBuf::from);
     // The stored default branch anchors standalone workflows that opt into a
     // repository coordinate. A `branch: none` workflow never uses it.
     let base_branch = stored_default_branch.unwrap_or_else(|| "main".to_string());
@@ -942,7 +940,7 @@ pub async fn launch_standalone_workflow(
     // 2. Resolve the workflow package + validate args through the SAME validator
     //    the agent invoke path uses (one validator, not a parallel one).
     let workflow = crate::config::workflows::get_workflow(
-        &LibraryRoots::at(&orch.config_dir, project_path.as_deref()),
+        &orch.library_roots_async(Some(project_id)).await?,
         workflow_id,
     )?
     .ok_or_else(|| format!("Workflow not found: {workflow_id}"))?;

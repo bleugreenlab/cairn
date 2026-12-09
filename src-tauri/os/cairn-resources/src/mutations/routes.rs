@@ -1,17 +1,24 @@
+use cairn_config::library::{LibraryKind, LibraryRoots, Origin};
 use cairn_core::internal::mcp::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::routes::{FactRegistry, RouteDefinition};
 use std::path::PathBuf;
-async fn root(o: &Orchestrator, p: Option<&str>) -> Result<PathBuf, String> {
-    Ok(if let Some(k) = p {
-        cairn_config::project_source::library_kind_dir(
-            &cairn_core::internal::mcp::handlers::skills_resources::project_path_by_key(o, k)
-                .await?,
-            "routes",
-        )
-    } else {
-        o.config_dir.join("routes")
-    })
+
+/// The roots a route write addresses: the explicit project's selected source,
+/// else the workspace alone.
+async fn write_roots(o: &Orchestrator, p: Option<&str>) -> Result<LibraryRoots, String> {
+    Ok(crate::library_scope::LibraryScope::for_project(o, p)
+        .await?
+        .roots)
+}
+
+/// Where route `id` lives in the layer `roots` writes to.
+fn route_path(roots: &LibraryRoots, id: &str) -> Result<PathBuf, String> {
+    let layer = roots.project_origin().unwrap_or(Origin::Workspace);
+    Ok(roots
+        .layer_dir(LibraryKind::Route, &layer)
+        .ok_or("a route layer has a directory")?
+        .join(format!("{id}.yaml")))
 }
 /// Announce that a route file moved.
 ///
@@ -53,23 +60,27 @@ pub(super) fn definition(
     let text = serde_yaml::to_string(&route).map_err(|e| e.to_string())?;
     Ok((cairn_core::config::slugify(&route.name), text, route))
 }
-async fn context_path(
+/// Check the responses and recipes `route` names resolve in the write's
+/// context: the explicit project's library, else the calling run's.
+async fn validate_references(
     o: &Orchestrator,
     r: &McpCallbackRequest,
     project: Option<&str>,
-) -> Result<Option<PathBuf>, String> {
-    if let Some(project) = project {
-        return cairn_core::internal::mcp::handlers::skills_resources::project_path_by_key(
-            o, project,
-        )
-        .await
-        .map(Some);
-    }
-    Ok(
-        cairn_core::internal::mcp::handlers::skills_resources::current_run_project(o, r)
-            .await
-            .and_then(|(_, path)| path),
+    route: &RouteDefinition,
+) -> Result<(), String> {
+    let roots = super::scope_roots(o, r, project).await?;
+    cairn_core::routes::validate_references_with(
+        o,
+        route,
+        &|reference| {
+            cairn_core::config::responses::get_response(&roots, reference)
+                .map(|file| file.map(|file| file.definition))
+        },
+        &|reference| {
+            cairn_core::config::recipes::get_recipe(&roots, reference).map(|file| file.is_some())
+        },
     )
+    .await
 }
 /// The settings canvas and this door hold a route to one standard: a decision
 /// nothing in scope can answer is refused when it is written, not discovered
@@ -79,15 +90,15 @@ pub(super) async fn refuse_unanswerable(
     route: &RouteDefinition,
     project_key: Option<&str>,
 ) -> Result<(), String> {
+    // An explicit project that does not resolve is refused, never checked
+    // against the no-project policy.
     let project_id = match project_key {
         Some(key) => {
-            o.db.local
-                .query_opt_text(
-                    "SELECT id FROM projects WHERE UPPER(key) = UPPER(?1)",
-                    (key.to_string(),),
-                )
-                .await
-                .map_err(|error| error.to_string())?
+            let db = o.db.for_project(key).await;
+            Some(
+                cairn_core::internal::mcp::handlers::run_context::project_id_by_key(&db, key)
+                    .await?,
+            )
         }
         None => None,
     };
@@ -109,10 +120,9 @@ pub(super) async fn create(
         ));
     }
     reject(r, &id, p)?;
-    let context_path = context_path(o, r, p).await?;
-    cairn_core::routes::validate_references(o, &route, context_path.as_deref()).await?;
+    validate_references(o, r, p, &route).await?;
     refuse_unanswerable(o, &route, p).await?;
-    let path = root(o, p).await?.join(format!("{id}.yaml"));
+    let path = route_path(&write_roots(o, p).await?, &id)?;
     if path.exists() {
         return Err(format!("Route already exists: {id}"));
     }
@@ -135,10 +145,9 @@ pub(super) async fn patch(
 ) -> Result<String, String> {
     reject(r, id, p)?;
     let (_, text, route) = definition(pay)?;
-    let context_path = context_path(o, r, p).await?;
-    cairn_core::routes::validate_references(o, &route, context_path.as_deref()).await?;
+    validate_references(o, r, p, &route).await?;
     refuse_unanswerable(o, &route, p).await?;
-    let mut path = root(o, p).await?.join(format!("{id}.yaml"));
+    let mut path = route_path(&write_roots(o, p).await?, id)?;
     if !path.exists() {
         // Only a pack's own route may stand behind a missing local file, and
         // it is never edited: naming the workspace layer defines one in
@@ -184,14 +193,7 @@ pub(super) async fn delete(
     dry: bool,
 ) -> Result<String, String> {
     reject(r, id, p)?;
-    let project = match p {
-        Some(key) => Some(
-            cairn_core::internal::mcp::handlers::skills_resources::project_path_by_key(o, key)
-                .await?,
-        ),
-        None => None,
-    };
-    let roots = cairn_config::library::LibraryRoots::at(&o.config_dir, project.as_deref());
+    let roots = write_roots(o, p).await?;
     let layer = p.and(roots.project_origin());
     let exists = match &layer {
         Some(_) => cairn_core::config::routes::get_project_route(&roots, id)
@@ -214,7 +216,7 @@ pub(super) async fn delete(
         .ok_or_else(|| format!("Route not found: {id}"))?;
     cairn_core::config::commit_config_paths(&[changed], &format!("cairn: delete route {id}"));
     emit_change(o, "removed", id);
-    if project.is_none() {
+    if p.is_none() {
         o.emit_pack_registry_change();
     }
     Ok(format!("Deleted route '{id}'"))

@@ -77,7 +77,12 @@ async fn a_sealed_write_plans_its_checks_against_the_commit_it_sealed() {
 
     let db = Arc::new(crate::storage::migrated_test_db("write-wave-target.db").await);
     let plan_at = |head: &str| {
-        let contract = checks_contract_at_commit(&repo, head).expect("fmt is declared");
+        let contract = checks_contract_at_commit(
+            &ProjectConfigSource::InTree { checkout: &repo },
+            &repo,
+            head,
+        )
+        .expect("fmt is declared");
         assert_eq!(contract.defined_by_commit, head);
         let planning = WriteWavePlanning {
             jj: jj.clone(),
@@ -164,9 +169,13 @@ fn wave_planning(
         object_repository: repo.to_path_buf(),
         head: head.to_string(),
         base: base.to_string(),
-        contract: checks_contract_at_commit(repo, head)
-            .expect("the head declares its checks")
-            .contract,
+        contract: checks_contract_at_commit(
+            &ProjectConfigSource::InTree { checkout: repo },
+            repo,
+            head,
+        )
+        .expect("the head declares its checks")
+        .contract,
         db: db.clone(),
         project_id: "project".into(),
         job_id: "job".into(),
@@ -343,10 +352,14 @@ async fn a_fix_landing_on_a_moved_head_re_verifies_with_that_heads_change() {
         "the planned head never had the NEXT_ file"
     );
 
-    let checks = checks_contract_at_commit(&repo, &fixed)
-        .unwrap()
-        .contract
-        .checks;
+    let checks = checks_contract_at_commit(
+        &ProjectConfigSource::InTree { checkout: &repo },
+        &repo,
+        &fixed,
+    )
+    .unwrap()
+    .contract
+    .checks;
     let replanning = FixReplanning {
         jj: jj.clone(),
         repository: coordinates.clone(),
@@ -450,10 +463,11 @@ async fn an_unrelated_write_requests_a_verdict_when_the_checkout_runtime_refuses
     if store_pin.exists() {
         std::fs::remove_file(store_pin).unwrap();
     }
-    f.checks = checks_contract_at_commit(&repo, &b)
-        .unwrap()
-        .contract
-        .checks;
+    f.checks =
+        checks_contract_at_commit(&ProjectConfigSource::InTree { checkout: &repo }, &repo, &b)
+            .unwrap()
+            .contract
+            .checks;
     f.checks.retain(|name, _| name == "migrations");
     let planning = |head: &str| {
         let mut planning = wave_planning(&jj, &store, &repo, &f.db, &base, head);
