@@ -464,6 +464,10 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
         "delete settled requests 30 days after they settle; prepared launches and calls cascade",
     ),
     owned("prepared_ordinary_launches", "runtime_admission_requests").budget(384),
+    keep(
+        "host_network_episodes",
+        "one short row per confirmed outage of this machine's network route",
+    ),
     owned("prepared_runtime_calls", "runtime_admission_requests"),
     // A week of settled entries plus the live ones. Unmeasured since the
     // journal stopped repeating snapshots (cairn/7252): at 65-185k state rows

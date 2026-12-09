@@ -432,6 +432,7 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             "file_changes",
             "headline_read_cursors",
             "held_publications",
+            "host_network_episodes",
             "human_base_merge_policy_events",
             "ingress_events",
             "integrity_sweep_state",

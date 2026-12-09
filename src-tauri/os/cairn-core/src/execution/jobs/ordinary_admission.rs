@@ -341,9 +341,20 @@ pub(super) fn enqueue_or_start(
         is_ephemeral_call: false,
         server_instance_key: None,
     })?;
-    if capability.class == crate::backends::RuntimeClass::StatelessHttp {
+    let needs_network = backend.launch_needs_host_network(
+        orch,
+        Some(&prepared.project_id),
+        prepared.job_model.as_ref().map(Model::as_str),
+    );
+    // A stateless launch has no durable row while it can start, but one that
+    // must wait for this machine's network takes the durable queue like any
+    // other: its claim adds no process, so it is charged nothing, and it waits
+    // there through restarts, visible as a network wait, until recovery
+    // promotes its lane.
+    let held_for_network = needs_network && orch.host_network.offline_hold().is_some();
+    if capability.class == crate::backends::RuntimeClass::StatelessHttp && !held_for_network {
         if !orch.startup_readiness.is_ready() {
-            defer_stateless_start(orch, prepared, identity_override);
+            defer_stateless_start(orch, prepared, identity_override, needs_network);
             return Ok(false);
         }
         return start_stateless_now(orch, prepared, identity_override, &mut None);
@@ -505,6 +516,7 @@ pub(super) fn enqueue_or_start(
                         server_instance_key: claim.server_instance_key,
                         logical_stream_units: claim.logical_stream_units,
                         estimated_memory_bytes: claim.estimated_memory_bytes,
+                        requires_network: needs_network,
                     },
                     // An operator waiting on this launch goes ahead of background
                     // work; the urgent burst bound keeps ordinary work moving.
@@ -628,10 +640,16 @@ fn start_stateless_now(
 /// its start returns. The caller reads `started=false` and hands the launch's
 /// attention delivery over, exactly as for a queued launch, so every exit here
 /// that ends without a process returns that delivery.
+///
+/// Readiness follows the reconciliation of this machine's route, which a
+/// launch deferred before it could not see. One that `needs_network` and
+/// finds the machine confirmed offline once released re-enters admission,
+/// which queues it durably for the network instead of starting it.
 fn defer_stateless_start(
     orch: &Orchestrator,
     prepared: &mut PreparedJob,
     identity_override: Option<crate::identity::UserIdentity>,
+    needs_network: bool,
 ) {
     let claim = prepared
         .launch_claim
@@ -660,6 +678,22 @@ fn defer_stateless_start(
         orch.startup_readiness.wait_ready_blocking();
         let run_id = deferred.run_id.clone();
         let turn_id = deferred.turn_id.clone();
+        if needs_network && orch.host_network.offline_hold().is_some() {
+            if let Err(error) = enqueue_or_start(&orch, &mut deferred, identity_override) {
+                log::warn!("deferred stateless launch of run {run_id} could not wait for the network: {error}");
+                terminalize_failed_start(
+                    &orch,
+                    &run_id,
+                    &deferred.session_id,
+                    &deferred.job_id,
+                    &turn_id,
+                    &error,
+                    TurnDelivery::Unknown,
+                    deferred.launch_claim.take(),
+                );
+            }
+            return;
+        }
         // The locked handoff revalidates durable session, run and turn facts;
         // missing or unreadable facts never permit a provider prompt.
         let mut registration = None;
@@ -765,6 +799,7 @@ fn drain_private_lane(orch: &Orchestrator, lane: &str) -> Result<(), String> {
             }
         }
         let floor = orch.process_floor_refusal();
+        let offline = orch.host_network.offline_hold();
         let now = chrono::Utc::now().timestamp();
         let decision = run_db(async move {
             crate::storage::lease_next_admission_within(
@@ -779,6 +814,7 @@ fn drain_private_lane(orch: &Orchestrator, lane: &str) -> Result<(), String> {
                 spawn_window,
                 crate::storage::MemoryPriority::Interactive,
                 floor.as_ref(),
+                offline.as_ref(),
             )
             .await
             .map_err(|error| error.to_string())
@@ -811,6 +847,13 @@ fn drain_private_lane(orch: &Orchestrator, lane: &str) -> Result<(), String> {
                 // frees one promotes again.
                 if matches!(shortfall, crate::storage::LaneShortfall::Ramp { .. }) {
                     super::private_lane::note_ramp_hold(orch, &head_request_id);
+                    return Ok(());
+                }
+                // Only launches waiting for the network are queued: nothing is
+                // evicted for them, and calls that yield to queued sessions
+                // need not yield to these. Recovery promotes the lane again.
+                if matches!(shortfall, crate::storage::LaneShortfall::HostOffline { .. }) {
+                    super::calls::promote_queued_call_lanes(orch);
                     return Ok(());
                 }
                 // A spawn in flight is about to change what the probe reads, and
@@ -1153,6 +1196,15 @@ fn start_leased_inner(
     // `queued` under its own generation, the prepared launch stays as it was,
     // and the next pass records the shortfall and holds it.
     let OrdinaryLease::Private(private) = lease;
+    // The same boundary for this machine's route, for every launch that needs
+    // it, whether it spawns a process or rides a shared server: the lease may
+    // predate the outage. The row returns to `queued` carrying its wait, in
+    // one write fenced by this generation; nothing is charged to the launch.
+    if private.resource_claim.requires_network {
+        if let Some(hold) = orch.host_network.offline_hold() {
+            return hold_for_host_network(orch, private, &hold, launch_guard);
+        }
+    }
     if private.resource_claim.spawns_dedicated_process() {
         if let Some(floor) = orch.process_floor_refusal() {
             transition(orch, lease, "leased", "queued")?;
@@ -1356,6 +1408,61 @@ fn start_leased_inner(
         }
         Err(error) => Err(error),
     }
+}
+
+/// Return a leased launch to the queue because this machine lost its route
+/// after the lease: `Ok(false)`, nothing started, nothing failed. The caller's
+/// warming slot is released as for any start that did not happen.
+///
+/// Recovery promotes every lane once. If it fired while this write was in
+/// flight, its pass found this row still leased and passed it by, so the
+/// route is read once more after the write: recovered means promote here,
+/// still offline means leave the row for recovery, with no pass of its own
+/// that could requeue it again.
+fn hold_for_host_network(
+    orch: &Orchestrator,
+    lease: &crate::storage::AdmissionRequest,
+    hold: &crate::storage::HostOfflineHold,
+    launch_guard: std::sync::MutexGuard<'_, ()>,
+) -> Result<bool, String> {
+    let owner = lease
+        .lease_owner
+        .clone()
+        .ok_or_else(|| "private ordinary lease has no owner".to_string())?;
+    let returned = run_db({
+        let db = orch.db.local.clone();
+        let request_id = lease.request_id.clone();
+        let generation = lease.lease_generation;
+        let episode_id = hold.episode_id.clone();
+        async move {
+            crate::storage::host_network::return_lease_for_host_network(
+                &db,
+                &request_id,
+                &owner,
+                generation,
+                &episode_id,
+                chrono::Utc::now().timestamp(),
+            )
+            .await
+            .map_err(|error| error.to_string())
+        }
+    })?;
+    drop(launch_guard);
+    if !returned {
+        return Err(format!(
+            "ordinary admission {} lease was replaced before its network hold",
+            lease.request_id
+        ));
+    }
+    log::info!(
+        "ordinary admission {} returned to the queue before its start: this machine has had no network since {}",
+        lease.request_id,
+        hold.since
+    );
+    if orch.host_network.offline_hold().is_none() {
+        promote_private_lane(orch, &lease.resource_lane);
+    }
+    Ok(false)
 }
 
 /// Exit reason for the run of a leased launch the promoter withdrew before any
@@ -3314,6 +3421,7 @@ mod tests {
             None,
             crate::storage::MemoryPriority::Interactive,
             None,
+            None,
         )
         .await
         .unwrap()
@@ -4253,6 +4361,207 @@ mod tests {
         (orch, snapshot)
     }
 
+    /// Mark `id`'s queued launch as one that reaches a hosted model.
+    async fn needs_network(orch: &Orchestrator, id: &str) {
+        orch.db
+            .local
+            .execute(
+                "UPDATE runtime_admission_requests SET claim_json=json_set(claim_json,'$.requiresNetwork',json('true')) WHERE request_id=?1",
+                (id.to_string(),),
+            )
+            .await
+            .unwrap();
+    }
+
+    /// Confirm an outage of this machine's route, as two no-route samples do.
+    async fn go_offline(orch: &Orchestrator) -> crate::storage::HostOfflineHold {
+        use crate::services::host_network::RouteEvidence;
+        let now = chrono::Utc::now().timestamp();
+        crate::orchestrator::host_network::apply(orch, &RouteEvidence::NoRoute, now).await;
+        crate::orchestrator::host_network::apply(orch, &RouteEvidence::NoRoute, now + 2).await;
+        orch.host_network
+            .offline_hold()
+            .expect("the outage is confirmed")
+    }
+
+    async fn come_back(orch: &Orchestrator) {
+        let now = chrono::Utc::now().timestamp();
+        crate::orchestrator::host_network::apply(
+            orch,
+            &crate::services::host_network::RouteEvidence::UsableRoute,
+            now,
+        )
+        .await;
+    }
+
+    async fn wait_episode(orch: &Orchestrator, id: &str) -> Option<String> {
+        orch.db
+            .local
+            .query_one(
+                "SELECT network_wait_episode_id FROM runtime_admission_requests WHERE request_id=?1",
+                (id.to_string(),),
+                |row| row.opt_text(0),
+            )
+            .await
+            .unwrap()
+    }
+
+    /// cairn/8685: while this machine has no route, a launch that needs it
+    /// waits queued with its wait recorded, reaching no backend and failing
+    /// nothing, while the local launch behind it starts. Recovery starts the
+    /// held launch exactly once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_offline_host_holds_hosted_launches_and_recovery_starts_each_once() {
+        let (orch, snapshot) = empty_lane_fixture("lane-host-offline.db", roomy_gc()).await;
+        queue_launch(&orch, &snapshot, 1, "starting").await;
+        queue_launch(&orch, &snapshot, 2, "starting").await;
+        needs_network(&orch, "req1").await;
+        let (starts, _gate, _backend) = install_gated(&orch, "none", false);
+        let hold = go_offline(&orch).await;
+
+        promote_and_settle(&orch);
+        promote_and_settle(&orch);
+        until_state(&orch, "req2", &["active"]).await;
+        assert_eq!(
+            starts_of(&starts, "r2"),
+            1,
+            "local work behind the held launch starts"
+        );
+        assert_eq!(starts_of(&starts, "r1"), 0, "no backend call while offline");
+        assert_eq!(request_state(&orch, "req1").await, ("queued".into(), None));
+        assert_eq!(
+            wait_episode(&orch, "req1").await,
+            Some(hold.episode_id.clone())
+        );
+        assert_eq!(
+            text(&orch, "SELECT status FROM runs WHERE id='r1'").await,
+            "starting"
+        );
+        assert_eq!(
+            text(&orch, "SELECT status FROM jobs WHERE id='j1'").await,
+            "running"
+        );
+        let snapshot = crate::orchestrator::host_network::snapshot(&orch)
+            .await
+            .unwrap();
+        assert_eq!(snapshot.waiting_launches, 1);
+
+        come_back(&orch).await;
+        until_state(&orch, "req1", &["active"]).await;
+        settle(&orch).await;
+        assert_eq!(starts_of(&starts, "r1"), 1, "recovery starts it once");
+        assert_eq!(wait_episode(&orch, "req1").await, None);
+    }
+
+    /// cairn/8685: a lease granted before the outage reaches the spawn after
+    /// it. It goes back to the queue under its own generation, with its wait,
+    /// and no failure; passes during the outage leave it queued rather than
+    /// spinning; recovery starts it once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_lease_that_meets_an_outage_before_its_spawn_returns_to_the_queue() {
+        let (orch, snapshot) = empty_lane_fixture("lane-host-offline-race.db", roomy_gc()).await;
+        queue_launch(&orch, &snapshot, 1, "starting").await;
+        needs_network(&orch, "req1").await;
+        let (starts, _gate, _backend) = install_gated(&orch, "none", false);
+        let owner = super::private_lease_owner(&orch);
+        let now = chrono::Utc::now().timestamp();
+        let lease = crate::storage::lease_next_admission(
+            &orch.db.local,
+            "private-runtime",
+            "lane",
+            &owner,
+            now,
+            now + 300,
+        )
+        .await
+        .unwrap()
+        .expect("leased while online");
+        let launch = crate::storage::get_prepared_ordinary_launch(&orch.db.local, "req1")
+            .await
+            .unwrap()
+            .unwrap();
+        let hold = go_offline(&orch).await;
+
+        let starter = orch.clone();
+        let started = tokio::task::spawn_blocking(move || {
+            super::start_leased(&starter, super::OrdinaryLease::Private(lease), launch)
+        })
+        .await
+        .unwrap();
+        assert_eq!(started, Ok(false));
+        let request = crate::storage::get_admission_request(&orch.db.local, "req1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (
+                request.state.as_str(),
+                request.lease_generation,
+                request.failure_detail
+            ),
+            ("queued", 1, None)
+        );
+        assert_eq!(wait_episode(&orch, "req1").await, Some(hold.episode_id));
+        promote_and_settle(&orch);
+        assert_eq!(
+            request_state(&orch, "req1").await.0,
+            "queued",
+            "no requeue spin"
+        );
+        assert_eq!(starts_of(&starts, "r1"), 0);
+        assert_eq!(
+            text(&orch, "SELECT status FROM jobs WHERE id='j1'").await,
+            "running"
+        );
+
+        come_back(&orch).await;
+        until_state(&orch, "req1", &["active"]).await;
+        settle(&orch).await;
+        assert_eq!(starts_of(&starts, "r1"), 1);
+    }
+
+    /// cairn/8685: a launch that adds no process (a stateless HTTP session
+    /// held for the network) waits durably like any other: queued through the
+    /// outage, across a restart's requeue, and started once on recovery with
+    /// its original prompt.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_held_launch_that_adds_no_process_survives_restart_and_starts_once() {
+        let (orch, snapshot) =
+            empty_lane_fixture("lane-host-offline-stateless.db", roomy_gc()).await;
+        queue_launch(&orch, &snapshot, 1, "starting").await;
+        orch.db
+            .local
+            .execute(
+                "UPDATE runtime_admission_requests SET claim_json='{\"residentProcessUnits\":0,\"logicalStreamUnits\":1,\"requiresNetwork\":true}' WHERE request_id='req1'",
+                (),
+            )
+            .await
+            .unwrap();
+        let (starts, _gate, _backend) = install_gated(&orch, "none", false);
+        go_offline(&orch).await;
+        promote_and_settle(&orch);
+        assert_eq!(request_state(&orch, "req1").await.0, "queued");
+        // A restart's recovery requeues and promotes; still offline, it waits.
+        super::recover_on_startup(&orch).await;
+        settle(&orch).await;
+        assert_eq!(request_state(&orch, "req1").await.0, "queued");
+        assert_eq!(starts_of(&starts, "r1"), 0);
+        let published = crate::orchestrator::host_network::snapshot(&orch)
+            .await
+            .unwrap();
+        assert_eq!(published.waiting_launches, 1);
+
+        come_back(&orch).await;
+        until_state(&orch, "req1", &["active"]).await;
+        settle(&orch).await;
+        assert_eq!(starts_of(&starts, "r1"), 1);
+        assert_eq!(
+            text(&orch, "SELECT data FROM events WHERE id='ev1'").await,
+            "{\"eventType\":\"user\",\"content\":\"queued 1\",\"isError\":false}",
+            "the original input is what it was"
+        );
+    }
+
     /// A start that takes minutes (a managed CLI's first install) holds no
     /// pass: the pass that leased it returns, the triggers that land meanwhile
     /// each return at once, the launch queued behind it leases and starts
@@ -5119,6 +5428,40 @@ mod tests {
                 assert!(!delivery_returned(&orch, "j", "t").await);
             }
         }
+    }
+
+    /// cairn/8685 review: a stateless launch deferred during startup, before
+    /// the route was reconciled, that finds this machine confirmed offline
+    /// when readiness opens is queued durably for the network, not started;
+    /// recovery then starts it once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stateless_launch_deferred_before_an_outage_is_confirmed_waits_durably() {
+        let (orch, starts, _backend) =
+            held_launch_fixture("stateless-deferral-offline.db", "openrouter").await;
+        defer_stateless_launch(&orch, &starts).await;
+        go_offline(&orch).await;
+        open_readiness_and_await_release(&orch).await;
+        assert_eq!(started(&starts), 0, "no provider call while offline");
+        let request = format!("ordinary-admission:{}", "cold");
+        until_state(&orch, &request, &["queued"]).await;
+        assert!(
+            wait_episode(&orch, &request).await.is_some(),
+            "its wait is recorded"
+        );
+        assert_eq!(
+            text(&orch, "SELECT status FROM runs WHERE id='cold'").await,
+            "starting"
+        );
+
+        come_back(&orch).await;
+        for _ in 0..1_000 {
+            if started(&starts) == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        settle(&orch).await;
+        assert_eq!(started(&starts), 1, "recovery starts it once");
     }
 
     /// cairn/4758 review: a call with no durable admission row (a stateless

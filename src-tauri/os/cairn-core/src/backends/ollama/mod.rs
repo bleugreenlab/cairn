@@ -209,6 +209,16 @@ impl AgentBackend for OllamaBackend {
             "ollama-http",
         ))
     }
+    /// The host the launch would be routed to, as the adapter resolves it.
+    fn launch_needs_host_network(
+        &self,
+        orch: &Orchestrator,
+        project_id: Option<&str>,
+        model: Option<&str>,
+    ) -> bool {
+        ollama_host_for_model_in_project(orch, model.unwrap_or_default(), project_id)
+            .is_none_or(|(_, url)| crate::backends::endpoint_needs_host_network(&url))
+    }
     fn call_batch_capability(&self) -> crate::backends::CallBatchCapability {
         crate::backends::CallBatchCapability {
             shape: crate::backends::CallBatchShape::InProcess,

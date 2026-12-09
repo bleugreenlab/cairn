@@ -247,6 +247,7 @@ const OPERATIONAL: &[&str] = &[
     "fact_log",
     "fact_log_wakes",
     "held_publications",
+    "host_network_episodes",
     "inference_deployment_loads",
     "inference_deployment_state",
     "inference_deployments",

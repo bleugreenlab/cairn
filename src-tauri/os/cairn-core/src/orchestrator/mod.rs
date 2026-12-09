@@ -75,6 +75,7 @@ mod settings;
 mod sign_in_notices;
 pub(crate) mod weight_peers;
 pub use sign_in_notices::time_left as sign_in_time_left;
+pub mod host_network;
 pub mod skills;
 pub mod speak;
 pub mod startup_readiness;
@@ -203,6 +204,7 @@ pub struct OrchestratorBuilder {
     automatic_compute_budget: std::time::Duration,
     boot_at: i64,
     startup_readiness: startup_readiness::StartupReadiness,
+    host_network: Arc<crate::services::host_network::HostNetwork>,
     library: crate::library::LibraryContext,
 }
 
@@ -441,8 +443,19 @@ impl OrchestratorBuilder {
             automatic_compute_budget: crate::jj::BACKGROUND_RECONCILE_BUDGET,
             boot_at: chrono::Utc::now().timestamp(),
             startup_readiness: startup_readiness::StartupReadiness::ready(),
+            host_network: Arc::default(),
             library: crate::library::LibraryContext::configured(),
         }
+    }
+
+    /// Replace this host's network authority, so a test can drive the route
+    /// it reports. Nothing samples it unless the host starts its workers.
+    pub fn host_network(
+        mut self,
+        host_network: Arc<crate::services::host_network::HostNetwork>,
+    ) -> Self {
+        self.host_network = host_network;
+        self
     }
 
     /// Build for a host that runs startup recovery: agent launches hold in
@@ -808,6 +821,7 @@ impl OrchestratorBuilder {
             provider_admission_cache,
             agent_memory: Arc::default(),
             startup_readiness: self.startup_readiness,
+            host_network: self.host_network,
             restart_resume_pass_over: Arc::default(),
             fleet,
             object_plane: Arc::new(crate::orchestrator::object_plane::ObjectPlaneState::default()),
@@ -1542,6 +1556,10 @@ pub struct Orchestrator {
     /// callback gateway's 503 hold and the admission promoters read. See
     /// [`startup_readiness`].
     pub startup_readiness: startup_readiness::StartupReadiness,
+    /// Whether this machine has a usable network route: the one authority
+    /// admission holds network-dependent launches on. See
+    /// [`crate::services::host_network`].
+    pub host_network: Arc<crate::services::host_network::HostNetwork>,
     /// Whether this process's boot resume pass has finished, however it
     /// finished. It never reopens. A host that runs no pass never sets it, so it
     /// never reports a resume as having not taken.
@@ -2101,6 +2119,21 @@ impl Orchestrator {
     /// Reclaim and promote durable ordinary session requests after host restart.
     pub async fn recover_ordinary_admissions_on_startup(&self) {
         crate::execution::jobs::recover_ordinary_admissions_on_startup(self).await;
+    }
+
+    /// Wait for this machine's route to be reconciled with the outage a
+    /// previous process left recorded, so the launches readiness releases are
+    /// held if the machine is still offline. Bounded: the reconciliation is
+    /// two local system calls and a database read, and a sampler that never
+    /// answers must not hold recovery.
+    pub async fn await_host_network_reconciled(&self) {
+        if !self
+            .host_network
+            .wait_reconciled(std::time::Duration::from_secs(10))
+            .await
+        {
+            log::warn!("host network not reconciled before startup readiness");
+        }
     }
 
     /// Open the startup-readiness latch, then drain every admission queue once.
@@ -2849,6 +2882,7 @@ impl Orchestrator {
         crate::operator_requests::delivery::spawn(self.clone());
         crate::operator_requests::republish::spawn(self.clone());
         crate::orchestrator::wakes::conditions::install_evaluator(self.clone());
+        crate::orchestrator::host_network::spawn(self);
         crate::orchestrator::inference_control::spawn_deployment_control(self.clone());
         crate::fleet::models::spawn(self.clone());
         crate::judgment::token_forecast::worker::spawn(self.clone());

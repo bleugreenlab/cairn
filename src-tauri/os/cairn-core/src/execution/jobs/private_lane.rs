@@ -668,7 +668,10 @@ pub(super) fn make_room_for_head(orch: &Orchestrator, lane: &str, shortfall: &La
         | LaneShortfall::Ramp { .. }
         | LaneShortfall::StartupRecovery
         | LaneShortfall::PipeHealth { .. }
-        | LaneShortfall::MemoryUnmeasured { .. } => Vec::new(),
+        | LaneShortfall::MemoryUnmeasured { .. }
+        // A launch that cannot reach its model gains nothing from room: an
+        // outage must never cost a warm process.
+        | LaneShortfall::HostOffline { .. } => Vec::new(),
     };
     if !evicted.is_empty() {
         log::info!(
@@ -933,7 +936,19 @@ pub fn describe_shortfall(shortfall: &LaneShortfall) -> String {
         LaneShortfall::MemoryUnmeasured { in_flight_requests } => format!(
             "this host's memory cannot be measured, so the lane starts one launch at a time ({in_flight_requests} starting)"
         ),
+        LaneShortfall::HostOffline { since, held, .. } => format!(
+            "{}; {held} launch(es) that need it are waiting",
+            describe_network_wait(*since)
+        ),
     }
+}
+
+/// The named wait of a launch held for this machine's network.
+pub(crate) fn describe_network_wait(since_unix_s: i64) -> String {
+    let since = chrono::DateTime::from_timestamp(since_unix_s, 0)
+        .map(|at| at.with_timezone(&chrono::Local).format("%H:%M").to_string())
+        .unwrap_or_else(|| since_unix_s.to_string());
+    format!("it is waiting for this machine's network, which has had no connection since {since}")
 }
 
 /// Render a job's in-flight ordinary launch from its admission projection, or
@@ -959,6 +974,12 @@ pub(crate) fn render_launch_line(
                 line.push_str(&format!(
                     "Waiting because {}.\n",
                     describe_shortfall(&LaneShortfall::StartupRecovery)
+                ));
+            }
+            if let Some(since_ms) = projection.network_wait_since_unix_ms {
+                line.push_str(&format!(
+                    "Waiting because {}.\n",
+                    describe_network_wait(since_ms / 1_000)
                 ));
             }
             Some(line)

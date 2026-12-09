@@ -504,6 +504,17 @@ impl AgentBackend for CustomBackend {
         false
     }
 
+    fn launch_needs_host_network(
+        &self,
+        orch: &Orchestrator,
+        project_id: Option<&str>,
+        _model: Option<&str>,
+    ) -> bool {
+        self.config(orch, project_id).map_or(true, |config| {
+            crate::backends::endpoint_needs_host_network(&config.base_url)
+        })
+    }
+
     fn runtime_launch_capability(
         &self,
         _launch: &crate::backends::RuntimeLaunch,

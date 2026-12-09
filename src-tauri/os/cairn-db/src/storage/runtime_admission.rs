@@ -19,6 +19,17 @@ pub struct RuntimeResourceClaim {
     pub logical_stream_units: u32,
     #[serde(alias = "estimated_memory_bytes")]
     pub estimated_memory_bytes: Option<u64>,
+    /// Whether the launch reaches its model over this machine's network: a
+    /// hosted provider, or a configured endpoint that is not on this machine.
+    /// While the host has no usable route ([`HostOfflineHold`]) such a request
+    /// waits in `queued` and the lease passes over it. Absent in rows written
+    /// before the field existed, which therefore lease as they always did.
+    #[serde(
+        default,
+        alias = "requires_network",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub requires_network: bool,
 }
 
 impl RuntimeResourceClaim {
@@ -472,6 +483,9 @@ pub struct AdmissionStatus {
 pub enum RuntimeAdmissionReason {
     WaitingForRuntimeCapacity,
     WaitingForStartupRecovery,
+    /// The launch needs the network and this machine has had no usable route
+    /// since [`ProviderAdmissionRecord::network_wait_since_unix_ms`].
+    WaitingForHostNetwork,
     AdmissionAuthorityUnavailable,
 }
 
@@ -565,6 +579,10 @@ pub struct ProviderAdmissionRecord {
     /// The provider backend key whose accounts and usage pool this session
     /// draws on; see [`PreparedRuntimeCapability::provider`].
     pub provider: Option<String>,
+    /// When the outage this queued launch waits on began, while it is still
+    /// open; `None` for a launch not waiting on this machine's network.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_wait_since_unix_ms: Option<i64>,
 }
 
 /// Read only the public admission facts from reconstruction records. In
@@ -595,7 +613,9 @@ pub async fn provider_admission_records(
            j.project_id,j.issue_id,j.thread_id,
            COALESCE(p.session_id,json_extract(call.prepared_json,'$.session_id')),
            COALESCE(NULLIF(p.model,''),json_extract(call.prepared_json,'$.selected_model')),
-           p.provider_account_id,i.number,j.node_name
+           p.provider_account_id,i.number,j.node_name,
+           (SELECT e.started_at FROM host_network_episodes e
+             WHERE e.id=r.network_wait_episode_id AND e.ended_at IS NULL)
          FROM ranked r
          LEFT JOIN prepared_ordinary_launches p ON p.request_id=r.request_id
          LEFT JOIN prepared_runtime_calls call ON call.request_id=r.request_id
@@ -629,6 +649,9 @@ pub async fn provider_admission_records(
                 .flatten();
             let queued = state == RuntimeAdmissionState::Queued;
             let sequence = row.i64(9)?;
+            // A wait whose episode has closed reads as no wait: recovery
+            // promotes the row, and nothing has to clear the column first.
+            let network_wait_since = row.opt_i64(21)?.filter(|_| queued);
             Ok(ProviderAdmissionRecord {
                 request_id: row.text(0)?,
                 owner: ProviderAdmissionOwner {
@@ -652,6 +675,7 @@ pub async fn provider_admission_records(
                 state: Some(state),
                 reason: queued.then_some(match budget.as_ref().and_then(|value| value.shortfall.as_ref()) {
                     Some(LaneShortfall::StartupRecovery) => RuntimeAdmissionReason::WaitingForStartupRecovery,
+                    _ if network_wait_since.is_some() => RuntimeAdmissionReason::WaitingForHostNetwork,
                     _ => RuntimeAdmissionReason::WaitingForRuntimeCapacity,
                 }),
                 position: queued.then(|| row.i64(10)).transpose()?,
@@ -666,6 +690,7 @@ pub async fn provider_admission_records(
                 model: row.opt_text(17)?.filter(|model| !model.is_empty()),
                 account_id: row.opt_text(18)?.filter(|id| !id.is_empty()),
                 provider,
+                network_wait_since_unix_ms: network_wait_since.map(|since| since.saturating_mul(1_000)),
             })
         },
     ).await
@@ -824,6 +849,7 @@ pub async fn lease_next_admission_with_capacity(
             None,
             MemoryPriority::Interactive,
             None,
+            None,
         )
         .await?
         {
@@ -907,6 +933,27 @@ pub enum LaneShortfall {
     /// one launch at a time.
     #[serde(rename_all = "camelCase")]
     MemoryUnmeasured { in_flight_requests: u64 },
+    /// Every queued request in the lane needs the network, and this machine
+    /// has had no usable route since `since` (unix seconds). Reported only
+    /// when no eligible request is queued behind them: a lane that also holds
+    /// local work reports that work's shortfall instead, so warm eviction
+    /// still serves it. Nothing is evicted for a held launch.
+    #[serde(rename_all = "camelCase")]
+    HostOffline {
+        episode_id: String,
+        since: i64,
+        held: u64,
+    },
+}
+
+/// A confirmed outage of this machine's network route, which a lease applies
+/// to every queued request whose claim [`RuntimeResourceClaim::requires_network`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HostOfflineHold {
+    pub episode_id: String,
+    /// Unix seconds of the observation that confirmed the outage.
+    pub since: i64,
 }
 
 /// The boot ramp's warm-up window, passed by a promoter that bounds how many
@@ -1005,6 +1052,11 @@ fn adds_resident_process(claim: &RuntimeResourceClaim, resident_servers: &HashSe
 /// lease.
 /// `None` applies no window.
 ///
+/// `host_offline` is checked before anything else: a request that needs the
+/// network is passed over, left `queued` with the outage recorded on it, and
+/// counts toward no memory hold, head or interactive room, so eligible local
+/// work behind it leases (or reports its own shortfall) as if it were absent.
+///
 /// Callers run one pass per lane at a time (the orchestrator's per-lane
 /// single-flight, `LaneSingleFlight`). The write to the lane's
 /// `runtime_admission_cursors` row is the backstop that serialises any that
@@ -1028,9 +1080,13 @@ pub async fn lease_next_admission_within(
     spawn_window: Option<SpawnWindow>,
     priority: MemoryPriority<'_>,
     process_floor: Option<&cairn_common::pipe_health::PipeHealthAssessment>,
+    host_offline: Option<&HostOfflineHold>,
 ) -> DbResult<LeaseDecision> {
     let (workspace, lane, owner) = (workspace.to_string(), lane.to_string(), owner.to_string());
     let process_floor = process_floor.filter(|floor| !floor.admits()).cloned();
+    let host_offline = host_offline.cloned();
+    let offline = host_offline.is_some();
+    let held_offline = move |claim: &RuntimeResourceClaim| offline && claim.requires_network;
     let yields_to = match priority {
         MemoryPriority::Interactive => None,
         MemoryPriority::YieldsTo(interactive) => Some(interactive.to_string()),
@@ -1040,7 +1096,7 @@ pub async fn lease_next_admission_within(
         Empty,
         Blocked(String, LaneShortfall, u64),
     }
-    let outcome = db.write(move |conn| { let (workspace,lane,owner,yields_to,process_floor)=(workspace.clone(),lane.clone(),owner.clone(),yields_to.clone(),process_floor.clone()); Box::pin(async move {
+    let outcome = db.write(move |conn| { let (workspace,lane,owner,yields_to,process_floor,host_offline)=(workspace.clone(),lane.clone(),owner.clone(),yields_to.clone(),process_floor.clone(),host_offline.clone()); Box::pin(async move {
         conn.execute("INSERT OR IGNORE INTO runtime_admission_cursors(workspace_key,resource_lane) VALUES(?1,?2)", params![workspace.clone(),lane.clone()]).await?;
         let mut cursor = conn.query("SELECT urgent_streak FROM runtime_admission_cursors WHERE workspace_key=?1 AND resource_lane=?2", params![workspace.clone(),lane.clone()]).await?;
         let streak = cursor.next().await?.expect("cursor row").i64(0)?;
@@ -1105,6 +1161,11 @@ pub async fn lease_next_admission_within(
                     let claim: RuntimeResourceClaim = serde_json::from_str(&row.text(2)?)
                         .map_err(|error| DbError::internal(format!("invalid interactive runtime resource claim: {error}")))?;
                     if row.text(1)? == "queued" {
+                        // A session held for the network will not spawn until
+                        // the route returns, so it reserves no room now.
+                        if held_offline(&claim) {
+                            continue;
+                        }
                         queued.push((interactive_lane, claim));
                     } else if let Some(key) = &claim.server_instance_key {
                         servers.insert((interactive_lane, key.clone()));
@@ -1130,10 +1191,18 @@ pub async fn lease_next_admission_within(
         let mut selected = None;
         let mut head: Option<(String, LaneShortfall)> = None;
         let mut memory_blocked = false;
+        let mut network_held = Vec::new();
         while let Some(row) = rows.next().await? {
             let id = row.text(0)?;
             let candidate: RuntimeResourceClaim = serde_json::from_str(&row.text(2)?)
                 .map_err(|error| DbError::internal(format!("invalid queued runtime resource claim: {error}")))?;
+            // First, ahead of every capacity check: a launch that cannot reach
+            // its model is not a candidate at all, so it neither heads the lane
+            // nor marks it memory-blocked for the local work behind it.
+            if held_offline(&candidate) {
+                network_held.push(id);
+                continue;
+            }
             let candidate_process_units = if adds_resident_process(&candidate, &resident_servers) {
                 u64::from(candidate.resident_process_units)
             } else {
@@ -1185,10 +1254,27 @@ pub async fn lease_next_admission_within(
                 }
             }
         }
+        if let Some(hold) = host_offline.as_ref() {
+            // The wait is recorded before anything leases, keyed by episode, so
+            // a launch held through one outage keeps the start of its wait and
+            // a later outage restarts it.
+            for id in &network_held {
+                conn.execute("UPDATE runtime_admission_requests SET network_wait_episode_id=?2,network_wait_since=?3 WHERE request_id=?1 AND state='queued' AND network_wait_episode_id IS NOT ?2", params![id.clone(),hold.episode_id.clone(),now]).await?;
+            }
+        }
         let Some((id, urgent, adds_process)) = selected else {
-            return Ok(match head {
-                Some((id, shortfall)) => Outcome::Blocked(id, shortfall, in_flight_requests),
-                None => Outcome::Empty,
+            return Ok(match (head, network_held.first(), host_offline) {
+                (Some((id, shortfall)), _, _) => Outcome::Blocked(id, shortfall, in_flight_requests),
+                (None, Some(id), Some(hold)) => Outcome::Blocked(
+                    id.clone(),
+                    LaneShortfall::HostOffline {
+                        episode_id: hold.episode_id,
+                        since: hold.since,
+                        held: network_held.len() as u64,
+                    },
+                    in_flight_requests,
+                ),
+                _ => Outcome::Empty,
             });
         };
         conn.execute("UPDATE runtime_admission_requests SET state='leased',lease_owner=?2,lease_generation=lease_generation+1,lease_expires_at=?3,updated_at=?4 WHERE request_id=?1 AND state='queued'", params![id.clone(),owner,expires_at,now]).await?;
@@ -1677,6 +1763,7 @@ async fn prepared_ordinary_launch_round_trips_and_is_immutable() {
                 server_instance_key: None,
                 logical_stream_units: 1,
                 estimated_memory_bytes: Some(1024),
+                requires_network: false,
             },
             supports_warm_reuse: true,
             provider: Some("codex".into()),
@@ -1700,6 +1787,7 @@ async fn prepared_ordinary_launch_round_trips_and_is_immutable() {
             server_instance_key: None,
             logical_stream_units: 1,
             estimated_memory_bytes: Some(1024),
+            requires_network: false,
         },
         urgent: false,
         now: 1,
@@ -2068,6 +2156,7 @@ mod tests {
                 server_instance_key: server_key.map(str::to_string),
                 logical_stream_units: stream_units,
                 estimated_memory_bytes: None,
+                requires_network: false,
             },
             urgent,
             now,
@@ -2549,6 +2638,7 @@ mod tests {
             None,
             MemoryPriority::Interactive,
             None,
+            None,
         )
         .await
         .unwrap()
@@ -2581,6 +2671,7 @@ mod tests {
             None,
             MemoryPriority::YieldsTo(INTERACTIVE),
             None,
+            None,
         )
         .await
         .unwrap()
@@ -2598,6 +2689,7 @@ mod tests {
             None,
             Some(SpawnWindow { warming, window: 4 }),
             MemoryPriority::Interactive,
+            None,
             None,
         )
         .await
@@ -2785,6 +2877,7 @@ mod tests {
                         envelope(2_000, 1_000),
                         None,
                         MemoryPriority::Interactive,
+                        None,
                         None,
                     ))
                     .unwrap()
@@ -3057,6 +3150,153 @@ mod tests {
         ));
     }
 
+    fn hosted(id: &str, now: i64) -> NewAdmissionRequest {
+        let mut request = request(id, false, now);
+        request.resource_claim.requires_network = true;
+        request
+    }
+
+    fn outage() -> HostOfflineHold {
+        HostOfflineHold {
+            episode_id: "episode".into(),
+            since: 7,
+        }
+    }
+
+    async fn lease_offline(
+        db: &LocalDb,
+        capacity: RuntimeResourceCapacity,
+        hold: Option<&HostOfflineHold>,
+    ) -> LeaseDecision {
+        lease_next_admission_within(
+            db,
+            "w",
+            "process",
+            "runner",
+            10,
+            300,
+            capacity,
+            None,
+            None,
+            MemoryPriority::Interactive,
+            None,
+            hold,
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn network_wait(db: &LocalDb, id: &str) -> (Option<String>, Option<i64>) {
+        db.query_one(
+            "SELECT network_wait_episode_id,network_wait_since FROM runtime_admission_requests WHERE request_id=?1",
+            (id.to_string(),),
+            |row| Ok((row.opt_text(0)?, row.opt_i64(1)?)),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// cairn/8685: a held hosted launch is not a candidate. Local work behind
+    /// it leases, or reports its own shortfall as the head so warm eviction
+    /// still serves it; only a lane of nothing but held launches reports the
+    /// outage, and the wait is recorded on each held row before any lease.
+    #[tokio::test]
+    async fn an_offline_host_passes_over_hosted_launches_to_the_local_work_behind_them() {
+        let db = crate::storage::migrated_test_db("admission-host-offline.db").await;
+        enqueue_admission_request(&db, hosted("hosted", 1))
+            .await
+            .unwrap();
+        enqueue_admission_request(&db, request("local", false, 2))
+            .await
+            .unwrap();
+        let hold = outage();
+        let full = RuntimeResourceCapacity {
+            resident_process_units: 0,
+            logical_stream_units: u32::MAX,
+        };
+        assert_eq!(
+            lease_offline(&db, full, Some(&hold)).await,
+            LeaseDecision::Blocked {
+                head_request_id: "local".into(),
+                shortfall: LaneShortfall::Units {
+                    active: 0,
+                    ceiling: 0
+                },
+                in_flight_requests: 0,
+            },
+            "the eligible row's shortfall heads the lane, not the outage"
+        );
+        assert_eq!(
+            network_wait(&db, "hosted").await,
+            (Some("episode".into()), Some(10))
+        );
+        assert_eq!(network_wait(&db, "local").await, (None, None));
+        assert_eq!(
+            leased_id(lease_offline(&db, unbounded(), Some(&hold)).await),
+            "local"
+        );
+        assert_eq!(
+            lease_offline(&db, unbounded(), Some(&hold)).await,
+            LeaseDecision::Blocked {
+                head_request_id: "hosted".into(),
+                shortfall: LaneShortfall::HostOffline {
+                    episode_id: "episode".into(),
+                    since: 7,
+                    held: 1,
+                },
+                in_flight_requests: 1,
+            }
+        );
+        assert_eq!(state_of(&db, "hosted").await, "queued");
+        // Without an outage the same row leases as it always did.
+        assert_eq!(
+            leased_id(lease_offline(&db, unbounded(), None).await),
+            "hosted"
+        );
+    }
+
+    /// cairn/8685: held interactive sessions reserve no room, so a batch lane
+    /// is not starved of memory by launches that cannot start.
+    #[tokio::test]
+    async fn held_interactive_launches_leave_no_room_reserved_for_them() {
+        let db = crate::storage::migrated_test_db("admission-host-offline-room.db").await;
+        for (id, now) in [("first", 1), ("second", 2), ("third", 3)] {
+            let mut held = estimated(id, now, Some(450 * MIB));
+            held.resource_claim.requires_network = true;
+            enqueue_admission_request(&db, held).await.unwrap();
+        }
+        enqueue_admission_request(&db, batch_request("call", 6))
+            .await
+            .unwrap();
+        async fn lease(db: &LocalDb, hold: Option<HostOfflineHold>) -> LeaseDecision {
+            lease_next_admission_within(
+                db,
+                BATCH,
+                "process",
+                "runner",
+                10,
+                300,
+                unbounded(),
+                envelope(1_000 + 1_024 + 450, 1_000),
+                None,
+                MemoryPriority::YieldsTo(INTERACTIVE),
+                None,
+                hold.as_ref(),
+            )
+            .await
+            .unwrap()
+        }
+        assert!(
+            matches!(lease(&db, None).await, LeaseDecision::Blocked { .. }),
+            "online, the three sessions' 1350 MiB is kept for them"
+        );
+        assert_eq!(
+            leased_id(lease(&db, Some(outage())).await),
+            "call",
+            "offline, only the one-claim floor is kept"
+        );
+    }
+
     /// cairn/6023: the fresh-pipe floor holds a launch that would add a
     /// process, even into an empty lane on a host with a terabyte free, while
     /// work that adds none still leases. An admitting assessment (a named gap)
@@ -3094,6 +3334,7 @@ mod tests {
                 None,
                 MemoryPriority::Interactive,
                 floor.as_ref(),
+                None,
             )
             .await
             .unwrap()
@@ -3616,6 +3857,7 @@ async fn provider_records_include_prepared_calls_and_follow_lane_cursor() {
                     server_instance_key: None,
                     logical_stream_units: 1,
                     estimated_memory_bytes: None,
+                    requires_network: false,
                 },
                 urgent,
                 now: 10,

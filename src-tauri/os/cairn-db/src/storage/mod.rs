@@ -32,6 +32,7 @@ pub mod authority;
 pub mod content_store;
 pub mod events;
 pub mod history_pack;
+pub mod host_network;
 pub mod metrics;
 pub mod migration_files;
 pub mod pipe_floor;
@@ -107,14 +108,14 @@ pub use runtime_admission::{
     pending_launch_run_ids_conn, persist_prepared_ordinary_launch, provider_admission_records,
     reap_expired_admissions, renew_admission_leases, requeue_orphaned_admissions,
     transition_admission, withdraw_queued_call_admission, withdraw_queued_ordinary_admission,
-    AdmissionRequest, AdmissionStatus, HostMemoryEnvelope, LaneBudget, LaneOccupancy,
-    LaneShortfall, LaunchOrigin, LeaseDecision, LeaseRenewal, MemoryPriority, NewAdmissionRequest,
-    PreparedOrdinaryLaunch, PreparedRuntimeCall, PreparedRuntimeCapability, PreparedRuntimeClass,
-    PreparedRuntimeHostKind, PreparedRuntimeHostRequirement, PreparedSessionStart,
-    PreparedUserIdentity, ProviderAdmissionOwner, ProviderAdmissionRecord, QueuedOrdinaryLaunch,
-    RuntimeAdmissionReason, RuntimeAdmissionState, RuntimeHostIdentity, RuntimeResourceCapacity,
-    RuntimeResourceClaim, SpawnWindow, UnsettledCallAdmission, WithdrawnAdmission,
-    CALL_ADMISSION_WORKSPACE, DEFAULT_URGENT_BURST,
+    AdmissionRequest, AdmissionStatus, HostMemoryEnvelope, HostOfflineHold, LaneBudget,
+    LaneOccupancy, LaneShortfall, LaunchOrigin, LeaseDecision, LeaseRenewal, MemoryPriority,
+    NewAdmissionRequest, PreparedOrdinaryLaunch, PreparedRuntimeCall, PreparedRuntimeCapability,
+    PreparedRuntimeClass, PreparedRuntimeHostKind, PreparedRuntimeHostRequirement,
+    PreparedSessionStart, PreparedUserIdentity, ProviderAdmissionOwner, ProviderAdmissionRecord,
+    QueuedOrdinaryLaunch, RuntimeAdmissionReason, RuntimeAdmissionState, RuntimeHostIdentity,
+    RuntimeResourceCapacity, RuntimeResourceClaim, SpawnWindow, UnsettledCallAdmission,
+    WithdrawnAdmission, CALL_ADMISSION_WORKSPACE, DEFAULT_URGENT_BURST,
 };
 pub use search_index::{
     backfill as search_backfill, epoch_seconds, source_key, ArtifactAddress, FutureTimestamp,

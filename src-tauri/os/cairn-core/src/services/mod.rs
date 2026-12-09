@@ -21,6 +21,7 @@ mod clock;
 mod emitter;
 mod fs;
 mod git;
+pub mod host_network;
 mod http;
 mod process;
 mod pty;
