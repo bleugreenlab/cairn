@@ -1,6 +1,7 @@
 //! Request-store claims own raw operator executions and their unacknowledged
 //! results. A link disappearing is not evidence that an accepted command died.
 use super::*;
+use crate::operator_requests::fenced_command::{GrantMarker, GrantRecord};
 use crate::storage::RowExt;
 use cairn_common::requests::RequestKind;
 use cairn_db::storage::requests as store;
@@ -10,7 +11,22 @@ pub(super) struct OperatorAdoptions {
     acts: HashMap<String, OperatorClaim>,
     changed: Arc<tokio::sync::Notify>,
     lost_before_reload: HashMap<String, String>,
+    /// Each submitted operator cell's grant-record policy, by cell identity,
+    /// while the submission is in flight. Every `fenced_command` cell has one;
+    /// placement refuses to send one that does not.
+    grant_records: HashMap<RequestIdentity, GrantRecord>,
+    /// Holds each grant-record write until released, so a test can park it.
+    #[cfg(test)]
+    grant_mark_gate: Option<Arc<tokio::sync::Semaphore>>,
 }
+
+/// How long the write that records an operator act's grant may hold the
+/// machine's claim before the grant is abandoned (nothing is sent).
+const GRANT_MARK_BUDGET: Duration = Duration::from_secs(5);
+/// While the runner stops, how long it waits on that write, or on taking the
+/// record back, before leaving it: a stray record only makes the attempt read
+/// as possibly started, which is never carried.
+const STOPPING_MARK_FENCE: Duration = Duration::from_secs(1);
 
 struct OperatorClaim {
     executor_id: String,
@@ -72,6 +88,108 @@ impl OperatorAdoptions {
 }
 
 impl Fleet {
+    pub(crate) fn note_operator_grant_record(&self, key: &RequestIdentity, record: GrantRecord) {
+        self.operator_adoptions
+            .lock()
+            .unwrap()
+            .grant_records
+            .insert(key.clone(), record);
+    }
+
+    pub(crate) fn forget_operator_grant_record(&self, key: &RequestIdentity) {
+        self.operator_adoptions
+            .lock()
+            .unwrap()
+            .grant_records
+            .remove(key);
+    }
+
+    pub(super) fn operator_grant_record(&self, key: &RequestIdentity) -> Option<GrantRecord> {
+        self.operator_adoptions
+            .lock()
+            .unwrap()
+            .grant_records
+            .get(key)
+            .cloned()
+    }
+
+    #[cfg(test)]
+    pub(super) fn grant_mark_gate(&self) -> Option<Arc<tokio::sync::Semaphore>> {
+        self.operator_adoptions
+            .lock()
+            .unwrap()
+            .grant_mark_gate
+            .clone()
+    }
+
+    #[cfg(not(test))]
+    pub(super) fn grant_mark_gate(&self) -> Option<Arc<tokio::sync::Semaphore>> {
+        None
+    }
+
+    /// Park every later grant-record write until the returned semaphore is
+    /// given a permit.
+    #[cfg(test)]
+    pub(crate) fn hold_grant_marks_for_test(&self) -> Arc<tokio::sync::Semaphore> {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        self.operator_adoptions.lock().unwrap().grant_mark_gate = Some(gate.clone());
+        gate
+    }
+
+    /// How long the grant record write may hold the machine's claim.
+    pub(super) fn grant_mark_budget(&self) -> Duration {
+        GRANT_MARK_BUDGET
+    }
+
+    /// Wait for a grant record write the placement abandoned, then take the
+    /// record back. Each wait is bounded, by the grant budget while the runner
+    /// runs and by the stopping fence from the moment it stops, so a wedged
+    /// database never strands the submission's runner context and consumer
+    /// slot, nor stalls shutdown; what is left behind is a stray record, the
+    /// conservative side (read as possibly started, never carried).
+    pub(super) async fn take_back_operator_grant<F>(
+        &self,
+        db: &crate::storage::LocalDb,
+        marker: &GrantMarker,
+        marked_at: i64,
+        unfinished_write: Option<F>,
+    ) where
+        F: std::future::Future + Unpin,
+    {
+        if let Some(write) = unfinished_write {
+            let _ = self.bounded_cleanup(write).await;
+        }
+        let clear =
+            store::clear_attempt_granted(db, &marker.attempt_id, &marker.claim_id, marked_at);
+        let cleared = self.bounded_cleanup(clear).await.unwrap_or_else(|| {
+            Err(crate::storage::DbError::internal(
+                "the write did not finish within its bound",
+            ))
+        });
+        if let Err(error) = cleared {
+            log::warn!(
+                "request attempt {}'s grant record could not be taken back ({error}); it reads as possibly started and will not be carried",
+                marker.attempt_id
+            );
+        }
+    }
+
+    /// Await `work` for at most [`GRANT_MARK_BUDGET`] while the runner runs;
+    /// once it stops, whether before or during the wait, for at most
+    /// [`STOPPING_MARK_FENCE`] more. `None` means it was left unfinished.
+    async fn bounded_cleanup<F: std::future::Future>(&self, work: F) -> Option<F::Output> {
+        tokio::pin!(work);
+        if self.runner_stop.at().is_none() {
+            tokio::select! {
+                biased;
+                output = &mut work => return Some(output),
+                _ = self.runner_stop.stopped() => {}
+                () = tokio::time::sleep(GRANT_MARK_BUDGET) => return None,
+            }
+        }
+        tokio::time::timeout(STOPPING_MARK_FENCE, work).await.ok()
+    }
+
     pub(super) fn owns_operator_act(&self, key: &RequestIdentity) -> bool {
         self.operator_adoptions
             .lock()
@@ -451,14 +569,20 @@ pub(super) async fn preload(
     loop {
         let loaded = async {
             let attempts = store::unresolved_claims(db, RequestKind::FencedCommand).await?;
+            let mut granted = HashSet::new();
+            for attempt in &attempts {
+                if store::attempt_granted(db, &attempt.acceptance.attempt_id).await? {
+                    granted.insert(attempt.acceptance.attempt_id.clone());
+                }
+            }
             let revoked = db.query_all(
                 "SELECT enrolled_endpoint_id FROM executor_enrollments WHERE device_kind='executor' AND revoked_at IS NOT NULL",
                 (), |row| row.text(0),
             ).await?;
-            Ok::<_, crate::storage::DbError>((attempts, revoked))
+            Ok::<_, crate::storage::DbError>((attempts, granted, revoked))
         }.await;
         match loaded {
-            Ok((attempts, revoked)) => {
+            Ok((attempts, granted, revoked)) => {
                 let mut state = state.lock().unwrap();
                 for executor in revoked {
                     state.lost_before_reload.insert(executor, "this executor's enrollment was durably revoked; it can no longer report the command".into());
@@ -473,6 +597,11 @@ pub(super) async fn preload(
                         .as_ref()
                         .is_some_and(|d| d.lands.is_some())
                     {
+                        continue;
+                    }
+                    // No machine holds an attempt never sent: there is no
+                    // account to wait for, only a carry to evaluate.
+                    if !granted.contains(&attempt.acceptance.attempt_id) {
                         continue;
                     }
                     state.register(
@@ -665,6 +794,32 @@ mod tests {
         assert!(!fleet.owns_operator_act(&first));
         assert!(!fleet.owns_operator_act(&second));
         assert!(fleet.waiting_request_ids("executor", 1).is_empty());
+    }
+
+    /// A grant-record cleanup never waits on a wedged write past its bound:
+    /// the grant budget while the runner runs, and the stopping fence from
+    /// the moment it stops, even when the wait was already under way.
+    #[tokio::test(start_paused = true)]
+    async fn a_cleanup_wait_is_bounded_running_and_from_the_moment_the_runner_stops() {
+        let fleet = Fleet::default();
+        let started = tokio::time::Instant::now();
+        assert_eq!(
+            fleet.bounded_cleanup(std::future::pending::<()>()).await,
+            None
+        );
+        assert_eq!(started.elapsed(), GRANT_MARK_BUDGET);
+
+        let wait = fleet.bounded_cleanup(std::future::pending::<()>());
+        tokio::pin!(wait);
+        assert!(futures_util::poll!(wait.as_mut()).is_pending());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(futures_util::poll!(wait.as_mut()).is_pending());
+        fleet.runner_stop.begin(unix_time_ms());
+        let stopped = tokio::time::Instant::now();
+        assert_eq!(wait.await, None);
+        assert!(stopped.elapsed() <= STOPPING_MARK_FENCE);
+        // A wait that finishes is still answered after the stop.
+        assert_eq!(fleet.bounded_cleanup(async { 7 }).await, Some(7));
     }
 
     #[test]

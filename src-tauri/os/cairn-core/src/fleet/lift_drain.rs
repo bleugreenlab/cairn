@@ -200,6 +200,23 @@ impl LiftDrainConsumer {
     ) -> Result<(), String> {
         super::management::mutate_fleet(orch, |_| Ok(()))?;
         let config = cairn_config::settings::read_fleet_strict(&orch.config_dir)?;
+        // No receipt proves no drain was cleared. An acceptance a runner
+        // restart interrupted there is carried, or re-asked, on the drain
+        // standing now rather than failed (tenet 1512).
+        let attempt_id = &context.acceptance().attempt_id;
+        if !config.drains.lift_receipts().contains_key(attempt_id) {
+            if let Some(attempt) = store::get_attempt(&orch.db.local, attempt_id)
+                .await
+                .map_err(|error| error.to_string())?
+            {
+                if operator_requests::carry::evaluate_gated(orch, &attempt)
+                    .await
+                    .is_ok()
+                {
+                    return Ok(());
+                }
+            }
+        }
         let report = evidence(&config, context)?;
         let failed = report.outcome != RequestAttemptOutcome::Done;
         let acceptance = context.acceptance().clone();

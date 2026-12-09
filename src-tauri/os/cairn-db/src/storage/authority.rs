@@ -521,14 +521,37 @@ pub const REQUEST_ACCEPTANCE_REASON: &str = "operator_request_acceptance";
 /// parent acceptance's verified report (`RequestAcceptance::chained_from`).
 pub const CHAINED_ACCEPTANCE_REASON: &str = "operator_request_chained_acceptance";
 
-/// The reason an acceptance's journal event records: chained or operator.
+/// The journal reason of an acceptance the runner carried across its restart
+/// (`RequestAcceptance::carried_from`).
+pub const CARRIED_ACCEPTANCE_REASON: &str = "operator_request_carried_acceptance";
+
+/// The reason an acceptance's journal event records: chained, carried or
+/// operator.
 pub(super) fn acceptance_reason(
     acceptance: &cairn_common::requests::RequestAcceptance,
 ) -> &'static str {
     if acceptance.chained_from.is_some() {
         CHAINED_ACCEPTANCE_REASON
+    } else if acceptance.carried_from.is_some() {
+        CARRIED_ACCEPTANCE_REASON
     } else {
         REQUEST_ACCEPTANCE_REASON
+    }
+}
+
+/// The principal an acceptance's journal event records: always the operator,
+/// and for a carried acceptance the runner as the instrument that asserted it.
+pub(super) fn acceptance_principal(
+    acceptance: &cairn_common::requests::RequestAcceptance,
+) -> AuthorityPrincipal {
+    AuthorityPrincipal {
+        actor: Some(acceptance.operator.clone()),
+        instrument: acceptance.carried_from.as_ref().map(|_| {
+            cairn_common::authorization::AuthorityInstrument::RunnerCarry {
+                install_id: acceptance.install_id.clone(),
+            }
+        }),
+        ..Default::default()
     }
 }
 
@@ -539,6 +562,11 @@ pub(super) async fn append_request_acceptance_conn(
     use cairn_common::authorization::{AuthorityAction, AuthorityPlace};
     let summary = if acceptance.chained_from.is_some() {
         format!("chain a {} operator request", acceptance.kind.as_str())
+    } else if acceptance.carried_from.is_some() {
+        format!(
+            "carry a {} operator request's acceptance across a runner restart",
+            acceptance.kind.as_str()
+        )
     } else {
         format!("accept {} operator request", acceptance.kind.as_str())
     };
@@ -553,10 +581,7 @@ pub(super) async fn append_request_acceptance_conn(
         summary,
         outcome: "request_accepted".into(),
         reason: acceptance_reason(acceptance).into(),
-        principal: AuthorityPrincipal {
-            actor: Some(acceptance.operator.clone()),
-            ..Default::default()
-        },
+        principal: acceptance_principal(acceptance),
         audience: AuthorityAudience::workspace(&acceptance.workspace_id),
         run_id: None,
         request_uri: Some(format!("cairn://requests/{}", acceptance.request_ids[0])),

@@ -1158,6 +1158,11 @@ pub enum AuthorityInstrument {
         /// The canonical URI of the thread whose rows were written.
         owner: String,
     },
+    /// The runner of this install, carrying the actor's earlier acceptance of
+    /// an operator request across its own restart
+    /// (`RequestAcceptance::carried_from`). The runner asserted the carry;
+    /// the actor stays the principal of the act it accepted.
+    RunnerCarry { install_id: String },
 }
 
 /// The context a grant is bound to. Contextual binding is separate from the

@@ -3356,6 +3356,15 @@ mod raw_act_recovery {
         dispatch_accepted(&orch, &accepted.attempts[0].authorization_event_id)
             .await
             .unwrap();
+        // The test consumer stands in for the fleet, which records the grant
+        // immediately before sending it.
+        let claim = get(&orch, &card.id).await.unwrap().unwrap().attempts[0]
+            .claim_id
+            .clone()
+            .unwrap();
+        store::mark_attempt_granted(&orch.db.local, &attempt, &claim, 1)
+            .await
+            .unwrap();
         let _executor = orch.fleet.attach_reported_machine_for_test(
             "exec-1",
             &[(&format!("fenced_command:{attempt}"), &attempt)],
@@ -3634,6 +3643,450 @@ mod raw_act_recovery {
             orch.fleet.operator_act_state(&attempt).unwrap()["state"],
             "awaiting_executor_account"
         );
+    }
+}
+
+/// An accepted request a runner restart interrupted before any machine was
+/// sent its act keeps its acceptance (tenet 1512): `carry` re-measures it in
+/// the new boot and carries it, reopens it saying why, or waits for its
+/// machine. A test consumer stands in for the fleet and its facts.
+mod restart_carry {
+    use super::fenced_command_acceptance::{accept_as, act, device_owner, filed_with};
+    use super::*;
+    use cairn_common::requests::{ExecutorFloorWitness, FencedCommandAcceptance};
+
+    /// Accepted with the Mac password, then claimed by dispatch while its
+    /// machine had not yet taken it: acting, with nothing sent.
+    async fn interrupted() -> (Orchestrator, OperatorRequest, RequestAttempt) {
+        let orch = fixture().await;
+        let (card, _) = filed_with(&orch, act()).await;
+        let accepted = accept_as(
+            &orch,
+            &card,
+            device_owner(chrono::Utc::now().timestamp_millis()),
+        )
+        .await
+        .unwrap();
+        dispatch_accepted(&orch, &accepted.attempts[0].authorization_event_id)
+            .await
+            .unwrap();
+        let request = get(&orch, &card.id).await.unwrap().unwrap();
+        assert_eq!(request.state, RequestState::Acting);
+        (orch, card, request.attempts[0].clone())
+    }
+
+    /// A new runner over the same database, booted in a later second than
+    /// everything written above, with a fresh consumer of `kind`.
+    async fn restart(orch: Orchestrator, kind: RequestKind) -> (Orchestrator, Arc<TestConsumer>) {
+        let db = orch.db.clone();
+        let config = orch.config_dir.clone();
+        drop(orch);
+        let written = chrono::Utc::now().timestamp();
+        while chrono::Utc::now().timestamp() <= written {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let restarted = OrchestratorBuilder::new(
+            db,
+            Arc::new(TestServicesBuilder::new().build()),
+            config,
+            crate::resource_support::testing::port(),
+        )
+        .boot_at(chrono::Utc::now().timestamp())
+        .build();
+        let consumer = register(&restarted, kind);
+        (restarted, consumer)
+    }
+
+    /// The executor as it measures after its own restart: a new boot and
+    /// build, the floor re-measured, and `scratch` as the node's head.
+    fn remeasured(consumer: &TestConsumer, scratch: Option<&str>) {
+        *consumer.facts.lock().unwrap() = ActorFacts {
+            document: json!({"source":"test-only physical evidence"}),
+            running_version: None,
+            main_commit: None,
+            candidate_commit: None,
+            base_commit: None,
+            policy_project_id: None,
+            drain: None,
+            fenced_command: Some(FencedCommandAcceptance {
+                act: act(),
+                witness: ExecutorFloorWitness {
+                    connection_generation: 1,
+                    executor_build_id: "build-10".into(),
+                    boot_generation: "boot-2".into(),
+                    floor_fingerprint: "e".repeat(64),
+                    floor_measured_at_unix_ms: 2,
+                },
+                scratch_head: scratch.map(str::to_string),
+            }),
+        };
+    }
+
+    fn machine_back(
+        orch: &Orchestrator,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<cairn_common::executor_protocol::ExecutorMessage>
+    {
+        let executor = orch.fleet.attach_reported_machine_for_test("exec-1", &[]);
+        orch.fleet.advertise_containment_for_test("exec-1");
+        executor
+    }
+
+    fn carried_child<'a>(request: &'a OperatorRequest, parent: &str) -> &'a RequestAttempt {
+        request
+            .attempts
+            .iter()
+            .find(|attempt| {
+                attempt
+                    .acceptance
+                    .carried_from
+                    .as_ref()
+                    .is_some_and(|from| from.parent_attempt_id == parent)
+            })
+            .expect("the parent was carried")
+    }
+
+    fn attempt<'a>(request: &'a OperatorRequest, id: &str) -> &'a RequestAttempt {
+        request.attempts.iter().find(|a| a.id == id).unwrap()
+    }
+
+    async fn carries(orch: &Orchestrator) -> i64 {
+        orch.db
+            .local
+            .query_opt("SELECT COUNT(*) FROM request_attempt_carries", (), |row| {
+                row.i64(0)
+            })
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_unsent_acceptance_waits_for_its_machine_then_runs_with_no_second_acceptance() {
+        let (orch, card, parent) = interrupted().await;
+        let (orch, consumer) = restart(orch, RequestKind::FencedCommand).await;
+        remeasured(&consumer, None);
+
+        // Nothing measured in this boot yet: the request waits, and says so.
+        carry::sweep(&orch).await.unwrap();
+        let waiting = get(&orch, &card.id).await.unwrap().unwrap();
+        assert_eq!(waiting.attempts.len(), 1);
+        assert_eq!(waiting.state, RequestState::Acting);
+        let reason = waiting.unavailable_reason.unwrap();
+        assert!(reason.contains("accepted; waiting for"), "{reason}");
+
+        let _executor = machine_back(&orch);
+        carry::sweep(&orch).await.unwrap();
+        let carried = get(&orch, &card.id).await.unwrap().unwrap();
+        assert_eq!(carried.state, RequestState::Accepted);
+        assert!(carried.unavailable_reason.is_none());
+        let old = attempt(&carried, &parent.id);
+        let new = carried_child(&carried, &parent.id);
+        assert_eq!(old.state, RequestState::Failed);
+        assert_eq!(old.outcome, Some(RequestAttemptOutcome::Cancelled));
+        assert_eq!(old.report.as_ref().unwrap()["carriedTo"], json!(new.id));
+        // The superseded attempt is bookkeeping, never the request's outcome.
+        assert!(!store::outcome_reached(&carried, &[]));
+        let from = new.acceptance.carried_from.as_ref().unwrap();
+        assert_eq!(
+            from.root_authorization_event_id,
+            parent.authorization_event_id
+        );
+        assert_eq!(from.parent_binding_digest, parent.acceptance.binding.digest);
+        // Attribution, not new evidence: the operator's one verification, at
+        // the root's moment.
+        assert_eq!(new.acceptance.appearance, parent.acceptance.appearance);
+        assert_eq!(new.acceptance.accepted_at, parent.acceptance.accepted_at);
+        let rebound: Vec<_> = new.acceptance.rebound.iter().map(|c| c.field).collect();
+        assert!(
+            rebound.contains(&materiality::FactField::BootGeneration),
+            "{rebound:?}"
+        );
+        assert!(
+            rebound.contains(&materiality::FactField::ExecutorBuild),
+            "{rebound:?}"
+        );
+        let (reason, principal): (String, String) = orch
+            .db
+            .local
+            .query_opt(
+                "SELECT reason,principal_json FROM authorization_events WHERE id=?1",
+                (new.authorization_event_id.clone(),),
+                |row| Ok((row.text(0)?, row.text(1)?)),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reason, "operator_request_carried_acceptance");
+        assert!(principal.contains("runner_carry"), "{principal}");
+
+        // The root's journal row is re-verified, not only the acceptance it
+        // froze: a root whose recorded principal was altered refuses the claim.
+        let principal_json: String = orch
+            .db
+            .local
+            .query_opt(
+                "SELECT principal_json FROM authorization_events WHERE id=?1",
+                (parent.authorization_event_id.clone(),),
+                |row| row.text(0),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let tamper = |principal: &str| {
+            format!(
+                "DROP TRIGGER IF EXISTS authorization_events_no_update; UPDATE authorization_events SET principal_json='{}' WHERE id='{}';",
+                principal.replace('\'', "''"),
+                parent.authorization_event_id
+            )
+        };
+        orch.db
+            .local
+            .execute_batch(&tamper(
+                r#"{"node_uri":null,"run_id":null,"agent_id":"someone-else"}"#,
+            ))
+            .await
+            .unwrap();
+        let refused = dispatch_accepted(&orch, &new.authorization_event_id)
+            .await
+            .unwrap_err();
+        assert!(refused.contains("root"), "{refused}");
+        orch.db
+            .local
+            .execute_batch(&tamper(&principal_json))
+            .await
+            .unwrap();
+
+        // Dispatched like any accepted attempt: the claim re-verifies the root.
+        dispatch_accepted(&orch, &new.authorization_event_id)
+            .await
+            .unwrap();
+        assert_eq!(consumer.contexts.lock().unwrap().len(), 1);
+        assert_eq!(
+            get(&orch, &card.id).await.unwrap().unwrap().state,
+            RequestState::Acting
+        );
+        assert_eq!(carries(&orch).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_floor_that_no_longer_holds_or_a_moved_scratch_reopens_and_nothing_runs() {
+        for scratch_moved in [false, true] {
+            let (orch, card, parent) = interrupted().await;
+            let (orch, consumer) = restart(orch, RequestKind::FencedCommand).await;
+            if scratch_moved {
+                remeasured(&consumer, Some("written-while-down"));
+            } else {
+                *consumer.facts_error.lock().unwrap() = Some(
+                    "fenced_command is unavailable on studio (macos): its operator-credential floor is ambient".into(),
+                );
+            }
+            let _executor = machine_back(&orch);
+            carry::sweep(&orch).await.unwrap();
+            let reopened = get(&orch, &card.id).await.unwrap().unwrap();
+            assert_eq!(reopened.state, RequestState::Open);
+            assert_eq!(reopened.attempts.len(), 1);
+            let old = attempt(&reopened, &parent.id);
+            assert_eq!(old.outcome, Some(RequestAttemptOutcome::Failed));
+            let error = old.report.as_ref().unwrap()["error"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let expected = if scratch_moved { "$TMPDIR" } else { "floor" };
+            assert!(
+                error.contains(expected) && error.contains("nothing ran"),
+                "{error}"
+            );
+            assert!(consumer.contexts.lock().unwrap().is_empty());
+            assert_eq!(carries(&orch).await, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sent_act_is_never_carried_and_a_mark_taken_back_is() {
+        let (orch, card, parent) = interrupted().await;
+        let claim = parent.claim_id.clone().unwrap();
+        store::mark_attempt_granted(&orch.db.local, &parent.id, &claim, 7)
+            .await
+            .unwrap();
+        // A second mark under the same claim is refused: one grant per attempt.
+        assert!(
+            store::mark_attempt_granted(&orch.db.local, &parent.id, &claim, 8)
+                .await
+                .is_err()
+        );
+        let (orch, consumer) = restart(orch, RequestKind::FencedCommand).await;
+        remeasured(&consumer, None);
+        let _executor = machine_back(&orch);
+        carry::sweep(&orch).await.unwrap();
+        let request = get(&orch, &card.id).await.unwrap().unwrap();
+        assert_eq!(request.state, RequestState::Acting);
+        assert_eq!(request.attempts.len(), 1);
+        assert!(request.unavailable_reason.is_none());
+        let refused = carry::evaluate(&orch, &request.attempts[0])
+            .await
+            .unwrap_err();
+        assert!(refused.contains("never carried"), "{refused}");
+
+        // Only the mark written at that moment, under that claim, comes back.
+        store::clear_attempt_granted(&orch.db.local, &parent.id, &claim, 8)
+            .await
+            .unwrap();
+        assert!(store::attempt_granted(&orch.db.local, &parent.id)
+            .await
+            .unwrap());
+        store::clear_attempt_granted(&orch.db.local, &parent.id, &claim, 7)
+            .await
+            .unwrap();
+        carry::sweep(&orch).await.unwrap();
+        let carried = get(&orch, &card.id).await.unwrap().unwrap();
+        carried_child(&carried, &parent.id);
+    }
+
+    #[tokio::test]
+    async fn every_restart_carries_once_per_parent_from_the_same_root() {
+        let (orch, card, parent) = interrupted().await;
+        // The machine stays away across the first restart.
+        let (orch, consumer) = restart(orch, RequestKind::FencedCommand).await;
+        remeasured(&consumer, None);
+        carry::sweep(&orch).await.unwrap();
+        assert_eq!(carries(&orch).await, 0);
+
+        let (orch, consumer) = restart(orch, RequestKind::FencedCommand).await;
+        remeasured(&consumer, None);
+        let _executor = machine_back(&orch);
+        carry::sweep(&orch).await.unwrap();
+        let first =
+            carried_child(&get(&orch, &card.id).await.unwrap().unwrap(), &parent.id).clone();
+        // Within one boot a carried attempt is never carried again: not while
+        // it waits for dispatch, nor once dispatch has claimed it unsent.
+        carry::sweep(&orch).await.unwrap();
+        assert_eq!(carries(&orch).await, 1);
+        dispatch_accepted(&orch, &first.authorization_event_id)
+            .await
+            .unwrap();
+        carry::sweep(&orch).await.unwrap();
+        assert_eq!(carries(&orch).await, 1);
+        let claimed = store::get_attempt(&orch.db.local, &first.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.state, RequestState::Acting);
+        assert!(carry::evaluate(&orch, &claimed).await.is_err());
+        drop(_executor);
+
+        // Restarted again before the carried attempt was dispatched.
+        let (orch, consumer) = restart(orch, RequestKind::FencedCommand).await;
+        remeasured(&consumer, None);
+        let _executor = machine_back(&orch);
+        carry::sweep(&orch).await.unwrap();
+        let request = get(&orch, &card.id).await.unwrap().unwrap();
+        let second = carried_child(&request, &first.id);
+        let from = second.acceptance.carried_from.as_ref().unwrap();
+        assert_eq!(
+            from.root_authorization_event_id,
+            parent.authorization_event_id
+        );
+        assert_eq!(
+            from.parent_authorization_event_id,
+            first.authorization_event_id
+        );
+        assert_eq!(carries(&orch).await, 2);
+
+        // A parent already carried cannot be carried again.
+        let mut again = second.acceptance.clone();
+        again.attempt_id = uuid::Uuid::new_v4().to_string();
+        assert!(store::carry_attempt(&orch.db.local, None, &again, now())
+            .await
+            .is_err());
+        dispatch_accepted(&orch, &second.authorization_event_id)
+            .await
+            .unwrap();
+        assert_eq!(consumer.contexts.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn its_filer_may_withdraw_it_while_it_waits_and_nothing_runs() {
+        let (orch, card, parent) = interrupted().await;
+        let (orch, consumer) = restart(orch, RequestKind::FencedCommand).await;
+        remeasured(&consumer, None);
+        let withdrawn = withdraw(&orch, &callback("run"), &card.id).await.unwrap();
+        assert_eq!(withdrawn.state, RequestState::Withdrawn);
+        let old = attempt(&withdrawn, &parent.id);
+        assert_eq!(old.outcome, Some(RequestAttemptOutcome::Failed));
+        let error = old.report.as_ref().unwrap()["error"].as_str().unwrap();
+        assert!(error.contains("withdrawn by its filer"), "{error}");
+        let _executor = machine_back(&orch);
+        carry::sweep(&orch).await.unwrap();
+        assert!(consumer.contexts.lock().unwrap().is_empty());
+        assert_eq!(carries(&orch).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_stopping_runner_neither_dispatches_nor_ends_an_acceptance() {
+        let orch = fixture().await;
+        let (card, consumer) = filed_with(&orch, act()).await;
+        let accepted = accept_as(
+            &orch,
+            &card,
+            device_owner(chrono::Utc::now().timestamp_millis()),
+        )
+        .await
+        .unwrap();
+        orch.fleet.begin_runner_shutdown();
+        assert!(
+            dispatch_accepted(&orch, &accepted.attempts[0].authorization_event_id)
+                .await
+                .is_err()
+        );
+        let request = get(&orch, &card.id).await.unwrap().unwrap();
+        assert_eq!(request.state, RequestState::Accepted);
+        assert!(request.attempts[0].outcome.is_none());
+        assert!(consumer.contexts.lock().unwrap().is_empty());
+    }
+
+    /// A lift-drain claim with no effect is carried on the drain standing
+    /// now when nothing the operator reads moved, and a signed acceptance is
+    /// never re-bound: the restart moved the machine revision it covered.
+    #[tokio::test]
+    async fn a_desktop_acceptance_is_carried_and_a_signed_one_is_asked_again() {
+        for signed in [false, true] {
+            let orch = fixture().await;
+            register(&orch, RequestKind::LiftDrain);
+            let card = file_machine_lift(&orch).await;
+            let who = if signed { phone_operator() } else { operator() };
+            let AcceptOutcome::Accepted { request } = accept_shown(&orch, &card, who).await else {
+                panic!("the shown card is accepted");
+            };
+            let parent = request.attempts[0].clone();
+            let (orch, consumer) = restart(orch, RequestKind::LiftDrain).await;
+            consumer
+                .facts
+                .lock()
+                .unwrap()
+                .drain
+                .as_mut()
+                .unwrap()
+                .machine_revision = 10;
+            let outcome = carry::evaluate_gated(&orch, &parent).await.unwrap();
+            let after = get(&orch, &card.id).await.unwrap().unwrap();
+            if signed {
+                let carry::Carry::Reopened(why) = outcome else {
+                    panic!("a signed acceptance is asked again: {outcome:?}");
+                };
+                assert!(why.contains("signed"), "{why}");
+                assert_eq!(after.state, RequestState::Open);
+            } else {
+                let child = carried_child(&after, &parent.id);
+                assert_eq!(
+                    child.acceptance.drain.as_ref().unwrap().machine_revision,
+                    10
+                );
+                dispatch_accepted(&orch, &child.authorization_event_id)
+                    .await
+                    .unwrap();
+                assert_eq!(consumer.contexts.lock().unwrap().len(), 1);
+            }
+        }
     }
 }
 

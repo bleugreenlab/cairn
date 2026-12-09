@@ -166,6 +166,18 @@ pub(crate) fn spawn(orch: Orchestrator) {
             };
             let now = Instant::now();
             let mut run = Vec::new();
+            // A machine attaching or being re-measured, and startup, are
+            // when an acceptance a restart interrupted can be carried.
+            if matches!(input, Some(FactsInput::Executor(_) | FactsInput::Sweep)) {
+                let orch = orch.clone();
+                cairn_common::task::spawn(async move {
+                    orch.fleet.await_restart_adoptions_loaded().await;
+                    if let Err(error) = super::carry::sweep(&orch).await {
+                        let error = super::scrub_text(error);
+                        tracing::warn!(%error, "operator request carry sweep failed");
+                    }
+                });
+            }
             if let Some(input) = input {
                 for id in concerned(&orch, &input).await {
                     if coalescer.signal(&id, now) {

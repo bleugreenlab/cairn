@@ -188,6 +188,7 @@ const EXPORT_EXCLUDED: &[(&str, &str)] = &[
     ("request_outbox", "install-local operator authorization/runtime evidence; must not export or delete with project"),
     ("request_report_receipts", "install-local operator authorization/runtime evidence; must not export or delete with project"),
     ("request_chains", "install-local operator authorization/runtime evidence; must not export or delete with project"),
+    ("request_attempt_carries", "install-local operator authorization/runtime evidence; must not export or delete with project"),
     (
         "ci_logs_cache",
         "its run_id is a GitHub Actions run id, not a Cairn run; a refetchable cache of CI logs",

@@ -7351,6 +7351,22 @@ impl Fleet {
         receiver
     }
 
+    /// Advertise a containment measurement on `id`'s current connection, as
+    /// an executor does once it has measured in this boot.
+    pub(crate) fn advertise_containment_for_test(&self, id: &str) {
+        let mut connections = self.lock_connections();
+        let connection = connections.get_mut(id).expect("the executor is attached");
+        Arc::make_mut(&mut connection.advertisement)
+            .capabilities
+            .containment = Some(cairn_common::executor_protocol::ContainmentObservations {
+            executor_build_id: "build-10".into(),
+            boot_generation: "boot-2".into(),
+            platform: None,
+            current_fingerprints: Vec::new(),
+            observations: Vec::new(),
+        });
+    }
+
     pub(crate) fn attach_reported_machine_for_test(
         &self,
         id: &str,
@@ -13318,6 +13334,195 @@ async fn scratch_submission_with_stop(
             )
             .await
     })
+}
+
+/// A `fenced_command` cell, as the fleet's operator-act path names one,
+/// with `record` as its grant-record policy (`None`: none registered), on a
+/// fake colocated machine; returns once the machine has claimed its offer.
+async fn claimed_operator_cell(
+    orch: &Arc<Orchestrator>,
+    record: Option<crate::operator_requests::fenced_command::GrantRecord>,
+) -> (
+    tokio::task::JoinHandle<ExecutedRequest>,
+    mpsc::UnboundedReceiver<ExecutorMessage>,
+) {
+    let (sender, mut machine) = mpsc::unbounded_channel();
+    let generation = orch.fleet.attach_announced_executor(sender);
+    let mut request = provenance_request();
+    request.request_id = "fenced_command:attempt".into();
+    request.repository = RepositoryLocator::ScratchOnly {
+        owner_id: request.project_id.clone(),
+    };
+    request.pinned_executor_id = Some(COLOCATED_EXECUTOR_ID.into());
+    request.wait_horizon_unix_ms = unix_time_ms() + 60_000;
+    if let Some(record) = record {
+        orch.fleet.note_operator_grant_record(
+            &(request.request_id.clone(), request.attempt_id.clone()),
+            record,
+        );
+    }
+    let batch = ProcessBatch {
+        preview: None,
+        files: Vec::new(),
+        runtime_packages: Vec::new(),
+        sequential: true,
+        stop_on_error: true,
+        sandbox_mode: ProcessSandboxMode::Unconfined,
+        timeout_bases: Vec::new(),
+        items: vec![cache_batch_item(Vec::new())],
+        runner_context_id: None,
+        execution_residency: None,
+        containment: None,
+        node_scratch: None,
+    };
+    let prepared = orch
+        .fleet
+        .prepare_execution(orch, &mut request)
+        .await
+        .expect("a scratch request prepares");
+    let submitting = {
+        let orch = orch.clone();
+        cairn_common::task::spawn(async move {
+            orch.fleet
+                .execute_prepared_accounted(&orch, request, Some(batch), prepared, None, None)
+                .await
+        })
+    };
+    let offered = loop {
+        match tokio::time::timeout(Duration::from_secs(5), machine.recv()).await {
+            Ok(Some(ExecutorMessage::Offer { entry_id, .. })) => break entry_id,
+            Ok(Some(_)) => {}
+            other => panic!("expected offer, got {other:?}"),
+        }
+    };
+    orch.fleet.handle_executor_message(
+        COLOCATED_EXECUTOR_ID,
+        generation,
+        ExecutorMessage::Claim { entry_id: offered },
+    );
+    (submitting, machine)
+}
+
+/// An acting request attempt under claim `claim`, with nothing else a real
+/// acceptance carries: all a grant record reads and writes.
+async fn acting_attempt(orch: &Orchestrator, attempt: &str, claim: &str) {
+    for statement in [
+        "INSERT INTO request_cohorts(id,workspace_id,coalescing_key,kind,state,created_at,updated_at) VALUES('cohort','workspace','key','lift_drain','acting',1,1)".to_string(),
+        "INSERT INTO authorization_events(id,scope_key,place_kind,action,scope_json,mutation,summary,outcome,reason,principal_json,audience_json,workspace_id,decided_at) VALUES('event','s','p','a','{}','update','s','direct','r','{}','{}','workspace',1)".to_string(),
+        format!("INSERT INTO request_attempts(id,cohort_id,authorization_event_id,acceptance_json,state,claim_id,updated_at) VALUES('{attempt}','cohort','event','{{}}','acting','{claim}',1)"),
+    ] {
+        orch.db.local.execute(statement.as_str(), ()).await.unwrap();
+    }
+}
+
+async fn granted_at(orch: &Orchestrator, attempt: &str) -> Option<i64> {
+    orch.db
+        .local
+        .query_opt(
+            "SELECT granted_at FROM request_attempts WHERE id=?1",
+            (attempt.to_string(),),
+            |row| row.opt_i64(0),
+        )
+        .await
+        .unwrap()
+        .flatten()
+}
+
+fn record_before_send(
+    attempt: &str,
+    claim: &str,
+) -> crate::operator_requests::fenced_command::GrantRecord {
+    crate::operator_requests::fenced_command::GrantRecord::RecordBeforeSend(
+        crate::operator_requests::fenced_command::GrantMarker {
+            attempt_id: attempt.into(),
+            claim_id: claim.into(),
+        },
+    )
+}
+
+/// The machine's messages until it is told its claim is withdrawn, failing
+/// on a grant: none may cross before the grant record stands.
+async fn until_withdrawn(machine: &mut mpsc::UnboundedReceiver<ExecutorMessage>) {
+    loop {
+        match tokio::time::timeout(Duration::from_secs(15), machine.recv()).await {
+            Ok(Some(ExecutorMessage::Lost { .. })) => return,
+            Ok(Some(ExecutorMessage::Granted { .. })) => panic!("granted with no grant record"),
+            Ok(Some(_)) => {}
+            other => panic!("expected the claim withdrawn, got {other:?}"),
+        }
+    }
+}
+
+fn no_grant_sent(machine: &mut mpsc::UnboundedReceiver<ExecutorMessage>) {
+    while let Ok(frame) = machine.try_recv() {
+        assert!(
+            !matches!(frame, ExecutorMessage::Granted { .. }),
+            "granted with no grant record"
+        );
+    }
+}
+
+/// A grant record that cannot be written sends no grant: the machine's
+/// claim is withdrawn and the attempt reads as never sent.
+#[tokio::test]
+async fn a_grant_record_that_cannot_be_written_sends_no_grant() {
+    let temp = tempfile::tempdir().unwrap();
+    let orch = Arc::new(test_orchestrator(temp.path()).await);
+    acting_attempt(&orch, "att", "claim").await;
+    // Under another claim, the compare-and-swap writes nothing.
+    let (submitting, mut machine) =
+        claimed_operator_cell(&orch, Some(record_before_send("att", "another-claim"))).await;
+    until_withdrawn(&mut machine).await;
+    let executed = settled(submitting).await;
+    assert!(
+        matches!(&executed.outcome, CellOutcome::Unavailable { diagnostic, .. } if diagnostic.contains("could not be recorded")),
+        "{:?}",
+        executed.outcome
+    );
+    no_grant_sent(&mut machine);
+    assert_eq!(granted_at(&orch, "att").await, None);
+}
+
+/// A grant record write that outlives its budget releases the machine
+/// first, while the write is still parked, then waits for it and takes the
+/// record back: no grant is sent, and the attempt reads as never sent.
+#[tokio::test]
+async fn a_grant_record_write_past_its_budget_releases_the_machine_then_takes_the_record_back() {
+    let temp = tempfile::tempdir().unwrap();
+    let orch = Arc::new(test_orchestrator(temp.path()).await);
+    acting_attempt(&orch, "att", "claim").await;
+    let gate = orch.fleet.hold_grant_marks_for_test();
+    let (submitting, mut machine) =
+        claimed_operator_cell(&orch, Some(record_before_send("att", "claim"))).await;
+    until_withdrawn(&mut machine).await;
+    // The claim is withdrawn while the write has not even begun.
+    assert_eq!(granted_at(&orch, "att").await, None);
+    gate.add_permits(1);
+    let executed = settled(submitting).await;
+    assert!(
+        matches!(&executed.outcome, CellOutcome::Unavailable { diagnostic, .. } if diagnostic.contains("exceeded")),
+        "{:?}",
+        executed.outcome
+    );
+    no_grant_sent(&mut machine);
+    assert_eq!(granted_at(&orch, "att").await, None);
+}
+
+/// A `fenced_command` cell that reaches its grant with no grant-record
+/// policy is refused, never sent unrecorded.
+#[tokio::test]
+async fn a_fenced_command_cell_with_no_grant_record_policy_is_refused() {
+    let temp = tempfile::tempdir().unwrap();
+    let orch = Arc::new(test_orchestrator(temp.path()).await);
+    let (submitting, mut machine) = claimed_operator_cell(&orch, None).await;
+    until_withdrawn(&mut machine).await;
+    let executed = settled(submitting).await;
+    assert!(
+        matches!(&executed.outcome, CellOutcome::Unavailable { diagnostic, .. } if diagnostic.contains("no grant-record policy")),
+        "{:?}",
+        executed.outcome
+    );
+    no_grant_sent(&mut machine);
 }
 
 async fn settled(submitting: tokio::task::JoinHandle<ExecutedRequest>) -> ExecutedRequest {

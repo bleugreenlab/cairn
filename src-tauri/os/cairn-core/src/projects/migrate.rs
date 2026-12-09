@@ -404,6 +404,7 @@ const SWEEP_EXCLUDED: &[(&str, &str)] = &[
     ("request_attempts", "install-local operator authorization evidence, which must not be deleted with a project"),
     ("request_attempt_members", "install-local operator authorization evidence, which must not be deleted with a project"),
     ("request_chains", "install-local operator authorization evidence, which must not be deleted with a project"),
+    ("request_attempt_carries", "install-local operator authorization evidence, which must not be deleted with a project"),
     ("request_report_receipts", "install-local operator authorization evidence, which must not be deleted with a project"),
     ("authorization_events", "the append-only authorization journal: install-local evidence, and request_attempts holds a key into it with no delete action"),
     ("session_skyline_watermarks", "source tombstones must outlive a sweep, so a reused session id cannot match an earlier watermark"),

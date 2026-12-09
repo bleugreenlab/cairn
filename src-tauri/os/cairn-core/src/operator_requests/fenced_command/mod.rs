@@ -57,9 +57,36 @@ pub(crate) struct OperatorAct {
     /// for Cairn's one rerun of a floored act a sandbox refused. The batch,
     /// the card's facts and the report all read it from here.
     sandbox: ProcessSandboxMode,
+    /// Whether the fleet records this cell's grant against its request
+    /// attempt before sending it. Required, never optional: a `fenced_command`
+    /// cell that reaches its grant with no policy is refused, not sent.
+    grant_record: GrantRecord,
+}
+
+/// A `fenced_command` cell's grant-record policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GrantRecord {
+    /// The attempt's first cell: write `granted_at` under this claim, then
+    /// send. A failed write sends nothing.
+    RecordBeforeSend(GrantMarker),
+    /// A rerun with no sandbox, or a later `lands` run: an earlier cell of
+    /// the same attempt was sent, and its record already stands.
+    AlreadyGranted,
+}
+
+/// Which request attempt a cell's grant is recorded against, and under which
+/// consumer claim (`store::mark_attempt_granted`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GrantMarker {
+    pub(crate) attempt_id: String,
+    pub(crate) claim_id: String,
 }
 
 impl OperatorAct {
+    pub(crate) fn grant_record(&self) -> &GrantRecord {
+        &self.grant_record
+    }
+
     pub(crate) fn act(&self) -> &FencedCommandAct {
         &self.act
     }
@@ -103,6 +130,7 @@ impl OperatorAct {
             cell_attempt_id: "cell-attempt".into(),
             node_scratch: None,
             mutation_policy: MutationPolicy::PureVerdict,
+            grant_record: GrantRecord::AlreadyGranted,
         }
     }
 }

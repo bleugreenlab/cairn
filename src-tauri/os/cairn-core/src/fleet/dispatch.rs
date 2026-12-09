@@ -4047,6 +4047,109 @@ impl Fleet {
             }
             .into();
         }
+        // An operator act's grant is recorded against its request attempt
+        // before it is sent, as late as possible, so `granted_at IS NULL`
+        // proves no machine was ever sent the act: what lets a runner restart
+        // carry its acceptance (tenet 1512). The write holds only this
+        // machine's claim, never a fleet-wide lock, and is bounded as
+        // `bind_at_grant` is; on losing, the machine is released first.
+        let mut grant_mark = None;
+        let grant_record = self.operator_grant_record(&key);
+        // Fail closed: a `fenced_command` cell with no grant-record policy
+        // could be sent with nothing recording it, and a restart would then
+        // carry, and run again, an act a machine already took.
+        if grant_record.is_none() && key.0.starts_with("fenced_command:") {
+            withdraw_claim(&selected, &entry_id);
+            self.queue
+                .take(&key, queue::TerminalState::Cancelled, unix_time_ms());
+            guard.disarm();
+            if let Some(control) = binding.as_ref() {
+                if let Err(error) = control.discard_ungranted(orch).await {
+                    return grant_binding_failure(GrantBindingError::Permanent(error));
+                }
+            }
+            return executor_unavailable(
+                "a fenced_command cell reached its grant with no grant-record policy; it was refused, not sent unrecorded".into(),
+            )
+            .into();
+        }
+        if let Some(crate::operator_requests::fenced_command::GrantRecord::RecordBeforeSend(
+            marker,
+        )) = grant_record
+        {
+            let marked_at = chrono::Utc::now().timestamp_millis();
+            let horizon = std::time::Duration::from_millis(
+                request.wait_horizon_unix_ms.saturating_sub(unix_time_ms()),
+            );
+            let mut write_finished = false;
+            let gate = self.grant_mark_gate();
+            let (write_db, write_marker) = (db.clone(), marker.clone());
+            let mut write = Box::pin(async move {
+                if let Some(gate) = gate {
+                    let _ = gate.acquire().await;
+                }
+                cairn_db::storage::requests::mark_attempt_granted(
+                    &write_db,
+                    &write_marker.attempt_id,
+                    &write_marker.claim_id,
+                    marked_at,
+                )
+                .await
+            });
+            let marked: Result<(), ExecutedRequest> = tokio::select! {
+                biased;
+                stopped_at = self.runner_stop.stopped() => {
+                    Err(self.stopped_outcome(stopped_at, &key, None).into())
+                }
+                () = self.retired_or_stopped(&key, stop) => {
+                    Err(CellOutcome::Cancelled {
+                        request_id: key.0.clone(),
+                        attempt_id: key.1.clone(),
+                    }.into())
+                }
+                () = tokio::time::sleep(horizon) => {
+                    Err(self.refuse_at_horizon(
+                        request, &placement_policy, Some(&entry_id), Vec::new(),
+                    ).into())
+                }
+                () = tokio::time::sleep(self.grant_mark_budget()) => {
+                    Err(executor_unavailable(format!(
+                        "recording request attempt {}'s grant exceeded {} seconds; nothing was sent",
+                        marker.attempt_id,
+                        self.grant_mark_budget().as_secs(),
+                    )).into())
+                }
+                result = &mut write => {
+                    write_finished = true;
+                    result.map_err(|error| executor_unavailable(format!(
+                        "request attempt {}'s grant could not be recorded, so nothing was sent: {error}",
+                        marker.attempt_id,
+                    )).into())
+                }
+            };
+            if let Err(executed) = marked {
+                withdraw_claim(&selected, &entry_id);
+                self.queue
+                    .take(&key, queue::TerminalState::Cancelled, unix_time_ms());
+                guard.disarm();
+                drop(shared_grant);
+                self.take_back_operator_grant(
+                    &db,
+                    &marker,
+                    marked_at,
+                    (!write_finished).then_some(write),
+                )
+                .await;
+                if let Some(control) = binding.as_ref() {
+                    if let Err(error) = control.discard_ungranted(orch).await {
+                        return grant_binding_failure(GrantBindingError::Permanent(error));
+                    }
+                }
+                return executed;
+            }
+            drop(write);
+            grant_mark = Some((marker, marked_at));
+        }
         // The object plane opens last, in the same step as the grant and after
         // every fallible thing before it has succeeded. A machine that never
         // receives `Granted` has nothing to fetch and nothing to report, so
@@ -4115,6 +4218,15 @@ impl Fleet {
             );
         }
         if !sent {
+            if let Some((marker, marked_at)) = &grant_mark {
+                self.take_back_operator_grant(
+                    &db,
+                    marker,
+                    *marked_at,
+                    None::<std::future::Ready<()>>,
+                )
+                .await;
+            }
             let refusal = admission.expect_err("an unsent grant has an admission error");
             self.settle_check_claim(
                 &key,

@@ -323,7 +323,9 @@ pub struct FencedCommandAct {
 /// the measurement standing then in place of the one the card showed, since
 /// none of these fields is printed and the verdict is unchanged
 /// (`materiality`). After acceptance any of them moving before the claim is a
-/// fresh acceptance, never a silent retarget.
+/// fresh acceptance, never a silent retarget, within one runner boot. Across
+/// a restart that interrupted an act no machine was sent, the runner re-binds
+/// it by a recorded carry (`CarriedFrom`, `rebound`), never silently at claim.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutorFloorWitness {
@@ -562,6 +564,14 @@ pub struct RequestAcceptance {
     /// so every operator-written acceptance encodes byte-for-byte as it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chained_from: Option<ChainedFrom>,
+    /// Present on an acceptance the runner wrote to continue one a restart
+    /// interrupted before any machine was sent its act. Its authority is the
+    /// root acceptance it names: the copied operator and appearance are
+    /// attribution only, `accepted_at` is the root's, and storage re-verifies
+    /// the root and the parent on every checked read. Omitted when absent, so
+    /// every other acceptance encodes byte-for-byte as it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carried_from: Option<CarriedFrom>,
     /// Present exactly for `secret_slot`: what the supply stored and bound.
     /// Names and the binding only, never a value. Omitted when absent so every
     /// other kind's frozen acceptance encodes byte-for-byte as it did.
@@ -596,6 +606,34 @@ pub struct ChainedFrom {
     pub parent_attempt_id: String,
     pub parent_authorization_event_id: String,
     pub parent_binding_digest: String,
+}
+
+/// The acceptance a carried acceptance continues (tenet 1512). A runner
+/// restart left the parent accepted, or claimed with no machine ever sent its
+/// act; the new boot measured the facts again, found nothing the operator
+/// reads had changed (`materiality::carries_after_acceptance`), and wrote the
+/// carried acceptance bound to the facts measured now. The root is the
+/// operator acceptance at the start of the chain: a carry of a carried
+/// attempt names its own immediate parent and the same root, and a parent is
+/// carried at most once, so one acceptance is consumed once along the chain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CarriedFrom {
+    pub parent_attempt_id: String,
+    pub parent_authorization_event_id: String,
+    pub parent_binding_digest: String,
+    pub root_authorization_event_id: String,
+    pub reason: CarryReason,
+    /// When the runner carried it (seconds). Expiry is never measured from
+    /// here: the acceptance's own `accepted_at` stays the root's.
+    pub carried_at: i64,
+}
+
+/// Why the runner carried an acceptance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CarryReason {
+    RunnerRestart,
 }
 
 /// Where one parent attempt's chain stands.

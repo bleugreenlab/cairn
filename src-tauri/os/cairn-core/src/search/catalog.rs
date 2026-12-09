@@ -491,6 +491,7 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             "replay_comparisons",
             "replay_cost_samples",
             "replay_timeout_blockers",
+            "request_attempt_carries",
             "request_attempt_members",
             "request_attempts",
             "request_chains",

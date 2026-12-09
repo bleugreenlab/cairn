@@ -1349,6 +1349,15 @@ impl RebuildConsumer {
                 {
                     continue;
                 }
+                // No ledger row proves the actor never launched. An
+                // acceptance a runner restart interrupted there is carried,
+                // or re-asked, on the facts standing now (tenet 1512).
+                if crate::operator_requests::carry::evaluate_gated(orch, attempt)
+                    .await
+                    .is_ok()
+                {
+                    continue;
+                }
                 ledger::record_launch_intent(
                     &orch.db.local,
                     &id,

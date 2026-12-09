@@ -354,12 +354,29 @@ pub fn outcome_reached(r: &OperatorRequest, baseline: &[String]) -> bool {
     ) || r
         .attempts
         .iter()
-        .any(|a| a.outcome.is_some() && !baseline.contains(&a.id))
+        .any(|a| a.outcome.is_some() && !baseline.contains(&a.id) && !superseded_by_carry(r, a))
+}
+
+/// Whether a runner restart's carry superseded `a`: another of the request's
+/// attempts names it as its carried parent. Its `cancelled` outcome is the
+/// carry's bookkeeping, never the request's outcome; the carried attempt's is.
+pub fn superseded_by_carry(r: &OperatorRequest, a: &RequestAttempt) -> bool {
+    r.attempts.iter().any(|other| {
+        other
+            .acceptance
+            .carried_from
+            .as_ref()
+            .is_some_and(|from| from.parent_attempt_id == a.id)
+    })
 }
 
 /// The newest reported outcome among a request's attempts, if any.
 fn latest_outcome(r: &OperatorRequest) -> Option<&RequestAttemptOutcome> {
-    r.attempts.iter().rev().find_map(|a| a.outcome.as_ref())
+    r.attempts
+        .iter()
+        .rev()
+        .filter(|a| !superseded_by_carry(r, a))
+        .find_map(|a| a.outcome.as_ref())
 }
 
 async fn changed(
@@ -1364,6 +1381,28 @@ async fn checked_record(
     if a.acceptance != *expected {
         return Err(error("frozen acceptance fields differ from intended act"));
     }
+    journal_row_matches(conn, event, expected).await?;
+    // A chained acceptance's authority is its parent, so the parent is proven
+    // again on every checked read: claim, recheck, report and recovery alike.
+    chained_provenance(conn, expected).await?;
+    // A carried acceptance's authority is its root operator acceptance, proven
+    // the same way, together with the parent it continues.
+    if let Some(from) = &expected.carried_from {
+        carried_provenance(conn, expected, from).await?;
+    }
+    checked_membership(conn, a, expected, current).await
+}
+
+/// Whether the journal row `event` records exactly `expected`, as the
+/// transaction that wrote it would have: the frozen acceptance, its operator
+/// and appearance, the principal and reason its kind of acceptance records,
+/// and the request's scope, audience and moment. Run for every checked
+/// attempt's own event and for a carried attempt's root.
+async fn journal_row_matches(
+    conn: &TrackedConnection,
+    event: &str,
+    expected: &RequestAcceptance,
+) -> DbResult<()> {
     let mut rows=conn.query("SELECT outcome,request_acceptance_json,actor_principal_json,appearance_snapshot_json,workspace_id,grant_id,request_uri,scope_json,reason,principal_json,audience_json,mutation,decided_at FROM authorization_events WHERE id=?1",params![event]).await?;
     let row = rows
         .next()
@@ -1386,10 +1425,7 @@ async fn checked_record(
             )
         || row.text(8)? != authority::acceptance_reason(expected)
         || decode::<cairn_common::authorization::AuthorityPrincipal>(&row.text(9)?)?
-            != (cairn_common::authorization::AuthorityPrincipal {
-                actor: Some(expected.operator.clone()),
-                ..Default::default()
-            })
+            != authority::acceptance_principal(expected)
         || decode::<cairn_common::authorization::AuthorityAudience>(&row.text(10)?)?
             != cairn_common::authorization::AuthorityAudience::workspace(&expected.workspace_id)
         || row.text(11)? != "update"
@@ -1397,23 +1433,17 @@ async fn checked_record(
     {
         return Err(error("acceptance journal provenance mismatch"));
     }
-    drop(rows);
-    // A chained acceptance's authority is its parent, so the parent is proven
-    // again on every checked read: claim, recheck, report and recovery alike.
-    if let Some(from) = &expected.chained_from {
-        parent_provenance(conn, expected, from).await?;
-        let chain = chain_conn(conn, &from.parent_attempt_id).await?;
-        if chain.as_ref().is_none_or(|chain| {
-            chain.state != ChainState::Accepted
-                || chain.child_attempt_id.as_deref() != Some(expected.attempt_id.as_str())
-                || chain.kind != expected.kind
-                || expected.candidate_commit.as_deref() != Some(chain.commit.as_str())
-        }) {
-            return Err(error(
-                "chained acceptance refused: its chain row does not name this child attempt",
-            ));
-        }
-    }
+    Ok(())
+}
+
+/// Whether `a`'s immutable membership is `expected`'s, and with `current`,
+/// whether the attempt still owns every member.
+async fn checked_membership(
+    conn: &TrackedConnection,
+    a: RequestAttempt,
+    expected: &RequestAcceptance,
+    current: bool,
+) -> DbResult<RequestAttempt> {
     let mut ids = vec![];
     let mut rows=conn.query("SELECT m.request_id,r.current_attempt,r.state FROM request_attempt_members m JOIN requests r ON r.id=m.request_id WHERE m.attempt_id=?1 ORDER BY m.request_id",params![a.id.clone()]).await?;
     while let Some(r) = rows.next().await? {
@@ -1432,6 +1462,346 @@ async fn checked_record(
     }
     Ok(a)
 }
+async fn chained_provenance(conn: &TrackedConnection, a: &RequestAcceptance) -> DbResult<()> {
+    let Some(from) = &a.chained_from else {
+        return Ok(());
+    };
+    parent_provenance(conn, a, from).await?;
+    let chain = chain_conn(conn, &from.parent_attempt_id).await?;
+    if chain.as_ref().is_none_or(|chain| {
+        chain.state != ChainState::Accepted
+            || chain.child_attempt_id.as_deref() != Some(a.attempt_id.as_str())
+            || chain.kind != a.kind
+            || a.candidate_commit.as_deref() != Some(chain.commit.as_str())
+    }) {
+        return Err(error(
+            "chained acceptance refused: its chain row does not name this child attempt",
+        ));
+    }
+    Ok(())
+}
+
+/// A carried acceptance stands only while its carry row names it, its parent
+/// is the attempt it superseded with the binding it names, and its root is a
+/// verified operator (or chained) acceptance of the same frozen act, by the
+/// same operator, accepted at the moment this acceptance says.
+async fn carried_provenance(
+    conn: &TrackedConnection,
+    a: &RequestAcceptance,
+    from: &CarriedFrom,
+) -> DbResult<()> {
+    let refuse = |why: &str| error(format!("carried acceptance refused: {why}"));
+    let mut rows = conn
+        .query(
+            "SELECT child_attempt_id,root_event_id FROM request_attempt_carries WHERE parent_attempt_id=?1",
+            params![from.parent_attempt_id.clone()],
+        )
+        .await?;
+    let Some(row) = rows.next().await? else {
+        return Err(refuse("no carry row names its parent"));
+    };
+    if row.text(0)? != a.attempt_id || row.text(1)? != from.root_authorization_event_id {
+        return Err(refuse(
+            "its parent's carry row names another attempt or root",
+        ));
+    }
+    drop(rows);
+    let parent = attempt_conn(conn, &from.parent_authorization_event_id)
+        .await?
+        .ok_or_else(|| refuse("the parent attempt is missing"))?;
+    let parent_root = parent
+        .acceptance
+        .carried_from
+        .as_ref()
+        .map_or(parent.authorization_event_id.as_str(), |carried| {
+            carried.root_authorization_event_id.as_str()
+        });
+    if parent.id != from.parent_attempt_id
+        || parent.acceptance.binding.digest != from.parent_binding_digest
+        || parent.state != RequestState::Failed
+        || parent.outcome != Some(RequestAttemptOutcome::Cancelled)
+        || parent_root != from.root_authorization_event_id
+    {
+        return Err(refuse("its parent is not the superseded attempt it names"));
+    }
+    let mut rows = conn
+        .query(
+            "SELECT outcome,reason,request_acceptance_json FROM authorization_events WHERE id=?1",
+            params![from.root_authorization_event_id.clone()],
+        )
+        .await?;
+    let Some(row) = rows.next().await? else {
+        return Err(refuse("the root acceptance's journal event is missing"));
+    };
+    let reason = row.text(1)?;
+    if row.text(0)? != "request_accepted"
+        || (reason != authority::REQUEST_ACCEPTANCE_REASON
+            && reason != authority::CHAINED_ACCEPTANCE_REASON)
+    {
+        return Err(refuse(
+            "the root journal event is not an operator acceptance",
+        ));
+    }
+    let root: RequestAcceptance = decode(
+        &row.opt_text(2)?
+            .ok_or_else(|| refuse("the root journal event froze no acceptance"))?,
+    )?;
+    drop(rows);
+    // The root's whole journal row, not only the acceptance it froze: its
+    // operator, appearance, principal (with no instrument: an operator's own
+    // act), scope, audience and moment, exactly as the root's own checked
+    // read verifies them.
+    journal_row_matches(conn, &from.root_authorization_event_id, &root)
+        .await
+        .map_err(|_| {
+            refuse("the root acceptance's journal row is not the one its transaction wrote")
+        })?;
+    if root.carried_from.is_some()
+        || root.actor_id != a.actor_id
+        || root.kind != a.kind
+        || root.target != a.target
+        || root.target_identity != a.target_identity
+        || root.cohort_id != a.cohort_id
+        || root.request_ids != a.request_ids
+        || root.operator != a.operator
+        || root.appearance != a.appearance
+        || root.install_id != a.install_id
+        || root.workspace_id != a.workspace_id
+        || root.accepted_at != a.accepted_at
+    {
+        return Err(refuse(
+            "it does not continue the root acceptance's act, operator and moment",
+        ));
+    }
+    chained_provenance(conn, &root).await
+}
+
+/// Record that `attempt`'s act is about to be sent to a machine, under the
+/// claim that holds it. Written before the send, so `granted_at IS NULL`
+/// proves no machine was ever sent the act.
+pub async fn mark_attempt_granted(
+    db: &LocalDb,
+    attempt: &str,
+    claim: &str,
+    now: i64,
+) -> DbResult<()> {
+    let (attempt, claim) = (attempt.to_string(), claim.to_string());
+    db.write(move |conn| {
+        let (attempt, claim) = (attempt.clone(), claim.clone());
+        Box::pin(async move {
+            let n = conn
+                .execute(
+                    "UPDATE request_attempts SET granted_at=?3 WHERE id=?1 AND claim_id=?2 AND state='acting' AND granted_at IS NULL",
+                    params![attempt, claim, now],
+                )
+                .await?;
+            if n != 1 {
+                return Err(error(
+                    "the attempt is not acting under this claim, or was already sent",
+                ));
+            }
+            Ok(())
+        })
+    })
+    .await
+}
+
+/// Take back a mark whose send never happened. Only the mark written at
+/// `granted_at` under this claim is cleared.
+pub async fn clear_attempt_granted(
+    db: &LocalDb,
+    attempt: &str,
+    claim: &str,
+    granted_at: i64,
+) -> DbResult<()> {
+    let (attempt, claim) = (attempt.to_string(), claim.to_string());
+    db.write(move |conn| {
+        let (attempt, claim) = (attempt.clone(), claim.clone());
+        Box::pin(async move {
+            conn.execute(
+                "UPDATE request_attempts SET granted_at=NULL WHERE id=?1 AND claim_id=?2 AND granted_at=?3",
+                params![attempt, claim, granted_at],
+            )
+            .await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+/// Whether any machine may have been sent `attempt`'s act.
+pub async fn attempt_granted(db: &LocalDb, attempt: &str) -> DbResult<bool> {
+    let attempt = attempt.to_string();
+    db.read(move |conn| {
+        let attempt = attempt.clone();
+        Box::pin(async move {
+            Ok(text(
+                conn,
+                "SELECT id FROM request_attempts WHERE id=?1 AND granted_at IS NOT NULL",
+                params![attempt],
+            )
+            .await?
+            .is_some())
+        })
+    })
+    .await
+}
+
+/// `fenced_command` attempts written before `before` (seconds: accepted, or
+/// carried, before this boot), unsettled, and never sent to a machine: the
+/// acceptances a runner restart may carry.
+pub async fn carry_candidates(db: &LocalDb, before: i64) -> DbResult<Vec<RequestAttempt>> {
+    db.read(move |conn| {
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    format!("SELECT {ATTEMPT_COLUMNS} FROM request_attempts a WHERE a.state IN ('accepted','acting') AND a.settled=0 AND a.granted_at IS NULL AND json_extract(a.acceptance_json,'$.kind')='fenced_command' AND COALESCE(json_extract(a.acceptance_json,'$.carried_from.carried_at'),json_extract(a.acceptance_json,'$.accepted_at'))<?1 ORDER BY a.updated_at,a.id"),
+                    params![before],
+                )
+                .await?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next().await? {
+                out.push(attempt_row(&row)?);
+            }
+            Ok(out)
+        })
+    })
+    .await
+}
+
+/// Supersede `parent`, which a runner restart interrupted before any machine
+/// was sent its act, with `child`: the runner's acceptance of the same act
+/// bound to the facts measured now (`child.carried_from` names the parent and
+/// the root). One transaction settles the parent as cancelled without
+/// reopening its requests, journals the child, records the carry (at most one
+/// per parent), and queues the child's dispatch. `claim` is the parent's
+/// consumer claim, or `None` for a parent never claimed.
+pub async fn carry_attempt(
+    db: &LocalDb,
+    claim: Option<&str>,
+    child: &RequestAcceptance,
+    now: i64,
+) -> DbResult<RequestAttempt> {
+    validate_acceptance(child)?;
+    let from = child
+        .carried_from
+        .clone()
+        .ok_or_else(|| error("a carried acceptance names its parent"))?;
+    if child.chained_from.is_some() {
+        return Err(error(
+            "a carried acceptance's authority is its root, never a chain",
+        ));
+    }
+    let (claim, child) = (claim.map(str::to_string), child.clone());
+    db.exclusive(move |conn| {
+        let (claim, child, from) = (claim.clone(), child.clone(), from.clone());
+        Box::pin(async move {
+            let parent = checked(conn, &from.parent_authorization_event_id, &{
+                attempt_conn(conn, &from.parent_authorization_event_id)
+                    .await?
+                    .ok_or_else(|| error("the carried parent is missing"))?
+                    .acceptance
+            })
+            .await?;
+            let granted = text(
+                conn,
+                "SELECT id FROM request_attempts WHERE id=?1 AND granted_at IS NOT NULL",
+                params![parent.id.clone()],
+            )
+            .await?;
+            let expected_state = match claim.as_deref() {
+                None => RequestState::Accepted,
+                Some(_) => RequestState::Acting,
+            };
+            if parent.id != from.parent_attempt_id
+                || parent.state != expected_state
+                || parent.claim_id != claim
+                || granted.is_some()
+            {
+                return Err(error(
+                    "only an unsettled attempt no machine was sent can be carried",
+                ));
+            }
+            let root = parent
+                .acceptance
+                .carried_from
+                .as_ref()
+                .map_or(parent.authorization_event_id.clone(), |carried| {
+                    carried.root_authorization_event_id.clone()
+                });
+            let p = &parent.acceptance;
+            if p.binding.digest != from.parent_binding_digest
+                || root != from.root_authorization_event_id
+                || p.install_id != child.install_id
+                || p.workspace_id != child.workspace_id
+                || p.cohort_id != child.cohort_id
+                || p.request_ids != child.request_ids
+                || p.actor_id != child.actor_id
+                || p.kind != child.kind
+                || p.target != child.target
+                || p.target_identity != child.target_identity
+                || p.operator != child.operator
+                || p.appearance != child.appearance
+                || p.accepted_at != child.accepted_at
+            {
+                return Err(error(
+                    "a carry continues its parent's act, members, operator and moment",
+                ));
+            }
+            let report = json!({
+                "phase": "carry",
+                "reason": "runner_restart",
+                "carriedTo": child.attempt_id,
+            });
+            let n = conn
+                .execute(
+                    "UPDATE request_attempts SET state='failed',outcome='cancelled',settled=1,report_json=?2,updated_at=?3 WHERE id=?1 AND state IN ('accepted','acting') AND settled=0 AND granted_at IS NULL",
+                    params![parent.id.clone(), encode(&report)?, now],
+                )
+                .await?;
+            if n != 1 {
+                return Err(error("the carried parent lost its compare-and-swap"));
+            }
+            let event = authority::append_request_acceptance_conn(conn, &child).await?;
+            conn.execute(
+                "INSERT INTO request_attempts(id,cohort_id,authorization_event_id,acceptance_json,state,updated_at) VALUES(?1,?2,?3,?4,'accepted',?5)",
+                params![child.attempt_id.clone(), child.cohort_id.clone(), event.clone(), encode(&child)?, now],
+            )
+            .await?;
+            conn.execute(
+                "INSERT INTO request_attempt_carries(parent_attempt_id,child_attempt_id,root_event_id,created_at) VALUES(?1,?2,?3,?4)",
+                params![parent.id.clone(), child.attempt_id.clone(), root, now],
+            )
+            .await?;
+            for m in &child.request_ids {
+                let snapshot = contributions(conn, m).await?;
+                conn.execute("INSERT INTO request_attempt_members(attempt_id,request_id,contributions_json) VALUES(?1,?2,?3)",params![child.attempt_id.clone(),m.clone(),encode(&snapshot)?]).await?;
+                conn.execute("UPDATE requests SET state='accepted',current_attempt=?2,updated_at=?3 WHERE id=?1",params![m.clone(),child.attempt_id.clone(),now]).await?;
+            }
+            conn.execute(
+                "UPDATE request_cohorts SET state='accepted',updated_at=?2 WHERE id=?1",
+                params![child.cohort_id.clone(), now],
+            )
+            .await?;
+            enqueue(
+                conn,
+                &child.request_ids[0],
+                "dispatch",
+                None,
+                json!({"attempt_id":child.attempt_id,"authorization_event_id":event}),
+                now,
+            )
+            .await?;
+            // A carry is not an outcome: the request is still under way.
+            changed_many(conn, &child.request_ids, Told::Nobody, now).await?;
+            attempt_conn(conn, &event)
+                .await?
+                .ok_or_else(|| error("carried attempt missing"))
+        })
+    })
+    .await
+}
+
 pub async fn claim_request(
     db: &LocalDb,
     event: &str,
@@ -2587,6 +2957,7 @@ mod tests {
             drain: None,
             fenced_command: None,
             chained_from: None,
+            carried_from: None,
             secret_slot: None,
             operator,
             appearance,

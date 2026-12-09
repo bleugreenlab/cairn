@@ -173,6 +173,7 @@ const CREDENTIAL: &[&str] = &[
     "project_library_trust",
     "quarantined_records",
     "relay_channel",
+    "request_attempt_carries",
     "request_attempt_members",
     "request_attempts",
     "request_chains",

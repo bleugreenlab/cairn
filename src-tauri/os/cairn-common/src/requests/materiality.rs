@@ -5,6 +5,17 @@
 //! projection. Every typed facts record is destructured with no `..`, so a new
 //! field fails to compile until it has a ruling; a JSON document key nobody
 //! ruled on is [`FactField::UnknownField`], which is material.
+//!
+//! The same table rules an acceptance a runner restart interrupted before any
+//! machine was sent its act (tenet 1512): the facts it bound are compared
+//! with the facts measured in the new boot exactly as a card's are at the
+//! press, and [`carries_after_acceptance`] and [`method_permits_carry`] add
+//! the two rulings the press does not need.
+//!
+//! A label a phone screen presents as the approved act (the machine's display
+//! name, for one) must be inside whatever material projection the phone
+//! signs, or be shown there as visibly unsigned context: a signed kind must
+//! not inherit a printed label as if the signature covered it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -800,6 +811,47 @@ pub fn needs_reask(changes: &[FactChange]) -> bool {
     changes
         .iter()
         .any(|change| matches!(change.class, Class::Material | Class::Unacceptable))
+}
+
+/// What an acceptance interrupted by a runner restart needs beyond the
+/// press's own rulings before the runner may carry it to the facts measured
+/// in the new boot. The caller has already refused a `Frozen` change and
+/// re-asked on [`needs_reask`]; what is left is the `$TMPDIR` the act runs
+/// with. At the press a scratch write is immaterial because the claim then
+/// requires the bound head to stand; a carry would bind past a write the
+/// operator never saw, so a moved head re-asks.
+///
+/// The credential floor is not exempted for an act filed with no sandbox:
+/// the press requires the floor of every `fenced_command`, so a carry does
+/// too, and is never looser than the press.
+pub fn carries_after_acceptance(kind: RequestKind, changes: &[FactChange]) -> Result<(), String> {
+    if kind == RequestKind::FencedCommand
+        && changes
+            .iter()
+            .any(|change| change.field == FactField::ScratchHead)
+    {
+        return Err(
+            "the requesting node's $TMPDIR changed while the runner was down; nothing ran".into(),
+        );
+    }
+    Ok(())
+}
+
+/// Whether the ceremony behind an interrupted acceptance lets the runner bind
+/// it to other facts than the ones it covered. A method that signs the act
+/// covered exactly the facts shown, and a restart always moves some of them
+/// (the executor's boot, at least), so it is asked again. The one gate every
+/// carry passes through.
+pub fn method_permits_carry(
+    appearance: &crate::identity::AppearanceSnapshot,
+    changes: &[FactChange],
+) -> Result<(), String> {
+    if appearance.evidence().verification.method().signs_act() && !changes.is_empty() {
+        return Err(
+            "the acceptance was signed over this machine's measurement, and the runner restarted since; accept again".into(),
+        );
+    }
+    Ok(())
 }
 
 /// The one line that says what changed, for the card and the logs.

@@ -7354,6 +7354,12 @@ pub struct LearnedResourceEstimate {
 /// waits on it. That changes when the runner chooses to send an existing
 /// frame, never its shape, so an older executor handles it exactly as before.
 ///
+/// cairn/8632 does not move the number. Before it sends an operator act's
+/// grant, the runner now records the grant against the request attempt in
+/// its own database, and takes the record back when the send fails. That is
+/// runner state only: the `Granted` frame, and every field an executor reads
+/// or sends, are unchanged.
+///
 /// cairn/8629 does not move the number. The runner now tells its operator
 /// request worker when an executor attaches, detaches or reports a changed
 /// containment measurement, and when the drain set is published, so run-request

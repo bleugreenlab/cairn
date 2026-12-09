@@ -171,6 +171,8 @@ impl Fleet {
             ),
         );
         let (mut request, batch) = operator_act_submission(act, runner_context_id.clone());
+        let key = (request.request_id.clone(), request.attempt_id.clone());
+        self.note_operator_grant_record(&key, act.grant_record().clone());
         let outcome = match self.prepare_execution(orch, &mut request).await {
             Ok(prepared) => {
                 self.execute_prepared(orch, request.clone(), Some(batch), prepared)
@@ -178,7 +180,7 @@ impl Fleet {
             }
             Err(outcome) => outcome,
         };
-        let key = (request.request_id.clone(), request.attempt_id.clone());
+        self.forget_operator_grant_record(&key);
         let outcome = self.await_operator_act_cell(&key, outcome).await;
         self.record_ungranted_operator_outcome(&key, &outcome);
         output_guard::flush_batch_output(orch, &output, None);

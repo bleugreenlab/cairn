@@ -157,9 +157,16 @@ pub(crate) trait RequestConsumer: Send + Sync {
 #[derive(Default)]
 pub struct RequestRegistry {
     adapters: RwLock<BTreeMap<&'static str, Arc<dyn RequestConsumer>>>,
+    /// Held by every carry evaluation (`carry::evaluate`), so two never
+    /// measure and write for one interrupted acceptance at once.
+    carry_gate: tokio::sync::Mutex<()>,
 }
 
 impl RequestRegistry {
+    pub(crate) fn carry_gate(&self) -> &tokio::sync::Mutex<()> {
+        &self.carry_gate
+    }
+
     pub(crate) fn register(&self, adapter: Arc<dyn RequestConsumer>) -> Result<(), String> {
         let entry = definition(adapter.kind())?;
         if entry.actor != adapter.actor() {

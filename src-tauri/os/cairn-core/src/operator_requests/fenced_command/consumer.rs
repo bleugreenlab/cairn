@@ -6,7 +6,9 @@
 //! Raw acts retain executor custody across runner restarts. Reconciliation
 //! consumes the existing cell's outcome, waits while its executor is away, and
 //! reports an inconclusive result only on evidence that the cell is gone. It
-//! never relaunches the command: another run needs another acceptance.
+//! never relaunches the command: another run needs another acceptance. An
+//! attempt no machine was ever sent (`granted_at` empty) has no cell: it is
+//! handed to [`operator_requests::carry`], and a runner stopping settles none.
 //!
 //! A project-declared `lands` act ([`super::declared`]) goes further, in
 //! [`perform_lands`]: adopt the act's commit if the default branch already has
@@ -45,7 +47,7 @@ use cairn_common::requests::{
 use cairn_db::storage::requests as store;
 
 use super::declared::{self, Standing};
-use super::{filed_sandbox, OperatorAct, ACTOR, KIND};
+use super::{filed_sandbox, GrantMarker, GrantRecord, OperatorAct, ACTOR, KIND};
 use crate::node_scratch::NodeScratch;
 use crate::operator_requests::registry::{
     ActorFacts, ConsumerReport, ExecutorTarget, RequestConsumer,
@@ -198,6 +200,14 @@ fn observe(outcome: &CellOutcome) -> Observed {
                 profile_refusal: item.profile_refusal,
             }
         }
+        // A runner stopping says nothing about the machine, which may be
+        // running the command: whether it ran is established after restart.
+        CellOutcome::Unavailable {
+            reason: cairn_common::executor_protocol::CellUnavailableReason::RunnerStopping { .. },
+            diagnostic,
+        } => Observed::Unknown(format!(
+            "the runner stopped while the act was in flight ({diagnostic}); whether the command ran is established when it restarts"
+        )),
         CellOutcome::Unavailable { reason, diagnostic } => {
             Observed::NotRun(format!("{reason:?}: {diagnostic}"))
         }
@@ -848,6 +858,14 @@ impl LandsRunner for FleetLands {
             mutation_policy: MutationPolicy::AllowDelta,
             // A lands act is never rerun: its output is sealed into a commit.
             sandbox: filed_sandbox(&self.act),
+            grant_record: if run == 1 {
+                GrantRecord::RecordBeforeSend(GrantMarker {
+                    attempt_id: self.attempt_id.clone(),
+                    claim_id: self.context.claim_id().to_string(),
+                })
+            } else {
+                GrantRecord::AlreadyGranted
+            },
         };
         let (request, outcome) = orch.fleet.submit_operator_act(orch, &act).await;
         CommandRun::from_cell(request, &outcome)
@@ -1126,6 +1144,14 @@ impl ActRunner for FleetAct {
             base_commit: self.accepted.act.commit.clone(),
             mutation_policy: MutationPolicy::PureVerdict,
             sandbox,
+            grant_record: if cell_attempt_id == self.attempt_id {
+                GrantRecord::RecordBeforeSend(GrantMarker {
+                    attempt_id: self.attempt_id.clone(),
+                    claim_id: self.context.claim_id().to_string(),
+                })
+            } else {
+                GrantRecord::AlreadyGranted
+            },
         };
         let (_, outcome) = orch.fleet.submit_operator_act(orch, &act).await;
         let (scratch_note, scratch_after) = match (&scratch, &outcome) {
@@ -1311,6 +1337,24 @@ impl FencedCommandConsumer {
             let attempt_id = attempt.acceptance.attempt_id.clone();
             if self.running.lock().unwrap().contains(&attempt_id) {
                 continue;
+            }
+            // An attempt no machine was ever sent has no cell to follow and
+            // no account to wait for: it is carried or reopened, never made
+            // inconclusive by an account that does not list it.
+            match store::attempt_granted(&orch.db.local, &attempt_id).await {
+                Ok(false) => {
+                    if let Err(error) =
+                        operator_requests::carry::evaluate_gated(orch, &attempt).await
+                    {
+                        tracing::debug!(attempt = %attempt_id, %error, "unsent fenced_command attempt not carried");
+                    }
+                    continue;
+                }
+                Ok(true) => {}
+                Err(error) => {
+                    first_error.get_or_insert(format!("attempt {attempt_id}: {error}"));
+                    continue;
+                }
             }
             let result: Result<(), String> = async {
                 let adapter = orch.operator_requests.consumer(KIND)?;
@@ -1560,6 +1604,11 @@ impl RequestConsumer for FencedCommandConsumer {
                 };
                 let outcome = perform_lands(&orch, &attempt_id, &accepted.act, &runner).await;
                 match lands_report(&outcome, &accepted, &name, &attempt_id) {
+                    // As for a raw act: a runner stopping is not evidence
+                    // about the act. The next runner recovers or carries it.
+                    Some(_) if orch.fleet.runner_stopping_since().is_some() => {
+                        tracing::info!(attempt = %attempt_id, "fenced_command lands attempt left claimed: the runner is stopping");
+                    }
                     Some(report) => {
                         if let Err(error) = context
                             .report(&orch, &receipt_id(&attempt_id), report)

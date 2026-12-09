@@ -670,6 +670,7 @@ pub async fn supply(
         drain: None,
         fenced_command: None,
         chained_from: None,
+        carried_from: None,
         secret_slot: Some(stored),
         operator: principal.clone(),
         appearance: appearance.clone(),

@@ -5,6 +5,7 @@
 //! components alone hold checked attempt references. Production adapters are
 //! intentionally absent until their physical enforcement is implemented.
 
+pub(crate) mod carry;
 pub(crate) mod chain;
 pub(crate) mod delivery;
 pub mod fenced_command;
@@ -55,6 +56,11 @@ async fn decorate(orch: &Orchestrator, mut request: OperatorRequest) -> Operator
     let available = consumer(orch, request.kind).await;
     request.unavailable_reason = match available {
         Err(error) => Some(error),
+        // An acceptance a restart interrupted waits for its machine to come
+        // back before it is carried; the read says so.
+        Ok(_) if matches!(request.state, RequestState::Accepted | RequestState::Acting) => {
+            carry::waiting(orch, &request).await
+        }
         Ok(_) if request.state != RequestState::Open => None,
         Ok(adapter) => {
             let stale = request.facts.as_ref().is_none_or(|facts| {
@@ -674,6 +680,27 @@ pub async fn withdraw(
     id: &str,
 ) -> Result<OperatorRequest, String> {
     let origin = origin(orch, request).await?;
+    let current = require_request(orch, id).await?;
+    if current.state != RequestState::Open {
+        // An acceptance a restart interrupted, still waiting for its machine,
+        // has had no effect: the filer may withdraw it. It settles with
+        // nothing run, and the withdrawal then applies to the open request.
+        let _gate = orch.operator_requests.carry_gate().lock().await;
+        let current = require_request(orch, id).await?;
+        if let Some(waiting) = carry::waiting(orch, &current).await {
+            let attempt = current
+                .attempts
+                .iter()
+                .find(|attempt| current.current_attempt.as_deref() == Some(attempt.id.as_str()))
+                .ok_or("the request has no current attempt")?;
+            carry::settle_unstarted(
+                orch,
+                attempt,
+                format!("withdrawn by its filer while it was {waiting}; nothing ran"),
+            )
+            .await?;
+        }
+    }
     store::withdraw_request(&orch.db.local, id, &origin.uri, &origin.home, now())
         .await
         .map_err(|error| error.to_string())?;
@@ -1127,6 +1154,7 @@ pub async fn accept(
             drain: facts.drain.clone(),
             fenced_command: facts.fenced_command.clone(),
             chained_from: None,
+            carried_from: None,
             secret_slot: None,
             operator: principal.clone(),
             appearance: appearance.clone(),
@@ -1455,6 +1483,11 @@ pub(crate) async fn dispatch_accepted(orch: &Orchestrator, event_id: &str) -> Re
             "Request acceptance has already been claimed or spent; no dispatch is repeated".into(),
         );
     }
+    // A runner stopping is no evidence about the act: leave the acceptance
+    // standing for the next runner, which dispatches or carries it.
+    if orch.fleet.runner_stopping_since().is_some() {
+        return Err("the runner is stopping; the acceptance stands for the next runner".into());
+    }
     let validation = async {
         let adapter = consumer(orch, expected.kind).await?;
         adapter.validate_snapshot(orch, &expected).await?;
@@ -1464,6 +1497,23 @@ pub(crate) async fn dispatch_accepted(orch: &Orchestrator, event_id: &str) -> Re
     let adapter = match validation {
         Ok(adapter) => adapter,
         Err(error) => {
+            // Accepted before this runner booted: the restart, not the
+            // operator's act, moved what the check compares. Measure again
+            // and carry it, reopen it, or wait for its machine.
+            let interrupted = store::get_attempt_by_event(&orch.db.local, event_id)
+                .await
+                .ok()
+                .flatten();
+            if let Some(interrupted) = interrupted {
+                match carry::evaluate_gated(orch, &interrupted).await {
+                    Ok(carry::Carry::Waiting(waiting)) => return Err(waiting),
+                    Ok(_) => return Ok(()),
+                    Err(_) => {}
+                }
+            }
+            if orch.fleet.runner_stopping_since().is_some() {
+                return Err(error);
+            }
             // No consumer claim or dispatch exists here. Positive knowledge
             // that no actor was launched permits settlement, not an old retry.
             store::fail_unclaimed_request(
@@ -1491,6 +1541,9 @@ pub(crate) async fn dispatch_accepted(orch: &Orchestrator, event_id: &str) -> Re
         adapter: adapter.clone(),
     };
     if let Err(error) = context.recheck(orch).await {
+        if orch.fleet.runner_stopping_since().is_some() {
+            return Err(error);
+        }
         store::report_request(
             &orch.db.local,
             &context.acceptance.attempt_id,

@@ -884,6 +884,7 @@ pub mod testing {
             drain: None,
             fenced_command: None,
             chained_from: None,
+            carried_from: None,
             secret_slot: None,
             operator: principal.clone(),
             appearance: AppearanceSnapshot::new(principal, evidence, vec![], None).unwrap(),

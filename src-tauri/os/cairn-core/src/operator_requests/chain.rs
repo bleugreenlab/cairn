@@ -275,6 +275,7 @@ async fn accept_child(
                 .await?,
             parent_binding_digest: parent.binding.digest.clone(),
         }),
+        carried_from: None,
         operator: parent.operator.clone(),
         appearance: parent.appearance.clone(),
         accepted_at: now(),
