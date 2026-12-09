@@ -2708,6 +2708,17 @@ async fn gate_parity_mismatches(
                 cairn_uri::ResourceKind::NodeArtifact | cairn_uri::ResourceKind::TaskArtifact
             )
     };
+    // An append to an issue's /comments is carried out as the issue's comment
+    // append, so with no payload it is refused there for carrying no content.
+    let carried_as_comment = |kind, mode, error: &str| {
+        kind == cairn_uri::ResourceKind::IssueComments
+            && mode == ChangeMode::Append
+            && cairn_common::contract::mutation_spec(
+                cairn_uri::ResourceKind::Issue,
+                ChangeMode::Append,
+            )
+            .is_some_and(|spec| error.contains(&format!("for '{}'", spec.label)))
+    };
     let samples = cairn_uri::samples::every_resource_variant();
     let mut mismatches = Vec::new();
     for &kind in kinds {
@@ -2747,6 +2758,7 @@ async fn gate_parity_mismatches(
                                         && failure
                                             .error
                                             .contains(super::artifacts::REPLACE_NEEDS_A_BODY))
+                                    || carried_as_comment(kind, mode, &failure.error)
                                 {
                                     Ok(())
                                 } else {
@@ -4144,5 +4156,197 @@ async fn issue_message_cc_keeps_channel_delivery_and_uses_direct_recipients() {
             .await
             .unwrap(),
         Some(0)
+    );
+}
+
+/// Seed a running `fix-carrier` task under the `builder` node that
+/// [`seed_running_node`] made, with a live run of its own.
+async fn seed_running_task(orch: &Orchestrator) {
+    exec_sql(
+        orch,
+        "INSERT INTO jobs(id, parent_job_id, execution_id, issue_id, project_id, status, node_name, uri_segment, created_at, updated_at) \
+         SELECT 'task-fix', id, execution_id, issue_id, project_id, 'running', 'Build', 'fix-carrier', 2, 2 FROM jobs WHERE id = 'job-stop'"
+            .to_string(),
+    )
+    .await;
+    exec_sql(
+        orch,
+        "INSERT INTO runs(id, issue_id, project_id, job_id, status, created_at, updated_at) \
+         SELECT 'run-task', issue_id, project_id, 'task-fix', 'live', 2, 2 FROM jobs WHERE id = 'job-stop'"
+            .to_string(),
+    )
+    .await;
+}
+
+/// The jobs a stored message with `content` was delivered to, in order.
+async fn recipients_of(orch: &Orchestrator, content: &str) -> Vec<String> {
+    let content = content.to_string();
+    orch.db
+        .local
+        .read(move |conn| {
+            let content = content.clone();
+            Box::pin(async move {
+                let mut rows = conn
+                    .query(
+                        "SELECT r.recipient_job_id FROM message_recipients r \
+                         JOIN messages m ON m.id = r.message_id \
+                         WHERE m.content = ?1 ORDER BY r.position",
+                        (content.as_str(),),
+                    )
+                    .await?;
+                let mut jobs = Vec::new();
+                while let Some(job) =
+                    cairn_core::internal::storage::next_opt_text(&mut rows, 0).await?
+                {
+                    jobs.push(job);
+                }
+                Ok(jobs)
+            })
+        })
+        .await
+        .unwrap()
+}
+
+/// The agent instructions say a message is sent by appending `content` to a
+/// node or task URI. Each form delivers one message to that recipient through
+/// the `/messages` path and answers with that path's reply.
+#[tokio::test]
+async fn a_content_append_to_a_node_or_task_address_sends_the_message() {
+    let orch = seeded_orch().await;
+    let (number, node_job, run) = seed_running_node(&orch).await;
+    seed_running_task(&orch).await;
+    let node = format!("cairn://p/cairn/{number}/1/builder");
+    let task = format!("{node}/task/fix-carrier");
+
+    let append = |target: String, content: &str| {
+        change_item(
+            &target,
+            ChangeMode::Append,
+            Some(serde_json::json!({"content": content})),
+        )
+    };
+    let bare = apply(&orch, &append(node.clone(), "to the node"))
+        .await
+        .unwrap();
+    let via_messages = apply(&orch, &append(format!("{node}/messages"), "to the node"))
+        .await
+        .unwrap();
+    assert_eq!(bare, via_messages, "one path, one reply");
+    assert!(!bare.contains("Adjusted:"), "{bare}");
+    assert_eq!(
+        recipients_of(&orch, "to the node").await,
+        vec![node_job.clone(), node_job.clone()]
+    );
+
+    apply(&orch, &append(task.clone(), "to the task"))
+        .await
+        .unwrap();
+    assert_eq!(recipients_of(&orch, "to the task").await, vec!["task-fix"]);
+
+    apply_as_run(
+        &orch,
+        &append("cairn:~/task/fix-carrier".into(), "from the parent"),
+        &run,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        recipients_of(&orch, "from the parent").await,
+        vec!["task-fix"]
+    );
+}
+
+/// `escalate` and `cc` mean on a bare node what they mean on its `/messages`.
+#[tokio::test]
+async fn a_node_message_append_takes_escalate_and_cc() {
+    let orch = seeded_orch().await;
+    let (number, node_job, _) = seed_running_node(&orch).await;
+    seed_running_task(&orch).await;
+    let node = format!("cairn://p/cairn/{number}/1/builder");
+    apply(
+        &orch,
+        &change_item(
+            &node,
+            ChangeMode::Append,
+            Some(serde_json::json!({
+                "content": "look now",
+                "escalate": true,
+                "cc": [format!("{node}/task/fix-carrier")],
+            })),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        recipients_of(&orch, "look now").await,
+        vec![node_job, "task-fix".to_string()]
+    );
+    let urgency = orch
+        .db
+        .local
+        .query_opt_text(
+            "SELECT urgency FROM messages WHERE content = 'look now'",
+            (),
+        )
+        .await
+        .unwrap();
+    assert_eq!(urgency.as_deref(), Some("interrupt"));
+}
+
+/// Without `content` the append is not one definite act, so it is refused; the
+/// refusal leads with the message action and its example, then names the
+/// node's patch actions, where a payload like `{action:"stop"}` belongs.
+#[tokio::test]
+async fn a_node_append_without_content_is_refused_naming_the_message_action_first() {
+    let orch = seeded_orch().await;
+    let (number, _, _) = seed_running_node(&orch).await;
+    let refusal = apply(
+        &orch,
+        &change_item(
+            &format!("cairn://p/cairn/{number}/1/builder"),
+            ChangeMode::Append,
+            Some(serde_json::json!({"action": "stop"})),
+        ),
+    )
+    .await
+    .unwrap_err()
+    .error;
+    let message = refusal.find("'send direct message'").expect(&refusal);
+    let example = refusal
+        .find("mode:\"append\",payload:{content:")
+        .expect(&refusal);
+    let stop = refusal.find("stop a running node").expect(&refusal);
+    let placement = refusal
+        .find("set or clear the node's placement default")
+        .expect(&refusal);
+    assert!(
+        message < example && example < stop && stop < placement,
+        "{refusal}"
+    );
+}
+
+/// An append to an issue's `/comments` is the comment append on the issue,
+/// and the reply names where it went.
+#[tokio::test]
+async fn a_content_append_to_issue_comments_adds_the_comment() {
+    let orch = seeded_orch().await;
+    let (issue_id, number) = seed_issue(&orch).await;
+    let summary = apply(
+        &orch,
+        &change_item(
+            &format!("cairn://p/cairn/{number}/comments"),
+            ChangeMode::Append,
+            Some(serde_json::json!({"content": "via the collection"})),
+        ),
+    )
+    .await
+    .unwrap();
+    let listed = comments::list(&orch.db.local, &issue_id).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].content, "via the collection");
+    assert_eq!(summary.matches("Adjusted:").count(), 1, "{summary}");
+    assert!(
+        summary.contains(&format!("`cairn://p/cairn/{number}`")),
+        "{summary}"
     );
 }

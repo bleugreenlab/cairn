@@ -48,7 +48,17 @@ pub fn affordance_spec_for_kind(
     for related in contract.related {
         if related.actions {
             if let Some(target) = contract_for(related.kind) {
-                push_mutation_specs(&mut actions, target, current);
+                // A related resource's act this one already offers under the
+                // same label and mode (a node's message append and its
+                // /messages append) is one act at two addresses: list it once.
+                for mutation in target.mutations {
+                    let offered = actions.iter().any(|action| {
+                        action.label == mutation.label && action.mode == mutation.mode.as_str()
+                    });
+                    if !offered {
+                        actions.push(action_spec(mutation.label, target, mutation, current));
+                    }
+                }
             }
         }
     }

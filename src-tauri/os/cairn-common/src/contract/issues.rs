@@ -514,7 +514,7 @@ pub(crate) const ISSUE_COMMENTS_CONTRACT: ResourceContract =
         kind: ResourceKind::IssueComments,
         uri_template: "cairn://p/{project}/{number}/comments",
         name: "Issue comments",
-        description: "Stored comments on an issue, each with its stable id, source (user or agent), and timestamp. Read-only here: post a new comment by appending to the issue URI (cairn://p/PROJECT/NUMBER); edit or delete an existing one through its cairn://p/PROJECT/NUMBER/comments/{id} member URI.",
+        description: "Stored comments on an issue, each with its stable id, source (user or agent), and timestamp. A new comment is an append to the issue URI (cairn://p/PROJECT/NUMBER); an append of content here is carried out there, and the reply says so. Edit or delete an existing one through its cairn://p/PROJECT/NUMBER/comments/{id} member URI.",
         read_projections: NO_PROJECTIONS,
         related: ISSUE_COMMENTS_RELATED,
         cross_actions: NO_CROSS_ACTIONS,

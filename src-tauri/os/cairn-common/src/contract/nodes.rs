@@ -12,7 +12,7 @@ pub(crate) const NODE_CONTRACT: ResourceContract =
         kind: ResourceKind::Node,
         uri_template: "cairn://p/{project}/{number}/{exec}/{node}",
         name: "Node summary",
-        description: "Execution node summary with status and metadata. A patch with action:stop interrupts a running node's active turn and parks its session warm (resumable, not a kill). A patch with executor sets the node's placement default, which its own run batches, terminals and REPLs inherit when a call names no executor (executor:null clears it); a patch carries action or executor, never both. A `pr` action node also reads back its live GitHub state and accepts merge/close/refresh/publish actions on this bare URI.",
+        description: "Execution node summary with status and metadata. An append of content sends the node a direct message, delivered exactly as an append to its /messages is. A patch with action:stop interrupts a running node's active turn and parks its session warm (resumable, not a kill). A patch with executor sets the node's placement default, which its own run batches, terminals and REPLs inherit when a call names no executor (executor:null clears it); a patch carries action or executor, never both. A `pr` action node also reads back its live GitHub state and accepts merge/close/refresh/publish actions on this bare URI.",
         read_projections: &[ProjectionSpec {
             key: "diff",
             values: "full (inline the live PR patch text on a pr action node)",
@@ -20,6 +20,13 @@ pub(crate) const NODE_CONTRACT: ResourceContract =
         related: NODE_RELATED,
         cross_actions: NO_CROSS_ACTIONS,
         mutations: &[
+            MutationSpec {
+                mode: ChangeMode::Append,
+                required: &[CONTENT],
+                optional: DIRECT_MESSAGE_OPTIONS,
+                label: "send direct message",
+                example: "write({changes:[{target:\"cairn://p/PROJECT/NUMBER/EXEC/NODE\",mode:\"append\",payload:{content:\"...\"}}]})",
+            },
             MutationSpec {
                 mode: ChangeMode::Patch,
                 required: &[NODE_ACTION],

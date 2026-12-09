@@ -346,7 +346,33 @@ pub(super) fn gate_resource_change(
     if candidates.len() > 1 {
         error.push_str(&render_alternatives(&candidates, spec));
     }
+    if missing.len() == spec.required.len() && !missing.is_empty() {
+        error.push_str(&render_other_modes(kind, item.mode));
+    }
     Err(build_failure(index, item, error))
+}
+
+/// The resource's mutations under every other mode. Named after a refusal whose
+/// payload carries none of the quoted mutation's required keys, since such a
+/// payload was most likely meant for one of these (`{action:"stop"}` appended
+/// to a node is the node's stop patch).
+fn render_other_modes(kind: ResourceKind, mode: ChangeMode) -> String {
+    let Some(contract) = contract_for(kind) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for spec in contract.mutations.iter().filter(|spec| spec.mode != mode) {
+        if out.is_empty() {
+            out.push_str(" Other mutations on this resource:");
+        }
+        out.push_str(&format!(
+            "\n- {} (mode={}): {}",
+            spec.label,
+            mode_name(spec.mode),
+            spec.example
+        ));
+    }
+    out
 }
 
 use cairn_common::adjustment::Adjustment;
@@ -473,6 +499,10 @@ pub async fn dispatch_resource_change_under_store(
     let resource = target_resource_for_request(orch, request, item)
         .await
         .map_err(|e| build_failure(index, item, e))?;
+    let (resource, readdressed) = match issues::comments_append_as_issue(index, item, &resource) {
+        Some((issue, note)) => (issue, Some(note)),
+        None => (resource, None),
+    };
     // An artifact `replace` is carried out as the create it means, so it meets
     // the gate and the writer as that create.
     let replaced_item = artifacts::replace_as_new_version(index, item, &resource)?;
@@ -807,6 +837,10 @@ pub async fn dispatch_resource_change_under_store(
         format!("{summary}\n\n{page}")
     } else {
         summary
+    };
+    let summary = match readdressed {
+        Some(note) => cairn_common::adjustment::with_summary(summary, &[note]),
+        None => summary,
     };
 
     if !dry_run {

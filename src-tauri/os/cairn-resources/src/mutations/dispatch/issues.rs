@@ -477,6 +477,36 @@ pub(super) async fn dispatch(
     Ok(Some(summary))
 }
 
+const COMMENTS_APPEND: &str =
+    "a new comment is an append to the issue itself; /comments holds the stored ones";
+
+/// An append to an issue's `/comments` asks for a new comment, which is an
+/// append to the issue: the issue it means and the `Adjusted:` line saying so,
+/// or `None` for any other write.
+pub(super) fn comments_append_as_issue(
+    index: usize,
+    item: &ChangeItem,
+    resource: &CairnResource,
+) -> Option<(CairnResource, cairn_common::adjustment::Adjustment)> {
+    let CairnResource::IssueComments { project, number } = resource else {
+        return None;
+    };
+    if item.mode != ChangeMode::Append {
+        return None;
+    }
+    let issue = CairnResource::Issue {
+        project: project.clone(),
+        number: *number,
+    };
+    let note = cairn_common::adjustment::Adjustment::new(
+        format!("changes[{index}].target"),
+        format!("`{}`", resource.to_uri()),
+        format!("`{}`", issue.to_uri()),
+        COMMENTS_APPEND,
+    );
+    Some((issue, note))
+}
+
 async fn endorsement_issue(
     orch: &Orchestrator,
     project: &str,

@@ -380,6 +380,8 @@ mod tests {
             ResourceKind::IssueMessages,
             ResourceKind::ProjectMessages,
             ResourceKind::TaskMessages,
+            ResourceKind::Node,
+            ResourceKind::Task,
         ] {
             assert_eq!(append_keys(kind), node, "{kind:?}");
         }
