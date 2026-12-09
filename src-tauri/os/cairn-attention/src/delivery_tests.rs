@@ -613,7 +613,10 @@ async fn catchup_statements_stay_on_their_indexes() {
         assert!(plan.contains(index), "{label} must use {index}:\n{plan}");
         assert!(!plan.contains("SCAN"), "{label} scans:\n{plan}");
         if label != "turn fallback" {
-            assert!(!plan.contains("SORTER"), "{label} sorts:\n{plan}");
+            assert!(
+                !cairn_db::storage::plan_has_sort(&plan),
+                "{label} sorts:\n{plan}"
+            );
         }
         if label == "job chat turns" || label == "window turns" {
             assert!(

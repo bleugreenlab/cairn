@@ -239,6 +239,38 @@ pub async fn query_plan(db: &LocalDb, sql: &str, binds: Vec<turso::Value>) -> St
     .unwrap()
 }
 
+/// Whether `plan` (one [`query_plan`] step, or all of them) orders or groups
+/// rows by materializing them first: a `USE SORTER FOR ORDER BY` / `GROUP BY`
+/// step, or a temp b-tree (`USE TEMP B-TREE FOR ORDER BY`, the heap sort newer
+/// Turso picks for an ORDER BY with a LIMIT, and `UNION`/`INTERSECT`/`EXCEPT
+/// USING TEMP B-TREE`). Engines spell a sort differently, so a guard matching
+/// one spelling passes on the other; every sort guard asks this instead.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn plan_has_sort(plan: &str) -> bool {
+    plan.contains("SORTER") || plan.contains("TEMP B-TREE")
+}
+
+#[cfg(test)]
+mod plan_has_sort_tests {
+    use super::plan_has_sort;
+
+    #[test]
+    fn every_engine_spelling_of_a_sort_is_a_sort() {
+        for step in [
+            "USE SORTER FOR ORDER BY",
+            "USE SORTER FOR GROUP BY",
+            "USE TEMP B-TREE FOR ORDER BY",
+            "UNION USING TEMP B-TREE",
+        ] {
+            let plan = format!("SEARCH m USING INDEX idx_messages_channel (channel_id=?)\n{step}");
+            assert!(plan_has_sort(&plan), "{plan}");
+        }
+        assert!(!plan_has_sort(
+            "SEARCH m USING INDEX idx_messages_channel (channel_id=?)\nSEARCH r USING PRIMARY KEY (rowid=?)"
+        ));
+    }
+}
+
 pub mod census;
 pub mod log_census;
 pub mod outbox;

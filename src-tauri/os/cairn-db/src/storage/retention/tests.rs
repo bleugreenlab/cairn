@@ -150,7 +150,7 @@ async fn every_selection_and_delete_seeks() {
         assert_seeks(&db, walk, 3, "idx_agent_waits_settled").await;
         let plan = query_plan(&db, walk, 3).await;
         assert!(
-            !plan.iter().any(|line| line.contains("SORTER")),
+            !plan.iter().any(|line| crate::storage::plan_has_sort(line)),
             "{walk} sorts: {plan:#?}"
         );
     }
@@ -195,7 +195,7 @@ async fn every_selection_and_delete_seeks() {
     .await;
     let plan = query_plan(&db, WATCHDOG_WALK, 3).await;
     assert!(
-        !plan.iter().any(|line| line.contains("SORTER")),
+        !plan.iter().any(|line| crate::storage::plan_has_sort(line)),
         "{plan:#?}"
     );
     for walk in [AD_HOC_RESOURCE_WALK, AD_HOC_DURATION_WALK] {
@@ -1699,7 +1699,7 @@ async fn run_queue_rows_go_an_hour_after_their_execution_settles() {
     assert!(
         !terminal_plan
             .iter()
-            .any(|p| p.contains("SORTER") || p.contains("TEMP B-TREE")),
+            .any(|p| crate::storage::plan_has_sort(p)),
         "{terminal_plan:?}"
     );
     let retirement_plan =
@@ -1724,7 +1724,7 @@ async fn run_queue_rows_go_an_hour_after_their_execution_settles() {
         let plan = query_plan(&db, sql, binds).await;
         println!("QUEUE ACTUAL EXPLAIN {sql}: {plan:?}");
         assert!(plan.iter().any(|p| p.contains(expected)), "{sql}: {plan:?}");
-        assert!(!plan.iter().any(|p| p.contains("SORTER") || p.contains("TEMP B-TREE")), "{sql}: {plan:?}");
+        assert!(!plan.iter().any(|p| crate::storage::plan_has_sort(p)), "{sql}: {plan:?}");
     }
     for (sql, binds) in [
         ("SELECT p.id,p.membership_id,p.status,p.reason FROM queue_placements p WHERE p.execution_id=?1 AND p.membership_id=(SELECT membership_id FROM run_queue WHERE execution_id=?1) AND p.scorer<>'demand' ORDER BY p.sequence DESC LIMIT 1", 1),
@@ -1734,7 +1734,7 @@ async fn run_queue_rows_go_an_hour_after_their_execution_settles() {
         let plan = query_plan(&db, sql, binds).await;
         println!("QUEUE SCALAR MEMBERSHIP EXPLAIN {sql}: {plan:?}");
         assert!(plan.iter().any(|p| p.contains("idx_queue_placements_membership")), "{sql}: {plan:?}");
-        assert!(!plan.iter().any(|p| p.starts_with("SCAN") || p.contains("SORTER") || p.contains("TEMP B-TREE")), "{sql}: {plan:?}");
+        assert!(!plan.iter().any(|p| p.starts_with("SCAN") || crate::storage::plan_has_sort(p)), "{sql}: {plan:?}");
     }
     let (old, recent) = (NOW - 2 * HOUR, NOW - HOUR / 6);
     db.execute_script(format!(

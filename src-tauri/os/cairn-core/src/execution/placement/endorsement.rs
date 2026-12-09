@@ -500,7 +500,7 @@ mod tests {
             println!("{sql}\n{plan}");
             assert!(plan.contains(index), "{plan}");
             assert!(plan.contains("SEARCH"), "{plan}");
-            assert!(!plan.contains("SORTER"), "{plan}");
+            assert!(!crate::storage::plan_has_sort(&plan), "{plan}");
         }
         assert!(read(&[], &[]).await.unwrap().is_empty());
         assert!(shares_of(&[], "t").await.unwrap().is_empty());

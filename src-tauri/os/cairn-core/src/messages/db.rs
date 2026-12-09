@@ -1338,7 +1338,7 @@ mod tests {
             plan.contains("idx_messages_channel (channel_type=? AND channel_id=?)"),
             "the page must seek its one channel:\n{plan}"
         );
-        assert!(!plan.contains("SORTER"), "{plan}");
+        assert!(!crate::storage::plan_has_sort(&plan), "{plan}");
         assert!(!plan.contains("SCAN messages"), "{plan}");
     }
 
@@ -1371,7 +1371,7 @@ mod tests {
                 .or_else(|| plan.find("SEARCH m USING PRIMARY KEY"))
                 .unwrap_or_else(|| panic!("each row fetches its message by key:\n{plan}"));
             assert!(recipients_first < then_message, "{plan}");
-            assert!(!plan.contains("SORTER"), "{plan}");
+            assert!(!crate::storage::plan_has_sort(&plan), "{plan}");
             assert!(!plan.contains("idx_messages_channel_created"), "{plan}");
         }
     }

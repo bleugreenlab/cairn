@@ -6910,7 +6910,9 @@ mod tests {
             "activity: each run's newest event is one seek of its sequence: {activity:#?}"
         );
         assert!(
-            !activity.iter().any(|step| step.contains("SORTER")),
+            !activity
+                .iter()
+                .any(|step| cairn_core::internal::storage::plan_has_sort(step)),
             "activity: ordering down to the newest event needs no sort: {activity:#?}"
         );
         let nodes = census_plan(&db, CHILD_NODES_SQL).await;

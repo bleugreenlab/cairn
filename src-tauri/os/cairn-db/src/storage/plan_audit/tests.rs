@@ -1279,7 +1279,7 @@ async fn fleet_observation_queries_seek_their_windows() {
     assert!(
         !last_plan
             .iter()
-            .any(|line| line.contains("SORT") || line.contains("TEMP B-TREE")),
+            .any(|line| crate::storage::plan_has_sort(line)),
         "{last_plan:#?}"
     );
     for plan in [&lost_plan, &last_plan] {

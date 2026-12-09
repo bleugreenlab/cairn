@@ -1149,7 +1149,7 @@ mod tests {
             "{plan}"
         );
         assert!(
-            !plan.contains("SCAN events") && !plan.contains("TEMP B-TREE"),
+            !plan.contains("SCAN events") && !crate::storage::plan_has_sort(&plan),
             "{plan}"
         );
     }

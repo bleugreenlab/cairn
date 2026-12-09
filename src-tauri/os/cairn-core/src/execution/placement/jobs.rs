@@ -1004,7 +1004,7 @@ mod tests {
             "{owner_plan}"
         );
         assert!(
-            !owner_plan.contains("SCAN ") && !owner_plan.contains("TEMP B-TREE"),
+            !owner_plan.contains("SCAN ") && !crate::storage::plan_has_sort(&owner_plan),
             "{owner_plan}"
         );
         db.execute("INSERT INTO run_queue(execution_id,issue_id,rank,added_at,owner_key) VALUES('ghost','ghost',1,1,?1)",
@@ -1059,7 +1059,7 @@ mod tests {
             "{seek}"
         );
         assert!(
-            !seek.contains("SCAN ") && !seek.contains("TEMP B-TREE"),
+            !seek.contains("SCAN ") && !crate::storage::plan_has_sort(&seek),
             "{seek}"
         );
         // Returning membership can request the same unapplied version again,
@@ -1106,12 +1106,12 @@ mod tests {
             "{cache_plan}"
         );
         assert!(
-            !cache_plan.contains("SCAN ") && !cache_plan.contains("TEMP B-TREE"),
+            !cache_plan.contains("SCAN ") && !crate::storage::plan_has_sort(&cache_plan),
             "{cache_plan}"
         );
         assert!(plan.contains("idx_queue_placements_job"), "{plan}");
         assert!(
-            !plan.contains("SCAN ") && !plan.contains("TEMP B-TREE"),
+            !plan.contains("SCAN ") && !crate::storage::plan_has_sort(&plan),
             "{plan}"
         );
     }

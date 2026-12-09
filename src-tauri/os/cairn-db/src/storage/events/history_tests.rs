@@ -585,7 +585,7 @@ async fn the_hot_statements_stay_on_their_indexes() {
     let plan_uses = |plan: &str, index: &str| {
         assert!(plan.contains(index), "expected {index}, got {plan}");
         assert!(!plan.contains("SCAN"), "a scan: {plan}");
-        assert!(!plan.contains("SORTER"), "a sort: {plan}");
+        assert!(!crate::storage::plan_has_sort(plan), "a sort: {plan}");
     };
     let filter = EventFilter::default();
 
@@ -711,7 +711,7 @@ async fn the_hot_statements_stay_on_their_indexes() {
             by_id.contains("SEARCH")
                 && !by_id.contains("SCAN")
                 && !by_id.contains("idx_events_run")
-                && !by_id.contains("SORTER"),
+                && !crate::storage::plan_has_sort(&by_id),
             "{by_id}"
         );
         let mut scopes = runs;
@@ -723,7 +723,9 @@ async fn the_hot_statements_stay_on_their_indexes() {
     }
     let locate = query_plan(&db, statements::LOCATE_EVENT, vec![text("event")]).await;
     assert!(
-        locate.contains("SEARCH") && !locate.contains("SCAN") && !locate.contains("SORTER"),
+        locate.contains("SEARCH")
+            && !locate.contains("SCAN")
+            && !crate::storage::plan_has_sort(&locate),
         "{locate}"
     );
 
@@ -1351,7 +1353,7 @@ async fn filtered_window_keeps_the_run_sequence_plan() {
     let plan_uses = |plan: &str, index: &str| {
         assert!(plan.contains(index), "expected {index}, got {plan}");
         assert!(!plan.contains("SCAN"), "a scan: {plan}");
-        assert!(!plan.contains("SORTER"), "a sort: {plan}");
+        assert!(!crate::storage::plan_has_sort(plan), "a sort: {plan}");
     };
     plan_uses(
         &query_plan(
@@ -1554,7 +1556,9 @@ async fn rowid_lookup_seeks_the_hot_rowid_not_the_whole_run() {
     .await;
     assert!(plan.contains("SEARCH") && plan.contains("rowid"), "{plan}");
     assert!(
-        !plan.contains("SCAN") && !plan.contains("idx_events_run") && !plan.contains("SORTER"),
+        !plan.contains("SCAN")
+            && !plan.contains("idx_events_run")
+            && !crate::storage::plan_has_sort(&plan),
         "{plan}"
     );
 }

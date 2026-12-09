@@ -441,7 +441,7 @@ async fn bounds_and_windows_seek_rather_than_scan() {
     let window = window_sql(&quoted, "1");
     let plan = query_plan(&db, &window).await;
     assert!(plan.contains("SEARCH"), "{window}: {plan}");
-    assert!(!plan.contains("SORT"), "{window}: {plan}");
+    assert!(!crate::storage::plan_has_sort(&plan), "{window}: {plan}");
     let program = program(&db, &window).await;
     assert!(
         program.iter().any(|(_, op, _)| op.starts_with("Seek")),
@@ -458,7 +458,7 @@ async fn history_event_pages_seek_the_run_sequence_index() {
     let sql = history_events_sql("1");
     let plan = query_plan(&db, &sql).await;
     assert!(plan.contains("idx_events_run_sequence"), "{plan}");
-    assert!(!plan.contains("SORT"), "{plan}");
+    assert!(!crate::storage::plan_has_sort(&plan), "{plan}");
 }
 
 async fn seed_project(db: &LocalDb) {

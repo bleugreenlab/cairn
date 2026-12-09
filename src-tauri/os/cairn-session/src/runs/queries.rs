@@ -4476,7 +4476,7 @@ mod tests {
         assert!(
             events_plan.contains("idx_events_run_sequence")
                 && !events_plan.contains("SCAN")
-                && !events_plan.contains("SORTER"),
+                && !cairn_db::storage::plan_has_sort(&events_plan),
             "a run's events past a sequence are a range seek: {events_plan}"
         );
     }
@@ -4641,9 +4641,9 @@ mod tests {
             "the page step must seek idx_events_run_sequence, got {page_plan:?}"
         );
         assert!(
-            !page_plan.iter().any(|step| step.contains("SCAN")
-                || step.contains("SORT")
-                || step.contains("B-TREE")),
+            !page_plan
+                .iter()
+                .any(|step| step.contains("SCAN") || cairn_db::storage::plan_has_sort(step)),
             "the page step must neither scan nor sort, got {page_plan:?}"
         );
 
@@ -4679,9 +4679,9 @@ mod tests {
             delta_plan
                 .iter()
                 .any(|step| step.contains("idx_events_session_id"))
-                && !delta_plan.iter().any(|step| step.contains("SCAN")
-                    || step.contains("SORT")
-                    || step.contains("B-TREE")),
+                && !delta_plan
+                    .iter()
+                    .any(|step| step.contains("SCAN") || cairn_db::storage::plan_has_sort(step)),
             "delta must seek its session and rowid cursor: {delta_plan:?}"
         );
 

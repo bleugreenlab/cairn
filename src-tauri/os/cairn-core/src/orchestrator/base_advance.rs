@@ -5919,9 +5919,8 @@ mod tests {
             "dependents must be sought on project and base branch, got\n{plan}"
         );
         assert!(
-            !plan.lines().any(|step| step.starts_with("SCAN ")
-                || step.contains("SORTER")
-                || step.contains("TEMP B-TREE")),
+            !plan.lines().any(|step| step.starts_with("SCAN "))
+                && !crate::storage::plan_has_sort(&plan),
             "no table walk or sort, got\n{plan}"
         );
     }

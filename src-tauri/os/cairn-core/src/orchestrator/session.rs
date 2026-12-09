@@ -5684,7 +5684,7 @@ mod tests {
             "the read must seek its one channel:\n{plan}"
         );
         assert!(
-            !plan.contains("SORTER"),
+            !crate::storage::plan_has_sort(&plan),
             "a sorter materializes the whole channel instead of stopping at the limit:\n{plan}"
         );
         assert!(!plan.contains("SCAN messages"), "{plan}");

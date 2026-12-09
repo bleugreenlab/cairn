@@ -1963,7 +1963,7 @@ mod tests {
             println!("{plan}");
             assert!(plan.contains(index), "{plan}");
             assert!(
-                !plan.contains("SCAN ") && !plan.contains("TEMP B-TREE"),
+                !plan.contains("SCAN ") && !crate::storage::plan_has_sort(&plan),
                 "{plan}"
             );
         }

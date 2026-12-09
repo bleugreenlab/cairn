@@ -110,7 +110,7 @@ async fn lost_calls_note_reads_the_turns_answers_not_its_history() {
         answers.contains("idx_events_turn_call_answers")
             && !answers.contains("idx_events_type_run")
             && !answers.contains("SCAN")
-            && !answers.contains("SORTER"),
+            && !crate::storage::plan_has_sort(&answers),
         "the answers are a seek on the partial index: {answers}"
     );
     let calls =

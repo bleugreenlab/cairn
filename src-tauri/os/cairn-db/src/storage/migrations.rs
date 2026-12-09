@@ -2885,7 +2885,7 @@ mod tests {
         // this test pins is that the index supplies the order, which is what
         // lets the limit stop early at all.
         assert!(
-            !plan.iter().any(|step| step.contains("SORTER")),
+            !plan.iter().any(|step| crate::storage::plan_has_sort(step)),
             "the index order must satisfy ORDER BY without a sort, got {plan:?}"
         );
     }

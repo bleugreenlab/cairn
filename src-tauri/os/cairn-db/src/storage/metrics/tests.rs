@@ -462,7 +462,10 @@ async fn assert_plan(db: &LocalDb, sql: &str, binds: usize, indexes: &[&str]) {
     for index in indexes {
         assert!(plan.contains(index), "{sql}\nwants {index}:\n{plan}");
     }
-    assert!(!plan.contains("SORTER"), "{sql} sorts:\n{plan}");
+    assert!(
+        !crate::storage::plan_has_sort(&plan),
+        "{sql} sorts:\n{plan}"
+    );
     for table in ["metrics", "metric_readings"] {
         assert!(
             !plan
@@ -547,7 +550,7 @@ async fn every_metric_statement_seeks_its_index() {
                 .contains("idx_metric_readings_metric_at (metric_id=? AND at_ms>=? AND at_ms<=?)"),
         "the cursor is a seek, not a post-filter:\n{history}"
     );
-    assert!(!history.contains("SORTER"), "{history}");
+    assert!(!crate::storage::plan_has_sort(&history), "{history}");
 }
 
 /// A witness that the assertions above can fail: without the due index the

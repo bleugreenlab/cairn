@@ -580,6 +580,6 @@ mod tests {
             plan.contains("sqlite_autoindex_message_recipients_1 (message_id=?)"),
             "{plan}"
         );
-        assert!(!plan.contains("SORTER"), "{plan}");
+        assert!(!cairn_db::storage::plan_has_sort(&plan), "{plan}");
     }
 }

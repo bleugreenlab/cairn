@@ -69,7 +69,7 @@ mod tests {
             "candidate discovery must read narrow job facts, not job rows: {plan}"
         );
         assert!(!plan.contains("executions"), "{plan}");
-        assert!(!plan.contains("SORTER"), "{plan}");
+        assert!(!crate::storage::plan_has_sort(&plan), "{plan}");
         assert!(!plan.contains("ephemeral"), "{plan}");
     }
 
