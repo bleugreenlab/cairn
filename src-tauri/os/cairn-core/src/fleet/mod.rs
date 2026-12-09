@@ -196,7 +196,9 @@ use residency_routes::{
     acquired_residency_holder, judge_link, pipe_floor_work, GrantedCell, PreviousHome,
     ResidencyRoute,
 };
-pub(crate) use residency_routes::{describe_quiet_ms, EnvironmentEviction, EvictionCause};
+pub(crate) use residency_routes::{
+    describe_quiet_ms, EnvironmentEviction, EvictionCause, HomeReattachment,
+};
 #[cfg(test)]
 pub(crate) use residency_routes::{residency_placement_request_for_test, residency_queue_entry_id};
 pub use residency_routes::{DrainResidents, HeldEnvironment};
@@ -1456,6 +1458,10 @@ pub struct Fleet {
     /// runner restart costs one placement on the runner's platform, and a live
     /// home's route persists anyway.
     previous_homes: Arc<Mutex<HashMap<String, PreviousHome>>>,
+    /// Each reattachment to an environment a machine already holds, by
+    /// holder, while its answer is outstanding. What a batch waiting on that
+    /// answer reads to say where it waits.
+    reattaching_homes: Arc<Mutex<HashMap<String, residency_routes::Reattaching>>>,
     /// When each absent executor was first observed to be absent, which is what
     /// separates a link that flapped from a machine that left. Stamped when a
     /// connection goes away and when an acquisition first finds a route with no

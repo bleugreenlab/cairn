@@ -10392,6 +10392,14 @@ pub fn home_wait_sentence(occupant: &occupancy::Occupant, home_machine: Option<&
     if occupant.request_id.starts_with("terminal-refresh:") {
         return "waiting for the job's residency: reconciling its terminal checkout".into();
     }
+    // Without a machine the occupant has not got the home yet: it has not
+    // started, and its own page says what its acquisition waits on.
+    if occupant.executor_id.is_none() {
+        return format!(
+            "waiting for the job's residency: `{}` holds it and has not started, still acquiring the job's execution environment",
+            occupant.handle
+        );
+    }
     let on = home_machine
         .map(|machine| format!(" on {machine}"))
         .unwrap_or_default();
@@ -10404,6 +10412,111 @@ pub fn home_wait_sentence(occupant: &occupancy::Occupant, home_machine: Option<&
 /// How often a batch waiting for its job's home looks again when no vacancy
 /// wakes it, which bounds how late a stop between checks takes effect.
 const HOME_WAIT_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How often a batch acquiring its job's home looks at what that acquisition
+/// is waiting on.
+const HOME_ACQUISITION_WATCH: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What a batch rejoining its job's existing home says while the machine
+/// holding it has not handed it over, and the refusal it settles with once
+/// that has outlasted the batch's declared bound.
+#[derive(Debug, PartialEq, Eq)]
+struct HomeReattachmentWait {
+    waiting: String,
+    refusal: Option<String>,
+}
+
+fn home_reattachment_wait(
+    reattachment: &crate::fleet::HomeReattachment,
+    budget: Option<std::time::Duration>,
+    now_unix_ms: u64,
+) -> HomeReattachmentWait {
+    let machine = &reattachment.executor_name;
+    let doing = reattachment
+        .phase
+        .clone()
+        .unwrap_or_else(|| format!("{machine} has not answered yet"));
+    let since = chrono::DateTime::from_timestamp_millis(reattachment.since_unix_ms as i64)
+        .map(|at| format!(" (since {})", at.format("%H:%M:%SZ")))
+        .unwrap_or_default();
+    let waited_ms = now_unix_ms.saturating_sub(reattachment.since_unix_ms);
+    let refusal = budget
+        .filter(|budget| u128::from(waited_ms) > budget.as_millis())
+        .map(|budget| {
+            format!(
+                "its job's execution environment already exists on {machine}, but {machine} did not hand it over within this batch's declared {} timeout: {doing}. Nothing was being built for it, so the batch is answered now rather than held to the batch ceiling; run it again, or declare a longer timeout to wait longer",
+                describe_budget(budget)
+            )
+        });
+    HomeReattachmentWait {
+        waiting: format!("acquiring the job's execution environment on {machine}: {doing}{since}"),
+        refusal,
+    }
+}
+
+fn describe_budget(budget: std::time::Duration) -> String {
+    let seconds = budget.as_secs();
+    if seconds >= 60 && seconds.is_multiple_of(60) {
+        format!("{}m", seconds / 60)
+    } else {
+        format!("{seconds}s")
+    }
+}
+
+/// Await a job home's acquisition. While it is rejoining a home a machine
+/// already holds, the batch's waiting line (and the log, on each change) says
+/// which machine and what that machine reports the rejoin is waiting behind,
+/// and a rejoin that outlasts `budget` is refused naming it.
+async fn acquire_home_reporting(
+    orch: &Orchestrator,
+    control: &BatchControl,
+    request_id: &str,
+    job_id: &str,
+    budget: Option<std::time::Duration>,
+    acquisition: impl std::future::Future<
+        Output = Result<
+            cairn_common::executor_protocol::ResidencyFence,
+            crate::fleet::placement::PlacementRefusal,
+        >,
+    >,
+) -> Result<
+    cairn_common::executor_protocol::ResidencyFence,
+    crate::fleet::placement::PlacementRefusal,
+> {
+    let holder = cairn_common::executor_protocol::ResidencyHolder::Job {
+        job_id: job_id.to_owned(),
+    };
+    let mut acquisition = std::pin::pin!(acquisition);
+    let mut said: Option<String> = None;
+    loop {
+        tokio::select! {
+            acquired = &mut acquisition => return acquired,
+            () = tokio::time::sleep(HOME_ACQUISITION_WATCH) => {}
+        }
+        let Some(reattachment) = orch.fleet.home_reattachment(&holder) else {
+            if said.take().is_some() {
+                control
+                    .set_waiting("acquiring the job's execution environment".to_string())
+                    .await;
+            }
+            continue;
+        };
+        let wait = home_reattachment_wait(&reattachment, budget, crate::fleet::unix_time_ms());
+        if said.as_deref() != Some(wait.waiting.as_str()) {
+            log::info!("run batch {request_id} is {}", wait.waiting);
+            control.set_waiting(wait.waiting.clone()).await;
+            said = Some(wait.waiting);
+        }
+        if let Some(refusal) = wait.refusal {
+            log::warn!(
+                "run batch {request_id} stops acquiring its job's execution environment: {refusal}"
+            );
+            return Err(crate::fleet::placement::PlacementRefusal::structural(
+                refusal,
+            ));
+        }
+    }
+}
 
 impl BatchPlacement {
     /// Where this attempt runs, now that the environment's machine is known.
@@ -10993,18 +11106,30 @@ async fn place_and_run_attempts(
             // so it is never placed on a machine the batch would refuse. The
             // scratch affinity guess reaches it only as a price: the template's
             // estimate of what each machine would cost to bring current.
+            //
+            // That rule is for building. Rejoining a home a machine already
+            // holds builds nothing, so while that is what acquisition is
+            // doing the batch says what the machine is doing about it, and is
+            // answered once that has outlasted its own declared bound.
             Some(environment) => match cancelled
-                .until(crate::fleet::residency::acquire_job_residency(
+                .until(acquire_home_reporting(
                     orch,
-                    &environment.db,
+                    control,
+                    &request_id,
                     &environment.job_id,
-                    &environment.base_commit,
-                    placement.ceiling_horizon_unix_ms,
-                    placement.template.waiting_since_unix_ms,
-                    placement.home_selector.as_ref(),
-                    placement.template.scratch_sync.clone(),
-                    &placement.template.required_peer_features,
-                    placement.template.fenced_spawn,
+                    placement.capacity_wait_budget,
+                    crate::fleet::residency::acquire_job_residency(
+                        orch,
+                        &environment.db,
+                        &environment.job_id,
+                        &environment.base_commit,
+                        placement.ceiling_horizon_unix_ms,
+                        placement.template.waiting_since_unix_ms,
+                        placement.home_selector.as_ref(),
+                        placement.template.scratch_sync.clone(),
+                        &placement.template.required_peer_features,
+                        placement.template.fenced_spawn,
+                    ),
                 ))
                 .await
             {
@@ -15775,6 +15900,64 @@ mod tests {
     pub use super::testing::*;
     use super::*;
     use cairn_common::executor_protocol::CellCommandClass;
+
+    /// cairn/8669: a batch rejoining its job's existing home names the machine
+    /// and what that machine says it waits behind, and is refused only once
+    /// that wait outlasts its own declared bound; an undeclared batch keeps
+    /// the ceiling.
+    #[test]
+    fn a_rejoining_batch_names_what_it_waits_behind_and_is_answered_past_its_bound() {
+        let since = 1_765_234_480_000; // 2025-12-08T22:54:40Z
+        let blocked = crate::fleet::HomeReattachment {
+            executor_name: "bginf-studio".into(),
+            since_unix_ms: since,
+            phase: Some(
+                "waiting for this execution environment's operation lock, held by the dependency catalog publication after batch 0b1961b2"
+                    .into(),
+            ),
+        };
+        let ten_minutes = Some(std::time::Duration::from_secs(600));
+        let early = home_reattachment_wait(&blocked, ten_minutes, since + 60_000);
+        assert_eq!(
+            early.waiting,
+            "acquiring the job's execution environment on bginf-studio: waiting for this execution environment's operation lock, held by the dependency catalog publication after batch 0b1961b2 (since 22:54:40Z)"
+        );
+        assert_eq!(early.refusal, None);
+        let late = home_reattachment_wait(&blocked, ten_minutes, since + 600_001);
+        assert_eq!(late.waiting, early.waiting, "the line does not churn");
+        let refusal = late.refusal.expect("past its declared bound");
+        assert!(refusal.contains("declared 10m timeout"), "{refusal}");
+        assert!(
+            refusal.contains("dependency catalog publication after batch 0b1961b2"),
+            "{refusal}"
+        );
+        assert_eq!(
+            home_reattachment_wait(&blocked, None, since + 6 * 3_600_000).refusal,
+            None,
+            "a batch that declared nothing waits on the ceiling"
+        );
+        let silent = crate::fleet::HomeReattachment {
+            phase: None,
+            ..blocked
+        };
+        assert!(home_reattachment_wait(&silent, None, since)
+            .waiting
+            .contains("bginf-studio has not answered yet"));
+    }
+
+    /// A committing batch behind an occupant that has not got the home yet
+    /// says so, rather than that the occupant is running.
+    #[test]
+    fn a_home_wait_behind_an_unstarted_occupant_says_it_has_not_started() {
+        let acquiring = occupancy::Occupant {
+            executor_id: None,
+            ..testing::busy_home()
+        };
+        let waiting = home_wait_sentence(&acquiring, None);
+        assert!(waiting.contains("has not started"), "{waiting}");
+        assert!(!waiting.contains("running"), "{waiting}");
+    }
+
     /// A service's default branch is not a `branch:` the service asked for: it
     /// places a tree-bound batch on the base tip and leaves a host batch (an
     /// MCP tool, a machine service's included) on the host, verdict-only either way. A

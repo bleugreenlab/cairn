@@ -7354,6 +7354,15 @@ pub struct LearnedResourceEstimate {
 /// cards republish their facts. It only observes frames and fields every
 /// executor already sends; nothing it sends an executor changes.
 ///
+/// cairn/8669 does not move the number. An executor now gives a held cell back
+/// to its residency as soon as a deferred dependency-catalog publication has
+/// read it, rather than after the publication's comparison, activation and
+/// pruning, and a residency acquisition kept behind its environment's
+/// operation lock names what holds it in the existing in-flight residency
+/// progress diagnostic. The runner only reads that diagnostic, and the time it
+/// was set, from the snapshot it already receives. No frame, field or variant
+/// changes, and an older executor simply reports no lock holder.
+///
 /// cairn/8620 does not move the number. The runner now judges whether a
 /// completion was built from nothing by its command class as well: only a
 /// Rust compile is held to `BuildJobProcesses::speaks_for_a_typical_job`, so a

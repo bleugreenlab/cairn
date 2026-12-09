@@ -1055,6 +1055,7 @@ impl Fleet {
         original: &ResidencyAcquireRequest,
     ) -> Reattached {
         let holder = acquisition.holder.clone();
+        let reattaching = ReattachingGuard::begin(self, &holder, executor_id);
         let result = self
             .operate_residency_rpc(
                 orch,
@@ -1063,6 +1064,7 @@ impl Fleet {
                 },
             )
             .await;
+        drop(reattaching);
         if !matches!(
             result,
             ResidencyResult::Failed {
@@ -1087,6 +1089,41 @@ impl Fleet {
         ))
         .await;
         Reattached::RouteForgotten
+    }
+
+    /// The reattachment to `holder`'s existing environment that is waiting on
+    /// its machine, if one is, with the phase that machine last reported for
+    /// it. A reattachment builds nothing (the machine converges on what it
+    /// holds or answers that it holds nothing), so time spent here is time
+    /// spent behind another operation on that environment, and the phase
+    /// names it when the machine knows.
+    pub(crate) fn home_reattachment(&self, holder: &ResidencyHolder) -> Option<HomeReattachment> {
+        let Reattaching {
+            executor_id,
+            since_unix_ms,
+            ..
+        } = self
+            .reattaching_homes
+            .lock()
+            .unwrap()
+            .get(&holder.storage_key())
+            .cloned()?;
+        let phase = self
+            .lock_connections()
+            .get(&executor_id)
+            .and_then(|entry| {
+                entry
+                    .snapshot
+                    .in_flight_residency_operations
+                    .get(&residency_queue_entry_id(holder))
+                    .cloned()
+            })
+            .and_then(|evidence| evidence.diagnostic);
+        Some(HomeReattachment {
+            executor_name: self.executor_name_for_text(&executor_id),
+            since_unix_ms,
+            phase,
+        })
     }
 
     /// Drop the one route, and the grant evidence beside it, that says
@@ -3725,6 +3762,64 @@ impl Fleet {
 
 /// Stable request identity for an acquisition; the runner queue mints a distinct
 /// entry id for each fresh attempt at this holder.
+/// One reattachment in flight, as [`Fleet::home_reattachment`] reads it.
+#[derive(Clone, Debug)]
+pub(crate) struct Reattaching {
+    executor_id: String,
+    since_unix_ms: u64,
+    /// Which reattachment this is, so one that ends never clears another's
+    /// record for the same holder.
+    token: u64,
+}
+
+/// A reattachment waiting on the machine that holds its environment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HomeReattachment {
+    pub executor_name: String,
+    pub since_unix_ms: u64,
+    /// What that machine last said the reattachment is doing, when it said.
+    pub phase: Option<String>,
+}
+
+struct ReattachingGuard {
+    homes: Arc<std::sync::Mutex<HashMap<String, Reattaching>>>,
+    key: String,
+    token: u64,
+}
+
+impl ReattachingGuard {
+    fn begin(fleet: &Fleet, holder: &ResidencyHolder, executor_id: &str) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let token = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let key = holder.storage_key();
+        fleet.reattaching_homes.lock().unwrap().insert(
+            key.clone(),
+            Reattaching {
+                executor_id: executor_id.to_owned(),
+                since_unix_ms: unix_time_ms(),
+                token,
+            },
+        );
+        Self {
+            homes: fleet.reattaching_homes.clone(),
+            key,
+            token,
+        }
+    }
+}
+
+impl Drop for ReattachingGuard {
+    fn drop(&mut self) {
+        let mut homes = self.homes.lock().unwrap_or_else(|e| e.into_inner());
+        if homes
+            .get(&self.key)
+            .is_some_and(|reattaching| reattaching.token == self.token)
+        {
+            homes.remove(&self.key);
+        }
+    }
+}
+
 pub(crate) fn residency_queue_entry_id(holder: &ResidencyHolder) -> String {
     format!("residency-acquire:{}", holder.storage_key())
 }
