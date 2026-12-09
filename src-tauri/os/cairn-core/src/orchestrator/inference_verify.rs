@@ -2373,6 +2373,7 @@ profiles:
       server: llamaCpp
       args: [-m, "{weights}", --port, "{port}", -c, "40960"]
       mounts: [{from: {kind: hfCache}, to: /models, readOnly: true}]
+      host: {networkHost: true}
     requirements: {machines: 1}
   - id: chat
     model:
@@ -2385,6 +2386,7 @@ profiles:
       image: x@sha256:afdc5265d1cfc729ad3ebaac59fd60e5d15c3b7aef455d7dc16bc1dccbc4dc64
       server: vllm
       args: [vllm, serve, "{model}", --port, "{port}", --max-model-len, "262144"]
+      host: {networkHost: true}
     requirements: {machines: 1}
   - id: decide
     model:
@@ -2399,6 +2401,7 @@ profiles:
       image: x@sha256:afdc5265d1cfc729ad3ebaac59fd60e5d15c3b7aef455d7dc16bc1dccbc4dc64
       server: vllm
       args: [serve, "{model}", --port, "{port}"]
+      host: {networkHost: true}
     requirements: {machines: 1}
   - id: logprobs
     model:
@@ -2412,6 +2415,7 @@ profiles:
       image: x@sha256:afdc5265d1cfc729ad3ebaac59fd60e5d15c3b7aef455d7dc16bc1dccbc4dc64
       server: vllm
       args: [vllm, serve, "{model}", --port, "{port}"]
+      host: {networkHost: true}
     requirements: {machines: 1}
   - id: old
     model: {name: chat/Model}
