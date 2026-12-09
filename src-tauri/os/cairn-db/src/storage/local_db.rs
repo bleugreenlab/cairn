@@ -4265,42 +4265,47 @@ fn may_commit(sql: &str) -> bool {
 /// the poll it returned on. A commit that returned on a re-poll the engine
 /// never asked for was a lost wakeup that the re-poll contained; one that
 /// returned on an engine wake was a real wait that the re-poll only observed.
-async fn watched_commit<T>(
+fn watched_commit<T>(
     commit: impl Future<Output = turso::Result<T>>,
     slot: &ConnectionSlot,
-) -> turso::Result<T> {
-    watched_commit_parts(commit, &slot.holder, &slot.gate).await
+) -> impl Future<Output = turso::Result<T>> + Captures<&'_ ()> {
+    watched_commit_parts(commit, &slot.holder, &slot.gate)
 }
 
-async fn watched_commit_parts<T>(
+fn watched_commit_parts<'s, T>(
     commit: impl Future<Output = turso::Result<T>>,
-    holder: &Holder,
-    gate: &ConnectionGate,
-) -> turso::Result<T> {
-    let bounds = CommitWatchBounds::PRODUCTION;
-    let (result, watch) = watch_commit(commit, bounds, |pending, repolls| {
-        log::info!(
-            "slow commit: {} pending {} ms, re-polled {repolls} times; {}",
-            holder.statement(),
-            pending.as_millis(),
-            gate.neighbourhood(),
-        );
+    holder: &'s Holder,
+    gate: &'s ConnectionGate,
+) -> impl Future<Output = turso::Result<T>> + Captures<&'s ()> {
+    // Statements and row stepping both await this watch. Build its engine and
+    // timer state off-frame so each caller carries only a pointer, including
+    // in unoptimized builds where Box::pin alone leaves construction inline.
+    off_frame(move || async move {
+        let bounds = CommitWatchBounds::PRODUCTION;
+        let (result, watch) = watch_commit(commit, bounds, |pending, repolls| {
+            log::info!(
+                "slow commit: {} pending {} ms, re-polled {repolls} times; {}",
+                holder.statement(),
+                pending.as_millis(),
+                gate.neighbourhood(),
+            );
+        })
+        .await;
+        if watch.elapsed >= bounds.slow_after || watch.returned_on == ReturnedOn::Repoll {
+            let outcome = match &result {
+                Ok(_) => "committed".to_owned(),
+                Err(error) => format!("failed: {error}"),
+            };
+            log::info!(
+                "slow commit: {} returned after {} ms, re-polled {} times, returned on {}; {outcome}",
+                holder.statement(),
+                watch.elapsed.as_millis(),
+                watch.repolls,
+                watch.returned_on,
+            );
+        }
+        result
     })
-    .await;
-    if watch.elapsed >= bounds.slow_after || watch.returned_on == ReturnedOn::Repoll {
-        let outcome = match &result {
-            Ok(_) => "committed".to_owned(),
-            Err(error) => format!("failed: {error}"),
-        };
-        log::info!(
-            "slow commit: {} returned after {} ms, re-polled {} times, returned on {}; {outcome}",
-            holder.statement(),
-            watch.elapsed.as_millis(),
-            watch.repolls,
-            watch.returned_on,
-        );
-    }
-    result
 }
 
 async fn run_tx(conn: &TrackedConnection, begin_sql: &str, body: &mut dyn TxBody) -> TxAttempt {
