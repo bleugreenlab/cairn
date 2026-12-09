@@ -4041,9 +4041,26 @@ async fn question_resource_patch_requires_a_caller_instead_of_impersonating_the_
 }
 
 #[tokio::test]
-async fn issue_message_cc_keeps_channel_delivery_and_uses_direct_recipients() {
+async fn issue_message_delivers_one_reader_copy_and_cc_with_sibling_notice() {
     let orch = seeded_orch().await;
     let (number, job, _) = seed_running_node(&orch).await;
+    // Keep the builder the newest top-level node, hence the issue's reader.
+    exec_sql(
+        &orch,
+        "INSERT INTO jobs(id, execution_id, recipe_node_id, issue_id, project_id, node_name, status, created_at, updated_at, uri_segment) \
+         SELECT 'job-sibling', execution_id, 'reviewer', issue_id, project_id, 'Reviewer', 'running', 0, 0, 'reviewer' \
+         FROM jobs WHERE id = 'job-stop'"
+            .to_string(),
+    )
+    .await;
+    exec_sql(
+        &orch,
+        "INSERT INTO runs(id, issue_id, project_id, job_id, status, created_at, updated_at) \
+         SELECT 'run-sibling', issue_id, project_id, 'job-sibling', 'live', 0, 0 \
+         FROM jobs WHERE id = 'job-sibling'"
+            .to_string(),
+    )
+    .await;
     let project_id = cairn_core::internal::mcp::handlers::run_context::project_id_by_key(
         &orch.db.local,
         "cairn",
@@ -4076,15 +4093,49 @@ async fn issue_message_cc_keeps_channel_delivery_and_uses_direct_recipients() {
             )
             .await
             .unwrap(),
-        Some(2)
+        Some(3)
     );
+    let channel_id = orch.db.local.query_one(
+        "SELECT id FROM messages WHERE channel_type = 'issue' AND channel_id = ?1 AND content = 'channel and cc'",
+        (format!("cairn/{number}"),),
+        |row| cairn_core::internal::storage::RowExt::text(row, 0),
+    ).await.unwrap();
+    let copy_id = format!("issue-channel:{channel_id}");
+    let copy = cairn_core::messages::db::get_message_by_id_async(&orch.db.local, &copy_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(copy.channel_type, cairn_core::models::ChannelType::Direct);
+    assert_eq!(
+        copy.urgency,
+        Some(cairn_core::messages::queued::DeliveryUrgency::Passive)
+    );
+    let copy_recipients = orch.db.local.query_all(
+        "SELECT recipient_job_id FROM message_recipients WHERE message_id = ?1 ORDER BY recipient_job_id",
+        (copy_id.clone(),),
+        |row| cairn_core::internal::storage::RowExt::text(row, 0),
+    ).await.unwrap();
+    assert_eq!(copy_recipients, vec![job.clone()]);
+
     let notices = cairn_core::messages::side_channel::peek_pending_side_channel_for_job_async(
         &orch.db.local,
         &job,
     )
     .await
     .unwrap();
-    assert!(notices
+    assert!(!notices
+        .iter()
+        .any(|notice| serde_json::to_value(notice).unwrap()["content"]
+            .as_str()
+            .is_some_and(|content| content.contains("channel and cc"))));
+    let sibling_notices =
+        cairn_core::messages::side_channel::peek_pending_side_channel_for_job_async(
+            &orch.db.local,
+            "job-sibling",
+        )
+        .await
+        .unwrap();
+    assert!(sibling_notices
         .iter()
         .any(|notice| serde_json::to_value(notice).unwrap()["content"]
             .as_str()
@@ -4100,8 +4151,8 @@ async fn issue_message_cc_keeps_channel_delivery_and_uses_direct_recipients() {
         .db
         .local
         .query_one(
-            "SELECT id FROM messages WHERE channel_type = 'direct' AND content = 'channel and cc'",
-            (),
+            "SELECT id FROM messages WHERE channel_type = 'direct' AND content = 'channel and cc' AND id != ?1",
+            (copy_id,),
             |row| cairn_core::internal::storage::RowExt::text(row, 0),
         )
         .await
@@ -4114,6 +4165,14 @@ async fn issue_message_cc_keeps_channel_delivery_and_uses_direct_recipients() {
         message.urgency,
         Some(cairn_core::messages::queued::DeliveryUrgency::Passive)
     );
+    let cc_recipients = orch.db.local.query_all(
+        "SELECT recipient_job_id FROM message_recipients WHERE message_id = ?1 ORDER BY recipient_job_id",
+        (message_id,),
+        |row| cairn_core::internal::storage::RowExt::text(row, 0),
+    ).await.unwrap();
+    let mut expected_cc = vec![cc_job.clone(), other_job.clone()];
+    expected_cc.sort();
+    assert_eq!(cc_recipients, expected_cc);
     for (reader, other) in [
         (&cc_job, "cairn://p/cairn/other"),
         (&other_job, "cairn://p/cairn/hillclimbing"),
