@@ -60,6 +60,9 @@ toml = "0.8"
 # a rendered page and back into a mutation, so its form is a cost and a
 # transcription-fidelity question, not merely a uniqueness one.
 unigram = "0.2"
+# Chained frame checksums of the MVCC logical log, decoded by
+# storage/log_census.rs; the same crate and version the engine writes them with.
+crc32c = "0.6"
 
 [dev-dependencies]
 cairn-codec = { path = "../cairn-codec", features = ["test-utils"] }

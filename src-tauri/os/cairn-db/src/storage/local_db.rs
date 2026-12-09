@@ -2237,6 +2237,12 @@ impl LocalDb {
             .unwrap_or(0)
     }
 
+    /// Where this database's logical log sidecar lives (`storage::log_census`
+    /// decodes it).
+    pub fn logical_log_path(&self) -> PathBuf {
+        logical_log_path(&self.path)
+    }
+
     /// Whether a TRUNCATE attempt is still running in the engine, past the
     /// pass that started it. Optional work that would add reads to a database
     /// in that state (the daily storage census) waits for it to clear.

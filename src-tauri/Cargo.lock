@@ -1231,6 +1231,7 @@ dependencies = [
  "cairn-platform",
  "cairn-uri",
  "chrono",
+ "crc32c",
  "futures-util",
  "log",
  "rand 0.8.5",
