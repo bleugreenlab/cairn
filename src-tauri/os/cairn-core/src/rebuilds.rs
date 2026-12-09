@@ -313,6 +313,7 @@ const REBUILD_PHASES: &[&str] = &[
     "verify-runner",
     "desktop-adoption",
     "voice-handoff",
+    "preview-seed",
     "prune-target",
     "rollback",
 ];

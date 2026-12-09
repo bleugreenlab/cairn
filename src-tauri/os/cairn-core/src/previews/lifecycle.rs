@@ -1456,7 +1456,7 @@ async fn launch(orch: &Orchestrator, id: &str) -> Result<(), Failure> {
     let root = previews_root(orch)?;
     let (seed_dir, seed) = newest_seed(&root).ok_or_else(|| {
         cairn_failure(format!(
-            "no sanitized seed exists under {}; make one with the census window: {SEED_COMMAND}",
+            "no sanitized seed exists under {}; the next verified rebuild produces one, or the operator can make one sooner with the census window: {SEED_COMMAND}",
             root.join("seeds").display()
         ))
     })?;
