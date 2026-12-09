@@ -1666,6 +1666,7 @@ const STORED_STATUS_INPUTS: &[(&str, &[&str], bool, &[&str])] = &[
             "artifact_version_inserted",
             "artifact_confirmed",
             "job_artifacts_removing",
+            "artifact_chain_removing",
             "job_deleted",
         ],
     ),

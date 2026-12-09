@@ -201,7 +201,7 @@ pub use read::{
     PageReadRequest, PageReader,
 };
 pub use render::{read_page, read_page_log, read_pages, read_project_pages};
-pub use service::{page_service, PageServiceRequest};
+pub use service::{page_service, pages_declaring_service, PageServiceRequest};
 pub use store::named_artifact_for_job;
-pub use store::{write_page, PageAddress, PageWriter};
+pub use store::{delete_page, write_page, PageAddress, PageWriter};
 pub use write::{page_write, PageOperator, PageWriteRequest};

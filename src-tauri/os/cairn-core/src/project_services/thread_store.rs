@@ -470,6 +470,91 @@ pub async fn write(
     outcome.map_err(|error| format!("Failed to store the service: {error}"))?
 }
 
+async fn count_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    sql: &str,
+    params: impl cairn_db::turso::IntoParams,
+) -> DbResult<i64> {
+    let mut rows = conn.query(sql, params).await?;
+    match rows.next().await? {
+        Some(row) => row.i64(0),
+        None => Ok(0),
+    }
+}
+
+/// What deleting a thread's service removed from the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeletedRows {
+    /// Its stored versions; zero when the thread has written no such service.
+    pub versions: i64,
+    /// Its schedule entries, which no longer fire.
+    pub schedule_entries: i64,
+}
+
+/// Remove every version of `name`, its schedule rows, and its log in one
+/// transaction, so nothing is left under the name: a later write starts again
+/// at version 1 with an empty log. Removes nothing, and answers zero versions,
+/// when the thread has written no such service.
+pub(crate) async fn delete(
+    db: &LocalDb,
+    project_id: &str,
+    thread_id: &str,
+    name: &str,
+) -> Result<DeletedRows, String> {
+    let (project_id, thread_id, name) = (
+        project_id.to_string(),
+        thread_id.to_string(),
+        name.to_string(),
+    );
+    db.write(move |conn| {
+        let (project_id, thread_id, name) = (project_id.clone(), thread_id.clone(), name.clone());
+        Box::pin(async move {
+            let versions = count_conn(
+                conn,
+                "SELECT COUNT(*) FROM thread_services WHERE thread_id = ?1 AND name = ?2",
+                params![thread_id.as_str(), name.as_str()],
+            )
+            .await?;
+            if versions == 0 {
+                return Ok(DeletedRows {
+                    versions: 0,
+                    schedule_entries: 0,
+                });
+            }
+            let schedule_entries = count_conn(
+                conn,
+                "SELECT COUNT(*) FROM service_schedules
+                 WHERE project_id = ?1 AND owner_thread = ?2 AND service = ?3",
+                params![project_id.as_str(), thread_id.as_str(), name.as_str()],
+            )
+            .await?;
+            conn.execute(
+                "DELETE FROM thread_services WHERE thread_id = ?1 AND name = ?2",
+                params![thread_id.as_str(), name.as_str()],
+            )
+            .await?;
+            for sql in [
+                "DELETE FROM service_schedules
+                 WHERE project_id = ?1 AND owner_thread = ?2 AND service = ?3",
+                "DELETE FROM service_log
+                 WHERE project_id IS ?1 AND owner_thread = ?2 AND service = ?3",
+            ] {
+                conn.execute(
+                    sql,
+                    params![project_id.as_str(), thread_id.as_str(), name.as_str()],
+                )
+                .await?;
+            }
+            Ok(DeletedRows {
+                versions,
+                schedule_entries,
+            })
+        })
+    })
+    .await
+    .map_err(|error| format!("Failed to delete the service: {error}"))
+}
+
 /// A thread's services as they stand now: the second [`ServiceSource`].
 ///
 /// The newest version of each is read up front, so the source is a snapshot

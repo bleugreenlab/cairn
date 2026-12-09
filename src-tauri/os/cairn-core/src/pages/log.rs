@@ -191,6 +191,25 @@ pub async fn record_retaining(
         .map_err(|error| format!("Failed to record page call: {error}"))
 }
 
+/// Remove every call recorded for `page_uri`: its page was deleted.
+pub(crate) async fn delete(local: &LocalDb, page_uri: &str) -> Result<(), String> {
+    let page_uri = page_uri.to_string();
+    local
+        .write(move |conn| {
+            let page_uri = page_uri.clone();
+            Box::pin(async move {
+                conn.execute(
+                    "DELETE FROM page_calls WHERE page_uri = ?1",
+                    params![page_uri.as_str()],
+                )
+                .await?;
+                Ok(())
+            })
+        })
+        .await
+        .map_err(|error| format!("Failed to delete the page's call log: {error}"))
+}
+
 /// One recorded call.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PageCallRow {

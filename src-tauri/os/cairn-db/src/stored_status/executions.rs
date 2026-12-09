@@ -448,6 +448,40 @@ pub async fn job_artifacts_removing(
     }
 }
 
+/// Every version of job `job_id`'s chain `output_name` is about to be deleted
+/// (a deleted page): a chain head that was waiting stops counting. Call before
+/// the delete, in its transaction.
+pub async fn artifact_chain_removing(
+    conn: &TrackedConnection,
+    job_id: &str,
+    output_name: &str,
+) -> DbResult<StatusWritten> {
+    let mut rows = conn
+        .query(
+            "SELECT j.execution_id, COUNT(a.id) FROM jobs j JOIN artifacts a ON a.job_id = j.id
+              WHERE j.id = ?1 AND a.output_name = ?2 AND a.confirmed = 0 AND a.artifact_type <> ?3
+                AND NOT EXISTS (
+                    SELECT 1 FROM artifacts newer
+                     WHERE newer.job_id = a.job_id AND newer.output_name IS a.output_name
+                       AND newer.version > a.version)
+              GROUP BY j.execution_id",
+            params![job_id, output_name, CREATE_PR_TYPE],
+        )
+        .await?;
+    let counted = match rows.next().await? {
+        Some(row) => match row.opt_text(0)? {
+            Some(execution_id) => Some((execution_id, row.i64(1)?)),
+            None => None,
+        },
+        None => None,
+    };
+    drop(rows);
+    match counted {
+        Some((execution_id, count)) => add_awaiting(conn, &execution_id, -count).await,
+        None => Ok(StatusWritten::UNCHANGED),
+    }
+}
+
 /// Merge request `merge_request_id` was just opened, or set open again: it is
 /// the pull request its owning execution shows, its owner being a job of the
 /// execution or a PR action run under one. Called from the one seam every

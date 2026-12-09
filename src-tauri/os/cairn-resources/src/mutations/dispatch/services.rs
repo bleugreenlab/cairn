@@ -9,9 +9,11 @@
 //! A thread's service (`cairn://p/<project>/<thread>/services/<name>`) is
 //! written like a page: `create` replaces its package and `patch` revises it
 //! (files merge per path), each appending a version that is deployed as it
-//! lands. `patch {action}` alone acts on it, and `append` calls it. Only the
-//! owning thread (its sessions and their tasks) writes or acts on it, or the
-//! operator acts; only callers acting for that thread call it.
+//! lands. `patch {action}` alone acts on it, `append` calls it, and `delete`
+//! stops it and removes it with its versions, schedule, and log. Only the
+//! owning thread (its sessions and their tasks) writes, acts on, or deletes
+//! it, or the operator acts or deletes; only callers acting for that thread
+//! call it.
 //!
 //! A call needs a calling agent, because the call executes as the service
 //! intersected with that caller. Pages call through the bridge's `service`
@@ -108,7 +110,7 @@ async fn require_owner(
     } else {
         Err(format!(
             "{} is its thread's: only that thread (its sessions and their tasks) writes, starts, \
-             stops, or restarts it",
+             stops, restarts, or deletes it (not_owner)",
             target.owner.home(&target.project_key, &target.service)
         ))
     }
@@ -209,6 +211,40 @@ fn deploy_report(
             },
         };
     format!("{state} Boot errors, protocol violations, and stderr are at {uri}/log; status at {uri}/status.")
+}
+
+/// What a delete did, in one sentence: what was stopped and removed, that its
+/// log went with it, and which of the thread's pages still declare it.
+fn delete_report(uri: &str, deleted: &supervisor::Deleted, pages: &[String]) -> String {
+    let counted = |count: i64, one: &str, many: &str| {
+        format!("{count} {}", if count == 1 { one } else { many })
+    };
+    let stopped = match deleted.stopped_generation {
+        Some(generation) => format!("stopped generation {generation} after its calls drained, "),
+        None => String::new(),
+    };
+    let schedule = match deleted.rows.schedule_entries {
+        0 => String::new(),
+        entries => format!(
+            "cancelled {}, ",
+            counted(entries, "schedule entry", "schedule entries")
+        ),
+    };
+    let declared = if pages.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; {} still declare{} it and get unknown_service on {} next call",
+            pages.join(", "),
+            if pages.len() == 1 { "s" } else { "" },
+            if pages.len() == 1 { "its" } else { "their" },
+        )
+    };
+    format!(
+        "Deleted service {uri}: {stopped}{schedule}and removed its {} and its log, which can no \
+         longer be read{declared}.",
+        counted(deleted.rows.versions, "version", "versions")
+    )
 }
 
 fn call_payload(
@@ -365,6 +401,37 @@ pub(super) async fn dispatch(
                 written.version,
                 deploy_report(&uri, &written, status.as_ref())
             )
+        }
+        ChangeMode::Delete if is_thread => {
+            let actor = actor(orch, request, &target)
+                .await
+                .map_err(|error| build_failure(index, item, error))?;
+            require_owner(orch, &target, &actor)
+                .await
+                .map_err(|error| build_failure(index, item, error))?;
+            if dry_run {
+                return Ok(Some(format!(
+                    "Would stop and delete service {uri} with its versions, schedule, and log"
+                )));
+            }
+            let deleted = supervisor::delete(orch, &target, &actor.who)
+                .await
+                .map_err(|error| build_failure(index, item, error.to_string()))?;
+            let thread = match &target.owner {
+                cairn_core::internal::project_services::ServiceOwner::Thread { name, .. } => {
+                    name.clone()
+                }
+                _ => String::new(),
+            };
+            let pages = cairn_core::pages::pages_declaring_service(
+                orch,
+                &target.project_key,
+                &thread,
+                &uri,
+            )
+            .await
+            .unwrap_or_default();
+            delete_report(&uri, &deleted, &pages)
         }
         ChangeMode::Append => {
             let (method, params, timeout) = call_payload(index, item)?;

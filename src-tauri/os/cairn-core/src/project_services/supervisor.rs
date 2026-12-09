@@ -25,7 +25,7 @@
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, watch, Notify, Semaphore};
@@ -466,6 +466,11 @@ struct Cell {
     /// Scheduled occurrences the placement substrate refused, by entry key:
     /// each is left due and tried again rather than recorded as failed.
     placement_retries: StdMutex<BTreeMap<String, PlacementRetry>>,
+    /// The newest generation of a service deleted under this name. Its log
+    /// went with it, so a row a draining process of that generation or an
+    /// earlier one writes afterwards is dropped rather than starting the log
+    /// again; a service written again later boots a higher generation.
+    deleted_through: AtomicU64,
     /// Sends a call's first attempt to this incarnation, standing in for the
     /// race where a replacement lands between choosing one and sending.
     #[cfg(test)]
@@ -602,6 +607,7 @@ impl ServiceSupervisor {
                     schedule_changed: Notify::new(),
                     deferral_noted: AtomicBool::new(false),
                     placement_retries: StdMutex::default(),
+                    deleted_through: AtomicU64::new(0),
                     #[cfg(test)]
                     force_first_pick: StdMutex::default(),
                     machine: machine::MachineCell::for_owner(owner, service),
@@ -687,6 +693,9 @@ async fn log(
     text: &str,
     detail: Value,
 ) {
+    if generation != 0 && generation <= cell.deleted_through.load(Ordering::Acquire) {
+        return;
+    }
     let Ok(db) = cell_db(orch, &cell.project_id).await else {
         return;
     };
@@ -1923,6 +1932,100 @@ async fn restart_attached(
     }
     let package = read_package(orch, &cell).await?;
     replace(orch, &cell, &package, actor).await
+}
+
+/// What deleting a thread's service did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Deleted {
+    /// The generation that was serving and was drained and stopped, if any.
+    pub stopped_generation: Option<u64>,
+    pub rows: super::thread_store::DeletedRows,
+}
+
+/// Delete a thread's service: stop it, draining an in-flight call as a
+/// redeploy does, cancel its schedule, and remove its versions and log, so
+/// nothing is left under its name and the name can be written again. Refused
+/// with `unknown_service` when the thread has written no such service.
+///
+/// The cell is kept, reset, rather than dropped: a write or call that arrives
+/// while the old generation drains waits on the cell's lock and then finds the
+/// name empty, where a fresh cell would race the drain.
+pub async fn delete(
+    orch: &Orchestrator,
+    target: &ServiceRef,
+    actor: &str,
+) -> Result<Deleted, CallError> {
+    let (orch, target, actor) = (orch.clone(), target.clone(), actor.to_string());
+    detached(async move { delete_attached(&orch, &target, &actor).await }).await
+}
+
+async fn delete_attached(
+    orch: &Orchestrator,
+    target: &ServiceRef,
+    actor: &str,
+) -> Result<Deleted, CallError> {
+    let ServiceOwner::Thread {
+        id: thread_id,
+        name,
+    } = &target.owner
+    else {
+        return Err(CallError::new(
+            "not_deletable",
+            "only a thread's service is deleted here; a project's is removed by a commit that \
+             deletes its directory under .cairn/services/",
+        ));
+    };
+    let db = cell_db(orch, &target.project_id)
+        .await
+        .map_err(|error| CallError::new("service_unavailable", error))?;
+    let cell = target.cell(orch);
+    let _ops = cell.ops.lock().await;
+    let rows = super::thread_store::delete(&db, &target.project_id, thread_id, &target.service)
+        .await
+        .map_err(|error| CallError::new("service_unavailable", error))?;
+    if rows.versions == 0 {
+        return Err(CallError::new(
+            "unknown_service",
+            format!(
+                "thread {name} has written no service `{}` ({})",
+                target.service,
+                cell.home()
+            ),
+        ));
+    }
+    let current = {
+        let mut state = cell.state.lock().unwrap();
+        cell.deleted_through
+            .store(state.generation, Ordering::Release);
+        state.sticky_stop = true;
+        state.status = ServiceState::Stopped;
+        state.backoff_until = None;
+        state.current.take()
+    };
+    // Its schedule rows are gone, so the schedule task finds none and ends.
+    wake_schedule(orch, &cell);
+    let stopped_generation = current.as_ref().map(|current| current.generation);
+    if let Some(current) = current {
+        retire(current).await;
+    }
+    supervisor(orch)
+        .host()
+        .release(orch, &target.project_id, &target.owner, &target.service)
+        .await;
+    cell.placement_retries.lock().unwrap().clear();
+    {
+        let mut state = cell.state.lock().unwrap();
+        let generation = state.generation;
+        *state = CellState {
+            generation,
+            ..CellState::default()
+        };
+    }
+    tracing::info!(service = %target.service, actor, "deleted a thread's service");
+    Ok(Deleted {
+        stopped_generation,
+        rows,
+    })
 }
 
 /// The owner explicitly started, stopped, or restarted the service, so its

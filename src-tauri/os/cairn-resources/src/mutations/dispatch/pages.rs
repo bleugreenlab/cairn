@@ -1,4 +1,4 @@
-//! Page writes: `create` and `patch` of `.../pages/<name>`.
+//! Page writes: `create`, `patch`, and `delete` of `.../pages/<name>`.
 //!
 //! Routed to the page store rather than the generic artifact path: a page has
 //! no terminal contract, so its write gates nothing, interrupts no run, and
@@ -18,18 +18,13 @@ pub(super) async fn dispatch(
     dry_run: bool,
     resource: &CairnResource,
 ) -> ResourceMutationResult<Option<String>> {
-    let (CairnResource::NodePage { .. }, mode @ (ChangeMode::Create | ChangeMode::Patch)) =
-        (resource, item.mode)
+    let (
+        CairnResource::NodePage { .. },
+        mode @ (ChangeMode::Create | ChangeMode::Patch | ChangeMode::Delete),
+    ) = (resource, item.mode)
     else {
         return Ok(None);
     };
-    let payload = item.payload.as_ref().ok_or_else(|| {
-        build_failure(
-            index,
-            item,
-            format!("mode={} requires a page payload", mode_name(mode)),
-        )
-    })?;
     let address =
         cairn_core::pages::PageAddress::from_resource(resource).expect("a NodePage names a page");
     // Pages are written by their owning thread, so the writer is always a run
@@ -57,6 +52,19 @@ pub(super) async fn dispatch(
     let writer = cairn_core::pages::PageWriter {
         job_id: agent.job_id,
     };
+    if matches!(mode, ChangeMode::Delete) {
+        return cairn_core::pages::delete_page(orch, &address, &writer, dry_run)
+            .await
+            .map(Some)
+            .map_err(|error| build_failure(index, item, error));
+    }
+    let payload = item.payload.as_ref().ok_or_else(|| {
+        build_failure(
+            index,
+            item,
+            format!("mode={} requires a page payload", mode_name(mode)),
+        )
+    })?;
     cairn_core::pages::write_page(
         orch,
         &address,
