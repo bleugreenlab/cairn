@@ -128,7 +128,7 @@ pub struct PreviewView {
     pub issue_id: Option<String>,
     /// `building`, `starting`, `ready`, `failed` or `stopped`.
     pub state: String,
-    /// `branch` or `cairn`, when failed.
+    /// `branch` or `cairn` when launch failed, or `cairn` for a capture outage.
     pub failure_attribution: Option<String>,
     pub failure: Option<String>,
     /// `shared` or `branch`.
@@ -175,7 +175,8 @@ impl Attribution {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{message}")]
 struct Failure {
     attribution: Attribution,
     message: String,
@@ -580,6 +581,16 @@ fn spawn_keepalive(
     })
 }
 
+pub(crate) async fn capture_event_context(id: &str) -> (PreviewSource, Option<String>) {
+    SERVICE
+        .live
+        .lock()
+        .await
+        .get(id)
+        .map(|live| (live.source, live.actor.clone()))
+        .unwrap_or((PreviewSource::Resource, None))
+}
+
 async fn update_live(id: &str, change: impl FnOnce(&mut LivePreview)) {
     if let Some(live) = SERVICE.live.lock().await.get_mut(id) {
         change(live);
@@ -613,11 +624,14 @@ fn refuse_in_preview_runner() -> Result<(), PreviewError> {
     Ok(())
 }
 
-fn default_routes() -> Vec<Route> {
-    vec![Route {
-        path: "/".into(),
-        label: "home".into(),
-    }]
+fn named_routes(requested: &[Route], existing: Option<&PreviewRecord>) -> Vec<Route> {
+    if !requested.is_empty() {
+        requested.to_vec()
+    } else {
+        existing
+            .map(|record| record.routes.clone())
+            .unwrap_or_default()
+    }
 }
 
 /// Start the branch's preview, or join the one already running, and wait up
@@ -637,15 +651,7 @@ pub async fn ensure(
     let existing = store::load(db, &request.project_id, &request.branch)
         .await
         .map_err(PreviewError::Store)?;
-    let routes = if !request.routes.is_empty() {
-        request.routes.clone()
-    } else {
-        existing
-            .as_ref()
-            .map(|record| record.routes.clone())
-            .filter(|routes| !routes.is_empty())
-            .unwrap_or_else(default_routes)
-    };
+    let routes = named_routes(&request.routes, existing.as_ref());
 
     let mut settled = {
         let mut live = SERVICE.live.lock().await;
@@ -657,6 +663,10 @@ pub async fn ensure(
         match running {
             Some(settled) => {
                 let mut record = existing.clone().expect("a running preview has a row");
+                if record.routes != routes {
+                    record.failure_attribution = None;
+                    record.failure = None;
+                }
                 record.routes = routes;
                 record.touched_at = now;
                 record.issue_id = request.issue_id.clone().or(record.issue_id);
@@ -917,20 +927,6 @@ pub async fn record_opened(
     Ok(true)
 }
 
-/// The paths `branch` changed since its merge-base with the project's main.
-pub(crate) async fn changed_paths(
-    orch: &Orchestrator,
-    project_id: &str,
-    branch: &str,
-) -> Result<Vec<String>, String> {
-    let (repo, main) = project_repo(orch, project_id)
-        .await
-        .map_err(|failure| failure.message)?;
-    branch_changes(orch, &repo, branch, &main)
-        .await
-        .map(|(_, changed)| changed)
-}
-
 async fn view(orch: &Orchestrator, record: PreviewRecord) -> PreviewView {
     let (log_tail, live_timings) = match SERVICE.live.lock().await.get(&record.id) {
         Some(live) => (
@@ -999,6 +995,13 @@ async fn record_event(
     };
     if let Err(error) = store::record_event(&orch.db.local, &event).await {
         tracing::warn!(%error, "could not record a preview event");
+    } else {
+        let _ = orch.services.emitter.emit(
+            "db-change",
+            serde_json::json!({
+                "table": "previews", "projectId": record.project_id,
+            }),
+        );
     }
 }
 
@@ -1141,7 +1144,7 @@ async fn follow_branch_head(orch: &Orchestrator, project_id: &str, branch: &str,
         orch,
         &fence,
         VITE_KEY,
-        PreviewProcessRole::Vite,
+        (PreviewProcessRole::Vite, Attribution::Branch),
         &branch_name,
         vite_reservation(),
         spec,
@@ -1151,6 +1154,8 @@ async fn follow_branch_head(orch: &Orchestrator, project_id: &str, branch: &str,
         Ok(_) => {
             transition(orch, &record.id, |record| {
                 record.commit_id = Some(new_tip.to_string());
+                record.failure_attribution = None;
+                record.failure = None;
             })
             .await;
             super::capture::spawn_capture(orch, &record.id);
@@ -1440,6 +1445,13 @@ async fn launch(orch: &Orchestrator, id: &str) -> Result<(), Failure> {
         .ok_or_else(|| cairn_failure("the preview's row disappeared"))?;
     let project_id = record.project_id.clone();
     let branch = record.branch.clone();
+    let resolved = resolve(orch, &project_id, &branch).await?;
+    let kind = RunnerKind::of(&resolved.choice);
+    transition(orch, id, |record| {
+        record.runner_kind = kind.as_str().into();
+        record.commit_id = Some(resolved.head.clone());
+    })
+    .await;
     let executor_id = preview_peer(orch)?;
     let root = previews_root(orch)?;
     let (seed_dir, seed) = newest_seed(&root).ok_or_else(|| {
@@ -1448,11 +1460,7 @@ async fn launch(orch: &Orchestrator, id: &str) -> Result<(), Failure> {
             root.join("seeds").display()
         ))
     })?;
-    let resolved = resolve(orch, &project_id, &branch).await?;
-    let kind = RunnerKind::of(&resolved.choice);
     transition(orch, id, |record| {
-        record.runner_kind = kind.as_str().into();
-        record.commit_id = Some(resolved.head.clone());
         record.seed_built_at = Some(seed.built_at_unix_ms);
     })
     .await;
@@ -1622,13 +1630,12 @@ async fn launch(orch: &Orchestrator, id: &str) -> Result<(), Failure> {
         orch,
         &fence,
         VITE_KEY,
-        PreviewProcessRole::Vite,
+        (PreviewProcessRole::Vite, Attribution::Branch),
         &branch,
         vite_reservation(),
         spec,
     )
-    .await
-    .map_err(|diagnostic| cairn_failure(format!("starting Vite: {diagnostic}")))?;
+    .await?;
     let runner_attribution = match kind {
         RunnerKind::Shared => Attribution::Cairn,
         RunnerKind::Branch => Attribution::Branch,
@@ -1728,11 +1735,11 @@ async fn start_process(
     orch: &Orchestrator,
     fence: &ResidencyFence,
     key: &str,
-    role: PreviewProcessRole,
+    role: (PreviewProcessRole, Attribution),
     branch: &str,
     reservation: ResourceReservation,
     spec: ResidentProcessSpec,
-) -> Result<u64, String> {
+) -> Result<u64, Failure> {
     let result = orch
         .fleet
         .operate_residency(
@@ -1742,7 +1749,7 @@ async fn start_process(
                 process_key: key.to_string(),
                 kind: ResidentProcessKind::BranchPreview {
                     branch: branch.to_string(),
-                    role,
+                    role: role.0,
                 },
                 reservation: Some(reservation),
                 process: Box::new(spec),
@@ -1755,9 +1762,26 @@ async fn start_process(
             .processes
             .get(key)
             .map(|process| process.generation)
-            .ok_or_else(|| format!("the executor started no `{key}`")),
-        other => Err(crate::fleet::residency::acquisition_refusal_text(&other)
-            .unwrap_or_else(|| format!("{other:?}"))),
+            .ok_or_else(|| cairn_failure(format!("the executor started no `{key}`"))),
+        other => {
+            let message = crate::fleet::residency::acquisition_refusal_text(&other)
+                .unwrap_or_else(|| format!("{other:?}"));
+            let attribution = resident_failure_attribution(&other, role.1);
+            Err(Failure {
+                attribution,
+                message,
+            })
+        }
+    }
+}
+
+fn resident_failure_attribution(result: &ResidencyResult, owner: Attribution) -> Attribution {
+    match result {
+        ResidencyResult::Failed {
+            kind: cairn_common::executor_protocol::ResidencyFailureKind::Process,
+            ..
+        } => owner,
+        _ => Attribution::Cairn,
     }
 }
 
@@ -2057,7 +2081,7 @@ async fn shared_runner(
             orch,
             &fence,
             RUNNER_KEY,
-            PreviewProcessRole::Runner,
+            (PreviewProcessRole::Runner, Attribution::Cairn),
             "main",
             runner_reservation(),
             runner_spec(&binary, &home, port, &origins, &tmp),
@@ -2138,7 +2162,7 @@ async fn restart_shared_process(
         orch,
         &runner.fence,
         RUNNER_KEY,
-        PreviewProcessRole::Runner,
+        (PreviewProcessRole::Runner, Attribution::Cairn),
         "main",
         runner_reservation(),
         runner_spec(&runner.binary, &runner.home, runner.port, &origins, &tmp),
@@ -2265,13 +2289,12 @@ async fn branch_runner(
         orch,
         fence,
         RUNNER_KEY,
-        PreviewProcessRole::Runner,
+        (PreviewProcessRole::Runner, Attribution::Branch),
         branch,
         runner_reservation(),
         runner_spec(&build::runner_binary(&target), &home, port, &origins, tmp),
     )
-    .await
-    .map_err(|diagnostic| cairn_failure(format!("starting the branch runner: {diagnostic}")))?;
+    .await?;
     Ok((port, token))
 }
 
@@ -2339,18 +2362,13 @@ async fn build_runner(orch: &Orchestrator, context: BuildContext<'_>) -> Result<
     if let Err(error) = build::evict_targets(context.root, &live_branches) {
         tracing::warn!(%error, "preview target eviction failed");
     }
-    match outcome {
-        BatchOutcome::Succeeded { width, .. } => Ok(Built { ms, width }),
-        BatchOutcome::Failed { output, .. } if context.branch_build => Err(branch_failure(
-            format!("the branch's runner did not build:\n{output}"),
-        )),
-        BatchOutcome::Failed { output, .. } => Err(cairn_failure(format!(
-            "main's preview runner did not build:\n{output}"
-        ))),
-        BatchOutcome::Unavailable(diagnostic) => Err(cairn_failure(format!(
-            "the preview runner build could not run: {diagnostic}"
-        ))),
-    }
+    let attribution = if context.branch_build {
+        Attribution::Branch
+    } else {
+        Attribution::Cairn
+    };
+    let width = process_result(outcome, attribution, "preview runner build")?;
+    Ok(Built { ms, width })
 }
 
 /// Dependencies for the preview's checkout, without its project setup
@@ -2420,19 +2438,9 @@ async fn install_dependencies(
     )
     .await;
     let _ = std::fs::remove_dir_all(&staged);
-    match filled {
-        BatchOutcome::Succeeded { .. } => {}
-        BatchOutcome::Failed { output, .. } => {
-            return Err(cairn_failure(format!(
-                "filling bun's cache for the preview failed:\n{output}"
-            )))
-        }
-        BatchOutcome::Unavailable(diagnostic) => {
-            return Err(cairn_failure(format!(
-                "filling bun's cache for the preview could not run: {diagnostic}"
-            )))
-        }
-    }
+    // The manifests and lockfile are branch input even though scripts are
+    // disabled here. Invalid input must not manufacture an infrastructure waiver.
+    process_result(filled, Attribution::Branch, "preview dependency cache")?;
     let installed = run_batch(
         orch,
         BatchSpec {
@@ -2455,15 +2463,7 @@ async fn install_dependencies(
         },
     )
     .await;
-    match installed {
-        BatchOutcome::Succeeded { .. } => Ok(()),
-        BatchOutcome::Failed { output, .. } => Err(branch_failure(format!(
-            "the branch's dependencies did not install:\n{output}"
-        ))),
-        BatchOutcome::Unavailable(diagnostic) => Err(cairn_failure(format!(
-            "the preview's dependency install could not run: {diagnostic}"
-        ))),
-    }
+    process_result(installed, Attribution::Branch, "preview dependency install").map(|_| ())
 }
 
 /// Clone each of main's `node_modules` trees into the cell. False, with
@@ -2519,6 +2519,25 @@ enum BatchOutcome {
     Succeeded { width: Option<u32> },
     Failed { output: String },
     Unavailable(String),
+}
+
+/// Process status inherits ownership assigned by main. Executor/admission
+/// refusal is a separate typed path; output can never promote a branch failure.
+fn process_result(
+    outcome: BatchOutcome,
+    attribution: Attribution,
+    context: &str,
+) -> Result<Option<u32>, Failure> {
+    match outcome {
+        BatchOutcome::Succeeded { width } => Ok(width),
+        BatchOutcome::Failed { output } => Err(Failure {
+            attribution,
+            message: format!("{context} failed:\n{output}"),
+        }),
+        BatchOutcome::Unavailable(diagnostic) => Err(cairn_failure(format!(
+            "{context} could not run: {diagnostic}"
+        ))),
+    }
 }
 
 fn output_tail(output: &str) -> String {
@@ -2598,9 +2617,15 @@ async fn run_batch(orch: &Orchestrator, spec: BatchSpec<'_>) -> BatchOutcome {
         node_scratch: None,
         preview: spec.preview,
     };
-    match orch.fleet.submit_preview_batch(orch, request, batch).await {
+    batch_outcome(orch.fleet.submit_preview_batch(orch, request, batch).await)
+}
+
+// Classify the executor's typed envelope, never text emitted by a process.
+fn batch_outcome(outcome: CellOutcome) -> BatchOutcome {
+    match outcome {
         CellOutcome::Completed {
             exit_code: Some(0),
+            timed_out: false,
             metadata,
             ..
         } => BatchOutcome::Succeeded {
@@ -2612,10 +2637,21 @@ async fn run_batch(orch: &Orchestrator, spec: BatchSpec<'_>) -> BatchOutcome {
         CellOutcome::Completed { output, .. } => BatchOutcome::Failed {
             output: output_tail(&output),
         },
-        CellOutcome::Unavailable { diagnostic, .. }
-        | CellOutcome::FailedAfterExecution { diagnostic, .. }
-        | CellOutcome::StorageFailure { diagnostic, .. } => BatchOutcome::Unavailable(diagnostic),
-        CellOutcome::Cancelled { .. } => BatchOutcome::Unavailable("cancelled".into()),
+        CellOutcome::Unavailable { diagnostic, .. } => BatchOutcome::Unavailable(diagnostic),
+        CellOutcome::StorageFailure {
+            stage:
+                cairn_common::executor_protocol::StorageFailureStage::PreAdmissionPressure
+                | cairn_common::executor_protocol::StorageFailureStage::ProvisioningCheckout,
+            diagnostic,
+            ..
+        } => BatchOutcome::Unavailable(diagnostic),
+        CellOutcome::FailedAfterExecution { diagnostic, .. }
+        | CellOutcome::StorageFailure { diagnostic, .. } => {
+            BatchOutcome::Failed { output: diagnostic }
+        }
+        CellOutcome::Cancelled { .. } => BatchOutcome::Failed {
+            output: "cancelled".into(),
+        },
     }
 }
 

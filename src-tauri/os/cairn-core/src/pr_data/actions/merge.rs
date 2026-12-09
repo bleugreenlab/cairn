@@ -1726,6 +1726,7 @@ mod tests {
             db,
             &attempt_journal(&publication_id),
             &publication,
+            false,
         )
         .await
         .unwrap();

@@ -18,6 +18,70 @@ use crate::models::{Preset, TerminalCommand};
 use crate::project_reference::ProjectReference;
 use crate::project_source::{ProjectConfigSource, Revision};
 
+/// The frontend roots served by a branch preview and fingerprinted for freshness.
+pub const PREVIEW_UI_TREE: &[&str] = &["src", "packages/ui"];
+
+/// Opt-in preview policy. Within this section, missing fields retain the default frontend impact policy.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PreviewSettings {
+    #[serde(default)]
+    pub required: PreviewRequiredSettings,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PreviewRequiredSettings {
+    #[serde(default = "default_preview_impact")]
+    pub impact: Vec<String>,
+    #[serde(default = "default_preview_exclude")]
+    pub exclude: Vec<String>,
+}
+
+fn default_preview_impact() -> Vec<String> {
+    PREVIEW_UI_TREE
+        .iter()
+        .map(|root| format!("{root}/**"))
+        .collect()
+}
+
+fn default_preview_exclude() -> Vec<String> {
+    vec!["**/*.test.*".into(), "**/__tests__/**".into()]
+}
+
+impl PreviewRequiredSettings {
+    pub fn validate(&self) -> Result<(), String> {
+        for pattern in &self.impact {
+            let prefix = pattern.split(['*', '?', '[', '{']).next().unwrap_or("");
+            if !PREVIEW_UI_TREE
+                .iter()
+                .any(|root| pattern.as_str() == *root || prefix.starts_with(&format!("{root}/")))
+            {
+                return Err(format!(
+                    "previews.required.impact: glob `{pattern}` is outside the served UI roots: {}; impact may only narrow these trees",
+                    PREVIEW_UI_TREE.join(", ")
+                ));
+            }
+            validate_repo_glob(pattern)
+                .map_err(|error| format!("previews.required.impact: {error}"))?;
+        }
+        for pattern in &self.exclude {
+            validate_repo_glob(pattern)
+                .map_err(|error| format!("previews.required.exclude: {error}"))?;
+        }
+        Ok(())
+    }
+}
+
+impl Default for PreviewRequiredSettings {
+    fn default() -> Self {
+        Self {
+            impact: default_preview_impact(),
+            exclude: default_preview_exclude(),
+        }
+    }
+}
+
 /// Executor materialization settings.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -106,6 +170,9 @@ pub struct ProjectSettingsFile {
     /// the branch being landed, so no branch can change the rules it lands by.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landing: Option<LandingSettings>,
+    /// Preview impact policy, read from the default branch's committed config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previews: Option<PreviewSettings>,
     /// The node scratch: how much of a node's `$TMPDIR` may travel between
     /// machines. See docs/execution-fabric.md.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -781,6 +848,8 @@ struct LegacyProjectSettingsFile {
     #[serde(default)]
     landing: Option<LandingSettings>,
     #[serde(default)]
+    previews: Option<PreviewSettings>,
+    #[serde(default)]
     pin_bumps: Option<BTreeMap<String, PinBumpSpec>>,
     #[serde(default)]
     approved_commands: Option<BTreeMap<String, ApprovedCommandSpec>>,
@@ -1138,6 +1207,7 @@ fn parse_project_settings_under(
         mcp_servers: legacy.mcp_servers,
         contextual_packages: legacy.contextual_packages,
         landing: legacy.landing,
+        previews: legacy.previews,
         pin_bumps: legacy.pin_bumps,
         approved_commands: legacy.approved_commands,
         scratch: legacy.scratch,
@@ -1146,6 +1216,9 @@ fn parse_project_settings_under(
         publish: legacy.publish,
     };
 
+    if let Some(previews) = &settings.previews {
+        previews.required.validate()?;
+    }
     if let Some(policy) = &mut settings.contextual_packages {
         policy.normalize()?;
     }
@@ -1548,6 +1621,7 @@ const MANAGED_TOP_LEVEL_KEYS: &[&str] = &[
     "mcpServers",
     "contextualPackages",
     "landing",
+    "previews",
     "pinBumps",
     "approvedCommands",
     "checkBudgets",
@@ -3819,5 +3893,42 @@ terminalCommands:
         });
         assert!(file.has_tier_grid());
         assert!(convert_project_tiers(&file, &workspace(), &installed()).is_some());
+    }
+}
+
+#[cfg(test)]
+mod preview_policy_tests {
+    use super::*;
+
+    #[test]
+    fn preview_impact_can_only_narrow_served_roots() {
+        for pattern in [
+            "web/**",
+            "**/*.tsx",
+            "src*/**",
+            "packages/uix/**",
+            "{src,web}/**",
+            "src/../web/**",
+        ] {
+            let yaml = format!("previews: {{required: {{impact: ['{pattern}']}}}}");
+            let error = parse_project_settings(&yaml).unwrap_err();
+            assert!(error.contains(pattern), "{error}");
+            if pattern != "src/../web/**" {
+                assert!(error.contains("src, packages/ui"), "{error}");
+            }
+        }
+        for pattern in [
+            "src",
+            "packages/ui",
+            "src/**",
+            "src/components/*.tsx",
+            "packages/ui/{src,styles}/**",
+        ] {
+            let yaml = format!("previews: {{required: {{impact: ['{pattern}']}}}}");
+            parse_project_settings(&yaml).unwrap();
+        }
+        for yaml in ["{}", "previews: {}", "previews: {required: {impact: []}}"] {
+            parse_project_settings(yaml).unwrap();
+        }
     }
 }

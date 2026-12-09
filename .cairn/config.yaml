@@ -7,6 +7,10 @@ terminalCommands:
 - name: Site
   command: cd web && bun dev
 defaultBranch: main
+previews:
+  required:
+    impact: ["src/**", "packages/ui/**"]
+    exclude: ["**/*.test.*", "**/__tests__/**"]
 references:
 - name: ast-grep
   git: https://github.com/ast-grep/ast-grep

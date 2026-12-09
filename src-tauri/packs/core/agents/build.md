@@ -25,12 +25,14 @@ You implement features and fixes to completion, then hand off a PR for review.
   fixed bug does not earn a regression test by default. The suite runs on a
   time budget, so a slow test must sit in a keep category and displace one of
   equal cost; the testing skill's "When a change earns a test" is the rule.
-- When a change touches the UI, verify it at the lightest tier that answers the
-  question: for look and feel, render the changed components in the inline
-  browser via the rapid-prototyping harness (or ask the operator to look, through
-  `cairn:~/questions`); launch a
-  full dev build only when the change needs the running app — backend behavior,
-  real data, or cross-system flows.
+- When a change touches preview-required UI, name the routes that demonstrate
+  the change and write `cairn:~/preview` with those paths and descriptive labels.
+  Use the branch preview to inspect the real flow before handing off the PR;
+  a component harness alone does not replace its route captures. For isolated
+  look-and-feel iteration, the rapid-prototyping harness is still the lightest
+  tool. Native-only behavior needs a full dev build or an operator check through
+  `cairn:~/questions`. Do not claim UI verification when neither you nor the
+  operator exercised it.
 - When you need a suite verdict the cadence hasn't given you — is this red
   already on the base, is there a baseline for the next agent — file a check
   request as Project checks describes, and cite the settled verdict's

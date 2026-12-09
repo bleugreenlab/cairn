@@ -162,6 +162,13 @@ struct PublicationDetail {
     local: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     issue_generation: Option<i64>,
+    /// Whether the trusted preview policy matched the diff this publication
+    /// lands (`previews::hold::validate`), however the hold was then released:
+    /// evidence, an operator waiver, or a Cairn-unavailable release. The
+    /// adoption denominator reads it; intents journaled before it existed
+    /// omit it, and stay unknown rather than not-required.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preview_required: Option<bool>,
     /// An operator request's intent: who landed it, in place of a merge
     /// request. The journal writes it as the last key (`merge::journal_detail`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -210,6 +217,7 @@ fn intent_detail(publication: &Publication) -> Result<String, String> {
         publication: publication.clone(),
         local: None,
         issue_generation: None,
+        preview_required: None,
         subject: None,
     })
     .map_err(|error| format!("the publication intent is unserializable: {error}"))
@@ -223,13 +231,15 @@ fn parse_intent(detail: &str) -> Option<Publication> {
 
 /// Journal that `publication` is about to be pushed. A publication whose
 /// intent was not journaled must not be pushed: it would be a landing no
-/// recovery could find.
+/// recovery could find. `preview_required` is what the landing's preview hold
+/// judged of this exact publication's diff.
 pub(super) async fn journal_publication_intent(
     db: &LocalDb,
     attempt: &MergeAttemptJournal<'_>,
     publication: &Publication,
+    preview_required: bool,
 ) -> Result<(), String> {
-    journal_publication_intent_at(db, attempt, publication, false).await
+    journal_publication_intent_at(db, attempt, publication, false, preview_required).await
 }
 
 async fn journal_publication_intent_at(
@@ -237,6 +247,7 @@ async fn journal_publication_intent_at(
     attempt: &MergeAttemptJournal<'_>,
     publication: &Publication,
     local: bool,
+    preview_required: bool,
 ) -> Result<(), String> {
     // An operator request has no merge request, so no issue generation.
     let generation = match attempt.merge_request_id {
@@ -256,6 +267,7 @@ async fn journal_publication_intent_at(
         publication: publication.clone(),
         local: Some(local),
         issue_generation: generation,
+        preview_required: Some(preview_required),
         subject: None,
     })
     .map_err(|error| error.to_string())?;
@@ -280,9 +292,10 @@ pub(super) async fn begin_landing_publication(
     attempt: &MergeAttemptJournal<'_>,
     publication: Publication,
     local: bool,
+    preview_required: bool,
 ) -> Result<super::default_landing::PublishedLanding, String> {
     let driving = super::default_landing::PublicationInFlight::enter(attempt.attempt_id)?;
-    journal_publication_intent_at(db, attempt, &publication, local).await?;
+    journal_publication_intent_at(db, attempt, &publication, local, preview_required).await?;
     Ok(super::default_landing::PublishedLanding {
         publication,
         attempt_id: attempt.attempt_id.to_string(),
@@ -1988,7 +2001,7 @@ mod tests {
                 source_ref: "refs/heads/feature",
                 policy_json: "{}",
             };
-            journal_publication_intent(&self.db, &attempt, publication)
+            journal_publication_intent(&self.db, &attempt, publication, false)
                 .await
                 .unwrap();
         }
@@ -3050,6 +3063,7 @@ mod tests {
             publication: publication(),
             local: None,
             issue_generation: None,
+            preview_required: None,
             subject: None,
         })
         .unwrap();
@@ -3061,6 +3075,143 @@ mod tests {
         assert_eq!(
             parsed.target_before, parsed.expected_old,
             "a legacy intent was prepared on origin's target"
+        );
+    }
+
+    /// The preview adoption query `docs/previews.md` gives devops, verbatim.
+    /// `opened_at` and `merged_at` are unix seconds, `preview_events.at` unix
+    /// milliseconds.
+    const PREVIEW_ADOPTION_SQL: &str = r#"
+SELECT
+  SUM(CASE WHEN r.preview_required = 1 THEN 1 ELSE 0 END) AS required,
+  SUM(CASE WHEN r.preview_required = 1 AND EXISTS (
+        SELECT 1 FROM preview_events p
+         WHERE p.project_id = r.project_id AND p.branch = r.source_branch
+           AND p.kind = 'opened' AND p.source = 'pr_card' AND p.actor = 'operator'
+           AND p.at >= r.opened_at * 1000 AND p.at < r.merged_at * 1000)
+      THEN 1 ELSE 0 END) AS opened_before_merge,
+  SUM(CASE WHEN r.preview_required = 0 THEN 1 ELSE 0 END) AS not_required,
+  SUM(CASE WHEN r.preview_required IS NULL THEN 1 ELSE 0 END) AS unknown
+FROM (
+  SELECT m.project_id, m.source_branch, m.opened_at, m.merged_at,
+         MAX(json_extract(e.detail, '$.previewRequired')) AS preview_required
+    FROM merge_requests m
+    LEFT JOIN merge_attempt_events e
+      ON e.merge_request_id = m.id AND e.state = 'executing'
+     AND e.detail LIKE '{"publication":%'
+     AND json_extract(e.detail, '$.publication.landingCommit') = m.merged_commit
+   WHERE m.status = 'merged' AND m.merged_at >= ?1
+   GROUP BY m.id
+) r;"#;
+
+    /// The denominator is what the hold judged of the landed diff, journaled
+    /// with the publication: a merge needing a preview counts whether or not
+    /// one ever started (a waived or released one never did), one that did
+    /// not is excluded, and a landing journaled before the judgement existed
+    /// (or with no intent at all) stays unknown. Only an operator's card open
+    /// during the pull request's own life is adoption.
+    #[tokio::test]
+    async fn preview_adoption_counts_journaled_requirement_not_preview_existence() {
+        let fx = fixture("landing-preview-adoption.db").await;
+        let (opened_at, merged_at): (i64, i64) = (1_799_990_000, 1_800_000_000);
+        let during = opened_at * 1000 + 1;
+        for (name, landing, required) in [
+            ("req", sha('a'), Some(true)),
+            ("waived", sha('w'), Some(true)),
+            ("stale", sha('s'), Some(true)),
+            ("no", sha('b'), Some(false)),
+            ("legacy", sha('c'), None),
+            ("none", sha('d'), None),
+        ] {
+            fx.db
+                .execute_script(format!(
+                    "INSERT INTO jobs (id, project_id, issue_id, execution_id, status, branch, created_at, updated_at)
+                       VALUES ('job-{name}', 'proj-gh', 'issue-gh', 'exec-gh', 'complete', 'f-{name}', 1, 1);
+                     INSERT INTO merge_requests (id, job_id, project_id, issue_id, title, source_branch, target_branch,
+                                                 status, merge_method, opened_at, updated_at, is_local, merged_at, merged_commit)
+                       VALUES ('mr-{name}', 'job-{name}', 'proj-gh', 'issue-gh', 'PR', 'f-{name}', 'main', 'merged',
+                               'squash', {opened_at}, 1, 0, {merged_at}, '{landing}');"
+                ))
+                .await
+                .unwrap();
+            let (mr, job, attempt_id) = (
+                format!("mr-{name}"),
+                format!("job-{name}"),
+                format!("attempt-{name}"),
+            );
+            let attempt = MergeAttemptJournal {
+                attempt_id: &attempt_id,
+                project_id: "proj-gh",
+                merge_request_id: Some(&mr),
+                job_id: &job,
+                target_ref: "refs/heads/main",
+                source_ref: "refs/heads/feature",
+                policy_json: "{}",
+            };
+            let publication = Publication {
+                landing_commit: landing.clone(),
+                source_after: landing,
+                ..publication()
+            };
+            match (name, required) {
+                (_, Some(required)) => {
+                    journal_publication_intent(&fx.db, &attempt, &publication, required)
+                        .await
+                        .unwrap()
+                }
+                ("legacy", None) => journal_merge_attempt_event(
+                    &fx.db,
+                    &attempt,
+                    INTENT_SEQUENCE,
+                    "executing",
+                    &JournalEntry {
+                        detail: Some(intent_detail(&publication).unwrap()),
+                        ..JournalEntry::default()
+                    },
+                )
+                .await
+                .unwrap(),
+                _ => {}
+            }
+        }
+        // `req` and `no` were opened by the operator from the card during
+        // their pull requests; `stale` only by the operator before its pull
+        // request existed (a reused branch name) and by an agent during it;
+        // `waived` never had a preview.
+        for (id, branch, actor, at) in [
+            ("o-req", "f-req", "operator", during),
+            ("o-no", "f-no", "operator", during),
+            ("o-stale-old", "f-stale", "operator", opened_at * 1000 - 1),
+            ("o-stale-agent", "f-stale", "agent", during),
+            ("o-req-after", "f-req", "operator", merged_at * 1000),
+        ] {
+            fx.db
+                .execute(
+                    "INSERT INTO preview_events (id, project_id, branch, kind, actor, source, at)
+                     VALUES (?1, 'proj-gh', ?2, 'opened', ?3, 'pr_card', ?4)",
+                    params![id, branch, actor, at],
+                )
+                .await
+                .unwrap();
+        }
+        let detail = fx
+            .text("SELECT detail FROM merge_attempt_events WHERE attempt_id = 'attempt-req'")
+            .await
+            .unwrap();
+        assert!(detail.starts_with("{\"publication\":"), "{detail}");
+        assert_eq!(parse_intent(&detail).unwrap().landing_commit, sha('a'));
+        let counts = fx
+            .db
+            .query_opt(PREVIEW_ADOPTION_SQL, params![merged_at], |row| {
+                Ok((row.i64(0)?, row.i64(1)?, row.i64(2)?, row.i64(3)?))
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            counts,
+            (3, 1, 1, 2),
+            "(required, opened_before_merge, not_required, unknown)"
         );
     }
 

@@ -40,7 +40,10 @@ with the operator through `cairn:~/questions` rather than guessing at direction.
 Record the plan as this node's output artifact: your recommended approach only,
 not a menu of alternatives; concise enough to scan but detailed enough to execute;
 with the paths of the files to change and a verification section covering how to
-test the change end-to-end.
+test the change end-to-end. For preview-required UI work, name the routes that
+will demonstrate the change, including the state each should show, and plan for
+the builder to write `cairn:~/preview` with those paths and descriptive labels
+before handing off the PR.
 
 Ask the operator through `cairn:~/questions` whenever intent is unclear, at any
 point and not only at the end. Your

@@ -568,3 +568,120 @@ async fn a_branch_is_selected_by_what_it_changed_since_main() {
     assert_eq!(RunnerKind::of(&resolved.choice), RunnerKind::Branch);
     assert_ne!(resolved.head, resolved.main_head);
 }
+
+/// Failure attribution is a merge-authority boundary: branch output and exit
+/// status never acquire the authority of an admission refusal or main build.
+#[test]
+fn branch_process_output_cannot_claim_an_infrastructure_failure() {
+    use cairn_common::executor_protocol::ResidencyFailureKind;
+    for (kind, expected) in [
+        (ResidencyFailureKind::Process, Attribution::Branch),
+        (ResidencyFailureKind::Admission, Attribution::Cairn),
+    ] {
+        let result = ResidencyResult::Failed {
+            kind,
+            diagnostic: "executor unavailable: No space left on device".into(),
+            cell_outcome: None,
+        };
+        assert_eq!(
+            resident_failure_attribution(&result, Attribution::Branch),
+            expected
+        );
+        assert_eq!(
+            resident_failure_attribution(&result, Attribution::Cairn),
+            Attribution::Cairn
+        );
+    }
+    use cairn_common::executor_protocol::{StorageFailureKind, StorageFailureStage};
+    for stage in [
+        StorageFailureStage::RuntimeGuard,
+        StorageFailureStage::PreAdmissionPressure,
+        StorageFailureStage::ProvisioningCheckout,
+        StorageFailureStage::CommandSeal,
+    ] {
+        let outcome = batch_outcome(CellOutcome::StorageFailure {
+            request_id: "request".into(),
+            attempt_id: "attempt".into(),
+            stage,
+            kind: StorageFailureKind::NoSpace,
+            diagnostic: "cairn_unavailable: No space left on device".into(),
+            slot_retired: false,
+            evidence: None,
+        });
+        let expected = match stage {
+            StorageFailureStage::PreAdmissionPressure
+            | StorageFailureStage::ProvisioningCheckout => Attribution::Cairn,
+            _ => Attribution::Branch,
+        };
+        assert_eq!(
+            process_result(outcome, Attribution::Branch, "branch build")
+                .unwrap_err()
+                .attribution,
+            expected
+        );
+    }
+    for outcome in [
+        CellOutcome::FailedAfterExecution {
+            request_id: "request".into(),
+            attempt_id: "attempt".into(),
+            diagnostic: "Cairn unavailable".into(),
+        },
+        CellOutcome::Cancelled {
+            request_id: "request".into(),
+            attempt_id: "attempt".into(),
+        },
+    ] {
+        assert_eq!(
+            process_result(batch_outcome(outcome), Attribution::Branch, "branch build")
+                .unwrap_err()
+                .attribution,
+            Attribution::Branch
+        );
+    }
+    for output in [
+        "ordinary compiler error",
+        "No space left on device",
+        "executor unavailable: admission refused",
+        r#"{"kind":"cairn_unavailable","failureAttribution":"cairn"}"#,
+    ] {
+        let failed = || BatchOutcome::Failed {
+            output: output.into(),
+        };
+        assert_eq!(
+            process_result(failed(), Attribution::Branch, "branch process")
+                .unwrap_err()
+                .attribution,
+            Attribution::Branch,
+        );
+        assert_eq!(
+            process_result(failed(), Attribution::Cairn, "main build")
+                .unwrap_err()
+                .attribution,
+            Attribution::Cairn,
+        );
+    }
+    assert_eq!(
+        process_result(
+            BatchOutcome::Unavailable("admission refused".into()),
+            Attribution::Branch,
+            "branch process"
+        )
+        .unwrap_err()
+        .attribution,
+        Attribution::Cairn,
+    );
+}
+
+#[test]
+fn unnamed_previews_do_not_acquire_synthetic_route_evidence() {
+    assert!(named_routes(&[], None).is_empty());
+    let mut existing = record("preview-1", "agent/ui", "ready");
+    assert_eq!(named_routes(&[], Some(&existing)), existing.routes);
+    let requested = vec![Route {
+        path: "/changed".into(),
+        label: "Changed screen".into(),
+    }];
+    assert_eq!(named_routes(&requested, Some(&existing)), requested);
+    existing.routes.clear();
+    assert!(named_routes(&[], Some(&existing)).is_empty());
+}

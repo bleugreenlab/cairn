@@ -263,6 +263,15 @@ async fn the_latest_pass_is_the_branch_s_captures() {
             .as_deref(),
         Some("b")
     );
+    let mut renamed = routes.clone();
+    renamed[0].label = "Changed home".into();
+    assert_eq!(
+        last_captured_hash(&db, "proj-1", "agent/ui", &renamed)
+            .await
+            .unwrap(),
+        None,
+        "a renamed route must be recaptured to satisfy the landing predicate"
+    );
     let mut more = routes.clone();
     more.push(route("/settings", "settings"));
     assert_eq!(
@@ -370,13 +379,166 @@ async fn a_headless_runner_records_nothing() {
     let repo = repo();
     let db = crate::storage::migrated_test_db("preview-capture-headless.db").await;
     project(&db, repo.path()).await;
-    let (orch, _config) = orchestrator(db, None);
+    let (mut orch, _config) = orchestrator(db, None);
     let head = git(repo.path(), &["rev-parse", "HEAD"]);
     store::save(&orch.db.local, &ready(&head)).await.unwrap();
     let CaptureOutcome::Failed(reason) = capture_if_needed(&orch, "preview-1", QUICK).await else {
         panic!("a headless runner cannot capture");
     };
     assert!(reason.contains("headless"), "{reason}");
+    let record = store::load_by_id(&orch.db.local, "preview-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        record.state, "ready",
+        "capture failure does not stop the app"
+    );
+    assert_eq!(
+        store::current_cairn_unavailable(&orch.db.local, &record)
+            .await
+            .unwrap(),
+        Some(reason),
+    );
+    assert_eq!(
+        store::event_kinds(&orch.db.local, "proj-1", "agent/ui")
+            .await
+            .unwrap(),
+        vec!["cairn_unavailable"],
+    );
+    store::clear_capture_failure(&orch.db.local, &record)
+        .await
+        .unwrap();
+    let recovered = store::load_by_id(&orch.db.local, "preview-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(store::current_cairn_unavailable(&orch.db.local, &recovered)
+        .await
+        .unwrap()
+        .is_none());
+    // A late result for the old head must not change or release the new one.
+    let mut next = record.clone();
+    next.commit_id = Some("new-head".into());
+    next.failure_attribution = None;
+    next.failure = None;
+    store::save(&orch.db.local, &next).await.unwrap();
+    store::record_capture_failure(
+        &orch.db.local,
+        &record,
+        "late snapshot failure",
+        "resource",
+        None,
+        now_ms(),
+    )
+    .await
+    .unwrap();
+    let loaded = store::load_by_id(&orch.db.local, "preview-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(store::current_cairn_unavailable(&orch.db.local, &loaded)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        store::event_kinds(&orch.db.local, "proj-1", "agent/ui")
+            .await
+            .unwrap(),
+        vec!["cairn_unavailable"],
+    );
+    // A branch that never loads a named route cannot create a Cairn waiver.
+    let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+    orch.browser_command_tx = Some(tx);
+    let responses = orch.browser_bridge_responses.clone();
+    let nav = orch.browser_nav_events.clone();
+    cairn_common::task::spawn(async move {
+        while let Some(command) = commands.recv().await {
+            if let BrowserCommand::OpenForRead {
+                request_id,
+                id,
+                url,
+                ..
+            } = command
+            {
+                let _ = responses.send((request_id, "{}".into()));
+                let url = url.unwrap_or_default();
+                if url.ends_with("/snapshot-timeout") {
+                    let _ = nav.send(BrowserNavEvent {
+                        browser_id: id,
+                        url,
+                        phase: NavPhase::Finished,
+                    });
+                }
+                // Other routes never load; snapshots never answer.
+            }
+        }
+    });
+    let unresponsive = ready(&head);
+    store::save(&orch.db.local, &unresponsive).await.unwrap();
+    assert!(matches!(
+        capture_if_needed(
+            &orch,
+            "preview-1",
+            CaptureBudgets {
+                load: Duration::ZERO,
+                ..QUICK
+            }
+        )
+        .await,
+        CaptureOutcome::BranchFailed(_),
+    ));
+    let unresponsive = store::load_by_id(&orch.db.local, "preview-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        store::current_cairn_unavailable(&orch.db.local, &unresponsive)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        store::event_kinds(&orch.db.local, "proj-1", "agent/ui")
+            .await
+            .unwrap(),
+        vec!["cairn_unavailable"],
+        "a branch timeout must not record another Cairn event"
+    );
+    // Loaded branch content can also stall the renderer's snapshot response.
+    let mut snapshot_stall = ready(&head);
+    snapshot_stall.routes = vec![route("/snapshot-timeout", "stalled")];
+    store::save(&orch.db.local, &snapshot_stall).await.unwrap();
+    assert!(matches!(
+        capture_if_needed(
+            &orch,
+            "preview-1",
+            CaptureBudgets {
+                capture: Duration::ZERO,
+                settle: Duration::ZERO,
+                ..QUICK
+            }
+        )
+        .await,
+        CaptureOutcome::BranchFailed(_),
+    ));
+    let snapshot_stall = store::load_by_id(&orch.db.local, "preview-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        store::current_cairn_unavailable(&orch.db.local, &snapshot_stall)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // No routes is missing branch evidence, never a Cairn outage.
+    next.routes.clear();
+    store::save(&orch.db.local, &next).await.unwrap();
+    assert_eq!(
+        capture_if_needed(&orch, "preview-1", QUICK).await,
+        CaptureOutcome::Superseded
+    );
     assert!(list_captures(&orch.db.local, "proj-1", "agent/ui")
         .await
         .unwrap()

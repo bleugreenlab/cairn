@@ -33,17 +33,8 @@ pub struct PreviewCard {
     pub preview: Option<PreviewView>,
     /// The routes captured at the most recently captured UI tree.
     pub captures: Vec<RouteCapture>,
-}
-
-/// Whether a branch that changed `paths` changes what a preview shows: the
-/// frontend trees, less their tests. Phase 6's `previews.required` config
-/// replaces this default with the project's own impact and exclude globs.
-pub fn preview_required<'a>(paths: impl IntoIterator<Item = &'a str>) -> bool {
-    paths.into_iter().any(|path| {
-        (path.starts_with("src/") || path.starts_with("packages/ui/"))
-            && !path.contains(".test.")
-            && !path.contains("/__tests__/")
-    })
+    /// The operator's waiver, only when it applies to the current UI tree.
+    pub waiver: Option<super::waiver::Waiver>,
 }
 
 /// The branch a pull request's owning job previews.
@@ -82,9 +73,10 @@ async fn subject(orch: &Orchestrator, job_id: &str) -> Result<Subject, String> {
 /// The card for the pull request `job_id` owns.
 pub async fn card(orch: &Orchestrator, job_id: &str) -> Result<PreviewCard, String> {
     let subject = subject(orch, job_id).await?;
-    let required = match lifecycle::changed_paths(orch, &subject.project_id, &subject.branch).await
+    let required = match super::required::for_branch(orch, &subject.project_id, &subject.branch)
+        .await
     {
-        Ok(changed) => preview_required(changed.iter().map(String::as_str)),
+        Ok(required) => required,
         // Unknown is shown as required: the Preview button stays offered.
         Err(error) => {
             tracing::warn!(%error, branch = %subject.branch, "could not read what the branch changed");
@@ -100,12 +92,31 @@ pub async fn card(orch: &Orchestrator, job_id: &str) -> Result<PreviewCard, Stri
             tracing::warn!(%error, branch = %subject.branch, "could not read preview captures");
             Vec::new()
         });
+    let waiver = match super::waiver::current_tree(orch, &subject.project_id, &subject.branch).await
+    {
+        Ok((_, hash)) => super::waiver::current_tree_waiver(
+            &orch.db.local,
+            &subject.project_id,
+            &subject.branch,
+            &hash,
+        )
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, branch = %subject.branch, "could not read preview waiver");
+            None
+        }),
+        Err(error) => {
+            tracing::warn!(%error, branch = %subject.branch, "could not resolve preview waiver tree");
+            None
+        }
+    };
     Ok(PreviewCard {
         branch: subject.branch,
         issue_number: subject.issue_number,
         required,
         preview,
         captures,
+        waiver,
     })
 }
 
@@ -139,19 +150,4 @@ pub async fn open_from_card(orch: &Orchestrator, job_id: &str) -> Result<Preview
     .await
     .map_err(|error| error.to_string())?;
     Ok(view)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::preview_required;
-
-    #[test]
-    fn a_preview_is_required_only_by_a_frontend_change_outside_tests() {
-        assert!(preview_required(["src/components/PrJobView.tsx"]));
-        assert!(preview_required(["docs/x.md", "packages/ui/src/index.ts"]));
-        assert!(!preview_required(["src-tauri/os/cairn-core/src/lib.rs"]));
-        assert!(!preview_required(["src/components/PrJobView.test.tsx"]));
-        assert!(!preview_required(["src/lib/__tests__/x.ts"]));
-        assert!(!preview_required(Vec::<&str>::new()));
-    }
 }

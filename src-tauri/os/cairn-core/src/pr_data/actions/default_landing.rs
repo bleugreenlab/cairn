@@ -1019,7 +1019,7 @@ pub(super) async fn land_on_default(
             }
         }
 
-        validate_prospect(&store, merge_context, &prospect).await?;
+        let preview_required = validate_prospect(orch, &store, merge_context, &prospect).await?;
         // The running build judges the configuration this exact merge result
         // puts on the default branch: unloadable is refused, set-aside checks
         // land with a notice.
@@ -1054,6 +1054,7 @@ pub(super) async fn land_on_default(
                 method,
                 &store,
                 &prospect,
+                preview_required,
                 guard,
                 &reservation,
                 &publication_journal,
@@ -1465,13 +1466,28 @@ async fn end_request_branch(
 }
 
 /// Validate a prospect off the store lock: every changed file parses, and
-/// every bound identifier holds its invariant.
+/// every bound identifier holds its invariant. `Ok` says whether its preview
+/// hold applied, for the publication intent to record.
 async fn validate_prospect(
+    orch: &Orchestrator,
     store: &Store,
     merge_context: &LandingSubject,
     prospect: &Prospect,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let _validate = super::merge_metrics::time(super::merge_metrics::Phase::Validate);
+    // The preview judges the prepared source head, the tree a preview can
+    // serve, never the bound merge commit, whose rewrites no preview shows.
+    let preview_required = crate::previews::hold::validate(
+        orch,
+        &merge_context.project_id,
+        Path::new(&merge_context.repo_path),
+        &merge_context.source_branch,
+        &merge_context.default_branch,
+        &prospect.prepared.base_commit,
+        &prospect.prepared.head_after,
+    )
+    .await?;
+
     let (head, tip) = (
         prospect.merge.commit_id.clone(),
         prospect.merge.target_tip.clone(),
@@ -1507,7 +1523,8 @@ async fn validate_prospect(
         bind::validate_landing(&jj, &path, &head, &tip, &target, &source, &rules)
     })
     .await
-    .map_err(|error| format!("landing validation did not finish: {error}"))?
+    .map_err(|error| format!("landing validation did not finish: {error}"))??;
+    Ok(preview_required)
 }
 
 /// Prepare the source onto the landing target, then build the merge result on
@@ -1978,6 +1995,7 @@ async fn land_if_unchanged(
     method: &str,
     store: &Store,
     prospect: &Prospect,
+    preview_required: bool,
     guard: JjStoreGuard,
     reservation: &BranchReservation,
     journal: &MergeAttemptJournal<'_>,
@@ -2018,6 +2036,7 @@ async fn land_if_unchanged(
                 shape: publication_shape(method),
             },
             true,
+            preview_required,
         )
         .await?;
         let install = super::merge_metrics::time(super::merge_metrics::Phase::Install);
@@ -2079,6 +2098,7 @@ async fn land_if_unchanged(
         reservation,
         journal,
         publication,
+        preview_required,
         PublishRefs::Target,
     )
     .await
@@ -2104,6 +2124,7 @@ pub(super) async fn publish_pinned(
     reservation: &BranchReservation,
     journal: &MergeAttemptJournal<'_>,
     publication: Publication,
+    preview_required: bool,
     refs: PublishRefs,
 ) -> Result<Attempt, String> {
     let source = merge_context.source_branch.as_str();
@@ -2123,7 +2144,7 @@ pub(super) async fn publish_pinned(
         format!("Refusing to merge `{source}`: {error}. Nothing was pushed.")
     })?;
     // A publication no recovery could find is never pushed.
-    journal_publication_intent(&db, journal, &publication)
+    journal_publication_intent(&db, journal, &publication, preview_required)
         .await
         .map_err(|error| {
             unpin_landing(repo_path, journal.attempt_id);
@@ -2287,6 +2308,9 @@ struct GatedLanding<'a> {
     owner: String,
     repo: String,
     prospect: Option<Prospect>,
+    /// Whether the preview hold applied to the observed merge result, whose
+    /// tree execution lands exactly or refuses.
+    preview_required: bool,
     /// The configuration notice judged on the observed merge result.
     config_notice: Option<String>,
     /// The approval attempt, which names the landing pin.
@@ -2316,6 +2340,7 @@ impl<'a> GatedLanding<'a> {
             owner,
             repo,
             prospect: None,
+            preview_required: false,
             config_notice: None,
             attempt_id,
         })
@@ -2423,7 +2448,8 @@ impl LandingWorld for GatedLanding<'_> {
                  {MAX_LANDING_ATTEMPTS} times; nothing was asked or landed"
             )
         })?;
-        validate_prospect(&self.store, &self.merge_context, &prospect).await?;
+        self.preview_required =
+            validate_prospect(self.orch, &self.store, &self.merge_context, &prospect).await?;
         // Judged on the merge result the approval binds; execute lands exactly
         // that tree or refuses.
         self.config_notice = super::config_preflight::preflight_landing_config(
@@ -2636,6 +2662,7 @@ impl LandingWorld for GatedLanding<'_> {
             &publication_journal,
             publication.clone(),
             !self.remote(),
+            self.preview_required,
         )
         .await
         {

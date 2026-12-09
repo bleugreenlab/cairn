@@ -107,9 +107,12 @@ pub async fn last_captured_hash(
         return Ok(None);
     };
     let covered = routes.iter().all(|route| {
-        captures
-            .iter()
-            .any(|capture| capture.route_path == route.path)
+        captures.iter().any(|capture| {
+            capture.route_path == route.path
+                && capture.route_label == route.label
+                && capture.ui_tree_hash == first.ui_tree_hash
+                && capture.commit_id.is_some()
+        })
     });
     Ok(covered.then(|| first.ui_tree_hash.clone()))
 }
@@ -208,8 +211,11 @@ pub enum CaptureOutcome {
     /// The preview is no longer ready at the head the pass started from; the
     /// next ready captures instead. Nothing was recorded.
     Superseded,
-    /// Cairn could not take the screenshots. Nothing was recorded.
+    /// The trusted harness failed. No capture pass was recorded; a
+    /// `cairn_unavailable` event records the outage.
     Failed(String),
+    /// Branch content failed to load or respond; this cannot release a hold.
+    BranchFailed(String),
 }
 
 /// One capture at a time per branch, so two ready hooks in quick succession
@@ -260,6 +266,13 @@ pub(crate) fn spawn_capture(orch: &Orchestrator, preview_id: &str) {
                 )
                 .await;
             }
+            CaptureOutcome::BranchFailed(reason) => {
+                super::lifecycle::log_line(
+                    &id,
+                    format!("[branch] screenshots not taken: {reason}"),
+                )
+                .await;
+            }
             CaptureOutcome::Skipped { .. } | CaptureOutcome::Superseded => {}
         }
     });
@@ -282,15 +295,54 @@ pub(crate) async fn capture_if_needed(
         Ok(_) => return CaptureOutcome::Superseded,
         Err(error) => return CaptureOutcome::Failed(error),
     };
-    let (Some(commit), Some(url)) = (record.commit_id.clone(), record.url.clone()) else {
-        return CaptureOutcome::Failed("the ready preview names no commit or URL".into());
-    };
     if record.routes.is_empty() {
-        return CaptureOutcome::Failed("the preview has no routes to capture".into());
+        // Naming routes is the branch's obligation, not a harness outage.
+        return CaptureOutcome::Superseded;
     }
     let lock = branch_lock(&record.project_id, &record.branch);
     let _one_at_a_time = lock.lock().await;
+    let outcome = capture_record(orch, preview_id, budgets, &record).await;
+    if let CaptureOutcome::Failed(reason) = &outcome {
+        let (source, actor) = super::lifecycle::capture_event_context(preview_id).await;
+        if let Err(error) =
+            store::record_capture_failure(db, &record, reason, source.as_str(), actor, now_ms())
+                .await
+        {
+            tracing::warn!(%error, preview = preview_id, "could not persist capture failure");
+        } else {
+            let _ = orch.services.emitter.emit(
+                "db-change",
+                serde_json::json!({"table": "preview_events", "projectId": record.project_id}),
+            );
+        }
+    } else if matches!(
+        outcome,
+        CaptureOutcome::Captured { .. }
+            | CaptureOutcome::Skipped { .. }
+            | CaptureOutcome::BranchFailed(_)
+    ) {
+        if let Err(error) = store::clear_capture_failure(db, &record).await {
+            tracing::warn!(%error, preview = preview_id, "could not clear capture failure");
+        } else {
+            let _ = orch.services.emitter.emit(
+                "db-change",
+                serde_json::json!({"table": "preview_captures", "projectId": record.project_id}),
+            );
+        }
+    }
+    outcome
+}
 
+async fn capture_record(
+    orch: &Orchestrator,
+    preview_id: &str,
+    budgets: CaptureBudgets,
+    record: &store::PreviewRecord,
+) -> CaptureOutcome {
+    let db = &orch.db.local;
+    let (Some(commit), Some(url)) = (record.commit_id.clone(), record.url.clone()) else {
+        return CaptureOutcome::Failed("the ready preview names no commit or URL".into());
+    };
     let project = match project_of(db, &record.project_id, record.issue_id.as_deref()).await {
         Ok(project) => project,
         Err(error) => return CaptureOutcome::Failed(error),
@@ -320,8 +372,14 @@ pub(crate) async fn capture_if_needed(
         let target = route_url(&url, &route.path);
         match capture_route(orch, tx, &target, budgets).await {
             Ok(png) => pngs.push(png),
-            Err(error) => {
+            Err(RouteFailure::Harness(error)) => {
                 return CaptureOutcome::Failed(format!("route {} ({target}): {error}", route.label))
+            }
+            Err(RouteFailure::Branch(error)) => {
+                return CaptureOutcome::BranchFailed(format!(
+                    "route {} ({target}): {error}",
+                    route.label
+                ))
             }
         }
     }
@@ -391,6 +449,11 @@ impl Drop for CloseOnDrop {
     }
 }
 
+enum RouteFailure {
+    Harness(String),
+    Branch(String),
+}
+
 /// Load `url` in a fresh hidden webview, wait for it to load and settle, and
 /// return its PNG. The webview is closed whatever happens.
 async fn capture_route(
@@ -398,7 +461,7 @@ async fn capture_route(
     tx: &BrowserCommandTx,
     url: &str,
     budgets: CaptureBudgets,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, RouteFailure> {
     let id = format!("preview-capture-{}", uuid::Uuid::new_v4());
     let label = format!("browser:{id}");
     let _close = CloseOnDrop {
@@ -408,8 +471,31 @@ async fn capture_route(
     };
     // Subscribed before the open, so a fast load cannot race the wait.
     let mut nav = orch.browser_nav_events.subscribe();
-    browsers::open_webview_for_read(orch, &id, &label, Some(url.to_string()), budgets.open_ack)
-        .await;
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let mut replies = orch.browser_bridge_responses.subscribe();
+    tx.send(BrowserCommand::OpenForRead {
+        id: id.clone(),
+        label: label.clone(),
+        url: Some(url.to_string()),
+        request_id: request_id.clone(),
+    })
+    .map_err(|_| RouteFailure::Harness("the host webview command channel is closed".into()))?;
+    let ack = tokio::time::timeout(budgets.open_ack, async {
+        loop {
+            match replies.recv().await {
+                Ok((reply_id, _)) if reply_id == request_id => return Ok(()),
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    return Err(RouteFailure::Harness(
+                        "the host reply channel is closed".into(),
+                    ))
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_| RouteFailure::Harness("the host did not acknowledge the webview".into()))?;
+    ack?;
     // A hidden webview's timers and frames are throttled; holding it realized
     // off-screen lets the app render before the snapshot.
     let _priming = RenderPrimingGuard::begin(tx, &id);
@@ -417,16 +503,22 @@ async fn capture_route(
         .await
         .is_none()
     {
-        return Err(format!(
+        return Err(RouteFailure::Branch(format!(
             "the page did not finish loading within {} s",
             budgets.load.as_secs()
-        ));
+        )));
     }
     tokio::time::sleep(budgets.settle).await;
-    let data = browsers::capture_browser_png(orch, &id, budgets.capture).await?;
+    // Once branch content runs it can stall the renderer and snapshot. A
+    // timeout or an untyped snapshot error is not proof of a host outage.
+    let data = browsers::capture_browser_png(orch, &id, budgets.capture)
+        .await
+        .map_err(RouteFailure::Branch)?;
     base64::engine::general_purpose::STANDARD
         .decode(data)
-        .map_err(|error| format!("the host's snapshot was not base64: {error}"))
+        .map_err(|error| {
+            RouteFailure::Harness(format!("the host's snapshot was not base64: {error}"))
+        })
 }
 
 /// A route's address on the preview's origin.

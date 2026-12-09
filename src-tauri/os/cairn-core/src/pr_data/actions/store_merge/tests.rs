@@ -1226,7 +1226,7 @@ async fn detached_landing_keeps_live_coordinates_until_journaled_install() {
                 shape: PublicationShape::Squash,
             };
             let published =
-                begin_landing_publication(&fx.orch.db.local, &JOURNAL, publication, true)
+                begin_landing_publication(&fx.orch.db.local, &JOURNAL, publication, true, false)
                     .await
                     .unwrap();
             assert!(journal_events(&fx).await.contains(":executing"));

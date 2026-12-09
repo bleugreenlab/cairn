@@ -33,7 +33,8 @@ pub struct PreviewRecord {
     pub backend_key: Option<String>,
     /// `building`, `starting`, `ready`, `failed` or `stopped`.
     pub state: String,
-    /// `branch` or `cairn`, set with `failed`.
+    /// `branch` or `cairn` for launch failures; `cairn` also marks a capture
+    /// harness outage on a still-ready preview.
     pub failure_attribution: Option<String>,
     pub failure: Option<String>,
     pub routes: Vec<Route>,
@@ -212,6 +213,7 @@ pub enum EventKind {
     Stopped,
     FailedBranch,
     CairnUnavailable,
+    Waived,
 }
 
 impl EventKind {
@@ -223,6 +225,7 @@ impl EventKind {
             Self::Stopped => "stopped",
             Self::FailedBranch => "failed_branch",
             Self::CairnUnavailable => "cairn_unavailable",
+            Self::Waived => "waived",
         }
     }
 }
@@ -307,4 +310,120 @@ pub async fn event_kinds(
     )
     .await
     .map_err(|error| format!("read preview events: {error}"))
+}
+
+/// Trusted failure evidence for this attempt and commit, including a capture
+/// failure on an otherwise running preview. Callers must still compare this
+/// commit's UI tree with the landing head; evidence never carries across UI trees.
+pub async fn current_cairn_unavailable(
+    db: &LocalDb,
+    record: &PreviewRecord,
+) -> Result<Option<String>, String> {
+    if record.failure_attribution.as_deref() != Some("cairn") {
+        return Ok(None);
+    }
+    db.query_opt(
+        "SELECT detail FROM preview_events WHERE project_id = ?1 AND branch = ?2 \
+         AND commit_id IS ?3 AND kind = 'cairn_unavailable' AND at >= ?4 \
+         ORDER BY at DESC, rowid DESC LIMIT 1",
+        params![
+            record.project_id.clone(),
+            record.branch.clone(),
+            record.commit_id.clone(),
+            record.started_at as i64
+        ],
+        |row| row.opt_text(0),
+    )
+    .await
+    .map(|detail| {
+        detail.flatten().and_then(|detail| {
+            serde_json::from_str::<serde_json::Value>(&detail)
+                .ok()?
+                .get("message")?
+                .as_str()
+                .map(str::to_owned)
+        })
+    })
+    .map_err(|error| format!("read trusted preview failure: {error}"))
+}
+
+/// Record a harness failure without stopping a usable preview. The conditional
+/// update prevents a late capture from poisoning a new head, route set or start.
+/// The event and visible attribution commit together.
+pub(crate) async fn record_capture_failure(
+    db: &LocalDb,
+    record: &PreviewRecord,
+    message: &str,
+    source: &'static str,
+    actor: Option<String>,
+    at: u64,
+) -> Result<(), String> {
+    let record = record.clone();
+    let message = message.to_string();
+    db.write(move |conn| {
+        let record = record.clone();
+        let message = message.clone();
+        let actor = actor.clone();
+        Box::pin(async move {
+            let changed = conn.execute(
+                "UPDATE previews SET failure_attribution = 'cairn', failure = ?1 \
+                 WHERE id = ?2 AND commit_id IS ?3 AND started_at = ?4 \
+                 AND ready_at IS ?5 AND routes = ?6 AND state = 'ready'",
+                params![
+                    message.clone(),
+                    record.id.clone(),
+                    record.commit_id.clone(),
+                    record.started_at as i64,
+                    record.ready_at.map(|value| value as i64),
+                    serde_json::to_string(&record.routes).unwrap_or_else(|_| "[]".into())
+                ],
+            ).await?;
+            if changed > 0 {
+                let detail = serde_json::json!({
+                    "phase": "capture",
+                    "previewId": record.id,
+                    "startedAt": record.started_at,
+                    "message": message,
+                });
+                conn.execute(
+                    "INSERT INTO preview_events (id, project_id, issue_id, branch, commit_id, kind, actor, source, detail, at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'cairn_unavailable', ?6, ?7, ?8, ?9)",
+                    params![
+                        uuid::Uuid::now_v7().to_string(),
+                        record.project_id,
+                        record.issue_id,
+                        record.branch,
+                        record.commit_id,
+                        actor,
+                        source,
+                        detail.to_string(),
+                        at as i64
+                    ],
+                ).await?;
+            }
+            Ok(())
+        })
+    }).await.map_err(|error| format!("record preview capture failure: {error}"))
+}
+
+/// A recovered harness no longer makes the current preview unavailable.
+pub(crate) async fn clear_capture_failure(
+    db: &LocalDb,
+    record: &PreviewRecord,
+) -> Result<(), String> {
+    db.execute(
+        "UPDATE previews SET failure_attribution = NULL, failure = NULL \
+         WHERE id = ?1 AND commit_id IS ?2 AND started_at = ?3 \
+         AND ready_at IS ?4 AND routes = ?5 AND state = 'ready'",
+        params![
+            record.id.clone(),
+            record.commit_id.clone(),
+            record.started_at as i64,
+            record.ready_at.map(|value| value as i64),
+            serde_json::to_string(&record.routes).unwrap_or_else(|_| "[]".into())
+        ],
+    )
+    .await
+    .map(|_| ())
+    .map_err(|error| format!("clear preview capture failure: {error}"))
 }

@@ -120,7 +120,7 @@ pub fn backend_tree_key(store: &ObjectStore, commit: &str) -> Result<String, Str
 }
 
 /// The paths a preview's screenshots depict: the frontend Vite serves.
-pub const UI_TREE: &[&str] = &["src", "packages/ui"];
+pub use crate::config::project_settings::PREVIEW_UI_TREE as UI_TREE;
 
 /// The UI-tree hash of `commit`: [`tree_key_over`] the [`UI_TREE`]. A preview's
 /// screenshots are taken once per hash, and the merge hold compares the hash a

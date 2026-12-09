@@ -32,9 +32,9 @@ pub struct LandingReadiness {
     /// What landing still does itself at merge time that may refuse then: gate
     /// checks with no verdict at this head, the human approval ceremony.
     pub notes: Vec<String>,
-    /// The answer will change without anything else moving: GitHub has not
-    /// computed the open pull request's mergeability yet (normal for about a
-    /// minute after a push or a base advance). A reader asks again until it
+    /// GitHub has not computed the open pull request's mergeability yet
+    /// (normal for about a minute after a push or a base advance). Preview
+    /// evidence is not polled: its lifecycle and captures notify readers. A reader asks again until it
     /// settles; each ask re-reads the projection, which re-polls GitHub.
     pub settling: bool,
 }
@@ -56,15 +56,17 @@ enum RefusalSource {
     Conflicts,
     /// No gate check has a real failure at this head.
     GateChecks,
+    Preview,
 }
 
-const SOURCES: [RefusalSource; 6] = [
+const SOURCES: [RefusalSource; 7] = [
     RefusalSource::PullRequest,
     RefusalSource::HeldCommits,
     RefusalSource::BaseMergePolicy,
     RefusalSource::MainCheckout,
     RefusalSource::Conflicts,
     RefusalSource::GateChecks,
+    RefusalSource::Preview,
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +89,7 @@ struct LandingFacts {
     /// `refuse_merge` of the source branch's held-commit barrier, read rather
     /// than drained.
     held: Result<(), String>,
+    preview: Result<(), String>,
     base_gate: BaseMergeGate,
     /// The earlier approved merge still being reconciled, when the base gate
     /// requires approval.
@@ -140,6 +143,13 @@ fn findings(source: RefusalSource, inputs: &ReadinessInputs) -> Vec<Finding> {
         RefusalSource::PullRequest => unreachable!("judged above"),
         RefusalSource::HeldCommits => landing
             .held
+            .clone()
+            .err()
+            .map(Finding::Refuses)
+            .into_iter()
+            .collect(),
+        RefusalSource::Preview => landing
+            .preview
             .clone()
             .err()
             .map(Finding::Refuses)
@@ -377,10 +387,20 @@ pub async fn landing_readiness(
         None
     };
 
+    let preview = crate::previews::hold::readiness(
+        orch,
+        project_id,
+        Path::new(repo_path),
+        source,
+        &merge_context.target_branch,
+        &merge_context.default_branch,
+    )
+    .await;
     Ok(assess(&ReadinessInputs {
         pull_request,
         landing: Some(LandingFacts {
             held,
+            preview,
             base_gate,
             unsettled_approval,
             main_checkout,
@@ -432,7 +452,7 @@ mod tests {
         }
     }
 
-    fn open_with(checks: Vec<NodeCheckStatus>) -> ReadinessInputs {
+    pub(super) fn open_with(checks: Vec<NodeCheckStatus>) -> ReadinessInputs {
         ReadinessInputs {
             pull_request: PullRequestFacts {
                 state: PrState::Open,
@@ -441,6 +461,7 @@ mod tests {
             },
             landing: Some(LandingFacts {
                 held: Ok(()),
+                preview: Ok(()),
                 base_gate: BaseMergeGate::Disabled,
                 unsettled_approval: Ok(None),
                 main_checkout: Some(Ok(())),
@@ -594,5 +615,28 @@ mod tests {
             readiness.refusals,
             vec!["This pull request is already merged".to_string()]
         );
+    }
+}
+
+#[cfg(test)]
+mod preview_readiness_tests {
+    use super::*;
+    #[test]
+    fn preview_refusal_and_release_reach_readiness_without_card_logic() {
+        let refusal = crate::previews::hold::assess(true, "current", None, &[], false, false);
+        let mut inputs = tests::open_with(Vec::new());
+        inputs.landing.as_mut().unwrap().preview = refusal.clone();
+        let held = assess(&inputs);
+        assert!(!held.mergeable);
+        assert!(
+            !held.settling,
+            "preview evidence notifies; it is not polled"
+        );
+        assert_eq!(held.refusals, vec![refusal.unwrap_err()]);
+        inputs.landing.as_mut().unwrap().preview =
+            crate::previews::hold::assess(true, "current", None, &[], true, false);
+        let released = assess(&inputs);
+        assert!(released.mergeable);
+        assert!(!released.settling);
     }
 }
