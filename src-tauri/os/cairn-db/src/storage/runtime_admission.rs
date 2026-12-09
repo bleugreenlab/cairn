@@ -45,10 +45,17 @@ impl RuntimeResourceClaim {
 /// Idempotently records an ordinary admission request and its immutable launch
 /// identity in one transaction. A queued ordinary request is authoritative only
 /// when its prepared launch can be reconstructed after a crash.
+///
+/// `network_wait` is the outage the caller found holding this launch, if any:
+/// the row is queued already carrying that wait, so it is never observable as
+/// held for the network with no wait recorded. The wait is written only while
+/// its episode is still open, since closing an episode clears every wait it
+/// carried and a later write would outlive it.
 pub async fn enqueue_prepared_ordinary_launch(
     db: &LocalDb,
     new: NewAdmissionRequest,
     mut launch: PreparedOrdinaryLaunch,
+    network_wait: Option<HostOfflineHold>,
 ) -> DbResult<AdmissionRequest> {
     let claim_json = encode_json(&new.resource_claim, "runtime resource claim")?;
     let reason = decode_json::<String>(
@@ -80,8 +87,15 @@ pub async fn enqueue_prepared_ordinary_launch(
         let output_schema = output_schema.clone();
         let capability = capability.clone();
         let identity_override = identity_override.clone();
+        let network_wait = network_wait.clone();
         Box::pin(async move {
             let request_id = insert_admission_request(conn, &new, &claim_json).await?;
+            if let Some(hold) = network_wait {
+                conn.execute(
+                    "UPDATE runtime_admission_requests SET network_wait_episode_id=?2,network_wait_since=?3 WHERE request_id=?1 AND state='queued' AND network_wait_episode_id IS NOT ?2 AND EXISTS(SELECT 1 FROM host_network_episodes WHERE id=?2 AND ended_at IS NULL)",
+                    params![request_id.clone(), hold.episode_id, new.now],
+                ).await?;
+            }
             conn.execute(
                 "INSERT OR IGNORE INTO prepared_ordinary_launches(request_id,job_id,run_id,session_id,turn_id,execution_id,prompt,reason,session_start_json,model,agent_config_json,output_schema_json,runtime_capability_json,provider_account_id,identity_override_json,created_at,origin,resume_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
                 params![request_id.clone(),launch.job_id,launch.run_id,launch.session_id,launch.turn_id,launch.execution_id,launch.prompt,reason,session_start,launch.model,agent_config,output_schema,capability,launch.provider_account_id,identity_override,launch.created_at,launch.origin.as_str(),launch.resume_json],
@@ -1796,9 +1810,10 @@ async fn prepared_ordinary_launch_round_trips_and_is_immutable() {
         urgent: false,
         now: 1,
     };
-    let admission = enqueue_prepared_ordinary_launch(&db, ordinary_request.clone(), launch.clone())
-        .await
-        .unwrap();
+    let admission =
+        enqueue_prepared_ordinary_launch(&db, ordinary_request.clone(), launch.clone(), None)
+            .await
+            .unwrap();
     assert_eq!(admission.request_id, "ordinary");
     assert_eq!(
         get_prepared_ordinary_launch(&db, &launch.request_id)
@@ -1814,9 +1829,10 @@ async fn prepared_ordinary_launch_round_trips_and_is_immutable() {
     duplicate_request.now = 3;
     let mut duplicate_launch = launch.clone();
     duplicate_launch.request_id = "duplicate-wake".into();
-    let duplicate = enqueue_prepared_ordinary_launch(&db, duplicate_request, duplicate_launch)
-        .await
-        .unwrap();
+    let duplicate =
+        enqueue_prepared_ordinary_launch(&db, duplicate_request, duplicate_launch, None)
+            .await
+            .unwrap();
     assert_eq!(duplicate.request_id, admission.request_id);
     assert_eq!(duplicate.enqueue_seq, admission.enqueue_seq);
     assert!(get_admission_request(&db, "duplicate-wake")
@@ -1882,6 +1898,7 @@ async fn prepared_ordinary_launch_round_trips_and_is_immutable() {
             now: 1,
         },
         live_launch,
+        None,
     )
     .await
     .unwrap();

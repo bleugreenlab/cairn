@@ -3653,7 +3653,7 @@ mod tests {
             "INSERT INTO check_result_observations(id,project_id,commit_sha,tree_hash,
             check_name,input_hash,environment_fingerprint,exit_code,verdict,complete,reusable,
             parser_version,result_schema_version,ran_at,duration_ms,cadence,output_tail) VALUES";
-        db.execute_script(&format!(
+        db.execute_script(format!(
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
                VALUES('p','w','P','cairn','/unused',1,1),('q','w','Q','other','/unused',1,1);
@@ -3672,12 +3672,12 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
                 .join(",");
-            db.execute_script(&format!("{COLUMNS} {rows};"))
+            db.execute_script(format!("{COLUMNS} {rows};"))
                 .await
                 .unwrap();
         }
         // Only an insert that bypasses the numbering trigger leaves a NULL number.
-        db.execute_script(&format!(
+        db.execute_script(format!(
             "DROP TRIGGER check_result_observations_number;
              {COLUMNS} ('unnumbered','p','060f1aee6d1690b4a17493abe12558ad51027309','t','rust-tests','i','e',0,'passed',1,1,1,1,1,1,'review','');"
         ))

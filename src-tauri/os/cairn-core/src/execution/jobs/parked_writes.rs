@@ -4,11 +4,28 @@
 //!
 //! Counts here are attributed to call sites, never database-wide: the
 //! orchestrator fixtures run background writers (runner-event journal,
-//! sweeps, preloads) that can queue on the same pool at any moment.
+//! sweeps, preloads) that can queue on the same pool at any moment. A test
+//! that does count database-wide, with `LocalDb::write_transaction_count`
+//! across an idle window, fences the journal first with
+//! [`journal_startup_writes_landed`].
 
+use crate::orchestrator::Orchestrator;
 use crate::storage::LocalDb;
 use std::sync::Arc;
 use std::time::Duration;
+
+/// Return once `orch`'s runner-event journal has committed its startup rows
+/// and its first retention sweep: two write transactions its own thread
+/// lands at an unpredictable moment after the orchestrator is built. Its
+/// writer answers a flush only after both, and an idle journal writes
+/// nothing more until its hourly sweep, so a write count taken after this
+/// moves only for the test's own scenario.
+pub(crate) fn journal_startup_writes_landed(orch: &Orchestrator) {
+    assert!(
+        orch.fleet.runner_events().flush(Duration::from_secs(10)),
+        "the runner-event journal answered no flush"
+    );
+}
 
 /// Limit `db` to one pooled write in flight and hold that slot with an
 /// open write transaction until `release` gets a permit.

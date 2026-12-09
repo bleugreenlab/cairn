@@ -2692,6 +2692,7 @@ mod restart_call_tests {
             hold_the_only_write_slot, until, waiting_from,
         };
         let (mut orch, db) = orch_with_db().await;
+        crate::execution::jobs::parked_writes::journal_startup_writes_landed(&orch);
         orch.measure_pipe_floor_for_test();
         seed_call_project(&db).await;
         seed_call_admission(&db, "call-run", "starting", "queued", None, 1).await;

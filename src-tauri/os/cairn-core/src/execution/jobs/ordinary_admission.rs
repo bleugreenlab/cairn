@@ -397,9 +397,13 @@ pub(super) fn enqueue_or_start(
     // must wait for this machine's network takes the durable queue like any
     // other: its claim adds no process, so it is charged nothing, and it waits
     // there through restarts, visible as a network wait, until recovery
-    // promotes its lane.
-    let held_for_network = needs_network && orch.host_network.offline_hold().is_some();
-    if capability.class == crate::backends::RuntimeClass::StatelessHttp && !held_for_network {
+    // promotes its lane. Any launch held here is queued carrying its wait.
+    let network_hold = if needs_network {
+        orch.host_network.offline_hold()
+    } else {
+        None
+    };
+    if capability.class == crate::backends::RuntimeClass::StatelessHttp && network_hold.is_none() {
         if !orch.startup_readiness.is_ready() {
             defer_stateless_start(orch, prepared, identity_override, needs_network);
             return Ok(false);
@@ -577,6 +581,7 @@ pub(super) fn enqueue_or_start(
                     now,
                 },
                 snapshot,
+                network_hold,
             )
             .await
             .map(|_| ())
@@ -5156,12 +5161,7 @@ mod tests {
             hold_the_only_write_slot, until, waiting_from,
         };
         let (mut orch, snapshot) = empty_lane_fixture("lane-floor-handback.db", roomy_gc()).await;
-        // The transaction counter also counts this fixture's startup journal
-        // insert and retention sweep, not just admission claims.
-        assert!(orch
-            .fleet
-            .runner_events()
-            .flush(std::time::Duration::from_secs(10)));
+        crate::execution::jobs::parked_writes::journal_startup_writes_landed(&orch);
         orch.measure_pipe_floor_for_test();
         queue_launch(&orch, &snapshot, 1, "starting").await;
         let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -5741,8 +5741,9 @@ mod tests {
 
     /// cairn/8685 review: a stateless launch deferred during startup, before
     /// the route was reconciled, that finds this machine confirmed offline
-    /// when readiness opens is queued durably for the network, not started;
-    /// recovery then starts it once.
+    /// when readiness opens is queued durably for the network, not started,
+    /// its wait recorded by the write that queues it rather than by a later
+    /// lane pass; recovery then starts it once.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_stateless_launch_deferred_before_an_outage_is_confirmed_waits_durably() {
         let (orch, starts, _backend) =

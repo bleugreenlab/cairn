@@ -996,6 +996,7 @@ async fn upgraded_rows_and_reruns_take_identity_without_ranking_work() {
 
     // Nothing changed: the pass reads and decides, and opens no write.
     let before = identities(&db).await;
+    crate::execution::jobs::parked_writes::journal_startup_writes_landed(&orch);
     let writes = db.write_transaction_count();
     queue::read(&orch).await.unwrap();
     assert_eq!(

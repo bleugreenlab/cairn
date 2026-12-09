@@ -754,7 +754,7 @@ pub async fn list_page(
                         issues.push(issue_from_row(&row)?);
                     }
                 }
-                issues.sort_by(|a, b| b.number.cmp(&a.number));
+                issues.sort_by_key(|issue| std::cmp::Reverse(issue.number));
             } else {
                 if matches!(query, IssueListQuery::Head { .. }) {
                     let mut rows = conn.query(
