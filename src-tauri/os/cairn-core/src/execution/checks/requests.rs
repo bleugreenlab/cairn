@@ -1630,12 +1630,9 @@ fn withdraw_lane(orch: &Orchestrator, request_id: &str) {
     if request_id.is_empty() {
         return;
     }
-    // A pure-verdict batch's one item coalesces under its own identity.
-    let item = format!("{request_id}:check-0");
+    // The fleet finds the request's own consumer under its check subscriber
+    // identity, and stops the lane only when no other request shares it.
     if matches!(
-        orch.fleet.cancel_request(&item),
-        crate::fleet::CancelOutcome::Unknown
-    ) && matches!(
         orch.fleet.cancel_request(request_id),
         crate::fleet::CancelOutcome::Unknown
     ) {

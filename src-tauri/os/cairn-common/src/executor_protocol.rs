@@ -7348,6 +7348,12 @@ pub struct LearnedResourceEstimate {
 /// `None` as it always has. The number moves as a rollout trigger, as 137 and
 /// 151 did: without it no attached machine would run the corrected forecast.
 ///
+/// cairn/8663 does not move the number. Cancelling one check request now
+/// releases only that request's subscription to a shared execution, and the
+/// runner sends `Cancel` for the execution only when no other request still
+/// waits on it. That changes when the runner chooses to send an existing
+/// frame, never its shape, so an older executor handles it exactly as before.
+///
 /// cairn/8629 does not move the number. The runner now tells its operator
 /// request worker when an executor attaches, detaches or reports a changed
 /// containment measurement, and when the drain set is published, so run-request

@@ -17370,7 +17370,6 @@ async fn a_reseat_waiting_on_placement_reads_the_joins_that_arrived_meanwhile() 
 /// machine was still doing the work.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_shared_execution_outlives_the_runtime_of_the_wave_that_opened_it() {
-    use cairn_common::executor_protocol::ProcessBatchItemOutcome;
     let temp = tempfile::tempdir().unwrap();
     let orch = test_orchestrator(temp.path()).await;
     let (sender, mut executor) = mpsc::unbounded_channel();
@@ -17462,7 +17461,40 @@ async fn a_shared_execution_outlives_the_runtime_of_the_wave_that_opened_it() {
     let Some(ExecutorMessage::Granted { request, .. }) = granted else {
         panic!("the shared check is still granted after the wave is gone; got {granted:?}");
     };
-    let mut outcome = completed_for(&request, COLOCATED_EXECUTOR_ID, generation);
+    orch.fleet.handle_executor_message(
+        COLOCATED_EXECUTOR_ID,
+        generation,
+        ExecutorMessage::Result {
+            request_id: request.request_id.clone(),
+            attempt_id: request.attempt_id.clone(),
+            outcome: passed_check_batch(&request, generation),
+        },
+    );
+
+    let delivered = tokio::time::timeout(Duration::from_secs(10), follower)
+        .await
+        .expect("the follower is answered")
+        .unwrap();
+    assert!(
+        matches!(
+            &delivered,
+            Ok(CoalescedCellOutcome {
+                outcome: CellOutcome::Completed {
+                    exit_code: Some(0),
+                    ..
+                },
+                ..
+            })
+        ),
+        "the follower receives the machine's answer, not a vanished leader: {:?}",
+        delivered.as_ref().map(|delivered| &delivered.outcome)
+    );
+}
+
+/// The machine's report of a one-suite check batch whose suite passed.
+fn passed_check_batch(request: &CellRequest, generation: u64) -> CellOutcome {
+    use cairn_common::executor_protocol::ProcessBatchItemOutcome;
+    let mut outcome = completed_for(request, COLOCATED_EXECUTOR_ID, generation);
     if let CellOutcome::Completed { output, .. } = &mut outcome {
         *output = serde_json::to_string(&[ProcessBatchItemOutcome {
             header: "item".into(),
@@ -17496,34 +17528,201 @@ async fn a_shared_execution_outlives_the_runtime_of_the_wave_that_opened_it() {
         }])
         .unwrap();
     }
-    orch.fleet.handle_executor_message(
+    outcome
+}
+
+/// Claim `entry_id` on the colocated machine and wait for its grant.
+async fn claim_until_granted(
+    fleet: &Fleet,
+    generation: u64,
+    entry_id: &str,
+    executor: &mut mpsc::UnboundedReceiver<ExecutorMessage>,
+) -> CellRequest {
+    fleet.handle_executor_message(
         COLOCATED_EXECUTOR_ID,
         generation,
-        ExecutorMessage::Result {
-            request_id: request.request_id.clone(),
-            attempt_id: request.attempt_id.clone(),
-            outcome,
+        ExecutorMessage::Claim {
+            entry_id: entry_id.to_string(),
         },
     );
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), next_work_frame(executor)).await {
+            Ok(Some(ExecutorMessage::Granted { request, .. })) => return request,
+            Ok(Some(_)) => {}
+            other => panic!("the lane is granted; got {other:?}"),
+        }
+    }
+}
 
-    let delivered = tokio::time::timeout(Duration::from_secs(10), follower)
+/// One requested check verdict, submitted the way a check request's driver
+/// submits it, under the request id a check request row records.
+fn spawn_requested_check(
+    orch: &crate::orchestrator::Orchestrator,
+    request_id: &str,
+) -> tokio::task::JoinHandle<CoalescedDelivery> {
+    let mut request = provenance_request();
+    request.request_id = request_id.into();
+    request.repository = RepositoryLocator::ScratchOnly {
+        owner_id: request.project_id.clone(),
+    };
+    request.wait_horizon_unix_ms = unix_time_ms() + 60_000;
+    let item = PureVerdictBatchItem {
+        result_identity: result_identity(),
+        process: cache_batch_item(Vec::new()),
+    };
+    let orch = orch.clone();
+    cairn_common::task::spawn(async move {
+        orch.fleet
+            .submit_pure_verdict_check(
+                &orch,
+                request,
+                item,
+                None,
+                None,
+                crate::fleet::seat::CheckSeat::Ordinary,
+            )
+            .await
+    })
+}
+
+/// Cancelling one check request withdraws only its own consumer. A newer
+/// request that joined the same lane keeps it, queued or placed, and gets the
+/// machine's verdict rather than "the operator cancelled this request"
+/// (cairn/8663: a builder cancelled two stale requests and lost the two fresh
+/// ones that had joined them).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_a_check_request_leaves_the_requests_that_joined_its_lane_their_answer() {
+    for placed in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let orch = test_orchestrator(temp.path()).await;
+        let (sender, mut executor) = mpsc::unbounded_channel();
+        let generation = orch.fleet.attach_announced_executor(sender);
+        let stale = spawn_requested_check(&orch, "stale");
+        let Some(ExecutorMessage::Offer { entry_id, .. }) = next_work_frame(&mut executor).await
+        else {
+            panic!("the stale request's lane is offered");
+        };
+        let fresh = spawn_requested_check(&orch, "fresh");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !orch
+                .fleet
+                .in_flight
+                .lock()
+                .unwrap()
+                .by_key
+                .values()
+                .any(|execution| execution.subscribers.len() == 2)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
         .await
-        .expect("the follower is answered")
-        .unwrap();
-    assert!(
-        matches!(
-            &delivered,
-            Ok(CoalescedCellOutcome {
-                outcome: CellOutcome::Completed {
-                    exit_code: Some(0),
+        .expect("the fresh request joins the stale one's lane");
+
+        let granted = if placed {
+            Some(claim_until_granted(&orch.fleet, generation, &entry_id, &mut executor).await)
+        } else {
+            None
+        };
+
+        assert_eq!(
+            orch.fleet.cancel_request("stale"),
+            CancelOutcome::Released { remaining: 1 },
+            "placed: {placed}"
+        );
+        let cancelled = tokio::time::timeout(Duration::from_secs(5), stale)
+            .await
+            .expect("the cancelled request is answered at once")
+            .unwrap();
+        assert!(
+            matches!(
+                cancelled,
+                Err(CoalescedWaitError::Cancelled(
+                    CancelCause::OperatorRetracted
+                ))
+            ),
+            "placed: {placed}"
+        );
+        while let Ok(frame) = executor.try_recv() {
+            assert!(
+                !matches!(
+                    frame,
+                    ExecutorMessage::Cancel { .. } | ExecutorMessage::Lost { .. }
+                ),
+                "the lane another request still waits on was stopped (placed: {placed}): {frame:?}"
+            );
+        }
+        assert!(!fresh.is_finished(), "placed: {placed}");
+        assert_eq!(
+            orch.fleet.queue.len(),
+            1,
+            "the shared lane keeps its place (placed: {placed})"
+        );
+
+        let request = match granted {
+            Some(request) => request,
+            None => claim_until_granted(&orch.fleet, generation, &entry_id, &mut executor).await,
+        };
+        orch.fleet.handle_executor_message(
+            COLOCATED_EXECUTOR_ID,
+            generation,
+            ExecutorMessage::Result {
+                request_id: request.request_id.clone(),
+                attempt_id: request.attempt_id.clone(),
+                outcome: passed_check_batch(&request, generation),
+            },
+        );
+        let delivered = tokio::time::timeout(Duration::from_secs(10), fresh)
+            .await
+            .expect("the fresh request is answered")
+            .unwrap();
+        assert!(
+            matches!(
+                &delivered,
+                Ok(CoalescedCellOutcome {
+                    outcome: CellOutcome::Completed {
+                        exit_code: Some(0),
+                        ..
+                    },
                     ..
-                },
-                ..
-            })
-        ),
-        "the follower receives the machine's answer, not a vanished leader: {:?}",
-        delivered.as_ref().map(|delivered| &delivered.outcome)
-    );
+                })
+            ),
+            "the fresh request gets the machine's verdict (placed: {placed}): {:?}",
+            delivered.as_ref().map(|delivered| &delivered.outcome)
+        );
+    }
+}
+
+/// A check request that is the only consumer of its queued lane still retires
+/// the lane when it is cancelled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_the_only_request_on_a_queued_check_lane_withdraws_the_lane() {
+    let temp = tempfile::tempdir().unwrap();
+    let orch = test_orchestrator(temp.path()).await;
+    let (sender, mut executor) = mpsc::unbounded_channel();
+    orch.fleet.attach_announced_executor(sender);
+    let only = spawn_requested_check(&orch, "only");
+    let Some(ExecutorMessage::Offer { .. }) = next_work_frame(&mut executor).await else {
+        panic!("the request's lane is offered");
+    };
+    assert_eq!(orch.fleet.cancel_request("only"), CancelOutcome::Stopping);
+    let cancelled = tokio::time::timeout(Duration::from_secs(5), only)
+        .await
+        .expect("the cancelled request is answered at once")
+        .unwrap();
+    assert!(matches!(
+        cancelled,
+        Err(CoalescedWaitError::Cancelled(
+            CancelCause::OperatorRetracted
+        ))
+    ));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while orch.fleet.queue.len() != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a lane nobody waits on is withdrawn before any machine claims it");
 }
 
 /// A command's exit is progress, not authority to publish a reusable verdict.

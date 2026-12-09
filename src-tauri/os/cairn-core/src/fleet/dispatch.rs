@@ -1676,25 +1676,58 @@ impl Fleet {
         self.cancel_request_with_cause(request_id, CancelCause::OperatorRetracted)
     }
 
+    /// Withdraw one request's own consumer, and the work behind it only when
+    /// nobody else is waiting on that work.
+    ///
+    /// A request is found by its consumer first. A check request waits under
+    /// its check subscriber ([`Self::check_subscriber`]) rather than under the
+    /// identity it leads with, so both names are looked up: missing it would
+    /// fall through to retiring the queue item, and with it every other
+    /// request that coalesced onto that item.
     pub(crate) fn cancel_request_with_cause(
         &self,
         request_id: &str,
         cause: CancelCause,
     ) -> CancelOutcome {
-        let subscriber = self
-            .in_flight
-            .lock()
-            .unwrap()
-            .subscriber_keys
-            .keys()
-            .find(|(id, _)| id == request_id)
-            .cloned();
+        let check_subscriber = format!("{request_id}{CHECK_SUBSCRIBER_SUFFIX}");
+        let (subscriber, remaining_after) = {
+            let registry = self.in_flight.lock().unwrap();
+            let subscriber = registry
+                .subscriber_keys
+                .keys()
+                .find(|(id, _)| id == request_id || *id == check_subscriber)
+                .cloned();
+            let remaining_after = subscriber
+                .as_ref()
+                .and_then(|identity| registry.subscriber_keys.get(identity))
+                .and_then(|key| registry.by_key.get(key))
+                .map_or(0, |execution| execution.subscribers.len().saturating_sub(1));
+            (subscriber, remaining_after)
+        };
         // A request whose result upload this runner has seen is past its
         // commands: nothing is left to stop, and its result settles it.
         if self.request_is_publishing(request_id) {
             return CancelOutcome::Unknown;
         }
         if let Some(identity) = subscriber {
+            // A purpose item that only joined another leader's execution ends
+            // through its own retirement, which releases its subscriptions and
+            // its cadence consumers and leaves the question owing the joined
+            // execution if this was its last subscriber.
+            let joiner = self
+                .purpose_joiners
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(_, (_, subscribers))| subscribers.contains(&identity))
+                .map(|(item, _)| item.clone());
+            if let Some(item) = joiner {
+                self.retire_item(&item, cause);
+                return match remaining_after {
+                    0 => CancelOutcome::Stopping,
+                    remaining => CancelOutcome::Released { remaining },
+                };
+            }
             return match self.detach_coalesced_subscriber(&identity, Some(cause.clone())) {
                 Detachment::Retired { leader } => {
                     // Retiring, not retired: the key stays owed until this
@@ -1714,6 +1747,23 @@ impl Fleet {
         let Some(identity) = self.queue.attempt_identity_of(request_id) else {
             return CancelOutcome::Unknown;
         };
+        // The item leads an execution other requests still wait on, and this
+        // request's own consumer is already gone: retiring the item would end
+        // their answers for a cancel none of them asked for.
+        let others_waiting = self
+            .in_flight
+            .lock()
+            .unwrap()
+            .by_key
+            .iter()
+            .filter(|(key, _)| key.leader == identity)
+            .map(|(_, execution)| execution.subscribers.len())
+            .sum::<usize>();
+        if others_waiting > 0 {
+            return CancelOutcome::Released {
+                remaining: others_waiting,
+            };
+        }
         self.purposes
             .lock()
             .unwrap()
