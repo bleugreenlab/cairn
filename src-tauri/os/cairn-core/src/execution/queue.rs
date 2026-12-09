@@ -389,6 +389,45 @@ pub fn plan_move(rows: &mut Vec<StoredRow>, execution_id: &str, position: usize)
     true
 }
 
+/// Permute owned slots without displacing another owner's entry. A position
+/// outside those slots takes the earliest owned slot while approval is pending.
+fn plan_slice_move(
+    rows: &mut [StoredRow],
+    facts: &HashMap<String, ExecutionFact>,
+    actor: &super::placement::protection::Actor,
+    execution_id: &str,
+    position: usize,
+) -> Result<usize, String> {
+    let slots: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(index, row)| {
+            (!row.parked
+                && facts.get(&row.execution_id).is_some_and(|fact| {
+                    actor.project_id.as_ref() == Some(&fact.project_id)
+                        && actor.thread_id == fact.thread_id
+                }))
+            .then_some(index)
+        })
+        .collect();
+    let from = slots
+        .iter()
+        .position(|index| rows[*index].execution_id == execution_id)
+        .ok_or("Execution is absent or parked; unpark it before moving it.")?;
+    let to = slots
+        .iter()
+        .position(|index| *index + 1 == position)
+        .unwrap_or(0);
+    let mut owned: Vec<StoredRow> = slots.iter().map(|index| rows[*index].clone()).collect();
+    let moved = owned.remove(from);
+    owned.insert(to, moved);
+    for (index, row) in slots.iter().zip(owned) {
+        rows[*index] = row;
+    }
+    renumber(rows);
+    Ok(slots[to] + 1)
+}
+
 /// Park or unpark one row. Unparking returns it to the end of the list.
 pub fn plan_park(rows: &mut Vec<StoredRow>, execution_id: &str, parked: bool) -> bool {
     let Some(from) = rows.iter().position(|row| row.execution_id == execution_id) else {
@@ -975,6 +1014,43 @@ pub async fn apply_override(
     actor: super::placement::protection::Actor,
     mutation: super::placement::protection::Mutation,
 ) -> Result<QueueState, String> {
+    apply_override_scoped(orch, actor, mutation, None)
+        .await?
+        .ok_or_else(|| "Queue override was not applied.".into())
+}
+
+/// Reorder only the authenticated owner's unparked slots. Foreign entries keep
+/// their absolute positions. Without fallback, a cross-owner target returns
+/// `None` without writing. With fallback, the entry takes the first own slot;
+/// its returned rank differs from the target that still needs approval.
+pub async fn move_within_slice(
+    orch: &Orchestrator,
+    actor: super::placement::protection::Actor,
+    execution_id: String,
+    position: usize,
+    allow_fallback: bool,
+) -> Result<Option<QueueState>, String> {
+    if actor.project_id.is_none() || actor.thread_id.is_none() {
+        return Err("An own-slice move requires a project and thread.".into());
+    }
+    apply_override_scoped(
+        orch,
+        actor,
+        super::placement::protection::Mutation::Move {
+            execution_id,
+            position,
+        },
+        Some(allow_fallback),
+    )
+    .await
+}
+
+async fn apply_override_scoped(
+    orch: &Orchestrator,
+    actor: super::placement::protection::Actor,
+    mut mutation: super::placement::protection::Mutation,
+    own_slice: Option<bool>,
+) -> Result<Option<QueueState>, String> {
     use super::placement::protection;
     let guard = QUEUE_LOCK.lock().await;
     let stored = stored_rows(&orch.db.local)
@@ -1028,7 +1104,22 @@ pub async fn apply_override(
         }
     }
     let before = decide(&rows, &facts, cap(orch));
-    protection::apply(&mut rows, &mutation)?;
+    if let Some(allow_fallback) = own_slice {
+        let protection::Mutation::Move {
+            execution_id,
+            position,
+        } = &mut mutation
+        else {
+            return Err("Only a move can reorder an own slice.".into());
+        };
+        let actual = plan_slice_move(&mut rows, &facts, &actor, execution_id, *position)?;
+        if !allow_fallback && actual != *position {
+            return Ok(None);
+        }
+        *position = actual;
+    } else {
+        protection::apply(&mut rows, &mutation)?;
+    }
     let state = decide(&rows, &facts, cap(orch));
     let after = state.clone();
     let now = orch.services.clock.now();
@@ -1054,7 +1145,7 @@ pub async fn apply_override(
         .map_err(|e| e.to_string())?;
     drop(guard);
     act(orch, &state, &located).await;
-    Ok(state)
+    Ok(Some(state))
 }
 
 pub async fn move_to(

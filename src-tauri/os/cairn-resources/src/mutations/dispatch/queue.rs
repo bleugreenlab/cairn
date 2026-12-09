@@ -381,6 +381,21 @@ async fn request_for(
                 "Refused: an agent may act only on executions in its own thread's slice.".into(),
             );
         }
+        if db
+            .query_text(
+                "SELECT project_id FROM issues WHERE id=?1",
+                [item.issue_id.clone()],
+            )
+            .await
+            .map_err(|error| error.to_string())?
+            .as_deref()
+            != Some(project_id.as_str())
+        {
+            return Err(
+                "Refused: an agent may act only on executions in its own project's thread slice."
+                    .into(),
+            );
+        }
         if matches!(act, Act::Move(_)) && item.parked {
             return Err("Execution is parked; unpark it before moving it.".into());
         }
@@ -434,6 +449,37 @@ pub(crate) async fn queue_authority(
     };
     let payload = item.payload.as_ref()?;
     Some(match request_for(orch, request, &project, payload).await {
+        Ok((authority, ids, Act::Move(position), _)) => {
+            let state = queue::read(orch).await.ok()?;
+            let subject = state.item(&ids[0])?;
+            if let Some(destination) = state.items.iter().find(|item| {
+                item.rank == Some(position) && item.thread_id == subject.thread_id && !item.parked
+            }) {
+                // A thread can parent work in several projects. Direct moves
+                // share both the target project's identity and the thread.
+                let db = orch.db.for_project(&project).await;
+                let target_project =
+                    cairn_core::internal::mcp::handlers::run_context::project_id_by_key(
+                        &db, &project,
+                    )
+                    .await
+                    .ok()?;
+                if db
+                    .query_text(
+                        "SELECT project_id FROM issues WHERE id=?1",
+                        [destination.issue_id.clone()],
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    == Some(target_project.as_str())
+                {
+                    return None;
+                }
+            }
+            Prepared::Authority(authority)
+        }
         Ok((authority, ..)) => Prepared::Authority(authority),
         Err(error) => Prepared::Refused(error),
     })
@@ -482,8 +528,6 @@ pub(super) async fn dispatch(
     if dry_run {
         return Ok(Some(reply(format!("Would {}", authority.summary))));
     }
-    authorize(orch, request, &authority).await.map_err(fail)?;
-
     let asker = asker(orch, request, project)
         .await
         .map_err(|_| fail(NO_THREAD.into()))?;
@@ -496,6 +540,98 @@ pub(super) async fn dispatch(
         .await
         .ok_or_else(|| fail("Denied: queue actions require an authenticated run.".into()))?;
     use cairn_core::internal::execution::placement::protection::{Actor, Mutation};
+    let queue_actor = Actor {
+        provenance: serde_json::to_value(&actor.principal).map_err(|e| fail(e.to_string()))?,
+        project_id: Some(project_id),
+        thread_id: Some(asker.thread_id),
+    };
+    if let Act::Move(position) = act {
+        if queue::move_within_slice(orch, queue_actor.clone(), ids[0].clone(), position, false)
+            .await
+            .map_err(fail)?
+            .is_some()
+        {
+            return Ok(Some(reply(authority.summary)));
+        }
+        let decision = cairn_core::authorization::gate(&actor, &authority)
+            .await
+            .map_err(fail)?;
+        match decision {
+            AuthorityDecision::Direct | AuthorityDecision::AllowedByGrant { .. } => {
+                authorize(orch, request, &authority).await.map_err(fail)?;
+                queue::apply_override(
+                    orch,
+                    queue_actor,
+                    Mutation::Move {
+                        execution_id: ids[0].clone(),
+                        position,
+                    },
+                )
+                .await
+                .map_err(fail)?;
+                return Ok(Some(reply(authority.summary)));
+            }
+            AuthorityDecision::Forbidden(reason) => {
+                return Err(fail(cairn_core::authorization::refusal_message(
+                    &authority, reason,
+                )))
+            }
+            AuthorityDecision::ApprovalRequired(reason) => {
+                // Authority-free reordering is enforced again using fresh project
+                // and thread facts while holding the queue lock, not this snapshot.
+                if request
+                    .payload
+                    .get("atomic")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    return Err(fail("The requested queue move has no active approval, so it was not applied. Read the queue and retry if it is still needed.".into()));
+                }
+                use cairn_core::internal::mcp::handlers::{authority, fence};
+                use cairn_core::models::Fence;
+                match fence::resolve_run_fence(orch, request).await {
+                    fence::RunFenceResolution::Resolved(_, Fence::Deny) => return Err(fail(format!(
+                        "This run is noninteractive, so position {position} cannot be asked of the operator. Nothing changed."
+                    ))),
+                    fence::RunFenceResolution::Unavailable(error) => return Err(fail(error)),
+                    fence::RunFenceResolution::Ambient => return Err(fail("Queue approval requires an authenticated run.".into())),
+                    fence::RunFenceResolution::Resolved(_, _) => {}
+                }
+                let state =
+                    queue::move_within_slice(orch, queue_actor, ids[0].clone(), position, true)
+                        .await
+                        .map_err(fail)?
+                        .ok_or_else(|| fail("Queue move could not be applied.".into()))?;
+                let current = state
+                    .item(&ids[0])
+                    .and_then(|item| item.rank)
+                    .ok_or_else(|| fail("Execution left the queue.".into()))?;
+                if current == position {
+                    return Ok(Some(reply(authority.summary)));
+                }
+                let mut isolated = request.clone();
+                isolated.payload = serde_json::json!({"changes":[{
+                    "target": item.target, "mode":"patch",
+                    "payload":{"move":{"execution":ids[0],"position":position}}
+                }],"atomic":true});
+                // Every ask owns a distinct tool identity, independent of the
+                // provider call whose result has already been delivered.
+                isolated.tool_use_id = Some(uuid::Uuid::new_v4().to_string());
+                if let Err(error) =
+                    authority::ask_queue_move(orch, &actor, isolated, &authority, reason).await
+                {
+                    return Ok(Some(reply(format!(
+                        "Moved the entry within its own slice to position {current}, but position {position} was not asked of the operator: {error}. No approval outcome is pending."
+                    ))));
+                }
+                return Ok(Some(reply(format!(
+                    "Asked the operator to move {} to position {position}; meanwhile it is at position {current}, first among {}'s own entries, and the outcome will arrive as a wake.",
+                    execution_name(orch, &ids[0]).await, asker.thread_name,
+                ))));
+            }
+        }
+    }
+    authorize(orch, request, &authority).await.map_err(fail)?;
     let mutation = match act {
         Act::Move(position) => Mutation::Move {
             execution_id: ids[0].clone(),
@@ -514,17 +650,9 @@ pub(super) async fn dispatch(
             membership_ids: Some(memberships),
         },
     };
-    queue::apply_override(
-        orch,
-        Actor {
-            provenance: serde_json::to_value(&actor.principal).map_err(|e| fail(e.to_string()))?,
-            project_id: Some(project_id),
-            thread_id: Some(asker.thread_id),
-        },
-        mutation,
-    )
-    .await
-    .map_err(fail)?;
+    queue::apply_override(orch, queue_actor, mutation)
+        .await
+        .map_err(fail)?;
     Ok(Some(reply(authority.summary)))
 }
 
@@ -669,6 +797,340 @@ mod runtime_tests {
             },
         )
         .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queue_move_ask_returns_applies_other_items_and_resolves_once() {
+        use cairn_core::internal::mcp::handlers::{permission, write};
+        for (approve, lifetime) in [
+            (false, AuthorityLifetimeKind::Once),
+            (true, AuthorityLifetimeKind::Once),
+            (true, AuthorityLifetimeKind::Turn),
+        ] {
+            let orch = crate::test_support::test_orchestrator(
+                cairn_core::internal::storage::migrated_test_db("queue-nonblocking.db").await,
+            );
+            let db = &orch.db.local;
+            seed_project(db).await;
+            for (number, id) in [(1, "foreign"), (2, "a"), (3, "foreign-two"), (4, "b")] {
+                seed_execution(db, number, id).await;
+            }
+            db.execute_script(
+                "INSERT INTO threads(id,project_id,name,created_at,updated_at)
+                 VALUES('queue-ask-own','p','queue-ask-own',1,1),('queue-ask-other','p','queue-ask-other',1,1);
+                 UPDATE issues SET parent_thread_id='queue-ask-own' WHERE id IN ('i-a','i-b');
+                 UPDATE issues SET parent_thread_id='queue-ask-other' WHERE id IN ('i-foreign','i-foreign-two');",
+            ).await.unwrap();
+            seed_job(db, "a", "asking", "running").await;
+            db.execute_script(
+                "UPDATE jobs SET thread_id='queue-ask-own',agent_config_id='builder',node_name='Thread',uri_segment='thread',current_session_id='s-asking' WHERE id='asking';
+                 UPDATE runs SET issue_id='i-a',project_id='p' WHERE id='r-asking';
+                 INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,updated_at)
+                 VALUES('live-turn','s-asking','r-asking','asking',1,'running','initial',1,1);
+                 UPDATE jobs SET current_turn_id='live-turn' WHERE id='asking';",
+            ).await.unwrap();
+            let mut snapshot: Value = serde_json::from_str(
+                &crate::test_support::shipping_execution_snapshot_json("i-a", "p"),
+            )
+            .unwrap();
+            snapshot["agents"]["builder"] =
+                json!({"id":"builder","name":"Builder","description":"","prompt":"","fence":"ask"});
+            db.execute(
+                "UPDATE executions SET snapshot=?1 WHERE id='a'",
+                [snapshot.to_string()],
+            )
+            .await
+            .unwrap();
+            // Set an interleaved list through the real operator primitive so the
+            // test does not rely on initial ranking/tie-breaking order.
+            queue::read(&orch).await.unwrap();
+            for (index, id) in ["foreign", "a", "foreign-two", "b"].iter().enumerate() {
+                queue::move_to(&orch, id, index + 1).await.unwrap();
+            }
+            let mut request = McpCallbackRequest {
+                answer_bound_ms: None,
+                thread_id: None,
+                cwd: "/tmp".into(),
+                run_id: Some("r-asking".into()),
+                tool: "write".into(),
+                payload: json!({"changes":[{
+                    "target":"cairn://p/p/queue","mode":"patch",
+                    "payload":{"move":{"execution":"b","position":2}}
+                }],"atomic":true}),
+                tool_use_id: Some("own-slot".into()),
+                origin: None,
+            };
+            let result = write::handle_write(&orch, &request).await;
+            let result: Value = serde_json::from_str(&result).unwrap();
+            assert!(result.get("failures").is_none(), "{result}");
+            assert_eq!(
+                queue::stored_rows(db)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|r| r.execution_id.as_str())
+                    .collect::<Vec<_>>(),
+                ["foreign", "b", "foreign-two", "a"]
+            );
+            assert_eq!(
+                db.query_opt_i64("SELECT COUNT(*) FROM permission_requests", ())
+                    .await
+                    .unwrap(),
+                Some(0)
+            );
+
+            // A noninteractive run is refused before any fallback mutation.
+            snapshot["agents"]["builder"]["fence"] = "deny".into();
+            db.execute(
+                "UPDATE executions SET snapshot=?1 WHERE id='a'",
+                [snapshot.to_string()],
+            )
+            .await
+            .unwrap();
+            request.tool_use_id = Some("noninteractive-cross-owner".into());
+            request.payload = json!({"changes":[{"target":"cairn://p/p/queue","mode":"patch","payload":{"move":{"execution":"a","position":1}}}]});
+            let denied: Value =
+                serde_json::from_str(&write::handle_write(&orch, &request).await).unwrap();
+            assert_eq!(denied["failures"].as_array().unwrap().len(), 1, "{denied}");
+            assert_eq!(
+                queue::stored_rows(db)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| r.execution_id)
+                    .collect::<Vec<_>>(),
+                ["foreign", "b", "foreign-two", "a"]
+            );
+            assert_eq!(
+                db.query_opt_i64("SELECT COUNT(*) FROM permission_requests", ())
+                    .await
+                    .unwrap(),
+                Some(0)
+            );
+            snapshot["agents"]["builder"]["fence"] = "ask".into();
+            db.execute(
+                "UPDATE executions SET snapshot=?1 WHERE id='a'",
+                [snapshot.to_string()],
+            )
+            .await
+            .unwrap();
+
+            // A foreign target files an ask, but neither its own call nor the
+            // unrelated second item is held. The fallback permutes only own slots.
+            request.tool_use_id = Some("ask-and-edit".into());
+            request.payload = json!({"changes":[
+                {"target":"cairn://p/p/queue","mode":"patch","payload":{"move":{"execution":"a","position":1}}},
+                {"target":"cairn://p/p/2","mode":"patch","payload":{"title":"Applied immediately"}}
+            ]});
+            let result = write::handle_write(&orch, &request).await;
+            let result: Value = serde_json::from_str(&result).unwrap();
+            assert!(result.get("failures").is_none(), "{result}");
+            assert_eq!(result["applied"].as_array().unwrap().len(), 2, "{result}");
+            let summary = result["applied"][0]["summary"].as_str().unwrap();
+            assert!(
+                summary.contains("position 1") && summary.contains("position 2"),
+                "{summary}"
+            );
+            assert_eq!(
+                db.query_text("SELECT title FROM issues WHERE id='i-a'", ())
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("Applied immediately")
+            );
+            assert_eq!(
+                queue::stored_rows(db)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|r| r.execution_id.as_str())
+                    .collect::<Vec<_>>(),
+                ["foreign", "a", "foreign-two", "b"]
+            );
+            let (ask_id, input) = db
+                .query_opt(
+                    "SELECT id,tool_input FROM permission_requests WHERE status='pending'",
+                    (),
+                    |row| Ok((row.text(0)?, row.text(1)?)),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let detail =
+                cairn_core::internal::mcp::handlers::authority::parse_authority_detail(&input)
+                    .unwrap();
+            assert!(detail.queue_move_ask);
+            assert_eq!(
+                detail.request.payload["changes"].as_array().unwrap().len(),
+                1
+            );
+            assert_ne!(detail.request.tool_use_id, request.tool_use_id);
+            assert_eq!(
+                db.query_opt_i64("SELECT COUNT(*) FROM turns", ())
+                    .await
+                    .unwrap(),
+                Some(1)
+            );
+            assert_eq!(
+                db.query_text("SELECT state FROM turns WHERE id='live-turn'", ())
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("running")
+            );
+            assert_eq!(
+                db.query_opt(
+                    "SELECT yield_reason FROM turns WHERE id='live-turn'",
+                    (),
+                    |row| row.opt_text(0)
+                )
+                .await
+                .unwrap(),
+                Some(None)
+            );
+            let before = db
+                .query_opt_i64("SELECT COUNT(*) FROM queue_overrides", ())
+                .await
+                .unwrap();
+            let answer = || {
+                permission::PermissionAnswer::from_operator(
+                    if approve {
+                        permission::PermissionDecision::Allow
+                    } else {
+                        permission::PermissionDecision::Deny
+                    },
+                    permission::testing::desktop_approval(),
+                )
+                .with_lifetime(Some(lifetime))
+            };
+            let outcome = permission::resolve_permission_request(&orch, &ask_id, answer())
+                .await
+                .unwrap();
+            assert!(!outcome.duplicate);
+            let rows = queue::stored_rows(db).await.unwrap();
+            let expected = if approve {
+                vec!["a", "foreign", "foreign-two", "b"]
+            } else {
+                vec!["foreign", "a", "foreign-two", "b"]
+            };
+            assert_eq!(
+                rows.iter()
+                    .map(|r| r.execution_id.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            let after = db
+                .query_opt_i64("SELECT COUNT(*) FROM queue_overrides", ())
+                .await
+                .unwrap();
+            assert_eq!(after, before.map(|n| n + i64::from(approve)));
+            assert_eq!(
+                db.query_opt_i64(
+                    "SELECT COUNT(*) FROM queued_messages WHERE id=?1",
+                    [ask_id.clone()]
+                )
+                .await
+                .unwrap(),
+                Some(1)
+            );
+            let duplicate = permission::resolve_permission_request(&orch, &ask_id, answer())
+                .await
+                .unwrap();
+            assert!(duplicate.duplicate);
+            assert_eq!(
+                db.query_opt_i64("SELECT COUNT(*) FROM queue_overrides", ())
+                    .await
+                    .unwrap(),
+                after
+            );
+            assert_eq!(
+                db.query_opt_i64(
+                    "SELECT COUNT(*) FROM queued_messages WHERE id=?1",
+                    [ask_id.clone()]
+                )
+                .await
+                .unwrap(),
+                Some(1)
+            );
+            assert_eq!(
+                db.query_text("SELECT state FROM turns WHERE id='live-turn'", ())
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("running")
+            );
+            assert_eq!(
+                db.query_opt(
+                    "SELECT yield_reason FROM turns WHERE id='live-turn'",
+                    (),
+                    |row| row.opt_text(0)
+                )
+                .await
+                .unwrap(),
+                Some(None)
+            );
+            assert_eq!(
+                db.query_opt_i64("SELECT COUNT(*) FROM turns", ())
+                    .await
+                    .unwrap(),
+                Some(1)
+            );
+            if lifetime == AuthorityLifetimeKind::Turn {
+                let response = db
+                    .query_text(
+                        "SELECT response FROM permission_requests WHERE id=?1",
+                        [ask_id.clone()],
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(response.contains("approved this move once"), "{response}");
+            }
+            // Exercise the same boundary with atomic:true: the ordinary
+            // permission wait expires on the paused clock, without any fallback
+            // move or unrelated second-item effect being committed.
+            let before_order: Vec<_> = queue::stored_rows(db)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| r.execution_id)
+                .collect();
+            request.tool_use_id = Some("atomic-cross-owner".into());
+            request.payload = json!({"atomic":true,"changes":[
+                {"target":"cairn://p/p/queue","mode":"patch","payload":{"move":{"execution":"b","position":3}}},
+                {"target":"cairn://p/p/2","mode":"patch","payload":{"title":"Must not apply"}}
+            ]});
+            let result = write::handle_write(&orch, &request).await;
+            assert!(
+                result.contains("atomic:true") && result.contains("suspended"),
+                "{result}"
+            );
+            assert_eq!(
+                queue::stored_rows(db)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| r.execution_id)
+                    .collect::<Vec<_>>(),
+                before_order
+            );
+            assert_eq!(
+                db.query_text("SELECT title FROM issues WHERE id='i-a'", ())
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("Applied immediately")
+            );
+            assert_eq!(
+                db.query_opt_i64(
+                    "SELECT COUNT(*) FROM permission_requests WHERE status='pending'",
+                    ()
+                )
+                .await
+                .unwrap(),
+                Some(1)
+            );
+        }
     }
 
     /// `execution` takes the execution's URI or its issue as well as the raw
@@ -1007,10 +1469,6 @@ mod runtime_tests {
 
         // Put A before B without assuming the baseline's tie-breaking order.
         let move_a = json!({"move":{"execution":"a","position":1}});
-        assert!(
-            apply(&orch, &request, move_a.clone()).await.is_err(),
-            "own-thread ownership alone must not bypass operator approval"
-        );
         grant(&orch, &request, &move_a).await;
         apply(&orch, &request, move_a).await.unwrap();
 

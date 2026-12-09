@@ -756,6 +756,59 @@ pub async fn await_permission_for_test(
     }
 }
 
+/// Store a queue-only authority ask without transferring continuation ownership
+/// or yielding a provider turn. The normal permission answer gate still owns
+/// authentication, operator approval, duplicate answers, and grant issuance.
+pub(crate) async fn file_queue_move_ask(
+    orch: &Orchestrator,
+    detail: &super::authority::AuthorityPromptDetail,
+) -> Result<String, String> {
+    let run_id = detail
+        .request
+        .run_id
+        .as_deref()
+        .ok_or("Queue ask has no run")?;
+    let request_id = ids::mint_child(run_id);
+    let tool_use_id = detail
+        .request
+        .tool_use_id
+        .clone()
+        .unwrap_or_else(|| request_id.clone());
+    let input = serde_json::to_value(detail).map_err(|e| e.to_string())?;
+    let input_json = input.to_string();
+    let now = orch.services.clock.now();
+    let segment = orch.db.local.write(|conn| {
+        let (run_id, request_id, tool_use_id, input_json) = (
+            run_id.to_owned(), request_id.clone(), tool_use_id.clone(), input_json.clone(),
+        );
+        Box::pin(async move {
+            let mut rows = conn.query("SELECT job_id FROM runs WHERE id=?1", params![run_id.as_str()]).await?;
+            let job = rows.next().await?.ok_or_else(|| DbError::Row("Queue ask run not found".into()))?.opt_text(0)?;
+            drop(rows);
+            let job = job.ok_or_else(|| DbError::Row("Queue ask has no owning job".into()))?;
+            let mut rows = conn.query(
+                "SELECT COUNT(*) FROM permission_requests WHERE job_id=?1", params![job.as_str()]
+            ).await?;
+            let ordinal = rows.next().await?.map(|r| r.i64(0)).transpose()?.unwrap_or(0) + 1;
+            drop(rows);
+            let segment = format!("perm-{ordinal}");
+            conn.execute(
+                "INSERT INTO permission_requests(id,run_id,job_id,tool_use_id,tool_name,tool_input,status,created_at,uri_segment)
+                 VALUES(?1,?2,?3,?4,'write',?5,'pending',?6,?7)",
+                params![request_id.as_str(),run_id.as_str(),job.as_str(),tool_use_id.as_str(),input_json.as_str(),now,segment.as_str()],
+            ).await?;
+            let _ = cairn_db::stored_status::notifications::permission_filed(conn, &request_id, Some(&job), now).await?;
+            Ok(segment)
+        })
+    }).await.map_err(|e| format!("Could not file queue move ask: {e}"))?;
+    let change =
+        crate::notify::permission_request_db_change_for_id(&orch.db.local, &request_id, "insert")
+            .await;
+    let _ = orch.services.emitter.emit("db-change", change);
+    emit_permission_attention(orch, run_id, "write", &tool_use_id, &input, Some(&segment)).await;
+    Ok(request_id)
+}
+
 /// The answer a stored permission response carries, in the words the agent is
 /// told: `allow`, `deny`, or `answered` for a shape that names neither.
 fn answer_word(response_json: &str) -> &'static str {
@@ -2709,13 +2762,27 @@ async fn resolve_permission_request_impl(
         resolution_actor.as_deref(),
         resolution_provider.as_deref(),
     );
-    let response_json = build_permission_response_json(
+    let mut response_json = build_permission_response_json(
         &record,
         behavior,
         structured,
         &answered_by,
         answer.note.as_deref(),
     );
+    if authority
+        .as_ref()
+        .is_some_and(|detail| detail.queue_move_ask)
+    {
+        // The accepted answer must always have a deliverable outcome, including
+        // a process loss between applying the move and saving its exact result.
+        // A retry reports uncertainty rather than repeating an already-applied act.
+        let mut response: serde_json::Value =
+            serde_json::from_str(&response_json).map_err(|error| error.to_string())?;
+        response["queueMoveOutcome"] = format!(
+            "The operator answered your queue move request ({behavior}), but its final move outcome could not be confirmed. Read the queue before retrying."
+        ).into();
+        response_json = response.to_string();
+    }
 
     // "Allow all" is planned before the record and written BY it, so the fence
     // turns off exactly when the answer is accepted and never otherwise.
@@ -2800,6 +2867,71 @@ async fn resolve_permission_request_impl(
                 mint_failure = Some(error);
             }
         }
+    }
+
+    if let Some(detail) = authority.as_ref().filter(|detail| detail.queue_move_ask) {
+        let notice = if !resume.duplicate {
+            let mut notice = if let Some(error) = mint_failure.as_deref() {
+                format!("Queue move approval could not take effect: {error}. The entry keeps its current position.")
+            } else if matches!(decision, PermissionDecision::Allow) {
+                // Never re-enter write preflight: a revoked/expired approval
+                // must report refusal, not park a caller that already returned.
+                match serde_json::from_value::<crate::mcp::types::ChangeItem>(
+                    detail.request.payload["changes"][0].clone(),
+                ) {
+                    Ok(item) => match orch.resources().dispatch_change(
+                        orch, &detail.request, 0, &item, false, None,
+                    ).await {
+                        Ok(change) => format!("Queue move approved: {}", change.summary),
+                        Err(failure) => format!("Queue move approved but not applied: {}", failure.error),
+                    },
+                    Err(error) => format!("Queue move approved but not applied: the stored move could not be read: {error}"),
+                }
+            } else {
+                format!(
+                    "Queue move refused: {}. The entry keeps its current position.",
+                    detail.authority.summary
+                )
+            };
+            if matches!(decision, PermissionDecision::Allow)
+                && answer.grant_lifetime() == AuthorityLifetimeKind::Turn
+            {
+                notice.push_str(" This independent ask owns no turn; the turn-only answer approved this move once.");
+            }
+            // Save the result before delivering it, so a failed notification can
+            // be retried without performing the move again. The message itself
+            // is idempotently keyed by this permission request's id.
+            let mut stored: serde_json::Value =
+                serde_json::from_str(&response_json).map_err(|e| e.to_string())?;
+            stored["queueMoveOutcome"] = notice.clone().into();
+            owning_db
+                .execute(
+                    "UPDATE permission_requests SET response=?2 WHERE id=?1",
+                    params![request_id, stored.to_string()],
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            Some(notice)
+        } else {
+            record
+                .response
+                .as_deref()
+                .and_then(|response| serde_json::from_str::<serde_json::Value>(response).ok())
+                .and_then(|response| response["queueMoveOutcome"].as_str().map(str::to_owned))
+        };
+        if let Some(notice) = notice {
+            notify_unperformed_answer(orch, &resume.run_id, request_id, &notice).await?;
+        }
+        let change =
+            crate::notify::permission_request_db_change_for_id(&owning_db, request_id, "update")
+                .await;
+        let _ = orch.services.emitter.emit("db-change", change);
+        return Ok(ResolveOutcome {
+            duplicate: resume.duplicate,
+            issue_id: resume.issue_id,
+            withdrawn: None,
+            prior: None,
+        });
     }
 
     // Containment session bookkeeping (only on allow + session). Authority
@@ -3434,7 +3566,12 @@ async fn mint_authority_grant(
     // the MCP configuration for an MCP write, and, for Once, the act itself. A
     // prompt that reached the operator without a fact its approval must bind
     // cannot be turned into a grant at all.
-    let lifetime = answer.grant_lifetime();
+    // An independent queue ask owns no provider turn to extend. A turn-only
+    // answer therefore approves this concrete act once, never a future turn.
+    let lifetime = match answer.grant_lifetime() {
+        AuthorityLifetimeKind::Turn if detail.queue_move_ask => AuthorityLifetimeKind::Once,
+        lifetime => lifetime,
+    };
     let constraints = cairn_common::authorization::AuthorityConstraintSet::for_approval(
         &detail.authority,
         detail.act.as_ref(),
@@ -3518,20 +3655,18 @@ async fn mint_issued_grant(
 /// True if the run has a still-pending permission request — used to detect that
 /// a slow-path re-dispatch tripped another crossing and re-suspended the run.
 async fn has_pending_permission_request(db: &LocalDb, run_id: &str) -> bool {
-    let run_id = run_id.to_string();
-    db.read(|conn| {
-        Box::pin(async move {
-            let mut rows = conn
-                .query(
-                    "SELECT COUNT(*) FROM permission_requests WHERE run_id = ?1 AND status = 'pending'",
-                    params![run_id.as_str()],
-                )
-                .await?;
-            Ok(rows.next().await?.and_then(|row| row.i64(0).ok()).unwrap_or(0))
+    db.query_all(
+        "SELECT tool_input FROM permission_requests WHERE run_id=?1 AND status='pending'",
+        [run_id.to_owned()],
+        |row| row.text(0),
+    )
+    .await
+    .map(|inputs| {
+        inputs.iter().any(|input| {
+            !super::authority::parse_authority_detail(input)
+                .is_some_and(|detail| detail.queue_move_ask)
         })
     })
-    .await
-    .map(|count| count > 0)
     .unwrap_or(false)
 }
 
@@ -3662,7 +3797,7 @@ async fn record_permission_response_with(
                     .query(
                         "
                         SELECT pr.run_id, r.issue_id, pr.turn_id, r.session_id, r.job_id, pr.status,
-                               pr.response
+                               pr.response, pr.tool_input
                         FROM permission_requests pr
                         JOIN runs r ON pr.run_id = r.id
                         WHERE pr.id = ?1
@@ -3693,9 +3828,12 @@ async fn record_permission_response_with(
                 // with no owning job legitimately has no turn and
                 // must NOT be force-resumed, so the fallback is gated on job
                 // ownership.
-                let predecessor_turn_id = match row.opt_text(2)? {
-                    Some(turn_id) => Some(turn_id),
-                    None => match job_id.as_deref() {
+                let queue_move_ask = super::authority::parse_authority_detail(&row.text(7)?)
+                    .is_some_and(|detail| detail.queue_move_ask);
+                let predecessor_turn_id = match (queue_move_ask, row.opt_text(2)?) {
+                    (true, _) => None,
+                    (false, Some(turn_id)) => Some(turn_id),
+                    (false, None) => match job_id.as_deref() {
                         Some(owning_job_id) => {
                             let mut turn_rows = conn
                                 .query(
@@ -5948,6 +6086,50 @@ pub(crate) mod tests {
         assert_eq!(
             successor_for(&orch, "run-chat").await,
             HostWaitSuccessor::Unowned
+        );
+        use cairn_common::authorization::{
+            AuthorityAction, AuthorityAudience, AuthorityMutation, AuthorityPlace,
+            AuthorityPrincipal, AuthorityReason, AuthorityRequest, AuthorityScope,
+        };
+        let mut detail = super::super::authority::AuthorityPromptDetail::new(
+            "write",
+            &AuthorityRequest::new(
+                AuthorityScope::new(
+                    AuthorityPlace::ExecutionQueue {
+                        workspace_id: "default".into(),
+                    },
+                    AuthorityAction::Write,
+                ),
+                AuthorityMutation::Update,
+                "move execution".into(),
+            ),
+            AuthorityReason::QueueReorderAcrossThreads,
+            AuthorityPrincipal::default(),
+            AuthorityAudience::workspace("default"),
+            McpCallbackRequest::default(),
+        );
+        detail.queue_move_ask = true;
+        orch.db.local.execute(
+            "INSERT INTO permission_requests(id,run_id,tool_use_id,tool_name,tool_input,status,created_at)
+             VALUES('independent','run-1','independent','write',?1,'pending',1)",
+            [serde_json::to_string(&detail).unwrap()],
+        ).await.unwrap();
+        assert!(
+            !has_pending_permission_request(&orch.db.local, "run-1").await,
+            "a queue ask cannot suppress a different wait's resumed result"
+        );
+        detail.queue_move_ask = false;
+        orch.db
+            .local
+            .execute(
+                "UPDATE permission_requests SET tool_input=?1 WHERE id='independent'",
+                [serde_json::to_string(&detail).unwrap()],
+            )
+            .await
+            .unwrap();
+        assert!(
+            has_pending_permission_request(&orch.db.local, "run-1").await,
+            "ordinary authority prompts still own their suspended continuation"
         );
     }
     #[test]

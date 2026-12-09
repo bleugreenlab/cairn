@@ -30,6 +30,9 @@ pub struct FilingSnapshot {
     pub queued: Option<usize>,
     pub owner_ordinal: Option<usize>,
     pub owner_queued: usize,
+    /// Highest one-based list position available by reordering this owner's entries.
+    #[serde(default)]
+    pub highest_without_approval: Option<usize>,
     pub owner: String,
     pub ahead_of: Option<String>,
     pub behind: Option<String>,
@@ -65,8 +68,8 @@ pub fn held_standing(held_until: Option<&str>) -> String {
 
 impl FilingSnapshot {
     /// The issue-filing reply this snapshot speaks for: one sentence naming the
-    /// issue, its recipe and where it stands, then one sentence per overlap
-    /// notice, and a missing forecast only when the filer can change why
+    /// issue, its recipe and where it stands, with move guidance when queued,
+    /// then one sentence per overlap notice, and a missing forecast only when the filer can change why
     /// (its text would not scrub of secrets). It leads with the issue, so
     /// within a batch each filing's provisional text is unique and resolves
     /// to its own enriched text.
@@ -80,6 +83,10 @@ impl FilingSnapshot {
             "{} on recipe {}; it is {standing}.",
             self.issue, self.recipe
         );
+        if self.queued.is_some() {
+            line.push(' ');
+            line.push_str(&self.move_hint());
+        }
         for note in &self.overlaps {
             line.push(' ');
             line.push_str(&note.line());
@@ -96,6 +103,14 @@ impl FilingSnapshot {
         line
     }
 
+    fn move_hint(&self) -> String {
+        let position = self
+            .highest_without_approval
+            .map(|position| format!("Highest list position without approval: {position}. "))
+            .unwrap_or_default();
+        format!("{position}To move it: patch cairn://p/{}/queue {{move:{{execution:\"{}\",position:N}}}} (N is the list position). A thread moves its own entries among its own without approval; a position that passes another thread's entries is asked of the operator.", self.project_key, self.execution_uri)
+    }
+
     pub fn line(&self) -> String {
         let mut line = match self.queued {
             Some(n) => {
@@ -104,7 +119,8 @@ impl FilingSnapshot {
                 if let Some(behind) = &self.behind { line.push_str(&format!("; behind {behind}")); }
                 if let Some(reason) = &self.reason { line.push_str(&format!("; {reason}")); }
                 if self.ranking_pending { line.push_str("; ranking pending"); }
-                line.push_str(&format!(". To move it: patch cairn://p/{}/queue {{move:{{execution:\"{}\",position:N}}}} (N is the list position)", self.project_key, self.execution_uri));
+                line.push_str(". ");
+                line.push_str(&self.move_hint());
                 line
             }
             None if self.state == "held" => "It is waiting on its authored after: prerequisites and is not queued until they release".into(),
@@ -839,10 +855,10 @@ async fn capture_placement(
         .map_err(|e| e.to_string())?
         .ok_or("execution filing facts missing")?;
     let (state, placement) = crate::execution::queue::filing_snapshot(orch, execution_id).await?;
-    let queued_ids: Vec<String> = state
+    let peer_issue_ids: Vec<String> = state
         .items
         .iter()
-        .filter(|item| item.in_line().is_some() && item.thread_id == facts.1)
+        .filter(|item| !item.parked && item.thread_id == facts.1)
         .map(|item| item.issue_id.clone())
         .collect();
     let (project, thread, key) = (project_id.to_owned(), facts.1.clone(), facts.0.clone());
@@ -850,7 +866,7 @@ async fn capture_placement(
         .read(move |conn| {
             Box::pin(async move {
                 let mut peers = HashMap::new();
-                for id in queued_ids {
+                for id in peer_issue_ids {
                     let mut rows = conn
                         .query(
                             "SELECT number,project_id,parent_thread_id FROM issues WHERE id=?1",
@@ -926,6 +942,12 @@ fn from_queue(
         queued,
         owner_ordinal: at.map(|i| i + 1),
         owner_queued: owner_line.len(),
+        highest_without_approval: state
+            .items
+            .iter()
+            .filter(|entry| !entry.parked && peers.contains_key(&entry.issue_id))
+            .filter_map(|entry| entry.rank)
+            .min(),
         owner,
         ahead_of: at
             .and_then(|i| owner_line.get(i + 1))
@@ -1169,6 +1191,7 @@ mod tests {
             ),
             (Some(5), Some(3), Some(2), 3)
         );
+        assert_eq!(snapshot.highest_without_approval, Some(1));
         assert_eq!(snapshot.ahead_of.as_deref(), Some("p/after"));
         assert_eq!(snapshot.behind.as_deref(), Some("p/before"));
         let line = snapshot.line();
@@ -1188,12 +1211,12 @@ mod tests {
         assert!(seated.line().starts_with("It is running 1/1"));
         assert_eq!(seated.owner_ordinal, None);
     }
-    /// The issue-filing reply is one sentence naming the issue, its recipe and
-    /// where it stands; a second appears only for what the filer may act on.
+    /// The issue-filing reply names the issue, recipe and standing. Queued
+    /// work offers a move with its approval boundary; running work stays terse.
     /// No epoch, no forecast it cannot change, no pending overlap check (a
     /// late finding arrives as its own passive line).
     #[test]
-    fn filing_line_is_one_sentence_unless_the_filer_has_something_to_act_on() {
+    fn filing_line_offers_moves_for_queued_work_and_keeps_running_work_terse() {
         use crate::judgment::token_forecast::contract::NotApplicableReason;
         let state = QueueState {
             global_cap: 1,
@@ -1227,10 +1250,11 @@ mod tests {
             running.filing_line(),
             "cairn/8639 on recipe build; it is running 1/1."
         );
-        assert_eq!(
-            snapshot("line").filing_line(),
-            "cairn/8639 on recipe build; it is queued 3."
-        );
+        let queued = snapshot("line");
+        assert!(queued
+            .filing_line()
+            .starts_with("cairn/8639 on recipe build; it is queued 3."));
+        assert!(queued.filing_line().contains(&queued.move_hint()));
 
         let mut held = snapshot("absent");
         held.state = "held".into();

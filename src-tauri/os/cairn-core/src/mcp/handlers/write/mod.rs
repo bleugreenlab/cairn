@@ -1695,7 +1695,18 @@ async fn handle_write_attempt(
             .into_iter()
             .filter_map(|(index, outcome)| match outcome {
                 crate::authorization::prepare::Prepared::Authority(request) => {
-                    Some((index, request))
+                    // Non-atomic queue moves own their one-item ask and return
+                    // from dispatch; they must not take the batch's continuation.
+                    let deferred_move = !payload.atomic.unwrap_or(false)
+                        && matches!(
+                            request.scope.place,
+                            cairn_common::authorization::AuthorityPlace::ExecutionQueue { .. }
+                        )
+                        && payload.changes[index]
+                            .payload
+                            .as_ref()
+                            .is_some_and(|p| p.get("move").is_some());
+                    (!deferred_move).then_some((index, request))
                 }
                 // Already returned above; nothing reaches here.
                 crate::authorization::prepare::Prepared::Invalid(_)
@@ -1768,9 +1779,11 @@ async fn handle_write_attempt(
                     AuthorityGate::Deny(msg) => return deny(index, msg),
                     AuthorityGate::Unavailable(msg) => return deny(index, msg),
                     AuthorityGate::Suspended => {
-                        return "Change suspended pending authority approval; resume will continue \
-                        once it is answered."
-                        .to_string();
+                        return if payload.atomic.unwrap_or(false) {
+                            "Change suspended pending authority approval because atomic:true requires the whole batch to wait; nothing applies until approval is answered.".to_string()
+                        } else {
+                            "Change suspended pending authority approval; resume will continue once it is answered.".to_string()
+                        };
                     }
                 }
             }
