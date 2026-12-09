@@ -79,32 +79,31 @@ pub fn sender_home(binding_ref: &str) -> Option<&str> {
 /// `[Cairn · cairn/general]` for a thread, `[Cairn · cairn/4881 planner]` for an
 /// issue node.
 pub fn context_header(sender_home: &str) -> String {
-    let speaker = match parse_uri(sender_home) {
-        Some(CairnResource::Thread {
-            project,
-            home,
-            path,
-        }) => {
-            let name = home.name();
+    let parsed = parse_uri(sender_home);
+    let speaker = match parsed.as_ref().and_then(cairn_uri::thread_home_path) {
+        Some((project, home, path)) => {
+            let name = home.path();
             match path.as_slice() {
                 [task, task_name] if task == "task" => format!("{project}/{name}/{task_name}"),
                 _ => format!("{project}/{name}"),
             }
         }
-        Some(CairnResource::Node {
-            project,
-            number,
-            node_id,
-            ..
-        }) => format!("{project}/{number} {node_id}"),
-        Some(CairnResource::Task {
-            project,
-            number,
-            node_id,
-            task_name,
-            ..
-        }) => format!("{project}/{number} {node_id}/{task_name}"),
-        _ => return "[Cairn]".to_string(),
+        None => match parsed {
+            Some(CairnResource::Node {
+                project,
+                number,
+                node_id,
+                ..
+            }) => format!("{project}/{number} {node_id}"),
+            Some(CairnResource::Task {
+                project,
+                number,
+                node_id,
+                task_name,
+                ..
+            }) => format!("{project}/{number} {node_id}/{task_name}"),
+            _ => return "[Cairn]".to_string(),
+        },
     };
     format!("[Cairn · {speaker}]")
 }

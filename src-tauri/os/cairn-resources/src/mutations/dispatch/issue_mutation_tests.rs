@@ -1864,6 +1864,87 @@ async fn a_subagent_of_a_thread_files_for_that_thread() {
     );
 }
 
+/// A child thread is created only by a write positively proven to act for its
+/// parent (tenet 1510): the parent's session or a task it spawned. Another
+/// thread, an issue agent, and a write with no run identity are all refused,
+/// and nothing is created for them.
+#[tokio::test]
+async fn only_the_parent_thread_creates_its_child_threads() {
+    let orch = seeded_orch().await;
+    let (_number, _job, issue_run) = seed_running_node(&orch).await;
+    let project_id: String = orch
+        .db
+        .local
+        .query_opt_text("SELECT project_id FROM jobs WHERE id = 'job-stop'", ())
+        .await
+        .unwrap()
+        .unwrap();
+    let (parent_id, session, parent_run) =
+        seed_thread_session_run(&orch, &project_id, "execution").await;
+    let (_, _, other_run) = seed_thread_session_run(&orch, &project_id, "harness").await;
+    exec_sql(
+        &orch,
+        format!(
+            "INSERT INTO jobs(id, parent_job_id, project_id, status, node_name, uri_segment, \
+             created_at, updated_at) \
+             VALUES ('execution-task', '{session}', '{project_id}', 'running', 'Explore', 'explore', 2, 2)"
+        ),
+    )
+    .await;
+    exec_sql(
+        &orch,
+        format!(
+            "INSERT INTO runs(id, project_id, job_id, status, created_at, updated_at) \
+             VALUES ('run-execution-task', '{project_id}', 'execution-task', 'live', 2, 2)"
+        ),
+    )
+    .await;
+    let create = |name: &str| {
+        change_item(
+            "cairn://p/cairn/execution/threads",
+            ChangeMode::Append,
+            Some(serde_json::json!({"name": name, "jurisdiction": "A narrow watch"})),
+        )
+    };
+    let children = || async {
+        orch.db
+            .local
+            .query_all(
+                "SELECT name FROM threads WHERE parent_thread_id = ?1 ORDER BY name",
+                (parent_id.clone(),),
+                |row| cairn_core::internal::storage::RowExt::text(row, 0),
+            )
+            .await
+            .unwrap()
+    };
+
+    for (run, name, acts_for) in [
+        (Some(other_run.as_str()), "from-harness", "acts for harness"),
+        (Some(issue_run.as_str()), "from-issue", "acts for no thread"),
+        (None, "from-nobody", "acts for no thread"),
+    ] {
+        let refused = match run {
+            Some(run) => apply_as_run(&orch, &create(name), run).await,
+            None => apply(&orch, &create(name)).await,
+        }
+        .unwrap_err()
+        .error;
+        assert!(
+            refused.contains("only cairn://p/cairn/execution itself") && refused.contains(acts_for),
+            "{name}: {refused}"
+        );
+    }
+    assert!(children().await.is_empty());
+
+    apply_as_run(&orch, &create("from-session"), &parent_run)
+        .await
+        .unwrap();
+    apply_as_run(&orch, &create("from-task"), "run-execution-task")
+        .await
+        .unwrap();
+    assert_eq!(children().await, vec!["from-session", "from-task"]);
+}
+
 /// The inference is a default, not a rule: a thread that names a parent gets
 /// the parent it named, whether that is another thread or an issue.
 #[tokio::test]
@@ -2623,6 +2704,7 @@ fn sample_resource(kind: cairn_uri::ResourceKind, mode: ChangeMode) -> CairnReso
         // the arm above: the parity check panics on the first unsampled kind and
         // never reaches any later one, so the whole tail of the table —
         // including attachments — was going unchecked.
+        K::ThreadChildren => "cairn://p/cairn/harness/threads",
         K::ThreadQueue => "cairn://p/cairn/harness/queue",
         K::ProjectQueue => "cairn://p/cairn/queue",
         K::ThreadDb => "cairn://p/cairn/harness/db",

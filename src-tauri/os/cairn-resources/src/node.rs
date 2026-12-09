@@ -710,7 +710,12 @@ async fn dormant_thread_collection(
     {
         return Ok(None);
     }
-    if cairn_core::threads::thread_id_by_name(db, project_key, node_name)
+    let cairn_uri::NodeAddress::Thread { home } =
+        cairn_uri::NodeAddress::new(number, exec_seq, node_name)
+    else {
+        return Ok(None);
+    };
+    if cairn_core::threads::thread_id_by_home(db, project_key, &home)
         .await
         .map_err(|error| error.to_string())?
         .is_none()
@@ -1369,7 +1374,7 @@ pub(super) async fn read_node_checks(
     if let cairn_uri::NodeAddress::Thread { home } =
         cairn_uri::NodeAddress::new(number, exec_seq, node_name)
     {
-        out.push_str(&thread_checks_body(orch, project_key, home.name(), &job.id).await);
+        out.push_str(&thread_checks_body(orch, project_key, &home.path(), &job.id).await);
         return Ok(out);
     }
     match cairn_core::internal::execution::checks_turn_end::render_turn_end_checks_section(

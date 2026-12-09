@@ -146,23 +146,30 @@ fn renamed_home(home_uri: &str, item: &ChangeItem) -> Option<RenamedHome> {
     // URI's own text, because parsing canonicalizes the project segment's case
     // while the home URI carries the project key as the database spells it — and
     // an uppercase-keyed project would otherwise never match its own thread.
-    let CairnResource::Thread { home, .. } = parse_uri(home_uri)? else {
+    let parsed = parse_uri(home_uri)?;
+    let (_, home, _) = cairn_uri::thread_home_path(&parsed)?;
+    if !matches!(parsed, CairnResource::Thread { .. }) {
         return None;
-    };
-    let name = home.name();
+    }
+    let path = home.path();
     let (key, rest) = home_uri.strip_prefix("cairn://p/")?.split_once('/')?;
     // Whatever hung beneath the thread in the home URI still hangs beneath it.
-    let beneath = rest.strip_prefix(name)?;
-    let thread_uri = format!("cairn://p/{key}/{name}");
+    let beneath = rest.strip_prefix(path.as_str())?;
+    let thread_uri = format!("cairn://p/{key}/{path}");
     if canonicalize_uri_identity(&item.target) != canonicalize_uri_identity(&thread_uri) {
         return None;
     }
     let new_name = item.payload.as_ref()?.get("name")?.as_str()?.trim();
-    if new_name.is_empty() || new_name == name {
+    if new_name.is_empty() || new_name == home.own_name() {
         return None;
     }
+    // A child renames its own leaf; its parent segment stays.
+    let renamed = match home.parts() {
+        (_, None) => new_name.to_string(),
+        (parent, Some(_)) => format!("{parent}/{new_name}"),
+    };
     Some(RenamedHome {
-        home_uri: format!("cairn://p/{key}/{new_name}{beneath}"),
+        home_uri: format!("cairn://p/{key}/{renamed}{beneath}"),
         new_name: new_name.to_string(),
     })
 }

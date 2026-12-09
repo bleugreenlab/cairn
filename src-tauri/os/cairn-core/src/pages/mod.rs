@@ -110,6 +110,7 @@ pub mod testing {
             crate::threads::crud::create(
                 &orch.db.local,
                 CreateThread {
+                    parent_thread_id: None,
                     project_id: "p".into(),
                     name: Some(name.into()),
                     jurisdiction: None,

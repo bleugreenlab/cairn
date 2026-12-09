@@ -303,9 +303,15 @@ pub async fn thread_named(db: &LocalDb, project_id: &str, name: &str) -> Result<
     let project = project_id.to_string();
     let wanted = name.to_string();
     db.read(|conn| {
-        Box::pin(
-            async move { crate::threads::thread_id_by_name_conn(conn, &project, &wanted).await },
-        )
+        Box::pin(async move {
+            // A surface's bare `thread` name selects a top-level thread.
+            crate::threads::thread_id_by_home_conn(
+                conn,
+                &project,
+                &cairn_uri::ThreadHome::top(wanted),
+            )
+            .await
+        })
     })
     .await
     .map_err(|error| format!("Failed to resolve thread {name}: {error}"))?

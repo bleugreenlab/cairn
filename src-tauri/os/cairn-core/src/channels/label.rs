@@ -56,13 +56,12 @@ pub fn discord_channel_name(target_uri: Option<&str>, project_key: &str, ambient
 /// The project a binding target belongs to, and the thread name or issue number
 /// it names (`None` for a project root).
 fn target_parts(target: &str) -> Option<(String, Option<String>)> {
-    match parse_uri(target)? {
+    let parsed = parse_uri(target)?;
+    if let Some((project, home)) = cairn_uri::thread_root(&parsed) {
+        return Some((project, Some(home.path())));
+    }
+    match parsed {
         CairnResource::Project { project } => Some((project, None)),
-        CairnResource::Thread {
-            project,
-            home,
-            path,
-        } if path.is_empty() => Some((project, Some(home.name().to_string()))),
         CairnResource::Issue { project, number } => Some((project, Some(number.to_string()))),
         _ => None,
     }

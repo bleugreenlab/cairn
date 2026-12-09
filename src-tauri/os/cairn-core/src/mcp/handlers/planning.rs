@@ -492,6 +492,16 @@ async fn ask_questions_owned(
                 return format!("Failed to store prompt: {}", e).into();
             }
         };
+        if let Some(question_uri) = question_uri.as_deref() {
+            wake_parent_of_child_question(
+                orch,
+                &owning_db,
+                &ctx.run_id,
+                question_uri,
+                &questions_json,
+            )
+            .await;
+        }
         if extras.moot_when.is_some() {
             // A clock clause moves the sweep's next due instant.
             crate::execution::gates::sweep::notify_gate_evidence_changed();
@@ -851,6 +861,78 @@ pub fn withdrawn_question_notice(cause: Option<WithdrawalCause>) -> String {
         "This question was withdrawn before it was answered: {cause}. Your answer was not \
          recorded, nothing was replayed, and no turn was started."
     )
+}
+
+/// A child thread's question (tenet 1510) is asked of its parent: its session
+/// or a task it spawned has just asked one, so the parent is woken with one
+/// message naming the question and where to answer it. The operator is not
+/// notified of it (`stored_status::notifications::REPORTS_TO_OPERATOR_SQL`).
+/// A question asked under an issue is the issue's, whatever thread owns it,
+/// and its address is the node's, so it never reaches here as a child's.
+async fn wake_parent_of_child_question(
+    orch: &Orchestrator,
+    db: &crate::storage::LocalDb,
+    run_id: &str,
+    question_uri: &str,
+    questions_json: &str,
+) {
+    let Some(home) = cairn_uri::parse_uri(question_uri)
+        .and_then(|resource| cairn_uri::delegate_thread_descendant(resource).ok())
+        .and_then(|resource| cairn_uri::owning_thread_home(&resource))
+    else {
+        return;
+    };
+    let (Some(parent), Some(project)) = (
+        home.parent_home(),
+        cairn_uri::parse_uri(question_uri).and_then(|r| r.project().map(str::to_string)),
+    ) else {
+        return;
+    };
+    let parent_id = match crate::threads::thread_id_by_home(db, &project, &parent).await {
+        Ok(Some(id)) => id,
+        Ok(None) => return,
+        Err(error) => {
+            log::warn!("child question {question_uri}: could not resolve its parent: {error}");
+            return;
+        }
+    };
+    let asked = serde_json::from_str::<serde_json::Value>(questions_json)
+        .ok()
+        .and_then(|questions| {
+            questions
+                .get(0)
+                .and_then(|first| first.get("question"))
+                .and_then(serde_json::Value::as_str)
+                .map(|text| {
+                    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if flat.chars().count() > 200 {
+                        format!("{}…", flat.chars().take(199).collect::<String>())
+                    } else {
+                        flat
+                    }
+                })
+        })
+        .unwrap_or_else(|| "(no question text)".to_string());
+    let child = cairn_uri::build_thread_uri(&project, &home);
+    let content = format!(
+        "Child thread {child} asks you, not the operator: {asked}\nAnswer at {question_uri} (patch it with {{answer:\"...\"}}). If it needs the operator, ask your own question in your own words."
+    );
+    let sender = crate::messages::delivery::ThreadSender::Peer {
+        run_id,
+        name: &home.path(),
+    };
+    if let Err(error) = crate::messages::delivery::append_thread_message(
+        orch,
+        db,
+        &parent_id,
+        sender,
+        &content,
+        crate::models::DeliveryUrgency::Steer,
+    )
+    .await
+    {
+        log::warn!("child question {question_uri}: could not reach its parent: {error}");
+    }
 }
 
 /// The notification-center entry for a prompt just inserted for `job_id` on

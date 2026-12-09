@@ -4049,7 +4049,7 @@ mod tests {
                 project_key: "drains".into(),
                 owner: crate::project_services::ServiceOwner::Thread {
                     id: "ta".into(),
-                    name: "alpha".into(),
+                    home: cairn_uri::ThreadHome::top("alpha"),
                 },
                 service: "test".into(),
                 generation: 1,
@@ -4058,7 +4058,7 @@ mod tests {
                     caller_kind: crate::project_services::protocol::CallerKind::Agent,
                     acting_for: "cairn://p/drains/alpha".into(),
                     scope: DelegatedScope::Owner {
-                        thread: "alpha".into(),
+                        thread: cairn_uri::ThreadHome::top("alpha"),
                     },
                 },
             },

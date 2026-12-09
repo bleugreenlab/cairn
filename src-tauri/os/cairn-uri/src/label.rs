@@ -111,7 +111,7 @@ fn in_issue(project: &str, number: i32, leaf: impl Display) -> String {
 fn scope_base(project: &str, scope: &AttachmentScopeRef) -> String {
     match scope {
         AttachmentScopeRef::Issue(number) => issue(project, *number),
-        AttachmentScopeRef::Thread(home) => format!("{}/{}", key(project), home.name()),
+        AttachmentScopeRef::Thread(home) => format!("{}/{}", key(project), home.path()),
         AttachmentScopeRef::Project => key(project),
     }
 }
@@ -130,7 +130,7 @@ fn attachment(project: &str, reference: &AttachmentRef, noun: &str) -> String {
 /// `cairn/thread`, then ` / ` and the last path segment of `uri` beneath the
 /// thread, when there is one.
 fn thread(project: &str, home: &ThreadHome, uri: &str) -> String {
-    let base = format!("{}/{}", key(project), home.name());
+    let base = format!("{}/{}", key(project), home.path());
     let path = uri.split('?').next().unwrap_or(uri);
     let below = path
         .strip_prefix(build_thread_uri(project, home).as_str())
@@ -530,6 +530,7 @@ impl CairnResource {
             | Self::ThreadService { project, home, .. }
             | Self::ThreadServiceStatus { project, home, .. }
             | Self::ThreadServiceLog { project, home, .. }
+            | Self::ThreadChildren { project, home }
             | Self::ThreadQueue { project, home } => thread(project, home, &self.to_uri()),
 
             // ---- Node and task jobs ----

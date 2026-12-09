@@ -432,7 +432,9 @@ pub(crate) async fn issue_facts(db: &LocalDb, issue_id: &str) -> Result<IssueFac
                     "SELECT i.title, i.description, i.parent_issue_id,
                             (SELECT p.key FROM threads t JOIN projects p ON p.id = t.project_id
                               WHERE t.id = i.parent_thread_id),
-                            (SELECT t.name FROM threads t WHERE t.id = i.parent_thread_id)
+                            (SELECT t.name FROM threads t WHERE t.id = i.parent_thread_id),
+                            (SELECT tp.name FROM threads t JOIN threads tp ON tp.id = t.parent_thread_id
+                              WHERE t.id = i.parent_thread_id)
                        FROM issues i WHERE i.id = ?1",
                     params![issue_id.as_str()],
                 )
@@ -448,7 +450,7 @@ pub(crate) async fn issue_facts(db: &LocalDb, issue_id: &str) -> Result<IssueFac
             let thread = match (row.opt_text(3)?, row.opt_text(4)?) {
                 (Some(key), Some(name)) => Some(cairn_uri::build_thread_uri(
                     &key,
-                    &cairn_uri::ThreadHome::top(&name),
+                    &cairn_db::lineage::thread_home(name, row.opt_text(5)?),
                 )),
                 _ => None,
             };

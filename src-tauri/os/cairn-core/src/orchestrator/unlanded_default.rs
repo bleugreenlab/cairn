@@ -546,7 +546,12 @@ async fn notify_threads(orch: &Orchestrator, db: &LocalDb, incident: &Incident) 
             .read(move |conn| {
                 let (project_id, lookup) = (project_id.clone(), lookup.clone());
                 Box::pin(async move {
-                    crate::threads::thread_id_by_name_conn(conn, &project_id, &lookup).await
+                    crate::threads::thread_id_by_home_conn(
+                        conn,
+                        &project_id,
+                        &cairn_uri::ThreadHome::top(lookup.as_str()),
+                    )
+                    .await
                 })
             })
             .await;

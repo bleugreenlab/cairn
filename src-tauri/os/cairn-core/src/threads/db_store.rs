@@ -126,7 +126,8 @@ pub struct WriteScope {
     pub project_id: String,
     /// The canonical project slug, as it appears in `cairn://p/<project>`.
     pub project: String,
-    pub thread_name: String,
+    /// The thread's home, for addresses and messages.
+    pub home: cairn_uri::ThreadHome,
     pub attribution: Option<GrantAttribution>,
 }
 
@@ -135,10 +136,7 @@ impl WriteScope {
     pub fn db_root(&self) -> String {
         format!(
             "{}/db",
-            cairn_uri::build_thread_uri(
-                &self.project,
-                &cairn_uri::ThreadHome::top(&self.thread_name)
-            )
+            cairn_uri::build_thread_uri(&self.project, &self.home)
         )
     }
 }
@@ -336,7 +334,7 @@ pub async fn apply_write(
                 "action": change.action,
                 "projectId": scope.project_id,
                 "threadId": scope.thread_id,
-                "name": scope.thread_name,
+                "name": scope.home.path(),
                 "dbTable": change.table,
                 "rowUri": change.uri,
             }),

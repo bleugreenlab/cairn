@@ -42,8 +42,8 @@ fn holder_id(project_id: &str, owner: &ServiceOwner, service: &str) -> String {
 fn holder_label(spec: &LaunchSpec) -> String {
     match &spec.owner {
         ServiceOwner::Project => format!("{}/{}", spec.project_key, spec.service),
-        ServiceOwner::Thread { name, .. } => {
-            format!("{}/{name}/{}", spec.project_key, spec.service)
+        ServiceOwner::Thread { home, .. } => {
+            format!("{}/{}/{}", spec.project_key, home.path(), spec.service)
         }
         ServiceOwner::Pack { pack, machine, .. } => {
             format!("{pack}/{} on {machine}", spec.service)
@@ -953,7 +953,7 @@ serve({{ methods: {{ ping: (_params, ctx) => ({{ version: "{version}", source: c
         .unwrap();
         let owner = ServiceOwner::Thread {
             id: "t-1".into(),
-            name: "spanish".into(),
+            home: cairn_uri::ThreadHome::top("spanish"),
         };
         let spec = LaunchSpec {
             project_id: "p".into(),

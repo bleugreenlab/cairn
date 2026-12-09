@@ -175,13 +175,11 @@ pub async fn parse_member(
     if value == OPERATOR_MEMBER_KEY {
         return Ok((CampSubject::Operator, "the operator".to_string()));
     }
-    let name = match cairn_uri::parse_uri(value) {
-        Some(cairn_uri::CairnResource::Thread {
-            project: thread_project,
-            home,
-            path,
-        }) if path.is_empty() && thread_project == cairn_uri::canonical_project(project_key) => {
-            home.name().to_string()
+    let home = match cairn_uri::parse_uri(value).as_ref().and_then(cairn_uri::thread_root) {
+        Some((thread_project, home))
+            if thread_project == cairn_uri::canonical_project(project_key) =>
+        {
+            home
         }
         _ => {
             return Err(format!(
@@ -190,11 +188,8 @@ pub async fn parse_member(
             ))
         }
     };
-    let thread_id = db
-        .query_opt_text(
-            "SELECT id FROM threads WHERE project_id = ?1 AND name = ?2",
-            (project_id.to_string(), name.clone()),
-        )
+    let name = home.path();
+    let thread_id = crate::threads::thread_id_in_project(db, project_id, &home)
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("no thread `{name}` in this project"))?;

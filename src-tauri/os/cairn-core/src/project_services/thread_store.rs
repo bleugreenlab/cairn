@@ -58,13 +58,14 @@ const COLUMNS: &str = "name, version, data, source_hash, created_at";
 pub async fn resolve_owner(
     db: &LocalDb,
     project_key: &str,
-    thread: &str,
+    thread: &cairn_uri::ThreadHome,
 ) -> Result<(String, ServiceOwner), String> {
-    let (key, name) = (project_key.to_string(), thread.to_string());
+    let (key, home) = (project_key.to_string(), thread.clone());
     db.read(move |conn| {
-        let (key, name) = (key.clone(), name.clone());
+        let (key, home) = (key.clone(), home.clone());
+        let name = home.path();
         Box::pin(async move {
-            let id = match crate::threads::thread_id_for_coordinate_conn(conn, &key, &name).await {
+            let id = match crate::threads::thread_id_for_coordinate_conn(conn, &key, &home).await {
                 Ok(id) => id,
                 Err(DbError::Internal(message)) => return Ok(Err(message)),
                 Err(error) => return Err(error),
@@ -79,7 +80,7 @@ pub async fn resolve_owner(
                 Some(row) => row.text(0)?,
                 None => return Ok(Err(format!("Thread '{name}' not found"))),
             };
-            Ok(Ok((project_id, ServiceOwner::Thread { id, name })))
+            Ok(Ok((project_id, ServiceOwner::Thread { id, home })))
         })
     })
     .await
@@ -200,8 +201,9 @@ pub(crate) async fn owners(db: &LocalDb) -> Result<Vec<(String, ServiceOwner)>, 
         Box::pin(async move {
             let mut rows = conn
                 .query(
-                    "SELECT DISTINCT s.project_id, t.id, t.name FROM thread_services s
-                     JOIN threads t ON t.id = s.thread_id",
+                    "SELECT DISTINCT s.project_id, t.id, t.name, parent.name FROM thread_services s
+                     JOIN threads t ON t.id = s.thread_id
+                     LEFT JOIN threads parent ON parent.id = t.parent_thread_id",
                     (),
                 )
                 .await?;
@@ -211,7 +213,7 @@ pub(crate) async fn owners(db: &LocalDb) -> Result<Vec<(String, ServiceOwner)>, 
                     row.text(0)?,
                     ServiceOwner::Thread {
                         id: row.text(1)?,
-                        name: row.text(2)?,
+                        home: cairn_db::lineage::thread_home(row.text(2)?, row.opt_text(3)?),
                     },
                 ));
             }
@@ -570,7 +572,7 @@ impl ThreadSource {
         project_key: &str,
         owner: &ServiceOwner,
     ) -> Result<Self, String> {
-        let ServiceOwner::Thread { id, name } = owner else {
+        let ServiceOwner::Thread { id, home } = owner else {
             return Err("a project's services come from its repository".to_string());
         };
         let rows = list_latest(db, id).await?;
@@ -582,7 +584,7 @@ impl ThreadSource {
             })
             .collect();
         Ok(Self {
-            revision: format!("thread {name}"),
+            revision: format!("thread {}", home.path()),
             packages,
         })
     }

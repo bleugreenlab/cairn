@@ -12,20 +12,18 @@ use cairn_db::turso::params;
 pub(super) async fn resolve_thread_id(
     db: &LocalDb,
     project_key: &str,
-    name: &str,
+    home: &cairn_uri::ThreadHome,
 ) -> Result<Option<String>, String> {
     let project_key = project_key.to_string();
-    let name = name.to_string();
-    db.read(move |conn| Box::pin(async move {
-        let mut rows = conn.query(
-            "SELECT t.id FROM threads t JOIN projects p ON p.id = t.project_id WHERE LOWER(p.key) = LOWER(?1) AND t.name = ?2 LIMIT 1",
-            params![project_key, name],
-        ).await?;
-        Ok(match rows.next().await? {
-            Some(row) => Some(row.get::<String>(0)?),
-            None => None,
+    let home = home.clone();
+    db.read(move |conn| {
+        let (project_key, home) = (project_key.clone(), home.clone());
+        Box::pin(async move {
+            cairn_db::lineage::thread_id_for_home_conn(conn, &project_key, &home).await
         })
-    })).await.map_err(|error| format!("Failed to resolve thread: {error}"))
+    })
+    .await
+    .map_err(|error| format!("Failed to resolve thread: {error}"))
 }
 
 /// A thread's queue is a filtered slice, never a second classification.
@@ -33,9 +31,10 @@ pub(crate) async fn read_thread_queue(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     db: &LocalDb,
     project_key: &str,
-    thread: &str,
+    home: &cairn_uri::ThreadHome,
 ) -> Result<String, String> {
-    let id = resolve_thread_id(db, project_key, thread)
+    let thread = home.path();
+    let id = resolve_thread_id(db, project_key, home)
         .await?
         .ok_or_else(|| format!("Thread '{thread}' not found"))?;
     match super::queue::view(orch).await {
@@ -107,24 +106,34 @@ pub(super) async fn read_project_threads(
             // can address, so a closed thread must not appear in it — while its own
             // canonical URI keeps resolving, transcript and children intact, so it can be
             // read and reopened.
-            let mut rows = match conn.query("SELECT name, jurisdiction, status, attention, updated_at FROM threads WHERE project_id = ?1 AND status = 'active' ORDER BY name", params![project.project_id.as_str()]).await {
+            // A child thread is listed under its parent, indented (tenet 1510),
+            // so the order is each parent followed by its children.
+            let mut rows = match conn.query("SELECT t.name, t.jurisdiction, t.status, t.attention, t.updated_at, parent.name
+                 FROM threads t LEFT JOIN threads parent ON parent.id = t.parent_thread_id
+                 WHERE t.project_id = ?1 AND t.status = 'active'
+                   AND (parent.id IS NULL OR parent.status = 'active')
+                 ORDER BY COALESCE(parent.name, t.name), parent.name IS NOT NULL, t.name", params![project.project_id.as_str()]).await {
                 Ok(v) => v, Err(e) => return Err(format!("Failed to load project threads: {e}"))
             };
             let mut out = format!("# Threads — {}\n\n", project.project_key);
             let mut count = 0;
             while let Some(row) = rows.next().await.map_err(|error| format!("Failed to load project threads: {error}"))? {
-                let (Ok(name), Ok(jurisdiction), Ok(status), Ok(attention), Ok(updated_at)) = (
+                let (Ok(name), Ok(jurisdiction), Ok(status), Ok(attention), Ok(updated_at), Ok(parent)) = (
                     row.text(0),
                     row.opt_text(1),
                     row.text(2),
                     row.text(3),
                     row.i64(4),
+                    row.opt_text(5),
                 ) else {
                     continue;
                 };
                 count += 1;
                 let last_activity = cairn_core::internal::clock::age(updated_at);
-                out.push_str(&format!("- [{name}](cairn://p/{}/{name})\n  {}Status: {status}. Attention: {attention}. Last activity: {last_activity}.\n", project.project_key, jurisdiction.map(|v| format!("Jurisdiction: {v}. ")).unwrap_or_default()));
+                let indent = if parent.is_some() { "  " } else { "" };
+                let home = cairn_db::lineage::thread_home(name, parent);
+                let uri = cairn_uri::build_thread_uri(&project.project_key, &home);
+                out.push_str(&format!("{indent}- [{}]({uri})\n{indent}  {}Status: {status}. Attention: {attention}. Last activity: {last_activity}.\n", home.path(), jurisdiction.map(|v| format!("Jurisdiction: {v}. ")).unwrap_or_default()));
             }
             if count == 0 {
                 out.push_str("No threads.\n");
@@ -133,6 +142,27 @@ pub(super) async fn read_project_threads(
         })
     })
     .await
+}
+
+/// A top-level thread's child threads: the Child threads section, and how to
+/// create one when there are none.
+pub(super) async fn read_thread_children(
+    db: &LocalDb,
+    project_key: &str,
+    home: &cairn_uri::ThreadHome,
+) -> Result<String, String> {
+    let uri = cairn_uri::build_thread_uri(project_key, home);
+    let id = resolve_thread_id(db, project_key, home)
+        .await?
+        .ok_or_else(|| format!("Thread {uri} not found"))?;
+    let section = super::child_threads::section(db, &id).await;
+    Ok(if section.is_empty() {
+        format!(
+            "# Child threads — {uri}\n\nNo child threads. Create one by appending {{name, jurisdiction, definition?, model?}} here: write({{changes:[{{target:\"{uri}/threads\",mode:\"append\",payload:{{name:\"latency\",jurisdiction:\"...\"}}}}]}}). A child works inside this thread's charter and reports to it; it has no children of its own.\n"
+        )
+    } else {
+        format!("# Child threads — {uri}\n{section}")
+    })
 }
 
 /// What appending to a thread does to its session, said where a caller decides
@@ -157,26 +187,35 @@ pub(super) async fn read_thread(
     db: &LocalDb,
     dbs: &[std::sync::Arc<LocalDb>],
     project_key: &str,
-    name: &str,
+    home: &cairn_uri::ThreadHome,
     path: &[String],
     selection: ChildSelection,
     observer: &WorkObserver,
 ) -> Result<String, String> {
     let project_key = project_key.to_owned();
-    let name = name.to_owned();
+    let home = home.clone();
     let path = path.to_vec();
     // The header is read on one connection; the census below takes its own
     // pooled reads, so it must not run while this one is held.
     let header = read_resource(db, move |conn| {
             Box::pin(async move {
             let project_key = project_key.as_str();
+            let name = home.path();
             let name = name.as_str();
             let path = path.as_slice();
             let project = match lookup_project_by_key(conn, project_key).await {
                 Ok(v) => v,
                 Err(e) => return Err(e),
             };
-            let mut rows = match conn.query("SELECT id, jurisdiction, status, attention, definition FROM threads WHERE project_id = ?1 AND name = ?2 LIMIT 1", params![project.project_id.as_str(), name]).await {
+            let thread_id = cairn_db::lineage::thread_id_for_home_in_project_conn(
+                conn,
+                project.project_id.as_str(),
+                &home,
+            )
+            .await
+            .map_err(|e| format!("Failed to load thread: {e}"))?
+            .unwrap_or_default();
+            let mut rows = match conn.query("SELECT id, jurisdiction, status, attention, definition FROM threads WHERE id = ?1", params![thread_id.as_str()]).await {
                 Ok(v) => v, Err(e) => return Err(format!("Failed to load thread: {e}"))
             };
             let Some(row) = rows.next().await.ok().flatten() else {
@@ -219,7 +258,7 @@ pub(super) async fn read_thread(
                 return Err(format!(
                     "Unknown thread session resource '{}'. Read {} for the thread overview.",
                     path.join("/"),
-                    cairn_uri::build_thread_uri(&project.project_key, &cairn_uri::ThreadHome::top(name))
+                    cairn_uri::build_thread_uri(&project.project_key, &home)
                 ));
             }
             let canonical = format!("cairn://p/{}/{}", project.project_key, name);
@@ -266,6 +305,7 @@ pub(super) async fn read_thread(
     .await
     .and_then(|header| header);
     let (mut out, id, canonical) = header?;
+    out.push_str(&super::child_threads::section(db, &id).await);
     let shares =
         cairn_core::internal::execution::placement::endorsement::shares_of(dbs, &id).await?;
     if !shares.is_empty() {
@@ -388,7 +428,7 @@ mod tests {
                 &db,
                 &dbs,
                 "thr",
-                name,
+                &cairn_uri::ThreadHome::top(name),
                 &[],
                 ChildSelection::Live,
                 &WorkObserver::nothing(),
@@ -469,7 +509,7 @@ mod tests {
             &db,
             &dbs,
             "thr",
-            "renamed",
+            &cairn_uri::ThreadHome::top("renamed"),
             &[],
             ChildSelection::Live,
             &WorkObserver::nothing(),
@@ -516,7 +556,7 @@ mod tests {
             &db,
             &[],
             "thr",
-            "retired-topic",
+            &cairn_uri::ThreadHome::top("retired-topic"),
             &[],
             ChildSelection::Live,
             &WorkObserver::nothing(),
@@ -586,7 +626,7 @@ mod tests {
             db,
             &[],
             "thr",
-            name,
+            &cairn_uri::ThreadHome::top(name),
             &[],
             ChildSelection::from_query(children).unwrap(),
             &WorkObserver::nothing(),

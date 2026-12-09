@@ -4913,6 +4913,97 @@ mod camps_conversations_migration_tests {
         );
     }
 
+    /// `child_threads` rebuilds `threads`, which thirteen tables reference.
+    /// Existing threads and the rows hanging off them survive by id (a plain
+    /// key, a CASCADE key and a SET NULL key), arrive top-level at revision 0,
+    /// and the two partial unique indexes replace the table-wide name rule.
+    #[tokio::test]
+    async fn child_threads_rebuild_keeps_threads_and_their_referencing_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = LocalDb::open_unsynced_for_test(temp.path().join("child-threads.turso.db"))
+            .await
+            .unwrap();
+        let name = "child_threads";
+        let before: Vec<_> = TURSO_MIGRATIONS
+            .iter()
+            .take_while(|migration| migration.name() != name)
+            .copied()
+            .collect();
+        let target = *TURSO_MIGRATIONS
+            .iter()
+            .find(|migration| migration.name() == name)
+            .expect("child_threads is in the private lineage");
+        MigrationRunner::new(before).run(&db).await.unwrap();
+        db.execute_script(
+            "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+               VALUES('p','default','P','p','/tmp/p',1,1);
+             INSERT INTO threads(id, project_id, name, created_at, updated_at)
+               VALUES('t-exec','p','execution',1,1), ('t-harness','p','harness',1,1);
+             INSERT INTO issues(id, project_id, number, title, parent_thread_id, created_at, updated_at)
+               VALUES('i1','p',1,'Owned','t-exec',1,1), ('i2','p',2,'Owned too','t-harness',1,1);
+             INSERT INTO thread_db_grants(id, project_id, thread_id, issue_id, tables_json, granted_by, granted_at)
+               VALUES('g1','p','t-exec','i2','[\"journal\"]','t-exec',1);
+             INSERT INTO metrics(id, project_id, name, owner_thread_id, owner_name, source_kind,
+                                 created_by, created_at_ms, updated_at_ms)
+               VALUES(1,'p','latency.p95','t-harness','harness','push','t-harness',1,1);",
+        )
+        .await
+        .unwrap();
+
+        MigrationRunner::new(vec![target]).run(&db).await.unwrap();
+
+        assert_eq!(
+            count(
+                &db,
+                "SELECT COUNT(*) FROM threads WHERE id IN ('t-exec','t-harness')
+                   AND parent_thread_id IS NULL AND hierarchy_revision = 0"
+            )
+            .await,
+            2
+        );
+        for (sql, expected) in [
+            (
+                "SELECT COUNT(*) FROM issues i JOIN threads t ON t.id = i.parent_thread_id",
+                2,
+            ),
+            (
+                "SELECT COUNT(*) FROM thread_db_grants g JOIN threads t ON t.id = g.thread_id
+                  WHERE g.id = 'g1' AND t.name = 'execution'",
+                1,
+            ),
+            (
+                "SELECT COUNT(*) FROM metrics m JOIN threads t ON t.id = m.owner_thread_id
+                  WHERE m.id = 1 AND t.name = 'harness'",
+                1,
+            ),
+        ] {
+            assert_eq!(count(&db, sql).await, expected, "{sql}");
+        }
+
+        // A second top-level `execution` is still refused.
+        assert!(db
+            .execute_script(
+                "INSERT INTO threads(id, project_id, name, created_at, updated_at)
+                   VALUES('t-dup','p','execution',2,2);"
+            )
+            .await
+            .is_err());
+        // A child of that name is accepted under each parent, once.
+        db.execute_script(
+            "INSERT INTO threads(id, project_id, name, parent_thread_id, created_at, updated_at)
+               VALUES('c-exec','p','execution','t-exec',2,2), ('c-harness','p','execution','t-harness',2,2);",
+        )
+        .await
+        .unwrap();
+        assert!(db
+            .execute_script(
+                "INSERT INTO threads(id, project_id, name, parent_thread_id, created_at, updated_at)
+                   VALUES('c-dup','p','execution','t-exec',3,3);"
+            )
+            .await
+            .is_err());
+    }
+
     /// The `operator` kind rebuilds `channel_outbound`: every row of every
     /// earlier kind and status keeps every value (attempts, guids, schedules),
     /// gains a NULL `read_at`, and the CHECK still refuses a kind it never

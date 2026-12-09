@@ -40,12 +40,28 @@ pub async fn resolve_parent_thread_uri_conn(
     uri: &str,
 ) -> crate::storage::DbResult<Option<(String, String, String)>> {
     use cairn_uri::{parse_uri, CairnResource};
-    let (project, name, migrated_number) = match parse_uri(uri) {
-        Some(CairnResource::Thread {
-            project,
-            home,
-            path,
-        }) if path.is_empty() => (project, Some(home.name().to_string()), None),
+    let parsed = parse_uri(uri);
+    if let Some((project, home)) = parsed.as_ref().and_then(cairn_uri::thread_root) {
+        let Some(id) = cairn_db::lineage::thread_id_for_home_conn(conn, &project, &home).await?
+        else {
+            return Ok(None);
+        };
+        let mut rows = conn
+            .query(
+                "SELECT id, project_id, name FROM threads WHERE id = ?1",
+                cairn_db::turso::params![id],
+            )
+            .await?;
+        return match rows.next().await? {
+            Some(row) => Ok(Some((
+                row.get::<String>(0)?,
+                row.get::<String>(1)?,
+                row.get::<String>(2)?,
+            ))),
+            None => Ok(None),
+        };
+    }
+    let (project, name, migrated_number): (String, Option<String>, Option<i32>) = match parsed {
         Some(CairnResource::Issue { project, number }) => (project, None, Some(number)),
         _ => return Ok(None),
     };
@@ -146,57 +162,70 @@ pub use cairn_db::lineage::SESSION_JOB_SHAPE;
 /// beneath it and its name can change, while this row persists. Anything that
 /// must outlive a session — a reading position, most of all — keys on this
 /// rather than on the session job or on the name.
-pub(crate) async fn thread_id_by_name_conn(
+pub(crate) async fn thread_id_by_home_conn(
     conn: &cairn_db::storage::TrackedConnection,
     project_id: &str,
-    name: &str,
+    home: &cairn_uri::ThreadHome,
 ) -> crate::storage::DbResult<Option<String>> {
-    let mut rows = conn
-        .query(
-            "SELECT id FROM threads WHERE project_id = ?1 AND name = ?2 LIMIT 1",
-            cairn_db::turso::params![project_id, name],
-        )
-        .await?;
-    rows.next()
-        .await?
-        .map(|row| row.get::<String>(0))
-        .transpose()
-        .map_err(Into::into)
+    cairn_db::lineage::thread_id_for_home_in_project_conn(conn, project_id, home).await
 }
 
-/// [`thread_id_by_name_conn`] for a caller holding a routed handle rather than a
+/// [`thread_id_by_home_conn`] for a caller holding a routed handle, within a
+/// project known by id.
+pub async fn thread_id_in_project(
+    db: &crate::storage::LocalDb,
+    project_id: &str,
+    home: &cairn_uri::ThreadHome,
+) -> crate::storage::DbResult<Option<String>> {
+    let project_id = project_id.to_string();
+    let home = home.clone();
+    db.read(move |conn| {
+        let project_id = project_id.clone();
+        let home = home.clone();
+        Box::pin(async move { thread_id_by_home_conn(conn, &project_id, &home).await })
+    })
+    .await
+}
+
+/// [`thread_id_by_home_conn`] for a caller holding a routed handle rather than a
 /// connection, addressed by project KEY the way a URI spells it.
-pub async fn thread_id_by_name(
+pub async fn thread_id_by_home(
     db: &crate::storage::LocalDb,
     project_key: &str,
-    name: &str,
+    home: &cairn_uri::ThreadHome,
 ) -> crate::storage::DbResult<Option<String>> {
-    db.query_text(
-        "SELECT t.id FROM threads t
-         JOIN projects p ON t.project_id = p.id
-         WHERE p.key = ?1 AND t.name = ?2 LIMIT 1",
-        (cairn_uri::canonical_project(project_key), name.to_string()),
-    )
+    let project_key = project_key.to_string();
+    let home = home.clone();
+    db.read(move |conn| {
+        let project_key = project_key.clone();
+        let home = home.clone();
+        Box::pin(async move {
+            cairn_db::lineage::thread_id_for_home_conn(conn, &project_key, &home).await
+        })
+    })
     .await
 }
 
 /// The one answer to "which job runs this thread's session", addressed the way
 /// a URI addresses a thread.
-pub async fn session_job_id_by_name_conn(
+pub async fn session_job_id_by_home_conn(
     conn: &cairn_db::storage::TrackedConnection,
     project_key: &str,
-    thread_name: &str,
+    home: &cairn_uri::ThreadHome,
 ) -> crate::storage::DbResult<Option<String>> {
+    let Some(thread_id) =
+        cairn_db::lineage::thread_id_for_home_conn(conn, project_key, home).await?
+    else {
+        return Ok(None);
+    };
     let mut rows = conn
         .query(
             &format!(
                 "SELECT j.id FROM jobs j
-                 JOIN threads t ON j.thread_id = t.id
-                 JOIN projects p ON t.project_id = p.id
-                 WHERE p.key = ?1 AND t.name = ?2 AND {SESSION_JOB_SHAPE}
+                 WHERE j.thread_id = ?1 AND {SESSION_JOB_SHAPE}
                  ORDER BY j.created_at DESC, j.rowid DESC LIMIT 1"
             ),
-            cairn_db::turso::params![cairn_uri::canonical_project(project_key), thread_name],
+            cairn_db::turso::params![thread_id],
         )
         .await?;
     rows.next()
@@ -211,7 +240,7 @@ pub async fn session_job_id_by_name_conn(
 pub(crate) async fn thread_id_for_coordinate_conn(
     conn: &cairn_db::storage::TrackedConnection,
     project_key: &str,
-    name: &str,
+    home: &cairn_uri::ThreadHome,
 ) -> crate::storage::DbResult<String> {
     let canonical_key = cairn_uri::canonical_project(project_key);
     let mut projects = conn
@@ -231,11 +260,12 @@ pub(crate) async fn thread_id_for_coordinate_conn(
             ))
         })?;
     drop(projects);
-    thread_id_by_name_conn(conn, &project_id, name)
+    thread_id_by_home_conn(conn, &project_id, home)
         .await?
         .ok_or_else(|| {
             crate::storage::DbError::Internal(format!(
-                "Thread '{name}' not found in {canonical_key}"
+                "Thread '{}' not found in {canonical_key}",
+                home.path()
             ))
         })
 }
@@ -299,12 +329,17 @@ pub fn thread_artifact_refusal(name: Option<&str>) -> String {
 /// `allocate_child_task_segment` reserves a thread task's segment across every
 /// session of the thread, so the `(thread, segment)` pair this keys on is unique
 /// and the `LIMIT 1` below is belt-and-braces rather than a tiebreak that picks.
-pub(crate) async fn task_job_id_by_name_conn(
+pub(crate) async fn task_job_id_by_home_conn(
     conn: &cairn_db::storage::TrackedConnection,
     project_key: &str,
-    thread_name: &str,
+    home: &cairn_uri::ThreadHome,
     task_segment: &str,
 ) -> crate::storage::DbResult<Option<String>> {
+    let Some(thread_id) =
+        cairn_db::lineage::thread_id_for_home_conn(conn, project_key, home).await?
+    else {
+        return Ok(None);
+    };
     // `j` is bound to the SESSION here, not to the task, so `SESSION_JOB_SHAPE`
     // applies to it verbatim; the task is `child`.
     let mut rows = conn
@@ -312,17 +347,11 @@ pub(crate) async fn task_job_id_by_name_conn(
             &format!(
                 "SELECT child.id FROM jobs child
                  JOIN jobs j ON j.id = child.parent_job_id
-                 JOIN threads t ON j.thread_id = t.id
-                 JOIN projects p ON t.project_id = p.id
-                 WHERE p.key = ?1 AND t.name = ?2 AND child.uri_segment = ?3
+                 WHERE j.thread_id = ?1 AND child.uri_segment = ?2
                    AND {SESSION_JOB_SHAPE}
                  ORDER BY child.created_at DESC, child.rowid DESC LIMIT 1"
             ),
-            cairn_db::turso::params![
-                cairn_uri::canonical_project(project_key),
-                thread_name,
-                task_segment
-            ],
+            cairn_db::turso::params![thread_id, task_segment],
         )
         .await?;
     rows.next()
@@ -654,7 +683,10 @@ mod tests {
 
         let session = db
             .read(|conn| {
-                Box::pin(async move { session_job_id_by_name_conn(conn, "prj", "topic").await })
+                Box::pin(async move {
+                    session_job_id_by_home_conn(conn, "prj", &cairn_uri::ThreadHome::top("topic"))
+                        .await
+                })
             })
             .await
             .unwrap();

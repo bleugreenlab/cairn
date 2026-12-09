@@ -14,6 +14,7 @@ use super::{
     NotificationKind, OperatorNotification, PermissionActionRequest, ProjectRef, RECENT_WINDOW_SECS,
 };
 use crate::storage::{DbError, LocalDb, RowExt};
+use cairn_db::stored_status::notifications::REPORTS_TO_OPERATOR_SQL;
 use cairn_db::turso::{params, Row};
 use std::collections::{HashMap, HashSet};
 
@@ -103,7 +104,7 @@ async fn questions(
            JOIN jobs j ON j.id = COALESCE(p.job_id, r.job_id)
            LEFT JOIN turns pt ON pt.id = p.turn_id
            {PLACE_JOINS}
-          WHERE j.project_id = ?1",
+          WHERE j.project_id = ?1 AND {REPORTS_TO_OPERATOR_SQL}",
         pending_question = cairn_db::pending_question_sql!()
     );
     let rows = open_and_recent(

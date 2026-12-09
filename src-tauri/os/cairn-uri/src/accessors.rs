@@ -183,6 +183,7 @@ impl CairnResource {
             | Self::Issue { project, .. }
             | Self::ProjectThreads { project, .. }
             | Self::Thread { project, .. }
+            | Self::ThreadChildren { project, .. }
             | Self::ThreadQueue { project, .. }
             | Self::ThreadDb { project, .. }
             | Self::ThreadDbSchema { project, .. }
@@ -462,6 +463,7 @@ impl CairnResource {
             | Self::NodeSymbols { number, .. } => Some(*number),
             Self::ProjectThreads { .. }
             | Self::Thread { .. }
+            | Self::ThreadChildren { .. }
             | Self::ThreadQueue { .. }
             | Self::ThreadDb { .. }
             | Self::ThreadDbSchema { .. }

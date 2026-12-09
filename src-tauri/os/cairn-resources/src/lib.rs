@@ -89,6 +89,7 @@ mod camps;
 pub(crate) mod channels;
 mod check_requests;
 mod check_results;
+mod child_threads;
 mod codemap;
 mod common;
 pub(crate) mod db_rows;

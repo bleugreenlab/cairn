@@ -571,6 +571,7 @@ async fn child_thread_session_stays_liveness_only() {
         let thread = crate::threads::crud::create(
             &orch.db.local,
             CreateThread {
+                parent_thread_id: None,
                 project_id: "p".into(),
                 name: Some(name.into()),
                 jurisdiction: None,

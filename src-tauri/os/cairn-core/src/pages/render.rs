@@ -290,7 +290,13 @@ fn rendered_body(
 
     let owner = match owner {
         PageOwner::Thread { .. } => {
-            format!("thread `{}`", address.thread_name().unwrap_or_default())
+            format!(
+                "thread `{}`",
+                address
+                    .thread_home()
+                    .map(|home| home.path())
+                    .unwrap_or_default()
+            )
         }
         PageOwner::Node { .. } => format!("draft on {}", address.home_uri()),
     };
@@ -369,7 +375,7 @@ pub async fn read_pages(
     let reader = PageReader::for_request(orch, request).await;
     let actor = reader_actor(&reader);
     let mut out = format!("# Pages — {home}\n\n");
-    if address.thread_name().is_none() {
+    if address.thread_home().is_none() {
         out.push_str(
             "Pages on an issue node are drafts: they render on the node and are never listed in the project's Pages index.\n\n",
         );
@@ -526,7 +532,7 @@ pub async fn read_project_pages(
             project_id: &project_id,
             project_key: project,
             page_uri: page.uri.clone(),
-            thread: Some((&page.thread_name, &page.thread_id)),
+            thread: Some((page.thread_home.clone(), &page.thread_id)),
             artifact_id: &page.artifact_id,
             version: page.version,
             badge: page.badge.as_ref(),

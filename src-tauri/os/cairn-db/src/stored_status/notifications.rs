@@ -101,6 +101,33 @@ const ISSUE_RESOLVED_AT_SQL: &str = concat!(
     FROM issues i WHERE i.id = ?6)"
 );
 
+/// Whether a job's question is the operator's to see: true unless the job is a
+/// child thread's own session or one of its tasks (tenet 1510), whose
+/// questions are asked of its parent thread, which the asking path wakes. An issue's job under a child
+/// thread stays the operator's, as its issue's attention always was. Written
+/// against `jobs j` and `threads th` joined on
+/// `COALESCE(j.thread_id, parent.thread_id)`; the oracle applies the same rule.
+pub const REPORTS_TO_OPERATOR_SQL: &str = "(th.parent_thread_id IS NULL OR j.issue_id IS NOT NULL)";
+
+/// [`REPORTS_TO_OPERATOR_SQL`] for one job, by primary key.
+async fn reports_to_operator(conn: &TrackedConnection, job_id: &str) -> DbResult<bool> {
+    let mut rows = conn
+        .query(
+            &format!(
+                "SELECT {REPORTS_TO_OPERATOR_SQL} FROM jobs j
+                   LEFT JOIN jobs parent ON parent.id = j.parent_job_id
+                   LEFT JOIN threads th ON th.id = COALESCE(j.thread_id, parent.thread_id)
+                  WHERE j.id = ?1"
+            ),
+            params![job_id],
+        )
+        .await?;
+    Ok(match rows.next().await? {
+        Some(row) => row.get::<Option<i64>>(0)?.unwrap_or(1) != 0,
+        None => true,
+    })
+}
+
 /// Insert a cause's row, open; or, with `owed_until`, as a debt: neither open
 /// nor resolved, so no read shows it, until it is settled or the deadline
 /// passes. A debt changes nothing the operator sees, so it announces nothing.
@@ -115,6 +142,16 @@ async fn insert(
     detail_json: &str,
     owed_until: Option<i64>,
 ) -> DbResult<StatusWritten> {
+    // A child thread's own questions are its parent's to answer, never an
+    // operator notification or push; the asking path wakes the parent.
+    // Failures, permission requests, tenets and review gates keep their owners.
+    if kind == KIND_QUESTION {
+        if let Some(job_id) = cause.job_id {
+            if !reports_to_operator(conn, job_id).await? {
+                return Ok(StatusWritten::from_rows(0));
+            }
+        }
+    }
     let sql = format!(
         "INSERT INTO operator_notifications(
             kind, source_id, project_id, job_id, turn_id, issue_id, at, cause_open,
@@ -1471,6 +1508,60 @@ pub async fn issue_resolution(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A child thread's own session and its tasks report to their parent
+    /// (tenet 1510): their questions become no operator notification (the
+    /// asking path wakes the parent instead). The parent's own session still
+    /// reports to the operator.
+    #[cfg(feature = "test-utils")]
+    #[tokio::test]
+    async fn a_child_threads_question_is_never_an_operator_notification() {
+        let db = crate::storage::migrated_test_db("child-thread-notifications.db").await;
+        db.execute_script(
+            "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
+               VALUES ('p', 'default', 'P', 'p', '/tmp/p', 1, 1);
+             INSERT INTO threads (id, project_id, name, created_at, updated_at)
+               VALUES ('parent', 'p', 'execution', 1, 1);
+             INSERT INTO threads (id, project_id, name, parent_thread_id, created_at, updated_at)
+               VALUES ('child', 'p', 'latency', 'parent', 1, 1);
+             INSERT INTO jobs (id, thread_id, parent_job_id, project_id, status, uri_segment, node_name, created_at, updated_at)
+               VALUES ('j-parent', 'parent', NULL, 'p', 'running', 'thread', 'Thread', 1, 1),
+                      ('j-child', 'child', NULL, 'p', 'running', 'thread', 'Thread', 1, 1),
+                      ('j-task', NULL, 'j-child', 'p', 'running', 'probe', 'Probe', 1, 1);",
+        )
+        .await
+        .unwrap();
+        for (job, expected) in [("j-parent", true), ("j-child", false), ("j-task", false)] {
+            let reports = db
+                .read(move |conn| Box::pin(async move { reports_to_operator(conn, job).await }))
+                .await
+                .unwrap();
+            assert_eq!(reports, expected, "{job}");
+        }
+        let written = db
+            .write(|conn| {
+                Box::pin(async move {
+                    let cause = Cause {
+                        source_id: "prompt-1",
+                        project_id: "p",
+                        job_id: Some("j-child"),
+                        turn_id: None,
+                        issue_id: None,
+                        at: 5,
+                    };
+                    question_asked(conn, &cause, false, true).await
+                })
+            })
+            .await
+            .unwrap();
+        assert!(!written.changed);
+        assert_eq!(
+            db.query_opt_i64("SELECT count(*) FROM operator_notifications", ())
+                .await
+                .unwrap(),
+            Some(0)
+        );
+    }
 
     #[test]
     fn the_open_predicates_share_one_turn_rule() {

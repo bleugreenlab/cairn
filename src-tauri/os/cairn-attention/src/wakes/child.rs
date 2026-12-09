@@ -302,7 +302,7 @@ async fn thread_uri(
 ) -> DbResult<String> {
     let mut rows = conn
         .query(
-            "SELECT p.key, t.name
+            "SELECT p.key, t.name, (SELECT tp.name FROM threads tp WHERE tp.id = t.parent_thread_id)
              FROM threads t
              JOIN projects p ON p.id = t.project_id
              WHERE t.id = ?1
@@ -313,7 +313,7 @@ async fn thread_uri(
     match rows.next().await? {
         Some(row) => Ok(cairn_uri::build_thread_uri(
             &row.text(0)?,
-            &cairn_uri::ThreadHome::top(&row.text(1)?),
+            &cairn_db::lineage::thread_home(row.text(1)?, row.opt_text(2)?),
         )),
         None => Ok(format!("thread:{thread_id}")),
     }

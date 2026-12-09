@@ -228,9 +228,9 @@ pub use read::{
 pub(crate) use read::{lookup_conn, TenetLookup};
 pub use ruling_import::{import_database, import_thread_rulings, ImportReport, ProjectImport};
 pub(crate) use verdict::ensure_decision_comment;
-pub(crate) use write::release_deleted_thread_conn;
 pub use write::{add_supersedes, answer, propose, withdraw, Answer, Answered, Proposal, Proposer};
 pub use write::{allocate_number_conn, insert_conn, NewTenet};
+pub(crate) use write::{release_deleted_thread_conn, ReleasedTenets};
 
 /// The table this module owns, as `db-change` names it.
 pub const TABLE: &str = "tenets";

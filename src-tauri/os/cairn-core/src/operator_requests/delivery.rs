@@ -149,24 +149,10 @@ fn payload_str<'a>(intent: &'a RequestOutbox, key: &str) -> Result<&'a str, Stri
 async fn thread_target(
     orch: &Orchestrator,
     project: &str,
-    name: &str,
+    home: &cairn_uri::ThreadHome,
 ) -> Result<(Arc<LocalDb>, String), String> {
     let db = orch.db.for_project(project).await;
-    let (project, name) = (project.to_string(), name.to_string());
-    let id = db
-        .read(move |conn| {
-            let (project, name) = (project.clone(), name.clone());
-            Box::pin(async move {
-                let mut rows = conn
-                    .query(
-                        "SELECT t.id FROM threads t JOIN projects p ON p.id=t.project_id
-                 WHERE p.key=?1 COLLATE NOCASE AND t.name=?2 LIMIT 1",
-                        params![project.as_str(), name.as_str()],
-                    )
-                    .await?;
-                rows.next().await?.map(|row| row.text(0)).transpose()
-            })
-        })
+    let id = crate::threads::thread_id_by_home(&db, project, home)
         .await
         .map_err(|e| e.to_string())?
         .ok_or("request destination thread is not readable")?;
@@ -387,16 +373,13 @@ async fn notify_owner(
     content: &str,
     urgency: DeliveryUrgency,
 ) -> Result<(), String> {
-    match parse_uri(owner) {
-        Some(CairnResource::Thread {
-            project,
-            home,
-            path,
-        }) if path.is_empty() => {
-            let (db, thread_id) = thread_target(orch, &project, home.name()).await?;
-            let (job_id, run_id) = thread_run(&db, &thread_id).await?;
-            push_to_job(orch, &db, &job_id, &run_id, &intent.id, content, urgency).await
-        }
+    let parsed = parse_uri(owner);
+    if let Some((project, home)) = parsed.as_ref().and_then(cairn_uri::thread_root) {
+        let (db, thread_id) = thread_target(orch, &project, &home).await?;
+        let (job_id, run_id) = thread_run(&db, &thread_id).await?;
+        return push_to_job(orch, &db, &job_id, &run_id, &intent.id, content, urgency).await;
+    }
+    match parsed {
         Some(CairnResource::Issue { project, .. }) => {
             let db = orch.db.for_project(&project).await;
             let attention = urgency != DeliveryUrgency::Passive;
@@ -616,13 +599,11 @@ async fn deliver_reference(orch: &Orchestrator, intent: &RequestOutbox) -> Resul
         .destination
         .as_deref()
         .ok_or("request reference lacks destination")?;
-    let (db, run_id) = match parse_uri(destination) {
-        Some(CairnResource::Thread {
-            project,
-            home,
-            path,
-        }) if path.is_empty() => {
-            let (db, thread_id) = thread_target(orch, &project, home.name()).await?;
+    let parsed_destination = parse_uri(destination);
+    let thread = parsed_destination.as_ref().and_then(cairn_uri::thread_root);
+    let (db, run_id) = match (thread, parsed_destination) {
+        (Some((project, home)), _) => {
+            let (db, thread_id) = thread_target(orch, &project, &home).await?;
             let event_id = format!("operator-request-reference:{}", intent.id);
             let existing=db.read({
                 let thread_id=thread_id.clone();
@@ -652,7 +633,7 @@ async fn deliver_reference(orch: &Orchestrator, intent: &RequestOutbox) -> Resul
             };
             (db, run_id)
         }
-        Some(CairnResource::Issue { project, .. }) => {
+        (None, Some(CairnResource::Issue { project, .. })) => {
             let issue_db = orch.db.for_project(&project).await;
             let content = format!(
                 "Operator request {}. Read the request for its decision and report.",

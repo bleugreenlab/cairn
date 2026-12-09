@@ -500,7 +500,7 @@ async fn a_stale_snapshot_is_refused_after_cap_text_reparent_or_move() {
         thread_id: thread_id.clone(),
         project_id: "p".into(),
         project: "p".into(),
-        thread_name: "direction".into(),
+        home: cairn_uri::ThreadHome::top("direction"),
         attribution: None,
     };
     async fn write_direction(

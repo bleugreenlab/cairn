@@ -364,6 +364,7 @@ async fn seed_thread(orch: &Orchestrator) -> String {
     cairn_core::threads::crud::create(
         &orch.db.local,
         CreateThread {
+            parent_thread_id: None,
             project_id: "p".into(),
             name: Some("roadmap".into()),
             jurisdiction: None,
@@ -625,7 +626,12 @@ async fn session_job_id(orch: &Orchestrator) -> String {
         .local
         .read(|conn| {
             Box::pin(async move {
-                cairn_core::threads::session_job_id_by_name_conn(conn, "prj", "roadmap").await
+                cairn_core::threads::session_job_id_by_home_conn(
+                    conn,
+                    "prj",
+                    &cairn_uri::ThreadHome::top("roadmap"),
+                )
+                .await
             })
         })
         .await
@@ -930,7 +936,7 @@ async fn thread_overview(orch: &Orchestrator) -> String {
         &orch.db.local,
         &orch.db.all_dbs().await,
         "prj",
-        "roadmap",
+        &cairn_uri::ThreadHome::top("roadmap"),
         &[],
         crate::thread_seed::ChildSelection::Live,
         &cairn_core::internal::execution::jobs::liveness::WorkObserver::read(orch)

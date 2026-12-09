@@ -50,15 +50,21 @@ pub enum BindingTarget {
 
 impl BindingTarget {
     pub fn parse(uri: &str) -> Result<Self, String> {
-        match parse_uri(uri) {
-            Some(CairnResource::Thread {
-                project,
-                home,
-                path,
-            }) if path.is_empty() => Ok(Self::Thread {
-                project,
-                name: home.name().to_string(),
-            }),
+        let parsed = parse_uri(uri);
+        if let Some((project, home)) = parsed.as_ref().and_then(cairn_uri::thread_root) {
+            // A channel conversation binds a top-level thread: a child thread
+            // reports to its parent, not to an operator channel (tenet 1510).
+            return match home.top_level() {
+                Some(name) => Ok(Self::Thread {
+                    project,
+                    name: name.to_string(),
+                }),
+                None => Err(format!(
+                    "{uri} is a child thread; a channel binds a top-level thread or an issue"
+                )),
+            };
+        }
+        match parsed {
             Some(CairnResource::Issue { project, number }) => Ok(Self::Issue { project, number }),
             _ => Err(format!("not a thread or issue URI: {uri}")),
         }

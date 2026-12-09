@@ -92,7 +92,7 @@ async fn committed_thread_write_notifies_evaluator_and_lands_push() {
             thread_id: thread_id.clone(),
             project_id: "p".into(),
             project: "p".into(),
-            thread_name: "general".into(),
+            home: cairn_uri::ThreadHome::top("general"),
             attribution: None,
         },
         vec![cairn_core::threads::db_store::WriteStatement {

@@ -179,16 +179,40 @@ pub enum AttachmentScopeRef {
 /// Where a thread lives in the address space: the home its URI, its
 /// attachments, and every resource it owns hang beneath.
 ///
-/// A home is carried as this typed value, never as a slash-joined string, so
-/// every constructor of a thread-scoped address states which thread it means.
-/// Today every home is a top-level thread's: there is no constructor that sets
-/// `child`, and nothing renders or parses one. With the `serde` feature a home
-/// is its name, the string every thread-scoped field carried before the type.
+/// A home is a top-level thread (`cairn://p/P/{name}`) or a child thread one
+/// level beneath one (`cairn://p/P/{name}/{child}`, tenet 1510). It is carried
+/// as this typed value, never as a slash-joined string, so every constructor of
+/// a thread-scoped address states which thread it means.
+///
+/// There is deliberately no accessor that returns one bare name for every
+/// home: a lookup keyed by a single name silently drops the child. A caller
+/// reads both parts ([`Self::parts`]), asks for a top-level name it is
+/// prepared to have refused ([`Self::top_level`]), or resolves the home to the
+/// thread's id through the one typed resolver on the storage side.
+///
+/// With the `serde` feature a home is `{"name": <top-level segment>, "child":
+/// <child segment> | null}`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ThreadHome {
+    /// The top-level thread: the thread itself, or a child's parent.
     name: String,
+    /// The child thread beneath `name`, when the home is a child's.
     child: Option<String>,
 }
+
+/// What joins a child home's two names in its session coordinate (see
+/// [`ThreadHome::session_coordinate`]). Two facts make the joined form
+/// unreachable from an address: `validate_thread_name` refuses `:` in either
+/// name, and the `(0, 0)` coordinate it rides in comes from no parse, because
+/// every issue and execution segment of a node URI goes through
+/// `parse_positive_i32`.
+const SESSION_COORDINATE_JOIN: char = ':';
 
 impl ThreadHome {
     /// The home of the top-level thread `name`.
@@ -204,43 +228,91 @@ impl ThreadHome {
         }
     }
 
-    /// The top-level thread's name: the first segment after the project.
-    pub fn name(&self) -> &str {
-        &self.name
+    /// The home of child thread `child` beneath top-level thread `parent`,
+    /// from a stored pair. Like [`Self::top`] it trusts names the store
+    /// admitted; [`Self::parse_child`] is the validating form.
+    pub fn nested(parent: impl Into<String>, child: impl Into<String>) -> Self {
+        Self {
+            name: parent.into(),
+            child: Some(child.into()),
+        }
     }
 
-    /// The child thread beneath [`Self::name`], when the home is a child's.
+    /// The home of child `child` beneath `parent`, refusing a child name a
+    /// thread could not take or that collides with a thread sub-address
+    /// ([`crate::thread_name::validate_child_thread_name`]).
+    pub fn parse_child(parent: &str, child: &str) -> Result<Self, String> {
+        crate::thread_name::validate_thread_name(parent)?;
+        crate::thread_name::validate_child_thread_name(child)?;
+        Ok(Self::nested(parent, child))
+    }
+
+    /// The top-level segment and the child segment, in address order. Both
+    /// parts, so a caller that keys anything on them has to say what it does
+    /// with a child.
+    pub fn parts(&self) -> (&str, Option<&str>) {
+        (&self.name, self.child.as_deref())
+    }
+
+    /// The name of a top-level home, or `None` for a child's. For owners that
+    /// exist only at top level, which refuse a child by construction.
+    pub fn top_level(&self) -> Option<&str> {
+        self.child.is_none().then_some(self.name.as_str())
+    }
+
+    /// The child segment, when the home is a child's.
     pub fn child(&self) -> Option<&str> {
         self.child.as_deref()
     }
-}
 
-#[cfg(feature = "serde")]
-impl serde::Serialize for ThreadHome {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.name)
-    }
-}
-
-#[cfg(feature = "serde")]
-impl<'de> serde::Deserialize<'de> for ThreadHome {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        String::deserialize(deserializer).map(Self::top)
-    }
-}
-
-#[cfg(feature = "schema")]
-impl schemars::JsonSchema for ThreadHome {
-    fn inline_schema() -> bool {
-        true
+    /// Whether this is a child thread's home.
+    pub fn is_child(&self) -> bool {
+        self.child.is_some()
     }
 
-    fn schema_name() -> std::borrow::Cow<'static, str> {
-        String::schema_name()
+    /// The parent's home, when this is a child's.
+    pub fn parent_home(&self) -> Option<ThreadHome> {
+        self.child.as_ref().map(|_| Self::top(self.name.clone()))
     }
 
-    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        String::json_schema(generator)
+    /// The thread's own name: a top-level thread's name, or a child's leaf.
+    /// Display only: it does not identify a child, whose leaf is unique only
+    /// beneath its parent.
+    pub fn own_name(&self) -> &str {
+        self.child.as_deref().unwrap_or(&self.name)
+    }
+
+    /// The home's path beneath its project, as an address spells it and as a
+    /// label names it: `name` or `parent/child`. The one place a home renders.
+    pub fn path(&self) -> String {
+        match &self.child {
+            Some(child) => format!("{}/{child}", self.name),
+            None => self.name.clone(),
+        }
+    }
+
+    /// The `node_id` of this home's reserved `(0, 0, node_id)` session
+    /// coordinate (see [`crate::NodeAddress`]). A top-level home's is its
+    /// name, as it always was; a child's joins parent and child with
+    /// [`SESSION_COORDINATE_JOIN`]. Only [`Self::from_session_coordinate`]
+    /// reads it back. It is never rendered, labelled, routed or persisted.
+    pub fn session_coordinate(&self) -> String {
+        match &self.child {
+            Some(child) => format!("{}{SESSION_COORDINATE_JOIN}{child}", self.name),
+            None => self.name.clone(),
+        }
+    }
+
+    /// The home a `(0, 0, node_id)` session coordinate names. A coordinate
+    /// without the join is a top-level home, unvalidated as
+    /// [`Self::top`] is. One with it is a child's only when there is exactly
+    /// one join and both halves pass validation; anything else is `None`,
+    /// never quietly the parent.
+    pub(crate) fn from_session_coordinate(node_id: &str) -> Option<Self> {
+        let Some((parent, child)) = node_id.split_once(SESSION_COORDINATE_JOIN) else {
+            return Some(Self::top(node_id));
+        };
+        Self::parse_child(parent, child).ok()
     }
 }
 
@@ -414,34 +486,35 @@ pub enum CairnResource {
     /// A first-class thread and an optional session-relative sub-resource path.
     Thread {
         project: String,
-        #[cfg_attr(feature = "serde", serde(rename = "name"))]
         home: ThreadHome,
         path: Vec<String>,
+    },
+    /// A top-level thread's child threads (tenet 1510): read to list them,
+    /// appended to create one. A child thread has none.
+    ThreadChildren {
+        project: String,
+        home: ThreadHome,
     },
     /// The thread's slice of the run queue: its children's entries, in queue
     /// order.
     ThreadQueue {
         project: String,
-        #[cfg_attr(feature = "serde", serde(rename = "thread"))]
         home: ThreadHome,
     },
     /// Durable SQL state owned by a thread, not by one of its ephemeral sessions.
     ThreadDb {
         project: String,
-        #[cfg_attr(feature = "serde", serde(rename = "name"))]
         home: ThreadHome,
     },
     /// Generated SQL source for every object in a thread database.
     ThreadDbSchema {
         project: String,
-        #[cfg_attr(feature = "serde", serde(rename = "name"))]
         home: ThreadHome,
     },
     /// The rows of one table in a thread database. `table` is the decoded
     /// path segment; `schema` is reserved and never names a table here.
     ThreadDbTable {
         project: String,
-        #[cfg_attr(feature = "serde", serde(rename = "name"))]
         home: ThreadHome,
         table: String,
     },
@@ -449,7 +522,6 @@ pub enum CairnResource {
     /// primary key. `pk` is the decoded text of the path segment.
     ThreadDbRow {
         project: String,
-        #[cfg_attr(feature = "serde", serde(rename = "name"))]
         home: ThreadHome,
         table: String,
         pk: String,
@@ -458,7 +530,6 @@ pub enum CairnResource {
     /// packages the thread wrote, rather than from the repository.
     ThreadServices {
         project: String,
-        #[cfg_attr(feature = "serde", serde(rename = "name"))]
         home: ThreadHome,
     },
     /// The metrics a thread owns: a view of the project's metrics collection
@@ -471,21 +542,18 @@ pub enum CairnResource {
     /// One thread-owned service, which is also the acting home of its runs.
     ThreadService {
         project: String,
-        #[cfg_attr(feature = "serde", serde(rename = "name"))]
         home: ThreadHome,
         service: String,
     },
     /// A thread-owned service's compact live status.
     ThreadServiceStatus {
         project: String,
-        #[cfg_attr(feature = "serde", serde(rename = "name"))]
         home: ThreadHome,
         service: String,
     },
     /// A thread-owned service's lifecycle, stderr, and call log.
     ThreadServiceLog {
         project: String,
-        #[cfg_attr(feature = "serde", serde(rename = "name"))]
         home: ThreadHome,
         service: String,
     },
@@ -1577,6 +1645,7 @@ impl CairnResource {
             Self::Issue { .. } => ResourceKind::Issue,
             Self::ProjectThreads { .. } => ResourceKind::ProjectThreads,
             Self::Thread { .. } => ResourceKind::Thread,
+            Self::ThreadChildren { .. } => ResourceKind::ThreadChildren,
             Self::ThreadQueue { .. } => ResourceKind::ThreadQueue,
             Self::ThreadDb { .. } => ResourceKind::ThreadDb,
             Self::ThreadDbSchema { .. } => ResourceKind::ThreadDbSchema,

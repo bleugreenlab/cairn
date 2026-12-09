@@ -117,7 +117,7 @@ pub(super) fn sql_literal(value: &str) -> String {
 #[derive(Default)]
 pub(super) struct Names {
     pub projects: HashMap<String, String>,
-    pub threads: HashMap<String, String>,
+    pub threads: HashMap<String, cairn_uri::ThreadHome>,
 }
 
 impl Names {
@@ -129,9 +129,11 @@ impl Names {
             .await
             .map_err(|error| format!("Failed to read project keys: {error}"))?;
         let threads = db
-            .query_all("SELECT id, name FROM threads", (), |row| {
-                Ok((row.text(0)?, row.text(1)?))
-            })
+            .query_all(
+                "SELECT t.id, t.name, (SELECT tp.name FROM threads tp WHERE tp.id = t.parent_thread_id) FROM threads t",
+                (),
+                |row| Ok((row.text(0)?, cairn_db::lineage::thread_home(row.text(1)?, row.opt_text(2)?))),
+            )
             .await
             .map_err(|error| format!("Failed to read thread names: {error}"))?;
         Ok(Self {
@@ -150,7 +152,7 @@ impl Names {
                 let thread = self.threads.get(row.thread_id.as_ref()?)?;
                 Some(format!(
                     "{}{}",
-                    build_thread_uri(project, &cairn_uri::ThreadHome::top(thread)),
+                    build_thread_uri(project, thread),
                     row.uri_tail
                 ))
             }
@@ -303,25 +305,16 @@ async fn project_by_key(db: &LocalDb, key: &str) -> Result<(String, String), Str
         .ok_or_else(|| format!("Project '{key}' not found"))
 }
 
-async fn thread_by_name(
+async fn thread_by_home(
     db: &LocalDb,
     project_id: &str,
     project_key: &str,
-    name: &str,
+    home: &cairn_uri::ThreadHome,
 ) -> Result<String, String> {
-    let rows = db
-        .query_all(
-            "SELECT id FROM threads WHERE project_id = ?1 AND name = ?2 LIMIT 1",
-            vec![
-                Value::Text(project_id.to_string()),
-                Value::Text(name.to_string()),
-            ],
-            |row| row.text(0),
-        )
+    let name = home.path();
+    crate::threads::thread_id_in_project(db, project_id, home)
         .await
-        .map_err(|error| format!("Failed to resolve thread '{name}': {error}"))?;
-    rows.into_iter()
-        .next()
+        .map_err(|error| format!("Failed to resolve thread '{name}': {error}"))?
         .ok_or_else(|| format!("Thread '{name}' not found in project {project_key}"))
 }
 
@@ -396,8 +389,8 @@ async fn resolve_scope(
             let (id, key) = project_by_key(db, project).await?;
             match NodeAddress::new(*number, *exec_seq, node_id) {
                 NodeAddress::Thread { home } => {
-                    let name = home.name();
-                    let thread_id = thread_by_name(db, &id, &key, name).await?;
+                    let name = home.path();
+                    let thread_id = thread_by_home(db, &id, &key, &home).await?;
                     Ok(Scope {
                         label: format!("thread {key}/{name}"),
                         project_ids: vec![id.clone()],
@@ -582,20 +575,21 @@ async fn resolve_issue_ref(db: &LocalDb, scope: &Scope, raw: &str) -> Result<Str
 /// `thread=` as a name in the scope's project, or as a thread URI.
 async fn resolve_thread_ref(db: &LocalDb, scope: &Scope, raw: &str) -> Result<String, String> {
     if raw.starts_with("cairn:") {
-        let Some(CairnResource::Thread { project, home, .. }) = parse_uri(raw) else {
+        let Some((project, home)) = parse_uri(raw).as_ref().and_then(cairn_uri::thread_root) else {
             return Err(format!(
                 "thread='{raw}' is not a thread URI (cairn://p/PROJECT/NAME)"
             ));
         };
         let (id, key) = project_by_key(db, &project).await?;
-        return thread_by_name(db, &id, &key, home.name()).await;
+        return thread_by_home(db, &id, &key, &home).await;
     }
     let Some((project_id, key)) = &scope.project else {
         return Err(format!(
             "thread={raw} needs one project in scope; give the thread's URI (cairn://p/PROJECT/{raw})"
         ));
     };
-    thread_by_name(db, project_id, key, raw).await
+    // A bare name is a top-level thread's; a child is named by its URI.
+    thread_by_home(db, project_id, key, &cairn_uri::ThreadHome::top(raw)).await
 }
 
 /// One rendered hit: a document, a stretch of one conversation's turns, or

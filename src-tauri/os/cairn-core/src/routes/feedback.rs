@@ -899,19 +899,11 @@ pub(crate) async fn thread_id_for_uri(
     project_key: &str,
     uri: &str,
 ) -> Option<String> {
-    let Some(CairnResource::Thread {
-        project,
-        home,
-        path,
-    }) = parse_uri(uri)
-    else {
-        return None;
-    };
-    let name = home.name();
-    if !path.is_empty() || !project.eq_ignore_ascii_case(project_key) {
+    let (project, home) = cairn_uri::thread_root(&parse_uri(uri)?)?;
+    if !project.eq_ignore_ascii_case(project_key) {
         return None;
     }
-    crate::threads::crud::by_name(db, project_id, name)
+    crate::threads::crud::by_home(db, project_id, &home)
         .await
         .ok()
         .map(|thread| thread.id)
@@ -1002,7 +994,7 @@ async fn check_engagement(orch: &Orchestrator, now: i64) -> Result<u64, String> 
                                 .map(|thread| {
                                     build_thread_uri(
                                         &row.project_key,
-                                        &cairn_uri::ThreadHome::top(&thread.name),
+                                        &crate::threads::crud::home_of(&thread),
                                     )
                                 });
                             (true, by)
@@ -1254,13 +1246,12 @@ async fn reroute_target(
         ));
     }
     let uri = build_thread_uri(project_key, &home);
-    let name = home.name();
     if labeller.thread_uri() == Some(uri.as_str()) {
         return Err(format!(
             "A thread cannot re-route a message to itself; {uri} is the labelling thread."
         ));
     }
-    let thread = crate::threads::crud::by_name(db, project_id, name)
+    let thread = crate::threads::crud::by_home(db, project_id, &home)
         .await
         .map_err(|_| format!("{uri} is not a thread of project {project_key}."))?;
     if let Some(reason) = crate::routes::decision::unroutable_reason(&thread) {

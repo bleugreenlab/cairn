@@ -135,7 +135,7 @@ struct CampRows {
 /// What a projection needs beside the camp's own rows.
 struct Names {
     project_key: String,
-    threads: HashMap<String, String>,
+    threads: HashMap<String, cairn_uri::ThreadHome>,
     aliases: PrincipalAliases,
     /// Camp id to post count.
     posts: HashMap<String, i64>,
@@ -152,9 +152,9 @@ impl Names {
     ) -> Result<Self, String> {
         let threads = db
             .query_all(
-                "SELECT id, name FROM threads WHERE project_id = ?1",
+                "SELECT t.id, t.name, (SELECT tp.name FROM threads tp WHERE tp.id = t.parent_thread_id) FROM threads t WHERE t.project_id = ?1",
                 (project_id.to_string(),),
-                |row| Ok((row.text(0)?, row.text(1)?)),
+                |row| Ok((row.text(0)?, cairn_db::lineage::thread_home(row.text(1)?, row.opt_text(2)?))),
             )
             .await
             .map_err(|error| format!("Failed to load the project's threads: {error}"))?
@@ -193,16 +193,16 @@ impl Names {
     fn thread_uri(&self, thread_id: &str) -> Option<String> {
         self.threads
             .get(thread_id)
-            .map(|name| build_thread_uri(&self.project_key, &cairn_uri::ThreadHome::top(name)))
+            .map(|home| build_thread_uri(&self.project_key, home))
     }
 
     /// How a member reads: a thread by its current name, the operator as such.
     fn member(&self, subject: &CampSubject) -> PrincipalDisplay {
         match subject {
             CampSubject::Thread { thread_id } => match self.threads.get(thread_id) {
-                Some(name) => PrincipalDisplay {
-                    label: name.clone(),
-                    detail: build_thread_uri(&self.project_key, &cairn_uri::ThreadHome::top(name)),
+                Some(home) => PrincipalDisplay {
+                    label: home.path(),
+                    detail: build_thread_uri(&self.project_key, home),
                 },
                 None => PrincipalDisplay {
                     label: format!("thread {thread_id} (no longer exists)"),

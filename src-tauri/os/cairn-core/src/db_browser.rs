@@ -150,7 +150,7 @@ pub async fn read_db(
 /// One write's thread, as the first change named it.
 struct WriteThread {
     project: String,
-    name: String,
+    home: cairn_uri::ThreadHome,
 }
 
 /// Every change as a canonical row write in ONE thread's tables, or every
@@ -199,19 +199,16 @@ fn gate_write(changes: &[Value]) -> Result<(Vec<GatedChange>, WriteThread), Vec<
             None => {
                 thread = Some(WriteThread {
                     project: row_target.project.clone(),
-                    name: row_target.thread.clone(),
+                    home: row_target.home.clone(),
                 });
             }
             Some(first)
                 if canonical_project(&first.project) != canonical_project(&row_target.project)
-                    || first.name != row_target.thread =>
+                    || first.home != row_target.home =>
             {
                 refusals.push(format!(
                     "{target}: one browser write touches one thread's rows; this batch began in {}",
-                    cairn_uri::build_thread_uri(
-                        &first.project,
-                        &cairn_uri::ThreadHome::top(&first.name)
-                    )
+                    cairn_uri::build_thread_uri(&first.project, &first.home)
                 ));
                 continue;
             }
@@ -262,26 +259,21 @@ pub async fn write_db_rows(
         .await
         .map_err(DbBrowserError::Refused)?;
     let db = orch.db.for_project(&thread.project).await;
-    let owner_thread_id = crate::threads::crud::list(&db, project_id)
+    let owner_thread_id = crate::threads::thread_id_in_project(&db, project_id, &thread.home)
         .await
         .map_err(|error| DbBrowserError::Failed(error.to_string()))?
-        .into_iter()
-        .find(|candidate| candidate.name == thread.name)
-        .map(|found| found.id)
         .ok_or_else(|| {
             DbBrowserError::Refused(format!(
                 "{first}: no thread `{}` in {}",
-                thread.name, thread.project
+                thread.home.path(),
+                thread.project
             ))
         })?;
 
     let origin = RowWriteOrigin {
         instrument: RowWriteInstrument::DbBrowser,
         owner_thread_id,
-        owner: cairn_uri::build_thread_uri(
-            &thread.project,
-            &cairn_uri::ThreadHome::top(&thread.name),
-        ),
+        owner: cairn_uri::build_thread_uri(&thread.project, &thread.home),
         project_id: project_id.to_string(),
         actor: operator.actor.clone(),
         appearance: operator.appearance.clone(),

@@ -199,11 +199,20 @@ pub async fn mint_post_created(
         let owning_db = orch.db.for_project(&project).await;
         let owner = owning_db
             .query_opt(
-                "SELECT t.name, p.key FROM issues i JOIN projects p ON p.id = i.project_id
+                "SELECT t.name, p.key, (SELECT tp.name FROM threads tp WHERE tp.id = t.parent_thread_id)
+               FROM issues i JOIN projects p ON p.id = i.project_id
              LEFT JOIN threads t ON t.id = i.parent_thread_id
              WHERE p.key = ?1 AND i.number = ?2",
                 (project.clone(), number),
-                |row| Ok((row.opt_text(0)?, row.text(1)?)),
+                |row| {
+                    Ok((
+                        match row.opt_text(0)? {
+                            Some(name) => Some(cairn_db::lineage::thread_home(name, row.opt_text(2)?)),
+                            None => None,
+                        },
+                        row.text(1)?,
+                    ))
+                },
             )
             .await
             .map_err(|error| error.to_string())?;
@@ -212,8 +221,7 @@ pub async fn mint_post_created(
                 "authorIssue".into(),
                 Value::String(cairn_uri::build_issue_uri(&key, number)),
             );
-            owning_thread = thread
-                .map(|name| cairn_uri::build_thread_uri(&key, &cairn_uri::ThreadHome::top(&name)));
+            owning_thread = thread.map(|home| cairn_uri::build_thread_uri(&key, &home));
         }
     }
     fields.insert(

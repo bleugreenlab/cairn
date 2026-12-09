@@ -348,6 +348,16 @@ pub(super) async fn dispatch(
 ) -> ResourceMutationResult<Option<String>> {
     let summary = match (resource, item.mode) {
         (CairnResource::ProjectTenets { project }, ChangeMode::Append) => {
+            if let Some((child, parent)) = super::threads::child_reporting_line(orch, request).await
+            {
+                return Err(build_failure(
+                    index,
+                    item,
+                    format!(
+                        "{child} is a child thread, so its parent proposes the tenets it wants: send the statement and rationale to {parent} as a message (append {{content}} to it), and the parent proposes it under its own authority."
+                    ),
+                ));
+            }
             let payload = append_payload(index, item)?;
             let proposal = proposal(index, item, payload)?;
             if dry_run {

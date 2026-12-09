@@ -571,20 +571,9 @@ async fn chain_root_conn(conn: &TrackedConnection, job_id: &str) -> DbResult<Opt
 }
 
 async fn thread_uri_conn(conn: &TrackedConnection, thread_id: &str) -> DbResult<Option<String>> {
-    let mut rows = conn
-        .query(
-            "SELECT p.key, t.name FROM threads t JOIN projects p ON p.id = t.project_id
-             WHERE t.id = ?1",
-            params![thread_id],
-        )
-        .await?;
-    match rows.next().await? {
-        Some(row) => Ok(Some(cairn_uri::build_thread_uri(
-            &row.text(0)?,
-            &cairn_uri::ThreadHome::top(&row.text(1)?),
-        ))),
-        None => Ok(None),
-    }
+    Ok(cairn_db::lineage::home_for_thread_conn(conn, thread_id)
+        .await?
+        .map(|(project, home)| cairn_uri::build_thread_uri(&project, &home)))
 }
 
 /// Journal a refused confirmation. The gate is untouched, so the journal row

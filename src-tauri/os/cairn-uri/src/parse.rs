@@ -757,6 +757,47 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
                 },
             })
         }
+        // A child thread's attachment scope (tenet 1510), typed like its
+        // parent's: the child segment must validate as a child thread name, so
+        // a reserved sub-address (`task`, `db`, ...) never reads as a scope.
+        [PROJECT_SCOPE, project, name, child, "attachments"]
+            if ThreadHome::parse_child(name, child).is_ok() =>
+        {
+            Some(CairnResource::ProjectAttachments {
+                project: canonical_project(project),
+                scope: AttachmentScopeRef::Thread(ThreadHome::nested(*name, *child)),
+            })
+        }
+        [PROJECT_SCOPE, project, name, child, "attachments", ordinal]
+            if ThreadHome::parse_child(name, child).is_ok() =>
+        {
+            Some(CairnResource::ProjectAttachment {
+                project: canonical_project(project),
+                reference: AttachmentRef::Scoped {
+                    scope: AttachmentScopeRef::Thread(ThreadHome::nested(*name, *child)),
+                    ordinal: parse_positive_i32(ordinal)?,
+                },
+            })
+        }
+        [PROJECT_SCOPE, project, name, child, "images"]
+            if ThreadHome::parse_child(name, child).is_ok() =>
+        {
+            Some(CairnResource::ProjectImages {
+                project: canonical_project(project),
+                scope: AttachmentScopeRef::Thread(ThreadHome::nested(*name, *child)),
+            })
+        }
+        [PROJECT_SCOPE, project, name, child, "images", ordinal]
+            if ThreadHome::parse_child(name, child).is_ok() =>
+        {
+            Some(CairnResource::ProjectImage {
+                project: canonical_project(project),
+                reference: AttachmentRef::Scoped {
+                    scope: AttachmentScopeRef::Thread(ThreadHome::nested(*name, *child)),
+                    ordinal: parse_positive_i32(ordinal)?,
+                },
+            })
+        }
         // Every thread sub-path stops here, as an anonymous `Thread { path }`.
         //
         // This parser deliberately owns NONE of the thread sub-path vocabulary:

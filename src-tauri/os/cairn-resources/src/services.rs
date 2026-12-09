@@ -54,7 +54,7 @@ fn cell(text: &str) -> String {
 async fn resolve(
     orch: &Orchestrator,
     project: &str,
-    thread: Option<&str>,
+    thread: Option<&cairn_uri::ThreadHome>,
     service: &str,
 ) -> Result<ServiceRef, String> {
     let project_key = cairn_uri::canonical_project(project);
@@ -90,11 +90,9 @@ fn status_uri(target: &ServiceRef) -> String {
         ServiceOwner::Project => {
             build_project_service_status_uri(&target.project_key, &target.service)
         }
-        ServiceOwner::Thread { name, .. } => build_thread_service_status_uri(
-            &target.project_key,
-            &cairn_uri::ThreadHome::top(name),
-            &target.service,
-        ),
+        ServiceOwner::Thread { home, .. } => {
+            build_thread_service_status_uri(&target.project_key, home, &target.service)
+        }
         // A machine service has no service URI; its status is its machine's.
         ServiceOwner::Pack { machine, .. } => format!("cairn://executors/{machine}"),
     }
@@ -105,11 +103,9 @@ fn log_uri(target: &ServiceRef) -> String {
         ServiceOwner::Project => {
             build_project_service_log_uri(&target.project_key, &target.service)
         }
-        ServiceOwner::Thread { name, .. } => build_thread_service_log_uri(
-            &target.project_key,
-            &cairn_uri::ThreadHome::top(name),
-            &target.service,
-        ),
+        ServiceOwner::Thread { home, .. } => {
+            build_thread_service_log_uri(&target.project_key, home, &target.service)
+        }
         ServiceOwner::Pack { machine, .. } => format!("cairn://executors/{machine}"),
     }
 }
@@ -172,7 +168,7 @@ pub(crate) async fn read_index(orch: &Orchestrator, project: &str) -> Result<Str
 pub(crate) async fn read_thread_index(
     orch: &Orchestrator,
     project: &str,
-    thread: &str,
+    thread: &cairn_uri::ThreadHome,
 ) -> Result<String, String> {
     let project_key = cairn_uri::canonical_project(project);
     let db = orch.db.for_project(project).await;
@@ -188,9 +184,9 @@ pub(crate) async fn read_thread_index(
     let mut out = format!(
         "# Services — {}\n\n{} service(s) this thread has written. Write one at `{}/<name>`: a page is \
          the interface, a service is the process behind it, and the thread database is the state.\n\n",
-        cairn_uri::build_thread_uri(&project_key, &cairn_uri::ThreadHome::top(thread)),
+        cairn_uri::build_thread_uri(&project_key, thread),
         rows.len(),
-        build_thread_services_uri(&project_key, &cairn_uri::ThreadHome::top(thread))
+        build_thread_services_uri(&project_key, thread)
     );
     if rows.is_empty() {
         out.push_str("No services yet.\n");
@@ -517,7 +513,7 @@ pub(crate) async fn read_service(
 pub(crate) async fn read_thread_service(
     orch: &Orchestrator,
     project: &str,
-    thread: &str,
+    thread: &cairn_uri::ThreadHome,
     service: &str,
     params: &[QueryParam],
 ) -> Result<String, String> {
@@ -570,9 +566,10 @@ pub(crate) async fn read_thread_service(
     let mut out = format!("# Service `{service}` — {uri}\n\n");
     match &row {
         None => out.push_str(&format!(
-            "Thread {thread} has written no service `{service}`{}. Write it with mode `create`: a \
+            "Thread {} has written no service `{service}`{}. Write it with mode `create`: a \
              `files` object whose entry (default main.ts) calls `serve({{methods}})` from \
              `@cairn/sdk/service`. The write deploys it.\n\n",
+            thread.path(),
             version.map_or(String::new(), |v| format!(" at version {v}"))
         )),
         Some(row) => {
@@ -630,7 +627,7 @@ pub(crate) async fn read_thread_service(
 pub(crate) async fn read_status(
     orch: &Orchestrator,
     project: &str,
-    thread: Option<&str>,
+    thread: Option<&cairn_uri::ThreadHome>,
     service: &str,
 ) -> Result<String, String> {
     let target = match resolve(orch, project, thread, service).await {
@@ -652,7 +649,7 @@ pub(crate) async fn read_status(
 pub(crate) async fn read_log(
     orch: &Orchestrator,
     project: &str,
-    thread: Option<&str>,
+    thread: Option<&cairn_uri::ThreadHome>,
     service: &str,
     params: &[QueryParam],
     limits: cairn_core::internal::resource_support::paging::ReadLimits,
@@ -669,7 +666,7 @@ pub(crate) async fn read_log(
 pub(crate) async fn log_page(
     orch: &Orchestrator,
     project: &str,
-    thread: Option<&str>,
+    thread: Option<&cairn_uri::ThreadHome>,
     service: &str,
     params: &[QueryParam],
     limits: cairn_core::internal::resource_support::paging::ReadLimits,

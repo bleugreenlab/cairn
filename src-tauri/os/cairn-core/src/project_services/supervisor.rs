@@ -867,8 +867,9 @@ async fn read_package(orch: &Orchestrator, cell: &Cell) -> Result<ServicePackage
                 "project {} declares no service `{}` at its base tip",
                 cell.project_key, cell.service
             ),
-            ServiceOwner::Thread { name, .. } => format!(
-                "thread {name} has written no service `{}` ({})",
+            ServiceOwner::Thread { home, .. } => format!(
+                "thread {} has written no service `{}` ({})",
+                home.path(),
                 cell.service,
                 cell.home()
             ),
@@ -1998,7 +1999,7 @@ async fn delete_attached(
 ) -> Result<Deleted, CallError> {
     let ServiceOwner::Thread {
         id: thread_id,
-        name,
+        home,
     } = &target.owner
     else {
         return Err(CallError::new(
@@ -2019,7 +2020,8 @@ async fn delete_attached(
         return Err(CallError::new(
             "unknown_service",
             format!(
-                "thread {name} has written no service `{}` ({})",
+                "thread {} has written no service `{}` ({})",
+                home.path(),
                 target.service,
                 cell.home()
             ),
@@ -2698,9 +2700,10 @@ pub(crate) async fn start_at_boot(orch: &Orchestrator) {
 /// long it took, so a slow boot names the owner that held it.
 async fn apply_owner_at_boot(orch: &Orchestrator, project_id: &str, owner: &ServiceOwner) {
     let thread = match owner {
-        ServiceOwner::Thread { name, .. } => name.as_str(),
-        ServiceOwner::Project | ServiceOwner::Pack { .. } => "",
+        ServiceOwner::Thread { home, .. } => home.path(),
+        ServiceOwner::Project | ServiceOwner::Pack { .. } => String::new(),
     };
+    let thread = thread.as_str();
     tracing::info!(project_id, thread, "boot: applying a thread's services");
     let began = Instant::now();
     apply_source(orch, project_id, owner, "runner start", None).await;

@@ -482,7 +482,8 @@ struct JobNav {
 pub(super) struct Locator {
     project_keys: HashMap<String, String>,
     /// Thread id to (name, project id).
-    threads: HashMap<String, (String, String)>,
+    /// Thread id to its home and its project's id.
+    threads: HashMap<String, (cairn_uri::ThreadHome, String)>,
     /// Issue id to (number, project id).
     issues: HashMap<String, (i64, String)>,
     jobs: HashMap<String, JobNav>,
@@ -547,9 +548,19 @@ impl Locator {
                 .into_iter()
                 .collect(),
             threads: db
-                .query_all("SELECT id, name, project_id FROM threads", (), |row| {
-                    Ok((row.text(0)?, (row.text(1)?, row.text(2)?)))
-                })
+                .query_all(
+                    "SELECT t.id, t.name, t.project_id, (SELECT tp.name FROM threads tp WHERE tp.id = t.parent_thread_id) FROM threads t",
+                    (),
+                    |row| {
+                        Ok((
+                            row.text(0)?,
+                            (
+                                crate::lineage::thread_home(row.text(1)?, row.opt_text(3)?),
+                                row.text(2)?,
+                            ),
+                        ))
+                    },
+                )
                 .await?
                 .into_iter()
                 .collect(),
@@ -635,9 +646,9 @@ impl Locator {
             }
             SearchContentType::ThreadRow => {
                 let project = self.project_keys.get(&document.project_id)?;
-                let name = self.thread_name(document.thread_id.as_ref()?)?;
+                let home = self.thread_home(document.thread_id.as_ref()?)?;
                 let (_, table, pk) = split_thread_row_id(&document.source_id)?;
-                let prefix = build_thread_uri(project, &cairn_uri::ThreadHome::top(name));
+                let prefix = build_thread_uri(project, home);
                 let uri = build_db_row_uri(&format!("{prefix}/db"), table, pk);
                 ("thread", strip(&uri, &prefix)?)
             }
@@ -646,7 +657,7 @@ impl Locator {
                 let nav = document.job_id.as_ref().and_then(|id| self.jobs.get(id));
                 let thread = nav
                     .and_then(|nav| nav.thread_id.as_ref())
-                    .and_then(|id| Some((id, self.thread_name(id)?)));
+                    .and_then(|id| Some((id, self.thread_home(id)?)));
                 if matches!(
                     document.content_type,
                     SearchContentType::Event | SearchContentType::Artifact
@@ -660,17 +671,12 @@ impl Locator {
                     (
                         content_type @ (SearchContentType::Event | SearchContentType::Artifact),
                         Some(nav),
-                        Some((thread_id, name)),
+                        Some((thread_id, home)),
                     ) => {
-                        let uri = node_uri(&content_type, project, 0, name, 0, nav, turn32);
+                        let coordinate = home.session_coordinate();
+                        let uri = node_uri(&content_type, project, 0, &coordinate, 0, nav, turn32);
                         document.thread_id = Some(thread_id.clone());
-                        (
-                            "thread",
-                            strip(
-                                &uri,
-                                &build_thread_uri(project, &cairn_uri::ThreadHome::top(name)),
-                            )?,
-                        )
+                        ("thread", strip(&uri, &build_thread_uri(project, home))?)
                     }
                     (
                         content_type @ (SearchContentType::Event | SearchContentType::Artifact),
@@ -749,8 +755,8 @@ impl Locator {
         })
     }
 
-    fn thread_name(&self, thread_id: &str) -> Option<&String> {
-        self.threads.get(thread_id).map(|(name, _)| name)
+    fn thread_home(&self, thread_id: &str) -> Option<&cairn_uri::ThreadHome> {
+        self.threads.get(thread_id).map(|(home, _)| home)
     }
 
     /// A message's title: its sender, then whom it went to. A direct names
@@ -764,8 +770,8 @@ impl Locator {
             let channel = match (project, issue, &document.thread_id) {
                 (Some(project), Some(number), _) => Some(build_issue_uri(project, number as i32)),
                 (Some(project), None, Some(thread_id)) => self
-                    .thread_name(thread_id)
-                    .map(|name| build_thread_uri(project, &cairn_uri::ThreadHome::top(name))),
+                    .thread_home(thread_id)
+                    .map(|home| build_thread_uri(project, home)),
                 (Some(project), None, None) => Some(build_project_uri(project)),
                 (None, _, _) => None,
             };
@@ -790,11 +796,8 @@ impl Locator {
         let nav = self.jobs.get(job_id)?;
         let home = match &nav.thread_id {
             Some(thread_id) => {
-                let (name, project_id) = self.threads.get(thread_id)?;
-                build_thread_uri(
-                    self.project_keys.get(project_id)?,
-                    &cairn_uri::ThreadHome::top(name),
-                )
+                let (home, project_id) = self.threads.get(thread_id)?;
+                build_thread_uri(self.project_keys.get(project_id)?, home)
             }
             None => {
                 let (number, project_id) = self.issues.get(nav.issue_id.as_ref()?)?;

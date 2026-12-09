@@ -744,7 +744,15 @@ fn view_ctes(scope: &Scope, names: &Names, grant: &SearchGrant, hits: &[String])
         format!(
             "__names(p, t) AS (SELECT {}, {})",
             sql_literal(&json(&names.projects)),
-            sql_literal(&json(&names.threads))
+            // A thread's address path beneath its project, rendered by its
+            // home: `name`, or `parent/child` for a child thread.
+            sql_literal(&json(
+                &names
+                    .threads
+                    .iter()
+                    .map(|(id, home)| (id.clone(), home.path()))
+                    .collect::<std::collections::HashMap<_, _>>()
+            ))
         ),
         format!(
             "documents AS (SELECT d.key AS key, {uri} AS uri, d.kind AS kind, {project} AS project, \

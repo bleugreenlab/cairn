@@ -232,7 +232,7 @@ pub fn build_project_threads_uri(project: &str) -> String {
 }
 
 pub fn build_thread_uri(project: &str, home: &ThreadHome) -> String {
-    format!("{}/{}", build_project_uri(project), home.name())
+    format!("{}/{}", build_project_uri(project), home.path())
 }
 
 /// The canonical home URI for a sub-agent task a thread's session spawned.
@@ -243,6 +243,11 @@ pub fn build_thread_uri(project: &str, home: &ThreadHome) -> String {
 /// already resolves, by the task's `parent_job_id` and `uri_segment`.
 pub fn build_thread_task_uri(project: &str, home: &ThreadHome, task_segment: &str) -> String {
     format!("{}/task/{}", build_thread_uri(project, home), task_segment)
+}
+
+/// A top-level thread's child-thread collection: `{thread}/threads`.
+pub fn build_thread_children_uri(project: &str, home: &ThreadHome) -> String {
+    format!("{}/threads", build_thread_uri(project, home))
 }
 
 pub fn build_thread_queue_uri(project: &str, home: &ThreadHome) -> String {
@@ -444,8 +449,11 @@ impl<'a> NodeAddress<'a> {
     /// rather than leaking `cairn://p/PROJECT/0/0/thread-name/...`.
     pub fn new(number: i32, exec_seq: i32, node_id: &'a str) -> Self {
         if number == 0 && exec_seq == 0 {
+            // A malformed coordinate stays an unresolvable home of its own
+            // text, never the parent its prefix names.
             return Self::Thread {
-                home: ThreadHome::top(node_id),
+                home: ThreadHome::from_session_coordinate(node_id)
+                    .unwrap_or_else(|| ThreadHome::top(node_id)),
             };
         }
         Self::Node {
@@ -1459,6 +1467,7 @@ impl CairnResource {
                 }
                 uri
             }
+            Self::ThreadChildren { project, home } => build_thread_children_uri(project, home),
             Self::ThreadQueue { project, home } => build_thread_queue_uri(project, home),
             Self::ThreadDb { project, home } => {
                 format!("{}/db", build_thread_uri(project, home))

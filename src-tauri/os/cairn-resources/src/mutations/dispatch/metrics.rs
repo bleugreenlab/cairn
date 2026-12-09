@@ -48,7 +48,7 @@ async fn actor(
         // renamed owner's freed name may belong to another thread now.
         let ServiceOwner::Thread {
             id: owner_id,
-            name: owner,
+            home: owner,
         } = &service.owner
         else {
             return Err(refused(
@@ -59,7 +59,7 @@ async fn actor(
             return Err(refused("pushes only to its own project's metrics"));
         }
         if let ServiceRunRole::Delegated { scope, .. } = &service.role {
-            if scope.writable_thread() != Some(owner.as_str()) {
+            if scope.writable_thread() != Some(owner) {
                 return Err(refused(
                     "pushes only while acting for its own thread, and this call acts for another",
                 ));
@@ -69,7 +69,7 @@ async fn actor(
         // service acting for this thread, not the thread itself.
         return Ok(Actor::Thread {
             id: owner_id.clone(),
-            name: owner.clone(),
+            name: owner.path(),
         });
     }
     super::threads::acting_thread_in_project(orch, request, project)

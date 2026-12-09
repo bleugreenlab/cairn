@@ -1348,7 +1348,12 @@ async fn announce(
                     let project_id = project_id.clone();
                     let name = name.clone();
                     Box::pin(async move {
-                        crate::threads::thread_id_by_name_conn(conn, &project_id, &name).await
+                        crate::threads::thread_id_by_home_conn(
+                            conn,
+                            &project_id,
+                            &cairn_uri::ThreadHome::top(name.as_str()),
+                        )
+                        .await
                     })
                 })
                 .await

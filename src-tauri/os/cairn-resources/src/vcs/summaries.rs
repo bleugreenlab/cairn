@@ -36,22 +36,24 @@ pub(crate) async fn branch_summaries(
         BranchSummaryScope::Thread(..) => "Child branches",
     };
     let loaded = async {
-        let (project_id, repo_path, stored_default) = read_resource(db, move |conn| {
-            Box::pin(async move {
-                let mut projects = conn.query(
+        let (project_id, repo_path, stored_default) =
+            read_resource(db, move |conn| {
+                Box::pin(async move {
+                    let mut projects = conn.query(
                     "SELECT id, repo_path, default_branch FROM projects WHERE key = ?1 LIMIT 1",
                     params![project],
                 ).await.map_err(|e| e.to_string())?;
-                let Some(row) = projects.next().await.map_err(|e| e.to_string())? else {
-                    return Err("project not found".to_string());
-                };
-                Ok((
-                    row.text(0).map_err(|e| e.to_string())?,
-                    row.opt_text(1).map_err(|e| e.to_string())?,
-                    row.opt_text(2).map_err(|e| e.to_string())?,
-                ))
+                    let Some(row) = projects.next().await.map_err(|e| e.to_string())? else {
+                        return Err("project not found".to_string());
+                    };
+                    Ok((
+                        row.text(0).map_err(|e| e.to_string())?,
+                        row.opt_text(1).map_err(|e| e.to_string())?,
+                        row.opt_text(2).map_err(|e| e.to_string())?,
+                    ))
+                })
             })
-        }).await?;
+            .await?;
         // Read outside the database read: the selected source may be a
         // workspace config store, and no read connection waits on it.
         let config = match repo_path.as_deref().filter(|path| !path.trim().is_empty()) {
@@ -70,37 +72,43 @@ pub(crate) async fn branch_summaries(
             stored_default.as_deref(),
         );
         read_resource(db, move |conn| {
-        Box::pin(async move {
-            let (predicate, selector) = match scope {
-                BranchSummaryScope::Issue(number) => ("i.number = CAST(?2 AS INTEGER)".to_string(), number.to_string()),
-                BranchSummaryScope::Thread(name, selection) => (
-                    format!(
-                        "i.parent_thread_id = (SELECT id FROM threads WHERE project_id = ?1 AND name = ?2) AND {}",
-                        selection.issue_predicate()
+            Box::pin(async move {
+                let (predicate, selector) = match scope {
+                    BranchSummaryScope::Issue(number) => (
+                        "i.number = CAST(?2 AS INTEGER)".to_string(),
+                        number.to_string(),
                     ),
-                    name,
-                ),
-            };
-            let sql = format!(
-                "SELECT DISTINCT i.number, j.branch, COALESCE(j.base_branch, ?3)
+                    BranchSummaryScope::Thread(thread_id, selection) => (
+                        format!(
+                            "i.parent_thread_id = ?2 AND {}",
+                            selection.issue_predicate()
+                        ),
+                        thread_id,
+                    ),
+                };
+                let sql = format!(
+                    "SELECT DISTINCT i.number, j.branch, COALESCE(j.base_branch, ?3)
                  FROM issues i JOIN jobs j ON j.issue_id = i.id
                  WHERE i.project_id = ?1 AND {predicate}
                    AND j.branch IS NOT NULL AND j.branch != ''
                  ORDER BY i.number, j.branch, COALESCE(j.base_branch, ?3)"
-            );
-            let mut rows = conn.query(&sql, params![project_id.as_str(), selector, default_branch])
-                .await.map_err(|e| e.to_string())?;
-            let mut branches = Vec::new();
-            while let Some(row) = rows.next().await.map_err(|e| e.to_string())? {
-                branches.push(BranchRow {
-                    issue: row.i64(0).map_err(|e| e.to_string())?,
-                    branch: row.text(1).map_err(|e| e.to_string())?,
-                    base: row.text(2).map_err(|e| e.to_string())?,
-                });
-            }
-            Ok((project_id, repo_path, branches))
+                );
+                let mut rows = conn
+                    .query(&sql, params![project_id.as_str(), selector, default_branch])
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let mut branches = Vec::new();
+                while let Some(row) = rows.next().await.map_err(|e| e.to_string())? {
+                    branches.push(BranchRow {
+                        issue: row.i64(0).map_err(|e| e.to_string())?,
+                        branch: row.text(1).map_err(|e| e.to_string())?,
+                        base: row.text(2).map_err(|e| e.to_string())?,
+                    });
+                }
+                Ok((project_id, repo_path, branches))
+            })
         })
-        }).await
+        .await
     }
     .await;
     let (project_id, repo_path, rows) = match loaded {

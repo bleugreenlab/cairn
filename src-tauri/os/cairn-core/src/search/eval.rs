@@ -419,7 +419,7 @@ async fn write_fixture(index: &SearchIndex, names: &Names, set: &[EvalQuery], ou
             .threads
             .iter()
             .filter(|(id, _)| used_threads.contains(id.as_str()))
-            .map(|(id, name)| (id.clone(), name.clone()))
+            .map(|(id, home)| (id.clone(), home.path()))
             .collect(),
         documents,
     };
@@ -450,7 +450,12 @@ async fn live_ranking_report() {
     .expect("names parse");
     let names = Names {
         projects: names_file.projects,
-        threads: names_file.threads,
+        // The eval corpus predates child threads: every name is top-level.
+        threads: names_file
+            .threads
+            .into_iter()
+            .map(|(id, name)| (id, cairn_uri::ThreadHome::top(name)))
+            .collect(),
     };
     let index = SearchIndex::open_or_create(&index_dir).expect("index opens");
     let set = eval_set();
@@ -488,7 +493,11 @@ async fn fixture_index() -> (tempfile::TempDir, SearchIndex, Names) {
         .expect("fixture loads");
     let names = Names {
         projects: corpus.projects,
-        threads: corpus.threads,
+        threads: corpus
+            .threads
+            .into_iter()
+            .map(|(id, name)| (id, cairn_uri::ThreadHome::top(name)))
+            .collect(),
     };
     (dir, index, names)
 }

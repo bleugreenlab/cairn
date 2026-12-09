@@ -19,6 +19,9 @@ const NAVIGATION_METADATA_SQL: &str = "WITH metadata AS (
                        'p/' || p.key || '/' || t.name
                   FROM threads t JOIN projects p ON p.id = t.project_id
                  WHERE p.id IN (SELECT value FROM json_each(?1))
+                   -- Top-level threads: a child thread is reached through its
+                   -- parent until the palette learns the tree.
+                   AND t.parent_thread_id IS NULL
             ), matches AS (
                 SELECT *, CASE
                     WHEN (?5 AND (lower(uri) = ?6 OR lower(project_key || '/' || COALESCE(name, number)) = ?6))

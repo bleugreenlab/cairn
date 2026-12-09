@@ -156,25 +156,23 @@ async fn home_job_for_resource(
             )
             .await
         }
-        CairnResource::Thread {
-            project,
-            home,
-            path,
-        } => {
-            let (project, name) = (project.clone(), home.name().to_string());
-            let Some(task) = thread_home_task(path) else {
+        resource @ CairnResource::Thread { .. } => {
+            let Some((project, home, path)) = cairn_uri::thread_home_path(resource) else {
+                return Ok(None);
+            };
+            let Some(task) = thread_home_task(&path) else {
                 return Ok(None);
             };
             let task = task.cloned();
             db.read(move |conn| {
-                let (project, name, task) = (project.clone(), name.clone(), task.clone());
+                let (project, home, task) = (project.clone(), home.clone(), task.clone());
                 Box::pin(async move {
                     match task {
                         None => {
-                            crate::threads::session_job_id_by_name_conn(conn, &project, &name).await
+                            crate::threads::session_job_id_by_home_conn(conn, &project, &home).await
                         }
                         Some(task) => {
-                            crate::threads::task_job_id_by_name_conn(conn, &project, &name, &task)
+                            crate::threads::task_job_id_by_home_conn(conn, &project, &home, &task)
                                 .await
                         }
                     }

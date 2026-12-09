@@ -63,7 +63,7 @@ enum MessageTarget {
     },
     Thread {
         project: String,
-        name: String,
+        home: cairn_uri::ThreadHome,
     },
 }
 
@@ -90,14 +90,14 @@ fn resolve_message_target(target: &str) -> Result<(MessageTarget, String), Strin
                 canonical,
             ))
         }
-        Some(CairnResource::Thread {
-            project,
-            home,
-            path,
-        }) if path.is_empty() => {
+        Some(resource @ CairnResource::Thread { .. }) => {
+            let Some((project, home)) = cairn_uri::thread_root(&resource) else {
+                return Err(format!(
+                    "message target must resolve to a project, issue, or thread: {target}"
+                ));
+            };
             let canonical = cairn_uri::build_thread_uri(&project, &home);
-            let name = home.name().to_string();
-            Ok((MessageTarget::Thread { project, name }, canonical))
+            Ok((MessageTarget::Thread { project, home }, canonical))
         }
         _ => Err(format!(
             "message target must resolve to a project, issue, or thread: {target}"
@@ -143,7 +143,7 @@ async fn deliver_message(
             .await
             .map(|_| ())
         }
-        MessageTarget::Thread { project, name } => {
+        MessageTarget::Thread { project, home } => {
             let db = orch.db.for_project(project).await;
             let project_id = db
                 .query_text(
@@ -153,15 +153,12 @@ async fn deliver_message(
                 .await
                 .map_err(|error| error.to_string())?
                 .ok_or_else(|| format!("Project not found: {project}"))?;
-            let thread = crate::threads::crud::list(&db, &project_id)
+            let thread = crate::threads::crud::by_home(&db, &project_id, home)
                 .await
-                .map_err(|error| error.to_string())?
-                .into_iter()
-                .find(|thread| thread.name == *name)
-                .ok_or_else(|| {
+                .map_err(|_| {
                     format!(
                         "Thread not found: {}",
-                        cairn_uri::build_thread_uri(project, &cairn_uri::ThreadHome::top(name))
+                        cairn_uri::build_thread_uri(project, home)
                     )
                 })?;
             crate::messages::delivery::append_thread_message(
@@ -1951,7 +1948,7 @@ mod tests {
             (
                 MessageTarget::Thread {
                     project: "cairn".into(),
-                    name: "devops".into()
+                    home: cairn_uri::ThreadHome::top("devops")
                 },
                 "cairn://p/cairn/devops".into()
             )

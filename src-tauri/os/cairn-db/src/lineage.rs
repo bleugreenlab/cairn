@@ -94,6 +94,111 @@ pub async fn is_dormant_thread_session(db: &crate::storage::LocalDb, job_id: &st
 
 pub const SESSION_JOB_SHAPE: &str = "j.parent_job_id IS NULL AND j.uri_segment = 'thread'";
 
+/// The home of a thread row, from its own `name` and, for a child thread
+/// (tenet 1510), its parent's name: a query selects both, joining
+/// `threads parent ON parent.id = t.parent_thread_id`. Every place that turns
+/// a thread row into an address goes through here, so none can render a child
+/// as a top-level thread of its leaf name.
+pub fn thread_home(name: String, parent_name: Option<String>) -> cairn_uri::ThreadHome {
+    match parent_name {
+        Some(parent) => cairn_uri::ThreadHome::nested(parent, name),
+        None => cairn_uri::ThreadHome::top(name),
+    }
+}
+
+/// The one home-to-id resolver: the thread `home` names in the project with
+/// key `project_key`, or `None`. A top-level home matches only a top-level
+/// thread and a child home only that parent's child, so a leaf name is never
+/// looked up on its own.
+pub async fn thread_id_for_home_conn(
+    conn: &crate::storage::TrackedConnection,
+    project_key: &str,
+    home: &cairn_uri::ThreadHome,
+) -> Result<Option<String>, DbError> {
+    let key = cairn_uri::canonical_project(project_key);
+    let mut rows = match home.parts() {
+        (name, None) => {
+            conn.query(
+                "SELECT t.id FROM threads t JOIN projects p ON p.id = t.project_id
+                  WHERE p.key = ?1 AND t.name = ?2 AND t.parent_thread_id IS NULL",
+                params![key.as_str(), name],
+            )
+            .await?
+        }
+        (parent, Some(child)) => {
+            conn.query(
+                "SELECT c.id FROM threads c
+                   JOIN threads t ON t.id = c.parent_thread_id
+                   JOIN projects p ON p.id = t.project_id
+                  WHERE p.key = ?1 AND t.name = ?2 AND t.parent_thread_id IS NULL
+                    AND c.name = ?3",
+                params![key.as_str(), parent, child],
+            )
+            .await?
+        }
+    };
+    rows.next()
+        .await?
+        .map(|row| row.get::<String>(0))
+        .transpose()
+        .map_err(Into::into)
+}
+
+/// [`thread_id_for_home_conn`] within a project known by id.
+pub async fn thread_id_for_home_in_project_conn(
+    conn: &crate::storage::TrackedConnection,
+    project_id: &str,
+    home: &cairn_uri::ThreadHome,
+) -> Result<Option<String>, DbError> {
+    let mut rows = match home.parts() {
+        (name, None) => {
+            conn.query(
+                "SELECT id FROM threads
+                  WHERE project_id = ?1 AND name = ?2 AND parent_thread_id IS NULL",
+                params![project_id, name],
+            )
+            .await?
+        }
+        (parent, Some(child)) => {
+            conn.query(
+                "SELECT c.id FROM threads c JOIN threads t ON t.id = c.parent_thread_id
+                  WHERE t.project_id = ?1 AND t.name = ?2 AND t.parent_thread_id IS NULL
+                    AND c.name = ?3",
+                params![project_id, parent, child],
+            )
+            .await?
+        }
+    };
+    rows.next()
+        .await?
+        .map(|row| row.get::<String>(0))
+        .transpose()
+        .map_err(Into::into)
+}
+
+/// The inverse: thread id to its project key and home.
+pub async fn home_for_thread_conn(
+    conn: &crate::storage::TrackedConnection,
+    thread_id: &str,
+) -> Result<Option<(String, cairn_uri::ThreadHome)>, DbError> {
+    let mut rows = conn
+        .query(
+            "SELECT p.key, t.name, parent.name FROM threads t
+               JOIN projects p ON p.id = t.project_id
+               LEFT JOIN threads parent ON parent.id = t.parent_thread_id
+              WHERE t.id = ?1",
+            params![thread_id],
+        )
+        .await?;
+    let Some(row) = rows.next().await? else {
+        return Ok(None);
+    };
+    Ok(Some((
+        row.get::<String>(0)?,
+        thread_home(row.get::<String>(1)?, row.get::<Option<String>>(2)?),
+    )))
+}
+
 /// The job's canonical home URI. Issue jobs resolve to their node URI
 /// (`cairn://p/{KEY}/{number}/{seq}/{segment}`, nesting sub-agent tasks under
 /// their parent); a thread's session resolves to `cairn://p/{KEY}/{thread-name}`
@@ -123,12 +228,14 @@ pub async fn home_uri_for_job_conn(
                         parent.uri_segment, j.agent_config_id, t.name,
                         (j.thread_id IS NOT NULL AND {session}) AS is_thread_session,
                         j.service_thread_id, st.name AS service_thread_name,
-                        j.parent_job_id
+                        j.parent_job_id, tp.name, stp.name
                  FROM jobs j
                  LEFT JOIN issues i ON i.id = j.issue_id
                  LEFT JOIN jobs parent ON j.parent_job_id = parent.id
                  LEFT JOIN threads t ON t.id = COALESCE(j.thread_id, parent.thread_id)
+                 LEFT JOIN threads tp ON tp.id = t.parent_thread_id
                  LEFT JOIN threads st ON st.id = j.service_thread_id
+                 LEFT JOIN threads stp ON stp.id = st.parent_thread_id
                  JOIN projects p ON p.id = COALESCE(i.project_id, j.project_id)
                  LEFT JOIN executions e ON e.id = j.execution_id
                  WHERE j.id = ?1 LIMIT 1",
@@ -151,7 +258,7 @@ pub async fn home_uri_for_job_conn(
             Some(_) => match (row.opt_text(9)?, segment) {
                 (Some(thread), Some(service)) => Some(cairn_uri::build_thread_service_uri(
                     &key,
-                    &cairn_uri::ThreadHome::top(&thread),
+                    &thread_home(thread, row.opt_text(12)?),
                     &service,
                 )),
                 _ => None,
@@ -168,7 +275,10 @@ pub async fn home_uri_for_job_conn(
     // Resolving a task here is what gives it a home URI at all: without one the
     // run cannot start, and every task spawned from a thread died at
     // `session_start_failed` before its agent spoke.
-    let thread_name = row.opt_text(6)?;
+    let thread_home = match row.opt_text(6)? {
+        Some(name) => Some(thread_home(name, row.opt_text(11)?)),
+        None => None,
+    };
     let is_session = row.opt_i64(7)?.unwrap_or_default() != 0;
     let issue_number = row.opt_i64(1)?;
     let seq = row.i64(2)? as i32;
@@ -176,11 +286,8 @@ pub async fn home_uri_for_job_conn(
     let parent_job_id = row.opt_text(10)?;
     drop(rows);
     let Some(segment) = segment else {
-        return Ok(match (thread_name, is_session) {
-            (Some(name), true) => Some(cairn_uri::build_thread_uri(
-                &key,
-                &cairn_uri::ThreadHome::top(&name),
-            )),
+        return Ok(match (thread_home, is_session) {
+            (Some(home), true) => Some(cairn_uri::build_thread_uri(&key, &home)),
             _ => None,
         });
     };
@@ -203,11 +310,11 @@ pub async fn home_uri_for_job_conn(
             }),
         None => segment.clone(),
     };
-    if let Some(name) = thread_name {
+    if let Some(home) = thread_home {
         return Ok(Some(if is_session {
-            cairn_uri::build_thread_uri(&key, &cairn_uri::ThreadHome::top(&name))
+            cairn_uri::build_thread_uri(&key, &home)
         } else {
-            cairn_uri::build_thread_task_uri(&key, &cairn_uri::ThreadHome::top(&name), &task_path)
+            cairn_uri::build_thread_task_uri(&key, &home, &task_path)
         }));
     }
     let Some(number) = issue_number else {

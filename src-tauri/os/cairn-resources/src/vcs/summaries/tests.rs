@@ -124,7 +124,7 @@ async fn absent_store_is_unknown_and_is_not_initialized() {
         &orch,
         &orch.db.local,
         "p",
-        BranchSummaryScope::Thread("topic".into(), ChildSelection::Live),
+        BranchSummaryScope::Thread("t".into(), ChildSelection::Live),
     )
     .await;
     assert!(thread.contains("| 2 | `agent/nested`"), "{thread}");
@@ -141,7 +141,7 @@ async fn absent_store_is_unknown_and_is_not_initialized() {
             &orch,
             &orch.db.local,
             "p",
-            BranchSummaryScope::Thread("topic".into(), selection),
+            BranchSummaryScope::Thread("t".into(), selection),
         )
     };
     let live = scoped(ChildSelection::Live).await;

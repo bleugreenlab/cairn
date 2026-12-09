@@ -211,12 +211,12 @@ pub async fn job_id_for_node_coordinate_conn(
     if let cairn_uri::NodeAddress::Thread { home } =
         cairn_uri::NodeAddress::new(number, exec_seq, node_id)
     {
-        let name = home.name();
         return match task_name {
-            None => crate::threads::session_job_id_by_name_conn(conn, project_key, name).await,
+            None => crate::threads::session_job_id_by_home_conn(conn, project_key, &home).await,
             Some(task) => {
                 let first =
-                    crate::threads::task_job_id_by_name_conn(conn, project_key, name, task).await?;
+                    crate::threads::task_job_id_by_home_conn(conn, project_key, &home, task)
+                        .await?;
                 descend_task_path(conn, first, &later).await
             }
         };
@@ -801,7 +801,8 @@ pub(crate) fn live_agent_census_sql() -> String {
                COALESCE(t.name, i.title, j.node_name, j.uri_segment),
                root.execution_id, e.seq, root.uri_segment, homes.path,
                COALESCE(j.current_session_id, homes.head_session),
-               homes.head_state, homes.prompt, homes.permission
+               homes.head_state, homes.prompt, homes.permission,
+               (SELECT tp.name FROM threads tp WHERE tp.id = t.parent_thread_id)
           FROM homes JOIN jobs j ON j.id = homes.id
           JOIN jobs root ON root.id = homes.ancestor_id
           LEFT JOIN issues i ON i.id = COALESCE(j.issue_id, root.issue_id)
@@ -822,20 +823,20 @@ async fn live_agent_census_db(db: &LocalDb) -> Result<Vec<LiveAgentEntry>, Cairn
         use cairn_uri::{build_job_base_uri, build_thread_task_uri, build_thread_uri};
         let project_key = row.text(2)?;
         let issue_number = row.opt_i64(4)?.map(|n| n as i32);
-        let thread_name = row.opt_text(6)?;
+        let thread_home = match row.opt_text(6)? {
+            Some(name) => Some(cairn_db::lineage::thread_home(name, row.opt_text(16)?)),
+            None => None,
+        };
         let node_segment = row.opt_text(10)?;
         let path = row.text(11)?;
         let exec_seq = row.opt_i64(9)?.map(|n| n as i32);
-        let base = if let Some(name) = thread_name.as_deref() {
+        let base = if let Some(home) = thread_home.as_ref() {
             if node_segment.as_deref() == Some("thread") {
-                Some(build_thread_uri(
-                    &project_key,
-                    &cairn_uri::ThreadHome::top(name),
-                ))
+                Some(build_thread_uri(&project_key, home))
             } else {
-                node_segment.as_deref().map(|seg| {
-                    build_thread_task_uri(&project_key, &cairn_uri::ThreadHome::top(name), seg)
-                })
+                node_segment
+                    .as_deref()
+                    .map(|seg| build_thread_task_uri(&project_key, home, seg))
             }
         } else {
             match (issue_number, exec_seq, node_segment.as_deref()) {
@@ -857,8 +858,12 @@ async fn live_agent_census_db(db: &LocalDb) -> Result<Vec<LiveAgentEntry>, Cairn
             issue_id: row.opt_text(3)?,
             issue_number,
             thread_id: row.opt_text(5)?,
-            node: thread_name.clone().or(node_segment).unwrap_or_default(),
-            thread_name,
+            node: thread_home
+                .as_ref()
+                .map(|home| home.path())
+                .or(node_segment)
+                .unwrap_or_default(),
+            thread_name: thread_home.as_ref().map(|home| home.path()),
             execution_id: row.opt_text(8)?,
             exec_seq,
             task: path.strip_prefix("/task/").map(str::to_string),
@@ -1046,14 +1051,15 @@ async fn thread_pending_request_counts(
         let pending = pending.clone();
         Box::pin(async move {
             let mut rows = conn.query(
-                "SELECT t.id, p.key, t.name FROM threads t JOIN projects p ON p.id = t.project_id
+                "SELECT t.id, p.key, t.name, (SELECT tp.name FROM threads tp WHERE tp.id = t.parent_thread_id)
+                   FROM threads t JOIN projects p ON p.id = t.project_id
                  WHERE p.id = ?1", params![project_id.as_str()],
             ).await?;
             let mut counts = HashMap::new();
             while let Some(row) = rows.next().await? {
                 let uri = cairn_uri::build_thread_uri(
                     &row.text(1)?,
-                    &cairn_uri::ThreadHome::top(&row.text(2)?),
+                    &cairn_db::lineage::thread_home(row.text(2)?, row.opt_text(3)?),
                 );
                 counts.insert(row.text(0)?, pending.get(&uri).copied().unwrap_or_default());
             }

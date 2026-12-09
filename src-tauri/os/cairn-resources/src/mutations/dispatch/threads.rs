@@ -51,12 +51,13 @@ fn thread_model_selection(
         cairn_core::models::Model::new(model),
     ))
 }
-use cairn_core::threads::crud::by_name as thread_by_name;
+use cairn_core::threads::crud::by_home as thread_by_home;
 use cairn_core::threads::db_store::{
     apply_write, police, split_write_sql, RowAction, RowKey, RowTarget, WriteScope, WriteStatement,
 };
 
-fn thread_db_refusal(project: &str, name: &str, issue: Option<i32>) -> String {
+fn thread_db_refusal(project: &str, home: &cairn_uri::ThreadHome, issue: Option<i32>) -> String {
+    let name = home.path();
     let to = issue.map(|n| n.to_string()).unwrap_or_else(|| "N".into());
     format!(
         "cairn://p/{project}/{name}/db is thread '{name}'s own store. Only that thread, the tasks it spawns, and the operator (through a page it owns or the app's database browser) may write it, and anyone may read it with `?sql=`. A node of an issue can be granted row writes on named tables: ask {name} (cairn://p/{project}/{name}) to patch its db with {{grant:{{tables:[...], to:\"cairn://p/{project}/{to}\"}}}}."
@@ -92,7 +93,7 @@ impl Writer {
                 .map(|t| format!("`{t}`"))
                 .collect::<Vec<_>>()
                 .join(", "),
-            scope.thread_name
+            scope.home.path()
         ))
     }
 
@@ -101,7 +102,7 @@ impl Writer {
             Self::Owner => summary,
             Self::Grantee(grant) => format!(
                 "{summary} (under {}'s grant to {}; recorded as {})",
-                scope.thread_name,
+                scope.home.path(),
                 grant.issue_uri,
                 scope
                     .attribution
@@ -181,18 +182,18 @@ async fn thread_write_scope(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     project: &str,
-    name: &str,
+    home: &cairn_uri::ThreadHome,
 ) -> Result<(WriteScope, Writer), String> {
     use cairn_core::internal::mcp::handlers::run_context::{
         lookup_home_uri_routed, lookup_run_routed,
     };
     let (db, project_id) = project_id(orch, project).await?;
-    let thread = thread_by_name(&db, &project_id, name).await?;
+    let thread = thread_by_home(&db, &project_id, home).await?;
     let mut scope = WriteScope {
+        home: cairn_core::threads::crud::home_of(&thread),
         thread_id: thread.id,
         project_id,
         project: cairn_uri::canonical_project(project),
-        thread_name: thread.name,
         attribution: None,
     };
     if acting_thread_id(orch, request, project, &db, &scope.project_id)
@@ -242,7 +243,7 @@ async fn thread_write_scope(
             }
         }
     }
-    Err(thread_db_refusal(project, name, issue_number))
+    Err(thread_db_refusal(project, home, issue_number))
 }
 
 /// The thread a write acts in, from exactly one source: an operator's row
@@ -270,8 +271,8 @@ async fn acting_thread_id(
         if service.project_key != cairn_uri::canonical_project(project) {
             return None;
         }
-        let name = scope.writable_thread()?;
-        return thread_by_name(db, project_id, name)
+        let home = scope.writable_thread()?;
+        return thread_by_home(db, project_id, home)
             .await
             .ok()
             .map(|thread| thread.id);
@@ -306,21 +307,40 @@ pub(super) async fn run_thread_home(
             .await
             .ok()?;
     let thread_id = owning_thread_id(&db, &context.job_id).await.ok()??;
-    let (project, name) = db
-        .query_one(
-            "SELECT p.key, t.name FROM threads t
-               JOIN projects p ON p.id = t.project_id WHERE t.id = ?1",
-            (thread_id,),
-            |row| {
-                use cairn_core::internal::storage::RowExt;
-                Ok((row.text(0)?, row.text(1)?))
-            },
-        )
+    let (project, home) = db
+        .read(move |conn| {
+            let thread_id = thread_id.clone();
+            Box::pin(async move { cairn_db::lineage::home_for_thread_conn(conn, &thread_id).await })
+        })
         .await
-        .ok()?;
-    Some(cairn_uri::build_thread_uri(
-        &project,
-        &cairn_uri::ThreadHome::top(&name),
+        .ok()??;
+    Some(cairn_uri::build_thread_uri(&project, &home))
+}
+
+/// When the asking run is a child thread's session or one of its tasks
+/// (tenet 1510): the child's address and its parent's. A child reports to its
+/// parent, so the acts that reach the operator on a top-level thread's behalf
+/// are refused from it with this pair in the refusal.
+pub(super) async fn child_reporting_line(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+) -> Option<(String, String)> {
+    let (context, db) =
+        cairn_core::internal::mcp::handlers::run_context::lookup_run_routed(&orch.db, request)
+            .await
+            .ok()?;
+    let thread_id = owning_thread_id(&db, &context.job_id).await.ok()??;
+    let (project, home) = db
+        .read(move |conn| {
+            let thread_id = thread_id.clone();
+            Box::pin(async move { cairn_db::lineage::home_for_thread_conn(conn, &thread_id).await })
+        })
+        .await
+        .ok()??;
+    let parent = home.parent_home()?;
+    Some((
+        cairn_uri::build_thread_uri(&project, &home),
+        cairn_uri::build_thread_uri(&project, &parent),
     ))
 }
 
@@ -651,7 +671,7 @@ async fn mutate_db_grant(
         "db-change",
         serde_json::json!({
             "table": "thread_db", "action": "update", "threadId": scope.thread_id,
-            "projectId": scope.project_id, "name": scope.thread_name,
+            "projectId": scope.project_id, "name": scope.home.path(),
             "dbTable": serde_json::Value::Null, "rowUri": serde_json::Value::Null,
         }),
     );
@@ -677,8 +697,8 @@ pub(super) async fn dispatch(
 ) -> ResourceMutationResult<Option<String>> {
     let summary = match (resource, item.mode) {
         (CairnResource::ThreadDb { project, home }, ChangeMode::Patch) => {
-            let name = home.name();
-            let uri = format!("cairn://p/{project}/{name}/db");
+            let name = home.path();
+            let uri = format!("{}/db", cairn_uri::build_thread_uri(project, home));
             let payload = item
                 .payload
                 .as_ref()
@@ -686,7 +706,7 @@ pub(super) async fn dispatch(
                 .ok_or_else(|| {
                     build_failure(index, item, "mode=patch requires an object payload")
                 })?;
-            let (scope, writer) = thread_write_scope(orch, request, project, name)
+            let (scope, writer) = thread_write_scope(orch, request, project, home)
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
             let operations = ["sql", "grant", "revoke"]
@@ -762,11 +782,10 @@ pub(super) async fn dispatch(
             },
             ChangeMode::Append,
         ) => {
-            let name = home.name();
             refuse_target_query(item, "An append")
                 .map_err(|error| build_failure(index, item, error))?;
             let payload = row_payload(item).map_err(|error| build_failure(index, item, error))?;
-            let (scope, writer) = thread_write_scope(orch, request, project, name)
+            let (scope, writer) = thread_write_scope(orch, request, project, home)
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
             writer
@@ -883,7 +902,6 @@ pub(super) async fn dispatch(
             },
             mode @ (ChangeMode::Patch | ChangeMode::Delete),
         ) => {
-            let name = home.name();
             let mode_name = if mode == ChangeMode::Patch {
                 "patch"
             } else {
@@ -891,7 +909,7 @@ pub(super) async fn dispatch(
             };
             let params = target_query(item).map_err(|error| build_failure(index, item, error))?;
             let payload = row_payload(item).map_err(|error| build_failure(index, item, error))?;
-            let (scope, writer) = thread_write_scope(orch, request, project, name)
+            let (scope, writer) = thread_write_scope(orch, request, project, home)
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
             let collection = cairn_uri::build_db_table_uri(&scope.db_root(), table);
@@ -999,7 +1017,6 @@ pub(super) async fn dispatch(
             },
             mode @ (ChangeMode::Patch | ChangeMode::Delete),
         ) => {
-            let name = home.name();
             refuse_target_query(item, "A row URI")
                 .map_err(|error| build_failure(index, item, error))?;
             let mut payload =
@@ -1021,7 +1038,7 @@ pub(super) async fn dispatch(
             } else {
                 None
             };
-            let (scope, writer) = thread_write_scope(orch, request, project, name)
+            let (scope, writer) = thread_write_scope(orch, request, project, home)
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
             let root = scope.db_root();
@@ -1118,6 +1135,11 @@ pub(super) async fn dispatch(
                 )
             }
         }
+        (CairnResource::ThreadChildren { project, home }, ChangeMode::Append) => {
+            return create_child_thread(orch, request, index, item, dry_run, project, home)
+                .await
+                .map(Some);
+        }
         (CairnResource::ProjectThreads { project }, ChangeMode::Append) => {
             let payload = append_payload(index, item)?;
             let name = payload_non_empty_str(payload, "name", &[])
@@ -1152,6 +1174,7 @@ pub(super) async fn dispatch(
                         definition: None,
                         migrated_from_number: None,
                         model,
+                        parent_thread_id: None,
                     },
                 )
                 .await
@@ -1186,11 +1209,12 @@ pub(super) async fn dispatch(
             },
             mode,
         ) if path.is_empty() => {
-            let name = home.name();
+            let name = home.path();
+            let name = name.as_str();
             let (db, project_id) = project_id(orch, project)
                 .await
                 .map_err(|e| build_failure(index, item, e))?;
-            let thread = thread_by_name(&db, &project_id, name)
+            let thread = thread_by_home(&db, &project_id, home)
                 .await
                 .map_err(|e| build_failure(index, item, e))?;
             match mode {
@@ -1277,10 +1301,10 @@ pub(super) async fn dispatch(
                         let job_id = db
                             .read(|conn| {
                                 let project = project.to_string();
-                                let name = name.to_string();
+                                let home = home.clone();
                                 Box::pin(async move {
-                                    cairn_core::threads::session_job_id_by_name_conn(
-                                        conn, &project, &name,
+                                    cairn_core::threads::session_job_id_by_home_conn(
+                                        conn, &project, &home,
                                     )
                                     .await
                                 })
@@ -1370,8 +1394,12 @@ pub(super) async fn dispatch(
                         }
                     }
                     if let Some(new_name) = payload.get("name").and_then(|v| v.as_str()) {
-                        validate_thread_name(new_name)
-                            .map_err(|e| build_failure(index, item, e))?;
+                        if home.is_child() {
+                            cairn_uri::thread_name::validate_child_thread_name(new_name)
+                        } else {
+                            validate_thread_name(new_name)
+                        }
+                        .map_err(|e| build_failure(index, item, e))?;
                     }
                     let status = payload
                         .get("status")
@@ -1441,7 +1469,35 @@ pub(super) async fn dispatch(
                                 &outcome.thread,
                             ),
                         );
-                        format!("Patched thread cairn://p/{project}/{}", outcome.thread.name)
+                        for (before, after) in &outcome.closed_children {
+                            let _ = orch.services.emitter.emit(
+                                "db-change",
+                                cairn_core::internal::notify::thread_update_db_change(
+                                    before, after,
+                                ),
+                            );
+                        }
+                        let closed = if outcome.closed_children.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                "; closed its {} child thread(s) with it: {}",
+                                outcome.closed_children.len(),
+                                outcome
+                                    .closed_children
+                                    .iter()
+                                    .map(|(_, child)| child.name.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            )
+                        };
+                        format!(
+                            "Patched thread {}{closed}",
+                            cairn_uri::build_thread_uri(
+                                project,
+                                &cairn_core::threads::crud::home_of(&outcome.thread)
+                            )
+                        )
                     };
                     match placement_default {
                         Some(prepared) => {
@@ -1467,4 +1523,125 @@ pub(super) async fn dispatch(
         _ => return Ok(None),
     };
     Ok(Some(summary))
+}
+
+/// Create a child thread beneath the top-level thread at `home` (tenet 1510):
+/// an append of `{name, jurisdiction, definition?, model?}` to
+/// `cairn://p/P/{parent}/threads`. The child is a thread like any other
+/// (its own session, record, database and facilities, through the same
+/// creation path), with a charter its parent writes inside its own.
+///
+/// Only a write positively resolved to the parent creates one (its session,
+/// a task it spawned, or a service call it delegated); every other writer,
+/// including one acting for no thread, is refused, so the operator asks the
+/// parent. A child cannot have children, so a child home has no `threads` collection
+/// at all (the address refuses it).
+async fn create_child_thread(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    index: usize,
+    item: &ChangeItem,
+    dry_run: bool,
+    project: &str,
+    home: &cairn_uri::ThreadHome,
+) -> ResourceMutationResult<String> {
+    let payload = append_payload(index, item)?;
+    let Some(keys) = payload.as_object() else {
+        return Err(build_failure(
+            index,
+            item,
+            "the payload is an object: {name, jurisdiction, definition?, model?}",
+        ));
+    };
+    if let Some(key) = keys.keys().find(|key| {
+        !matches!(
+            key.as_str(),
+            "name" | "jurisdiction" | "definition" | "model"
+        )
+    }) {
+        return Err(build_failure(
+            index,
+            item,
+            format!("a child thread takes name, jurisdiction, definition and model, not {key}"),
+        ));
+    }
+    let name = payload_non_empty_str(payload, "name", &[])
+        .ok_or_else(|| build_failure(index, item, "payload.name is required"))?;
+    cairn_uri::thread_name::validate_child_thread_name(name)
+        .map_err(|e| build_failure(index, item, e))?;
+    let jurisdiction = payload_non_empty_str(payload, "jurisdiction", &[]).ok_or_else(|| {
+        build_failure(
+            index,
+            item,
+            "payload.jurisdiction is required: the child's charter, which works inside the parent's",
+        )
+    })?;
+    let definition = payload
+        .get("definition")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    if let Some(definition) = definition.as_deref() {
+        cairn_core::threads::resolve_thread_definition(Some(definition))
+            .map_err(|e| build_failure(index, item, e))?;
+    }
+    let model = payload
+        .get("model")
+        .map(thread_model_selection)
+        .transpose()
+        .map_err(|e| build_failure(index, item, e))?;
+    let (db, project_id) = project_id(orch, project)
+        .await
+        .map_err(|e| build_failure(index, item, e))?;
+    let parent = thread_by_home(&db, &project_id, home)
+        .await
+        .map_err(|e| build_failure(index, item, e))?;
+    // Only the parent thread itself (its session, a task it spawned, or a
+    // service call delegated by it) creates its children, and only on positive
+    // proof: a write that resolves to no acting thread is refused, because a
+    // resource write cannot prove it comes from the operator (see `grants.rs`)
+    // and an issue agent or a standing service run resolves to none either.
+    let parent_uri = cairn_uri::build_thread_uri(project, home);
+    match acting_thread(orch, request, project).await {
+        Some((acting, _)) if acting == parent.id => {}
+        acting => {
+            let acts_for = match acting {
+                Some((_, name)) => format!("this write acts for {name}"),
+                None => "this write acts for no thread".to_string(),
+            };
+            return Err(build_failure(
+                index,
+                item,
+                format!(
+                    "only {parent_uri} itself creates its child threads, from its own session or a task it spawned; {acts_for}. Message the parent to ask for one."
+                ),
+            ));
+        }
+    }
+    let child_home = cairn_uri::ThreadHome::nested(parent.name.clone(), name);
+    let child_uri = cairn_uri::build_thread_uri(project, &child_home);
+    if dry_run {
+        return Ok(format!("Would create child thread {child_uri}"));
+    }
+    let thread = cairn_core::threads::crud::create_with_admission(
+        orch,
+        &db,
+        CreateThread {
+            project_id,
+            name: Some(name.to_string()),
+            jurisdiction: Some(jurisdiction.to_string()),
+            definition,
+            migrated_from_number: None,
+            model,
+            parent_thread_id: Some(parent.id.clone()),
+        },
+    )
+    .await
+    .map_err(|e| build_failure(index, item, e.to_string()))?;
+    let _ = orch.services.emitter.emit(
+        "db-change",
+        cairn_core::internal::notify::thread_db_change(&thread, "insert"),
+    );
+    Ok(format!(
+        "Created child thread {child_uri}. It reports to {parent_uri}: its headlines and questions come here, not to the operator. Steer it by appending {{content}} to {child_uri}; close it by patching it with {{status:\"closed\"}}."
+    ))
 }

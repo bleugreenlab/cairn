@@ -77,9 +77,9 @@ impl PageAddress {
         build_node_uri(&self.project, self.number, self.exec_seq, &self.node_id)
     }
 
-    pub(crate) fn thread_name(&self) -> Option<&str> {
+    pub(crate) fn thread_home(&self) -> Option<cairn_uri::ThreadHome> {
         match NodeAddress::new(self.number, self.exec_seq, &self.node_id) {
-            NodeAddress::Thread { .. } => Some(&self.node_id),
+            NodeAddress::Thread { home } => Some(home),
             NodeAddress::Node { .. } => None,
         }
     }
@@ -143,9 +143,9 @@ async fn resolve_owner_conn(
     conn: &cairn_db::storage::TrackedConnection,
     address: &PageAddress,
 ) -> DbResult<Result<PageOwner, String>> {
-    match address.thread_name() {
+    match address.thread_home() {
         Some(thread) => {
-            match crate::threads::thread_id_for_coordinate_conn(conn, &address.project, thread)
+            match crate::threads::thread_id_for_coordinate_conn(conn, &address.project, &thread)
                 .await
             {
                 Ok(thread_id) => Ok(Ok(PageOwner::Thread { thread_id })),
@@ -362,7 +362,7 @@ fn not_the_owner(address: &PageAddress) -> String {
 /// adopted it, so it declares no writes and no badge (which counts rows of
 /// that database).
 fn refuse_draft_thread_db(address: &PageAddress, page: &Value) -> Result<(), String> {
-    if address.thread_name().is_some() {
+    if address.thread_home().is_some() {
         return Ok(());
     }
     if !super::data::write_scopes(page).is_empty() {
@@ -618,7 +618,7 @@ pub async fn write_page(
 
     // Thread pages have no producing node branch. A node draft is an artifact
     // version too, and uses the same logical-store provenance as other outputs.
-    let written_at_commit = if address.thread_name().is_none() {
+    let written_at_commit = if address.thread_home().is_none() {
         let (address_in, writer_in) = (address.clone(), writer.clone());
         let job_id = db
             .read(move |conn| {

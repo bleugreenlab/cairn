@@ -144,7 +144,7 @@ async fn resolve(
             project,
             home,
             service,
-        } => (project, Some(home.name()), service),
+        } => (project, Some(home), service),
         _ => return None,
     };
     let project_key = cairn_uri::canonical_project(project);
@@ -418,8 +418,8 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(|error| build_failure(index, item, error.to_string()))?;
             let thread = match &target.owner {
-                cairn_core::internal::project_services::ServiceOwner::Thread { name, .. } => {
-                    name.clone()
+                cairn_core::internal::project_services::ServiceOwner::Thread { home, .. } => {
+                    home.path()
                 }
                 _ => String::new(),
             };

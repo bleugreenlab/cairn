@@ -127,21 +127,28 @@ struct SenderThread {
     thread_id: String,
     project_id: String,
     project: String,
-    name: String,
+    home: cairn_uri::ThreadHome,
 }
 
 async fn sender_thread(orch: &Orchestrator, home: &str) -> Result<Option<SenderThread>, String> {
-    let Some(CairnResource::Thread { project, home, .. }) = parse_uri(home) else {
+    let Some((project, home, _)) = parse_uri(home)
+        .as_ref()
+        .and_then(cairn_uri::thread_home_path)
+    else {
         return Ok(None);
     };
-    let name = home.name().to_string();
     let project = cairn_uri::canonical_project(&project);
     let db = orch.db.for_project(&project).await;
+    let Some(thread_id) = cairn_core::threads::thread_id_by_home(&db, &project, &home)
+        .await
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
     let row = db
         .query_opt(
-            "SELECT t.id, t.project_id FROM threads t JOIN projects p ON p.id = t.project_id
-              WHERE LOWER(p.key) = ?1 AND t.name = ?2",
-            params![project.clone(), name.clone()],
+            "SELECT id, project_id FROM threads WHERE id = ?1",
+            params![thread_id],
             |row| Ok((row.text(0)?, row.text(1)?)),
         )
         .await
@@ -150,7 +157,7 @@ async fn sender_thread(orch: &Orchestrator, home: &str) -> Result<Option<SenderT
         thread_id,
         project_id,
         project,
-        name,
+        home,
     }))
 }
 
@@ -179,7 +186,8 @@ async fn headline_request(
             let refusal = || {
                 format!(
                     "payload.headline must be a row of your own headlines, cairn://p/{}/{}/db/headlines/ID; got '{uri}'",
-                    thread.project, thread.name
+                    thread.project,
+                    thread.home.path()
                 )
             };
             let Some(CairnResource::ThreadDbRow {
@@ -192,7 +200,7 @@ async fn headline_request(
                 return Err(refusal());
             };
             if cairn_uri::canonical_project(&project) != thread.project
-                || home != cairn_uri::ThreadHome::top(&thread.name)
+                || home != thread.home
                 || table != "headlines"
             {
                 return Err(refusal());
@@ -217,7 +225,7 @@ async fn headline_request(
             }
             Ok(HeadlineRequest::Existing(HeadlineLink {
                 uri: cairn_uri::build_db_row_uri(
-                    &format!("{}/db", cairn_uri::build_thread_uri(&thread.project, &cairn_uri::ThreadHome::top(&thread.name))),
+                    &format!("{}/db", cairn_uri::build_thread_uri(&thread.project, &thread.home)),
                     "headlines",
                     &row_id.to_string(),
                 ),
@@ -288,7 +296,7 @@ async fn write_headline(
         thread_id: thread.thread_id.clone(),
         project_id: thread.project_id.clone(),
         project: thread.project.clone(),
-        thread_name: thread.name.clone(),
+        home: thread.home.clone(),
         attribution: None,
     };
     let room = super::headlines::make_room(&orch.db.local, &scope, 1).await?;
@@ -386,6 +394,11 @@ async fn send(
             .map_err(|error| {
                 format!("Only a live agent node may send the operator a message: {error}")
             })?;
+    if let Some((child, parent)) = super::threads::child_reporting_line(orch, request).await {
+        return Err(format!(
+            "Refused: {child} is a child thread and reports to its parent, not the operator; send this to {parent} instead, as write({{changes:[{{target:\"{parent}\",mode:\"append\",payload:{{content:\"...\"}}}}]}})."
+        ));
+    }
     let content = bounded_text(payload, "content", true)?.expect("required");
     let default = bounded_text(payload, "default", false)?;
     let via_uri = payload

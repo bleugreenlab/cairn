@@ -225,9 +225,9 @@ impl ResourcePort for ResourcesHost {
         &self,
         orch: &Orchestrator,
         project: &str,
-        name: &str,
+        home: &cairn_uri::ThreadHome,
     ) -> Result<Option<Arc<LocalDb>>, String> {
-        crate::open_thread_store(orch, project, name).await
+        crate::open_thread_store(orch, project, home).await
     }
 
     async fn configured_conversations(&self, orch: &Orchestrator) -> Vec<ConversationRow> {

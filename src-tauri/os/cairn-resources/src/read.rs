@@ -650,12 +650,12 @@ async fn produce_db_sql_resource(
 pub(crate) async fn open_thread_store(
     orch: &Orchestrator,
     project: &str,
-    name: &str,
+    home: &cairn_uri::ThreadHome,
 ) -> Result<Option<std::sync::Arc<LocalDb>>, String> {
     let routed = orch.db.for_project(project).await;
-    let thread_id = super::threads::resolve_thread_id(&routed, project, name)
+    let thread_id = super::threads::resolve_thread_id(&routed, project, home)
         .await?
-        .ok_or_else(|| format!("Thread '{name}' not found in {project}"))?;
+        .ok_or_else(|| format!("Thread '{}' not found in {project}", home.path()))?;
     cairn_core::threads::db_store::open_existing(&thread_id)
         .await
         .map_err(|error| format!("Failed to open thread database: {error}"))
@@ -665,7 +665,7 @@ async fn produce_thread_db_resource(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     project: &str,
-    name: &str,
+    home: &cairn_uri::ThreadHome,
     params: &[QueryParam],
     affordance: Option<Affordance>,
 ) -> RenderedResource {
@@ -675,7 +675,7 @@ async fn produce_thread_db_resource(
             return sql_read_failure(refusal, json, affordance);
         }
     }
-    let db = match open_thread_store(orch, project, name).await {
+    let db = match open_thread_store(orch, project, home).await {
         Ok(Some(db)) => db,
         Ok(None) => {
             let message = if find_query_value(params, "sql").is_some() {
@@ -692,7 +692,7 @@ async fn produce_thread_db_resource(
         &db,
         params,
         affordance,
-        &format!("cairn://p/{project}/{name}/db"),
+        &format!("{}/db", cairn_uri::build_thread_uri(project, home)),
         true,
         read,
         ReadLimits::for_request(request),
@@ -702,7 +702,7 @@ async fn produce_thread_db_resource(
         && find_query_value(params, "sql").is_none()
         && find_query_value(params, "table").is_none()
     {
-        match thread_db_grant_overview(orch, &db, project, name).await {
+        match thread_db_grant_overview(orch, &db, project, home).await {
             Ok(grants) if json => {
                 if let Ok(mut document) =
                     serde_json::from_str::<serde_json::Value>(&rendered.content)
@@ -759,12 +759,12 @@ async fn thread_db_grant_overview(
     orch: &Orchestrator,
     store: &LocalDb,
     project: &str,
-    name: &str,
+    home: &cairn_uri::ThreadHome,
 ) -> Result<Vec<serde_json::Value>, String> {
     let routed = orch.db.for_project(project).await;
-    let thread_id = super::threads::resolve_thread_id(&routed, project, name)
+    let thread_id = super::threads::resolve_thread_id(&routed, project, home)
         .await?
-        .ok_or_else(|| format!("Thread '{name}' not found in {project}"))?;
+        .ok_or_else(|| format!("Thread '{}' not found in {project}", home.path()))?;
     let grants = cairn_core::threads::db_grants::live_on_thread(&routed, &thread_id)
         .await
         .map_err(|error| error.to_string())?;
@@ -823,10 +823,10 @@ async fn thread_db_grant_documents(
 async fn produce_thread_db_schema_resource(
     orch: &Orchestrator,
     project: &str,
-    name: &str,
+    home: &cairn_uri::ThreadHome,
     affordance: Option<Affordance>,
 ) -> RenderedResource {
-    let db = match open_thread_store(orch, project, name).await {
+    let db = match open_thread_store(orch, project, home).await {
         Ok(Some(db)) => db,
         Ok(None) => {
             return RenderedResource::failed(
@@ -863,8 +863,7 @@ async fn produce_db_rows_resource(
         CairnResource::ThreadDbTable { project, home, .. }
         | CairnResource::ThreadDbRow { project, home, .. } => {
             let root = format!("{}/db", cairn_uri::build_thread_uri(project, home));
-            let name = home.name();
-            let db = match open_thread_store(orch, project, name).await {
+            let db = match open_thread_store(orch, project, home).await {
                 Ok(Some(db)) => db,
                 Ok(None) => {
                     return RenderedResource::failed(
@@ -1881,19 +1880,12 @@ pub async fn produce_cairn_resource(
     }
 
     if let CairnResource::ThreadDb { project, home } = &resource {
-        return produce_thread_db_resource(
-            orch,
-            request,
-            project,
-            home.name(),
-            &split.params,
-            affordance,
-        )
-        .await;
+        return produce_thread_db_resource(orch, request, project, home, &split.params, affordance)
+            .await;
     }
 
     if let CairnResource::ThreadDbSchema { project, home } = &resource {
-        return produce_thread_db_schema_resource(orch, project, home.name(), affordance).await;
+        return produce_thread_db_schema_resource(orch, project, home, affordance).await;
     }
 
     match &resource {
@@ -2340,10 +2332,7 @@ async fn produce_record_page(
             project,
             home,
             service,
-        } => {
-            super::services::log_page(orch, project, Some(home.name()), service, params, limits)
-                .await
-        }
+        } => super::services::log_page(orch, project, Some(home), service, params, limits).await,
         CairnResource::ProjectEventFeedback { project } => {
             super::events::feedback_page(orch, project, params, limits).await
         }
@@ -2708,12 +2697,12 @@ async fn render_resource_body(
                 .into_body()
         }).await?,
         CairnResource::ThreadDb { project, home } => off_frame(|| async move {
-            produce_thread_db_resource(orch, request, &project, home.name(), &params, None)
+            produce_thread_db_resource(orch, request, &project, &home, &params, None)
                 .await
                 .into_body()
         }).await?,
         CairnResource::ThreadDbSchema { project, home } => off_frame(|| async move {
-            produce_thread_db_schema_resource(orch, &project, home.name(), None)
+            produce_thread_db_schema_resource(orch, &project, &home, None)
                 .await
                 .into_body()
         }).await?,
@@ -3181,7 +3170,7 @@ async fn render_resource_body(
             home,
             path,
         } => off_frame(|| async move {
-            let name = home.name().to_string();
+            let name = home.path();
             let selection = match super::thread_seed::ChildSelection::from_query(
                 find_query_value(&params, "children"),
             ) {
@@ -3194,30 +3183,37 @@ async fn render_resource_body(
                 {
                     Ok(observer) => {
                         super::threads::read_thread(
-                            db, &orch.db.all_dbs().await, &project, &name, &path, selection, &observer,
+                            db, &orch.db.all_dbs().await, &project, &home, &path, selection, &observer,
                         )
                         .await?
                     }
                     Err(error) => return Err(format!("Failed to read thread '{name}': {error}")),
                 };
             if path.is_empty() {
-                overview.push_str(
-                    &super::vcs::branch_summaries(
-                        orch,
-                        db,
-                        &project,
-                        super::vcs::BranchSummaryScope::Thread(name, selection),
-                    )
-                    .await,
-                );
+                if let Ok(Some(thread_id)) =
+                    super::threads::resolve_thread_id(db, &project, &home).await
+                {
+                    overview.push_str(
+                        &super::vcs::branch_summaries(
+                            orch,
+                            db,
+                            &project,
+                            super::vcs::BranchSummaryScope::Thread(thread_id, selection),
+                        )
+                        .await,
+                    );
+                }
             }
             Ok(overview)
+        }).await?,
+        CairnResource::ThreadChildren { project, home } => off_frame(|| async move {
+            super::threads::read_thread_children(db, &project, &home).await
         }).await?,
         CairnResource::ThreadQueue { project, home } => off_frame(|| async move {
             if let Some(error) = reject_query_params("thread queue", &params) {
                 Err(error)
             } else {
-                super::threads::read_thread_queue(orch, db, &project, home.name()).await
+                super::threads::read_thread_queue(orch, db, &project, &home).await
             }
         }).await?,
         CairnResource::ProjectCheckResults { project, revision } => off_frame(|| async move {
@@ -4371,14 +4367,14 @@ async fn render_resource_body(
             if let Some(error) = reject_query_params("thread services", &params) {
                 Err(error)
             } else {
-                super::services::read_thread_index(orch, &project, home.name()).await
+                super::services::read_thread_index(orch, &project, &home).await
             }
         }).await?,
         CairnResource::ThreadService {
             project,
             home,
             service,
-        } => off_frame(|| async move {super::services::read_thread_service(orch, &project, home.name(), &service, &params).await}).await?,
+        } => off_frame(|| async move {super::services::read_thread_service(orch, &project, &home, &service, &params).await}).await?,
         CairnResource::ThreadServiceStatus {
             project,
             home,
@@ -4387,7 +4383,7 @@ async fn render_resource_body(
             if let Some(error) = reject_query_params("service status", &params) {
                 Err(error)
             } else {
-                super::services::read_status(orch, &project, Some(home.name()), &service).await
+                super::services::read_status(orch, &project, Some(&home), &service).await
             }
         }).await?,
         CairnResource::ThreadServiceLog {
@@ -4398,7 +4394,7 @@ async fn render_resource_body(
             super::services::read_log(
                 orch,
                 &project,
-                Some(home.name()),
+                Some(&home),
                 &service,
                 &params,
                 ReadLimits::for_request(request),

@@ -137,7 +137,7 @@ pub trait ResourcePort: Send + Sync {
         &self,
         orch: &Orchestrator,
         project: &str,
-        name: &str,
+        home: &cairn_uri::ThreadHome,
     ) -> Result<Option<Arc<LocalDb>>, String>;
 
     // ── channels ───────────────────────────────────────────

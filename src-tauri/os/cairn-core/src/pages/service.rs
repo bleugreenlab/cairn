@@ -159,7 +159,7 @@ pub async fn page_service(
         DeclaredService::Project(id) => (ServiceOwner::Project, id.clone()),
         DeclaredService::Thread {
             project,
-            thread,
+            home: thread,
             service,
         } => {
             if *project != project_key {

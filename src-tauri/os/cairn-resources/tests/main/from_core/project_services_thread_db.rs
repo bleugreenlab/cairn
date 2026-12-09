@@ -62,6 +62,7 @@ async fn a_service_call_writes_the_database_of_the_thread_it_acts_for() {
         let thread = cairn_core::threads::crud::create(
             &db,
             cairn_core::models::CreateThread {
+                parent_thread_id: None,
                 project_id: "p".into(),
                 name: Some(name.into()),
                 jurisdiction: None,
@@ -207,7 +208,32 @@ async fn a_service_call_writes_the_database_of_the_thread_it_acts_for() {
             .is_err(),
             "{role:?}"
         );
+        // Nor does it create a child under a thread it does not act for.
+        let refused = change(
+            &orch,
+            &shut,
+            "cairn://p/cairn/prep/threads",
+            ChangeMode::Append,
+            json!({"name": "planted", "jurisdiction": "x"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            refused.contains("acts for no thread"),
+            "{role:?}: {refused}"
+        );
     }
+
+    // A service call the thread delegated acts for it, so it may.
+    change(
+        &orch,
+        &agent,
+        "cairn://p/cairn/prep/threads",
+        ChangeMode::Append,
+        json!({"name": "scout", "jurisdiction": "A narrow watch"}),
+    )
+    .await
+    .expect("a call delegated by the parent creates its child");
 }
 
 // An executor-attached orchestrator, as fleet::service_placement's tests build one. It

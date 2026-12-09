@@ -297,6 +297,7 @@ async fn ensure_general_thread(db: &LocalDb, project_id: &str) -> Result<String,
     let created = crate::threads::crud::create(
         db,
         crate::models::CreateThread {
+            parent_thread_id: None,
             project_id: project_id.to_string(),
             name: Some(GENERAL_THREAD_NAME.to_string()),
             jurisdiction: None,

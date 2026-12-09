@@ -1088,7 +1088,9 @@ struct SessionDbContext {
     /// Active project threads, for the Project Threads section. Empty when
     /// the run's job was delegated by another job (`cairn:~/tasks`): its
     /// parent owns cross-thread routing, so it is not handed the thread list.
-    available_threads: Vec<(String, Option<String>)>,
+    /// `(home, jurisdiction)` in prompt order: each top-level thread, then its
+    /// child threads.
+    available_threads: Vec<(cairn_uri::ThreadHome, Option<String>)>,
 }
 
 fn session_db_context(orch: &Orchestrator, run_id: &str) -> Result<SessionDbContext, String> {
@@ -1179,13 +1181,23 @@ fn session_db_context(orch: &Orchestrator, run_id: &str) -> Result<SessionDbCont
                             // an agent may address, so it carries active threads
                             // only. A closed thread leaves the block on the next
                             // session built and returns to it on reopen.
-                            "SELECT name, jurisdiction FROM threads
-                             WHERE project_id = ?1 AND status = 'active' ORDER BY name",
+                            // A child thread rides under its parent (tenet 1510).
+                            "SELECT t.name, t.jurisdiction, parent.name FROM threads t
+                               LEFT JOIN threads parent ON parent.id = t.parent_thread_id
+                              WHERE t.project_id = ?1 AND t.status = 'active'
+                                AND (parent.id IS NULL OR parent.status = 'active')
+                              ORDER BY COALESCE(parent.name, t.name), parent.name IS NOT NULL, t.name",
                             (project_id,),
                         )
                         .await?;
                     while let Some(thread_row) = thread_rows.next().await? {
-                        available_threads.push((thread_row.text(0)?, thread_row.opt_text(1)?));
+                        available_threads.push((
+                            cairn_db::lineage::thread_home(
+                                thread_row.text(0)?,
+                                thread_row.opt_text(2)?,
+                            ),
+                            thread_row.opt_text(1)?,
+                        ));
                     }
                 }
 
@@ -3022,15 +3034,39 @@ pub fn start_agent_session(
                 content.push_str(&format!(
                     "Read the full collection at cairn://p/{project_key}/threads. Threads in this project:\n\n"
                 ));
-                for (name, jurisdiction) in &available_threads_for_prompt {
+                let mut children = false;
+                for (home, jurisdiction) in &available_threads_for_prompt {
+                    // A child thread is an indented line under its parent, its
+                    // charter cut to one line: route to the parent unless the
+                    // child's charter names the thing exactly.
+                    let (indent, charter) = if home.is_child() {
+                        children = true;
+                        (
+                            "  ",
+                            jurisdiction.as_deref().map(|value| {
+                                let flat = value.split_whitespace().collect::<Vec<_>>().join(" ");
+                                if flat.chars().count() > 160 {
+                                    format!("{}…", flat.chars().take(159).collect::<String>())
+                                } else {
+                                    flat
+                                }
+                            }),
+                        )
+                    } else {
+                        ("", jurisdiction.clone())
+                    };
                     content.push_str(&format!(
-                        "- cairn://p/{project_key}/{}{}\n",
-                        name,
-                        jurisdiction
-                            .as_ref()
+                        "{indent}- {}{}\n",
+                        cairn_uri::build_thread_uri(project_key, home),
+                        charter
                             .map(|value| format!(" — {value}"))
                             .unwrap_or_default()
                     ));
+                }
+                if children {
+                    content.push_str(
+                        "\nAn indented thread is a child of the thread above it and reports to it. Route to the parent unless the child's charter names the thing exactly.\n",
+                    );
                 }
             }
 
@@ -5080,7 +5116,7 @@ mod tests {
             context
                 .available_threads
                 .iter()
-                .map(|(name, _)| name.clone())
+                .map(|(home, _)| home.path())
                 .collect::<Vec<_>>()
         };
         let context = session_db_context(&orch, "run-threads").unwrap();

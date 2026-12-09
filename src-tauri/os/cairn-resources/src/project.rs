@@ -608,7 +608,7 @@ fn attachment_scope_label(project_key: &str, scope: &AttachmentScopeRef) -> Stri
     let project = cairn_uri::canonical_project(project_key);
     match scope {
         AttachmentScopeRef::Issue(number) => format!("{project}/{number}"),
-        AttachmentScopeRef::Thread(home) => format!("{project}/{}", home.name()),
+        AttachmentScopeRef::Thread(home) => format!("{project}/{}", home.path()),
         AttachmentScopeRef::Project => project,
     }
 }
@@ -862,7 +862,9 @@ pub(super) async fn read_project(orch: &Orchestrator, project_key: &str) -> Resu
             let mut threads: Vec<String> = Vec::new();
             if let Ok(mut rows) = conn
                 .query(
-                    "SELECT name FROM threads WHERE project_id = ?1 AND status = 'active' ORDER BY name",
+                    // Top-level threads: a child thread is listed under its
+                    // parent at the threads collection.
+                    "SELECT name FROM threads WHERE project_id = ?1 AND status = 'active' AND parent_thread_id IS NULL ORDER BY name",
                     (project_id.as_str(),),
                 )
                 .await

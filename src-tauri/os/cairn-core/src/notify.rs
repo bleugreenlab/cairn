@@ -112,6 +112,8 @@ mod tests {
             updated_at: 2000,
             last_child_activity_at: None,
             active_child_count: 0,
+            parent_thread_id: None,
+            parent_name: None,
         }
     }
 

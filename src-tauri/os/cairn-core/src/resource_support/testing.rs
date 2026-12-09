@@ -148,7 +148,7 @@ impl ResourcePort for Tripwire {
         &self,
         _: &Orchestrator,
         _: &str,
-        _: &str,
+        _: &cairn_uri::ThreadHome,
     ) -> Result<Option<Arc<LocalDb>>, String> {
         tripped("open_thread_store")
     }

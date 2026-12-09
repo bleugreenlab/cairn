@@ -112,7 +112,7 @@ pub async fn thread_principal_conn(
 ) -> DbResult<Option<(String, PrincipalRef)>> {
     let mut rows = conn
         .query(
-            "SELECT t.project_id, p.key, t.name FROM threads t
+            "SELECT t.project_id, p.key, t.name, (SELECT tp.name FROM threads tp WHERE tp.id = t.parent_thread_id) FROM threads t
              JOIN projects p ON p.id = t.project_id WHERE t.id = ?1",
             params![thread_id],
         )
@@ -123,7 +123,7 @@ pub async fn thread_principal_conn(
     let principal = PrincipalRef::Agent {
         node: cairn_uri::build_thread_uri(
             &row.text(1)?,
-            &cairn_uri::ThreadHome::top(&row.text(2)?),
+            &crate::lineage::thread_home(row.text(2)?, row.opt_text(3)?),
         ),
         run_id: None,
     };

@@ -245,7 +245,7 @@ async fn a_services_push_follows_its_owner_by_id_not_by_name() {
             project_key: "p".into(),
             owner: ServiceOwner::Thread {
                 id: "t-exec".into(),
-                name: "execution".into(),
+                home: cairn_uri::ThreadHome::top("execution"),
             },
             service: "puller".into(),
             generation: 1,

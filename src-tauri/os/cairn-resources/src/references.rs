@@ -107,11 +107,10 @@ pub async fn resolve_reference(orch: &Orchestrator, uri: &str) -> Option<Referen
         CairnResource::Issue { project, number } => {
             issue_preview(orch, &cite, &project, number).await
         }
-        CairnResource::Thread {
-            project,
-            home,
-            path,
-        } if path.is_empty() => thread_preview(orch, &cite, &project, home.name()).await,
+        ref thread @ CairnResource::Thread { .. } => {
+            let (project, home) = cairn_uri::thread_root(thread)?;
+            thread_preview(orch, &cite, &project, &home).await
+        }
         CairnResource::Node {
             project,
             number,
@@ -406,19 +405,23 @@ async fn thread_preview(
     orch: &Orchestrator,
     cite: &Cite,
     project: &str,
-    name: &str,
+    home: &cairn_uri::ThreadHome,
 ) -> Option<ReferenceEntry> {
     let db = orch.db.for_project(project).await;
     let key = canonical_project(project);
-    let thread = name.to_string();
+    let thread = home.clone();
     let (status, jurisdiction, updated_at) = read_resource(&db, move |conn| {
+        let thread = thread.clone();
+        let key = key.clone();
         Box::pin(async move {
+            let id = cairn_db::lineage::thread_id_for_home_conn(conn, &key, &thread)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or("no such thread")?;
             let mut rows = conn
                 .query(
-                    "SELECT t.status, t.jurisdiction, t.updated_at
-                     FROM threads t JOIN projects p ON p.id = t.project_id
-                     WHERE p.key = ?1 AND t.name = ?2 LIMIT 1",
-                    params![key.as_str(), thread.as_str()],
+                    "SELECT t.status, t.jurisdiction, t.updated_at FROM threads t WHERE t.id = ?1",
+                    params![id.as_str()],
                 )
                 .await
                 .map_err(|e| e.to_string())?;

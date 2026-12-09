@@ -200,8 +200,12 @@ pub(crate) async fn compose_thread_seed_with_policy(
     let camps = camp_lines(db, thread_id.as_deref(), &coordinates.project_key).await;
     // The thread's own store is a second database, opened and counted after
     // every main read has released.
+    let place = match thread_id.as_deref() {
+        Some(id) => crate::child_threads::section(db, id).await,
+        None => String::new(),
+    };
     let store = format!(
-        "{camps}{}{}",
+        "{place}{camps}{}{}",
         thread_store_census(thread_id, now).await,
         open_questions_census(db, job_id, &coordinates.base_uri, now).await
     );
@@ -2735,6 +2739,8 @@ struct NodeCoordinates {
     /// The owning thread, when this job is one. Threads have no issue number,
     /// so this is what the seed header names instead of an issue coordinate.
     thread_name: Option<String>,
+    /// The thread's home, when the node is a thread's session or task.
+    thread_home: Option<cairn_uri::ThreadHome>,
     number: i32,
     exec_seq: i32,
     label: String,
@@ -2771,7 +2777,8 @@ async fn node_coordinates(
     let mut rows = conn
         .query(
             "SELECT p.key, i.number, COALESCE(e.seq, 1),
-                    COALESCE(j.node_name, j.uri_segment), j.status, t.name
+                    COALESCE(j.node_name, j.uri_segment), j.status, t.name,
+                    (SELECT tp.name FROM threads tp WHERE tp.id = t.parent_thread_id)
              FROM jobs j
              LEFT JOIN issues i ON i.id = j.issue_id
              LEFT JOIN jobs parent ON j.parent_job_id = parent.id
@@ -2784,10 +2791,15 @@ async fn node_coordinates(
         .await
         .ok()?;
     let row = rows.next().await.ok()??;
+    let thread_home = match row.opt_text(5).ok()? {
+        Some(name) => Some(cairn_db::lineage::thread_home(name, row.opt_text(6).ok()?)),
+        None => None,
+    };
     Some(NodeCoordinates {
         base_uri,
         project_key: row.text(0).ok()?,
-        thread_name: row.opt_text(5).ok()?,
+        thread_name: thread_home.as_ref().map(|home| home.path()),
+        thread_home,
         number: row.opt_i64(1).ok()?.unwrap_or_default() as i32,
         exec_seq: row.opt_i64(2).ok()?.unwrap_or_default() as i32,
         label: row
@@ -4023,13 +4035,10 @@ fn render_working_documents(
     out.push_str(WORKING_DOCUMENTS_NOTICE);
     out.push_str("\n\n");
     if let Some(coordinates) = coordinates {
-        match coordinates.thread_name.as_deref() {
-            Some(name) => out.push_str(&format!(
+        match coordinates.thread_home.as_ref() {
+            Some(home) => out.push_str(&format!(
                 "- Thread: `{}`\n",
-                cairn_uri::build_thread_uri(
-                    &coordinates.project_key,
-                    &cairn_uri::ThreadHome::top(name)
-                )
+                cairn_uri::build_thread_uri(&coordinates.project_key, home)
             )),
             None if coordinates.number > 0 => out.push_str(&format!(
                 "- Issue: `{}`\n",

@@ -305,7 +305,10 @@ const ROWS_ONLY: &str = "a page reads only database rows: its thread's tables (c
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PageStore {
     /// A thread's database in the page's own project.
-    Thread { project: String, name: String },
+    Thread {
+        project: String,
+        home: cairn_uri::ThreadHome,
+    },
     /// The application database, read-only.
     App,
 }
@@ -364,7 +367,7 @@ fn gate_target(
     target: &str,
 ) -> Result<PageTarget, String> {
     let resolved = if crate::resource_support::home::is_home_relative_target(target) {
-        if address.thread_name().is_none() && target.starts_with("cairn:~/db") {
+        if address.thread_home().is_none() && target.starts_with("cairn:~/db") {
             return Err(
                 "a draft page has no thread database; its thread adopts it first, and then cairn:~/db is that thread's"
                     .to_string(),
@@ -391,7 +394,7 @@ fn gate_target(
         if canonical_project(&project) == owner_project {
             Ok(PageStore::Thread {
                 project: owner_project.to_string(),
-                name: home.name().to_string(),
+                home: home.clone(),
             })
         } else {
             Err(format!(
@@ -486,10 +489,10 @@ pub(crate) async fn target_scope(
         PageReadShape::Rows { table } | PageReadShape::Row { table } => Some(vec![table.clone()]),
         PageReadShape::Sql { sql } => match &target.store {
             PageStore::App => Some(statement_tables(&orch.db.local, sql).await?),
-            PageStore::Thread { project, name } => {
+            PageStore::Thread { project, home } => {
                 match orch
                     .resources()
-                    .open_thread_store(orch, project, name)
+                    .open_thread_store(orch, project, home)
                     .await
                     .map_err(PageCallError::Failed)?
                 {
@@ -500,8 +503,8 @@ pub(crate) async fn target_scope(
         },
     };
     Ok(match &target.store {
-        PageStore::Thread { name, .. } => {
-            json!({ "store": "thread", "thread": name, "tables": tables })
+        PageStore::Thread { home, .. } => {
+            json!({ "store": "thread", "thread": home.path(), "tables": tables })
         }
         PageStore::App => {
             if let Some(refusal) = tables

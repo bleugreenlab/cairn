@@ -205,6 +205,7 @@ resource_samples! {
     // The thread itself is the parser's; everything beneath it is the thread
     // resolver's, and `Thread { path }` is the handoff both agree on.
     Thread { project: project(), home: thread(), path: Vec::new() } => Parser,
+    ThreadChildren { project: project(), home: thread() } => ThreadResolver,
     ThreadQueue { project: project(), home: thread() } => ThreadResolver,
     ThreadDb { project: project(), home: thread() } => ThreadResolver,
     ThreadDbSchema { project: project(), home: thread() } => ThreadResolver,

@@ -933,11 +933,17 @@ struct HeldRoute {
 /// node or artifact beneath it).
 fn route_subject(fact: &RouteFact) -> Option<BindingTarget> {
     let uri = fact.fields.get("detailUri")?.as_str()?;
-    match parse_uri(uri)? {
-        CairnResource::Thread { project, home, .. } => Some(BindingTarget::Thread {
+    let parsed = parse_uri(uri)?;
+    if let Some((project, home, _)) = cairn_uri::thread_home_path(&parsed) {
+        // A child thread's attention has no structural conversation of its
+        // own: it reports to its parent, not to an operator channel.
+        return Some(BindingTarget::Thread {
             project,
-            name: home.name().to_string(),
-        }),
+            name: home.top_level()?.to_string(),
+        });
+    }
+    match parsed {
+        CairnResource::Thread { .. } => None,
         resource => Some(BindingTarget::Issue {
             project: resource.project()?.to_string(),
             number: resource.issue_number()?,
@@ -3687,12 +3693,16 @@ impl ChannelRouter {
                 home,
                 path,
             }) if path.is_empty() => {
-                let name = home.name().to_string();
+                // Only a top-level thread has a Discord surface.
+                let Some(name) = home.top_level().map(str::to_string) else {
+                    return Ok(false);
+                };
                 let guild_id = self.discord_guild()?;
                 let active = db
                     .query_opt_i64(
                         "SELECT 1 FROM threads t JOIN projects p ON p.id = t.project_id
-                         WHERE upper(p.key) = upper(?1) AND t.name = ?2 AND t.status = 'active'",
+                         WHERE upper(p.key) = upper(?1) AND t.name = ?2 AND t.status = 'active'
+                           AND t.parent_thread_id IS NULL",
                         (project.clone(), name),
                     )
                     .await

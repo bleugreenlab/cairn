@@ -113,6 +113,41 @@ pub(crate) const THREAD_DB_SCHEMA_CONTRACT: ResourceContract = ResourceContract 
     mutations: NO_MUTATIONS,
 };
 
+pub(crate) const THREAD_CHILDREN_CONTRACT: ResourceContract = ResourceContract {
+    kind: ResourceKind::ThreadChildren,
+    uri_template: "cairn://p/{project}/{thread}/threads",
+    name: "Child threads",
+    description: "A top-level thread's child threads (tenet 1510), one level deep. Each is a thread in every respect (its own session, record, database, pages, services and wakes) addressed beneath its parent at cairn://p/{project}/{thread}/{child}, working inside the parent's charter and reporting to it: its headlines and questions reach the parent, not the operator. Read it for each open child's charter, open questions, open issues and live headlines. Append to create one: only the parent thread itself may, from its session or a task it spawned; any other writer, including one acting for no thread, is refused, so the operator asks the parent. A child has no child threads, so a child's own address has no `threads` collection. Close a child by patching it with {status:\"closed\"}; closing the parent closes its children, and reopening the parent leaves them closed.",
+    read_projections: NO_PROJECTIONS,
+    related: NO_RELATED,
+    cross_actions: NO_CROSS_ACTIONS,
+    mutations: &[MutationSpec {
+        mode: ChangeMode::Append,
+        required: &[
+            KeySpec::new(
+                "name",
+                KeyType::Str,
+                "the child's name, unique among this thread's children: a thread name that is not one of a thread's sub-addresses (chat, db, wakes, tasks, ...)",
+            ),
+            KeySpec::new(
+                "jurisdiction",
+                KeyType::Str,
+                "the child's charter, which works inside this thread's own",
+            ),
+        ],
+        optional: &[
+            KeySpec::new("definition", KeyType::Str, "the agent definition the child's session runs; default: the Thread agent"),
+            KeySpec::new(
+                "model",
+                KeyType::Any,
+                "the model the child starts on: {backend, model}, or a bare name whose provider the name itself implies; default: the Thread agent's selection",
+            ),
+        ],
+        label: "create child thread",
+        example: "write({changes:[{target:\"cairn:~/threads\",mode:\"append\",payload:{name:\"latency\",jurisdiction:\"Track and reduce p95 turn latency; report decisions to the parent\"}}]})",
+    }],
+};
+
 pub(crate) const THREAD_QUEUE_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ThreadQueue,
     uri_template: "cairn://p/{project}/{thread}/queue",

@@ -538,7 +538,7 @@ pub fn chartered_options(
                 description: Some(charter.to_string()),
                 address: Some(cairn_uri::build_thread_uri(
                     project_key,
-                    &cairn_uri::ThreadHome::top(&thread.name),
+                    &crate::threads::crud::home_of(thread),
                 )),
                 revision: Some(revision(charter)),
             })
@@ -1123,6 +1123,8 @@ mod tests {
             updated_at: 1,
             last_child_activity_at: None,
             active_child_count: 0,
+            parent_thread_id: None,
+            parent_name: None,
         };
         use crate::models::ThreadStatus::{Active, Closed};
         let options = chartered_options(

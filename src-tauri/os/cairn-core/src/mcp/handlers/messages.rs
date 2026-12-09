@@ -708,11 +708,10 @@ impl DirectAddress {
                 node_id,
                 Some(task_name),
             )),
-            CairnResource::Thread {
-                project,
-                home,
-                path,
-            } if path.is_empty() => Some(Self::new(project, 0, 0, home.name(), None)),
+            resource @ CairnResource::Thread { .. } => {
+                let (project, home) = cairn_uri::thread_root(resource)?;
+                Some(Self::new(&project, 0, 0, &home.session_coordinate(), None))
+            }
             _ => None,
         }
     }
@@ -732,8 +731,17 @@ impl DirectAddress {
     /// The short name a single-recipient reply uses: `node` or `node/task`.
     fn short_label(&self) -> String {
         match &self.task {
-            Some(task) => format!("{}/{}", self.node, task),
-            None => self.node.clone(),
+            Some(task) => format!("{}/{}", self.node_label(), task),
+            None => self.node_label(),
+        }
+    }
+
+    /// The node as a reader names it: a thread session's coordinate is its
+    /// home's path, never the coordinate itself.
+    fn node_label(&self) -> String {
+        match cairn_uri::NodeAddress::new(self.number, self.exec_seq, &self.node) {
+            cairn_uri::NodeAddress::Thread { home } => home.path(),
+            cairn_uri::NodeAddress::Node { .. } => self.node.clone(),
         }
     }
 
@@ -743,19 +751,18 @@ impl DirectAddress {
     fn addressed(&self) -> (String, String) {
         let project = self.project.as_str();
         let node = self.node.as_str();
-        if self.is_thread() {
+        if let cairn_uri::NodeAddress::Thread { home } =
+            cairn_uri::NodeAddress::new(self.number, self.exec_seq, node)
+        {
+            let name = home.path();
             match self.task.as_deref() {
                 Some(task) => (
-                    cairn_uri::build_thread_task_uri(
-                        project,
-                        &cairn_uri::ThreadHome::top(node),
-                        task,
-                    ),
-                    format!("no task '{task}' under thread '{node}'"),
+                    cairn_uri::build_thread_task_uri(project, &home, task),
+                    format!("no task '{task}' under thread '{name}'"),
                 ),
                 None => (
-                    format!("cairn://p/{project}/{node}"),
-                    format!("no thread session for '{node}'"),
+                    cairn_uri::build_thread_uri(project, &home),
+                    format!("no thread session for '{name}'"),
                 ),
             }
         } else {

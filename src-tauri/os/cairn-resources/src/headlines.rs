@@ -60,13 +60,19 @@ pub(crate) fn thread_name(project: &str, value: &str) -> Result<String, String> 
     if !value.starts_with("cairn:") {
         return Ok(value.to_string());
     }
-    match cairn_uri::parse_uri(value) {
-        Some(cairn_uri::CairnResource::Thread {
-            project: owner,
-            home,
-            path,
-        }) if path.is_empty() && owner == cairn_uri::canonical_project(project) => {
-            Ok(home.name().to_string())
+    // The merged headlines are the operator's, so they name top-level
+    // threads: a child's headlines report to its parent (tenet 1510).
+    match cairn_uri::parse_uri(value)
+        .as_ref()
+        .and_then(cairn_uri::thread_root)
+    {
+        Some((owner, home)) if owner == cairn_uri::canonical_project(project) => {
+            match home.top_level() {
+                Some(name) => Ok(name.to_string()),
+                None => Err(format!(
+                    "{value} is a child thread; its headlines report to its parent, not to the project's headlines"
+                )),
+            }
         }
         _ => Err(format!(
             "thread must be a thread name or a thread URI of this project, like {}",

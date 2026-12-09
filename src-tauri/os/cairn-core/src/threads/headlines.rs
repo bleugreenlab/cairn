@@ -296,7 +296,13 @@ async fn merged_from(
 ) -> Result<MergedHeadlines, String> {
     let threads: Vec<(String, String)> = db
         .query_all(
-            "SELECT id, name FROM threads WHERE project_id = ?1 AND status = 'active' ORDER BY name",
+            // Top-level threads only: these are the operator's headlines, and a
+            // child thread's headlines report to its parent (tenet 1510). Every
+            // operator surface (the merged list and the by-reference
+            // decoration) reads through here.
+            "SELECT id, name FROM threads
+              WHERE project_id = ?1 AND status = 'active' AND parent_thread_id IS NULL
+              ORDER BY name",
             params![project_id.to_string()],
             |row| Ok((row.text(0)?, row.text(1)?)),
         )

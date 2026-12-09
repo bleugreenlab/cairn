@@ -93,6 +93,50 @@ fn thread_golden() -> serde_json::Value {
     serde_json::from_str(THREAD_GOLDEN).expect("the golden fixture is JSON")
 }
 
+/// A resource or surface JSON in the wire shape it had before a home carried
+/// a child: a top-level home `{"name": n, "child": null}` was the string `n`,
+/// under the key `name` (`thread` on a thread queue). Applied to output, it
+/// holds every top-level address to the bytes the golden fixture recorded,
+/// with the one deliberate wire change factored out.
+fn as_pre_child_wire(json: Option<String>) -> serde_json::Value {
+    fn fold(value: serde_json::Value) -> serde_json::Value {
+        match value {
+            serde_json::Value::Object(map) => {
+                if map.len() == 2 && map.get("child") == Some(&serde_json::Value::Null) {
+                    if let Some(name @ serde_json::Value::String(_)) = map.get("name") {
+                        return name.clone();
+                    }
+                }
+                let queue = map.get("kind").and_then(|kind| kind.as_str()) == Some("thread-queue");
+                map.into_iter()
+                    .map(|(key, value)| {
+                        let key = match key.as_str() {
+                            "home" if queue => "thread".to_string(),
+                            "home" => "name".to_string(),
+                            _ => key,
+                        };
+                        (key, fold(value))
+                    })
+                    .collect()
+            }
+            serde_json::Value::Array(items) => items.into_iter().map(fold).collect(),
+            other => other,
+        }
+    }
+    json.map_or(serde_json::Value::Null, |json| {
+        fold(serde_json::from_str(&json).unwrap())
+    })
+}
+
+const CHILD_GRAMMAR_CHANGED: &[&str] = &[
+    "cairn://p/cairn/design-review/plan",
+    "cairn://p/cairn/design-review/child-x",
+    "cairn://p/cairn/design-review/child-x/chat",
+    "cairn://p/cairn/design-review/child-x/task/probe",
+    "cairn://p/cairn/design-review/unknown/deeper/path",
+    "cairn://p/cairn/design-review/plan/extra",
+];
+
 fn observe(uri: &str) -> serde_json::Value {
     let refusal = match parse_uri(uri).map(delegate_thread_descendant) {
         Some(Err(refusal)) => Some(refusal),
@@ -102,10 +146,10 @@ fn observe(uri: &str) -> serde_json::Value {
         "uri": uri,
         "parses": parse_uri(uri).is_some(),
         "refusal": refusal,
-        "parse": parse(uri),
+        "parse": as_pre_child_wire(parse(uri)),
         "label": label_with(uri, None).unwrap(),
         "namedLabel": label_with(uri, Some(NAMED)).unwrap(),
-        "surface": surface(uri),
+        "surface": as_pre_child_wire(surface(uri)),
         "canonical": canonical(uri),
     })
 }
@@ -122,10 +166,28 @@ fn golden_uris() -> Vec<String> {
 #[test]
 fn thread_addresses_read_exactly_as_they_did_before_the_typed_home() {
     let golden = thread_golden();
+    let mut changed = Vec::new();
     for expected in golden["entries"].as_array().expect("entries") {
         let uri = expected["uri"].as_str().expect("uri");
-        assert_eq!(&observe(uri), expected, "{uri}");
+        // The fixture holds the JSON exports as strings; compare them as
+        // values, which the wire fold above re-serializes.
+        let mut expected = expected.clone();
+        for key in ["parse", "surface"] {
+            expected[key] = expected[key]
+                .as_str()
+                .map_or(serde_json::Value::Null, |json| {
+                    serde_json::from_str(json).unwrap()
+                });
+        }
+        if observe(uri) != expected {
+            changed.push(uri.to_string());
+        }
     }
+    // The child-thread grammar (tenet 1510) changed these on purpose: a bare
+    // segment under a thread is a child, not a session artifact, and beneath
+    // a child an unknown segment is refused. `child_addresses_never_show_the_session_coordinate`
+    // pins what they mean now.
+    assert_eq!(changed, CHILD_GRAMMAR_CHANGED);
     for expected in golden["relative"].as_array().expect("relative") {
         let base = expected["base"].as_str().expect("base");
         let input = expected["input"].as_str().expect("input");
@@ -220,15 +282,20 @@ fn homes_in(resource: &CairnResource) -> Vec<cairn_uri::ThreadHome> {
     homes
 }
 
-/// No address produces a child home yet: child threads arrive with their own
-/// grammar, and until then every home is a top-level thread's.
+/// A top-level address never produces a child home: only an address that
+/// names a child does.
 #[test]
-fn every_produced_thread_home_is_top_level() {
+fn every_top_level_address_produces_a_top_level_home() {
     let mut resources: Vec<CairnResource> = every_resource_variant()
         .into_iter()
         .map(|sample| sample.resource)
         .collect();
-    resources.extend(golden_uris().iter().filter_map(|uri| resolve(uri)));
+    resources.extend(
+        golden_uris()
+            .iter()
+            .filter(|uri| !CHILD_GRAMMAR_CHANGED.contains(&uri.as_str()))
+            .filter_map(|uri| resolve(uri)),
+    );
     let homes: Vec<_> = resources.iter().flat_map(homes_in).collect();
     assert!(
         homes.len() > 100,
@@ -237,6 +304,88 @@ fn every_produced_thread_home_is_top_level() {
     );
     for home in homes {
         assert_eq!(home.child(), None, "{home:?}");
-        assert_eq!(home, cairn_uri::ThreadHome::top(home.name()));
     }
+}
+
+/// What every export answers for a child thread's addresses: the child's home,
+/// its own label and route, and never the `(0, 0)` session coordinate, which
+/// only `ThreadHome` reads and writes (uri-parity's ruling on cairn/8650).
+#[test]
+fn child_addresses_never_show_the_session_coordinate() {
+    let child = cairn_uri::ThreadHome::nested("design-review", "child-x");
+    let mut uris: Vec<String> = golden_uris()
+        .iter()
+        .filter_map(|uri| uri.strip_prefix("cairn://p/cairn/design-review/"))
+        .filter(|rest| !rest.starts_with("threads"))
+        .map(|rest| format!("cairn://p/cairn/design-review/child-x/{rest}"))
+        .collect();
+    uris.push("cairn://p/cairn/design-review/child-x".into());
+    let mut resolved = 0;
+    for uri in &uris {
+        for output in [
+            parse(uri),
+            label_with(uri, None).unwrap(),
+            label_with(uri, Some(NAMED)).unwrap(),
+            surface(uri),
+            canonical(uri),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            // The coordinate rides in `node_id`; no other output may hold it.
+            let without_node_id = output.replace("\"node_id\":\"design-review:child-x\"", "");
+            assert!(
+                !without_node_id.contains("design-review:child-x"),
+                "{uri}: {output}"
+            );
+        }
+        if let Some(resource) = resolve(uri) {
+            resolved += 1;
+            assert!(
+                homes_in(&resource).iter().all(|home| *home == child),
+                "{uri} resolves to a home other than the child's"
+            );
+        }
+    }
+    assert!(resolved > 60, "only {resolved} child addresses resolved");
+    for (uri, kind) in [
+        ("cairn://p/cairn/design-review/plan", "thread"),
+        ("cairn://p/cairn/design-review/child-x/chat", "node-chat"),
+        ("cairn://p/cairn/design-review/child-x/task/probe", "task"),
+    ] {
+        let json: serde_json::Value = serde_json::from_str(&parse(uri).unwrap()).unwrap();
+        assert_eq!(json["kind"], kind, "{uri}");
+    }
+    for uri in [
+        "cairn://p/cairn/design-review/unknown/deeper/path",
+        "cairn://p/cairn/design-review/plan/extra",
+    ] {
+        assert_eq!(parse(uri), None, "{uri}");
+    }
+    // A child thread opens as the read of its home until the app has a child
+    // thread view; the frontend never sees a child on a thread surface.
+    let surface: serde_json::Value =
+        serde_json::from_str(&surface("cairn://p/cairn/design-review/child-x/chat").unwrap())
+            .unwrap();
+    assert_eq!(
+        surface,
+        serde_json::json!({"surface": "read", "uri": "cairn://p/cairn/design-review/child-x"})
+    );
+    for uri in [
+        "cairn://p/cairn/design-review/child-x",
+        "cairn://p/cairn/design-review/child-x/chat/turn/3",
+        "cairn://p/cairn/design-review/child-x/task/probe/terminal/dev",
+        "cairn://p/cairn/design-review/child-x/db/journal",
+    ] {
+        assert_eq!(
+            thread_home(uri).as_deref(),
+            Some(r#"{"name":"design-review","child":"child-x"}"#),
+            "{uri}"
+        );
+    }
+    assert_eq!(
+        thread_home("cairn://p/cairn/design-review/chat").as_deref(),
+        Some(r#"{"name":"design-review","child":null}"#)
+    );
+    assert_eq!(thread_home("cairn://p/cairn/42/1/builder/chat"), None);
 }

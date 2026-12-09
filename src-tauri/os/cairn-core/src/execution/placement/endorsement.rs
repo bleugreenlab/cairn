@@ -123,7 +123,7 @@ async fn counts_conn(
 struct Snapshot {
     stamps: BTreeSet<(String, String)>,
     counts: HashMap<String, u64>,
-    names: HashMap<String, (String, String)>,
+    names: HashMap<String, (cairn_uri::ThreadHome, String)>,
 }
 
 async fn snapshot_conn<F: std::future::Future<Output = ()>>(
@@ -150,10 +150,16 @@ async fn snapshot_conn<F: std::future::Future<Output = ()>>(
         .filter_map(|key| key.strip_prefix("thread:").map(str::to_owned))
         .collect();
     for chunk in ids.chunks(IN_LIST_CHUNK) {
-        let sql = format!("SELECT t.id,t.name,p.key FROM threads t JOIN projects p ON p.id=t.project_id WHERE t.id IN ({})", placeholders(chunk.len()));
+        let sql = format!("SELECT t.id,t.name,p.key,(SELECT tp.name FROM threads tp WHERE tp.id=t.parent_thread_id) FROM threads t JOIN projects p ON p.id=t.project_id WHERE t.id IN ({})", placeholders(chunk.len()));
         let mut rows = conn.query(&sql, values(chunk)).await?;
         while let Some(row) = rows.next().await? {
-            out.names.insert(row.text(0)?, (row.text(1)?, row.text(2)?));
+            out.names.insert(
+                row.text(0)?,
+                (
+                    cairn_db::lineage::thread_home(row.text(1)?, row.opt_text(3)?),
+                    row.text(2)?,
+                ),
+            );
         }
     }
     Ok(out)
@@ -229,12 +235,7 @@ where
         let n = denominators[&key];
         let (name, uri) = names
             .get(id)
-            .map(|(name, project)| {
-                (
-                    name.clone(),
-                    cairn_uri::build_thread_uri(project, &cairn_uri::ThreadHome::top(name)),
-                )
-            })
+            .map(|(home, project)| (home.path(), cairn_uri::build_thread_uri(project, home)))
             .unwrap_or_else(|| (id.to_owned(), id.to_owned()));
         out.entry(issue).or_default().push(Endorser {
             thread_id: id.to_owned(),

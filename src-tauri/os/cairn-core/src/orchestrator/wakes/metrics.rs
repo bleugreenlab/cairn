@@ -202,19 +202,18 @@ async fn resolve_thread(
     project_key: &str,
     uri: &str,
 ) -> Result<(String, String, bool), String> {
-    let name = match cairn_uri::parse_uri(uri.trim()) {
+    let home = match cairn_uri::parse_uri(uri.trim()) {
         Some(CairnResource::Thread {
             project,
             home,
             path,
-        }) if path.is_empty() && home.child().is_none() => {
-            let name = home.name().to_string();
+        }) if path.is_empty() && home.top_level().is_some() => {
             if cairn_uri::canonical_project(&project) != cairn_uri::canonical_project(project_key) {
                 return Err(format!(
                     "{uri} is a thread of another project; a metric's owner and recipients are threads of {project_key}"
                 ));
             }
-            name
+            home
         }
         _ => {
             return Err(format!(
@@ -222,16 +221,16 @@ async fn resolve_thread(
             ))
         }
     };
-    let found = db
-        .query_opt(
-            "SELECT id, status FROM threads WHERE project_id = ?1 AND name = ?2",
-            (project_id.to_string(), name.clone()),
-            |row| Ok((row.text(0)?, row.text(1)?)),
-        )
+    let id = crate::threads::thread_id_in_project(db, project_id, &home)
         .await
-        .map_err(|error| error.to_string())?;
-    let (id, status) = found.ok_or_else(|| format!("{uri} names no thread"))?;
-    Ok((id, name, status == "active"))
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("{uri} names no thread"))?;
+    let status = db
+        .query_opt_text("SELECT status FROM threads WHERE id = ?1", (id.clone(),))
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("{uri} names no thread"))?;
+    Ok((id, home.path(), status == "active"))
 }
 
 async fn resolve_recipients(

@@ -17,7 +17,7 @@ pub fn node_job_not_found_message(
     match cairn_uri::NodeAddress::new(number, exec_seq, node_name) {
         cairn_uri::NodeAddress::Thread { home } => format!(
             "Thread '{}' has no session yet. Read {} for the thread overview.",
-            home.name(),
+            home.path(),
             cairn_uri::build_thread_uri(project_key, &home)
         ),
         cairn_uri::NodeAddress::Node { .. } => {
@@ -60,7 +60,7 @@ pub async fn resolve_node_or_task_job_id_for_read(
             cairn_uri::NodeAddress::Thread { home } => {
                 format!(
                     "Task '{task_name}' not found under thread '{}'",
-                    home.name()
+                    home.path()
                 )
             }
             cairn_uri::NodeAddress::Node { .. } => {
@@ -94,14 +94,14 @@ pub async fn resolve_node_or_task_job_id(
         cairn_uri::NodeAddress::new(number, exec_seq, node_name),
         task_name,
     ) {
-        let (project_key, name) = (project_key.to_string(), home.name().to_string());
+        let project_key = project_key.to_string();
         return db
             .write(move |conn| {
                 let project_key = project_key.clone();
-                let name = name.clone();
+                let home = home.clone();
                 Box::pin(async move {
                     let thread_id =
-                        crate::threads::thread_id_for_coordinate_conn(conn, &project_key, &name)
+                        crate::threads::thread_id_for_coordinate_conn(conn, &project_key, &home)
                             .await?;
                     crate::threads::ensure_thread_session_conn(conn, &thread_id, None).await
                 })
