@@ -12,6 +12,8 @@
 //! - [`store`]: the `previews` row and the `preview_events` instrument.
 
 pub mod build;
+pub mod capture;
+pub mod card;
 pub mod lifecycle;
 pub mod runner;
 pub mod seed;

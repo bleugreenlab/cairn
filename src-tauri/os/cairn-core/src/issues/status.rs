@@ -610,7 +610,13 @@ pub(crate) fn resolve_terminal_locked<'a>(
             .flatten()
             .unwrap_or_else(|| "cairn://".to_string());
         let mut report = SettlementReport::new(resolution);
-        let live_work = match live_work_for_issue(orch, issue_id).await {
+        let live_work = match settlement_step(
+            issue_id,
+            "live-work census",
+            live_work_for_issue(orch, issue_id),
+        )
+        .await
+        {
             Ok(live_work) => live_work,
             Err(error) => {
                 report.resources.extend(
@@ -628,14 +634,18 @@ pub(crate) fn resolve_terminal_locked<'a>(
             }
         };
         report.resources.extend(
-            settle_live_jobs_with(orch, owning_db, &live_work, resolution, |orch, job_id| {
-                crate::orchestrator::lifecycle::stop_job_for_resolution_preserving_run(
-                    orch,
-                    job_id,
-                    resolution,
-                    response_run_id,
-                )
-            })
+            settlement_step(
+                issue_id,
+                "stop live jobs",
+                settle_live_jobs_with(orch, owning_db, &live_work, resolution, |orch, job_id| {
+                    crate::orchestrator::lifecycle::stop_job_for_resolution_preserving_run(
+                        orch,
+                        job_id,
+                        resolution,
+                        response_run_id,
+                    )
+                }),
+            )
             .await
             .resources,
         );
@@ -644,8 +654,12 @@ pub(crate) fn resolve_terminal_locked<'a>(
         }
         report.settled = live_work;
 
-        if let Err(error) =
-            crate::execution::teardown::release_issue_dev_instances(orch, issue_id).await
+        if let Err(error) = settlement_step(
+            issue_id,
+            "release dev instances",
+            crate::execution::teardown::release_issue_dev_instances(orch, issue_id),
+        )
+        .await
         {
             report.resources.extend(
                 SettlementReport::pending(
@@ -666,7 +680,13 @@ pub(crate) fn resolve_terminal_locked<'a>(
         // lock, and a write either finishes before this edge or is refused after
         // it. Only the row write sits inside the hold; stopping processes above and
         // teardown afterwards never do.
-        let revocation = match revocation_store_lock(orch, owning_db, issue_id).await {
+        let revocation = match settlement_step(
+            issue_id,
+            "publication revocation store lock",
+            revocation_store_lock(orch, owning_db, issue_id),
+        )
+        .await
+        {
             Ok(revocation) => revocation,
             // Not recorded: an unordered resolution is the state this hold exists
             // to prevent. The resolution's own retries (the status write sent
@@ -684,12 +704,16 @@ pub(crate) fn resolve_terminal_locked<'a>(
                 };
             }
         };
-        let resolved = crud::resolve(
-            owning_db,
-            &*orch.services.clock,
+        let resolved = settlement_step(
             issue_id,
-            resolution,
-            &orch.anon_device_manager.device_id(),
+            "record resolution",
+            crud::resolve(
+                owning_db,
+                &*orch.services.clock,
+                issue_id,
+                resolution,
+                &orch.anon_device_manager.device_id(),
+            ),
         )
         .await;
         drop(revocation);
@@ -740,12 +764,21 @@ pub(crate) fn resolve_terminal_locked<'a>(
 
         // The issue is resolved — quit any in-flight turn-end review suite so it does
         // not keep running against a merged/closed issue (CAIRN-2648).
-        crate::execution::checks_turn_end::cancel_turn_end_checks_for_issue(
-            orch, owning_db, issue_id,
+        settlement_step(
+            issue_id,
+            "cancel turn-end checks",
+            crate::execution::checks_turn_end::cancel_turn_end_checks_for_issue(
+                orch, owning_db, issue_id,
+            ),
         )
         .await;
         // And its handoff-cadence lanes, which run as check requests.
-        crate::execution::checks::handoff::cancel_for_issue(orch, owning_db, issue_id).await;
+        settlement_step(
+            issue_id,
+            "cancel handoff checks",
+            crate::execution::checks::handoff::cancel_for_issue(orch, owning_db, issue_id),
+        )
+        .await;
         // Retirement settles every node's lanes for good. A node whose wave
         // was just cancelled announces it when that wave releases; the rest
         // have no wave to announce anything, so the edge is routed for them.
@@ -761,23 +794,36 @@ pub(crate) fn resolve_terminal_locked<'a>(
         }
 
         report.resources.extend(
-            settle_work_left_on_closed_sessions(
-                orch,
-                owning_db,
-                &closed_sessions,
-                &issue_uri,
-                resolution,
-                response_run_id,
+            settlement_step(
+                issue_id,
+                "work left on closed sessions",
+                settle_work_left_on_closed_sessions(
+                    orch,
+                    owning_db,
+                    &closed_sessions,
+                    &issue_uri,
+                    resolution,
+                    response_run_id,
+                ),
             )
             .await,
         );
 
-        settle_job_projection_for_issue(orch, owning_db, issue_id).await;
+        settlement_step(
+            issue_id,
+            "job projection",
+            settle_job_projection_for_issue(orch, owning_db, issue_id),
+        )
+        .await;
 
         // A profile generation on the issue ends with it, keeping its draft only
         // if verification already passed it.
-        if let Err(error) =
-            crate::orchestrator::inference_generate::issue_resolved(orch, issue_id).await
+        if let Err(error) = settlement_step(
+            issue_id,
+            "profile generations",
+            crate::orchestrator::inference_generate::issue_resolved(orch, issue_id),
+        )
+        .await
         {
             log::warn!(
                 "Ending the profile generations of resolved issue {issue_id} failed: {error}"
@@ -785,8 +831,12 @@ pub(crate) fn resolve_terminal_locked<'a>(
         }
 
         report.resources.extend(
-            crate::execution::teardown::settle_issue_resources(
-                orch, owning_db, issue_id, resolution,
+            settlement_step(
+                issue_id,
+                "issue resources",
+                crate::execution::teardown::settle_issue_resources(
+                    orch, owning_db, issue_id, resolution,
+                ),
             )
             .await,
         );
@@ -798,13 +848,63 @@ pub(crate) fn resolve_terminal_locked<'a>(
         // merge or close, the recipe action — so this is where `issue_resolution`
         // and `pr_state` gates hear about it.
         crate::execution::gates::sweep::notify_gate_evidence_changed();
-        if let Err(error) = crate::execution::queue::settle(orch).await {
+        if let Err(error) = settlement_step(
+            issue_id,
+            "queue settlement",
+            crate::execution::queue::settle(orch),
+        )
+        .await
+        {
             log::warn!("Queue settlement after issue resolution failed: {error}");
         }
         orch.notify_tenet_evidence();
 
         Ok(report)
     })
+}
+
+/// A settlement step that takes longer than this is logged at INFO when it
+/// ends, like a slow `jj_store_phase`.
+pub(crate) const SETTLEMENT_STEP_SLOW: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A settlement step still running after this is announced while it runs, so a
+/// settlement that never finishes still names the await it is stuck in.
+pub(crate) const SETTLEMENT_STEP_STUCK: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Run one step of the terminal settlement of `subject` (an issue or PR owner
+/// id), timed: one `settlement_step` line when it ends, at INFO past
+/// [`SETTLEMENT_STEP_SLOW`] and at DEBUG otherwise, and one WARN line if it is
+/// still running after [`SETTLEMENT_STEP_STUCK`].
+pub(crate) async fn settlement_step<T>(
+    subject: &str,
+    step: &str,
+    work: impl std::future::Future<Output = T>,
+) -> T {
+    let started = std::time::Instant::now();
+    tokio::pin!(work);
+    let output = tokio::select! {
+        output = &mut work => output,
+        _ = tokio::time::sleep(SETTLEMENT_STEP_STUCK) => {
+            log::warn!(
+                "settlement_step subject={subject} step={step} still running after {}s",
+                SETTLEMENT_STEP_STUCK.as_secs()
+            );
+            work.await
+        }
+    };
+    let elapsed = started.elapsed();
+    if elapsed >= SETTLEMENT_STEP_SLOW {
+        log::info!(
+            "settlement_step subject={subject} step={step} duration_ms={}",
+            elapsed.as_millis()
+        );
+    } else {
+        log::debug!(
+            "settlement_step subject={subject} step={step} duration_ms={}",
+            elapsed.as_millis()
+        );
+    }
+    output
 }
 
 /// How many times the project lookup behind the revocation hold is tried

@@ -907,7 +907,16 @@ pub async fn pr_snapshot_for_job(
                     _ => None,
                 };
                 if let Some(resolution) = resolution {
-                    if let Err(error) = resolve_recorded_pr_node(orch, job_id, resolution).await {
+                    // A read never waits out another resolution's settlement
+                    // of the same issue; that resolution finishes the job.
+                    if let Err(error) = resolve_recorded_pr_node(
+                        orch,
+                        job_id,
+                        resolution,
+                        super::resolution::HoldWait::IfFree,
+                    )
+                    .await
+                    {
                         log::warn!("Recorded PR settlement pending for {job_id}: {error}");
                     }
                 }

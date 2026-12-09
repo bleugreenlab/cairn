@@ -1243,7 +1243,7 @@ pub async fn node_check_statuses(
     Some(statuses)
 }
 
-async fn current_base_conflict(orch: &Orchestrator, job_id: &str) -> Option<String> {
+pub(crate) async fn current_base_conflict(orch: &Orchestrator, job_id: &str) -> Option<String> {
     let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .ok()?;

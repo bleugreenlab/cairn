@@ -343,6 +343,7 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             "model_requests",
             "pipe_floor_engagements",
             "pipe_floor_releases",
+            "preview_captures",
             "preview_events",
             "previews",
             "placement_defaults",

@@ -19,9 +19,10 @@ use tokio::sync::broadcast::error::RecvError;
 
 use cairn_core::browser_network::{BrowserNetworkEntry, BrowserNetworkRecord, CapturedBody};
 use cairn_core::browsers::{
-    ensure_open_browser, find_browser_by_scope_and_slug, find_most_recently_active_open_browser,
-    get_browser, BridgeFormat, BridgeRequest, BridgeResponse, BrowserCommand, BrowserNavEvent,
-    BrowserScope, ConsoleEntry, InteractiveElement, JobBrowser, NavPhase, STATUS_OPEN,
+    capture_browser_png, ensure_open_browser, find_browser_by_scope_and_slug,
+    find_most_recently_active_open_browser, get_browser, open_webview_for_read, BridgeFormat,
+    BridgeRequest, BridgeResponse, BrowserCommand, BrowserNavEvent, BrowserScope, ConsoleEntry,
+    InteractiveElement, JobBrowser, NavPhase, STATUS_OPEN,
 };
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::storage::{DbError, DbResult, LocalDb, RowExt};
@@ -347,101 +348,7 @@ pub(crate) async fn browser_bridge_roundtrip(
     cairn_core::browsers::dispatch_browser_bridge(orch, browser_id, request, timeout).await
 }
 
-/// Await the next navigation event for `browser_id` up to `timeout`, draining a
-/// subscription the caller created BEFORE the triggering action (so a fast nav
-/// cannot race the awaiter). Returns the new url, or `None` on timeout/channel
-/// close. When `require_finished`, only a `Finished`-phase event resolves it
-/// (waitForLoad); otherwise the first Started OR Finished resolves it (click
-/// nav-confirmation / waitForNavigation).
-pub(crate) async fn await_browser_nav(
-    rx: &mut tokio::sync::broadcast::Receiver<BrowserNavEvent>,
-    browser_id: &str,
-    timeout: Duration,
-    require_finished: bool,
-) -> Option<String> {
-    tokio::time::timeout(timeout, async {
-        loop {
-            match rx.recv().await {
-                Ok(event)
-                    if event.browser_id == browser_id
-                        && (!require_finished || event.phase == NavPhase::Finished) =>
-                {
-                    return Some(event.url)
-                }
-                Ok(_) => continue,
-                Err(RecvError::Lagged(_)) => continue,
-                Err(RecvError::Closed) => return None,
-            }
-        }
-    })
-    .await
-    .ok()
-    .flatten()
-}
-
-/// The host's reply to a [`BrowserCommand::Capture`], parsed from the
-/// reqId-keyed payload string. `data_b64` carries the PNG on success.
-#[derive(Debug, Clone, Default, Deserialize)]
-struct CaptureReply {
-    #[serde(default)]
-    ok: bool,
-    #[serde(default, rename = "dataB64")]
-    data_b64: Option<String>,
-    #[serde(default)]
-    error: Option<String>,
-}
-
-/// Request a native screenshot of a live browser webview and await the matching
-/// reply (keyed by a freshly generated request id). A near-twin of
-/// [`browser_bridge_roundtrip`], but the producer is the host's snapshot
-/// completion handler rather than the page content script, so it works on
-/// `about:blank` and pages where the content script is blocked. Returns the
-/// base64 PNG on success. Same headless fallback: errors cleanly when no webview
-/// layer is wired.
-async fn browser_capture_roundtrip(
-    orch: &Orchestrator,
-    browser_id: &str,
-    timeout: Duration,
-) -> Result<String, String> {
-    let tx = orch
-        .browser_command_tx
-        .as_ref()
-        .ok_or_else(|| "no live webview on this host (headless/server)".to_string())?;
-    let request_id = uuid::Uuid::new_v4().to_string();
-    let mut rx = orch.browser_bridge_responses.subscribe();
-    tx.send(BrowserCommand::Capture {
-        id: browser_id.to_string(),
-        request_id: request_id.clone(),
-    })
-    .map_err(|error| format!("failed to dispatch capture command: {error}"))?;
-
-    let payload = tokio::time::timeout(timeout, async {
-        loop {
-            match rx.recv().await {
-                Ok((resp_id, payload)) if resp_id == request_id => return Ok(payload),
-                Ok(_) => continue,
-                Err(RecvError::Lagged(_)) => continue,
-                Err(RecvError::Closed) => return Err("browser capture channel closed".to_string()),
-            }
-        }
-    })
-    .await
-    .map_err(|_| {
-        "browser capture timed out waiting for the host snapshot (is the webview live?)".to_string()
-    })??;
-
-    let reply: CaptureReply = serde_json::from_str(&payload)
-        .map_err(|error| format!("invalid capture reply from host: {error}"))?;
-    if reply.ok {
-        reply
-            .data_b64
-            .ok_or_else(|| "capture reply was ok but carried no image data".to_string())
-    } else {
-        Err(reply
-            .error
-            .unwrap_or_else(|| "unknown capture error".to_string()))
-    }
-}
+pub(crate) use cairn_core::browsers::await_browser_nav;
 
 /// The host's reply to a [`BrowserCommand::ClearData`], parsed from the
 /// reqId-keyed payload string.
@@ -455,7 +362,7 @@ struct ClearReply {
 
 /// Clear the live webview's website data via the host-native primitive and await
 /// the host's `{ ok, error }` reply (keyed by a freshly generated request id). A
-/// near-twin of [`browser_capture_roundtrip`]: the producer is the host's clear
+/// near-twin of [`capture_browser_png`]: the producer is the host's clear
 /// completion rather than the page content script, so it is independent of the
 /// content-script bridge and works on `about:blank`. Same headless fallback:
 /// errors cleanly when no webview layer is wired. `kinds` are lowercase bucket
@@ -586,7 +493,7 @@ pub(crate) async fn render_browser_screenshot(
         header
     };
 
-    match browser_capture_roundtrip(orch, &browser.id, BRIDGE_TIMEOUT).await {
+    match capture_browser_png(orch, &browser.id, BRIDGE_TIMEOUT).await {
         Ok(data) => Ok((header, Some(ImageBlock::inline("image/png", data)))),
         Err(error) => Err(format!(
             "{header}\n\n(Could not capture screenshot: {error})"
@@ -816,32 +723,13 @@ async fn page_not_ready_message(
 async fn open_for_read(orch: &Orchestrator, browser: &JobBrowser, ack_timeout: Duration) {
     orch.browser_network
         .activate(&browser.id, &browser.webview_label);
-    let Some(tx) = &orch.browser_command_tx else {
-        return;
-    };
-    let request_id = uuid::Uuid::new_v4().to_string();
-    let mut rx = orch.browser_bridge_responses.subscribe();
-    if tx
-        .send(BrowserCommand::OpenForRead {
-            id: browser.id.clone(),
-            label: browser.webview_label.clone(),
-            url: browser.url.clone(),
-            request_id: request_id.clone(),
-        })
-        .is_err()
-    {
-        return;
-    }
-    let _ = tokio::time::timeout(ack_timeout, async {
-        loop {
-            match rx.recv().await {
-                Ok((resp_id, _)) if resp_id == request_id => return,
-                Ok(_) => continue,
-                Err(RecvError::Lagged(_)) => continue,
-                Err(RecvError::Closed) => return,
-            }
-        }
-    })
+    open_webview_for_read(
+        orch,
+        &browser.id,
+        &browser.webview_label,
+        browser.url.clone(),
+        ack_timeout,
+    )
     .await;
 }
 
@@ -2047,7 +1935,7 @@ mod tests {
                 let _ = responses.send((request_id, payload));
             }
         });
-        let result = browser_capture_roundtrip(&orch, "bid", Duration::from_secs(2)).await;
+        let result = capture_browser_png(&orch, "bid", Duration::from_secs(2)).await;
         assert_eq!(result.unwrap(), "UE5HX0RBVEE=");
     }
 
@@ -2063,7 +1951,7 @@ mod tests {
                 let _ = responses.send((request_id, payload));
             }
         });
-        let err = browser_capture_roundtrip(&orch, "bid", Duration::from_secs(2))
+        let err = capture_browser_png(&orch, "bid", Duration::from_secs(2))
             .await
             .unwrap_err();
         assert!(err.contains("no live webview"), "{err}");
@@ -2076,7 +1964,7 @@ mod tests {
         cairn_common::task::spawn(async move {
             let _ = rx.recv().await;
         });
-        browser_capture_roundtrip(&orch, "bid", Duration::from_millis(80))
+        capture_browser_png(&orch, "bid", Duration::from_millis(80))
             .await
             .unwrap_err();
     }

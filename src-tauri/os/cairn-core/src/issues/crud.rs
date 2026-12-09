@@ -1314,27 +1314,44 @@ impl IssueResolutionGuard {
     }
 }
 
-pub(crate) async fn lock_resolution(db: &LocalDb, id: &str) -> IssueResolutionGuard {
+fn resolution_mutex(
+    db: &LocalDb,
+    id: &str,
+) -> ((std::path::PathBuf, String), Arc<tokio::sync::Mutex<()>>) {
     type Key = (std::path::PathBuf, String);
     type Locks = std::collections::HashMap<Key, std::sync::Weak<tokio::sync::Mutex<()>>>;
     static LOCKS: std::sync::OnceLock<std::sync::Mutex<Locks>> = std::sync::OnceLock::new();
     let key = (db.path().to_path_buf(), id.to_string());
-    let mutex = {
-        let mut locks = LOCKS.get_or_init(Default::default).lock().unwrap();
-        locks.retain(|_, mutex| mutex.strong_count() > 0);
-        match locks.get(&key).and_then(std::sync::Weak::upgrade) {
-            Some(mutex) => mutex,
-            None => {
-                let mutex = Arc::new(tokio::sync::Mutex::new(()));
-                locks.insert(key.clone(), Arc::downgrade(&mutex));
-                mutex
-            }
+    let mut locks = LOCKS.get_or_init(Default::default).lock().unwrap();
+    locks.retain(|_, mutex| mutex.strong_count() > 0);
+    let mutex = match locks.get(&key).and_then(std::sync::Weak::upgrade) {
+        Some(mutex) => mutex,
+        None => {
+            let mutex = Arc::new(tokio::sync::Mutex::new(()));
+            locks.insert(key.clone(), Arc::downgrade(&mutex));
+            mutex
         }
     };
+    (key, mutex)
+}
+
+pub(crate) async fn lock_resolution(db: &LocalDb, id: &str) -> IssueResolutionGuard {
+    let (key, mutex) = resolution_mutex(db, id);
     IssueResolutionGuard {
         _hold: mutex.lock_owned().await,
         key,
     }
+}
+
+/// The issue's resolution hold if nobody holds it now. For a caller that only
+/// repeats a resolution someone may already be settling (a pull-request read
+/// that observed the merge), which must not wait out that settlement.
+pub(crate) fn try_lock_resolution(db: &LocalDb, id: &str) -> Option<IssueResolutionGuard> {
+    let (key, mutex) = resolution_mutex(db, id);
+    Some(IssueResolutionGuard {
+        _hold: mutex.try_lock_owned().ok()?,
+        key,
+    })
 }
 
 pub async fn unresolve(db: &LocalDb, clock: &dyn Clock, id: &str) -> Result<(), CairnError> {

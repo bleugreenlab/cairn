@@ -200,6 +200,8 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     // One row per previewed branch, and the preview instrument's events.
     owned("previews", "projects"),
     owned("preview_events", "projects"),
+    // One capture pass per branch: recording a pass deletes the branch's older ones.
+    owned("preview_captures", "projects"),
     // Skeleton: small rows that make URIs resolve.
     keep("projects", SKELETON),
     keep("issues", SKELETON),

@@ -23,6 +23,7 @@ mod merge;
 pub(crate) mod merge_metrics;
 mod opening;
 mod pin_bump;
+mod readiness;
 pub use opening::resolve_artifact_pr_context;
 pub mod refresh;
 pub mod resolution;
@@ -63,6 +64,7 @@ pub use merge::{
     parse_merge_precondition, reconcile_after_merge, CheckoutReconciliation, MergePrecondition,
     MergeReply,
 };
+pub use readiness::{landing_readiness, LandingReadiness};
 pub use refresh::{
     close_pr_for_job, close_pr_with_assessment, refresh_pr_for_job, refresh_pr_for_job_live,
     render_live_pr_section,

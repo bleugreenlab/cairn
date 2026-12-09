@@ -512,6 +512,13 @@ fn push_log(log: &LogTail, line: impl Into<String>) {
     }
 }
 
+/// Add a line to a live preview's log tail; nothing when it is not live.
+pub(super) async fn log_line(id: &str, line: String) {
+    if let Some(live) = SERVICE.live.lock().await.get(id) {
+        push_log(&live.log, line);
+    }
+}
+
 /// Follow one residency's process output into a log tail, and note exits.
 fn watch_processes(
     orch: &Orchestrator,
@@ -885,6 +892,45 @@ pub async fn touch(
         .map_err(PreviewError::Store)
 }
 
+/// Record that a ready preview was opened: the instrument's `opened` event,
+/// which devops reads by its `source`. Opening is use, so it also touches the
+/// preview. `false`, with nothing recorded, when the branch has no ready
+/// preview to open.
+pub async fn record_opened(
+    orch: &Orchestrator,
+    project_id: &str,
+    branch: &str,
+    source: PreviewSource,
+    actor: Option<String>,
+) -> Result<bool, PreviewError> {
+    let Some(record) = store::load(&orch.db.local, project_id, branch)
+        .await
+        .map_err(PreviewError::Store)?
+        .filter(|record| record.state == "ready")
+    else {
+        return Ok(false);
+    };
+    store::touch(&orch.db.local, project_id, branch, now_ms())
+        .await
+        .map_err(PreviewError::Store)?;
+    record_event(orch, &record, EventKind::Opened, source, actor, None).await;
+    Ok(true)
+}
+
+/// The paths `branch` changed since its merge-base with the project's main.
+pub(crate) async fn changed_paths(
+    orch: &Orchestrator,
+    project_id: &str,
+    branch: &str,
+) -> Result<Vec<String>, String> {
+    let (repo, main) = project_repo(orch, project_id)
+        .await
+        .map_err(|failure| failure.message)?;
+    branch_changes(orch, &repo, branch, &main)
+        .await
+        .map(|(_, changed)| changed)
+}
+
 async fn view(orch: &Orchestrator, record: PreviewRecord) -> PreviewView {
     let (log_tail, live_timings) = match SERVICE.live.lock().await.get(&record.id) {
         Some(live) => (
@@ -1080,6 +1126,16 @@ async fn follow_branch_head(orch: &Orchestrator, project_id: &str, branch: &str,
         return;
     }
     let _ = crate::fleet::residency::stop(orch, &fence, VITE_KEY).await;
+    let mut spec = spec;
+    set_env(
+        &mut spec,
+        LABEL_ENV,
+        preview_label(
+            issue_number(orch, record.issue_id.as_deref()).await,
+            branch,
+            new_tip,
+        ),
+    );
     let branch_name = branch.to_string();
     match start_process(
         orch,
@@ -1097,6 +1153,7 @@ async fn follow_branch_head(orch: &Orchestrator, project_id: &str, branch: &str,
                 record.commit_id = Some(new_tip.to_string());
             })
             .await;
+            super::capture::spawn_capture(orch, &record.id);
         }
         Err(diagnostic) => {
             tracing::warn!(project_id, branch, %diagnostic, "a preview's Vite did not restart over its new head");
@@ -1328,6 +1385,7 @@ async fn run_launch(orch: &Orchestrator, id: &str) {
                     })),
                 )
                 .await;
+                super::capture::spawn_capture(orch, id);
             }
         }
         Some(failure) => {
@@ -1545,11 +1603,16 @@ async fn launch(orch: &Orchestrator, id: &str) -> Result<(), Failure> {
     })
     .await;
 
+    let label = preview_label(
+        issue_number(orch, record.issue_id.as_deref()).await,
+        &branch,
+        &resolved.head,
+    );
     let spec = vite_spec(
         vite_port,
         runner_port,
         &token,
-        &branch,
+        &label,
         seed.built_at_unix_ms,
         &tmp,
     );
@@ -1722,6 +1785,38 @@ fn runner_reservation() -> ResourceReservation {
     }
 }
 
+/// The Vite env var the in-preview banner reads its `#N · sha` from.
+const LABEL_ENV: &str = "VITE_CAIRN_PREVIEW_LABEL";
+
+/// What the in-preview banner names: `#N · sha`, or the branch in place of
+/// `#N` when the preview belongs to no issue.
+pub(crate) fn preview_label(issue_number: Option<i64>, branch: &str, head: &str) -> String {
+    let sha: String = head.chars().take(7).collect();
+    match issue_number {
+        Some(number) => format!("#{number} · {sha}"),
+        None => format!("{branch} · {sha}"),
+    }
+}
+
+async fn issue_number(orch: &Orchestrator, issue_id: Option<&str>) -> Option<i64> {
+    orch.db
+        .local
+        .query_opt(
+            "SELECT number FROM issues WHERE id = ?1",
+            (issue_id?.to_string(),),
+            |row| row.i64(0),
+        )
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Replace one env var of a stored spec, so a restarted Vite names its new head.
+fn set_env(spec: &mut ResidentProcessSpec, key: &str, value: String) {
+    spec.env.retain(|(name, _)| name != key);
+    spec.env.push((key.to_string(), value));
+}
+
 fn preview_spec(
     program: String,
     args: Vec<String>,
@@ -1753,7 +1848,7 @@ fn vite_spec(
     vite_port: u16,
     runner_port: u16,
     token: &str,
-    branch: &str,
+    label: &str,
     seeded_at: u64,
     tmp: &Path,
 ) -> ResidentProcessSpec {
@@ -1775,7 +1870,7 @@ fn vite_spec(
                 format!("http://127.0.0.1:{runner_port}"),
             ),
             ("VITE_CAIRN_PREVIEW_TOKEN".into(), token.to_string()),
-            ("VITE_CAIRN_PREVIEW_LABEL".into(), branch.to_string()),
+            (LABEL_ENV.into(), label.to_string()),
             ("VITE_CAIRN_PREVIEW_SEEDED_AT".into(), seeded_at),
             ("BROWSER".into(), "none".into()),
             ("TMPDIR".into(), tmp.to_string_lossy().into_owned()),

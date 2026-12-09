@@ -116,11 +116,25 @@ pub fn select_runner<'a>(changed: impl IntoIterator<Item = &'a str>) -> RunnerCh
 /// the commit lacks). Two commits with the same backend trees share a key, and
 /// so share one build.
 pub fn backend_tree_key(store: &ObjectStore, commit: &str) -> Result<String, String> {
-    backend_tree_key_for(BackendOwnedPaths::shipped(), store, commit)
+    tree_key_over(BackendOwnedPaths::shipped().roots(), store, commit)
 }
 
-fn backend_tree_key_for(
-    paths: &BackendOwnedPaths,
+/// The paths a preview's screenshots depict: the frontend Vite serves.
+pub const UI_TREE: &[&str] = &["src", "packages/ui"];
+
+/// The UI-tree hash of `commit`: [`tree_key_over`] the [`UI_TREE`]. A preview's
+/// screenshots are taken once per hash, and the merge hold compares the hash a
+/// capture was taken at with the head's, so a commit that changes only the
+/// backend neither retakes them nor invalidates them.
+pub fn ui_tree_hash(store: &ObjectStore, commit: &str) -> Result<String, String> {
+    tree_key_over(UI_TREE.iter().copied(), store, commit)
+}
+
+/// A digest over the object id of each of `roots` at `commit`, `absent` for a
+/// path the commit lacks. Equal for two commits exactly when every root's tree
+/// (or file) is identical in both.
+pub fn tree_key_over<'a>(
+    roots: impl IntoIterator<Item = &'a str>,
     store: &ObjectStore,
     commit: &str,
 ) -> Result<String, String> {
@@ -129,7 +143,7 @@ fn backend_tree_key_for(
         .commit_root_tree(commit, &limits)
         .map_err(|error| format!("reading the root tree of {commit}: {error}"))?;
     let mut hasher = Sha256::new();
-    for path in paths.roots() {
+    for path in roots {
         let oid = path_object_id(store, &root, path, &limits)?;
         hasher.update(path.as_bytes());
         hasher.update([0]);

@@ -71,6 +71,33 @@ pub(super) fn enforce_human_base_merge_policy(
     }
 }
 
+/// The project's stored provably-human base-merge policy, as landing reads it.
+/// A project row without one refuses the merge.
+pub(super) async fn load_stored_base_merge_policy(
+    db: &LocalDb,
+    project_id: &str,
+) -> Result<String, String> {
+    db.query_opt_text(
+        "SELECT human_base_merge_policy FROM projects WHERE id = ?1",
+        (project_id.to_string(),),
+    )
+    .await
+    .map_err(|error| format!("Failed to load base-merge policy: {error}"))?
+    .ok_or_else(|| {
+        "Refusing to merge: the project's provably-human merge policy is unavailable.".to_string()
+    })
+}
+
+/// Why an approval-gated merge is refused while an earlier approved merge of
+/// the same pull request (`previous`) is still being reconciled.
+pub(super) fn unsettled_approval_refusal(previous: &str) -> String {
+    format!(
+        "Refusing to merge: the outcome of the previous approved merge of this pull \
+         request ({previous}) is still being reconciled. Check the pull request, then \
+         merge again once that settles."
+    )
+}
+
 pub(super) async fn journal_policy_gate_event(
     db: &LocalDb,
     subject: &super::context::LandingSubject,
@@ -1008,17 +1035,7 @@ async fn merge_pr_for_job_past_barrier(
     let gate_started = std::time::Instant::now();
     let resolved_default =
         resolve_project_default_branch(&repo_path, &merge_context.default_branch);
-    let stored_policy = db
-        .query_opt_text(
-            "SELECT human_base_merge_policy FROM projects WHERE id = ?1",
-            (merge_context.project_id.clone(),),
-        )
-        .await
-        .map_err(|error| format!("Failed to load base-merge policy: {error}"))?
-        .ok_or_else(|| {
-            "Refusing to merge: the project's provably-human merge policy is unavailable."
-                .to_string()
-        })?;
+    let stored_policy = load_stored_base_merge_policy(&db, &merge_context.project_id).await?;
     let policy = HumanBaseMergePolicyReadState::from_stored(&stored_policy);
     let crosses_base = merge_context.target_branch == resolved_default;
     let gate = enforce_human_base_merge_policy(&policy, crosses_base);
@@ -1108,11 +1125,7 @@ async fn merge_pr_for_job_past_barrier(
         if let Some(previous) =
             super::human_approval::unsettled_attempt_for(&db, &merge_context.mr.mr_id).await?
         {
-            let refusal = format!(
-                "Refusing to merge: the outcome of the previous approved merge of this pull \
-                 request ({previous}) is still being reconciled. Check the pull request, then \
-                 merge again once that settles."
-            );
+            let refusal = unsettled_approval_refusal(&previous);
             journal_merge_attempt_terminal(
                 &db,
                 MergeAttemptJournal {
@@ -1272,7 +1285,12 @@ async fn merge_pr_for_job_past_barrier(
             .ok_or_else(|| "the child landing reported no landed commit".to_string())?;
         (commit, landed)
     };
-    // Held until the merge is recorded: it carries the landing's reservation.
+    if let Some(reservation) = landed.reservation.as_deref() {
+        reservation.landed(&merged_commit);
+        reservation.step("recording the landing");
+    }
+    // Carries the landing's reservation until it is handed to the resolution,
+    // which releases it once the merge request is claimed.
     let mut landing = Some(landed);
     log::info!(
         "merge_pr_for_job[{job_id}]: the landing (preparation, validation and publication) took \
@@ -1325,6 +1343,12 @@ async fn merge_pr_for_job_past_barrier(
     ).await;
     let resolve_started = std::time::Instant::now();
     let settlement_uri = crate::issues::status::settlement_uri_for_job(&db, job_id).await;
+    // The resolution releases the reservation as soon as the merge request is
+    // claimed: from then the MR record (or, if the claim failed, the
+    // still-executing durable publication intent, which lifecycle maintenance
+    // recovers) denies surviving writers, and the issue's cleanup after it may
+    // take as long as it takes without holding the target for everyone else.
+    let reservation = landing.as_mut().and_then(|landed| landed.reservation.take());
     let settlement = resolve_pinned_landing(
         orch,
         job_id,
@@ -1334,17 +1358,12 @@ async fn merge_pr_for_job_past_barrier(
             .as_ref()
             .map(landing_resolution)
             .unwrap_or_default(),
+        reservation,
     )
     .await
     .unwrap_or_else(|error| crate::issues::status::SettlementReport::pending(
         settlement_uri, crate::transitions::Resolution::Merged, error,
     ));
-    // The MR record or the still-executing durable publication intent now
-    // denies surviving writers. The latter is recovered by lifecycle maintenance
-    // if the MR claim failed; no in-memory reservation must outlive this call.
-    if let Some(landed) = landing.as_mut() {
-        landed.reservation = None;
-    }
     log::info!(
         "merge_pr_for_job[{job_id}]: resolve_pr_node took {:?}",
         resolve_started.elapsed()

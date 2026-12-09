@@ -994,6 +994,7 @@ async fn settle_publication(
                 orch,
                 &pending.job_id,
                 PrNodeResolution::Merge,
+                super::resolution::HoldWait::Wait,
             )
             .await?;
             settle(

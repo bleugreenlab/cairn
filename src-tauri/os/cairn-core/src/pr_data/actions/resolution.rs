@@ -1178,6 +1178,7 @@ pub async fn resolve_pr_node(
             ..Landed::default()
         },
         Resolver::Performed(attribution),
+        HoldWait::Wait,
     )
     .await
     .map(|_| ())
@@ -1198,7 +1199,7 @@ pub(crate) async fn resolve_pr_node_landed(
             .map_err(|error| error.to_string())?;
         let context = resolve_merge_mr_context_for_job(&db, owner_id).await?;
         let pin = capture_landing_resolution(&db, &context).await?;
-        resolve_pinned_landing(orch, owner_id, pin, attribution, landed).await
+        resolve_pinned_landing(orch, owner_id, pin, attribution, landed, None).await
     }
     .await;
     match result {
@@ -1224,6 +1225,10 @@ pub(crate) async fn resolve_pr_node_landed(
 /// [`observation_resolves_issue`] says the pull request speaks for it.
 ///
 /// Returns whether this call resolved the row; `false` means it already was.
+///
+/// Only a pull-request read observes, so this never waits on the issue's
+/// resolution hold: while another resolution of the issue holds it, that one
+/// settles the issue and this returns `false`. The next read observes again.
 pub(super) async fn resolve_observed_pr_node(
     orch: &Orchestrator,
     owner_id: &str,
@@ -1237,6 +1242,7 @@ pub(super) async fn resolve_observed_pr_node(
         resolution,
         landed,
         Resolver::Observed(github_prose),
+        HoldWait::IfFree,
     )
     .await
     .map(|(claimed, _)| claimed)
@@ -1271,8 +1277,20 @@ pub(super) async fn resolve_recovered_landing(
         },
         Some(attribution),
         landed,
+        None,
     )
     .await
+}
+
+/// How a resolution takes its issue's resolution hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HoldWait {
+    /// Wait for it: this resolution is the one that must settle the issue.
+    Wait,
+    /// Take it only if it is free. A read that merely repeats a resolution
+    /// must not wait out another resolution's settlement of the same issue,
+    /// which can take as long as that issue's cleanup does.
+    IfFree,
 }
 
 /// Retry a recorded local resolution without claiming a new terminal edge.
@@ -1280,6 +1298,7 @@ pub(super) async fn resolve_recorded_pr_node(
     orch: &Orchestrator,
     owner_id: &str,
     resolution: PrNodeResolution,
+    hold: HoldWait,
 ) -> Result<(), String> {
     resolve_pr_node_as(
         orch,
@@ -1287,6 +1306,7 @@ pub(super) async fn resolve_recorded_pr_node(
         resolution,
         Landed::default(),
         Resolver::Recorded,
+        hold,
     )
     .await
     .map(|_| ())
@@ -1298,8 +1318,12 @@ async fn resolve_pr_node_as(
     resolution: PrNodeResolution,
     landed: Landed<'_>,
     resolver: Resolver,
+    hold: HoldWait,
 ) -> Result<(bool, SettlementReport), String> {
-    resolve_pr_node_in_context(orch, owner_id, resolution, landed, resolver, None).await
+    resolve_pr_node_in_context(
+        orch, owner_id, resolution, landed, resolver, None, hold, None,
+    )
+    .await
 }
 
 /// The identity accepted before a landing can yield to publication or approval.
@@ -1331,12 +1355,20 @@ pub(super) async fn capture_landing_resolution(
     })
 }
 
+/// Resolve a landing Cairn performed, pinned to the identity it accepted.
+///
+/// `reservation` is the landing's reservation of its source and target, if it
+/// still holds one. It is released as soon as the merge request is claimed,
+/// before the issue's cleanup runs: from then the merged record refuses a
+/// child landing into the source and any surviving writer, and nothing else
+/// needs the target held.
 pub(super) async fn resolve_pinned_landing(
     orch: &Orchestrator,
     owner_id: &str,
     pin: LandingResolutionContext,
     attribution: Option<PrResolutionAttribution>,
     landed: Landed<'_>,
+    reservation: Option<std::sync::Arc<crate::orchestrator::BranchReservation>>,
 ) -> Result<SettlementReport, String> {
     let result = resolve_pr_node_in_context(
         orch,
@@ -1345,6 +1377,8 @@ pub(super) async fn resolve_pinned_landing(
         landed,
         Resolver::Performed(attribution),
         Some(pin),
+        HoldWait::Wait,
+        reservation,
     )
     .await
     .map(|(_, report)| report);
@@ -1359,6 +1393,7 @@ pub(super) async fn resolve_pinned_landing(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn resolve_pr_node_in_context(
     orch: &Orchestrator,
     owner_id: &str,
@@ -1366,8 +1401,15 @@ async fn resolve_pr_node_in_context(
     landed: Landed<'_>,
     resolver: Resolver,
     pin: Option<LandingResolutionContext>,
+    hold: HoldWait,
+    mut reservation: Option<std::sync::Arc<crate::orchestrator::BranchReservation>>,
 ) -> Result<(bool, SettlementReport), String> {
+    use crate::issues::status::settlement_step;
     let merged_commit = landed.commit;
+    let issue_resolution = match resolution {
+        PrNodeResolution::Merge => Resolution::Merged,
+        PrNodeResolution::Close => Resolution::Closed,
+    };
     // Route to the database that owns this PR's producing job (team replica or
     // private DB). Every row this resolution reads or writes — the merge_requests
     // status transition, the issue resolution, the pr action_run completion, and
@@ -1384,9 +1426,31 @@ async fn resolve_pr_node_in_context(
         None => resolve_merge_mr_context_for_job(&db, owner_id).await?,
     };
     let mr_id = merge_context.mr.mr_id.clone();
-    let issue_guard = match merge_context.issue_id.as_deref() {
-        Some(issue_id) => Some(crate::issues::crud::lock_resolution(&db, issue_id).await),
-        None => None,
+    if let Some(reservation) = reservation.as_deref() {
+        reservation.step("waiting for its issue's resolution hold");
+    }
+    let issue_guard = match (merge_context.issue_id.as_deref(), hold) {
+        (Some(issue_id), HoldWait::Wait) => Some(
+            settlement_step(
+                owner_id,
+                "issue resolution hold",
+                crate::issues::crud::lock_resolution(&db, issue_id),
+            )
+            .await,
+        ),
+        (Some(issue_id), HoldWait::IfFree) => {
+            match crate::issues::crud::try_lock_resolution(&db, issue_id) {
+                Some(guard) => Some(guard),
+                None => {
+                    log::debug!(
+                        "PR owner {owner_id}: issue {issue_id} is being resolved elsewhere; \
+                         leaving its settlement to that resolution"
+                    );
+                    return Ok((false, SettlementReport::new(issue_resolution)));
+                }
+            }
+        }
+        (None, _) => None,
     };
     let expected_generation = match (merge_context.issue_id.as_deref(), expected_generation) {
         (Some(_), None) => db
@@ -1416,30 +1480,31 @@ async fn resolve_pr_node_in_context(
             .await
             .map_err(|error| error.to_string())?;
         if current != Some(expected) {
-            return Ok((
-                false,
-                SettlementReport::new(match resolution {
-                    PrNodeResolution::Merge => Resolution::Merged,
-                    PrNodeResolution::Close => Resolution::Closed,
-                }),
-            ));
+            return Ok((false, SettlementReport::new(issue_resolution)));
         }
     }
     let now = chrono::Utc::now().timestamp();
+    if let Some(reservation) = reservation.as_deref() {
+        reservation.step("claiming its merge request");
+    }
     // Both read before the claim and the cascade it licenses, which cancels
     // the node's review wave: the record is of the lanes as the resolution
     // found them.
-    let wave_in_flight = review_wave_in_flight(orch, &db, owner_id).await;
-    let mut lane_snapshot = lane_snapshot_for_job(
-        orch,
-        &db,
-        owner_id,
-        &mr_id,
-        matches!(resolution, PrNodeResolution::Merge)
-            .then_some(landed.consumed_source)
-            .flatten(),
-        wave_in_flight.as_ref(),
-    )
+    let (wave_in_flight, mut lane_snapshot) = settlement_step(owner_id, "lane snapshot", async {
+        let wave_in_flight = review_wave_in_flight(orch, &db, owner_id).await;
+        let lane_snapshot = lane_snapshot_for_job(
+            orch,
+            &db,
+            owner_id,
+            &mr_id,
+            matches!(resolution, PrNodeResolution::Merge)
+                .then_some(landed.consumed_source)
+                .flatten(),
+            wave_in_flight.as_ref(),
+        )
+        .await;
+        (wave_in_flight, lane_snapshot)
+    })
     .await;
     let performed = matches!(resolver, Resolver::Performed(_));
     let claimed = if matches!(resolver, Resolver::Recorded) {
@@ -1456,10 +1521,20 @@ async fn resolve_pr_node_in_context(
         )
         .await?
     };
-    let issue_resolution = match resolution {
-        PrNodeResolution::Merge => Resolution::Merged,
-        PrNodeResolution::Close => Resolution::Closed,
-    };
+    // The merge request now reads merged (or, if the claim lost, the durable
+    // publication intent still denies writers until recovery records it), so
+    // the landing's reservation has nothing left to protect. Releasing it here
+    // rather than after the issue's cleanup is what lets the next landing into
+    // the same target proceed while this issue settles.
+    if let Some(reservation) = reservation.take() {
+        drop(reservation);
+        log::info!(
+            "PR owner {owner_id}: released the landing's reservation of `{}` and `{}` once its \
+             merge request was claimed (claimed by this call: {claimed})",
+            merge_context.source_branch,
+            merge_context.target_branch
+        );
+    }
     let mut report = SettlementReport::new(issue_resolution);
     let expected_status = match resolution {
         PrNodeResolution::Merge => "merged",
@@ -1603,13 +1678,17 @@ async fn resolve_pr_node_in_context(
     // cancelled, its sessions close, and any in-flight turn-end review suite is
     // quit (CAIRN-2648, CAIRN-3253).
     if let Some(issue_id) = issue_to_resolve {
-        report = match resolve_issue_for_pr(
-            orch,
-            &db,
-            issue_id,
-            issue_resolution,
-            expected_generation,
-            issue_guard.as_ref().expect("issue resolution hold"),
+        report = match settlement_step(
+            owner_id,
+            "issue cascade",
+            resolve_issue_for_pr(
+                orch,
+                &db,
+                issue_id,
+                issue_resolution,
+                expected_generation,
+                issue_guard.as_ref().expect("issue resolution hold"),
+            ),
         )
         .await
         {
@@ -1621,7 +1700,7 @@ async fn resolve_pr_node_in_context(
         };
     }
 
-    let finish: Result<(), String> = async {
+    let finish: Result<(), String> = settlement_step(owner_id, "pr node completion", async {
         let port = match resolution {
             PrNodeResolution::Merge => "merge",
             PrNodeResolution::Close => "close",
@@ -1690,7 +1769,7 @@ async fn resolve_pr_node_in_context(
             announce_pr_resolution(orch, &merge_context);
         }
         Ok(())
-    }
+    })
     .await;
     if let Err(error) = finish {
         report.resources.extend(
@@ -2264,6 +2343,143 @@ mod tests {
         db.query_opt_text(sql, params![id]).await.unwrap()
     }
 
+    /// A landing releases its reservation of the target once its merge request
+    /// is claimed, not once its issue's cleanup finishes. With the cleanup
+    /// blocked (the cascade queues on the project store lock another writer
+    /// holds), a second landing into the same target reserves it; the merged
+    /// record still refuses a child landing into the source and any surviving
+    /// writer; and a pull-request read does not wait for the blocked cascade.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_landing_releases_its_target_at_the_claim_while_issue_cleanup_still_runs() {
+        use crate::mcp::handlers::branch::{publication_authority_in, PublicationAuthority};
+        use std::time::Duration;
+
+        let db = migrated_db().await;
+        seed_pr_node_merge_request_for_artifact_job(&db).await;
+        let orch = test_orchestrator(db, MockGitClient::new());
+        let store = crate::jj::project_store_dir(&orch.config_dir, std::path::Path::new("/repo"));
+        let cleanup_blocker = orch
+            .hold_jj_store_lock_on_another_task(
+                &store,
+                crate::orchestrator::StoreLockClass::Foreground,
+                "publisher past its authority check",
+            )
+            .await;
+        let reservation = std::sync::Arc::new(
+            orch.reserve_branches(
+                &store,
+                &["agent/proj-3-builder", "main"],
+                "landing agent/proj-3-builder on main",
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap(),
+        );
+        reservation.landed("landed-commit");
+        let context = resolve_merge_mr_context_for_job(&orch.db.local, "builder-job")
+            .await
+            .unwrap();
+        let pin = capture_landing_resolution(&orch.db.local, &context)
+            .await
+            .unwrap();
+        let resolver = orch.clone();
+        let mut settling = cairn_common::task::spawn(async move {
+            resolve_pinned_landing(
+                &resolver,
+                "builder-job",
+                pin,
+                None,
+                Landed {
+                    commit: Some("landed-commit"),
+                    ..Landed::default()
+                },
+                Some(reservation),
+            )
+            .await
+        });
+
+        let (other, other_store) = (orch.clone(), store.clone());
+        let second_landing = cairn_common::task::spawn(async move {
+            other
+                .reserve_branches(
+                    &other_store,
+                    &["agent/other", "main"],
+                    "landing agent/other on main",
+                    Duration::from_secs(30),
+                )
+                .await
+                .map(drop)
+        });
+        tokio::select! {
+            reserved = second_landing => reserved.unwrap().expect(
+                "a second landing reserves `main` while the first issue's cleanup is blocked",
+            ),
+            finished = &mut settling => {
+                panic!("the settlement finished although its cleanup was blocked: {finished:?}")
+            }
+        }
+
+        assert!(
+            !settling.is_finished(),
+            "the issue's cleanup is still blocked"
+        );
+        assert_ne!(
+            scalar(
+                &orch.db.local,
+                "SELECT status FROM issues WHERE id = ?1",
+                "issue-pr-node"
+            )
+            .await
+            .as_deref(),
+            Some("merged"),
+            "the issue is not resolved yet"
+        );
+        // The predicate a child landing into the source refuses on.
+        assert!(
+            scalar(
+                &orch.db.local,
+                "SELECT id FROM merge_requests WHERE project_id = 'proj-pr-node'
+                   AND source_branch = ?1 AND status = 'merged'",
+                "agent/proj-3-builder"
+            )
+            .await
+            .is_some(),
+            "a child landing into the merged source is refused"
+        );
+        assert!(
+            matches!(
+                publication_authority_in(&orch.db.local, "builder-job", None, None).await,
+                PublicationAuthority::Retired(_)
+            ),
+            "a surviving writer to the source is refused"
+        );
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            resolve_recorded_pr_node(
+                &orch,
+                "builder-job",
+                PrNodeResolution::Merge,
+                HoldWait::IfFree,
+            ),
+        )
+        .await
+        .expect("a pull-request read does not wait for the blocked cascade")
+        .unwrap();
+
+        cleanup_blocker.release().await;
+        settling.await.unwrap().unwrap();
+        assert_eq!(
+            scalar(
+                &orch.db.local,
+                "SELECT status FROM issues WHERE id = ?1",
+                "issue-pr-node"
+            )
+            .await
+            .as_deref(),
+            Some("merged")
+        );
+    }
+
     async fn live_run_count(db: &LocalDb) -> i64 {
         db.read(|conn| {
             Box::pin(async move {
@@ -2770,6 +2986,7 @@ mod tests {
                         commit: Some("actually-landed"),
                         ..Landed::default()
                     },
+                    None,
                 )
                 .await
                 .unwrap()
@@ -2899,9 +3116,14 @@ mod tests {
         let db = migrated_db().await;
         seed_pr_node_merge_request_for_artifact_job(&db).await;
         let orch = test_orchestrator(db, MockGitClient::new());
-        resolve_recorded_pr_node(&orch, "builder-job", PrNodeResolution::Merge)
-            .await
-            .unwrap();
+        resolve_recorded_pr_node(
+            &orch,
+            "builder-job",
+            PrNodeResolution::Merge,
+            HoldWait::Wait,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             orch.db
                 .local
@@ -2964,9 +3186,14 @@ mod tests {
                     )
                     .await
                     .unwrap());
-                    resolve_recorded_pr_node(&orch, "builder-job", PrNodeResolution::Merge)
-                        .await
-                        .unwrap();
+                    resolve_recorded_pr_node(
+                        &orch,
+                        "builder-job",
+                        PrNodeResolution::Merge,
+                        HoldWait::Wait,
+                    )
+                    .await
+                    .unwrap();
                     assert_eq!(
                         orch.db
                             .local
@@ -3070,6 +3297,7 @@ mod tests {
                     } else {
                         Resolver::Recorded
                     },
+                    HoldWait::Wait,
                 )
                 .await
                 .unwrap();
@@ -3125,6 +3353,7 @@ mod tests {
                     } else {
                         Resolver::Performed(None)
                     },
+                    HoldWait::Wait,
                 )
                 .await
                 .unwrap();
@@ -3203,6 +3432,7 @@ mod tests {
                 PrNodeResolution::Merge,
                 landed,
                 resolver(),
+                HoldWait::Wait,
             )
             .await
             .expect("an already-landed merge is not refused by stop failure");
@@ -3253,6 +3483,7 @@ mod tests {
                 PrNodeResolution::Merge,
                 landed,
                 resolver(),
+                HoldWait::Wait,
             )
             .await
             .expect("matching terminal retry finishes remaining settlement");

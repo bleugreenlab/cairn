@@ -170,6 +170,7 @@ const EXPORT_KEYED: &[(&str, &str)] = &[];
 const EXPORT_EXCLUDED: &[(&str, &str)] = &[
     ("previews", "this runner's branch previews: processes, ports and paths on its own colocated executor, stopped at its next boot"),
     ("preview_events", "the transition history of this runner's branch previews, which do not travel"),
+    ("preview_captures", "this runner's record of which UI-tree hash its preview screenshots were taken at; the images travel as issue images"),
     ("run_queue", "runner-local membership and rank keys, not portable queue authority"),
     ("queue_placement_jobs", "runner-local leases and throttle state; durable results are in placements"),
     ("queue_position_locks", "runner-local membership protection, not portable ordering authority"),

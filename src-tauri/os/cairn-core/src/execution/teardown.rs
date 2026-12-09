@@ -169,6 +169,33 @@ pub(crate) async fn settle_issue_resources(
     .await
 }
 
+/// How long settlement waits for a machine to answer a terminal stop or an
+/// environment release. The machine serialises operations on one environment,
+/// so an answer can wait behind whatever that environment is still doing (a
+/// batch's deferred dependency-catalog publication held one for 59 minutes);
+/// settlement must not wait with it. An unanswered operation is reported
+/// pending, and the resolved-resource reconcile pass retries it.
+pub(crate) const EXECUTOR_TEARDOWN_ANSWER_BOUND: std::time::Duration =
+    std::time::Duration::from_secs(30);
+
+/// `operation` answered within [`EXECUTOR_TEARDOWN_ANSWER_BOUND`], or why not.
+/// Dropping a residency operation mid-wait is safe: its dispatch guard forgets
+/// the correlation, so a late answer is discarded.
+async fn bounded_teardown<T>(
+    what: &str,
+    operation: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    tokio::time::timeout(EXECUTOR_TEARDOWN_ANSWER_BOUND, operation)
+        .await
+        .unwrap_or_else(|_| {
+            Err(format!(
+                "{what} was not answered within {}s (the machine is still busy with this \
+                 environment's previous operation); the resolved-resource reconcile pass retries it",
+                EXECUTOR_TEARDOWN_ANSWER_BOUND.as_secs()
+            ))
+        })
+}
+
 async fn issue_uri(db: &LocalDb, issue_id: &str) -> String {
     db.query_opt_text(
         "SELECT 'cairn://p/' || p.key || '/' || i.number FROM issues i
@@ -192,22 +219,25 @@ async fn settle_job_resources(
     resolution: crate::transitions::Resolution,
     enrolment: Option<&str>,
 ) -> Vec<crate::issues::status::SettlementResource> {
-    use crate::issues::status::{SettlementOutcome, SettlementResource};
+    use crate::issues::status::{settlement_step, SettlementOutcome, SettlementResource};
     let issue_uri = issue_uri(db, issue_id).await;
     let mut resources = Vec::new();
-    let retention = match issue_output_jobs(db, issue_id).await {
-        Ok(output_jobs) => {
-            retain_terminal_outputs(
-                orch,
-                &output_jobs,
-                OutputRetention::Resolved {
-                    resolved_at: issue_resolved_at(db, issue_id).await,
-                },
-            )
-            .await
+    let retention = settlement_step(issue_id, "terminal output retention", async {
+        match issue_output_jobs(db, issue_id).await {
+            Ok(output_jobs) => {
+                retain_terminal_outputs(
+                    orch,
+                    &output_jobs,
+                    OutputRetention::Resolved {
+                        resolved_at: issue_resolved_at(db, issue_id).await,
+                    },
+                )
+                .await
+            }
+            Err(error) => Err(error),
         }
-        Err(error) => Err(error),
-    };
+    })
+    .await;
     if let Err(error) = retention {
         resources.push(SettlementResource {
             uri: issue_uri.clone(),
@@ -240,8 +270,15 @@ async fn settle_job_resources(
                     let result = if already_exited {
                         Ok(crate::mcp::handlers::terminal::StopOutcome::AlreadyEnded)
                     } else {
-                        crate::mcp::handlers::terminal::stop_terminal_for_resolution(
-                            orch, &session, resolution,
+                        settlement_step(
+                            issue_id,
+                            "terminal stop",
+                            bounded_teardown(
+                                "the terminal stop",
+                                crate::mcp::handlers::terminal::stop_terminal_for_resolution(
+                                    orch, &session, resolution,
+                                ),
+                            ),
                         )
                         .await
                     };
@@ -295,13 +332,21 @@ async fn settle_job_resources(
         }
     }
     resources.extend(
-        crate::mcp::handlers::run::cancel::settle_owned_batches(
-            orch, db, job_ids, resolution, &issue_uri,
+        settlement_step(
+            issue_id,
+            "owned batches",
+            crate::mcp::handlers::run::cancel::settle_owned_batches(
+                orch, db, job_ids, resolution, &issue_uri,
+            ),
         )
         .await,
     );
-    match crate::execution::checks::requests::settle_requests_for_resolution(
-        orch, db, job_ids, resolution,
+    match settlement_step(
+        issue_id,
+        "check requests",
+        crate::execution::checks::requests::settle_requests_for_resolution(
+            orch, db, job_ids, resolution,
+        ),
     )
     .await
     {
@@ -312,7 +357,14 @@ async fn settle_job_resources(
             diagnostic: Some(format!("check-request settlement pending: {error}")),
         }),
     }
-    resources.extend(release_settled_job_environments(orch, db, job_ids, &issue_uri).await);
+    resources.extend(
+        settlement_step(
+            issue_id,
+            "execution environments",
+            release_settled_job_environments(orch, db, job_ids, &issue_uri),
+        )
+        .await,
+    );
     let settled = !resources
         .iter()
         .any(|resource| resource.outcome == SettlementOutcome::CleanupPending);
@@ -432,7 +484,12 @@ pub(crate) async fn release_settled_job_environments(
                         if !occupancy.is_quiet() {
                             Some("execution environment still has in-flight work or resident processes".into())
                         } else {
-                            crate::fleet::residency::release(orch, &fence).await.err()
+                            bounded_teardown(
+                                "the execution environment release",
+                                crate::fleet::residency::release(orch, &fence),
+                            )
+                            .await
+                            .err()
                         }
                     } else {
                         Some("execution environment occupancy is not confirmed".into())

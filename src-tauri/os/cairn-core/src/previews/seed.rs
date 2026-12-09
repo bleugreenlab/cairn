@@ -297,6 +297,7 @@ const OPERATIONAL: &[&str] = &[
     "pr_publish_attempts",
     "prepared_ordinary_launches",
     "prepared_runtime_calls",
+    "preview_captures",
     "preview_events",
     "previews",
     "project_learned_requirements",

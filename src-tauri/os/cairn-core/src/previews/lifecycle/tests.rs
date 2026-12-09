@@ -351,6 +351,84 @@ async fn every_transition_rewrites_the_row_and_records_its_event() {
     );
 }
 
+/// Opening a ready preview from the PR card records `opened` with source
+/// `pr_card`, the row devops reads for adoption; a preview that is not ready
+/// records nothing, since nothing was opened.
+#[tokio::test]
+async fn opening_a_ready_preview_from_the_card_records_opened_from_pr_card() {
+    let db = crate::storage::migrated_test_db("preview-opened.db").await;
+    project(&db, Path::new("/repo")).await;
+    let (orch, _config) = test_orchestrator(db, None);
+
+    store::save(
+        &orch.db.local,
+        &record("preview-b", "agent/building", "building"),
+    )
+    .await
+    .unwrap();
+    let opened = record_opened(
+        &orch,
+        "proj-1",
+        "agent/building",
+        PreviewSource::PrCard,
+        Some("operator".into()),
+    )
+    .await
+    .unwrap();
+    assert!(!opened, "a building preview is not opened");
+    assert!(
+        store::event_kinds(&orch.db.local, "proj-1", "agent/building")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    store::save(&orch.db.local, &record("preview-r", "agent/ready", "ready"))
+        .await
+        .unwrap();
+    assert!(record_opened(
+        &orch,
+        "proj-1",
+        "agent/ready",
+        PreviewSource::PrCard,
+        Some("operator".into()),
+    )
+    .await
+    .unwrap());
+    let rows = orch
+        .db
+        .local
+        .query_all(
+            "SELECT kind, source, actor, issue_id FROM preview_events \
+             WHERE project_id = 'proj-1' AND branch = 'agent/ready'",
+            (),
+            |row| {
+                Ok((
+                    row.text(0)?,
+                    row.text(1)?,
+                    row.opt_text(2)?,
+                    row.opt_text(3)?,
+                ))
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![(
+            "opened".to_string(),
+            "pr_card".to_string(),
+            Some("operator".to_string()),
+            Some("issue-1".to_string()),
+        )]
+    );
+    let touched = store::load(&orch.db.local, "proj-1", "agent/ready")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(touched.touched_at > 1_000, "opening is use");
+}
+
 /// The runner's startup sweep: no preview outlives the process that started
 /// it, so every row not yet stopped is marked stopped with a stop event.
 #[tokio::test]
