@@ -14,6 +14,7 @@ pub mod companion_protocol;
 pub mod conflict_scaffolding;
 pub mod contract;
 pub mod cow;
+pub mod deliberate_exits;
 pub mod delivery;
 pub mod desktop_protocol;
 pub mod dev_instance_protocol;

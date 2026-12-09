@@ -1192,20 +1192,31 @@ impl LocalDb {
     }
 
     fn write_path_at(&self, now: Instant) -> WritePathSnapshot {
-        let (oldest_pooled_write, pooled_writes_held, pooled_writes_waiting, oldest_waiter_age) = {
+        let (
+            oldest_pooled_write,
+            pooled_writes_held,
+            pooled_writes_waiting,
+            oldest_waiter_age,
+            pooled_write_ages_ms,
+            folds_blocked_since_oldest,
+        ) = {
             let state = self.gate.lock();
             let mut held = 0;
             let mut oldest: Option<&LiveConnection> = None;
+            let mut ages_ms = Vec::new();
             for live in state
                 .live
                 .values()
                 .filter(|live| live.kind == HolderKind::PooledWrite)
             {
                 held += 1;
+                ages_ms.push(now.saturating_duration_since(live.since).as_millis() as u64);
                 if oldest.is_none_or(|current| live.since < current.since) {
                     oldest = Some(live);
                 }
             }
+            ages_ms.sort_unstable_by(|a, b| b.cmp(a));
+            let oldest_since = oldest.map(|live| live.since);
             let oldest = oldest.map(|live| HeldPooledWrite {
                 caller: live.caller,
                 statement: live.holder.statement(),
@@ -1223,10 +1234,28 @@ impl LocalDb {
                 .values()
                 .map(|waiter| now.saturating_duration_since(waiter.since))
                 .max();
-            (oldest, held, state.waiting.len(), oldest_waiter_age)
+            // While the oldest holder stays live, no pass that closed the gate
+            // after it took its connection could drain: each is one it blocked.
+            let folds_blocked = oldest_since.map_or(0, |since| {
+                state
+                    .blocked_folds
+                    .iter()
+                    .filter(|closed_at| **closed_at >= since)
+                    .count()
+            });
+            (
+                oldest,
+                held,
+                state.waiting.len(),
+                oldest_waiter_age,
+                ages_ms,
+                folds_blocked,
+            )
         };
         WritePathSnapshot {
             oldest_pooled_write,
+            pooled_write_ages_ms,
+            folds_blocked_since_oldest,
             pooled_writes_held,
             pooled_writes_waiting,
             oldest_waiter_age,
@@ -2531,6 +2560,7 @@ impl LocalDb {
         conn.busy_timeout(CHECKPOINT_BUSY_TIMEOUT)?;
         let mut conn = Some(conn);
 
+        let closed_at = Instant::now();
         let (hold, drain) = self.gate.close(drain_budget).await;
         let attempts_started = Instant::now();
         let slow_at = attempts_started + bounds.slow_after;
@@ -2601,6 +2631,9 @@ impl LocalDb {
         } else {
             None
         };
+        if error.is_some() && !drain.drained && maintenance_read.is_none() {
+            self.gate.lock().note_blocked_fold(closed_at);
+        }
         let report = CheckpointReport {
             attempts,
             error,
@@ -2713,6 +2746,22 @@ struct GateState {
     /// Pooled writes waiting for a slot, keyed from the same id space as
     /// `live`. Never counted by a drain: none of them holds a connection.
     waiting: HashMap<u64, WriteWaiter>,
+    /// When each of the most recent checkpoint passes that closed the gate,
+    /// could not drain it, and failed closed it: the folds something blocked.
+    blocked_folds: std::collections::VecDeque<Instant>,
+}
+
+/// How many blocked folds the gate remembers. A blocking holder backs the
+/// failing passes off to one every five minutes, so this spans hours.
+const BLOCKED_FOLDS_KEPT: usize = 64;
+
+impl GateState {
+    fn note_blocked_fold(&mut self, closed_at: Instant) {
+        if self.blocked_folds.len() == BLOCKED_FOLDS_KEPT {
+            self.blocked_folds.pop_front();
+        }
+        self.blocked_folds.push_back(closed_at);
+    }
 }
 
 #[derive(Debug)]
@@ -2747,12 +2796,74 @@ pub const WRITE_HELD_STUCK: Duration = Duration::from_secs(60);
 /// load, so the bound is on the oldest wait, not on the count.
 pub const SLOT_WAIT_STUCK: Duration = Duration::from_secs(30);
 
+/// How long the oldest pooled write must have held its connection, with the
+/// slots full or writers waiting, before the write path counts as wedged:
+/// stuck past the point where the runner restarts itself (cairn/8705).
+///
+/// Any bound up to about 255 s fires in the second wedge of 12-08 at the
+/// moment its slots filled, and no pooled write outside the two wedges of
+/// 12-08 was held even [`WRITE_HELD_STUCK`] in the week around them. It must
+/// sit above [`PASS_WINDOW`], the longest a checkpoint pass can keep the gate
+/// shut, which the assertion below pins.
+pub const WRITE_PATH_WEDGED: Duration = Duration::from_secs(180);
+
+/// How many checkpoint folds an old holder must have blocked for
+/// [`WritePathSnapshot::wedged`]'s second clause: a wedge whose root holds one
+/// slot forever, with free slots and nobody waiting, grows the logical log
+/// without bound and nobody notices (cairn/8704 removed the coupling that made
+/// the other writers queue in both wedges of 12-08).
+///
+/// From the runner logs of 12-02 to 12-09 (cairn/8705): both wedges had
+/// blocked exactly 3 passes when their holder reached [`WRITE_PATH_WEDGED`].
+/// Outside them the longest run of passes that could not quiesce was 3, each
+/// against a different holder, and no holder in any of them was older than
+/// 119 s, so the holder bound alone made no false positive that week. The
+/// count's job is to prove folds are blocked, not to discriminate.
+pub const WEDGED_FOLDS_BLOCKED: usize = 3;
+
+/// The longest one checkpoint pass can keep the connection gate shut: the
+/// production drain ceiling plus [`CHECKPOINT_WEDGE_BACKSTOP`], which covers
+/// every attempt, the gaps between them, and an attempt the engine never
+/// returns from. Derived from both symbols so neither can drift from it.
+pub const PASS_WINDOW: Duration = Duration::from_millis(
+    DrainBudget::PRODUCTION.ceiling.as_millis() as u64
+        + CHECKPOINT_WEDGE_BACKSTOP.as_millis() as u64,
+);
+
+/// A fold cannot age a pooled-write holder: its gate holds back only new
+/// connections, and the drain waits on connections already taken without
+/// blocking them. So the holder clause of [`WritePathSnapshot::wedged`] is
+/// never met by a fold alone. The bound still sits above a whole pass so that
+/// a holder admitted just before a gate closed, and slow for its own reasons,
+/// is not judged by a window a fold set.
+///
+/// Back-to-back passes do not change this. Passes serialise on the database's
+/// checkpoint lock and the periodic loop sleeps at least thirty seconds after
+/// each, but a retention, archival or backfill fold queued on that lock can
+/// close the gate again before a writer parked at the first gate is polled
+/// onto a connection: nothing orders the reopened gate's wakeups ahead of the
+/// next pass. Such a writer holds a write slot and no connection, so two
+/// passes can make waiters, never an old holder.
+const _: () = assert!(
+    PASS_WINDOW.as_millis() < WRITE_PATH_WEDGED.as_millis(),
+    "a checkpoint pass must end well inside the wedge bound"
+);
+
 /// What [`LocalDb::write_path`] saw: who holds the oldest pooled write, how
 /// full the write slots are, and how big the logical log is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WritePathSnapshot {
     /// The pooled write holding a connection longest, if any does.
     pub oldest_pooled_write: Option<HeldPooledWrite>,
+    /// Every held pooled write's age in milliseconds, oldest first: the data
+    /// for whether a count of old holders could name a wedge sooner than the
+    /// slots filling does (cairn/8779). At most the ceiling plus any nested
+    /// writes.
+    pub pooled_write_ages_ms: Vec<u64>,
+    /// Checkpoint passes that closed the gate after the oldest pooled write
+    /// took its connection and failed without draining it. While that holder
+    /// is live none of them could drain, so this counts the folds it blocked.
+    pub folds_blocked_since_oldest: usize,
     /// Pooled writes holding a connection, nested writes (which take no slot)
     /// included.
     pub pooled_writes_held: usize,
@@ -2775,6 +2886,28 @@ pub struct HeldPooledWrite {
     pub age: Duration,
     /// Whether the holder is currently awaiting an engine commit or row step.
     pub in_watched_commit: bool,
+}
+
+/// Which clause made [`WritePathSnapshot::wedged`] hold, beside the old
+/// holder it always needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WedgeClause {
+    /// Every write slot is taken.
+    SlotsFull,
+    /// Writers wait for a slot.
+    Waiters,
+    /// The holder has blocked [`WEDGED_FOLDS_BLOCKED`] checkpoint folds.
+    FoldsBlocked,
+}
+
+impl WedgeClause {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SlotsFull => "slots_full",
+            Self::Waiters => "waiters",
+            Self::FoldsBlocked => "folds_blocked",
+        }
+    }
 }
 
 /// Why [`WritePathSnapshot::stuck`] judged the write path stuck.
@@ -2827,6 +2960,37 @@ impl WritePathSnapshot {
             return Some(StuckReason::SlotWaitTooLong);
         }
         None
+    }
+
+    /// Whether the write path is wedged past where waiting can help: the
+    /// oldest pooled write has held its connection [`WRITE_PATH_WEDGED`], AND
+    /// it is costing the rest of the process something. Either the write
+    /// slots are all taken or writers wait for one, or it has blocked
+    /// [`WEDGED_FOLDS_BLOCKED`] checkpoint folds. A long write alone, with
+    /// slots to spare, nobody behind it and folds still landing, is not a
+    /// wedge (tenet 1511 (b)). The runner restarts itself only once this has
+    /// held for [`SLOT_WAIT_STUCK`] of consecutive observations.
+    pub fn wedged(&self) -> bool {
+        self.wedge_clause().is_some()
+    }
+
+    /// Which clause of [`Self::wedged`] holds, the first that does.
+    pub fn wedge_clause(&self) -> Option<WedgeClause> {
+        let old = self
+            .oldest_pooled_write
+            .as_ref()
+            .is_some_and(|write| write.age >= WRITE_PATH_WEDGED);
+        if !old {
+            None
+        } else if self.pooled_writes_held >= self.slots {
+            Some(WedgeClause::SlotsFull)
+        } else if self.pooled_writes_waiting > 0 {
+            Some(WedgeClause::Waiters)
+        } else if self.folds_blocked_since_oldest >= WEDGED_FOLDS_BLOCKED {
+            Some(WedgeClause::FoldsBlocked)
+        } else {
+            None
+        }
     }
 
     /// One sentence naming the oldest writer, the slot counts and the log,
@@ -6663,6 +6827,8 @@ mod tests {
             db.write_path(),
             WritePathSnapshot {
                 oldest_pooled_write: None,
+                pooled_write_ages_ms: Vec::new(),
+                folds_blocked_since_oldest: 0,
                 pooled_writes_held: 0,
                 pooled_writes_waiting: 0,
                 oldest_waiter_age: None,
@@ -6683,6 +6849,8 @@ mod tests {
 
         let snapshot = db.write_path();
         assert_eq!(snapshot.pooled_writes_held, 2);
+        assert_eq!(snapshot.pooled_write_ages_ms.len(), 2);
+        assert!(snapshot.pooled_write_ages_ms[0] >= snapshot.pooled_write_ages_ms[1]);
         assert_eq!(snapshot.pooled_writes_waiting, 1);
         assert_eq!(snapshot.slots, 2);
         let oldest = snapshot.oldest_pooled_write.clone().expect("a holder");
@@ -6728,6 +6896,8 @@ mod tests {
         };
         let snapshot = |held: Option<u64>, waited: Option<u64>| WritePathSnapshot {
             oldest_pooled_write: held.map(holder),
+            pooled_write_ages_ms: held.map(|secs| vec![secs * 1000]).unwrap_or_default(),
+            folds_blocked_since_oldest: 0,
             pooled_writes_held: 32,
             pooled_writes_waiting: usize::from(waited.is_some()) * 5,
             oldest_waiter_age: waited.map(Duration::from_secs),
@@ -6743,6 +6913,30 @@ mod tests {
         assert_eq!(
             snapshot(Some(10), Some(30)).stuck(),
             Some(StuckReason::SlotWaitTooLong)
+        );
+        // Wedged needs the holder past its bound AND the slots full or a
+        // waiter: a long write with room beside it is not a wedge.
+        let wedge_bound = WRITE_PATH_WEDGED.as_secs();
+        assert!(snapshot(Some(wedge_bound), None).wedged());
+        assert!(!snapshot(Some(wedge_bound - 1), Some(600)).wedged());
+        let mut roomy = snapshot(Some(600), None);
+        roomy.pooled_writes_held = 1;
+        assert!(!roomy.wedged());
+        roomy.pooled_writes_waiting = 1;
+        assert_eq!(roomy.wedge_clause(), Some(WedgeClause::Waiters));
+        // The second clause: one old holder, free slots, nobody waiting, and
+        // folds it has blocked.
+        roomy.pooled_writes_waiting = 0;
+        roomy.folds_blocked_since_oldest = WEDGED_FOLDS_BLOCKED - 1;
+        assert!(!roomy.wedged());
+        roomy.folds_blocked_since_oldest = WEDGED_FOLDS_BLOCKED;
+        assert_eq!(roomy.wedge_clause(), Some(WedgeClause::FoldsBlocked));
+        let mut young = roomy.clone();
+        young.oldest_pooled_write = Some(holder(wedge_bound - 1));
+        assert!(!young.wedged(), "blocked folds with no old holder");
+        assert_eq!(
+            snapshot(Some(wedge_bound), None).wedge_clause(),
+            Some(WedgeClause::SlotsFull)
         );
         let line = snapshot(Some(61), None).describe();
         assert!(
@@ -7052,6 +7246,115 @@ mod tests {
             .expect("the queued checkpoint did not proceed after the first pass released")
             .unwrap();
         assert!(report.drain.drained, "{report}");
+    }
+
+    /// A pass that cannot drain past a live pooled write is counted against
+    /// that holder, and only against it: three passes blocked by three
+    /// different short holders leave a new holder, however old it grows, with
+    /// nothing blocked and so not wedged (cairn://p/cairn/messages/309661).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_fold_blocked_by_a_holder_is_counted_against_it() {
+        let db = Arc::new(test_db().await.unwrap());
+        let release = Arc::new(Semaphore::new(0));
+        for id in ["short-1", "short-2", "short-3"] {
+            let short = parked_write(&db, &release, id);
+            until("the short write holds", || live_pooled_writes(&db) == 1).await;
+            let report = db
+                .checkpoint(
+                    1,
+                    Duration::ZERO,
+                    DrainBudget::fixed(Duration::from_millis(20)),
+                )
+                .await
+                .unwrap();
+            assert!(!report.drain.drained && !report.succeeded(), "{report}");
+            assert_eq!(db.write_path().folds_blocked_since_oldest, 1);
+            release.add_permits(1);
+            short.await.unwrap().unwrap();
+        }
+        let holder = parked_write(&db, &release, "held");
+        until("the write holds", || live_pooled_writes(&db) == 1).await;
+        let aged = db.write_path_at_for_test(Instant::now() + WRITE_PATH_WEDGED * 2);
+        assert_eq!(aged.folds_blocked_since_oldest, 0);
+        assert!(!aged.wedged(), "{aged:?}");
+        for pass in 1..=WEDGED_FOLDS_BLOCKED {
+            let report = db
+                .checkpoint(
+                    1,
+                    Duration::ZERO,
+                    DrainBudget::fixed(Duration::from_millis(20)),
+                )
+                .await
+                .unwrap();
+            assert!(!report.drain.drained && !report.succeeded(), "{report}");
+            assert_eq!(db.write_path().folds_blocked_since_oldest, pass);
+        }
+        let blocked = db.write_path_at_for_test(Instant::now() + WRITE_PATH_WEDGED * 2);
+        assert_eq!(
+            blocked.wedge_clause(),
+            Some(WedgeClause::FoldsBlocked),
+            "{blocked:?}"
+        );
+        release.add_permits(1);
+        holder.await.unwrap().unwrap();
+    }
+
+    /// A fold parked in the engine for as long as a whole pass can keep the
+    /// gate shut makes writers wait, never an old holder: the writers it holds
+    /// back took a write slot and no connection, so the write path is never
+    /// wedged by a fold alone, however long the fold or the waiting.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_fold_parked_past_the_wedge_bound_never_reads_as_a_wedge() {
+        let db = Arc::new(test_db().await.unwrap().with_write_ceiling(2));
+        let entered = Arc::new(Notify::new());
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = Arc::new(Mutex::new(released));
+        let parked: CheckpointAttempt = {
+            let entered = entered.clone();
+            Arc::new(move |_conn| {
+                entered.notify_one();
+                let _ = released.lock().unwrap().recv();
+                Ok(())
+            })
+        };
+        let checkpointing = {
+            let db = db.clone();
+            tokio::spawn(async move {
+                db.checkpoint_bounded(
+                    1,
+                    Duration::ZERO,
+                    DrainBudget::fixed(Duration::from_millis(50)),
+                    AttemptBounds {
+                        slow_after: Duration::from_secs(86_400),
+                        backstop: Duration::from_secs(86_400),
+                    },
+                    parked,
+                )
+                .await
+                .unwrap()
+            })
+        };
+        entered.notified().await;
+
+        let release_writes = Arc::new(Semaphore::new(0));
+        let writers = ["w1", "w2", "w3"].map(|id| parked_write(&db, &release_writes, id));
+        until(
+            "both slots are taken at the gate and a third writer waits",
+            || db.pooled_writes_waiting() == 1,
+        )
+        .await;
+        let snapshot = db.write_path_at_for_test(Instant::now() + PASS_WINDOW + WRITE_PATH_WEDGED);
+        assert_eq!(snapshot.pooled_writes_held, 0, "{snapshot:?}");
+        assert_eq!(snapshot.pooled_writes_waiting, 1, "{snapshot:?}");
+        assert!(snapshot.stuck().is_some(), "the waiter is still named");
+        assert!(!snapshot.wedged(), "{snapshot:?}");
+
+        release.send(()).unwrap();
+        assert!(checkpointing.await.unwrap().succeeded());
+        release_writes.add_permits(3);
+        for writer in writers {
+            writer.await.unwrap().unwrap();
+        }
     }
 
     /// A fold that outlives the slow mark but returns before the backstop keeps

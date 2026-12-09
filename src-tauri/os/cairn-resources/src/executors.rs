@@ -6481,7 +6481,7 @@ pub(crate) fn render_runner_events(
     };
     let mut out = String::from("\n## Runner events (last hour)\n\n");
     if let Some(reason) = write_path_reason {
-        out.push_str(&format!("Database writes: degraded: {reason}\n\n"));
+        out.push_str(&format!("Runner degraded: {reason}\n\n"));
     }
     let window = match window {
         Ok(window) => window,
@@ -10057,7 +10057,7 @@ pub(crate) mod tests {
             Some("database writes stuck: pooled write held 61 s"),
         );
         assert!(rendered.starts_with(
-            "\n## Runner events (last hour)\n\nDatabase writes: degraded: database writes stuck:"
+            "\n## Runner events (last hour)\n\nRunner degraded: database writes stuck:"
         ));
         assert!(rendered.contains(
             "Unavailable: could not read the runner event journal (no such table: runner_events)."

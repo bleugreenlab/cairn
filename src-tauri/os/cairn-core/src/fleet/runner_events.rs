@@ -42,6 +42,8 @@ use cairn_common::executor_protocol::{
 };
 use serde_json::{json, Value};
 
+use cairn_common::deliberate_exits::{DeliberateExit, DeliberateExitKind};
+
 use crate::storage::{DbResult, LocalDb, RowExt};
 
 /// Rows older than this are pruned.
@@ -76,6 +78,14 @@ pub enum RunnerEventKind {
     RuntimeRecovered,
     DatabaseWriteStalled,
     DatabaseWriteRecovered,
+    /// The runner restarted itself because its write path stayed wedged. The
+    /// dying process cannot write it, so its successor imports it from the
+    /// deliberate-exit ledger, stamped with the detection time.
+    DatabaseWriteSelfRestart,
+    /// The write path was wedged and the runner would not restart itself:
+    /// inside the window after the last self-restart, an unreadable ledger,
+    /// or no proof that a service manager would start it again.
+    DatabaseWriteSelfRestartDeclined,
     ExecutorAttached,
     ExecutorReachProbed,
     ExecutorAttachRefused,
@@ -103,13 +113,15 @@ pub enum RunnerEventKind {
 }
 
 impl RunnerEventKind {
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 24] = [
         Self::RunnerStarted,
         Self::RunnerHandoff,
         Self::RuntimeStall,
         Self::RuntimeRecovered,
         Self::DatabaseWriteStalled,
         Self::DatabaseWriteRecovered,
+        Self::DatabaseWriteSelfRestart,
+        Self::DatabaseWriteSelfRestartDeclined,
         Self::ExecutorAttached,
         Self::ExecutorReachProbed,
         Self::ExecutorAttachRefused,
@@ -136,6 +148,8 @@ impl RunnerEventKind {
             Self::RuntimeRecovered => "runtime_recovered",
             Self::DatabaseWriteStalled => "database_write_stalled",
             Self::DatabaseWriteRecovered => "database_write_recovered",
+            Self::DatabaseWriteSelfRestart => "database_write_self_restart",
+            Self::DatabaseWriteSelfRestartDeclined => "database_write_self_restart_declined",
             Self::ExecutorAttached => "executor_attached",
             Self::ExecutorReachProbed => "executor_reach_probed",
             Self::ExecutorAttachRefused => "executor_attach_refused",
@@ -352,6 +366,9 @@ struct Inner {
     created_at_ms: u64,
     restart_history: std::sync::OnceLock<(Arc<LocalDb>, u64)>,
     restart_bound: tokio::sync::OnceCell<u64>,
+    /// The deliberate-exit ledger entries imported at attach. `None` reads
+    /// the ledger this process loaded at boot; a test stages its own.
+    deliberate_exits: Mutex<Option<Vec<DeliberateExit>>>,
 }
 
 /// The one sink for runner lifecycle facts. Cheap to clone; every clone feeds
@@ -371,6 +388,7 @@ impl Default for RunnerEvents {
                 created_at_ms: super::unix_time_ms(),
                 restart_history: std::sync::OnceLock::new(),
                 restart_bound: tokio::sync::OnceCell::new(),
+                deliberate_exits: Mutex::new(None),
             }),
         }
     }
@@ -621,6 +639,17 @@ impl RunnerEvents {
         let mut initial = Vec::with_capacity(pending.len() + 1);
         initial.push(self.runner_started(runner_incarnation));
         initial.extend(pending);
+        let deliberate_exits = self
+            .inner
+            .deliberate_exits
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+            .unwrap_or_else(|| {
+                cairn_common::deliberate_exits::at_boot()
+                    .map(|ledger| ledger.entries().to_vec())
+                    .unwrap_or_default()
+            });
         spawn_writer(
             receiver,
             db,
@@ -628,7 +657,19 @@ impl RunnerEvents {
             initial,
             self.inner.shared.clone(),
             retention,
+            deliberate_exits,
         )
+    }
+
+    /// Stage the ledger entries the next attach imports, in place of the
+    /// ledger this process loaded at boot.
+    #[cfg(test)]
+    fn stage_deliberate_exits(&self, entries: Vec<DeliberateExit>) {
+        *self
+            .inner
+            .deliberate_exits
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(entries);
     }
 
     /// Switch to the channel, handing back what the ring held.
@@ -665,6 +706,7 @@ fn spawn_writer(
     initial: Vec<RunnerEvent>,
     shared: Arc<Shared>,
     retention: Retention,
+    deliberate_exits: Vec<DeliberateExit>,
 ) -> Result<(), String> {
     let on_failure = shared.clone();
     std::thread::Builder::new()
@@ -691,6 +733,7 @@ fn spawn_writer(
                 last_error_logged: None,
                 reach_loaded: false,
                 reach_saved_revision: 0,
+                deliberate_exits,
             }
             .run(receiver, initial);
         })
@@ -711,25 +754,44 @@ struct Writer {
     last_error_logged: Option<Instant>,
     reach_loaded: bool,
     reach_saved_revision: u64,
+    deliberate_exits: Vec<DeliberateExit>,
 }
 
 impl Writer {
     fn run(mut self, receiver: Receiver<Message>, mut initial: Vec<RunnerEvent>) {
+        let started_at = initial
+            .first()
+            .map_or_else(super::unix_time_ms, |event| event.occurred_at_ms);
+        // A self-restarting runner could not write its own row: every slot was
+        // parked. Its ledger entry is that row, imported once by whichever
+        // successor first finds it missing.
+        let mut imported = match self.runtime.block_on(deliberate_exit_imports(
+            &self.db,
+            &self.deliberate_exits,
+            started_at,
+        )) {
+            Ok(imported) => imported,
+            Err(error) => {
+                self.note_error(format!("self-restart ledger import failed: {error}"));
+                Vec::new()
+            }
+        };
         // Read before queued transitions or retention can hide the previous
         // incarnation's last edge. Keep all startup I/O off the runner runtime.
         match self.runtime.block_on(database_write_restart_recovery(
             &self.db,
             &self.runner_incarnation,
-            initial
-                .first()
-                .map_or_else(super::unix_time_ms, |event| event.occurred_at_ms),
+            started_at,
+            &self.deliberate_exits,
         )) {
-            Ok(Some(recovery)) => initial.insert(1.min(initial.len()), recovery),
+            Ok(Some(recovery)) => imported.push(recovery),
             Ok(None) => {}
             Err(error) => self.note_error(format!(
                 "database write restart reconciliation failed: {error}"
             )),
         }
+        let at = 1.min(initial.len());
+        initial.splice(at..at, imported);
         self.write(initial, Vec::new());
         self.sweep();
         let mut last_sweep = Instant::now();
@@ -920,10 +982,14 @@ impl Writer {
 
 /// The last persisted edge defines whether a stall is still open. Ordering by
 /// id breaks same-millisecond ties in the same way as journal readers.
+///
+/// A stall ended by a self-restart says so: the earliest ledger self-restart
+/// at or after the stall is the one that ended it.
 async fn database_write_restart_recovery(
     db: &LocalDb,
     runner_incarnation: &str,
     now: u64,
+    deliberate_exits: &[DeliberateExit],
 ) -> DbResult<Option<RunnerEvent>> {
     let latest = db
         .query_opt(
@@ -952,18 +1018,78 @@ async fn database_write_restart_recovery(
     }
     let detail: Value = serde_json::from_str(&detail)
         .map_err(|error| crate::storage::DbError::internal(error.to_string()))?;
+    let stalled_at_ms = stalled_at_ms.max(0) as u64;
+    let ended_by = deliberate_exits
+        .iter()
+        .filter(|exit| {
+            exit.kind == DeliberateExitKind::DatabaseWriteSelfRestart
+                && exit.at_unix_ms >= stalled_at_ms
+        })
+        .min_by_key(|exit| exit.at_unix_ms);
     Ok(Some(
         RunnerEvent::new(RunnerEventKind::DatabaseWriteRecovered)
             .at(now)
-            .cause("runner restarted")
+            .cause(if ended_by.is_some() {
+                "runner restarted itself"
+            } else {
+                "runner restarted"
+            })
             .detail(json!({
                 "restarted": true,
+                "self_restart": ended_by.is_some(),
+                "restart_id": ended_by.map(|exit| exit.id.as_str()),
                 "stall_event_id": stall_id,
                 "stalled_event_write_started_at_ms": detail.get("journal_write_started_at_ms"),
                 "previous_runner_incarnation": previous_incarnation,
-                "stalled_for_ms": now.saturating_sub(stalled_at_ms.max(0) as u64),
+                "stalled_for_ms": now.saturating_sub(stalled_at_ms),
             })),
     ))
+}
+
+/// The `database_write_self_restart` rows the ledger holds and the journal
+/// does not yet, matched on `restart_id`, so a ledger read on every boot
+/// imports each restart exactly once.
+async fn deliberate_exit_imports(
+    db: &LocalDb,
+    deliberate_exits: &[DeliberateExit],
+    now: u64,
+) -> DbResult<Vec<RunnerEvent>> {
+    let candidates: Vec<&DeliberateExit> = deliberate_exits
+        .iter()
+        .filter(|exit| {
+            exit.kind == DeliberateExitKind::DatabaseWriteSelfRestart
+                && now.saturating_sub(exit.at_unix_ms) < cairn_common::deliberate_exits::KEEP_FOR_MS
+        })
+        .collect();
+    let Some(since) = candidates.iter().map(|exit| exit.at_unix_ms).min() else {
+        return Ok(Vec::new());
+    };
+    let recorded: HashSet<String> = db
+        .query_all(
+            "SELECT COALESCE(json_extract(detail_json, '$.restart_id'), '') FROM runner_events
+             WHERE kind = 'database_write_self_restart' AND occurred_at_ms >= ?1",
+            (since as i64,),
+            |row| row.text(0),
+        )
+        .await?
+        .into_iter()
+        .collect();
+    Ok(candidates
+        .into_iter()
+        .filter(|exit| !recorded.contains(&exit.id))
+        .map(|exit| {
+            let mut detail = exit.detail.clone();
+            if !detail.is_object() {
+                detail = json!({});
+            }
+            detail["restart_id"] = json!(exit.id);
+            detail["pid"] = json!(exit.pid);
+            RunnerEvent::new(RunnerEventKind::DatabaseWriteSelfRestart)
+                .at(exit.at_unix_ms)
+                .cause(exit.cause.clone().unwrap_or_else(|| exit.sentence.clone()))
+                .detail(detail)
+        })
+        .collect())
 }
 
 #[derive(Clone)]
@@ -1436,6 +1562,7 @@ mod tests {
             last_error_logged: None,
             reach_loaded: false,
             reach_saved_revision: 0,
+            deliberate_exits: Vec::new(),
         };
         writer.checkpoint_reach();
         let expected = events.reach_history("machine").unwrap();
@@ -1913,7 +2040,8 @@ mod tests {
             .block_on(database_write_restart_recovery(
                 &db,
                 "boot-1",
-                crate::fleet::unix_time_ms()
+                crate::fleet::unix_time_ms(),
+                &[]
             ))
             .unwrap()
             .is_none());
@@ -1976,9 +2104,72 @@ mod tests {
         assert_eq!(after, before);
         assert_eq!(after.len(), 2);
 
-        assert_eq!(RunnerEventKind::ALL.len(), 22);
+        assert_eq!(RunnerEventKind::ALL.len(), 24);
         assert!(RunnerEventKind::ALL.contains(&RunnerEventKind::DatabaseWriteStalled));
         assert!(RunnerEventKind::ALL.contains(&RunnerEventKind::DatabaseWriteRecovered));
+    }
+
+    /// A self-restarting runner leaves its row in the ledger because every
+    /// write slot is parked. Its successor imports exactly one row stamped
+    /// with the detection time, ahead of pairing the open stall, which then
+    /// says the restart was the runner's own; later boots import nothing more.
+    #[test]
+    fn a_ledger_self_restart_is_imported_once_and_closes_the_stall() {
+        let runtime = runtime();
+        let db = test_db(&runtime, "database_write_self_restart.db");
+        let now = crate::fleet::unix_time_ms();
+        runtime
+            .block_on(insert_events(
+                &db,
+                "wedged",
+                &[RunnerEvent::new(RunnerEventKind::DatabaseWriteStalled).at(now - 300_000)],
+            ))
+            .unwrap();
+        let restart = DeliberateExit {
+            id: "restart-1".into(),
+            kind: DeliberateExitKind::DatabaseWriteSelfRestart,
+            at_unix_ms: now - 60_000,
+            pid: 53971,
+            sentence: "Cairn's runner restarted itself".into(),
+            cause: Some("runner restarting itself: database writes stuck: …".into()),
+            stuck_for_ms: Some(285_000),
+            detail: json!({ "holder_age_ms": 285_000, "sample_status": "complete" }),
+        };
+        let outage = DeliberateExit {
+            kind: DeliberateExitKind::TransportOutage,
+            id: "outage-1".into(),
+            ..restart.clone()
+        };
+        for boot in ["boot-2", "boot-3"] {
+            let events = RunnerEvents::default();
+            events.stage_deliberate_exits(vec![restart.clone(), outage.clone()]);
+            events.attach_journal(db.clone(), boot).unwrap();
+            assert!(events.flush(Duration::from_secs(10)));
+        }
+        let rows = runtime
+            .block_on(db.query_all(
+                "SELECT runner_incarnation, occurred_at_ms, cause, detail_json FROM runner_events
+                 WHERE kind = 'database_write_self_restart'",
+                (),
+                |row| Ok((row.text(0)?, row.i64(1)?, row.text(2)?, row.text(3)?)),
+            ))
+            .unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].0, "boot-2");
+        assert_eq!(rows[0].1, restart.at_unix_ms as i64);
+        assert!(rows[0].2.starts_with("runner restarting itself: "));
+        let detail: Value = serde_json::from_str(&rows[0].3).unwrap();
+        assert_eq!(detail["restart_id"], "restart-1");
+        assert_eq!(detail["pid"], 53971);
+        assert_eq!(detail["sample_status"], "complete");
+        let recovered = stored(&runtime, &db)
+            .into_iter()
+            .filter(|row| row.0 == "database_write_recovered")
+            .collect::<Vec<_>>();
+        assert_eq!(recovered.len(), 1, "{recovered:?}");
+        assert_eq!(recovered[0].3["restarted"], true);
+        assert_eq!(recovered[0].3["self_restart"], true);
+        assert_eq!(recovered[0].3["restart_id"], "restart-1");
     }
 
     #[test]
@@ -1999,7 +2190,7 @@ mod tests {
                 .unwrap();
         }
         assert!(runtime
-            .block_on(database_write_restart_recovery(&db, "next", 200))
+            .block_on(database_write_restart_recovery(&db, "next", 200, &[]))
             .unwrap()
             .is_none());
         runtime
@@ -2011,7 +2202,7 @@ mod tests {
             ))
             .unwrap();
         let recovery = runtime
-            .block_on(database_write_restart_recovery(&db, "next", 200))
+            .block_on(database_write_restart_recovery(&db, "next", 200, &[]))
             .unwrap()
             .unwrap();
         assert_eq!(recovery.detail["stall_event_id"], "edge-3");
@@ -2057,6 +2248,7 @@ mod tests {
                 &db,
                 "next",
                 events.inner.created_at_ms + 1,
+                &[],
             ))
             .unwrap()
             .unwrap();
@@ -2085,6 +2277,7 @@ mod tests {
             Vec::new(),
             events.inner.shared.clone(),
             Retention::default(),
+            Vec::new(),
         )
         .unwrap();
         assert!(events.flush(Duration::from_secs(10)));
