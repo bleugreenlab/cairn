@@ -2950,6 +2950,7 @@ fn repository_checks_declare_only_the_toolchains_their_lanes_require() {
             | "claude-contract"
             | "agy-pin"
             | "uri-wasm"
+            | "uri-wasm-inputs"
             | "macos-tests"
             | "macos-app-compile"
             | "windows-tests"
